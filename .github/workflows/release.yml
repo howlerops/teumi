@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Tag to publish, e.g. v0.1.3. Must equal the workspace version in Cargo.toml."
+        description: "Tag to publish, e.g. v0.1.4. Must equal the workspace version in Cargo.toml."
         required: true
         type: string
       confirm:
