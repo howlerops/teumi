@@ -7,8 +7,16 @@
 //! swapped without `SHA256SUMS` changing. It does NOT detect an attacker who
 //! can replace both files in the release; that needs signed releases.
 //!
+//! Every binary the release archive ships (`modron` and `modron-app-tui`,
+//! see release.yml) is installed together: both must be in the archive and
+//! the new `modron` must run before anything installed is touched, and if any
+//! rename fails the ones already done are rolled back.
+//!
 //! Downgrades are refused: `run_upgrade` only installs a tag that is newer
-//! than the running version, and there is no flag to override that.
+//! than the running version, and there is no flag to override that. The one
+//! exception is a repair: when the latest release IS the running version and
+//! `modron-app-tui` cannot be found, that release is installed again (an
+//! upgrade by 0.1.2 or older replaced only `modron` and left the app out).
 //! Redirects are followed only to https URLs.
 //!
 //! Update checks (`check_for_update`) are cached for 24h under
@@ -32,8 +40,9 @@ pub const SUMS_ASSET: &str = "SHA256SUMS";
 const MAX_REDIRECTS: usize = 10;
 
 pub const REPO: &str = "jbeck018/modron";
+use crate::app::app_file_name;
 /// The terminal app shipped in the same archive as `modron` (release.yml).
-pub const APP_BIN: &str = "modron-app-tui";
+pub use crate::app::APP_BIN;
 /// Update-check cache lifetime.
 pub const CHECK_TTL_HOURS: i64 = 24;
 
@@ -369,7 +378,20 @@ fn install_verified(
         ));
     }
 
+    // Both binaries must be in the archive before anything is replaced: a
+    // modron without its app cannot start the terminal UI.
     let new_binary = staging.join("modron");
+    let app_name = app_file_name();
+    let new_app = staging.join(&app_name);
+    if !new_binary.is_file() {
+        bail!("the {archive_name} archive has no `modron` binary - nothing was changed");
+    }
+    if !new_app.is_file() {
+        bail!(
+            "the {archive_name} archive has no `{APP_BIN}` - refusing to install a \
+             modron that cannot start its app; nothing was changed"
+        );
+    }
     // Sanity: the new binary must be able to report a version.
     let version_check = std::process::Command::new(&new_binary)
         .arg("--version")
@@ -378,53 +400,112 @@ fn install_verified(
         return Err(anyhow!("downloaded binary failed --version — aborting"));
     }
 
-    // Replace: current → .bak, new → current.
-    let backup = current.join("modron.bak");
-    let _ = std::fs::remove_file(&backup);
-    std::fs::rename(current.join("modron"), &backup).map_err(|e| {
+    // Replace both as one unit (previous files kept as `.bak`). The app goes
+    // first so that a failure on either rolls the other back.
+    let app_existed = current.join(&app_name).exists();
+    swap_all(
+        current,
+        &[
+            (app_name.clone(), new_app),
+            ("modron".to_string(), new_binary),
+        ],
+    )
+    .map_err(|e| {
         anyhow!(
-            "cannot back up the current binary (are you upgrading a cargo-built \
-             target/release binary? upgrade the installed one): {e}"
+            "{e} - nothing was changed (are you upgrading a cargo-built \
+             target/release binary? upgrade the installed one)"
         )
     })?;
-    std::fs::rename(new_binary, current.join("modron")).map_err(|e| {
-        // Roll the backup back on failure.
-        let _ = std::fs::rename(&backup, current.join("modron"));
-        anyhow!("cannot install the new binary: {e}")
-    })?;
-    // The release archive carries the terminal app (release.yml) and `modron
-    // app` needs it next to modron, so it is installed whether or not an older
-    // one is there. An archive without it (older releases) leaves an installed
-    // app untouched.
-    let new_app = staging.join(APP_BIN);
-    if new_app.is_file() {
-        let existed = current.join(APP_BIN).exists();
-        swap_in(current, APP_BIN, &new_app)
-            .map_err(|e| anyhow!("modron was upgraded, but {APP_BIN} was not installed: {e}"))?;
-        let verb = if existed { "replaced" } else { "installed" };
-        println!("{verb} {APP_BIN} ({})", current.join(APP_BIN).display());
-    }
+    let verb = if app_existed { "replaced" } else { "installed" };
+    println!("{verb} {APP_BIN} ({})", current.join(&app_name).display());
     Ok(current.join("modron"))
 }
 
-/// Replace `dir/name` with `new_file` (same filesystem: the staging folder
-/// lives under `dir`). A previous file is kept as `name.bak`; a failed
-/// install restores it. With no previous file, the new one is just installed.
-fn swap_in(dir: &std::path::Path, name: &str, new_file: &std::path::Path) -> anyhow::Result<()> {
-    let installed = dir.join(name);
-    let backup = dir.join(format!("{name}.bak"));
-    let _ = std::fs::remove_file(&backup);
-    let had_previous = installed.exists();
-    if had_previous {
-        std::fs::rename(&installed, &backup)?;
-    }
-    if let Err(e) = std::fs::rename(new_file, &installed) {
-        if had_previous {
-            let _ = std::fs::rename(&backup, &installed);
+/// Install each `(name, staged file)` into `dir` as one unit, in order (same
+/// filesystem: the staging folder lives under `dir`). Each previous file is
+/// kept as `name.bak`. If any step fails, every file already swapped is put
+/// back: its previous file restored, or the new one removed when there was
+/// none before.
+fn swap_all(dir: &Path, files: &[(String, PathBuf)]) -> anyhow::Result<()> {
+    // (installed path, backup path, had a previous file)
+    let mut done: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+    for (name, staged) in files {
+        let installed = dir.join(name);
+        let backup = dir.join(format!("{name}.bak"));
+        match swap_one(&installed, &backup, staged) {
+            Ok(had_previous) => done.push((installed, backup, had_previous)),
+            Err(e) => {
+                for (installed, backup, had_previous) in done.iter().rev() {
+                    if *had_previous {
+                        let _ = std::fs::rename(backup, installed);
+                    } else {
+                        let _ = std::fs::remove_file(installed);
+                    }
+                }
+                return Err(anyhow!("cannot install the new {name}: {e}"));
+            }
         }
-        return Err(anyhow!("cannot install the new {name}: {e}"));
     }
     Ok(())
+}
+
+/// Move `installed` to `backup` (if it exists), then `staged` to `installed`.
+/// On failure the previous file is restored. Returns whether one existed.
+fn swap_one(installed: &Path, backup: &Path, staged: &Path) -> std::io::Result<bool> {
+    let _ = std::fs::remove_file(backup);
+    let had_previous = std::fs::symlink_metadata(installed).is_ok();
+    if had_previous {
+        std::fs::rename(installed, backup)?;
+    }
+    if let Err(e) = std::fs::rename(staged, installed) {
+        if had_previous {
+            let _ = std::fs::rename(backup, installed);
+        }
+        return Err(e);
+    }
+    Ok(had_previous)
+}
+
+/// What `modron upgrade` does with the latest release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpgradePlan {
+    /// A newer release exists: install it.
+    Upgrade,
+    /// The latest release is the running version but the app is missing:
+    /// install the same release again.
+    Repair,
+    /// Nothing to do (same version with the app present, or the latest
+    /// release is older: downgrades are refused).
+    UpToDate,
+}
+
+/// Decide what to do with release `latest` when `current` is running and
+/// the app binary was (`app_found`) or was not found.
+pub fn plan_upgrade(latest: &str, current: &str, app_found: bool) -> UpgradePlan {
+    if is_newer(latest, current) {
+        UpgradePlan::Upgrade
+    } else if !app_found
+        && parse_version(latest).is_some()
+        && parse_version(latest) == parse_version(current)
+    {
+        UpgradePlan::Repair
+    } else {
+        UpgradePlan::UpToDate
+    }
+}
+
+/// True when `modron app` would find the app binary (same lookup).
+fn app_is_found() -> bool {
+    let env_app = std::env::var_os("MODRON_APP_BIN");
+    let current = std::env::current_exe().ok();
+    let path_var = std::env::var_os("PATH");
+    crate::app::find_app(
+        env_app.as_deref(),
+        current.as_deref(),
+        path_var.as_deref(),
+        &|p: &Path| p.is_file(),
+    )
+    .is_ok()
 }
 
 /// `modron upgrade` (Phase 6e).
@@ -432,13 +513,20 @@ pub(crate) async fn run_upgrade() -> anyhow::Result<()> {
     let current = env!("CARGO_PKG_VERSION");
     println!("modron {current} — checking {REPO} for the latest release…");
     let release = latest_release().await?;
-    // Downgrades and re-installs of the same version are refused here; there
-    // is deliberately no flag to override this.
-    if !is_newer(&release.tag, current) {
-        println!("already up to date ({current} ≥ {})", release.tag);
-        return Ok(());
+    // Downgrades are refused here, and so is a re-install of the same version
+    // unless the app is missing; there is deliberately no flag to override
+    // this.
+    match plan_upgrade(&release.tag, current, app_is_found()) {
+        UpgradePlan::UpToDate => {
+            println!("already up to date ({current} ≥ {})", release.tag);
+            return Ok(());
+        }
+        UpgradePlan::Repair => println!(
+            "modron {current} is installed but {APP_BIN} is missing - reinstalling {}…",
+            release.tag
+        ),
+        UpgradePlan::Upgrade => println!("upgrading {current} → {}…", release.tag),
     }
-    println!("upgrading {current} → {}…", release.tag);
     let installed = perform_upgrade(&release).await?;
     let _ = cache_check(None); // stale notice cleared by the next startup check
     println!(
@@ -476,48 +564,127 @@ mod tests {
         assert!(is_newer("0.1.1", "0.1.0"));
     }
 
-    #[test]
-    fn swap_in_keeps_a_backup_and_installs_the_new_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let staged = dir.path().join("staging");
-        std::fs::create_dir_all(&staged).unwrap();
-        let new_file = staged.join(APP_BIN);
-        std::fs::write(&new_file, b"new app").unwrap();
-        std::fs::write(dir.path().join(APP_BIN), b"old app").unwrap();
+    /// A dir with a `staging` subdir holding each `(name, contents)` file.
+    fn staged(dir: &Path, files: &[(&str, &str)]) -> Vec<(String, PathBuf)> {
+        let staging = dir.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        files
+            .iter()
+            .map(|(name, body)| {
+                let path = staging.join(name);
+                std::fs::write(&path, body).unwrap();
+                (name.to_string(), path)
+            })
+            .collect()
+    }
 
-        swap_in(dir.path(), APP_BIN, &new_file).unwrap();
+    #[test]
+    fn swap_all_keeps_backups_and_installs_every_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(APP_BIN), b"old app").unwrap();
+        std::fs::write(dir.path().join("modron"), b"old modron").unwrap();
+        let files = staged(
+            dir.path(),
+            &[(APP_BIN, "new app"), ("modron", "new modron")],
+        );
+
+        swap_all(dir.path(), &files).unwrap();
 
         assert_eq!(std::fs::read(dir.path().join(APP_BIN)).unwrap(), b"new app");
+        assert_eq!(
+            std::fs::read(dir.path().join("modron")).unwrap(),
+            b"new modron"
+        );
         assert_eq!(
             std::fs::read(dir.path().join(format!("{APP_BIN}.bak"))).unwrap(),
             b"old app"
         );
-        assert!(!new_file.exists());
+        assert_eq!(
+            std::fs::read(dir.path().join("modron.bak")).unwrap(),
+            b"old modron"
+        );
+        assert!(files.iter().all(|(_, path)| !path.exists()));
     }
 
     #[test]
-    fn swap_in_installs_a_new_file_when_none_is_installed_yet() {
+    fn swap_all_installs_a_file_that_was_not_installed_yet() {
         let dir = tempfile::tempdir().unwrap();
-        let staged = dir.path().join("staging");
-        std::fs::create_dir_all(&staged).unwrap();
-        let new_file = staged.join(APP_BIN);
-        std::fs::write(&new_file, b"new app").unwrap();
+        std::fs::write(dir.path().join("modron"), b"old modron").unwrap();
+        let files = staged(
+            dir.path(),
+            &[(APP_BIN, "new app"), ("modron", "new modron")],
+        );
 
-        swap_in(dir.path(), APP_BIN, &new_file).unwrap();
+        swap_all(dir.path(), &files).unwrap();
 
         assert_eq!(std::fs::read(dir.path().join(APP_BIN)).unwrap(), b"new app");
         assert!(!dir.path().join(format!("{APP_BIN}.bak")).exists());
     }
 
     #[test]
-    fn swap_in_restores_the_backup_when_the_install_fails() {
+    fn swap_all_rolls_back_earlier_files_when_a_later_one_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("modron"), b"old modron").unwrap();
+        let mut files = staged(dir.path(), &[(APP_BIN, "new app")]);
+        // The staged modron does not exist, so its install step fails after
+        // the app was already swapped in.
+        files.push((
+            "modron".to_string(),
+            dir.path().join("staging").join("modron"),
+        ));
+
+        let err = swap_all(dir.path(), &files).unwrap_err().to_string();
+
+        assert!(err.contains("cannot install the new modron"), "{err}");
+        assert_eq!(
+            std::fs::read(dir.path().join("modron")).unwrap(),
+            b"old modron"
+        );
+        assert!(
+            !dir.path().join(APP_BIN).exists(),
+            "the newly installed app is removed again"
+        );
+    }
+
+    #[test]
+    fn swap_all_restores_a_replaced_file_when_a_later_one_fails() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(APP_BIN), b"old app").unwrap();
-        // The staged file does not exist, so the install step fails.
-        let missing = dir.path().join("staging").join(APP_BIN);
+        std::fs::write(dir.path().join("modron"), b"old modron").unwrap();
+        let mut files = staged(dir.path(), &[(APP_BIN, "new app")]);
+        files.push((
+            "modron".to_string(),
+            dir.path().join("staging").join("modron"),
+        ));
 
-        assert!(swap_in(dir.path(), APP_BIN, &missing).is_err());
+        assert!(swap_all(dir.path(), &files).is_err());
         assert_eq!(std::fs::read(dir.path().join(APP_BIN)).unwrap(), b"old app");
+        assert_eq!(
+            std::fs::read(dir.path().join("modron")).unwrap(),
+            b"old modron"
+        );
+    }
+
+    #[test]
+    fn plan_upgrades_to_newer_releases_only() {
+        assert_eq!(plan_upgrade("v0.1.4", "0.1.3", true), UpgradePlan::Upgrade);
+        assert_eq!(plan_upgrade("v0.1.4", "0.1.3", false), UpgradePlan::Upgrade);
+        assert_eq!(plan_upgrade("v0.1.3", "0.1.3", true), UpgradePlan::UpToDate);
+        // A downgrade is refused even when the app is missing.
+        assert_eq!(
+            plan_upgrade("v0.1.2", "0.1.3", false),
+            UpgradePlan::UpToDate
+        );
+        assert_eq!(
+            plan_upgrade("garbage", "0.1.3", false),
+            UpgradePlan::UpToDate
+        );
+    }
+
+    #[test]
+    fn plan_repairs_the_same_version_when_the_app_is_missing() {
+        assert_eq!(plan_upgrade("v0.1.3", "0.1.3", false), UpgradePlan::Repair);
+        assert_eq!(plan_upgrade("0.1.3", "0.1.3", false), UpgradePlan::Repair);
     }
 
     const ARCHIVE: &str = "modron-x86_64-unknown-linux-gnu.tar.gz";
@@ -593,22 +760,34 @@ mod tests {
     }
 
     /// Build `root/<name>` as a gzipped tar holding an executable `modron`
-    /// that prints `version_text`.
+    /// that prints `version_text`, and the app binary.
     #[cfg(unix)]
     fn fake_archive(root: &Path, name: &str, version_text: &str) -> PathBuf {
+        archive_of(root, name, version_text, true)
+    }
+
+    /// As `fake_archive`, with or without the app binary.
+    #[cfg(unix)]
+    fn archive_of(root: &Path, name: &str, version_text: &str, with_app: bool) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let src = root.join(format!("src-{name}"));
         std::fs::create_dir_all(&src).unwrap();
-        let bin = src.join("modron");
-        std::fs::write(&bin, format!("#!/bin/sh\necho \"{version_text}\"\n")).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut entries = vec![("modron", version_text.to_string())];
+        if with_app {
+            entries.push((APP_BIN, format!("{APP_BIN} 9.9.9")));
+        }
+        for (file, text) in &entries {
+            let bin = src.join(file);
+            std::fs::write(&bin, format!("#!/bin/sh\necho \"{text}\"\n")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let archive = root.join(name);
         let status = std::process::Command::new("tar")
             .arg("-czf")
             .arg(&archive)
             .arg("-C")
             .arg(&src)
-            .arg("modron")
+            .args(entries.iter().map(|(file, _)| *file))
             .status()
             .unwrap();
         assert!(status.success());
@@ -631,37 +810,12 @@ mod tests {
         format!("{digest}  {name}\n")
     }
 
-    /// Build `root/<name>` as a gzipped tar holding `modron` and the app
-    /// binary, both as small shell scripts.
-    #[cfg(unix)]
-    fn archive_with_app(root: &Path, name: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let src = root.join(format!("src-{name}"));
-        std::fs::create_dir_all(&src).unwrap();
-        for file in ["modron", APP_BIN] {
-            let path = src.join(file);
-            std::fs::write(&path, format!("#!/bin/sh\necho \"{file} 9.9.9\"\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let archive = root.join(name);
-        let status = std::process::Command::new("tar")
-            .arg("-czf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&src)
-            .args(["modron", APP_BIN])
-            .status()
-            .unwrap();
-        assert!(status.success());
-        archive
-    }
-
     #[cfg(unix)]
     #[test]
     fn archive_with_the_app_installs_the_app_even_when_none_was_installed() {
         let root = tempfile::tempdir().unwrap();
         let (current, staging) = installed_dir(root.path());
-        let archive = archive_with_app(root.path(), "download.tar.gz");
+        let archive = fake_archive(root.path(), "download.tar.gz", "modron 9.9.9");
         let sums = sums_line(&archive, ARCHIVE);
 
         install_verified(&current, &staging, &archive, ARCHIVE, &sums).unwrap();
@@ -680,7 +834,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (current, staging) = installed_dir(root.path());
         std::fs::write(current.join(APP_BIN), b"old app").unwrap();
-        let archive = archive_with_app(root.path(), "download.tar.gz");
+        let archive = fake_archive(root.path(), "download.tar.gz", "modron 9.9.9");
         let sums = sums_line(&archive, ARCHIVE);
 
         install_verified(&current, &staging, &archive, ARCHIVE, &sums).unwrap();
@@ -795,6 +949,51 @@ mod tests {
         assert!(std::fs::read_to_string(current.join("modron"))
             .unwrap()
             .contains("modron 9.9.9"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_without_the_app_is_refused_and_nothing_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let (current, staging) = installed_dir(root.path());
+        let archive = archive_of(root.path(), "download.tar.gz", "modron 9.9.9", false);
+        let sums = sums_line(&archive, ARCHIVE);
+
+        let err = install_verified(&current, &staging, &archive, ARCHIVE, &sums)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains(APP_BIN), "{err}");
+        assert!(err.contains("nothing was changed"), "{err}");
+        assert_eq!(
+            std::fs::read(current.join("modron")).unwrap(),
+            b"old modron"
+        );
+        assert!(!current.join("modron.bak").exists());
+        assert!(!current.join(APP_BIN).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_modron_that_fails_to_run_leaves_everything_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let (current, staging) = installed_dir(root.path());
+        std::fs::write(current.join(APP_BIN), b"old app").unwrap();
+        // `exit 1` makes the new modron fail its --version check.
+        let archive = fake_archive(root.path(), "download.tar.gz", "x\"; exit 1; \"");
+        let sums = sums_line(&archive, ARCHIVE);
+
+        let err = install_verified(&current, &staging, &archive, ARCHIVE, &sums)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("failed --version"), "{err}");
+        assert_eq!(
+            std::fs::read(current.join("modron")).unwrap(),
+            b"old modron"
+        );
+        assert_eq!(std::fs::read(current.join(APP_BIN)).unwrap(), b"old app");
+        assert!(!current.join(format!("{APP_BIN}.bak")).exists());
     }
 
     #[test]

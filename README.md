@@ -141,10 +141,12 @@ inlined as documents. PDF extraction uses `pdftotext` (`brew install poppler`).
 modron upgrade
 ```
 
-Checks the latest GitHub release, downloads the platform archive and replaces
-the binary. The previous binary is kept as `modron.bak`. When `modron-app-tui` is
-installed next to `modron` and the archive carries it, it is replaced the same way
-(kept as `modron-app-tui.bak`); older archives do not carry it and leave it alone.
+Checks the latest GitHub release, downloads the platform archive and installs
+both binaries it ships, `modron` and `modron-app-tui`, next to the running `modron`.
+Previous files are kept as `modron.bak` and `modron-app-tui.bak`. Both binaries must
+be in the archive and the new `modron` must run before anything is replaced, and a
+failed rename puts back whatever was already swapped, so an upgrade never leaves
+`modron` without its app.
 The archive is checked against the release's `SHA256SUMS` (SHA-256) before anything
 is extracted or replaced; a missing manifest, a missing entry, a malformed manifest or
 a digest mismatch aborts the upgrade and leaves the installed binaries untouched.
@@ -152,6 +154,18 @@ This catches a corrupted or truncated download and an archive replaced without t
 manifest changing. It does NOT protect against an attacker who can replace both the
 archive and `SHA256SUMS` in the release; that needs signed releases, which this project
 does not have yet. Downgrades are refused, and redirects are followed only to https.
+When the latest release is the version already running but `modron-app-tui` cannot
+be found, `modron upgrade` installs that release again to repair the install.
+
+Upgrading from 0.1.2 or older replaced only `modron` and left `modron-app-tui` out,
+because that version's upgrade code did not know about the app. To repair such an
+install by hand, extract the app from the release archive next to `modron`:
+
+```sh
+# macOS (Apple silicon); use modron-x86_64-unknown-linux-gnu.tar.gz on Linux
+curl -fsSL https://github.com/jbeck018/modron/releases/latest/download/modron-aarch64-apple-darwin.tar.gz \
+  | tar -xz -C ~/.local/bin modron-app-tui
+```
 `modron chat` shows
 an upgrade notice when a newer release exists. The check runs at most once per
 24h and is cached in `~/.modron/update-check.json`.

@@ -21,7 +21,7 @@ pub const APP_BIN: &str = "modron-app-tui";
 pub const EXIT_NOT_FOUND: i32 = 2;
 
 /// The app's file name on this platform.
-fn app_file_name() -> String {
+pub(crate) fn app_file_name() -> String {
     format!("{APP_BIN}{}", std::env::consts::EXE_SUFFIX)
 }
 
@@ -73,7 +73,9 @@ pub fn find_app(
          \x20 1. MODRON_APP_BIN (not set)\n\
          \x20 2. next to this modron: {beside_text}\n\
          \x20 3. PATH (not found)\n\
-         Get it from the release archive (it is packaged next to modron), or build it:\n\
+         Run `modron upgrade`: it installs {APP_BIN} next to modron, and reinstalls the\n\
+         current release when only the app is missing. Or get it from the release\n\
+         archive (it is packaged next to modron), or build it:\n\
          \x20 cd app && cargo build --release --bin {APP_BIN}\n\
          then put it next to modron or set MODRON_APP_BIN to its path."
     ))
@@ -430,6 +432,7 @@ mod tests {
             err.contains("cargo build --release --bin modron-app-tui"),
             "{err}"
         );
+        assert!(err.contains("Run `modron upgrade`"), "{err}");
     }
 
     #[test]
