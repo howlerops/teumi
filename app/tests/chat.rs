@@ -280,6 +280,27 @@ fn approval_options_are_spaced_apart() {
 }
 
 #[test]
+fn an_edit_approval_shows_the_change_itself() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    pending(&mut snapshot);
+    if let Some(p) = snapshot.pending_approval.as_mut() {
+        p.arguments = serde_json::json!({
+            "path": "crates/modron-router/src/lib.rs",
+            "old_string": "let tier = Tier::Cheap;",
+            "new_string": "let tier = Tier::Strong;",
+        });
+    }
+    h.push(&snapshot);
+    h.wait_for("diff rows", |s| s.contains("+ let tier = Tier::Strong;"));
+    let screen = h.screen();
+    assert!(screen.contains("- let tier = Tier::Cheap;"), "{screen}");
+    let removed = screen.find("- let tier").unwrap();
+    let options = screen.find("allow once").expect("options");
+    assert!(removed < options, "the diff should sit above the options\n{screen}");
+}
+
+#[test]
 fn pending_approval_shows_all_three_labels() {
     let mut h = Harness::new();
     let mut snapshot = fixture();

@@ -958,6 +958,48 @@ pub struct RenderedRow {
     pub lines: Vec<String>,
 }
 
+/// The change an approval would make, as diff rows for the approval prompt:
+/// `- ` for removed text and `+ ` for added text (edit, edit_lines, write),
+/// at most `max` rows, the last one saying how many more there are. Other
+/// tools have no preview (their one-line summary already says it).
+pub fn approval_preview(tool: &str, args: &serde_json::Value, max: usize) -> Vec<String> {
+    let field = |name: &str| args.get(name).and_then(|v| v.as_str()).unwrap_or("");
+    let mark = |prefix: &'static str, text: &str| -> Vec<String> {
+        text.lines()
+            .map(|l| format!("{prefix}{}", l.replace('\t', "    ")))
+            .collect()
+    };
+    let mut rows = match tool {
+        "edit" => {
+            let mut rows = mark("- ", field("old_string"));
+            rows.extend(mark("+ ", field("new_string")));
+            rows
+        }
+        "edit_lines" => {
+            let start = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(0);
+            let end = args
+                .get("end_line")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(start);
+            let mut rows = vec![if start == end {
+                format!("- line {start}")
+            } else {
+                format!("- lines {start}-{end}")
+            }];
+            rows.extend(mark("+ ", field("new_text")));
+            rows
+        }
+        "write" => mark("+ ", field("content")),
+        _ => Vec::new(),
+    };
+    if max > 0 && rows.len() > max {
+        let more = rows.len() - (max - 1);
+        rows.truncate(max - 1);
+        rows.push(format!("\u{2026} {more} more lines"));
+    }
+    rows
+}
+
 /// The router's reason in plain words, for the model row. The stored reason
 /// stays machine-readable (scores, thresholds and tier names are routing
 /// training data); the transcript shows why in a few words. A reason this
@@ -2380,6 +2422,27 @@ mod tests {
             },
         });
         assert_eq!(rows, vec!["100 tok · cache 33%"]);
+    }
+
+    #[test]
+    fn approval_previews_show_removed_and_added_lines() {
+        let edit = serde_json::json!({"path": "a.rs", "old_string": "let a = 1;", "new_string": "let a = 2;\nlet b = 3;"});
+        assert_eq!(
+            approval_preview("edit", &edit, 6),
+            vec!["- let a = 1;", "+ let a = 2;", "+ let b = 3;"]
+        );
+        let lines =
+            serde_json::json!({"path": "a.rs", "start_line": 3, "end_line": 4, "new_text": "x"});
+        assert_eq!(
+            approval_preview("edit_lines", &lines, 6),
+            vec!["- lines 3-4", "+ x"]
+        );
+        let long = serde_json::json!({"path": "a.rs", "content": "1\n2\n3\n4\n5"});
+        assert_eq!(
+            approval_preview("write", &long, 3),
+            vec!["+ 1", "+ 2", "\u{2026} 3 more lines"]
+        );
+        assert!(approval_preview("bash", &serde_json::json!({"command": "ls"}), 6).is_empty());
     }
 
     #[test]

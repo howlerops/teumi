@@ -399,6 +399,8 @@ const SWARM_SLOTS: usize = 4;
 /// Visible slots for the command suggestions (table rows, then local rows).
 const SLASH_SLOTS: usize = 16;
 const NOTE_SLOTS: usize = 2;
+/// Diff rows an approval prompt shows (the last says how many more).
+const PREVIEW_SLOTS: usize = 6;
 /// Rows of the tool detail panel shown at once (its title is one more row).
 const TOOL_PANEL_SLOTS: usize = 12;
 /// The panel's height in logical pixels: its title and rows, at the row size.
@@ -1184,6 +1186,9 @@ pub struct Approval {
     pub tool: String,
     pub args_summary: String,
     pub labels: Vec<String>,
+    /// The change itself as diff rows (`- ` / `+ `), for file-changing
+    /// tools; empty otherwise. The terminal shows up to [`PREVIEW_SLOTS`].
+    pub preview: Vec<String>,
 }
 
 /// The proposed plan as the screen shows it: its checkbox lines and the
@@ -1290,6 +1295,11 @@ impl Model {
                 tool: p.tool.clone(),
                 args_summary: p.args_summary.clone(),
                 labels: p.options.iter().map(|o| o.label.clone()).collect(),
+                preview: modron_mobile_core::view::approval_preview(
+                    &p.tool,
+                    &p.arguments,
+                    PREVIEW_SLOTS,
+                ),
             }),
             queued: s.queued.clone(),
             pending_steers: s.pending_steers.clone(),
@@ -2642,6 +2652,7 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
         .child(text(move || {
             model.with(|m| m.approval.as_ref().map(|a| a.args_summary.clone()).unwrap_or_default())
         }))
+        .child(preview_rows(model))
         .child(if WEB_CONTROLS {
             view().flex_row().child(option(0)).child(option(1)).child(option(2))
         } else {
@@ -2655,6 +2666,39 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
                 .child(text(APPROVAL_OPTION_GAP))
                 .child(option(2))
         })
+}
+
+/// The approval's diff rows, one line each (clipped, never wrapped, so the
+/// strip keeps its height): removed text destructive, added text success,
+/// the "more lines" row dim.
+fn preview_rows(model: Signal<Model>) -> impl IntoElement {
+    let row = |m: &Model, i: usize| {
+        m.approval.as_ref().and_then(|a| a.preview.get(i).cloned()).unwrap_or_default()
+    };
+    let mut column = view().flex_col();
+    for i in 0..PREVIEW_SLOTS {
+        column = column.child(when(
+            move || model.with(|m| m.approval.as_ref().is_some_and(|a| a.preview.len() > i)),
+            move || {
+                text(move || model.with(|m| row(m, i)))
+                    .number_of_lines(1u32)
+                    .text_overflow(nsh_core::EllipsizeMode::Clip)
+                    .text_color(move || token_ink(preview_token(&model.with(|m| row(m, i)))))
+            },
+        ));
+    }
+    column
+}
+
+/// A diff row's colour token, by its mark.
+fn preview_token(line: &str) -> &'static str {
+    if line.starts_with("- ") {
+        "destructive"
+    } else if line.starts_with("+ ") {
+        "success"
+    } else {
+        style_token(Style::Meta)
+    }
 }
 
 /// The space between the terminal approval strip's options.
