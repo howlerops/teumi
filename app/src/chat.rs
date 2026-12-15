@@ -2389,8 +2389,31 @@ fn tool_rows(m: &Model) -> Vec<String> {
     m.tool_rows[start..].to_vec()
 }
 
+/// The mark that opens the terminal's error row, as on a failed tool row.
+pub const ERROR_MARK: &str = "\u{2717} ";
+
+/// The note rows: the core's last note, then its last error. The error row
+/// carries [`ERROR_MARK`] so it reads as an error, not as one more note.
 fn note_rows(m: &Model) -> Vec<String> {
-    m.notes.clone()
+    m.notes
+        .iter()
+        .map(|n| {
+            if m.error.as_deref() == Some(n.as_str()) {
+                format!("{ERROR_MARK}{n}")
+            } else {
+                n.clone()
+            }
+        })
+        .collect()
+}
+
+/// A note row's colour: an error row is destructive, other notes are dim.
+fn note_token(line: &str) -> &'static str {
+    if line.starts_with(ERROR_MARK) {
+        "destructive"
+    } else {
+        style_token(Style::Meta)
+    }
 }
 
 /// The live tool strip: the turn summary line, then the latest tool rows.
@@ -2887,7 +2910,7 @@ pub fn screen(
         }))
         .child(swarm_slots(model, nav, actions.clone()))
         .child(row_slots(model, ATTACH_SLOTS, attachment_rows, dim_token, true))
-        .child(row_slots(model, NOTE_SLOTS, note_rows, dim_token, true))
+        .child(row_slots(model, NOTE_SLOTS, note_rows, note_token, true))
         .child(row_slots(model, STEER_SLOTS, steer_rows, dim_token, true))
         .child(when(
             move || model.with(|m| !m.reasoning.is_empty()),

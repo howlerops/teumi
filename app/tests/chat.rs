@@ -251,6 +251,22 @@ fn status_sits_under_a_framed_composer() {
 }
 
 #[test]
+fn the_last_error_is_marked_and_the_last_note_is_not() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    snapshot.last_note = Some("resumed session".into());
+    snapshot.last_error = Some("provider `anthropic` error: connection error".into());
+    h.push(&snapshot);
+    h.wait_for("error row", |s| s.contains("provider `anthropic` error"));
+    let screen = h.screen();
+    assert!(
+        screen.contains("\u{2717} provider `anthropic` error: connection error"),
+        "error row has no mark\n{screen}"
+    );
+    assert!(!screen.contains("\u{2717} resumed session"), "note marked as an error\n{screen}");
+}
+
+#[test]
 fn approval_options_are_spaced_apart() {
     let mut h = Harness::new();
     let mut snapshot = fixture();
