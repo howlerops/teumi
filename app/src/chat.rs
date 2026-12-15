@@ -1291,8 +1291,10 @@ impl Model {
                 } else {
                     transcript_lines(&welcome)
                 }
-            } else {
+            } else if WEB_CONTROLS {
                 transcript_lines(&s.history)
+            } else {
+                terminal_turns(transcript_lines(&s.history), &s.history)
             },
             streaming: s.streaming_text.clone(),
             approval: s.pending_approval.as_ref().map(|p| Approval {
@@ -1384,6 +1386,44 @@ pub fn transcript_lines(history: &[RenderedRow]) -> Vec<Line> {
             })
         })
         .collect()
+}
+
+/// The terminal's mark before assistant text (Claude Code's `●`).
+pub const ASSISTANT_MARK: &str = "\u{25cf} ";
+
+/// Terminal presentation of turns: assistant text opens with
+/// [`ASSISTANT_MARK`] (its later lines indented to match), and a blank line
+/// comes before every task row after the first, so each exchange stands
+/// apart. `lines` is `transcript_lines(history)`; the web draws its own
+/// cards and prose instead.
+pub fn terminal_turns(lines: Vec<Line>, history: &[RenderedRow]) -> Vec<Line> {
+    let mut out = Vec::with_capacity(lines.len() + history.len());
+    let mut source = lines.into_iter();
+    for row in history {
+        let task = matches!(row.entry, TranscriptEntry::Task { .. });
+        let assistant = matches!(row.entry, TranscriptEntry::Assistant { .. });
+        if task && !out.is_empty() {
+            out.push(Line { style: Style::Plain, text: " ".into() });
+        }
+        for (index, mut line) in source.by_ref().take(row.lines.len()).enumerate() {
+            if assistant {
+                line.text = if index == 0 {
+                    assistant_marked(&line.text)
+                } else {
+                    format!("  {}", line.text.replace('\n', "\n  "))
+                };
+            }
+            out.push(line);
+        }
+    }
+    out
+}
+
+/// Assistant text as the terminal shows it: [`ASSISTANT_MARK`] first, later
+/// lines indented under the text (the live stream uses it too, so the text
+/// does not shift when the turn commits).
+pub fn assistant_marked(text: &str) -> String {
+    format!("{ASSISTANT_MARK}{}", text.replace('\n', "\n  "))
 }
 
 /// How long a note stays in the status area: the old terminal's toast
@@ -3006,7 +3046,7 @@ pub fn screen(
         .child(when(
             move || model.with(|m| !m.streaming.is_empty()),
             move || {
-                text(move || model.with(|m| m.streaming.clone()))
+                text(move || model.with(|m| assistant_marked(&m.streaming)))
                     .text_color(move || token_ink("foreground"))
             },
         ))

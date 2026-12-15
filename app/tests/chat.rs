@@ -211,6 +211,40 @@ fn transcript_rows_render_in_order() {
 }
 
 #[test]
+fn assistant_text_is_marked_and_turns_stand_apart() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    snapshot.running = false;
+    snapshot.running_label = "idle".into();
+    snapshot.history.push(row(TranscriptEntry::Task { text: "now the tests".into() }));
+    snapshot
+        .history
+        .push(row(TranscriptEntry::Assistant { text: "Running them.\nAll pass.".into() }));
+    h.push(&snapshot);
+    h.wait_for("second turn", |s| s.contains("All pass."));
+    let screen = h.screen();
+    let lines: Vec<&str> = screen.lines().collect();
+    let at = |needle: &str| {
+        lines
+            .iter()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("no {needle:?}\n{screen}"))
+    };
+    assert!(
+        lines[at("Looking at the router now.")].contains("\u{25cf} Looking"),
+        "no mark\n{screen}"
+    );
+    assert!(lines[at("All pass.")].starts_with("  All pass."), "not indented\n{screen}");
+    let second = at("now the tests");
+    assert!(lines[second - 1].trim().is_empty(), "no blank line before the turn\n{screen}");
+    let first = at("fix the router crate");
+    assert!(
+        first == 0 || !lines[first - 1].trim().is_empty(),
+        "blank line before the first turn\n{screen}"
+    );
+}
+
+#[test]
 fn status_strings_render_verbatim() {
     let mut h = Harness::new();
     h.push(&fixture());
