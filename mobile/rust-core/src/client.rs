@@ -1550,7 +1550,10 @@ fn implies_run(payload: &Payload) -> bool {
     match payload {
         Payload::Event { event } => matches!(event, SessionEvent::Task { .. }),
         Payload::Delta { delta } => {
-            matches!(delta, WireDelta::Text { .. } | WireDelta::Reasoning { .. })
+            matches!(
+                delta,
+                WireDelta::Text { .. } | WireDelta::Reasoning { .. } | WireDelta::Retrying { .. }
+            )
         }
         Payload::Tool { activity } => matches!(
             activity,
@@ -1599,6 +1602,13 @@ fn fold_frame(shared: &Shared, frame: Frame) {
     if implies_run(&frame.payload) {
         vm.running = true;
     }
+    // A retry notice lasts until the turn shows any other sign of life.
+    if matches!(
+        frame.payload,
+        Payload::Delta { .. } | Payload::Tool { .. } | Payload::Event { .. }
+    ) {
+        vm.retry = None;
+    }
 
     match frame.payload {
         Payload::Welcome {
@@ -1631,6 +1641,9 @@ fn fold_frame(shared: &Shared, frame: Frame) {
                 if vm.show_reasoning {
                     vm.streaming_reasoning.push_str(&text);
                 }
+            }
+            WireDelta::Retrying { retry, wait_ms } => {
+                vm.retry = Some(crate::view::RetryNotice { retry, wait_ms });
             }
             WireDelta::Done => {}
         },
@@ -2473,6 +2486,50 @@ mod tests {
         assert_eq!(client.state().streaming_reasoning, "");
         fold_frame(&client.shared, delta("gone", 4));
         assert_eq!(client.state().streaming_reasoning, "");
+    }
+
+    #[test]
+    fn a_retry_shows_in_place_of_running_until_the_turn_resumes() {
+        let session = Uuid::new_v4();
+        let client = RemoteClient {
+            shared: Arc::new(Shared::new(ConnectOptions::default())),
+        };
+        let frame =
+            |seq: u64, delta: WireDelta| Frame::event(Some(session), seq, Payload::Delta { delta });
+        fold_frame(
+            &client.shared,
+            frame(
+                1,
+                WireDelta::Retrying {
+                    retry: 1,
+                    wait_ms: 500,
+                },
+            ),
+        );
+        let state = client.state();
+        assert!(state.running, "a retry means the run is live");
+        assert_eq!(state.running_label, "retrying (1), waiting 1s");
+        fold_frame(
+            &client.shared,
+            frame(
+                2,
+                WireDelta::Retrying {
+                    retry: 2,
+                    wait_ms: 2_000,
+                },
+            ),
+        );
+        assert_eq!(client.state().running_label, "retrying (2), waiting 2s");
+        fold_frame(
+            &client.shared,
+            frame(
+                3,
+                WireDelta::Text {
+                    text: "hello".into(),
+                },
+            ),
+        );
+        assert_eq!(client.state().running_label, "running");
     }
 
     #[test]

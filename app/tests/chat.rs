@@ -234,6 +234,15 @@ fn header_parts_are_separated_not_run_together() {
 }
 
 #[test]
+fn a_provider_retry_shows_in_the_header() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    snapshot.running_label = "retrying (2), waiting 2s".into();
+    h.push(&snapshot);
+    h.wait_for("retry", |s| s.contains("retrying (2), waiting 2s"));
+}
+
+#[test]
 fn status_sits_under_a_framed_composer() {
     let mut h = Harness::new();
     h.push(&fixture());
@@ -277,6 +286,27 @@ fn approval_options_are_spaced_apart() {
     let screen = h.screen();
     assert!(!screen.contains("oncea "), "approval options ran together\n{screen}");
     assert!(screen.contains("allow once   a allow all   n deny"), "{screen}");
+}
+
+#[test]
+fn an_edit_approval_shows_the_change_itself() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    pending(&mut snapshot);
+    if let Some(p) = snapshot.pending_approval.as_mut() {
+        p.arguments = serde_json::json!({
+            "path": "crates/modron-router/src/lib.rs",
+            "old_string": "let tier = Tier::Cheap;",
+            "new_string": "let tier = Tier::Strong;",
+        });
+    }
+    h.push(&snapshot);
+    h.wait_for("diff rows", |s| s.contains("+ let tier = Tier::Strong;"));
+    let screen = h.screen();
+    assert!(screen.contains("- let tier = Tier::Cheap;"), "{screen}");
+    let removed = screen.find("- let tier").unwrap();
+    let options = screen.find("allow once").expect("options");
+    assert!(removed < options, "the diff should sit above the options\n{screen}");
 }
 
 #[test]

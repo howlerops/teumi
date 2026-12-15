@@ -316,6 +316,13 @@ impl ModelProvider for RetryingProvider {
                         error = %err,
                         "provider failed before any output — replaying"
                     );
+                    // Straight to the caller, not through the forwarder:
+                    // the notice is not model output, so the next attempt
+                    // still counts as having emitted nothing.
+                    let _ = tx.send(modron_core::StreamDelta::Retrying {
+                        retry: attempt,
+                        wait_ms: wait.as_millis() as u64,
+                    });
                     (self.delay)(wait).await;
                     continue;
                 }
@@ -410,12 +417,20 @@ mod tests {
         assert_eq!(response.text, "replayed");
         assert_eq!(calls.load(Ordering::SeqCst), 2, "exactly one replay");
         let mut texts = Vec::new();
+        let mut retries = Vec::new();
         while let Ok(delta) = rx.try_recv() {
-            if let StreamDelta::Text(t) = delta {
-                texts.push(t);
+            match delta {
+                StreamDelta::Text(t) => texts.push(t),
+                StreamDelta::Retrying { retry, wait_ms } => {
+                    assert!(texts.is_empty(), "the notice comes before the replay");
+                    assert!(wait_ms > 0, "the notice carries the backoff");
+                    retries.push(retry);
+                }
+                _ => {}
             }
         }
         assert_eq!(texts, vec!["replayed"], "no duplicated content");
+        assert_eq!(retries, vec![1], "one retry notice, counted from 1");
     }
 
     #[tokio::test]

@@ -1740,7 +1740,8 @@ fn tty_approver() -> Option<Arc<modron_core::Approver>> {
 }
 
 /// Chat-mode delta sink (Phase-1c I1 consumer): text prints live; `Done`
-/// ends the line; reasoning stays out of v1 output.
+/// ends the line; reasoning stays out of v1 output; a provider retry is a
+/// stderr note.
 fn stdout_delta_sink() -> Arc<modron_core::DeltaSink> {
     Arc::new(move |delta: StreamDelta| match delta {
         StreamDelta::Text(text) => {
@@ -1749,6 +1750,13 @@ fn stdout_delta_sink() -> Arc<modron_core::DeltaSink> {
         }
         StreamDelta::Reasoning(_) => {}
         StreamDelta::ToolCallReady(_) => {}
+        // Stderr, so piped output stays the model's text alone.
+        StreamDelta::Retrying { retry, wait_ms } => {
+            eprintln!(
+                "modron: retrying ({retry}), waiting {}s",
+                wait_ms.div_ceil(1000).max(1)
+            );
+        }
         StreamDelta::Done => println!(),
     })
 }

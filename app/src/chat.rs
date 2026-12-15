@@ -397,8 +397,13 @@ const PLAN_LINE_SLOTS: usize = 12;
 pub(crate) const TOOL_SLOTS: usize = 6;
 const SWARM_SLOTS: usize = 4;
 /// Visible slots for the command suggestions (table rows, then local rows).
-const SLASH_SLOTS: usize = 16;
+const SLASH_SLOTS: usize = 8;
+/// The widest command column the terminal list pads to; longer usages
+/// push their description along rather than widening every row.
+const SLASH_USAGE_W: usize = 24;
 const NOTE_SLOTS: usize = 2;
+/// Diff rows an approval prompt shows (the last says how many more).
+const PREVIEW_SLOTS: usize = 6;
 /// Rows of the tool detail panel shown at once (its title is one more row).
 const TOOL_PANEL_SLOTS: usize = 12;
 /// The panel's height in logical pixels: its title and rows, at the row size.
@@ -1184,6 +1189,9 @@ pub struct Approval {
     pub tool: String,
     pub args_summary: String,
     pub labels: Vec<String>,
+    /// The change itself as diff rows (`- ` / `+ `), for file-changing
+    /// tools; empty otherwise. The terminal shows up to [`PREVIEW_SLOTS`].
+    pub preview: Vec<String>,
 }
 
 /// The proposed plan as the screen shows it: its checkbox lines and the
@@ -1266,9 +1274,10 @@ impl Model {
                 // A blank idle session shows the welcome banner; the first
                 // row (the task echo, a note) replaces it.
                 let welcome = vec![RenderedRow {
-                    lines: modron_mobile_core::view::welcome_lines(
+                    lines: modron_mobile_core::view::welcome_lines_in(
                         &s.model,
                         env!("CARGO_PKG_VERSION"),
+                        session_folder(s).as_deref(),
                     ),
                     entry: TranscriptEntry::Model {
                         model: s.model.clone(),
@@ -1290,6 +1299,11 @@ impl Model {
                 tool: p.tool.clone(),
                 args_summary: p.args_summary.clone(),
                 labels: p.options.iter().map(|o| o.label.clone()).collect(),
+                preview: modron_mobile_core::view::approval_preview(
+                    &p.tool,
+                    &p.arguments,
+                    PREVIEW_SLOTS,
+                ),
             }),
             queued: s.queued.clone(),
             pending_steers: s.pending_steers.clone(),
@@ -1314,6 +1328,15 @@ impl Model {
                 .unwrap_or_default(),
         }
     }
+}
+
+/// The folder the current session runs in, from its row in the session
+/// list (the server's working dir), with the home directory as `~`.
+fn session_folder(s: &ViewModelSnapshot) -> Option<String> {
+    let id = s.session_id?;
+    let dir = s.sessions.iter().find(|m| m.id == id)?.working_dir.as_deref()?;
+    let home = std::env::var("HOME").ok();
+    Some(modron_mobile_core::view::display_folder(dir, home.as_deref()))
 }
 
 /// The last `count` lines of `text` (the live reasoning tail).
@@ -2642,6 +2665,7 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
         .child(text(move || {
             model.with(|m| m.approval.as_ref().map(|a| a.args_summary.clone()).unwrap_or_default())
         }))
+        .child(preview_rows(model))
         .child(if WEB_CONTROLS {
             view().flex_row().child(option(0)).child(option(1)).child(option(2))
         } else {
@@ -2655,6 +2679,39 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
                 .child(text(APPROVAL_OPTION_GAP))
                 .child(option(2))
         })
+}
+
+/// The approval's diff rows, one line each (clipped, never wrapped, so the
+/// strip keeps its height): removed text destructive, added text success,
+/// the "more lines" row dim.
+fn preview_rows(model: Signal<Model>) -> impl IntoElement {
+    let row = |m: &Model, i: usize| {
+        m.approval.as_ref().and_then(|a| a.preview.get(i).cloned()).unwrap_or_default()
+    };
+    let mut column = view().flex_col();
+    for i in 0..PREVIEW_SLOTS {
+        column = column.child(when(
+            move || model.with(|m| m.approval.as_ref().is_some_and(|a| a.preview.len() > i)),
+            move || {
+                text(move || model.with(|m| row(m, i)))
+                    .number_of_lines(1u32)
+                    .text_overflow(nsh_core::EllipsizeMode::Clip)
+                    .text_color(move || token_ink(preview_token(&model.with(|m| row(m, i)))))
+            },
+        ));
+    }
+    column
+}
+
+/// A diff row's colour token, by its mark.
+fn preview_token(line: &str) -> &'static str {
+    if line.starts_with("- ") {
+        "destructive"
+    } else if line.starts_with("+ ") {
+        "success"
+    } else {
+        style_token(Style::Meta)
+    }
 }
 
 /// The space between the terminal approval strip's options.
@@ -3048,10 +3105,40 @@ pub(crate) fn slash_row_label(row: &str, selected: bool) -> String {
     format!("{}{row}", if selected { "> " } else { "  " })
 }
 
+/// The terminal's command rows: the usage padded to one column (the widest
+/// usage, at most [`SLASH_USAGE_W`]), two spaces, then the description.
+/// `@file` rows are shown as they are.
+pub fn slash_display_rows(items: &suggest::Items) -> Vec<String> {
+    if items.columns.is_empty() {
+        return items.rows.clone();
+    }
+    let width = items
+        .columns
+        .iter()
+        .map(|(usage, _)| usage.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(SLASH_USAGE_W);
+    items.columns.iter().map(|(usage, about)| format!("{usage:<width$}  {about}")).collect()
+}
+
+/// The footer under a list window: how many rows sit above and below it.
+pub fn slash_more_label(len: usize, start: usize, slots: usize) -> String {
+    let above = start;
+    let below = len.saturating_sub(start + slots);
+    match (above, below) {
+        (0, 0) => String::new(),
+        (0, b) => format!("\u{2193} {b} more"),
+        (a, 0) => format!("\u{2191} {a} more"),
+        (a, b) => format!("\u{2191} {a} \u{b7} \u{2193} {b} more"),
+    }
+}
+
 /// The suggestions above the composer: command suggestions (`usage - about`)
 /// or `@file` paths, the selected one marked with `> `, a window of
 /// SLASH_SLOTS rows around the selection. Esc hides them. On the web a tap
-/// completes a command.
+/// completes a command. The terminal aligns the command column, keeps each
+/// row to one line, colours the selection and counts the rows out of view.
 fn slash_list(
     draft: Signal<String>,
     nav: Signal<NavView>,
@@ -3072,6 +3159,35 @@ fn slash_list(
                     let selected = nav.with(|n| n.slash_selected) == at;
                     items().rows.get(at).map(|r| slash_row_label(r, selected)).unwrap_or_default()
                 };
+                if !WEB_CONTROLS {
+                    let shown = move || {
+                        let at = start() + i;
+                        let selected = nav.with(|n| n.slash_selected) == at;
+                        slash_display_rows(&items())
+                            .get(at)
+                            .map(|r| {
+                                if selected {
+                                    format!("{PROMPT_GLYPH}{r}")
+                                } else {
+                                    format!("  {r}")
+                                }
+                            })
+                            .unwrap_or_default()
+                    };
+                    let token = move || {
+                        if nav.with(|n| n.slash_selected) == start() + i {
+                            style_token(Style::Bold)
+                        } else {
+                            style_token(Style::Plain)
+                        }
+                    };
+                    return view().child(
+                        text(shown)
+                            .number_of_lines(1u32)
+                            .text_overflow(nsh_core::EllipsizeMode::Clip)
+                            .text_color(move || token_ink(token())),
+                    );
+                }
                 let row = view()
                     .child(text(label).text_color(move || token_ink(style_token(Style::Plain))));
                 if WEB_CONTROLS {
@@ -3086,7 +3202,13 @@ fn slash_list(
             },
         ));
     }
-    column
+    column.child(when(
+        move || !WEB_CONTROLS && !nav.with(|n| n.slash_hidden) && items().names.len() > SLASH_SLOTS,
+        move || {
+            text(move || slash_more_label(items().names.len(), start(), SLASH_SLOTS))
+                .text_color(move || token_ink(style_token(Style::Meta)))
+        },
+    ))
 }
 
 /// An empty send is dropped; every other action goes to the driver.
@@ -3554,6 +3676,31 @@ mod tests {
             Model::from_snapshot(&running).lines.is_empty(),
             "a running blank session shows nothing"
         );
+    }
+
+    #[test]
+    fn slash_rows_align_the_command_column() {
+        let items = suggest::Items {
+            file: false,
+            names: vec!["help".into(), "model".into()],
+            rows: Vec::new(),
+            columns: vec![
+                ("/help".into(), "show help".into()),
+                ("/model <name>".into(), "switch model".into()),
+            ],
+        };
+        assert_eq!(
+            slash_display_rows(&items),
+            vec!["/help          show help", "/model <name>  switch model"]
+        );
+    }
+
+    #[test]
+    fn the_slash_footer_counts_rows_out_of_view() {
+        assert_eq!(slash_more_label(5, 0, 8), "");
+        assert_eq!(slash_more_label(20, 0, 8), "\u{2193} 12 more");
+        assert_eq!(slash_more_label(20, 12, 8), "\u{2191} 12 more");
+        assert_eq!(slash_more_label(20, 4, 8), "\u{2191} 4 \u{b7} \u{2193} 8 more");
     }
 
     #[test]

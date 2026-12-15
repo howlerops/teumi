@@ -132,14 +132,42 @@ pub const WELCOME_KEYS: &str =
 /// the tagline, and the model with the key hints. The app passes its own
 /// version.
 pub fn welcome_lines(model: &str, version: &str) -> Vec<String> {
-    vec![
+    welcome_lines_in(model, version, None)
+}
+
+/// [`welcome_lines`] with the folder the session runs in, as its own row
+/// under the model (`in ~/code/modron`). Before the first snapshot names a
+/// model the model part is left out, so the row never reads `model  ·`.
+pub fn welcome_lines_in(model: &str, version: &str, folder: Option<&str>) -> Vec<String> {
+    let keys = if model.trim().is_empty() {
+        format!("  {WELCOME_KEYS}")
+    } else {
+        format!("  {}  \u{b7}  {WELCOME_KEYS}", welcome_model_line(model))
+    };
+    let mut lines = vec![
         String::new(),
         welcome_title(version),
         format!("  {WELCOME_TAGLINE}"),
         String::new(),
-        format!("  {}  \u{b7}  {WELCOME_KEYS}", welcome_model_line(model)),
-        String::new(),
-    ]
+        keys,
+    ];
+    if let Some(folder) = folder.filter(|f| !f.trim().is_empty()) {
+        lines.push(format!("  in {folder}"));
+    }
+    lines.push(String::new());
+    lines
+}
+
+/// A folder for display: the home directory shown as `~`.
+pub fn display_folder(path: &str, home: Option<&str>) -> String {
+    match home.filter(|h| !h.is_empty() && *h != "/") {
+        Some(home) if path == home => "~".to_string(),
+        Some(home) => match path.strip_prefix(home) {
+            Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+            _ => path.to_string(),
+        },
+        None => path.to_string(),
+    }
 }
 
 /// The welcome's title (the app name and version), shared by the terminal's
@@ -958,6 +986,48 @@ pub struct RenderedRow {
     pub lines: Vec<String>,
 }
 
+/// The change an approval would make, as diff rows for the approval prompt:
+/// `- ` for removed text and `+ ` for added text (edit, edit_lines, write),
+/// at most `max` rows, the last one saying how many more there are. Other
+/// tools have no preview (their one-line summary already says it).
+pub fn approval_preview(tool: &str, args: &serde_json::Value, max: usize) -> Vec<String> {
+    let field = |name: &str| args.get(name).and_then(|v| v.as_str()).unwrap_or("");
+    let mark = |prefix: &'static str, text: &str| -> Vec<String> {
+        text.lines()
+            .map(|l| format!("{prefix}{}", l.replace('\t', "    ")))
+            .collect()
+    };
+    let mut rows = match tool {
+        "edit" => {
+            let mut rows = mark("- ", field("old_string"));
+            rows.extend(mark("+ ", field("new_string")));
+            rows
+        }
+        "edit_lines" => {
+            let start = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(0);
+            let end = args
+                .get("end_line")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(start);
+            let mut rows = vec![if start == end {
+                format!("- line {start}")
+            } else {
+                format!("- lines {start}-{end}")
+            }];
+            rows.extend(mark("+ ", field("new_text")));
+            rows
+        }
+        "write" => mark("+ ", field("content")),
+        _ => Vec::new(),
+    };
+    if max > 0 && rows.len() > max {
+        let more = rows.len() - (max - 1);
+        rows.truncate(max - 1);
+        rows.push(format!("\u{2026} {more} more lines"));
+    }
+    rows
+}
+
 /// The router's reason in plain words, for the model row. The stored reason
 /// stays machine-readable (scores, thresholds and tier names are routing
 /// training data); the transcript shows why in a few words. A reason this
@@ -1168,6 +1238,27 @@ pub enum ConnectionState {
     Connected,
 }
 
+/// A provider retry the session is waiting out (from a `Retrying` delta).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryNotice {
+    /// Retries so far, from 1.
+    pub retry: u32,
+    /// The backoff before this retry, in milliseconds.
+    pub wait_ms: u64,
+}
+
+/// The running word while a provider retry is pending: `retrying (2),
+/// waiting 3s`. The wait rounds up to whole seconds, then minutes past 60s.
+pub fn retry_label(notice: RetryNotice) -> String {
+    let secs = notice.wait_ms.div_ceil(1000).max(1);
+    let wait = if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    };
+    format!("retrying ({}), waiting {wait}", notice.retry)
+}
+
 // ---------------------------------------------------------------------------
 // View model + snapshot
 // ---------------------------------------------------------------------------
@@ -1180,6 +1271,16 @@ pub struct SessionViewModel {
     pub connection: ConnectionState,
     pub server_version: String,
     pub running: bool,
+    /// The provider retry in progress: set by a `Retrying` delta, cleared
+    /// by the turn's next delta, tool frame or event, and whenever the
+    /// session goes idle. Shown in place of the `running` word.
+    #[serde(default)]
+    pub retry: Option<RetryNotice>,
+    /// The model the router picked for the current run's latest model turn
+    /// (its last `ModelSelected`); a new task clears it. The status line
+    /// shows it while the run is live and the configured model otherwise.
+    #[serde(default)]
+    pub turn_model: Option<String>,
     pub streaming_text: String,
     pub streaming_reasoning: String,
     /// Whether streamed reasoning surfaces at all (AGENTS.md streaming
@@ -1474,10 +1575,11 @@ impl ViewModelSnapshot {
         let detail = tool_detail_events(vm);
         // The shared cache-hit arithmetic (None before any tokens).
         let session_cache_pct = modron_view::cache_hit_pct(&vm.cumulative_usage);
-        let mut status_line = if vm.model.is_empty() {
-            "modron".to_string()
-        } else {
-            vm.model.clone()
+        let routed = vm.turn_model.as_ref().filter(|_| vm.running);
+        let mut status_line = match routed {
+            Some(model) => model.clone(),
+            None if vm.model.is_empty() => "modron".to_string(),
+            None => vm.model.clone(),
         };
         // The effort sits next to the model, and only when set (H7a).
         if let Some(effort) = vm.effort {
@@ -1503,7 +1605,11 @@ impl ViewModelSnapshot {
             session_id: vm.session_id,
             server_version: vm.server_version.clone(),
             running: vm.running,
-            running_label: if vm.running { "running" } else { "idle" }.to_string(),
+            running_label: match (vm.running, vm.retry) {
+                (true, Some(notice)) => retry_label(notice),
+                (true, None) => "running".to_string(),
+                (false, _) => "idle".to_string(),
+            },
             status_line,
             streaming_text: vm.streaming_text.clone(),
             streaming_reasoning: vm.streaming_reasoning.clone(),
@@ -1682,7 +1788,14 @@ impl FoldState {
         if let SessionEvent::Task { text } = &event {
             if let Some(index) = vm.pending_steers.iter().position(|steer| steer == text) {
                 vm.pending_steers.remove(index);
+            } else {
+                // A new run (not a steer into the live one): no turn has
+                // picked a model yet.
+                vm.turn_model = None;
             }
+        }
+        if let SessionEvent::ModelSelected { model, .. } = &event {
+            vm.turn_model = Some(model.clone());
         }
         // A persisted assistant message supersedes the streamed buffer
         // (the replayed row carries the authoritative text).
@@ -1831,6 +1944,7 @@ pub(crate) fn fold_snapshot(
         String::new()
     };
     vm.running = live.running;
+    vm.retry = None;
     vm.model = live.model.clone();
     vm.provider = live.provider.clone();
     vm.goal = live.goal.clone();
@@ -1974,6 +2088,7 @@ pub(crate) fn fold_turn_done(
     vm.subagents.clear();
     vm.pending_steers.clear();
     vm.running = false;
+    vm.retry = None;
     vm.pending_approvals.clear();
     vm.turns_completed += summary.turns;
     vm.tool_calls_total += summary.tool_calls;
@@ -2009,6 +2124,7 @@ pub(crate) fn fold_turn_unfinished(
     vm.subagents.clear();
     vm.pending_steers.clear();
     vm.running = false;
+    vm.retry = None;
     vm.pending_approvals.clear();
     if let Some(error) = error {
         vm.last_error = Some(error);
@@ -2343,6 +2459,46 @@ mod tests {
     }
 
     #[test]
+    fn the_status_line_names_the_routed_model_while_a_run_is_live() {
+        let mut vm = SessionViewModel {
+            model: "configured".into(),
+            running: true,
+            ..SessionViewModel::default()
+        };
+        let mut fold = FoldState::default();
+        let selected = |model: &str| SessionEvent::ModelSelected {
+            model: model.into(),
+            reason: "default".into(),
+            action: None,
+            context_tokens: None,
+        };
+        let model_of = |vm: &SessionViewModel| {
+            let line = ViewModelSnapshot::from_vm(vm).status_line;
+            line.split(" · ").next().unwrap_or_default().to_string()
+        };
+        fold.fold_event(&mut vm, SessionEvent::Task { text: "go".into() });
+        assert_eq!(model_of(&vm), "configured", "no turn has picked yet");
+        fold.fold_event(&mut vm, selected("cheap-model"));
+        assert_eq!(model_of(&vm), "cheap-model");
+        fold.fold_event(&mut vm, selected("strong-model"));
+        assert_eq!(model_of(&vm), "strong-model", "the latest turn wins");
+        vm.running = false;
+        assert_eq!(
+            model_of(&vm),
+            "configured",
+            "idle shows the configured model"
+        );
+        vm.running = true;
+        fold.fold_event(
+            &mut vm,
+            SessionEvent::Task {
+                text: "next".into(),
+            },
+        );
+        assert_eq!(model_of(&vm), "configured", "a new run starts unpicked");
+    }
+
+    #[test]
     fn shell_entries_render_through_the_shared_rows() {
         let rows = entry_lines(&TranscriptEntry::Shell {
             command: "ls".into(),
@@ -2380,6 +2536,36 @@ mod tests {
             },
         });
         assert_eq!(rows, vec!["100 tok · cache 33%"]);
+    }
+
+    #[test]
+    fn approval_previews_show_removed_and_added_lines() {
+        let edit = serde_json::json!({"path": "a.rs", "old_string": "let a = 1;", "new_string": "let a = 2;\nlet b = 3;"});
+        assert_eq!(
+            approval_preview("edit", &edit, 6),
+            vec!["- let a = 1;", "+ let a = 2;", "+ let b = 3;"]
+        );
+        let lines =
+            serde_json::json!({"path": "a.rs", "start_line": 3, "end_line": 4, "new_text": "x"});
+        assert_eq!(
+            approval_preview("edit_lines", &lines, 6),
+            vec!["- lines 3-4", "+ x"]
+        );
+        let long = serde_json::json!({"path": "a.rs", "content": "1\n2\n3\n4\n5"});
+        assert_eq!(
+            approval_preview("write", &long, 3),
+            vec!["+ 1", "+ 2", "\u{2026} 3 more lines"]
+        );
+        assert!(approval_preview("bash", &serde_json::json!({"command": "ls"}), 6).is_empty());
+    }
+
+    #[test]
+    fn retry_waits_read_in_whole_seconds_then_minutes() {
+        let label = |retry, wait_ms| retry_label(RetryNotice { retry, wait_ms });
+        assert_eq!(label(1, 0), "retrying (1), waiting 1s");
+        assert_eq!(label(1, 500), "retrying (1), waiting 1s");
+        assert_eq!(label(3, 8_000), "retrying (3), waiting 8s");
+        assert_eq!(label(4, 65_000), "retrying (4), waiting 1m 05s");
     }
 
     #[test]
@@ -2571,6 +2757,21 @@ mod tests {
             lines[4]
         );
         assert!(lines[4].contains("enter send") && lines[4].contains("esc interrupt"));
+    }
+
+    #[test]
+    fn the_welcome_leaves_out_an_unknown_model_and_names_the_folder() {
+        let lines = welcome_lines_in("", "0.2.0", Some("~/code/modron"));
+        assert_eq!(lines[4], format!("  {WELCOME_KEYS}"));
+        assert_eq!(lines[5], "  in ~/code/modron");
+        assert_eq!(welcome_lines_in("m", "0.2.0", None).len(), 6);
+        assert_eq!(
+            display_folder("/home/j/code/x", Some("/home/j")),
+            "~/code/x"
+        );
+        assert_eq!(display_folder("/home/j", Some("/home/j")), "~");
+        assert_eq!(display_folder("/home/jo/x", Some("/home/j")), "/home/jo/x");
+        assert_eq!(display_folder("/srv/x", None), "/srv/x");
     }
 
     #[test]

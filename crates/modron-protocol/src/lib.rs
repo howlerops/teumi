@@ -996,8 +996,19 @@ pub struct PendingApproval {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireDelta {
-    Text { text: String },
-    Reasoning { text: String },
+    Text {
+        text: String,
+    },
+    Reasoning {
+        text: String,
+    },
+    /// The provider failed before any output and the turn is being sent
+    /// again (additive). UI effect: a transient "retrying (n), waiting Xs"
+    /// line, cleared by the turn's next delta.
+    Retrying {
+        retry: u32,
+        wait_ms: u64,
+    },
     Done,
 }
 
@@ -1008,6 +1019,10 @@ impl WireDelta {
             StreamDelta::Text(text) => Some(Self::Text { text: text.clone() }),
             StreamDelta::Reasoning(text) => Some(Self::Reasoning { text: text.clone() }),
             StreamDelta::ToolCallReady(_) => None,
+            StreamDelta::Retrying { retry, wait_ms } => Some(Self::Retrying {
+                retry: *retry,
+                wait_ms: *wait_ms,
+            }),
             StreamDelta::Done => Some(Self::Done),
         }
     }
@@ -1017,6 +1032,10 @@ impl WireDelta {
         match self {
             Self::Text { text } => StreamDelta::Text(text.clone()),
             Self::Reasoning { text } => StreamDelta::Reasoning(text.clone()),
+            Self::Retrying { retry, wait_ms } => StreamDelta::Retrying {
+                retry: *retry,
+                wait_ms: *wait_ms,
+            },
             Self::Done => StreamDelta::Done,
         }
     }
@@ -2095,6 +2114,16 @@ mod tests {
         assert_eq!(wire.to_core(), text);
         let done = StreamDelta::Done;
         assert_eq!(WireDelta::from_core(&done).unwrap().to_core(), done);
+        let retry = StreamDelta::Retrying {
+            retry: 2,
+            wait_ms: 2000,
+        };
+        let wire = WireDelta::from_core(&retry).unwrap();
+        assert_eq!(wire.to_core(), retry);
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            serde_json::json!({"kind": "retrying", "retry": 2, "wait_ms": 2000})
+        );
     }
 
     #[test]
