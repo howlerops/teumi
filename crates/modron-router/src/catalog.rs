@@ -293,8 +293,8 @@ tier = "cheap"   # free tier
 # Free and trial tiers on OpenAI-compatible hosts, each checked against the
 # host's own docs (2026-12-15). Groq shut down its Llama 3.x models for
 # free and developer accounts on 2026-08-16; Cerebras retired qwen-3-32b on
-# 2026-02-16; GitHub Models was retired by GitHub on 2026-07-30, so it has
-# no entry. Groq: 10 req/min, 100 req/day on the free plan.
+# 2026-02-16; GitHub Models was retired by GitHub on 2026-07-30 and is no
+# longer a modron provider. Groq: 10 req/min, 100 req/day on the free plan.
 [[models]]
 name = "openai/gpt-oss-20b"
 provider = "groq"
@@ -439,7 +439,7 @@ impl ModelInfo {
 mod tests {
     use super::*;
 
-    const ALLOWED_PROVIDERS: [&str; 13] = [
+    const ALLOWED_PROVIDERS: [&str; 12] = [
         "anthropic",
         "openai-compat",
         "google",
@@ -451,7 +451,6 @@ mod tests {
         "mistral",
         "nvidia",
         "openrouter",
-        "github-models",
         "chatgpt",
     ];
 
