@@ -18,6 +18,9 @@ pub struct Items {
     pub names: Vec<String>,
     /// The row text, without the selection marker: `usage - about`, or `@path`.
     pub rows: Vec<String>,
+    /// Command rows as (usage, about), for an aligned two-column list (the
+    /// terminal). Empty for `@file` completions.
+    pub columns: Vec<(String, String)>,
 }
 
 /// The suggestions the composer text shows. Empty when it shows none.
@@ -30,6 +33,7 @@ pub fn for_draft(draft: &str) -> Items {
         file: false,
         names: entries.iter().map(|e| e.name.to_string()).collect(),
         rows: entries.iter().map(|e| format!("{} - {}", e.usage, e.about)).collect(),
+        columns: entries.iter().map(|e| (e.usage.to_string(), e.about.to_string())).collect(),
     }
 }
 
@@ -38,7 +42,7 @@ fn file_items(draft: &str) -> Option<Items> {
     let (_, fragment) = at_token(draft)?;
     let names = crate::files::matches(&fragment);
     let rows = names.iter().map(|path| format!("@{path}")).collect();
-    Some(Items { file: true, names, rows })
+    Some(Items { file: true, names, rows, columns: Vec::new() })
 }
 
 #[cfg(target_arch = "wasm32")]

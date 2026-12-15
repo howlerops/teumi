@@ -253,9 +253,9 @@ fn chat_with(agents: Vec<AgentRowView>) -> Harness {
 fn typing_a_slash_shows_suggestions_and_esc_hides_them_keeping_the_text() {
     let mut h = chat_with(vec![]);
     h.type_text("/co");
-    h.wait_for("compact suggestion", |s| s.contains("/compact - compact this session"));
+    h.wait_for("compact suggestion", compact_row);
     h.key("Escape");
-    h.wait_for("suggestions hidden", |s| !s.contains("/compact - compact this session"));
+    h.wait_for("suggestions hidden", |s| !compact_row(s));
     assert!(h.screen().contains("/co"), "the typed text stays\n{}", h.screen());
     // Esc hid the list, so it did not interrupt the run.
     assert_eq!(h.action(), None);
@@ -265,7 +265,7 @@ fn typing_a_slash_shows_suggestions_and_esc_hides_them_keeping_the_text() {
 fn enter_completes_a_partial_command_then_runs_the_complete_one() {
     let mut h = chat_with(vec![]);
     h.type_text("/co");
-    h.wait_for("compact suggestion", |s| s.contains("/compact - compact this session"));
+    h.wait_for("compact suggestion", compact_row);
     // Enter on a partial word completes it; nothing is sent yet.
     h.key("Enter");
     assert_eq!(h.action(), None);
@@ -387,4 +387,10 @@ fn ctrl_a_without_agents_does_nothing() {
     h.ctrl_key("a");
     assert_eq!(h.action(), None);
     assert!(h.screen().contains(CHAT_MARK));
+}
+
+/// The `/compact` suggestion row: its command and description on one line
+/// (the terminal aligns them in two columns).
+fn compact_row(screen: &str) -> bool {
+    screen.lines().any(|l| l.contains("/compact") && l.contains("compact this session"))
 }

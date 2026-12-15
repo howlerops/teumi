@@ -397,7 +397,10 @@ const PLAN_LINE_SLOTS: usize = 12;
 pub(crate) const TOOL_SLOTS: usize = 6;
 const SWARM_SLOTS: usize = 4;
 /// Visible slots for the command suggestions (table rows, then local rows).
-const SLASH_SLOTS: usize = 16;
+const SLASH_SLOTS: usize = 8;
+/// The widest command column the terminal list pads to; longer usages
+/// push their description along rather than widening every row.
+const SLASH_USAGE_W: usize = 24;
 const NOTE_SLOTS: usize = 2;
 /// Diff rows an approval prompt shows (the last says how many more).
 const PREVIEW_SLOTS: usize = 6;
@@ -3092,10 +3095,40 @@ pub(crate) fn slash_row_label(row: &str, selected: bool) -> String {
     format!("{}{row}", if selected { "> " } else { "  " })
 }
 
+/// The terminal's command rows: the usage padded to one column (the widest
+/// usage, at most [`SLASH_USAGE_W`]), two spaces, then the description.
+/// `@file` rows are shown as they are.
+pub fn slash_display_rows(items: &suggest::Items) -> Vec<String> {
+    if items.columns.is_empty() {
+        return items.rows.clone();
+    }
+    let width = items
+        .columns
+        .iter()
+        .map(|(usage, _)| usage.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(SLASH_USAGE_W);
+    items.columns.iter().map(|(usage, about)| format!("{usage:<width$}  {about}")).collect()
+}
+
+/// The footer under a list window: how many rows sit above and below it.
+pub fn slash_more_label(len: usize, start: usize, slots: usize) -> String {
+    let above = start;
+    let below = len.saturating_sub(start + slots);
+    match (above, below) {
+        (0, 0) => String::new(),
+        (0, b) => format!("\u{2193} {b} more"),
+        (a, 0) => format!("\u{2191} {a} more"),
+        (a, b) => format!("\u{2191} {a} \u{b7} \u{2193} {b} more"),
+    }
+}
+
 /// The suggestions above the composer: command suggestions (`usage - about`)
 /// or `@file` paths, the selected one marked with `> `, a window of
 /// SLASH_SLOTS rows around the selection. Esc hides them. On the web a tap
-/// completes a command.
+/// completes a command. The terminal aligns the command column, keeps each
+/// row to one line, colours the selection and counts the rows out of view.
 fn slash_list(
     draft: Signal<String>,
     nav: Signal<NavView>,
@@ -3116,6 +3149,35 @@ fn slash_list(
                     let selected = nav.with(|n| n.slash_selected) == at;
                     items().rows.get(at).map(|r| slash_row_label(r, selected)).unwrap_or_default()
                 };
+                if !WEB_CONTROLS {
+                    let shown = move || {
+                        let at = start() + i;
+                        let selected = nav.with(|n| n.slash_selected) == at;
+                        slash_display_rows(&items())
+                            .get(at)
+                            .map(|r| {
+                                if selected {
+                                    format!("{PROMPT_GLYPH}{r}")
+                                } else {
+                                    format!("  {r}")
+                                }
+                            })
+                            .unwrap_or_default()
+                    };
+                    let token = move || {
+                        if nav.with(|n| n.slash_selected) == start() + i {
+                            style_token(Style::Bold)
+                        } else {
+                            style_token(Style::Plain)
+                        }
+                    };
+                    return view().child(
+                        text(shown)
+                            .number_of_lines(1u32)
+                            .text_overflow(nsh_core::EllipsizeMode::Clip)
+                            .text_color(move || token_ink(token())),
+                    );
+                }
                 let row = view()
                     .child(text(label).text_color(move || token_ink(style_token(Style::Plain))));
                 if WEB_CONTROLS {
@@ -3130,7 +3192,13 @@ fn slash_list(
             },
         ));
     }
-    column
+    column.child(when(
+        move || !WEB_CONTROLS && !nav.with(|n| n.slash_hidden) && items().names.len() > SLASH_SLOTS,
+        move || {
+            text(move || slash_more_label(items().names.len(), start(), SLASH_SLOTS))
+                .text_color(move || token_ink(style_token(Style::Meta)))
+        },
+    ))
 }
 
 /// An empty send is dropped; every other action goes to the driver.
@@ -3598,6 +3666,31 @@ mod tests {
             Model::from_snapshot(&running).lines.is_empty(),
             "a running blank session shows nothing"
         );
+    }
+
+    #[test]
+    fn slash_rows_align_the_command_column() {
+        let items = suggest::Items {
+            file: false,
+            names: vec!["help".into(), "model".into()],
+            rows: Vec::new(),
+            columns: vec![
+                ("/help".into(), "show help".into()),
+                ("/model <name>".into(), "switch model".into()),
+            ],
+        };
+        assert_eq!(
+            slash_display_rows(&items),
+            vec!["/help          show help", "/model <name>  switch model"]
+        );
+    }
+
+    #[test]
+    fn the_slash_footer_counts_rows_out_of_view() {
+        assert_eq!(slash_more_label(5, 0, 8), "");
+        assert_eq!(slash_more_label(20, 0, 8), "\u{2193} 12 more");
+        assert_eq!(slash_more_label(20, 12, 8), "\u{2191} 12 more");
+        assert_eq!(slash_more_label(20, 4, 8), "\u{2191} 4 \u{b7} \u{2193} 8 more");
     }
 
     #[test]
