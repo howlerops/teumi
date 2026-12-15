@@ -958,6 +958,47 @@ pub struct RenderedRow {
     pub lines: Vec<String>,
 }
 
+/// The router's reason in plain words, for the model row. The stored reason
+/// stays machine-readable (scores, thresholds and tier names are routing
+/// training data); the transcript shows why in a few words. A reason this
+/// does not know is shown as written.
+pub fn plain_route_reason(reason: &str) -> String {
+    let mut rest = reason.trim();
+    // Wrappers that only say which router decided: the inner reason is the
+    // one worth reading.
+    loop {
+        let wrapped =
+            rest.starts_with("learned: margin below") || rest.starts_with("async-router:");
+        match rest.split_once(" \u{2192} ") {
+            Some((_, inner)) if wrapped => rest = inner.trim(),
+            _ => break,
+        }
+    }
+    let lower = rest.to_ascii_lowercase();
+    let plain = if lower.starts_with("budget pressure") {
+        "budget nearly spent"
+    } else if lower.starts_with("config override") {
+        "set in config"
+    } else if lower.starts_with("tier fallback") {
+        "fallback after a sign-in error"
+    } else if lower.starts_with("escalation:") {
+        "stepped up after checks failed"
+    } else if lower.starts_with("review:") {
+        "independent review"
+    } else if lower.contains("strong is the ceiling") {
+        "context is larger than any model"
+    } else if lower.contains("stepped up to strong tier") {
+        "long context"
+    } else if lower.ends_with("cheap tier") {
+        "quick task"
+    } else if lower.ends_with("strong tier") {
+        "harder task"
+    } else {
+        return rest.to_string();
+    };
+    plain.to_string()
+}
+
 /// Render one committed transcript row with the shared words: task echo
 /// (`❯` prefix), assistant/user text, tool summary lines, swarm rows, the
 /// TUI's token/cache usage arithmetic, model and compaction notes.
@@ -976,7 +1017,9 @@ pub fn entry_lines(entry: &TranscriptEntry) -> Vec<String> {
             private,
             ..
         } => modron_view::shell_rows(command, lines, *private),
-        TranscriptEntry::Model { model, reason } => vec![format!("model: {model} ({reason})")],
+        TranscriptEntry::Model { model, reason } => {
+            vec![format!("model: {model} ({})", plain_route_reason(reason))]
+        }
         TranscriptEntry::Usage { usage, .. } => {
             // Same arithmetic and words as the TUI's per-turn usage note
             // (`{total} tok · cache {pct}%`); the turn count lives in the
@@ -2337,6 +2380,36 @@ mod tests {
             },
         });
         assert_eq!(rows, vec!["100 tok · cache 33%"]);
+    }
+
+    #[test]
+    fn model_rows_say_why_in_plain_words() {
+        let line = |reason: &str| {
+            entry_lines(&TranscriptEntry::Model {
+                model: "m".into(),
+                reason: reason.into(),
+            })
+            .remove(0)
+        };
+        let cases = [
+            ("learned: cos(cheap)=0.329 cos(strong)=0.261 \u{2192} Cheap tier", "quick task"),
+            ("learned: cos(cheap)=0.1 cos(strong)=0.4 \u{2192} Strong tier", "harder task"),
+            (
+                "learned: margin below 0.02 \u{2192} heuristic: action=Edit \u{2192} strong tier",
+                "harder task",
+            ),
+            ("async-router: Simple \u{2192} heuristic: action=Search \u{2192} cheap tier", "quick task"),
+            (
+                "heuristic: context_tokens=9 overflows cheap model c window (8) \u{2192} stepped up to strong tier",
+                "long context",
+            ),
+            ("config override: action=Plan \u{2192} m", "set in config"),
+            ("budget pressure: $0.20 remaining of the cap \u{2192} cheap tier", "budget nearly spent"),
+            ("default", "default"),
+        ];
+        for (reason, plain) in cases {
+            assert_eq!(line(reason), format!("model: m ({plain})"), "{reason}");
+        }
     }
 
     fn steer_vm(texts: &[&str]) -> SessionViewModel {
