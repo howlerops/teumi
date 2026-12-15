@@ -1771,3 +1771,4 @@ clear it). A packet is DONE only with evidence (commit + gate result).
 - 2026-11-18: F2: app fixes (credentials actions, reconnecting, dialogs, empty state, screenshot review); see row.
 - 2026-11-18: DEP-1 done (chrono replaced by jiff); A1: app cosmetics and NSH 0.6.0; see rows.
 - 2026-12-15: UPGRADE-ALL: upgrade installs both binaries as one unit and repairs a missing app; see row.
+- 2026-12-15: release v0.1.4 (UPGRADE-ALL, dependency advisory bumps in both lockfiles).
