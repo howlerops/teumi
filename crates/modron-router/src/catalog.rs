@@ -9,17 +9,22 @@
 use serde::Deserialize;
 use std::sync::OnceLock;
 
-/// Approximate pricing/context data, reviewed quarterly (last: 2026-10).
+/// Approximate pricing/context data, reviewed quarterly (last: 2026-12).
 /// Deliberately a plain string: zero runtime I/O, works offline.
 const CATALOG_TOML: &str = r#"
-# Modron model catalog — APPROXIMATE pricing, reviewed quarterly (last: 2026-10).
+# Modron model catalog — APPROXIMATE pricing, reviewed quarterly (last: 2026-12).
 # Fields: name, provider, context_window (tokens), input_per_m / output_per_m
 # (USD per 1M tokens; 0 for local models), tier ("cheap" | "strong").
+#
+# Ordering matters: auto tier derivation (auto_tiers.rs) breaks price ties by
+# catalog order, and the CLI's per-provider default is the first strong entry.
+# List each provider's recommended models first.
 
-# Anthropic lineup, verified against the subscription's own
-# GET /v1/models + the official pricing page (2026-11-02). Claude 4.6+
-# models carry a 1M window at standard pricing (except haiku-5-5, which
-# price-tiers at the 100k prompt boundary).
+# Anthropic lineup, from platform.claude.com models overview + pricing
+# (reviewed 2026-12-15). Claude 4.6+ models carry a 1M window at standard
+# pricing (haiku-5-5 price-tiers at the 100k prompt boundary: $0.50/$2.50
+# beyond it). fable-5-2 ($8/$40) and fable-5-1 ($10/$50) sit above the
+# auto-tier price ceiling, so they are only used when picked explicitly.
 [[models]]
 name = "claude-opus-5-5"
 provider = "anthropic"
@@ -39,10 +44,18 @@ tier = "strong"
 [[models]]
 name = "claude-haiku-5-5"
 provider = "anthropic"
-context_window = 200_000
+context_window = 1_000_000
 input_per_m = 0.10
 output_per_m = 0.50
 tier = "cheap"
+
+[[models]]
+name = "claude-fable-5-2"
+provider = "anthropic"
+context_window = 1_000_000
+input_per_m = 8.0
+output_per_m = 40.0
+tier = "strong"
 
 [[models]]
 name = "claude-fable-5-1"
@@ -50,50 +63,90 @@ provider = "anthropic"
 context_window = 1_000_000
 input_per_m = 10.0
 output_per_m = 50.0
-tier = "strong"
+tier = "strong"  # previous Fable; still served, superseded by fable-5-2
+
+[[models]]
+name = "claude-haiku-4-5"
+provider = "anthropic"
+context_window = 200_000
+input_per_m = 1.0
+output_per_m = 5.0
+tier = "cheap"   # previous Haiku; still served
 
 # ChatGPT subscription models (OAuth sign-in, plan-billed: 0/0 pricing).
 # The lineup is whatever /backend-api/codex/models returns for the signed
-# in account (verified live 2026-11-02); other names 400 with
-# "model is not supported when using Codex with a ChatGPT account".
+# in account; other names 400 with "model is not supported when using
+# Codex with a ChatGPT account". Names and windows from the Codex models
+# page (reviewed 2026-12-15): gpt-6.3-astra is recommended for demanding
+# work, gpt-6.2-sol for everyday work. gpt-5.6-sol/terra left the Codex
+# picker on 2026-12-02 (auto-switched to gpt-6.2-sol/gpt-6.1-terra from
+# 2026-12-23), so they are no longer listed. Windows the page does not
+# state (gpt-6-astra, gpt-6.1-terra, gpt-6-luna) are conservative.
+[[models]]
+name = "gpt-6.3-astra"
+provider = "chatgpt"
+context_window = 272_000
+input_per_m = 0.0
+output_per_m = 0.0
+tier = "strong"
+
+[[models]]
+name = "gpt-6.2-sol"
+provider = "chatgpt"
+context_window = 500_000
+input_per_m = 0.0
+output_per_m = 0.0
+tier = "strong"
+
+[[models]]
+name = "gpt-6.2-astra"
+provider = "chatgpt"
+context_window = 272_000
+input_per_m = 0.0
+output_per_m = 0.0
+tier = "strong"
+
+[[models]]
+name = "gpt-6.1-sol"
+provider = "chatgpt"
+context_window = 500_000
+input_per_m = 0.0
+output_per_m = 0.0
+tier = "strong"
+
 [[models]]
 name = "gpt-6-astra"
 provider = "chatgpt"
-context_window = 400_000
+context_window = 272_000
 input_per_m = 0.0
 output_per_m = 0.0
 tier = "strong"
 
 [[models]]
-name = "gpt-5.6-sol"
+name = "gpt-6.1-terra"
 provider = "chatgpt"
-context_window = 400_000
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "strong"
-
-[[models]]
-name = "gpt-5.6-terra"
-provider = "chatgpt"
-context_window = 400_000
+context_window = 272_000
 input_per_m = 0.0
 output_per_m = 0.0
 tier = "cheap"
 
 [[models]]
-name = "gpt-5.6-luna"
+name = "gpt-6-luna"
 provider = "chatgpt"
-context_window = 400_000
+context_window = 272_000
 input_per_m = 0.0
 output_per_m = 0.0
 tier = "cheap"
 
-# OpenAI API-key lineup (2026-11): gpt-6 family on api.openai.com, reached
-# through the openai-compat provider (OPENAI_API_KEY) — no factory arm ever
-# builds a provider registered as "openai", so catalog entries must not use
-# that id. gpt-6-astra's name belongs to the chatgpt subscription entry
-# above (names are unique catalog-wide); with an OPENAI_API_KEY it still
-# works via `--provider openai-compat --model gpt-6-astra` (forced provider).
+# OpenAI API-key lineup on api.openai.com, reached through the openai-compat
+# provider (OPENAI_API_KEY) — no factory arm ever builds a provider
+# registered as "openai", so catalog entries must not use that id. Rates
+# from the OpenAI API pricing page (reviewed 2026-12-15; short-context
+# rates, prompts over 272K input cost more). Names are unique catalog-wide,
+# so the gpt-6.3-astra / gpt-6.2-sol / gpt-6.1-terra / gpt-6-luna flagships
+# belong to the chatgpt entries above; with an OPENAI_API_KEY they still
+# work via `--provider openai-compat --model gpt-6.3-astra` (forced
+# provider). gpt-6-sol and gpt-5.6-cyber are API-only names.
 [[models]]
 name = "gpt-6-sol"
 provider = "openai-compat"
@@ -108,7 +161,37 @@ provider = "openai-compat"
 context_window = 400_000
 input_per_m = 12.5
 output_per_m = 75.0
+tier = "strong"  # specialized; price not on the 2026-12 pricing page
+
+# Google Gemini (AI Studio, GEMINI_API_KEY), from ai.google.dev models and
+# pricing pages (reviewed 2026-12-15). gemini-4-argon is the flagship (no
+# free tier). gemini-3.8-flash is $0.75/$3.75 until 2026-12-31; the entry
+# carries the $1.50/$7.50 list price that applies from 2027-01-01.
+# gemini-2.5-* are still served "until further notice" but only to
+# projects that already used them, so they are kept last.
+[[models]]
+name = "gemini-4-argon"
+provider = "google"
+context_window = 1_048_576
+input_per_m = 4.0
+output_per_m = 20.0
 tier = "strong"
+
+[[models]]
+name = "gemini-3.5-flash-lite"
+provider = "google"
+context_window = 1_048_576
+input_per_m = 0.30
+output_per_m = 2.50
+tier = "cheap"   # AI Studio free tier
+
+[[models]]
+name = "gemini-3.8-flash"
+provider = "google"
+context_window = 1_048_576
+input_per_m = 1.50
+output_per_m = 7.50
+tier = "cheap"   # AI Studio free tier
 
 [[models]]
 name = "gemini-2.5-pro"
@@ -116,7 +199,7 @@ provider = "google"
 context_window = 1_000_000
 input_per_m = 1.25
 output_per_m = 10.0
-tier = "strong"
+tier = "strong"  # legacy: existing users only
 
 [[models]]
 name = "gemini-2.5-flash"
@@ -124,28 +207,40 @@ provider = "google"
 context_window = 1_000_000
 input_per_m = 0.30
 output_per_m = 2.50
-tier = "cheap"   # AI Studio free tier: ~500 req/day at $0 (verified 2026-10)
+tier = "cheap"   # legacy: existing users only
 
+# DeepSeek, from api-docs.deepseek.com pricing (reviewed 2026-12-15). The
+# old deepseek-chat / deepseek-reasoner names were discontinued on
+# 2026-07-24. Peak-hour rates; off-peak is half price.
 [[models]]
-name = "deepseek-chat"
+name = "deepseek-flash"
 provider = "deepseek"
-context_window = 128_000
-input_per_m = 0.27
-output_per_m = 1.10
+context_window = 1_000_000
+input_per_m = 0.30
+output_per_m = 1.20
 tier = "cheap"
 
 [[models]]
-name = "deepseek-reasoner"
+name = "deepseek-v4-pro"
 provider = "deepseek"
-context_window = 128_000
-input_per_m = 0.55
-output_per_m = 2.19
+context_window = 1_000_000
+input_per_m = 1.32
+output_per_m = 3.96
 tier = "strong"
 
 # Z.ai (Zhipu GLM) — model ids, 1M context windows and $/1M rates from
-# docs.z.ai (pricing + model guide pages), reviewed 2026-10. Pricing is
+# docs.z.ai (pricing + model guide pages), reviewed 2026-12-15. Pricing is
 # pay-as-you-go USD; Coding Plan subscribers pay subscription credits instead.
 # Flagship = strong (agentic/coding), Flash/FlashX = cheap everyday tiers.
+# glm-5.4 is the newest flagship (same rates as glm-5.3, adds image input).
+
+[[models]]
+name = "glm-5.4"
+provider = "zai"
+context_window = 1_000_000
+input_per_m = 1.40
+output_per_m = 4.40
+tier = "strong"
 
 [[models]]
 name = "glm-5.3"
@@ -195,61 +290,58 @@ input_per_m = 0.0
 output_per_m = 0.0
 tier = "cheap"   # free tier
 
+# Free and trial tiers on OpenAI-compatible hosts, each checked against the
+# host's own docs (2026-12-15). Groq shut down its Llama 3.x models for
+# free and developer accounts on 2026-08-16; Cerebras retired qwen-3-32b on
+# 2026-02-16; GitHub Models was retired by GitHub on 2026-07-30, so it has
+# no entry. Groq: 10 req/min, 100 req/day on the free plan.
 [[models]]
-name = "llama-3.1-8b-instant"
+name = "openai/gpt-oss-20b"
 provider = "groq"
-context_window = 128000
+context_window = 131_072
 input_per_m = 0.0
 output_per_m = 0.0
 tier = "cheap"   # Groq free tier
 
 [[models]]
-name = "llama-3.3-70b-versatile"
+name = "openai/gpt-oss-120b"
 provider = "groq"
-context_window = 128000
+context_window = 131_072
 input_per_m = 0.0
 output_per_m = 0.0
-tier = "strong"  # Groq free tier; strongest free instruction-follower
+tier = "strong"  # Groq free tier; strongest free production model there
 
 [[models]]
-name = "qwen-3-32b"
+name = "gpt-oss-120b"
 provider = "cerebras"
-context_window = 128000
+context_window = 65_536
 input_per_m = 0.0
 output_per_m = 0.0
-tier = "strong"  # Cerebras free tier; fastest tokens/sec
+tier = "strong"  # Cerebras trial credits (no standing free tier since 2026-07); 65K window on trial, 131K paid
 
 [[models]]
 name = "mistral-small-latest"
 provider = "mistral"
-context_window = 128000
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "cheap"   # Mistral free experiment tier (data-training caveat)
+context_window = 256_000
+input_per_m = 0.15
+output_per_m = 0.60
+tier = "cheap"   # Mistral Small 4; Mistral's free mode no longer covers the API
 
 [[models]]
-name = "openai/gpt-4.1-mini"
-provider = "github-models"
-context_window = 128000
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "strong"  # GitHub Models free tier (per-minute/day caps)
-
-[[models]]
-name = "deepseek/deepseek-chat-v3-0324:free"
+name = "z-ai/glm-5.3:free"
 provider = "openrouter"
-context_window = 128000
+context_window = 1_000_000
 input_per_m = 0.0
 output_per_m = 0.0
-tier = "strong"  # OpenRouter :free (50 req/day basic)
+tier = "strong"  # OpenRouter :free (50 req/day without bought credits)
 
 [[models]]
-name = "meta/llama-3.3-70b-instruct"
+name = "moonshotai/kimi-k3"
 provider = "nvidia"
-context_window = 128000
+context_window = 1_000_000
 input_per_m = 0.0
 output_per_m = 0.0
-tier = "strong"  # NVIDIA NIM free credits
+tier = "strong"  # NVIDIA NIM free trial endpoint
 
 [[models]]
 name = "llama-3.3-70b"
@@ -265,8 +357,8 @@ tier = "cheap"
 pub struct ModelInfo {
     /// Canonical model name as sent to the provider, e.g. "claude-haiku-4-5".
     pub name: String,
-    /// Provider id: "anthropic" | "openai" | "openai-compat" | "google" |
-    /// "deepseek" | "ollama" | "zai".
+    /// Provider id, e.g. "anthropic" | "chatgpt" | "openai-compat" |
+    /// "google" | "deepseek" | "zai" | "ollama" (full set in the tests).
     pub provider: String,
     /// Advertised context window in tokens.
     pub context_window: u64,
@@ -433,16 +525,21 @@ mod tests {
             "claude-opus-5-5",
             "claude-sonnet-5-5",
             "claude-haiku-5-5",
+            "claude-fable-5-2",
             "claude-fable-5-1",
-            "gpt-6-astra",
-            "gpt-5.6-sol",
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna",
             "gpt-6-sol",
             "gpt-5.6-cyber",
-            "gemini-2.5-pro",
-            "gemini-2.5-flash",
-            "deepseek-chat",
-            "deepseek-reasoner",
+            "gemini-4-argon",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "deepseek-flash",
+            "deepseek-v4-pro",
             "llama-3.3-70b",
+            "glm-5.4",
             "glm-5.3",
             "glm-5.2",
             "glm-5.3-flash",
@@ -456,7 +553,8 @@ mod tests {
     fn glm_flagship_entries_are_zai_strong_with_documented_window_and_price() {
         // docs.z.ai (2026-10): glm-5.3 and glm-5.2, 1M context, $1.40/$4.40
         // per 1M (cached input $0.26 — not a catalog field).
-        for name in ["glm-5.3", "glm-5.2"] {
+        // glm-5.4 (2026-12) launched at the same rates.
+        for name in ["glm-5.4", "glm-5.3", "glm-5.2"] {
             let m = lookup(name).unwrap_or_else(|| panic!("{name} should be in catalog"));
             assert_eq!(m.provider, "zai");
             assert_eq!(m.tier, Tier::Strong, "{name} is flagship → strong");
@@ -486,6 +584,84 @@ mod tests {
         assert_eq!(flashx.context_window, 1_000_000);
         assert_eq!(flashx.input_per_m, 0.37);
         assert_eq!(flashx.output_per_m, 1.25);
+    }
+
+    #[test]
+    fn anthropic_entries_match_published_windows_and_rates() {
+        // platform.claude.com (2026-12-15): fable-5-2 $8/$40, 1M; haiku-5-5
+        // $0.10/$0.50 with a 1M window (not 200K); haiku-4-5 200K, $1/$5.
+        let fable = lookup("claude-fable-5-2").expect("in catalog");
+        assert_eq!(fable.provider, "anthropic");
+        assert_eq!(fable.tier, Tier::Strong);
+        assert_eq!(fable.context_window, 1_000_000);
+        assert_eq!(fable.cost_usd(1_000_000, 1_000_000), 48.0);
+
+        let haiku = lookup("claude-haiku-5-5").expect("in catalog");
+        assert_eq!(haiku.context_window, 1_000_000);
+        assert_eq!(haiku.tier, Tier::Cheap);
+
+        let old_haiku = lookup("claude-haiku-4-5").expect("in catalog");
+        assert_eq!(old_haiku.context_window, 200_000);
+        assert_eq!(old_haiku.cost_usd(1_000_000, 1_000_000), 6.0);
+    }
+
+    #[test]
+    fn chatgpt_lineup_leads_with_the_recommended_models() {
+        // The CLI default for a provider is its first strong entry, and
+        // subscription ties resolve by catalog order: gpt-6.3-astra is the
+        // recommended demanding-work model, gpt-6.1-terra the fast one.
+        let chatgpt: Vec<&ModelInfo> = catalog()
+            .iter()
+            .filter(|m| m.provider == "chatgpt")
+            .collect();
+        let first_strong = chatgpt.iter().find(|m| m.tier == Tier::Strong).unwrap();
+        let first_cheap = chatgpt.iter().find(|m| m.tier == Tier::Cheap).unwrap();
+        assert_eq!(first_strong.name, "gpt-6.3-astra");
+        assert_eq!(first_cheap.name, "gpt-6.1-terra");
+        for m in &chatgpt {
+            assert_eq!(
+                m.cost_usd(1_000_000, 1_000_000),
+                0.0,
+                "{} is plan-billed",
+                m.name
+            );
+        }
+        // Removed from the Codex picker on 2026-12-02.
+        assert!(lookup("gpt-5.6-sol").is_none());
+        assert!(lookup("gpt-5.6-terra").is_none());
+    }
+
+    #[test]
+    fn retired_model_names_are_gone() {
+        // Each of these 404s or errors at its provider today.
+        for name in [
+            "deepseek-chat",
+            "deepseek-reasoner",
+            "llama-3.1-8b-instant",
+            "llama-3.3-70b-versatile",
+            "qwen-3-32b",
+            "openai/gpt-4.1-mini",
+        ] {
+            assert!(lookup(name).is_none(), "{name} is retired");
+        }
+    }
+
+    #[test]
+    fn deepseek_entries_use_the_current_names_and_rates() {
+        // api-docs.deepseek.com (2026-12-15), peak-hour rates.
+        let flash = lookup("deepseek-flash").expect("in catalog");
+        assert_eq!(
+            (flash.provider.as_str(), flash.tier),
+            ("deepseek", Tier::Cheap)
+        );
+        assert_eq!(flash.context_window, 1_000_000);
+        let pro = lookup("deepseek-v4-pro").expect("in catalog");
+        assert_eq!(
+            (pro.provider.as_str(), pro.tier),
+            ("deepseek", Tier::Strong)
+        );
+        assert_eq!(pro.input_per_m, 1.32);
+        assert_eq!(pro.output_per_m, 3.96);
     }
 
     #[test]

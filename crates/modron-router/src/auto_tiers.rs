@@ -140,10 +140,10 @@ mod tests {
     #[test]
     fn chatgpt_plus_anthropic_picks_plan_cheap_and_mid_flagship() {
         // Subscription 0/0 models win cheap (Cheap-tier preferred on
-        // ties); strong stays under the price ceiling (fable-5-1 at $10
-        // is limited-availability, opus-5-5 at $4 is the pick).
+        // ties); strong stays under the price ceiling (fable-5-2 at $8 and
+        // fable-5-1 at $10 are above it, opus-5-5 at $4 is the pick).
         let (cheap, strong) = derive_tiers(&ids(&["chatgpt", "anthropic"])).unwrap();
-        assert_eq!(cheap, "gpt-5.6-terra", "0/0 cheap-tier first");
+        assert_eq!(cheap, "gpt-6.1-terra", "0/0 cheap-tier first");
         assert_eq!(strong, "claude-opus-5-5", "priciest strong under $5/M");
     }
 
@@ -159,8 +159,8 @@ mod tests {
     #[test]
     fn google_only_stays_within_google() {
         let (cheap, strong) = derive_tiers(&ids(&["google"])).unwrap();
-        assert_eq!(cheap, "gemini-2.5-flash", "cheap tier");
-        assert_eq!(strong, "gemini-2.5-pro", "strong tier");
+        assert_eq!(cheap, "gemini-3.5-flash-lite", "cheapest current model");
+        assert_eq!(strong, "gemini-4-argon", "current flagship");
     }
 
     #[test]

@@ -75,14 +75,14 @@ pub fn provider_registry() -> Vec<ProviderInfo> {
             provider_id: "mistral",
             env_var: "MISTRAL_API_KEY",
             key_url: "https://console.mistral.ai",
-            note: "free experiment tier",
+            note: "pay-as-you-go API (no free API tier)",
         },
         ProviderInfo {
             name: "Cerebras",
             provider_id: "cerebras",
             env_var: "CEREBRAS_API_KEY",
             key_url: "https://cloud.cerebras.ai",
-            note: "free tier, fast",
+            note: "trial credits, fast",
         },
         ProviderInfo {
             name: "Nvidia NIM",
@@ -96,7 +96,7 @@ pub fn provider_registry() -> Vec<ProviderInfo> {
             provider_id: "github-models",
             env_var: "GITHUB_MODELS_TOKEN",
             key_url: "https://github.com/settings/personal-access-tokens",
-            note: "free tier with a GitHub account",
+            note: "retired by GitHub on 2026-07-30",
         },
     ]
 }
