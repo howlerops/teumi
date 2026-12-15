@@ -170,6 +170,22 @@ pub fn display_folder(path: &str, home: Option<&str>) -> String {
     }
 }
 
+/// The last part of the current session's folder (`modron` for
+/// `/home/me/src/modron`), from its row in the session list; `None` before
+/// the list arrives or for a session the server reports no folder for.
+pub fn session_folder_name(vm: &SessionViewModel) -> Option<String> {
+    let id = vm.session_id?;
+    let dir = vm
+        .sessions
+        .iter()
+        .find(|m| m.id == id)?
+        .working_dir
+        .as_deref()?;
+    let trimmed = dir.trim_end_matches(['/', '\\']);
+    let name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// The welcome's title (the app name and version), shared by the terminal's
 /// banner and the web's welcome state.
 pub fn welcome_title(version: &str) -> String {
@@ -1656,6 +1672,9 @@ impl ViewModelSnapshot {
         if !context.is_empty() {
             status_line.push_str(&format!(" · {context}"));
         }
+        if let Some(folder) = session_folder_name(vm) {
+            status_line.push_str(&format!(" · in {folder}"));
+        }
         Self {
             connection: vm.connection,
             connection_label: connection_label(&vm.connection).to_string(),
@@ -2691,6 +2710,34 @@ mod tests {
         );
         let rows = tool_detail_rows(&[event("bash", Some("c3"))], &calls);
         assert_eq!(rows[1], "    $ ls", "the panel shows even a short command");
+    }
+
+    #[test]
+    fn the_status_line_ends_with_the_session_folder() {
+        let id = Uuid::new_v4();
+        let mut vm = SessionViewModel {
+            model: "m".into(),
+            session_id: Some(id),
+            ..SessionViewModel::default()
+        };
+        assert_eq!(
+            ViewModelSnapshot::from_vm(&vm).status_line,
+            "m · 0 tok · ask"
+        );
+        let row: SessionMetaWire = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "title": "t",
+            "created_at": "2026-12-15T00:00:00Z",
+            "updated_at": "2026-12-15T00:00:00Z",
+            "message_count": 1,
+            "working_dir": "/home/me/src/modron/",
+        }))
+        .unwrap();
+        vm.sessions = vec![row];
+        assert_eq!(
+            ViewModelSnapshot::from_vm(&vm).status_line,
+            "m · 0 tok · ask · in modron"
+        );
     }
 
     #[test]
