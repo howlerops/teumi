@@ -136,11 +136,6 @@ fn chat_frame(
             }))
     } else {
         frame
-            .child(web_gutter(chat::header(model)))
-            .child(web_gutter(
-                text(move || model.with(|m| m.status_line.clone())).text_color(muted()),
-            ))
-            .child(nav_bar(actions.clone()))
     };
     frame
         .child(when(move || nav.with(|n| matches!(n.screen, Screen::Chat | Screen::Agent)), {
@@ -278,6 +273,23 @@ fn chat_frame(
                 )
             }
         }))
+        .child(status_dock(model, actions))
+}
+
+/// The terminal's status surface, under the open screen (on the chat, right
+/// under the composer): the core's status line, the header line (connection,
+/// provider, running, hint, session, goal) and the openers. Nothing on the
+/// web, which draws its own bar and strip.
+fn status_dock(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> AnyElement {
+    if WEB_CONTROLS {
+        return view().into_element();
+    }
+    view()
+        .flex_col()
+        .child(text(move || model.with(|m| m.status_line.clone())).text_color(muted()))
+        .child(chat::header(model))
+        .child(nav_bar(actions))
+        .into_element()
 }
 
 /// The automations screen (`/automations`): the filter, the rows (the core's
@@ -1047,15 +1059,6 @@ fn portal_bar(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> Bar {
         .action(ui::action(REFRESH_LABEL, actions.clone(), UiAction::RefreshPortal))
         .action(cloud)
         .action(ui::action(SIGN_OUT_LABEL, actions, UiAction::SignOut))
-}
-
-/// The web's gutter around a chat-frame row (the terminal keeps its layout).
-fn web_gutter<V: Styled>(v: V) -> V {
-    if WEB_CONTROLS {
-        ui::gutter(v)
-    } else {
-        v
-    }
 }
 
 /// A pressable word (web): one button that sends `action`.

@@ -71,7 +71,7 @@ rule, not by memory.
 | Platform chrome | None (fullscreen terminal) | Browser chrome |
 | Remote-control registration | `/remote-control <bridge-url>` slash command, prints the share URL | The same command, from the slash popup or the share control |
 | Presentation of per-turn meta | Lines after each turn | Set by the web view in app/src/chat.rs; the words are the shared ones |
-| Chat chrome | Status surface lines around the transcript; Enter sends; `esc to interrupt` hint | Top bar (sessions, title and connection state with a details row, settings, help), status strip above a bordered composer, send / stop / queue / attach buttons; the Esc hint is not shown |
+| Chat chrome | Ruled composer with a `>` prompt glyph; status, header and openers docked under it; Enter sends; `esc to interrupt` hint | Top bar (sessions, title and connection state with a details row, settings, help), status strip above a bordered composer, send / stop / queue / attach buttons; the Esc hint is not shown |
 | Connection loss | Status word `reconnecting` while the driver retries; no retry key (Esc leaves) | The same word in a banner with a `retry now` button |
 | Confirmations | Inline question with y / n keys | Modal dialog with the same two words as buttons |
 | Credentials rows | Enter does the row's default; `k` opens key entry; a hint line on the selected row | `sign in` and `api key` buttons on a row that can sign in |

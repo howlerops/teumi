@@ -224,6 +224,62 @@ fn status_strings_render_verbatim() {
 }
 
 #[test]
+fn header_parts_are_separated_not_run_together() {
+    let mut h = Harness::new();
+    h.push(&fixture());
+    h.wait_for("header", |s| s.contains("connected \u{b7} anthropic \u{b7} "));
+    let screen = h.screen();
+    assert!(!screen.contains("connectedanthropic"), "header parts ran together\n{screen}");
+    assert!(screen.contains(" running 0s \u{b7} esc to interrupt"), "no elapsed time\n{screen}");
+}
+
+#[test]
+fn status_sits_under_a_framed_composer() {
+    let mut h = Harness::new();
+    h.push(&fixture());
+    h.wait_for("header", |s| s.contains("connected \u{b7} anthropic"));
+    let screen = h.screen();
+    let rows: Vec<&str> = screen.lines().collect();
+    let prompt = rows
+        .iter()
+        .rposition(|r| r.trim_start().starts_with(modron_app::chat::PROMPT_GLYPH.trim()))
+        .unwrap_or_else(|| panic!("no prompt row\n{screen}"));
+    let header =
+        rows.iter().position(|r| r.contains("connected \u{b7} anthropic")).expect("header row");
+    assert!(rows[prompt - 1].trim_start().starts_with('\u{2500}'), "no rule above\n{screen}");
+    assert!(rows[prompt + 1].trim_start().starts_with('\u{2500}'), "no rule below\n{screen}");
+    assert!(header > prompt, "status should sit under the composer\n{screen}");
+}
+
+#[test]
+fn the_last_error_is_marked_and_the_last_note_is_not() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    snapshot.last_note = Some("resumed session".into());
+    snapshot.last_error = Some("provider `anthropic` error: connection error".into());
+    h.push(&snapshot);
+    h.wait_for("error row", |s| s.contains("provider `anthropic` error"));
+    let screen = h.screen();
+    assert!(
+        screen.contains("\u{2717} provider `anthropic` error: connection error"),
+        "error row has no mark\n{screen}"
+    );
+    assert!(!screen.contains("\u{2717} resumed session"), "note marked as an error\n{screen}");
+}
+
+#[test]
+fn approval_options_are_spaced_apart() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    pending(&mut snapshot);
+    h.push(&snapshot);
+    h.wait_for("approval labels", |s| s.contains("allow once"));
+    let screen = h.screen();
+    assert!(!screen.contains("oncea "), "approval options ran together\n{screen}");
+    assert!(screen.contains("allow once   a allow all   n deny"), "{screen}");
+}
+
+#[test]
 fn pending_approval_shows_all_three_labels() {
     let mut h = Harness::new();
     let mut snapshot = fixture();

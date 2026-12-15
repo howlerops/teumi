@@ -1237,6 +1237,8 @@ pub struct Model {
     pub goal: String,
     /// The running spinner frame (empty when idle, so it stops).
     pub spinner: String,
+    /// How long the current turn has run ("12s", "1m 05s"); empty when idle.
+    pub elapsed: String,
     /// The header hint: the interrupt hint while running, else the rotating
     /// idle hint while the composer is empty (empty otherwise).
     pub hint: String,
@@ -1248,6 +1250,7 @@ impl Model {
             attachments: staged_labels(),
             goal: modron_mobile_core::view::goal_label(&s.goal),
             spinner: spinner_text(s.running, ANIM_TICK.load(Ordering::SeqCst)),
+            elapsed: run_elapsed(s.running, Instant::now()),
             hint: hint_text(
                 s.running,
                 composer_text().is_empty(),
@@ -2128,6 +2131,30 @@ pub fn hint_text(running: bool, composer_empty: bool, tick: u64) -> String {
     }
 }
 
+/// When the running turn started on the app clock (None while idle).
+static RUN_STARTED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How long the current turn has run, as [`elapsed_label`] words. The first
+/// running snapshot starts the clock and an idle one stops it.
+fn run_elapsed(running: bool, now: Instant) -> String {
+    let mut started = RUN_STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !running {
+        *started = None;
+        return String::new();
+    }
+    elapsed_label(now.since(*started.get_or_insert(now)))
+}
+
+/// A turn's running time in short words: "8s", then "1m 05s".
+pub fn elapsed_label(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
 /// The spinner glyph: the frame while a turn runs, nothing when idle.
 pub fn spinner_text(running: bool, tick: u64) -> String {
     if running {
@@ -2223,7 +2250,40 @@ fn transcript_row(model: Signal<Model>, at: Position) -> impl IntoElement {
         ))
 }
 
+/// The separator between the terminal header's parts.
+pub const HEADER_SEPARATOR: &str = " \u{b7} ";
+
+/// The terminal header as one line: the connection, the provider, the
+/// spinner frame with the running word and the turn's elapsed time, the hint, the session id and the
+/// goal, empty parts left out, joined with `HEADER_SEPARATOR`. The web keeps
+/// one element per part (they wrap); the terminal has no gap between flex
+/// children, so separate texts would run together.
+pub fn header_line(m: &Model) -> String {
+    let live = [m.spinner.as_str(), m.running.as_str(), m.elapsed.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    [
+        m.connection.as_str(),
+        m.provider.as_str(),
+        live.as_str(),
+        m.hint.as_str(),
+        m.session.as_str(),
+        m.goal.as_str(),
+    ]
+    .into_iter()
+    .filter(|s| !s.trim().is_empty())
+    .collect::<Vec<_>>()
+    .join(HEADER_SEPARATOR)
+}
+
 pub(crate) fn header(model: Signal<Model>) -> View {
+    if !WEB_CONTROLS {
+        return view().child(
+            text(move || model.with(header_line)).text_color(move || token_ink("muted-foreground")),
+        );
+    }
     view()
         .flex_row()
         .when(WEB_CONTROLS, |v| v.flex_wrap())
@@ -2356,8 +2416,31 @@ fn tool_rows(m: &Model) -> Vec<String> {
     m.tool_rows[start..].to_vec()
 }
 
+/// The mark that opens the terminal's error row, as on a failed tool row.
+pub const ERROR_MARK: &str = "\u{2717} ";
+
+/// The note rows: the core's last note, then its last error. The error row
+/// carries [`ERROR_MARK`] so it reads as an error, not as one more note.
 fn note_rows(m: &Model) -> Vec<String> {
-    m.notes.clone()
+    m.notes
+        .iter()
+        .map(|n| {
+            if m.error.as_deref() == Some(n.as_str()) {
+                format!("{ERROR_MARK}{n}")
+            } else {
+                n.clone()
+            }
+        })
+        .collect()
+}
+
+/// A note row's colour: an error row is destructive, other notes are dim.
+fn note_token(line: &str) -> &'static str {
+    if line.starts_with(ERROR_MARK) {
+        "destructive"
+    } else {
+        style_token(Style::Meta)
+    }
 }
 
 /// The live tool strip: the turn summary line, then the latest tool rows.
@@ -2559,8 +2642,23 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
         .child(text(move || {
             model.with(|m| m.approval.as_ref().map(|a| a.args_summary.clone()).unwrap_or_default())
         }))
-        .child(view().flex_row().child(option(0)).child(option(1)).child(option(2)))
+        .child(if WEB_CONTROLS {
+            view().flex_row().child(option(0)).child(option(1)).child(option(2))
+        } else {
+            // The terminal has no gap between flex children: a spacer keeps
+            // `y allow once`, `a allow all` and `n deny` apart.
+            view()
+                .flex_row()
+                .child(option(0))
+                .child(text(APPROVAL_OPTION_GAP))
+                .child(option(1))
+                .child(text(APPROVAL_OPTION_GAP))
+                .child(option(2))
+        })
 }
+
+/// The space between the terminal approval strip's options.
+const APPROVAL_OPTION_GAP: &str = "   ";
 
 /// The web-only composer controls: Queue beside the composer (queues the
 /// composer text, as Alt+Enter does), and Stop while a turn runs.
@@ -2839,7 +2937,7 @@ pub fn screen(
         }))
         .child(swarm_slots(model, nav, actions.clone()))
         .child(row_slots(model, ATTACH_SLOTS, attachment_rows, dim_token, true))
-        .child(row_slots(model, NOTE_SLOTS, note_rows, dim_token, true))
+        .child(row_slots(model, NOTE_SLOTS, note_rows, note_token, true))
         .child(row_slots(model, STEER_SLOTS, steer_rows, dim_token, true))
         .child(when(
             move || model.with(|m| !m.reasoning.is_empty()),
@@ -2865,10 +2963,43 @@ pub fn screen(
         }))
         .child(slash_list(draft, nav, actions.clone()))
         .child(queue_chips(model, actions.clone()))
-        .child(composer)
+        .child(composer_box(composer))
         .child(composer_controls(model, draft, actions))
         .into_element()
 }
+
+/// The terminal composer's prompt mark, before the first line.
+pub const PROMPT_GLYPH: &str = "\u{276f} ";
+
+/// The terminal composer: a rule above and below, the prompt mark, then the
+/// input. The status surface sits under it (`screens::chat_frame`), so what
+/// you type and what the session is doing are read in one place.
+fn composer_box(composer: impl IntoElement) -> impl IntoElement {
+    view()
+        .flex_col()
+        .w_full()
+        .child(rule())
+        .child(
+            view()
+                .flex_row()
+                .w_full()
+                .child(text(PROMPT_GLYPH).text_color(move || token_ink(style_token(Style::Bold))))
+                .child(view().flex_1().child(composer)),
+        )
+        .child(rule())
+}
+
+/// A horizontal rule across the terminal: one line of box drawing, clipped
+/// to the width (NSH's terminal draws no border on a small box).
+fn rule() -> impl IntoElement {
+    text(RULE_LINE.as_str())
+        .number_of_lines(1u32)
+        .text_overflow(nsh_core::EllipsizeMode::Clip)
+        .text_color(move || token_ink("muted-foreground"))
+}
+
+/// Wider than any terminal; `rule` clips it.
+static RULE_LINE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "\u{2500}".repeat(512));
 
 /// The live sub-agent rows. On the web each row is a button that opens its
 /// agent screen; the terminal opens the first agent with Ctrl+A.
@@ -3423,6 +3554,15 @@ mod tests {
             Model::from_snapshot(&running).lines.is_empty(),
             "a running blank session shows nothing"
         );
+    }
+
+    #[test]
+    fn the_elapsed_label_counts_seconds_then_minutes() {
+        use std::time::Duration;
+        assert_eq!(elapsed_label(Duration::from_millis(900)), "0s");
+        assert_eq!(elapsed_label(Duration::from_secs(42)), "42s");
+        assert_eq!(elapsed_label(Duration::from_secs(65)), "1m 05s");
+        assert_eq!(elapsed_label(Duration::from_secs(600)), "10m 00s");
     }
 
     #[test]
