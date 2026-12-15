@@ -113,6 +113,16 @@ struct Inner {
     locks: Mutex<HashMap<SessionId, Arc<std::sync::Mutex<()>>>>,
 }
 
+/// Whether an event counts toward a session's `message_count` (the sessions
+/// list's "N messages"): the user's tasks and steers (`Task`), the model's
+/// messages and tool results.
+fn counts_as_message(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::Task { .. } | SessionEvent::Message { .. } | SessionEvent::ToolResult { .. }
+    )
+}
+
 impl Inner {
     fn session_lock(&self, id: SessionId) -> Arc<std::sync::Mutex<()>> {
         let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
@@ -533,15 +543,7 @@ impl JsonlSessionStore {
             Error::Session(format!("could not replace transcript for {id}: {e}"))
         })?;
         let (events, len) = inner.read_transcript(id)?;
-        let message_count = events
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event,
-                    SessionEvent::Message { .. } | SessionEvent::ToolResult { .. }
-                )
-            })
-            .count() as u32;
+        let message_count = events.iter().filter(|e| counts_as_message(e)).count() as u32;
         let now = modron_types::Timestamp::now();
         let mut meta = inner.read_meta(id).unwrap_or(SessionMeta {
             id,
@@ -607,10 +609,7 @@ impl SessionStore for JsonlSessionStore {
         // Serialize on the async side; the blocking pool only touches disk.
         let line = serde_json::to_string(event)
             .map_err(|e| Error::Session(format!("could not serialize event: {e}")))?;
-        let meta_bump = matches!(
-            event,
-            SessionEvent::Message { .. } | SessionEvent::ToolResult { .. }
-        );
+        let meta_bump = counts_as_message(event);
         self.block(move |inner| inner.append_sync(id, &line, meta_bump))
             .await
     }
@@ -707,10 +706,7 @@ impl SessionStore for JsonlSessionStore {
                 serde_json::to_string(event)
                     .map_err(|e| Error::Session(format!("could not serialize event: {e}")))?,
             );
-            if matches!(
-                event,
-                SessionEvent::Message { .. } | SessionEvent::ToolResult { .. }
-            ) {
+            if counts_as_message(event) {
                 meta_bumps += 1;
             }
         }
@@ -796,11 +792,12 @@ mod tests {
         for event in sample_events() {
             store.append(meta.id, &event).await.unwrap();
         }
-        // 2 Messages + 1 ToolResult count; Task/ModelSelected/Usage do not.
+        // The Task, 2 Messages and 1 ToolResult count; ModelSelected and
+        // Usage do not.
         let listed = store.list().await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, meta.id);
-        assert_eq!(listed[0].message_count, 3);
+        assert_eq!(listed[0].message_count, 4);
         assert!(listed[0].updated_at >= listed[0].created_at);
         assert_eq!(listed[0].title, "counting");
     }
@@ -1296,8 +1293,9 @@ mod fork_lineage_tests {
                 turn: 2
             })
         );
-        // The message counter follows the copied messages, not the source's.
-        assert_eq!(meta.message_count, 2);
+        // The message counter follows the copied tasks and messages, not
+        // the source's.
+        assert_eq!(meta.message_count, 4);
     }
 
     #[tokio::test]

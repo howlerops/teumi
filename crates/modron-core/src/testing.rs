@@ -281,7 +281,10 @@ impl SessionStore for InMemoryStore {
             turn: kept,
         });
         for event in &events[..cut] {
-            if matches!(event, SessionEvent::Message { .. }) {
+            if matches!(
+                event,
+                SessionEvent::Task { .. } | SessionEvent::Message { .. }
+            ) {
                 record.meta.message_count += 1;
             }
             record.events.push(event.clone());
@@ -294,7 +297,10 @@ impl SessionStore for InMemoryStore {
         let record = sessions
             .get_mut(&id)
             .ok_or_else(|| Error::Session(format!("unknown session {id}")))?;
-        if matches!(event, SessionEvent::Message { .. }) {
+        if matches!(
+            event,
+            SessionEvent::Task { .. } | SessionEvent::Message { .. }
+        ) {
             record.meta.message_count += 1;
         }
         record.meta.updated_at = modron_types::Timestamp::now();
@@ -445,7 +451,8 @@ mod tests {
         let listed = store.list().await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].title, "title");
-        assert_eq!(listed[0].message_count, 1);
+        // The task and the reply both count (the sessions list's messages).
+        assert_eq!(listed[0].message_count, 2);
 
         assert!(store.load(Uuid::new_v4()).await.is_err());
         assert!(store
