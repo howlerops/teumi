@@ -224,6 +224,27 @@ fn status_strings_render_verbatim() {
 }
 
 #[test]
+fn header_parts_are_separated_not_run_together() {
+    let mut h = Harness::new();
+    h.push(&fixture());
+    h.wait_for("header", |s| s.contains("connected \u{b7} anthropic \u{b7} running"));
+    let screen = h.screen();
+    assert!(!screen.contains("connectedanthropic"), "header parts ran together\n{screen}");
+}
+
+#[test]
+fn approval_options_are_spaced_apart() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    pending(&mut snapshot);
+    h.push(&snapshot);
+    h.wait_for("approval labels", |s| s.contains("allow once"));
+    let screen = h.screen();
+    assert!(!screen.contains("oncea "), "approval options ran together\n{screen}");
+    assert!(screen.contains("allow once   a allow all   n deny"), "{screen}");
+}
+
+#[test]
 fn pending_approval_shows_all_three_labels() {
     let mut h = Harness::new();
     let mut snapshot = fixture();

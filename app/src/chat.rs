@@ -2223,7 +2223,40 @@ fn transcript_row(model: Signal<Model>, at: Position) -> impl IntoElement {
         ))
 }
 
+/// The separator between the terminal header's parts.
+pub const HEADER_SEPARATOR: &str = " \u{b7} ";
+
+/// The terminal header as one line: the connection, the provider, the
+/// running word with its spinner frame, the hint, the session id and the
+/// goal, empty parts left out, joined with `HEADER_SEPARATOR`. The web keeps
+/// one element per part (they wrap); the terminal has no gap between flex
+/// children, so separate texts would run together.
+pub fn header_line(m: &Model) -> String {
+    let live = [m.running.as_str(), m.spinner.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    [
+        m.connection.as_str(),
+        m.provider.as_str(),
+        live.as_str(),
+        m.hint.as_str(),
+        m.session.as_str(),
+        m.goal.as_str(),
+    ]
+    .into_iter()
+    .filter(|s| !s.trim().is_empty())
+    .collect::<Vec<_>>()
+    .join(HEADER_SEPARATOR)
+}
+
 pub(crate) fn header(model: Signal<Model>) -> View {
+    if !WEB_CONTROLS {
+        return view().child(
+            text(move || model.with(header_line)).text_color(move || token_ink("muted-foreground")),
+        );
+    }
     view()
         .flex_row()
         .when(WEB_CONTROLS, |v| v.flex_wrap())
@@ -2559,8 +2592,23 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
         .child(text(move || {
             model.with(|m| m.approval.as_ref().map(|a| a.args_summary.clone()).unwrap_or_default())
         }))
-        .child(view().flex_row().child(option(0)).child(option(1)).child(option(2)))
+        .child(if WEB_CONTROLS {
+            view().flex_row().child(option(0)).child(option(1)).child(option(2))
+        } else {
+            // The terminal has no gap between flex children: a spacer keeps
+            // `y allow once`, `a allow all` and `n deny` apart.
+            view()
+                .flex_row()
+                .child(option(0))
+                .child(text(APPROVAL_OPTION_GAP))
+                .child(option(1))
+                .child(text(APPROVAL_OPTION_GAP))
+                .child(option(2))
+        })
 }
+
+/// The space between the terminal approval strip's options.
+const APPROVAL_OPTION_GAP: &str = "   ";
 
 /// The web-only composer controls: Queue beside the composer (queues the
 /// composer text, as Alt+Enter does), and Stop while a turn runs.
