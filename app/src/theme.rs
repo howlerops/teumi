@@ -82,6 +82,14 @@ pub fn saved_installed() -> Choice {
     store.map(|store| saved(store.as_ref())).unwrap_or_default()
 }
 
+/// True on a first run: a store is installed and holds no saved theme yet.
+/// The terminal's welcome then names `/theme` and `/help`; picking a theme
+/// saves it, so the hint shows only until then.
+pub fn first_run() -> bool {
+    let store = STORE.lock().ok().and_then(|slot| slot.clone());
+    store.is_some_and(|store| store.read().is_none())
+}
+
 /// Draws the app with `choice`, and saves it when `remember` is set (a
 /// choice the user made; a restore on startup is not saved). A failed save
 /// keeps the choice for this run only.

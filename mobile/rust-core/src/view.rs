@@ -128,6 +128,11 @@ pub const WELCOME_TAGLINE: &str = "a token-efficient Rust coding agent";
 pub const WELCOME_KEYS: &str =
     "enter send \u{b7} shift+enter newline \u{b7} pgup/pgdn scroll \u{b7} esc interrupt";
 
+/// The welcome's first-run row: where to set the look and find the keys.
+/// The terminal shows it until a theme is saved.
+pub const WELCOME_FIRST_RUN: &str =
+    "new here? /theme picks a look (dark, light or system) \u{b7} /help lists every key and command";
+
 /// The welcome banner rows for a blank session: the app name and version,
 /// the tagline, and the model with the key hints. The app passes its own
 /// version.

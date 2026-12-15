@@ -1274,11 +1274,7 @@ impl Model {
                 // A blank idle session shows the welcome banner; the first
                 // row (the task echo, a note) replaces it.
                 let welcome = vec![RenderedRow {
-                    lines: modron_mobile_core::view::welcome_lines_in(
-                        &s.model,
-                        env!("CARGO_PKG_VERSION"),
-                        session_folder(s).as_deref(),
-                    ),
+                    lines: welcome_banner(s, crate::theme::first_run()),
                     entry: TranscriptEntry::Model {
                         model: s.model.clone(),
                         reason: "welcome".into(),
@@ -1330,6 +1326,22 @@ impl Model {
                 .unwrap_or_default(),
         }
     }
+}
+
+/// The terminal's welcome rows: the shared banner, plus the first-run row
+/// (where to set the look and find the keys) above its closing blank line
+/// until a theme is saved.
+fn welcome_banner(s: &ViewModelSnapshot, first_run: bool) -> Vec<String> {
+    let mut lines = modron_mobile_core::view::welcome_lines_in(
+        &s.model,
+        env!("CARGO_PKG_VERSION"),
+        session_folder(s).as_deref(),
+    );
+    if first_run {
+        let at = lines.len().saturating_sub(1);
+        lines.insert(at, format!("  {}", modron_mobile_core::view::WELCOME_FIRST_RUN));
+    }
+    lines
 }
 
 /// The folder the current session runs in, from its row in the session
@@ -3707,6 +3719,18 @@ mod tests {
         let s = ViewModelSnapshot { session_id: Some(id), ..Default::default() };
         assert_eq!(Model::from_snapshot(&s).session, "1234abcd");
         assert_eq!(Model::from_snapshot(&ViewModelSnapshot::default()).session, "");
+    }
+
+    #[test]
+    fn a_first_run_welcome_names_theme_and_help_above_the_closing_blank() {
+        let s = ViewModelSnapshot { model: "m1".into(), ..Default::default() };
+        let plain = welcome_banner(&s, false);
+        let first = welcome_banner(&s, true);
+        assert_eq!(first.len(), plain.len() + 1);
+        let hint = &first[first.len() - 2];
+        assert!(hint.contains("/theme") && hint.contains("/help"), "{hint}");
+        assert_eq!(first.last().map(String::as_str), Some(""));
+        assert!(!plain.iter().any(|l| l.contains("new here")));
     }
 
     #[test]
