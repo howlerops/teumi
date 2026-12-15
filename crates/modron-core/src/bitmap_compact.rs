@@ -262,7 +262,7 @@ fn wrap_ascii(text: &str, budget: usize) -> Vec<Vec<u8>> {
 /// receives the PNG as an ordinary (ignored) attachment.
 pub fn vision_capable(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
-    ["claude-", "glm-5.3", "gpt-6", "gpt-5.6"]
+    ["claude-", "glm-5.4", "glm-5.3", "gpt-6", "gpt-5.6"]
         .iter()
         .any(|prefix| model.starts_with(prefix))
 }
@@ -388,11 +388,13 @@ mod tests {
         for model in [
             "claude-opus-5-5",
             "claude-sonnet-5-5",
+            "glm-5.4",
             "glm-5.3",
             "glm-5.3-air",
             "GLM-5.3",
             "gpt-6",
             "gpt-6-mini",
+            "gpt-6.3-astra",
             "gpt-5.6-turbo",
         ] {
             assert!(vision_capable(model), "{model} should be vision-capable");
