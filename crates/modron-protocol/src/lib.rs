@@ -2364,6 +2364,7 @@ mod tests {
                         bytes: Some(64),
                         is_error: false,
                         done: true,
+                        call_id: None,
                     }],
                     ..LiveState::default()
                 },

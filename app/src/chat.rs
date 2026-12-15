@@ -2260,6 +2260,10 @@ pub(crate) fn style_token(style: Style) -> &'static str {
 /// The colour token of a tool row, by its shared status mark: `✓` success,
 /// `✗` destructive, anything else (`● name …`) the tool colour.
 pub(crate) fn tool_row_token(line: &str) -> &'static str {
+    // A change row under a tool (the shared preview, indented).
+    if let Some(change) = line.strip_prefix(modron_mobile_core::view::TOOL_PREVIEW_INDENT) {
+        return preview_token(change);
+    }
     if line.starts_with('\u{2713}') {
         "success"
     } else if line.starts_with('\u{2717}') {
@@ -3716,6 +3720,15 @@ mod tests {
             Model::from_snapshot(&running).lines.is_empty(),
             "a running blank session shows nothing"
         );
+    }
+
+    #[test]
+    fn change_rows_in_the_tool_panel_take_the_diff_colours() {
+        assert_eq!(tool_row_token("\u{2713} edit \u{2014} 12 B"), "success");
+        assert_eq!(tool_row_token("    - old line"), "destructive");
+        assert_eq!(tool_row_token("    + new line"), "success");
+        assert_eq!(tool_row_token("    $ cargo test"), style_token(Style::Meta));
+        assert_eq!(tool_row_token("\u{25cf} bash \u{2026}"), "tool");
     }
 
     #[test]

@@ -988,9 +988,25 @@ pub struct RenderedRow {
 
 /// The change an approval would make, as diff rows for the approval prompt:
 /// `- ` for removed text and `+ ` for added text (edit, edit_lines, write),
-/// at most `max` rows, the last one saying how many more there are. Other
-/// tools have no preview (their one-line summary already says it).
+/// at most `max` rows, the last one saying how many more there are. A bash
+/// command that the one-line summary would cut shows whole as `$ ` rows.
+/// Other tools have no preview (their one-line summary already says it).
 pub fn approval_preview(tool: &str, args: &serde_json::Value, max: usize) -> Vec<String> {
+    change_rows(tool, args, max, false)
+}
+
+/// The approval's args summary cuts a command at this many characters.
+const SUMMARY_COMMAND_CHARS: usize = 80;
+
+/// [`approval_preview`]'s rows; `short_commands` also shows a bash command
+/// that the one-line summary already shows whole (the tool panel has no
+/// summary of its arguments).
+fn change_rows(
+    tool: &str,
+    args: &serde_json::Value,
+    max: usize,
+    short_commands: bool,
+) -> Vec<String> {
     let field = |name: &str| args.get(name).and_then(|v| v.as_str()).unwrap_or("");
     let mark = |prefix: &'static str, text: &str| -> Vec<String> {
         text.lines()
@@ -1018,12 +1034,48 @@ pub fn approval_preview(tool: &str, args: &serde_json::Value, max: usize) -> Vec
             rows
         }
         "write" => mark("+ ", field("content")),
+        // The whole command, when the summary would cut it.
+        "bash" => {
+            let command = field("command");
+            let cut = command.contains('\n') || command.chars().count() > SUMMARY_COMMAND_CHARS;
+            if short_commands || cut {
+                mark("$ ", command)
+            } else {
+                Vec::new()
+            }
+        }
         _ => Vec::new(),
     };
     if max > 0 && rows.len() > max {
         let more = rows.len() - (max - 1);
         rows.truncate(max - 1);
         rows.push(format!("\u{2026} {more} more lines"));
+    }
+    rows
+}
+
+/// Rows of change shown under each tool in the detail panel.
+pub const TOOL_PREVIEW_ROWS: usize = 4;
+
+/// The indent of a change row under its tool in the detail panel.
+pub const TOOL_PREVIEW_INDENT: &str = "    ";
+
+/// The tool detail panel's rows: each tool's summary, then what the call
+/// changed (the approval preview: `- `/`+ ` rows for an edit or write, the
+/// `$ ` command for bash), indented and capped at [`TOOL_PREVIEW_ROWS`].
+/// A call whose arguments are not known yet shows its summary alone.
+pub fn tool_detail_rows(events: &[ToolEvent], calls: &BTreeMap<String, ToolCall>) -> Vec<String> {
+    let mut rows = Vec::with_capacity(events.len());
+    for event in events {
+        rows.push(event.summary());
+        let Some(call) = event.call_id.as_ref().and_then(|id| calls.get(id)) else {
+            continue;
+        };
+        rows.extend(
+            change_rows(&call.name, &call.arguments, TOOL_PREVIEW_ROWS, true)
+                .into_iter()
+                .map(|row| format!("{TOOL_PREVIEW_INDENT}{row}")),
+        );
     }
     rows
 }
@@ -1281,6 +1333,11 @@ pub struct SessionViewModel {
     /// shows it while the run is live and the configured model otherwise.
     #[serde(default)]
     pub turn_model: Option<String>,
+    /// The current run's tool calls by call id (tool name and arguments),
+    /// from the persisted assistant messages; a new task clears them. The
+    /// tool panel uses them to show what each call changed.
+    #[serde(default, skip)]
+    pub tool_calls: BTreeMap<String, ToolCall>,
     pub streaming_text: String,
     pub streaming_reasoning: String,
     /// Whether streamed reasoning surfaces at all (AGENTS.md streaming
@@ -1616,7 +1673,7 @@ impl ViewModelSnapshot {
             show_reasoning: vm.show_reasoning,
             tool_lines: vm.turn_tools.iter().map(ToolEvent::summary).collect(),
             turn_summary_line: vm.turn_summary_line(),
-            tool_detail: detail.iter().map(ToolEvent::summary).collect(),
+            tool_detail: tool_detail_rows(detail, &vm.tool_calls),
             tool_detail_title: if detail.is_empty() {
                 String::new()
             } else {
@@ -1790,12 +1847,18 @@ impl FoldState {
                 vm.pending_steers.remove(index);
             } else {
                 // A new run (not a steer into the live one): no turn has
-                // picked a model yet.
+                // picked a model or called a tool yet.
                 vm.turn_model = None;
+                vm.tool_calls.clear();
             }
         }
         if let SessionEvent::ModelSelected { model, .. } = &event {
             vm.turn_model = Some(model.clone());
+        }
+        if let SessionEvent::Message { message, .. } = &event {
+            for call in &message.tool_calls {
+                vm.tool_calls.insert(call.id.clone(), call.clone());
+            }
         }
         // A persisted assistant message supersedes the streamed buffer
         // (the replayed row carries the authoritative text).
@@ -1913,6 +1976,26 @@ pub(crate) fn fold_snapshot(
             _ => None,
         })
         .unwrap_or_default();
+    // The latest run's routed model and tool calls (since its last task;
+    // a snapshot cannot tell a steer from a new task, so a steer starts
+    // over, which only drops older previews).
+    vm.turn_model = None;
+    vm.tool_calls.clear();
+    for event in events {
+        match event {
+            SessionEvent::Task { .. } => {
+                vm.turn_model = None;
+                vm.tool_calls.clear();
+            }
+            SessionEvent::ModelSelected { model, .. } => vm.turn_model = Some(model.clone()),
+            SessionEvent::Message { message, .. } => {
+                for call in &message.tool_calls {
+                    vm.tool_calls.insert(call.id.clone(), call.clone());
+                }
+            }
+            _ => {}
+        }
+    }
     vm.history = rows;
     vm.new_entries = entries;
     cap_rows(&mut vm.history);
@@ -2557,6 +2640,66 @@ mod tests {
             vec!["+ 1", "+ 2", "\u{2026} 3 more lines"]
         );
         assert!(approval_preview("bash", &serde_json::json!({"command": "ls"}), 6).is_empty());
+    }
+
+    #[test]
+    fn the_tool_panel_shows_what_each_call_changed() {
+        let mut calls = BTreeMap::new();
+        calls.insert(
+            "c1".to_string(),
+            ToolCall {
+                id: "c1".into(),
+                name: "edit".into(),
+                arguments: serde_json::json!({
+                    "path": "src/lib.rs",
+                    "old_string": "a\nb\nc",
+                    "new_string": "x\ny\nz",
+                }),
+            },
+        );
+        let event = |name: &str, call: Option<&str>| ToolEvent {
+            name: name.into(),
+            bytes: Some(10),
+            is_error: false,
+            done: true,
+            call_id: call.map(str::to_string),
+        };
+        let rows = tool_detail_rows(
+            &[
+                event("edit", Some("c1")),
+                event("read", Some("c2")),
+                event("glob", None),
+            ],
+            &calls,
+        );
+        assert_eq!(rows[0], event("edit", None).summary());
+        assert_eq!(rows[1], "    - a");
+        assert_eq!(rows[4], "    \u{2026} 3 more lines", "capped at four rows");
+        assert_eq!(
+            rows[5],
+            event("read", None).summary(),
+            "no arguments, no preview"
+        );
+        assert_eq!(rows.len(), 7);
+        calls.insert(
+            "c3".to_string(),
+            ToolCall {
+                id: "c3".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({ "command": "ls" }),
+            },
+        );
+        let rows = tool_detail_rows(&[event("bash", Some("c3"))], &calls);
+        assert_eq!(rows[1], "    $ ls", "the panel shows even a short command");
+    }
+
+    #[test]
+    fn a_long_bash_approval_shows_the_whole_command() {
+        let command = format!("cargo test --workspace -- {}\necho done", "x".repeat(90));
+        let rows = approval_preview("bash", &serde_json::json!({ "command": command }), 6);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].starts_with("$ cargo test") && rows[0].ends_with(&"x".repeat(90)));
+        assert_eq!(rows[1], "$ echo done");
     }
 
     #[test]
