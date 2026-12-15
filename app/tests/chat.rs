@@ -234,6 +234,15 @@ fn header_parts_are_separated_not_run_together() {
 }
 
 #[test]
+fn a_provider_retry_shows_in_the_header() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    snapshot.running_label = "retrying (2), waiting 2s".into();
+    h.push(&snapshot);
+    h.wait_for("retry", |s| s.contains("retrying (2), waiting 2s"));
+}
+
+#[test]
 fn status_sits_under_a_framed_composer() {
     let mut h = Harness::new();
     h.push(&fixture());

@@ -576,6 +576,11 @@ impl SessionHandle {
                     },
                 );
             }
+            // Transient: nothing to buffer, a late joiner never needs it.
+            Some(delta @ WireDelta::Retrying { .. }) => {
+                let mut seq = lock(&self.seq);
+                self.publish_locked(&mut seq, Payload::Delta { delta });
+            }
             // `ToolCallReady` never reaches sinks (engine intercepts it).
             None => {}
         }

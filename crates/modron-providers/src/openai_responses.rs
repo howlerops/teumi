@@ -1002,8 +1002,9 @@ mod tests {
             match d {
                 modron_core::StreamDelta::Text(_) => text += 1,
                 modron_core::StreamDelta::Reasoning(_) => reasoning += 1,
-                modron_core::StreamDelta::ToolCallReady(_) => {}
-                modron_core::StreamDelta::Done => {}
+                modron_core::StreamDelta::ToolCallReady(_)
+                | modron_core::StreamDelta::Retrying { .. }
+                | modron_core::StreamDelta::Done => {}
             }
         }
         assert_eq!((text, reasoning), (2, 1));

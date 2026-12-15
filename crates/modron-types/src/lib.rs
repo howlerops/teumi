@@ -281,6 +281,11 @@ pub enum StreamDelta {
     /// pattern); sinks never see this variant — the engine driver
     /// intercepts it.
     ToolCallReady(ToolCall),
+    /// The provider failed before sending any output and the turn will be
+    /// sent again after a backoff. `retry` counts retries from 1; `wait_ms`
+    /// is the backoff about to start. UI effect: a transient "retrying (n),
+    /// waiting Xs" line until the next delta of the turn arrives.
+    Retrying { retry: u32, wait_ms: u64 },
     /// The stream terminated cleanly.
     Done,
 }
