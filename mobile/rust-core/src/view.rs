@@ -132,14 +132,42 @@ pub const WELCOME_KEYS: &str =
 /// the tagline, and the model with the key hints. The app passes its own
 /// version.
 pub fn welcome_lines(model: &str, version: &str) -> Vec<String> {
-    vec![
+    welcome_lines_in(model, version, None)
+}
+
+/// [`welcome_lines`] with the folder the session runs in, as its own row
+/// under the model (`in ~/code/modron`). Before the first snapshot names a
+/// model the model part is left out, so the row never reads `model  ·`.
+pub fn welcome_lines_in(model: &str, version: &str, folder: Option<&str>) -> Vec<String> {
+    let keys = if model.trim().is_empty() {
+        format!("  {WELCOME_KEYS}")
+    } else {
+        format!("  {}  \u{b7}  {WELCOME_KEYS}", welcome_model_line(model))
+    };
+    let mut lines = vec![
         String::new(),
         welcome_title(version),
         format!("  {WELCOME_TAGLINE}"),
         String::new(),
-        format!("  {}  \u{b7}  {WELCOME_KEYS}", welcome_model_line(model)),
-        String::new(),
-    ]
+        keys,
+    ];
+    if let Some(folder) = folder.filter(|f| !f.trim().is_empty()) {
+        lines.push(format!("  in {folder}"));
+    }
+    lines.push(String::new());
+    lines
+}
+
+/// A folder for display: the home directory shown as `~`.
+pub fn display_folder(path: &str, home: Option<&str>) -> String {
+    match home.filter(|h| !h.is_empty() && *h != "/") {
+        Some(home) if path == home => "~".to_string(),
+        Some(home) => match path.strip_prefix(home) {
+            Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+            _ => path.to_string(),
+        },
+        None => path.to_string(),
+    }
 }
 
 /// The welcome's title (the app name and version), shared by the terminal's
@@ -2634,6 +2662,21 @@ mod tests {
             lines[4]
         );
         assert!(lines[4].contains("enter send") && lines[4].contains("esc interrupt"));
+    }
+
+    #[test]
+    fn the_welcome_leaves_out_an_unknown_model_and_names_the_folder() {
+        let lines = welcome_lines_in("", "0.2.0", Some("~/code/modron"));
+        assert_eq!(lines[4], format!("  {WELCOME_KEYS}"));
+        assert_eq!(lines[5], "  in ~/code/modron");
+        assert_eq!(welcome_lines_in("m", "0.2.0", None).len(), 6);
+        assert_eq!(
+            display_folder("/home/j/code/x", Some("/home/j")),
+            "~/code/x"
+        );
+        assert_eq!(display_folder("/home/j", Some("/home/j")), "~");
+        assert_eq!(display_folder("/home/jo/x", Some("/home/j")), "/home/jo/x");
+        assert_eq!(display_folder("/srv/x", None), "/srv/x");
     }
 
     #[test]

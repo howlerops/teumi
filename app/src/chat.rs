@@ -1274,9 +1274,10 @@ impl Model {
                 // A blank idle session shows the welcome banner; the first
                 // row (the task echo, a note) replaces it.
                 let welcome = vec![RenderedRow {
-                    lines: modron_mobile_core::view::welcome_lines(
+                    lines: modron_mobile_core::view::welcome_lines_in(
                         &s.model,
                         env!("CARGO_PKG_VERSION"),
+                        session_folder(s).as_deref(),
                     ),
                     entry: TranscriptEntry::Model {
                         model: s.model.clone(),
@@ -1327,6 +1328,15 @@ impl Model {
                 .unwrap_or_default(),
         }
     }
+}
+
+/// The folder the current session runs in, from its row in the session
+/// list (the server's working dir), with the home directory as `~`.
+fn session_folder(s: &ViewModelSnapshot) -> Option<String> {
+    let id = s.session_id?;
+    let dir = s.sessions.iter().find(|m| m.id == id)?.working_dir.as_deref()?;
+    let home = std::env::var("HOME").ok();
+    Some(modron_mobile_core::view::display_folder(dir, home.as_deref()))
 }
 
 /// The last `count` lines of `text` (the live reasoning tail).
