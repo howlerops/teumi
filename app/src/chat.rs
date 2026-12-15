@@ -1332,16 +1332,56 @@ impl Model {
 /// (where to set the look and find the keys) above its closing blank line
 /// until a theme is saved.
 fn welcome_banner(s: &ViewModelSnapshot, first_run: bool) -> Vec<String> {
+    let folder = session_folder(s).map(|folder| {
+        let dir = s.session_id.and_then(|id| s.sessions.iter().find(|m| m.id == id));
+        match dir.and_then(|m| m.working_dir.as_deref()).and_then(git_branch) {
+            Some(branch) => format!("{folder} on {branch}"),
+            None => folder,
+        }
+    });
     let mut lines = modron_mobile_core::view::welcome_lines_in(
         &s.model,
         env!("CARGO_PKG_VERSION"),
-        session_folder(s).as_deref(),
+        folder.as_deref(),
     );
     if first_run {
         let at = lines.len().saturating_sub(1);
         lines.insert(at, format!("  {}", modron_mobile_core::view::WELCOME_FIRST_RUN));
     }
     lines
+}
+
+/// The git branch checked out in `dir` (or the nearest folder above it with
+/// a `.git`), read from `.git/HEAD`; a worktree's `.git` file points at its
+/// own HEAD. `None` outside a repository, on a detached HEAD, or for a folder
+/// this machine cannot see (a remote session's path).
+#[cfg(not(target_arch = "wasm32"))]
+fn git_branch(dir: &str) -> Option<String> {
+    let mut at = Some(std::path::Path::new(dir));
+    while let Some(folder) = at {
+        let dot_git = folder.join(".git");
+        let head = if dot_git.is_dir() {
+            Some(dot_git.join("HEAD"))
+        } else if dot_git.is_file() {
+            let text = std::fs::read_to_string(&dot_git).ok()?;
+            let gitdir = text.trim().strip_prefix("gitdir:")?.trim();
+            Some(folder.join(gitdir).join("HEAD"))
+        } else {
+            None
+        };
+        if let Some(head) = head {
+            let text = std::fs::read_to_string(head).ok()?;
+            let name = text.trim().strip_prefix("ref: refs/heads/")?;
+            return (!name.is_empty()).then(|| name.to_string());
+        }
+        at = folder.parent();
+    }
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+fn git_branch(_dir: &str) -> Option<String> {
+    None
 }
 
 /// The folder the current session runs in, from its row in the session
@@ -3731,6 +3771,29 @@ mod tests {
         assert!(hint.contains("/theme") && hint.contains("/help"), "{hint}");
         assert_eq!(first.last().map(String::as_str), Some(""));
         assert!(!plain.iter().any(|l| l.contains("new here")));
+    }
+
+    #[test]
+    fn git_branch_reads_head_from_the_repo_or_a_worktree() {
+        let root = std::env::temp_dir().join(format!("modron-branch-{}", std::process::id()));
+        let repo = root.join("repo");
+        let nested = repo.join("src").join("deep");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature/x\n").unwrap();
+        assert_eq!(git_branch(nested.to_str().unwrap()).as_deref(), Some("feature/x"));
+
+        let tree = root.join("tree");
+        let meta = root.join("meta");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&meta).unwrap();
+        std::fs::write(meta.join("HEAD"), "ref: refs/heads/task-1\n").unwrap();
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", meta.display())).unwrap();
+        assert_eq!(git_branch(tree.to_str().unwrap()).as_deref(), Some("task-1"));
+
+        std::fs::write(repo.join(".git/HEAD"), "0123abcd\n").unwrap();
+        assert_eq!(git_branch(repo.to_str().unwrap()), None, "a detached HEAD names no branch");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
