@@ -1509,6 +1509,7 @@ clear it). A packet is DONE only with evidence (commit + gate result).
 | C8 | Phone packaging (iOS, Android) | BLOCKED | Needs macOS/Xcode and signing (owner) |
 | C9 | Delete modron-tui views, modron-desktop, mobile/app TSX, bridge inline viewer; rewrite the AGENTS.md parity contract | ACTIVE | C9a DONE (eedc245): modron-desktop removed, assets in app/assets. Open: TUI views, mobile/app TSX, bridge inline viewer, AGENTS.md contract rewrite - after C3/C7 |
 | C10 | CI: nsh check / nsh test; drop the gpui exclusion | ACTIVE | CI job `app` added: fmt, clippy, test and a wasm32 type-check in app/ (not yet seen green in CI). Open: build the web bundle and run web-test.js in CI (needs the nsh CLI and wasm-bindgen CLI), mobile/app |
+| UPGRADE-ALL | `modron upgrade` installs every binary in the archive as one unit; repairs a missing app | DONE | Found by a real upgrade 0.1.2 -> v0.1.3: 0.1.2's upgrade code predates the app and replaced only `modron`, so `modron` could not find modron-app-tui (the v0.1.3 archive does carry both). Now both binaries must be in the archive and the new modron must pass --version before anything is touched; both are swapped with `.bak` copies and a failed rename rolls back the ones already done. When the latest release equals the running version and the app cannot be found (same lookup as `modron app`), upgrade reinstalls that release; downgrades stay refused. The missing-app error now points at `modron upgrade`. README gives the one-time manual fix for installs already broken by 0.1.2. Install path checked against the real v0.1.3 linux archive; the download itself not exercised here (the container proxy CA is not in reqwest's bundled roots) |
 
 ## Log
 
@@ -1769,3 +1770,4 @@ clear it). A packet is DONE only with evidence (commit + gate result).
 - 2026-11-18: F1, F3: team mode on its own branch with cleanup and stage notes; offline marking race fixed; sleeping runs; see rows.
 - 2026-11-18: F2: app fixes (credentials actions, reconnecting, dialogs, empty state, screenshot review); see row.
 - 2026-11-18: DEP-1 done (chrono replaced by jiff); A1: app cosmetics and NSH 0.6.0; see rows.
+- 2026-12-15: UPGRADE-ALL: upgrade installs both binaries as one unit and repairs a missing app; see row.
