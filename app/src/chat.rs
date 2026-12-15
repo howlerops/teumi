@@ -1237,6 +1237,8 @@ pub struct Model {
     pub goal: String,
     /// The running spinner frame (empty when idle, so it stops).
     pub spinner: String,
+    /// How long the current turn has run ("12s", "1m 05s"); empty when idle.
+    pub elapsed: String,
     /// The header hint: the interrupt hint while running, else the rotating
     /// idle hint while the composer is empty (empty otherwise).
     pub hint: String,
@@ -1248,6 +1250,7 @@ impl Model {
             attachments: staged_labels(),
             goal: modron_mobile_core::view::goal_label(&s.goal),
             spinner: spinner_text(s.running, ANIM_TICK.load(Ordering::SeqCst)),
+            elapsed: run_elapsed(s.running, Instant::now()),
             hint: hint_text(
                 s.running,
                 composer_text().is_empty(),
@@ -2128,6 +2131,30 @@ pub fn hint_text(running: bool, composer_empty: bool, tick: u64) -> String {
     }
 }
 
+/// When the running turn started on the app clock (None while idle).
+static RUN_STARTED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How long the current turn has run, as [`elapsed_label`] words. The first
+/// running snapshot starts the clock and an idle one stops it.
+fn run_elapsed(running: bool, now: Instant) -> String {
+    let mut started = RUN_STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !running {
+        *started = None;
+        return String::new();
+    }
+    elapsed_label(now.since(*started.get_or_insert(now)))
+}
+
+/// A turn's running time in short words: "8s", then "1m 05s".
+pub fn elapsed_label(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
 /// The spinner glyph: the frame while a turn runs, nothing when idle.
 pub fn spinner_text(running: bool, tick: u64) -> String {
     if running {
@@ -2227,12 +2254,12 @@ fn transcript_row(model: Signal<Model>, at: Position) -> impl IntoElement {
 pub const HEADER_SEPARATOR: &str = " \u{b7} ";
 
 /// The terminal header as one line: the connection, the provider, the
-/// running word with its spinner frame, the hint, the session id and the
+/// spinner frame with the running word and the turn's elapsed time, the hint, the session id and the
 /// goal, empty parts left out, joined with `HEADER_SEPARATOR`. The web keeps
 /// one element per part (they wrap); the terminal has no gap between flex
 /// children, so separate texts would run together.
 pub fn header_line(m: &Model) -> String {
-    let live = [m.running.as_str(), m.spinner.as_str()]
+    let live = [m.spinner.as_str(), m.running.as_str(), m.elapsed.as_str()]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
@@ -3527,6 +3554,15 @@ mod tests {
             Model::from_snapshot(&running).lines.is_empty(),
             "a running blank session shows nothing"
         );
+    }
+
+    #[test]
+    fn the_elapsed_label_counts_seconds_then_minutes() {
+        use std::time::Duration;
+        assert_eq!(elapsed_label(Duration::from_millis(900)), "0s");
+        assert_eq!(elapsed_label(Duration::from_secs(42)), "42s");
+        assert_eq!(elapsed_label(Duration::from_secs(65)), "1m 05s");
+        assert_eq!(elapsed_label(Duration::from_secs(600)), "10m 00s");
     }
 
     #[test]

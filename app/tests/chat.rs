@@ -227,9 +227,10 @@ fn status_strings_render_verbatim() {
 fn header_parts_are_separated_not_run_together() {
     let mut h = Harness::new();
     h.push(&fixture());
-    h.wait_for("header", |s| s.contains("connected \u{b7} anthropic \u{b7} running"));
+    h.wait_for("header", |s| s.contains("connected \u{b7} anthropic \u{b7} "));
     let screen = h.screen();
     assert!(!screen.contains("connectedanthropic"), "header parts ran together\n{screen}");
+    assert!(screen.contains(" running 0s \u{b7} esc to interrupt"), "no elapsed time\n{screen}");
 }
 
 #[test]
