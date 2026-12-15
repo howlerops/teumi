@@ -1276,6 +1276,11 @@ pub struct SessionViewModel {
     /// session goes idle. Shown in place of the `running` word.
     #[serde(default)]
     pub retry: Option<RetryNotice>,
+    /// The model the router picked for the current run's latest model turn
+    /// (its last `ModelSelected`); a new task clears it. The status line
+    /// shows it while the run is live and the configured model otherwise.
+    #[serde(default)]
+    pub turn_model: Option<String>,
     pub streaming_text: String,
     pub streaming_reasoning: String,
     /// Whether streamed reasoning surfaces at all (AGENTS.md streaming
@@ -1570,10 +1575,11 @@ impl ViewModelSnapshot {
         let detail = tool_detail_events(vm);
         // The shared cache-hit arithmetic (None before any tokens).
         let session_cache_pct = modron_view::cache_hit_pct(&vm.cumulative_usage);
-        let mut status_line = if vm.model.is_empty() {
-            "modron".to_string()
-        } else {
-            vm.model.clone()
+        let routed = vm.turn_model.as_ref().filter(|_| vm.running);
+        let mut status_line = match routed {
+            Some(model) => model.clone(),
+            None if vm.model.is_empty() => "modron".to_string(),
+            None => vm.model.clone(),
         };
         // The effort sits next to the model, and only when set (H7a).
         if let Some(effort) = vm.effort {
@@ -1782,7 +1788,14 @@ impl FoldState {
         if let SessionEvent::Task { text } = &event {
             if let Some(index) = vm.pending_steers.iter().position(|steer| steer == text) {
                 vm.pending_steers.remove(index);
+            } else {
+                // A new run (not a steer into the live one): no turn has
+                // picked a model yet.
+                vm.turn_model = None;
             }
+        }
+        if let SessionEvent::ModelSelected { model, .. } = &event {
+            vm.turn_model = Some(model.clone());
         }
         // A persisted assistant message supersedes the streamed buffer
         // (the replayed row carries the authoritative text).
@@ -2443,6 +2456,46 @@ mod tests {
         let snap = ViewModelSnapshot::from_vm(&vm);
         assert_eq!(snap.status_line, "gpt-5.6-sol · 400 tok · cache 33% · yolo");
         assert_eq!(snap.running_label, "idle");
+    }
+
+    #[test]
+    fn the_status_line_names_the_routed_model_while_a_run_is_live() {
+        let mut vm = SessionViewModel {
+            model: "configured".into(),
+            running: true,
+            ..SessionViewModel::default()
+        };
+        let mut fold = FoldState::default();
+        let selected = |model: &str| SessionEvent::ModelSelected {
+            model: model.into(),
+            reason: "default".into(),
+            action: None,
+            context_tokens: None,
+        };
+        let model_of = |vm: &SessionViewModel| {
+            let line = ViewModelSnapshot::from_vm(vm).status_line;
+            line.split(" · ").next().unwrap_or_default().to_string()
+        };
+        fold.fold_event(&mut vm, SessionEvent::Task { text: "go".into() });
+        assert_eq!(model_of(&vm), "configured", "no turn has picked yet");
+        fold.fold_event(&mut vm, selected("cheap-model"));
+        assert_eq!(model_of(&vm), "cheap-model");
+        fold.fold_event(&mut vm, selected("strong-model"));
+        assert_eq!(model_of(&vm), "strong-model", "the latest turn wins");
+        vm.running = false;
+        assert_eq!(
+            model_of(&vm),
+            "configured",
+            "idle shows the configured model"
+        );
+        vm.running = true;
+        fold.fold_event(
+            &mut vm,
+            SessionEvent::Task {
+                text: "next".into(),
+            },
+        );
+        assert_eq!(model_of(&vm), "configured", "a new run starts unpicked");
     }
 
     #[test]
