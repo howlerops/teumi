@@ -408,7 +408,6 @@ either command.
 | `mistral` | `MISTRAL_API_KEY` | `MISTRAL_BASE_URL` | `https://api.mistral.ai/v1` |
 | `nvidia` | `NVIDIA_API_KEY` | `NVIDIA_BASE_URL` | `https://integrate.api.nvidia.com/v1` |
 | `openrouter` | `OPENROUTER_API_KEY` | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` |
-| `github-models` | `GITHUB_MODELS_TOKEN` | `GITHUB_MODELS_BASE_URL` | `https://models.github.ai/inference` |
 
 `--provider` accepts only `anthropic`, `openai-compat`, `openai-responses`,
 `chatgpt`, `zai` and `mock`. The other ids work through `default_provider`, through `/model` in the

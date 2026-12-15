@@ -1541,7 +1541,6 @@ fn build_agent_with(
         "mistral",
         "nvidia",
         "openrouter",
-        "github-models",
     ] {
         if !providers.contains_key(extra_id) {
             if let Ok(built) = build_provider(extra_id) {
@@ -1909,11 +1908,6 @@ fn run_doctor(cfg: &config::Config, working_dir: &Path) -> anyhow::Result<()> {
             "openrouter",
             "OPENROUTER_API_KEY",
             "https://openrouter.ai/keys",
-        ),
-        (
-            "github-models",
-            "GITHUB_MODELS_TOKEN",
-            "https://github.com/settings/tokens",
         ),
         ("nvidia", "NVIDIA_API_KEY", "https://build.nvidia.com"),
     ];

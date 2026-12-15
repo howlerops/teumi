@@ -187,8 +187,7 @@ The owner stores a key here; a host running `modron serve --remote-control
   `Origin` header equal to the bridge's origin): stores the key, `204`.
   `DELETE` removes it, `204` or `404`.
 - Allowed ids are the auth catalog's (`anthropic`, `openai-compat`, `zai`,
-  `google`, `groq`, `openrouter`, `mistral`, `cerebras`, `nvidia`,
-  `github-models`); each maps to one env var (`src/vault.ts`). Other ids are
+  `google`, `groq`, `openrouter`, `mistral`, `cerebras`, `nvidia`); each maps to one env var (`src/vault.ts`). Other ids are
   `400`. A key is 1-512 UTF-8 bytes with no control characters.
 - `GET /api/host/credentials` (bearer `HOST_TOKEN`): `{ "credentials":
   { "ANTHROPIC_API_KEY": "...", ... } }`. The only route that returns a value,

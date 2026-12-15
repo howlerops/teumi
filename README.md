@@ -545,8 +545,8 @@ model list. `modron eval` scores verifier-checked mini-swe tasks (see `evals/min
 [scripts/tb/README.md](scripts/tb/README.md).
 
 Free-tier providers are registered when their key is set (`GROQ_API_KEY`,
-`GEMINI_API_KEY`, `CEREBRAS_API_KEY`, `MISTRAL_API_KEY`, `GITHUB_MODELS_TOKEN`,
-`NVIDIA_API_KEY`, `OPENROUTER_API_KEY`; see [docs/CONFIG.md](docs/CONFIG.md)).
+`GEMINI_API_KEY`, `CEREBRAS_API_KEY`, `MISTRAL_API_KEY`, `NVIDIA_API_KEY`,
+`OPENROUTER_API_KEY`; see [docs/CONFIG.md](docs/CONFIG.md)).
 `modron bench --models a,b` names the models to compare.
 
 ## Tests

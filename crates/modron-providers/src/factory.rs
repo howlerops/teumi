@@ -203,13 +203,6 @@ pub fn provider_from_config(
             "https://openrouter.ai/keys",
             "OPENROUTER_BASE_URL",
         ),
-        "github-models" => openai_compat_with_key(
-            &env,
-            "GITHUB_MODELS_TOKEN",
-            "https://models.github.ai/inference",
-            "https://github.com/settings/personal-access-tokens",
-            "GITHUB_MODELS_BASE_URL",
-        ),
         "mock" => Err(Error::Config(
             "mock provider cannot be built from config".into(),
             "construct modron_core::testing::MockProvider with a script and register it \

@@ -91,13 +91,6 @@ pub fn provider_registry() -> Vec<ProviderInfo> {
             key_url: "https://build.nvidia.com",
             note: "free tier",
         },
-        ProviderInfo {
-            name: "GitHub Models",
-            provider_id: "github-models",
-            env_var: "GITHUB_MODELS_TOKEN",
-            key_url: "https://github.com/settings/personal-access-tokens",
-            note: "retired by GitHub on 2026-07-30",
-        },
     ]
 }
 
@@ -1130,7 +1123,7 @@ mod tests {
         vars.sort_unstable();
         vars.dedup();
         assert_eq!(vars.len(), total, "duplicate env var");
-        assert!(reg.len() >= 10);
+        assert!(reg.len() >= 9);
     }
 
     #[test]

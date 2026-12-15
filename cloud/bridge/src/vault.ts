@@ -22,7 +22,6 @@ export const VAULT_PROVIDERS: Readonly<Record<string, string>> = {
   mistral: "MISTRAL_API_KEY",
   cerebras: "CEREBRAS_API_KEY",
   nvidia: "NVIDIA_API_KEY",
-  "github-models": "GITHUB_MODELS_TOKEN",
 };
 
 // Longest key accepted (UTF-8 bytes). Real provider keys are far shorter.
