@@ -233,6 +233,24 @@ fn header_parts_are_separated_not_run_together() {
 }
 
 #[test]
+fn status_sits_under_a_framed_composer() {
+    let mut h = Harness::new();
+    h.push(&fixture());
+    h.wait_for("header", |s| s.contains("connected \u{b7} anthropic"));
+    let screen = h.screen();
+    let rows: Vec<&str> = screen.lines().collect();
+    let prompt = rows
+        .iter()
+        .rposition(|r| r.trim_start().starts_with(modron_app::chat::PROMPT_GLYPH.trim()))
+        .unwrap_or_else(|| panic!("no prompt row\n{screen}"));
+    let header =
+        rows.iter().position(|r| r.contains("connected \u{b7} anthropic")).expect("header row");
+    assert!(rows[prompt - 1].trim_start().starts_with('\u{2500}'), "no rule above\n{screen}");
+    assert!(rows[prompt + 1].trim_start().starts_with('\u{2500}'), "no rule below\n{screen}");
+    assert!(header > prompt, "status should sit under the composer\n{screen}");
+}
+
+#[test]
 fn approval_options_are_spaced_apart() {
     let mut h = Harness::new();
     let mut snapshot = fixture();

@@ -2913,10 +2913,43 @@ pub fn screen(
         }))
         .child(slash_list(draft, nav, actions.clone()))
         .child(queue_chips(model, actions.clone()))
-        .child(composer)
+        .child(composer_box(composer))
         .child(composer_controls(model, draft, actions))
         .into_element()
 }
+
+/// The terminal composer's prompt mark, before the first line.
+pub const PROMPT_GLYPH: &str = "\u{276f} ";
+
+/// The terminal composer: a rule above and below, the prompt mark, then the
+/// input. The status surface sits under it (`screens::chat_frame`), so what
+/// you type and what the session is doing are read in one place.
+fn composer_box(composer: impl IntoElement) -> impl IntoElement {
+    view()
+        .flex_col()
+        .w_full()
+        .child(rule())
+        .child(
+            view()
+                .flex_row()
+                .w_full()
+                .child(text(PROMPT_GLYPH).text_color(move || token_ink(style_token(Style::Bold))))
+                .child(view().flex_1().child(composer)),
+        )
+        .child(rule())
+}
+
+/// A horizontal rule across the terminal: one line of box drawing, clipped
+/// to the width (NSH's terminal draws no border on a small box).
+fn rule() -> impl IntoElement {
+    text(RULE_LINE.as_str())
+        .number_of_lines(1u32)
+        .text_overflow(nsh_core::EllipsizeMode::Clip)
+        .text_color(move || token_ink("muted-foreground"))
+}
+
+/// Wider than any terminal; `rule` clips it.
+static RULE_LINE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "\u{2500}".repeat(512));
 
 /// The live sub-agent rows. On the web each row is a button that opens its
 /// agent screen; the terminal opens the first agent with Ctrl+A.

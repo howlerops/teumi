@@ -178,7 +178,10 @@ fn alt_key(name: &str) -> Input {
 
 /// The composer shows its placeholder only when the draft is empty.
 fn composer_is_empty(screen: &str) -> bool {
-    screen.lines().any(|line| line.trim() == "Message")
+    // The composer row is the prompt mark, then the placeholder.
+    screen
+        .lines()
+        .any(|line| line.trim() == format!("{}Message", modron_app::chat::PROMPT_GLYPH).trim())
 }
 
 fn row(entry: TranscriptEntry) -> RenderedRow {
