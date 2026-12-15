@@ -988,6 +988,7 @@ async fn snapshot_seeds_live_tools_and_subagents() {
                         bytes: Some(64),
                         is_error: false,
                         done: true,
+                        call_id: None,
                     }],
                     subagents: vec![modron_protocol::WireSwarmRow {
                         id: "a1".into(),
@@ -2094,12 +2095,14 @@ async fn tool_detail_shows_the_live_turn_then_the_last_committed_group() {
         bytes: Some(2150),
         is_error: false,
         done: true,
+        call_id: None,
     };
     let read = ToolEvent {
         name: "read".into(),
         bytes: Some(10),
         is_error: true,
         done: true,
+        call_id: None,
     };
     // Live turn: every event row, in order, with the TUI panel's formatter.
     wait_for(&client, |snap| snap.tool_lines.len() == 2).await;
@@ -2139,6 +2142,7 @@ async fn tool_detail_shows_the_live_turn_then_the_last_committed_group() {
         bytes: None,
         is_error: false,
         done: false,
+        call_id: None,
     };
     wait_for(&client, |snap| {
         snap.tool_lines == vec![running_bash.summary()]
@@ -2153,6 +2157,7 @@ async fn tool_detail_shows_the_live_turn_then_the_last_committed_group() {
             bytes: None,
             is_error: false,
             done: false,
+            call_id: None,
         }])
     );
 

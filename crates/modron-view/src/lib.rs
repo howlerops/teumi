@@ -56,6 +56,10 @@ pub struct ToolEvent {
     pub bytes: Option<u64>,
     pub is_error: bool,
     pub done: bool,
+    /// The model's tool-call id, when the activity carried one (clients use
+    /// it to find the call's arguments). Absent in older JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
 }
 
 impl ToolEvent {
@@ -304,19 +308,20 @@ impl ActivityTracker {
     /// swarm-row updates).
     pub fn on_tool(&mut self, activity: &ToolActivity) {
         match activity {
-            ToolActivity::Start { name, .. } => {
+            ToolActivity::Start { name, call_id } => {
                 self.turn_tools.push(ToolEvent {
                     name: name.clone(),
                     bytes: None,
                     is_error: false,
                     done: false,
+                    call_id: call_id.clone(),
                 });
             }
             ToolActivity::Done {
                 name,
                 is_error,
                 bytes,
-                ..
+                call_id,
             } => {
                 if let Some(event) = self
                     .turn_tools
@@ -327,12 +332,16 @@ impl ActivityTracker {
                     event.done = true;
                     event.is_error = *is_error;
                     event.bytes = Some(*bytes as u64);
+                    if event.call_id.is_none() {
+                        event.call_id = call_id.clone();
+                    }
                 } else {
                     self.turn_tools.push(ToolEvent {
                         name: name.clone(),
                         bytes: Some(*bytes as u64),
                         is_error: *is_error,
                         done: true,
+                        call_id: call_id.clone(),
                     });
                 }
             }
@@ -685,6 +694,7 @@ impl ReplayFolder {
                     bytes: Some(outcome.content.len() as u64),
                     is_error: outcome.is_error,
                     done: true,
+                    call_id: Some(call_id.clone()),
                 });
             }
             SessionEvent::ModelSelected { model, reason, .. } => {
@@ -907,6 +917,7 @@ mod tests {
             bytes: Some(1),
             is_error: false,
             done: true,
+            call_id: None,
         }]);
         assert_eq!(single, "⏺ 1 tool · read");
 
@@ -916,6 +927,7 @@ mod tests {
                 bytes: Some(1),
                 is_error: false,
                 done: true,
+                call_id: None,
             })
             .collect();
         events.push(ToolEvent {
@@ -923,6 +935,7 @@ mod tests {
             bytes: Some(1),
             is_error: false,
             done: true,
+            call_id: None,
         });
         let line = tool_summary_line(&events);
         assert!(
@@ -1185,6 +1198,7 @@ mod tests {
                 bytes: Some(10),
                 is_error: false,
                 done: true,
+                call_id: None,
             }],
         };
         let json = serde_json::to_string(&entry).unwrap();

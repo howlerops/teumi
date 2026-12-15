@@ -70,6 +70,7 @@ rule, not by memory.
 | Theming | ANSI palette, Oculus tokens | System appearance, semantic roles mapped to browser colors |
 | Platform chrome | None (fullscreen terminal) | Browser chrome |
 | Remote-control registration | `/remote-control <bridge-url>` slash command, prints the share URL | The same command, from the slash popup or the share control |
+| Transcript turns | A `●` mark before assistant text (later lines indented under it) and a blank line before each task after the first | A task is a card and assistant text is prose blocks |
 | Presentation of per-turn meta | Lines after each turn | Set by the web view in app/src/chat.rs; the words are the shared ones |
 | Chat chrome | Ruled composer with a `>` prompt glyph; status, header and openers docked under it; Enter sends; `esc to interrupt` hint | Top bar (sessions, title and connection state with a details row, settings, help), status strip above a bordered composer, send / stop / queue / attach buttons; the Esc hint is not shown |
 | Connection loss | Status word `reconnecting` while the driver retries; no retry key (Esc leaves) | The same word in a banner with a `retry now` button |
