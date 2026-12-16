@@ -16,16 +16,16 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-modron-core = { path = "crates/modron-core", version = "0.1.4" }
-modron-providers = { path = "crates/modron-providers", version = "0.1.4" }
-modron-tools = { path = "crates/modron-tools", version = "0.1.4" }
-modron-store = { path = "crates/modron-store", version = "0.1.4" }
-modron-router = { path = "crates/modron-router", version = "0.1.4" }
+modron-core = { path = "crates/modron-core", version = "0.1.5" }
+modron-providers = { path = "crates/modron-providers", version = "0.1.5" }
+modron-tools = { path = "crates/modron-tools", version = "0.1.5" }
+modron-store = { path = "crates/modron-store", version = "0.1.5" }
+modron-router = { path = "crates/modron-router", version = "0.1.5" }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time", "process", "io-util", "io-std", "sync", "fs", "signal", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
