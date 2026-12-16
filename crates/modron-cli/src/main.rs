@@ -1601,6 +1601,7 @@ fn build_agent_with(
         personas.insert(
             name,
             modron_core::PersonaSpec {
+                description: p.description,
                 system: p.system,
                 model: p.model,
                 provider,

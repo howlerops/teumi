@@ -1672,6 +1672,17 @@ impl Engine {
                 "{system}\n\n## Skills\n{index}\nCall the `skill` tool to load full instructions before following one."
             ),
         };
+        // Subagents (first-class delegation): the named agents `delegate`
+        // can start, with their one-line descriptions, so the model can
+        // pick one. Only when the tool is registered.
+        let system = if self.tools.get("delegate").is_some() {
+            match context::agents_section(&self.config.personas) {
+                section if section.is_empty() => system,
+                section => format!("{system}{section}"),
+            }
+        } else {
+            system
+        };
         let system = match &self.config.memory_root {
             Some(root) => context::with_user_memory(
                 &system,
@@ -5679,6 +5690,40 @@ mod claim_pass_tests {
             mode: ApprovalMode::ApproveAll,
             ..ApprovalPolicy::default()
         }
+    }
+
+    /// Named agents reach the system prompt only when `delegate` is there to
+    /// start them.
+    #[test]
+    fn subagents_are_listed_only_with_the_delegate_tool() {
+        let mut personas = std::collections::BTreeMap::new();
+        personas.insert(
+            "reviewer".to_string(),
+            crate::PersonaSpec {
+                description: Some("Reviews a diff for bugs.".into()),
+                ..Default::default()
+            },
+        );
+        let config = EngineConfig {
+            personas,
+            ..EngineConfig::default()
+        };
+        let with = build(
+            vec![],
+            config.clone(),
+            vec![NamedTool {
+                name: "delegate",
+                passes: true,
+            }],
+        );
+        let system = with.engine.assemble_system(&with.engine.tools.specs());
+        assert!(system.contains("## Subagents"));
+        assert!(system.contains("- reviewer: Reviews a diff for bugs."));
+        let without = build(vec![], config, vec![]);
+        let system = without
+            .engine
+            .assemble_system(&without.engine.tools.specs());
+        assert!(!system.contains("## Subagents"));
     }
 
     fn fixed_diff(diff: Option<&str>) -> Option<Arc<ReviewDiffSource>> {

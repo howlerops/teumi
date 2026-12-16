@@ -464,6 +464,10 @@ pub enum JudgeMode {
 /// The CLI resolves `provider` from the model catalog at parse time.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersonaSpec {
+    /// One line on when to use this agent. Listed to the model next to the
+    /// name so it can pick one for `delegate` (additive, optional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

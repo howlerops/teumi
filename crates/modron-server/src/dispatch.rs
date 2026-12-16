@@ -3123,6 +3123,7 @@ mod tests {
         use modron_core::PersonaSpec;
         let mut personas = std::collections::BTreeMap::new();
         let spec = |system: &str, model: Option<&str>| PersonaSpec {
+            description: None,
             system: Some(system.to_string()),
             model: model.map(String::from),
             provider: None,
