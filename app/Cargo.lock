@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "modron-app"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "crossterm",
  "futures-util",
@@ -2259,7 +2259,7 @@ dependencies = [
 
 [[package]]
 name = "modron-mobile-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "futures-timer",
  "futures-util",
@@ -2280,7 +2280,7 @@ dependencies = [
 
 [[package]]
 name = "modron-protocol"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "modron-types",
  "modron-view",
@@ -2291,7 +2291,7 @@ dependencies = [
 
 [[package]]
 name = "modron-types"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "jiff",
  "serde",
@@ -2301,7 +2301,7 @@ dependencies = [
 
 [[package]]
 name = "modron-view"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "modron-types",
  "serde",
