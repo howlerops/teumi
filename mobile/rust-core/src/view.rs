@@ -1776,7 +1776,11 @@ impl ViewModelSnapshot {
             // The live tree; no clock, so a snapshot only changes when a
             // row does. The committed block carries elapsed times.
             subagent_rows: modron_view::agents::agent_tree(&vm.subagents, None),
-            agents: vm.subagents.iter().map(AgentRowView::from_row).collect(),
+            // The same order as `subagent_rows`, so row i opens agent i.
+            agents: modron_view::agents::agent_tree_order(&vm.subagents)
+                .into_iter()
+                .map(|(index, _)| AgentRowView::from_row(&vm.subagents[index]))
+                .collect(),
             pending_approval: vm.pending_approvals.front().cloned(),
             approval_mode: vm.approval_mode,
             approval_mode_label: approval_mode_label(vm.approval_mode).to_string(),

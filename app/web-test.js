@@ -1866,8 +1866,9 @@ async function testAgentSteerAndKill(browser, base) {
   const ws = await startWsServer({ live: { running: true, subagents: [agent] } });
   try {
     const { page, errors } = await openLive(browser, base, ws);
-    await page.waitForFunction(() => document.body.innerText.includes('[reviewer] running'), null, { timeout: TIMEOUT });
-    await page.getByText('[reviewer] running', { exact: false }).first().click();
+    // The swarm row reads like the subagent tree: state glyph, agent, turns, tokens.
+    await page.waitForFunction(() => document.body.innerText.includes('\u23f5 reviewer \u00b7 2 turns'), null, { timeout: TIMEOUT });
+    await page.getByText('\u23f5 reviewer \u00b7 2 turns', { exact: false }).first().click();
     await page.waitForFunction(() => document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName), null, { timeout: TIMEOUT });
     await page.keyboard.type('focus tests');
     await page.waitForFunction(() => document.activeElement.value === 'focus tests', null, { timeout: TIMEOUT });

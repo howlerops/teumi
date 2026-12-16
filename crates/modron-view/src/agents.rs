@@ -73,6 +73,24 @@ pub fn agent_line(row: &SwarmRow, now_ms: Option<u64>) -> String {
 /// indented one step per level. A row whose parent is not in `rows` is a
 /// top-level row.
 pub fn agent_tree(rows: &[SwarmRow], now_ms: Option<u64>) -> Vec<String> {
+    agent_tree_order(rows)
+        .into_iter()
+        .map(|(index, depth)| {
+            let line = agent_line(&rows[index], now_ms);
+            if depth == 0 {
+                line
+            } else {
+                let indent = "  ".repeat(depth.min(MAX_INDENT) - 1);
+                format!("{indent}  ↳ {line}")
+            }
+        })
+        .collect()
+}
+
+/// The order [`agent_tree`] draws `rows` in, as `(index into rows, depth)`.
+/// Screens that pair each drawn line with its row (to open or kill it) use
+/// this so a tap on a nested line opens that line's agent.
+pub fn agent_tree_order(rows: &[SwarmRow]) -> Vec<(usize, usize)> {
     let known = |id: &str| rows.iter().any(|r| r.id == id);
     let mut out = Vec::with_capacity(rows.len());
     let mut placed = vec![false; rows.len()];
@@ -82,13 +100,13 @@ pub fn agent_tree(rows: &[SwarmRow], now_ms: Option<u64>) -> Vec<String> {
             .as_deref()
             .is_none_or(|p| !known(p) || p == row.id);
         if top {
-            place(rows, index, 0, now_ms, &mut placed, &mut out);
+            place(rows, index, 0, &mut placed, &mut out);
         }
     }
     // Anything left (a parent loop) still shows, at the top level.
     for index in 0..rows.len() {
         if !placed[index] {
-            place(rows, index, 0, now_ms, &mut placed, &mut out);
+            place(rows, index, 0, &mut placed, &mut out);
         }
     }
     out
@@ -98,25 +116,18 @@ fn place(
     rows: &[SwarmRow],
     index: usize,
     depth: usize,
-    now_ms: Option<u64>,
     placed: &mut [bool],
-    out: &mut Vec<String>,
+    out: &mut Vec<(usize, usize)>,
 ) {
     if placed[index] {
         return;
     }
     placed[index] = true;
-    let line = agent_line(&rows[index], now_ms);
-    if depth == 0 {
-        out.push(line);
-    } else {
-        let indent = "  ".repeat(depth.min(MAX_INDENT) - 1);
-        out.push(format!("{indent}  ↳ {line}"));
-    }
+    out.push((index, depth));
     let id = rows[index].id.as_str();
     for (child, row) in rows.iter().enumerate() {
         if row.parent_id.as_deref() == Some(id) && child != index {
-            place(rows, child, depth + 1, now_ms, placed, out);
+            place(rows, child, depth + 1, placed, out);
         }
     }
 }
@@ -209,6 +220,9 @@ mod tests {
             tree[4].starts_with("✓ orphan"),
             "an unknown parent is top level"
         );
+        // Screens pair line i with this order's row i.
+        let order: Vec<usize> = agent_tree_order(&rows).iter().map(|(i, _)| *i).collect();
+        assert_eq!(order, vec![0, 2, 3, 1, 4]);
     }
 
     #[test]
