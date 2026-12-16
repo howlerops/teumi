@@ -1773,7 +1773,9 @@ impl ViewModelSnapshot {
             } else {
                 modron_view::tool_summary_line(detail)
             },
-            subagent_rows: vm.subagents.iter().map(SwarmRow::summary).collect(),
+            // The live tree; no clock, so a snapshot only changes when a
+            // row does. The committed block carries elapsed times.
+            subagent_rows: modron_view::agents::agent_tree(&vm.subagents, None),
             agents: vm.subagents.iter().map(AgentRowView::from_row).collect(),
             pending_approval: vm.pending_approvals.front().cloned(),
             approval_mode: vm.approval_mode,

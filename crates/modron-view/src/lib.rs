@@ -15,6 +15,7 @@
 //!   complete source of truth; live-only detail arrives separately as a
 //!   protocol snapshot).
 
+pub mod agents;
 pub mod gen_ui;
 pub mod slash;
 
@@ -501,12 +502,8 @@ impl ActivityTracker {
         if self.subagents.is_empty() {
             return Vec::new();
         }
-        let mut lines = vec![format!(
-            "⎇ swarm: {} agent(s), {} tok total",
-            self.subagents.len(),
-            self.subagents.iter().map(|r| r.tokens).sum::<u64>()
-        )];
-        lines.extend(self.subagents.iter().map(SwarmRow::summary));
+        let mut lines = vec![agents::agent_block_header(&self.subagents)];
+        lines.extend(agents::agent_tree(&self.subagents, now_epoch_ms()));
         self.subagents.clear();
         lines
     }
@@ -1050,7 +1047,12 @@ mod tests {
         assert_eq!(t.subagents[0].turns, 3);
         let lines = t.take_swarm_summary();
         assert_eq!(lines.len(), 2, "header + one row");
-        assert!(lines[0].starts_with("⎇ swarm: 1 agent(s), 700 tok"));
+        assert_eq!(lines[0], "⎇ 1 agent · 1 done · 700 tok");
+        assert!(
+            lines[1].starts_with("✓ explore · done · 3 turns · 700 tok"),
+            "{}",
+            lines[1]
+        );
         assert!(t.take_swarm_summary().is_empty(), "cleared after commit");
     }
 

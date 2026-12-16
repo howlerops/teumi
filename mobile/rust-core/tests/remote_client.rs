@@ -1018,7 +1018,7 @@ async fn snapshot_seeds_live_tools_and_subagents() {
     assert_eq!(snap.tool_lines, vec!["✓ read — 64 B"]);
     assert_eq!(
         snap.subagent_rows,
-        vec!["⏵ [explore] running · 2 turns · 500 tok · last: grep"]
+        vec!["⏵ explore · 2 turns · 500 tok · now grep"]
     );
     assert_eq!(snap.turn_summary_line.as_deref(), Some("⏺ 1 tool · read"));
 
