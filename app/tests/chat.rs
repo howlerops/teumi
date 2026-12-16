@@ -166,6 +166,7 @@ fn fixture() -> ViewModelSnapshot {
         status_line: "claude-opus-5 \u{b7} 18.4k tok \u{b7} cache 71% \u{b7} ask".into(),
         model: "claude-opus-5".into(),
         provider: "anthropic".into(),
+        shown_provider: "anthropic".into(),
         history: vec![
             row(TranscriptEntry::Task { text: "fix the router crate".into() }),
             row(TranscriptEntry::Assistant { text: "Looking at the router now.".into() }),
@@ -261,10 +262,11 @@ fn status_strings_render_verbatim() {
 fn header_parts_are_separated_not_run_together() {
     let mut h = Harness::new();
     h.push(&fixture());
-    h.wait_for("header", |s| s.contains("connected \u{b7} anthropic \u{b7} "));
+    h.wait_for("status bar", |s| s.contains("anthropic \u{b7} connected"));
     let screen = h.screen();
-    assert!(!screen.contains("connectedanthropic"), "header parts ran together\n{screen}");
-    assert!(screen.contains(" running 0s \u{b7} esc to interrupt"), "no elapsed time\n{screen}");
+    assert!(!screen.contains("anthropicconnected"), "bar parts ran together\n{screen}");
+    assert!(screen.contains(" running 0s \u{2502} claude-opus-5"), "no elapsed time\n{screen}");
+    assert!(screen.contains("connected \u{2502} esc to interrupt"), "no hint last\n{screen}");
 }
 
 #[test]
@@ -280,7 +282,7 @@ fn a_provider_retry_shows_in_the_header() {
 fn status_sits_under_a_framed_composer() {
     let mut h = Harness::new();
     h.push(&fixture());
-    h.wait_for("header", |s| s.contains("connected \u{b7} anthropic"));
+    h.wait_for("status bar", |s| s.contains("anthropic \u{b7} connected"));
     let screen = h.screen();
     let rows: Vec<&str> = screen.lines().collect();
     let prompt = rows
@@ -288,7 +290,7 @@ fn status_sits_under_a_framed_composer() {
         .rposition(|r| r.trim_start().starts_with(modron_app::chat::PROMPT_GLYPH.trim()))
         .unwrap_or_else(|| panic!("no prompt row\n{screen}"));
     let header =
-        rows.iter().position(|r| r.contains("connected \u{b7} anthropic")).expect("header row");
+        rows.iter().position(|r| r.contains("anthropic \u{b7} connected")).expect("status row");
     assert!(rows[prompt - 1].trim_start().starts_with('\u{2500}'), "no rule above\n{screen}");
     assert!(rows[prompt + 1].trim_start().starts_with('\u{2500}'), "no rule below\n{screen}");
     assert!(header > prompt, "status should sit under the composer\n{screen}");
@@ -827,4 +829,57 @@ fn assistant_markdown_renders_without_its_marks() {
     let cell = &buf.content[row_index * COLS as usize + start];
     assert_eq!(cell.symbol(), "r");
     assert!(cell.modifier.contains(ratatui::style::Modifier::BOLD), "bold run not bold\n{screen}");
+}
+
+#[test]
+fn a_sign_in_fallback_shows_as_a_bold_warning() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    snapshot.history.push(row(TranscriptEntry::Model {
+        model: "glm-5.4".into(),
+        reason: "tier fallback (strong): claude-opus-5 failed auth on anthropic".into(),
+    }));
+    h.push(&snapshot);
+    h.wait_for("warning row", |s| s.contains("could not sign in"));
+    let screen = h.screen();
+    assert!(
+        screen.contains("claude-opus-5 could not sign in to anthropic, so this turn uses glm-5.4."),
+        "warning words\n{screen}"
+    );
+    assert!(!screen.contains("fallback after a sign-in error"), "quiet note kept\n{screen}");
+    let (row_index, line) =
+        screen.lines().enumerate().find(|(_, l)| l.contains("could not sign in")).expect("row");
+    let start = line[..line.find("claude-opus-5").expect("model")].chars().count();
+    let cell = &h.term.backend().buffer().content[row_index * COLS as usize + start];
+    assert!(cell.modifier.contains(ratatui::style::Modifier::BOLD), "not bold\n{screen}");
+}
+
+#[test]
+fn the_status_bar_is_one_coloured_line_without_the_address() {
+    use modron_mobile_core::view::{StatusKind, StatusPart};
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    snapshot.connection_label =
+        "connected \u{b7} ws://127.0.0.1:7699 \u{b7} started by modron-app".into();
+    snapshot.status_parts = vec![
+        StatusPart { kind: StatusKind::Model, text: "claude-opus-5".into() },
+        StatusPart { kind: StatusKind::Usage, text: "18.4k tok".into() },
+        StatusPart { kind: StatusKind::ContextHigh, text: "ctx 91%! (182k/200k)".into() },
+    ];
+    h.push(&snapshot);
+    h.wait_for("status bar", |s| s.contains("ctx 91%!"));
+    let screen = h.screen();
+    assert!(!screen.contains("ws://"), "address shown\n{screen}");
+    assert!(!screen.contains("started by"), "own-server note shown\n{screen}");
+    let (row_index, line) =
+        screen.lines().enumerate().find(|(_, l)| l.contains("ctx 91%!")).expect("bar row");
+    assert!(line.contains("claude-opus-5 \u{b7} 18.4k tok \u{b7} ctx 91%!"), "{screen}");
+    let cell_at = |needle: &str| {
+        let start = line[..line.find(needle).expect("needle")].chars().count();
+        h.term.backend().buffer().content[row_index * COLS as usize + start].clone()
+    };
+    use ratatui::style::Modifier;
+    assert!(cell_at("claude-opus-5").modifier.contains(Modifier::BOLD), "model not bold");
+    assert!(cell_at("ctx 91%").modifier.contains(Modifier::BOLD), "full context not bold");
+    assert_ne!(cell_at("claude-opus-5").fg, cell_at("18.4k").fg, "segments share one colour");
 }

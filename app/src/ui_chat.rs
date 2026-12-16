@@ -308,6 +308,7 @@ pub fn cell(model: Signal<Model>, at: nsh_core::element::Position) -> impl IntoE
         .child(when(move || is_style(model, at, Style::Meta), move || meta(model, at)))
         .child(when(move || is_style(model, at, Style::Tool), move || tool(model, at)))
         .child(when(move || is_style(model, at, Style::Dim), move || dim(model, at)))
+        .child(when(move || is_style(model, at, Style::Warning), move || warning(model, at)))
         .child(when(move || is_style(model, at, Style::Welcome), move || welcome(model, at)))
 }
 
@@ -474,6 +475,18 @@ pub fn summary_row(line: impl IntoReactive<SharedString>, press: impl Fn() + 'st
 }
 
 /// A tool detail or shell output row: mono, indented under its header.
+/// A route warning (web): the shared words in the warning colour, bold,
+/// on their own row.
+fn warning(model: Signal<Model>, at: nsh_core::element::Position) -> impl IntoElement {
+    view().py(px(4.0)).child(
+        text(move || line_text(model, at))
+            .text_size(px(14.0))
+            .line_height(px(20.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(ui::tok("warning")),
+    )
+}
+
 fn dim(model: Signal<Model>, at: nsh_core::element::Position) -> impl IntoElement {
     view().pl(px(16.0)).pb(px(2.0)).child(
         text(move || line_text(model, at))

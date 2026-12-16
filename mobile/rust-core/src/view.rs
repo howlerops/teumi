@@ -1193,6 +1193,25 @@ pub fn plain_route_reason(reason: &str) -> String {
     plain.to_string()
 }
 
+/// The mark that opens a route warning.
+pub const WARNING_MARK: &str = "\u{26a0} ";
+
+/// The warning a model switch deserves, when the router fell back because
+/// the chosen model's provider refused its sign-in: which model failed,
+/// where, what runs instead and how to fix it. `None` for every other
+/// route reason (those stay a quiet `model:` note).
+pub fn route_warning(model: &str, reason: &str) -> Option<String> {
+    let at = reason.find("tier fallback")?;
+    let detail = reason[at..]
+        .split_once("): ")
+        .map(|(_, rest)| rest.trim())?;
+    let (failed_model, failed_provider) = detail.split_once(" failed auth on ")?;
+    Some(format!(
+        "{WARNING_MARK}{failed_model} could not sign in to {failed_provider}, so this turn uses \
+         {model}. Sign in to {failed_provider} again in Settings > Providers."
+    ))
+}
+
 /// Render one committed transcript row with the shared words: task echo
 /// (`❯` prefix), assistant/user text, tool summary lines, swarm rows, the
 /// TUI's token/cache usage arithmetic, model and compaction notes.
@@ -1211,9 +1230,10 @@ pub fn entry_lines(entry: &TranscriptEntry) -> Vec<String> {
             private,
             ..
         } => modron_view::shell_rows(command, lines, *private),
-        TranscriptEntry::Model { model, reason } => {
-            vec![format!("model: {model} ({})", plain_route_reason(reason))]
-        }
+        TranscriptEntry::Model { model, reason } => match route_warning(model, reason) {
+            Some(warning) => vec![warning],
+            None => vec![format!("model: {model} ({})", plain_route_reason(reason))],
+        },
         TranscriptEntry::Usage { usage, .. } => {
             // Same arithmetic and words as the TUI's per-turn usage note
             // (`{total} tok · cache {pct}%`); the turn count lives in the
@@ -1595,6 +1615,32 @@ impl AgentRowView {
     }
 }
 
+/// What a status part says, for its colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StatusKind {
+    /// The model doing the work.
+    Model,
+    /// Token and cache counts.
+    Usage,
+    /// Effort, approval mode, phase.
+    Setting,
+    /// The context meter below the warning mark.
+    Context,
+    /// The context meter at or past [`CONTEXT_WARNING_PCT`].
+    ContextHigh,
+    /// Something that needs attention (autocompaction off).
+    Warning,
+    /// The session's folder.
+    Folder,
+}
+
+/// One part of the status line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusPart {
+    pub kind: StatusKind,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ViewModelSnapshot {
     pub connection: ConnectionState,
@@ -1612,6 +1658,16 @@ pub struct ViewModelSnapshot {
     /// `<model> · <tok> tok · cache <pct>% · <mode>` — the TUI status
     /// strip words (spinner and key hints are TUI presentation only).
     pub status_line: String,
+    /// The same words as [`Self::status_line`], one part each with its
+    /// kind, so a client can colour them as segments. `status_line` is these
+    /// texts joined with ` · `.
+    #[serde(default)]
+    pub status_parts: Vec<StatusPart>,
+    /// The provider of the model doing the work: the routed model's provider
+    /// (from the catalog) while a run uses another model, else the session's
+    /// provider. Empty when the routed model is not in the catalog.
+    #[serde(default)]
+    pub shown_provider: String,
     pub streaming_text: String,
     pub streaming_reasoning: String,
     /// Whether reasoning streaming is opted in (default off; mirrored
@@ -1719,37 +1775,74 @@ impl ViewModelSnapshot {
         // The shared cache-hit arithmetic (None before any tokens).
         let session_cache_pct = modron_view::cache_hit_pct(&vm.cumulative_usage);
         let routed = vm.turn_model.as_ref().filter(|_| vm.running);
-        let mut status_line = match routed {
-            Some(model) => model.clone(),
-            None if vm.model.is_empty() => "modron".to_string(),
-            None => vm.model.clone(),
-        };
+        let mut parts = Vec::new();
+        let mut part = |kind, text: String| parts.push(StatusPart { kind, text });
+        part(
+            StatusKind::Model,
+            match routed {
+                Some(model) => model.clone(),
+                None if vm.model.is_empty() => "modron".to_string(),
+                None => vm.model.clone(),
+            },
+        );
         // The effort sits next to the model, and only when set (H7a).
         if let Some(effort) = vm.effort {
-            status_line.push_str(&format!(" · effort {}", effort.label()));
+            part(StatusKind::Setting, format!("effort {}", effort.label()));
         }
-        status_line.push_str(&format!(" · {} tok", vm.cumulative_usage.total()));
+        part(
+            StatusKind::Usage,
+            format!("{} tok", vm.cumulative_usage.total()),
+        );
         if let Some(pct) = session_cache_pct {
-            status_line.push_str(&format!(" · cache {pct:.0}%"));
+            part(StatusKind::Usage, format!("cache {pct:.0}%"));
         }
-        status_line.push_str(&format!(" · {}", approval_mode_label(vm.approval_mode)));
+        part(
+            StatusKind::Setting,
+            approval_mode_label(vm.approval_mode).to_string(),
+        );
         // Phase shows only in plan (build is the quiet default); the
         // context meter shows whenever the window is known.
         if vm.phase == Phase::Plan {
-            status_line.push_str(&format!(" · {}", phase_label(vm.phase)));
+            part(StatusKind::Setting, phase_label(vm.phase).to_string());
         }
         let context = context_label(vm.context);
         if !context.is_empty() {
-            status_line.push_str(&format!(" · {context}"));
+            let high = vm.context.is_some_and(|g| {
+                g.window > 0
+                    && g.used.saturating_mul(100).saturating_add(g.window / 2) / g.window
+                        >= CONTEXT_WARNING_PCT
+            });
+            part(
+                if high {
+                    StatusKind::ContextHigh
+                } else {
+                    StatusKind::Context
+                },
+                context,
+            );
         }
         // With autocompaction off nothing rescues a full context, so the
         // status line says so (on is the quiet default).
         if vm.auto_compact == Some(false) {
-            status_line.push_str(&format!(" · {AUTO_COMPACT_OFF_LABEL}"));
+            part(StatusKind::Warning, AUTO_COMPACT_OFF_LABEL.to_string());
         }
         if let Some(folder) = session_folder_name(vm) {
-            status_line.push_str(&format!(" · in {folder}"));
+            part(StatusKind::Folder, format!("in {folder}"));
         }
+        let status_line = parts
+            .iter()
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" \u{b7} ");
+        let shown_provider = match routed {
+            Some(model) if *model != vm.model => vm
+                .models
+                .iter()
+                .find(|m| m.id == *model)
+                .map(|m| m.provider.clone())
+                .unwrap_or_default(),
+            _ => vm.provider.clone(),
+        };
         Self {
             connection: vm.connection,
             connection_label: connection_label(&vm.connection).to_string(),
@@ -1762,6 +1855,8 @@ impl ViewModelSnapshot {
                 (false, _) => "idle".to_string(),
             },
             status_line,
+            status_parts: parts,
+            shown_provider,
             streaming_text: vm.streaming_text.clone(),
             streaming_reasoning: vm.streaming_reasoning.clone(),
             show_reasoning: vm.show_reasoning,
@@ -2879,6 +2974,22 @@ mod tests {
         for (reason, plain) in cases {
             assert_eq!(line(reason), format!("model: m ({plain})"), "{reason}");
         }
+    }
+
+    #[test]
+    fn a_sign_in_fallback_is_a_warning_naming_the_failure_and_the_fix() {
+        let entry = TranscriptEntry::Model {
+            model: "glm-5.4".into(),
+            reason: "tier fallback (strong): claude-opus-5 failed auth on anthropic".into(),
+        };
+        assert_eq!(
+            entry_lines(&entry),
+            vec![format!(
+                "{WARNING_MARK}claude-opus-5 could not sign in to anthropic, so this turn uses \
+                 glm-5.4. Sign in to anthropic again in Settings > Providers."
+            )]
+        );
+        assert_eq!(route_warning("m", "default"), None);
     }
 
     fn steer_vm(texts: &[&str]) -> SessionViewModel {

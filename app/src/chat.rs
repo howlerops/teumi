@@ -1181,6 +1181,9 @@ pub enum Style {
     Dim,
     /// A line of a fenced code block in assistant text (terminal).
     Code,
+    /// A route warning (the shared `route_warning`): a model fell back
+    /// after a sign-in failure.
+    Warning,
     /// The web's welcome for a blank session: one row (the model's name),
     /// drawn as the empty state. The terminal keeps its banner lines.
     Welcome,
@@ -1236,6 +1239,9 @@ pub struct Model {
     pub is_running: bool,
     /// The core's full status line (model, tokens, cache, mode, phase, context).
     pub status_line: String,
+    /// The status line's parts with their kinds (the terminal's segmented
+    /// bar colours them). Empty: the bar shows `status_line` as one part.
+    pub status_parts: Vec<modron_mobile_core::view::StatusPart>,
     pub lines: Vec<Line>,
     pub streaming: String,
     pub approval: Option<Approval>,
@@ -1289,10 +1295,17 @@ impl Model {
                 ANIM_TICK.load(Ordering::SeqCst),
             ),
             connection: s.connection_label.clone(),
-            provider: s.provider.clone(),
+            provider: if s.shown_provider.is_empty() && s.running {
+                String::new()
+            } else if s.shown_provider.is_empty() {
+                s.provider.clone()
+            } else {
+                s.shown_provider.clone()
+            },
             running: s.running_label.clone(),
             is_running: s.running,
             status_line: s.status_line.clone(),
+            status_parts: s.status_parts.clone(),
             error: s.last_error.clone(),
             lines: if s.history.is_empty() && !s.running {
                 // A blank idle session shows the welcome banner; the first
@@ -1431,6 +1444,11 @@ pub fn style_of(entry: &TranscriptEntry) -> Style {
         // A shell row: the `$ command` line is prominent (see transcript_lines),
         // its output dim.
         TranscriptEntry::Shell { .. } => Style::Tool,
+        TranscriptEntry::Model { model, reason }
+            if modron_mobile_core::view::route_warning(model, reason).is_some() =>
+        {
+            Style::Warning
+        }
         TranscriptEntry::Model { .. }
         | TranscriptEntry::Note { .. }
         | TranscriptEntry::Usage { .. }
@@ -2374,6 +2392,7 @@ pub(crate) fn style_token(style: Style) -> &'static str {
         Style::Tool => "tool",
         Style::Dim => "dim",
         Style::Code => "info",
+        Style::Warning => "warning",
         Style::Welcome => "muted-foreground",
     }
 }
@@ -2408,6 +2427,7 @@ fn styled_line(model: Signal<Model>, at: Position, style: Style) -> impl IntoEle
     match style {
         Style::Bold => line.font_weight(FontWeight::BOLD),
         Style::Meta => line.italic(),
+        Style::Warning => line.font_weight(FontWeight::BOLD),
         Style::Plain | Style::Tool | Style::Dim | Style::Code | Style::Welcome => line,
     }
 }
@@ -2485,6 +2505,10 @@ fn transcript_row(model: Signal<Model>, at: Position) -> impl IntoElement {
             move || styled_line(model, at, Style::Code),
         ))
         .child(when(
+            move || is_style(model, at, Style::Warning),
+            move || styled_line(model, at, Style::Warning),
+        ))
+        .child(when(
             move || is_style(model, at, Style::Tool),
             move || styled_line(model, at, Style::Tool),
         ))
@@ -2494,71 +2518,125 @@ fn transcript_row(model: Signal<Model>, at: Position) -> impl IntoElement {
         ))
 }
 
-/// The separator between the terminal header's parts.
+/// The separator between the parts of one status bar group.
 pub const HEADER_SEPARATOR: &str = " \u{b7} ";
 
-/// The terminal header as one line: the connection, the provider, the
-/// spinner frame with the running word and the turn's elapsed time, the hint, the session id and the
-/// goal, empty parts left out, joined with `HEADER_SEPARATOR`. The web keeps
-/// one element per part (they wrap); the terminal has no gap between flex
-/// children, so separate texts would run together.
-pub fn header_line(m: &Model) -> String {
+/// One coloured run of the terminal's status bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BarSegment {
+    /// The theme token it is drawn in.
+    pub token: &'static str,
+    pub bold: bool,
+    pub text: String,
+}
+
+/// The most runs the status bar draws; the rest join the last one.
+pub const BAR_SLOTS: usize = 40;
+
+/// The separator between the status bar's groups.
+pub const BAR_SEPARATOR: &str = " \u{2502} ";
+
+/// The terminal's status bar as coloured runs, in groups split by
+/// [`BAR_SEPARATOR`]: the live run (spinner, running word, elapsed), the
+/// status parts (model bold, context coloured by how full it is, the
+/// folder), then the provider, the connection word (no address), the goal,
+/// and the key hint last. Empty groups are left out.
+pub fn status_bar(m: &Model) -> Vec<BarSegment> {
+    use modron_mobile_core::view::StatusKind;
+    let seg = |token: &'static str, bold: bool, text: &str| BarSegment {
+        token,
+        bold,
+        text: text.to_string(),
+    };
+    let mut groups: Vec<Vec<BarSegment>> = Vec::new();
     let live = [m.spinner.as_str(), m.running.as_str(), m.elapsed.as_str()]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    [
-        m.connection.as_str(),
-        m.provider.as_str(),
-        live.as_str(),
-        m.hint.as_str(),
-        m.session.as_str(),
-        m.goal.as_str(),
-    ]
-    .into_iter()
-    .filter(|s| !s.trim().is_empty())
-    .collect::<Vec<_>>()
-    .join(HEADER_SEPARATOR)
+    if m.is_running && !live.is_empty() {
+        groups.push(vec![seg("warning", true, &live)]);
+    }
+    let parts: Vec<BarSegment> = if m.status_parts.is_empty() {
+        (!m.status_line.is_empty())
+            .then(|| seg("foreground", false, &m.status_line))
+            .into_iter()
+            .collect()
+    } else {
+        m.status_parts
+            .iter()
+            .map(|p| match p.kind {
+                StatusKind::Model => seg("primary", true, &p.text),
+                StatusKind::Usage => seg("foreground", false, &p.text),
+                StatusKind::Setting => seg("muted-foreground", false, &p.text),
+                StatusKind::Context => seg("success", false, &p.text),
+                StatusKind::ContextHigh => seg("destructive", true, &p.text),
+                StatusKind::Warning => seg("warning", false, &p.text),
+                StatusKind::Folder => seg("info", false, &p.text),
+            })
+            .collect()
+    };
+    groups.push(parts);
+    let connection = m.connection.split(HEADER_SEPARATOR).next().unwrap_or("");
+    let mut about = Vec::new();
+    if !m.provider.is_empty() {
+        about.push(seg("muted-foreground", false, &m.provider));
+    }
+    if !connection.is_empty() {
+        let token = if connection == "connected" { "muted-foreground" } else { "warning" };
+        about.push(seg(token, false, connection));
+    }
+    if !m.goal.is_empty() {
+        about.push(seg("info", false, &m.goal));
+    }
+    groups.push(about);
+    if !m.is_running && !live.is_empty() {
+        groups.push(vec![seg("muted-foreground", false, &live)]);
+    }
+    if !m.hint.is_empty() {
+        groups.push(vec![seg("dim", false, &m.hint)]);
+    }
+    let mut out = Vec::new();
+    for group in groups.into_iter().filter(|g| !g.is_empty()) {
+        if !out.is_empty() {
+            out.push(seg("dim", false, BAR_SEPARATOR));
+        }
+        for (index, part) in group.into_iter().enumerate() {
+            if index > 0 {
+                out.push(seg("dim", false, HEADER_SEPARATOR));
+            }
+            out.push(part);
+        }
+    }
+    if out.len() > BAR_SLOTS {
+        let rest: String = out[BAR_SLOTS - 1..].iter().map(|s| s.text.as_str()).collect();
+        out.truncate(BAR_SLOTS - 1);
+        out.push(seg("muted-foreground", false, &rest));
+    }
+    out
 }
 
-pub(crate) fn header(model: Signal<Model>) -> View {
-    if !WEB_CONTROLS {
-        return view().child(
-            text(move || model.with(header_line)).text_color(move || token_ink("muted-foreground")),
-        );
+fn bar_at(model: Signal<Model>, slot: usize) -> Option<BarSegment> {
+    model.with(|m| status_bar(m).into_iter().nth(slot))
+}
+
+/// The terminal's one-line status bar ([`status_bar`]): one paragraph of
+/// fixed run slots, two per slot (normal and bold; only one has text).
+pub(crate) fn status_bar_line(model: Signal<Model>) -> impl IntoElement {
+    let mut line = text("");
+    for slot in 0..BAR_SLOTS {
+        let normal = text(move || {
+            bar_at(model, slot).filter(|s| !s.bold).map(|s| s.text).unwrap_or_default()
+        })
+        .text_color(move || token_ink(bar_at(model, slot).map_or("foreground", |s| s.token)));
+        let bold = text(move || {
+            bar_at(model, slot).filter(|s| s.bold).map(|s| s.text).unwrap_or_default()
+        })
+        .font_weight(FontWeight::BOLD)
+        .text_color(move || token_ink(bar_at(model, slot).map_or("foreground", |s| s.token)));
+        line = line.child(normal).child(bold);
     }
-    view()
-        .flex_row()
-        .when(WEB_CONTROLS, |v| v.flex_wrap())
-        .child(
-            text(move || model.with(|m| m.connection.clone()))
-                .text_color(move || token_ink("muted-foreground")),
-        )
-        .child(
-            text(move || model.with(|m| m.provider.clone()))
-                .text_color(move || token_ink("muted-foreground")),
-        )
-        .child(
-            text(move || model.with(|m| m.running.clone()))
-                .text_color(move || token_ink("muted-foreground")),
-        )
-        .child(
-            text(move || model.with(|m| m.spinner.clone()))
-                .text_color(move || token_ink("muted-foreground")),
-        )
-        .child(
-            text(move || model.with(|m| m.hint.clone()))
-                .text_color(move || token_ink("muted-foreground")),
-        )
-        .child(
-            text(move || model.with(|m| m.session.clone()))
-                .text_color(move || token_ink("muted-foreground")),
-        )
-        .child(
-            text(move || model.with(|m| m.goal.clone()))
-                .text_color(move || token_ink("muted-foreground")),
-        )
+    line
 }
 
 /// Up to `max` rows of `rows(model)`, one text element per slot. A slot
@@ -3441,6 +3519,64 @@ fn action_is_empty(action: &UiAction) -> bool {
 mod tests {
     use super::*;
     use crate::nav::Screen;
+
+    fn bar_text(m: &Model) -> String {
+        status_bar(m).into_iter().map(|s| s.text).collect()
+    }
+
+    #[test]
+    fn the_status_bar_colours_each_part_and_keeps_the_address_out() {
+        use modron_mobile_core::view::{StatusKind, StatusPart};
+        let m = Model {
+            is_running: true,
+            running: "running".into(),
+            elapsed: "4s".into(),
+            provider: "zai".into(),
+            connection: "connected \u{b7} ws://127.0.0.1:7699 \u{b7} started by modron-app".into(),
+            hint: "esc to interrupt".into(),
+            status_parts: vec![
+                StatusPart { kind: StatusKind::Model, text: "glm-5.4".into() },
+                StatusPart { kind: StatusKind::Usage, text: "2k tok".into() },
+                StatusPart { kind: StatusKind::ContextHigh, text: "ctx 92%!".into() },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            bar_text(&m),
+            "running 4s \u{2502} glm-5.4 \u{b7} 2k tok \u{b7} ctx 92%! \u{2502} zai \u{b7} connected \u{2502} esc to interrupt"
+        );
+        let bar = status_bar(&m);
+        let find = |t: &str| bar.iter().find(|s| s.text == t).cloned().expect(t);
+        assert_eq!((find("glm-5.4").token, find("glm-5.4").bold), ("primary", true));
+        assert_eq!((find("ctx 92%!").token, find("ctx 92%!").bold), ("destructive", true));
+        assert_eq!(find("running 4s").token, "warning");
+        assert_eq!(find("connected").token, "muted-foreground");
+    }
+
+    #[test]
+    fn a_lost_connection_is_a_warning_and_idle_time_moves_to_the_end() {
+        let m = Model {
+            running: "idle".into(),
+            connection: "reconnecting".into(),
+            status_line: "claude-opus-5".into(),
+            ..Default::default()
+        };
+        assert_eq!(bar_text(&m), "claude-opus-5 \u{2502} reconnecting \u{2502} idle");
+        let bar = status_bar(&m);
+        assert_eq!(bar.iter().find(|s| s.text == "reconnecting").unwrap().token, "warning");
+    }
+
+    #[test]
+    fn the_status_bar_never_drops_text_past_its_slots() {
+        use modron_mobile_core::view::{StatusKind, StatusPart};
+        let parts: Vec<StatusPart> = (0..60)
+            .map(|i| StatusPart { kind: StatusKind::Usage, text: format!("p{i}") })
+            .collect();
+        let m = Model { status_parts: parts, ..Default::default() };
+        let bar = status_bar(&m);
+        assert_eq!(bar.len(), BAR_SLOTS);
+        assert!(bar_text(&m).ends_with("p59"));
+    }
 
     /// Serializes the tests that touch this module's process-global state (the
     /// chat statics, the prompt guard, the clipboard offer, `link()`). Each such

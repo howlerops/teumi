@@ -277,19 +277,14 @@ fn chat_frame(
 }
 
 /// The terminal's status surface, under the open screen (on the chat, right
-/// under the composer): the core's status line, the header line (connection,
-/// provider, running, hint, session, goal) and the openers. Nothing on the
-/// web, which draws its own bar and strip.
+/// under the composer): the segmented status bar (`chat::status_bar`: live
+/// run, model and usage, provider and connection, the key hint) and the
+/// openers. Nothing on the web, which draws its own bar and strip.
 fn status_dock(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> AnyElement {
     if WEB_CONTROLS {
         return view().into_element();
     }
-    view()
-        .flex_col()
-        .child(text(move || model.with(|m| m.status_line.clone())).text_color(muted()))
-        .child(chat::header(model))
-        .child(nav_bar(actions))
-        .into_element()
+    view().flex_col().child(chat::status_bar_line(model)).child(nav_bar(actions)).into_element()
 }
 
 /// The automations screen (`/automations`): the filter, the rows (the core's
