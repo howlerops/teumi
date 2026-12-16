@@ -116,6 +116,15 @@ UI effect: `PlanProposed` blocks on a decision exactly like an approval
   agent }`, and server -> client `AgentFinished { agent, ok, brief }` (a
   push; `delegate_status` polling stays for the model).
 
+- Additive (subagents round): `SubagentStarted` gains `agent` (the agent
+  it runs), `parent_id` (the subagent that started it; absent for a child
+  of the main run) and `task` (its task's first line, capped).
+  `SubagentProgress` and `SubagentFinished` gain `session_id`, the child's
+  own session, so a client can open its transcript. `WireSwarmRow` carries
+  the same four fields. A child's own tool starts and finishes arrive as
+  `SubagentProgress` heartbeats naming the tool, never as the parent's
+  `Start` / `Done`. Older peers ignore the new fields.
+
 UI effect: swarm rows update in place; a row opens the agent's own
 activity panel; `AgentFinished` raises a toast when the agent is not the
 focused view.

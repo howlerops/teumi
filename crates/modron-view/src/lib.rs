@@ -15,6 +15,7 @@
 //!   complete source of truth; live-only detail arrives separately as a
 //!   protocol snapshot).
 
+pub mod agents;
 pub mod gen_ui;
 pub mod slash;
 
@@ -259,7 +260,7 @@ pub fn cache_hit_pct(usage: &modron_types::Usage) -> Option<f64> {
 
 /// One subagent row of the swarm view (serde-safe: epoch millis instead
 /// of `Instant`, so every client renders the same elapsed clock).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwarmRow {
     pub id: String,
     pub label: String,
@@ -276,6 +277,19 @@ pub struct SwarmRow {
     /// none and read as running; see [`SwarmRow::effective_state`].
     #[serde(default)]
     pub state: AgentState,
+    /// The agent the row runs (`general`, `explore`, ...), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The subagent that started this one; `None` for a child of the main
+    /// run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// The child's own session, once known (to open its transcript).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// The first line of the child's task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
 }
 
 /// The state word a swarm row shows (shared by every client). `running`
@@ -387,7 +401,13 @@ impl ActivityTracker {
                     });
                 }
             }
-            ToolActivity::SubagentStarted { id, label } => {
+            ToolActivity::SubagentStarted {
+                id,
+                label,
+                agent,
+                parent_id,
+                task,
+            } => {
                 self.subagents.push(SwarmRow {
                     id: id.clone(),
                     label: label.clone(),
@@ -397,6 +417,10 @@ impl ActivityTracker {
                     done: None,
                     started_ms: now_epoch_ms(),
                     state: AgentState::Running,
+                    agent: agent.clone(),
+                    parent_id: parent_id.clone(),
+                    session_id: None,
+                    task: task.clone(),
                 });
             }
             ToolActivity::SubagentProgress {
@@ -404,12 +428,16 @@ impl ActivityTracker {
                 turns,
                 tokens,
                 last_tool,
+                session_id,
                 ..
             } => {
                 if let Some(row) = self.subagents.iter_mut().find(|r| r.id == *id) {
                     row.turns = row.turns.max(*turns);
                     row.tokens = row.tokens.max(*tokens);
                     row.last_tool = last_tool.clone();
+                    if session_id.is_some() {
+                        row.session_id = session_id.clone();
+                    }
                 }
             }
             ToolActivity::SubagentFinished {
@@ -417,9 +445,13 @@ impl ActivityTracker {
                 tokens,
                 turns,
                 is_error,
+                session_id,
                 ..
             } => {
                 if let Some(row) = self.subagents.iter_mut().find(|r| r.id == *id) {
+                    if session_id.is_some() {
+                        row.session_id = session_id.clone();
+                    }
                     row.turns = row.turns.max(*turns);
                     row.tokens = row.tokens.max(*tokens);
                     row.done = Some(!*is_error);
@@ -470,12 +502,8 @@ impl ActivityTracker {
         if self.subagents.is_empty() {
             return Vec::new();
         }
-        let mut lines = vec![format!(
-            "⎇ swarm: {} agent(s), {} tok total",
-            self.subagents.len(),
-            self.subagents.iter().map(|r| r.tokens).sum::<u64>()
-        )];
-        lines.extend(self.subagents.iter().map(SwarmRow::summary));
+        let mut lines = vec![agents::agent_block_header(&self.subagents)];
+        lines.extend(agents::agent_tree(&self.subagents, now_epoch_ms()));
         self.subagents.clear();
         lines
     }
@@ -993,6 +1021,9 @@ mod tests {
         t.on_tool(&ToolActivity::SubagentStarted {
             id: "a1".into(),
             label: "explore".into(),
+            agent: None,
+            parent_id: None,
+            task: None,
         });
         t.on_tool(&ToolActivity::SubagentProgress {
             id: "a1".into(),
@@ -1000,6 +1031,7 @@ mod tests {
             turns: 2,
             tokens: 500,
             last_tool: Some("grep".into()),
+            session_id: None,
         });
         t.on_tool(&ToolActivity::SubagentFinished {
             id: "a1".into(),
@@ -1007,6 +1039,7 @@ mod tests {
             tokens: 700,
             turns: 3,
             is_error: false,
+            session_id: None,
         });
         assert_eq!(t.subagents.len(), 1);
         assert_eq!(t.subagents[0].done, Some(true));
@@ -1014,7 +1047,12 @@ mod tests {
         assert_eq!(t.subagents[0].turns, 3);
         let lines = t.take_swarm_summary();
         assert_eq!(lines.len(), 2, "header + one row");
-        assert!(lines[0].starts_with("⎇ swarm: 1 agent(s), 700 tok"));
+        assert_eq!(lines[0], "⎇ 1 agent · 1 done · 700 tok");
+        assert!(
+            lines[1].starts_with("✓ explore · done · 3 turns · 700 tok"),
+            "{}",
+            lines[1]
+        );
         assert!(t.take_swarm_summary().is_empty(), "cleared after commit");
     }
 
@@ -1024,6 +1062,9 @@ mod tests {
         t.on_tool(&ToolActivity::SubagentStarted {
             id: "k1".into(),
             label: "delegate".into(),
+            agent: None,
+            parent_id: None,
+            task: None,
         });
         t.on_tool(&ToolActivity::SubagentState {
             id: "k1".into(),
@@ -1050,6 +1091,7 @@ mod tests {
             tokens: 1_050,
             turns: 1,
             is_error: true,
+            session_id: None,
         });
         assert_eq!(t.subagents[0].state, AgentState::Killed, "a kill is sticky");
         assert!(t.subagents[0].summary().contains("] killed "));
@@ -1057,6 +1099,9 @@ mod tests {
         t.on_tool(&ToolActivity::SubagentStarted {
             id: "f1".into(),
             label: "persona".into(),
+            agent: None,
+            parent_id: None,
+            task: None,
         });
         t.on_tool(&ToolActivity::SubagentFinished {
             id: "f1".into(),
@@ -1064,6 +1109,7 @@ mod tests {
             tokens: 0,
             turns: 0,
             is_error: true,
+            session_id: None,
         });
         assert!(t.subagents[1].summary().contains("] failed "));
     }
@@ -1074,6 +1120,9 @@ mod tests {
         t.on_tool(&ToolActivity::SubagentStarted {
             id: "b1".into(),
             label: "delegate".into(),
+            agent: None,
+            parent_id: None,
+            task: None,
         });
         t.on_tool(&ToolActivity::BackgroundFinished {
             id: "b1".into(),
@@ -1096,6 +1145,7 @@ mod tests {
             done: Some(true),
             started_ms: None,
             state: AgentState::Running,
+            ..SwarmRow::default()
         };
         assert!(row.summary().contains("] done "));
         let failed = SwarmRow {

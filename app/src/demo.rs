@@ -45,6 +45,7 @@ fn demo_agents() -> Vec<AgentRowView> {
             done: None,
             started_ms: None,
             state,
+            ..SwarmRow::default()
         })
     };
     vec![
