@@ -1419,8 +1419,10 @@ pub fn style_of(entry: &TranscriptEntry) -> Style {
         | TranscriptEntry::Note { .. }
         | TranscriptEntry::Usage { .. }
         | TranscriptEntry::Compaction { .. } => Style::Meta,
-        TranscriptEntry::User { .. }
-        | TranscriptEntry::Assistant { .. }
+        // The harness talking to the model (self-check, verification
+        // feedback): a dim note, never read as the assistant's text.
+        TranscriptEntry::User { .. } => Style::Dim,
+        TranscriptEntry::Assistant { .. }
         | TranscriptEntry::Plan { .. }
         | TranscriptEntry::GenerativeUi { .. }
         | TranscriptEntry::Review { .. } => Style::Plain,

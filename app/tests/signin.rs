@@ -2,7 +2,8 @@
 //! default, until the first message), Enter on a sign-in row and a saved key
 //! still reach the server. The driver starts a session, attaches to it (so a
 //! sign-in's progress reaches this connection) and then sends the held
-//! actions in order. With a session attached they go out at once.
+//! actions in order. With a session attached they go out at once. Startup
+//! flags take the same path: the new session is attached before its config.
 
 use std::{
     sync::mpsc,
@@ -217,5 +218,41 @@ fn sign_in_goes_out_at_once_when_a_session_is_attached() {
             assert_eq!(provider, "openai");
         }
         other => panic!("expected auth_start with no new session, got {other:?}"),
+    }
+}
+
+#[test]
+fn startup_flags_attach_the_new_session_before_setting_config() {
+    let session = Uuid::new_v4();
+    let (url, reports) = start_server(session);
+    let goal = modron_protocol::ConfigPatch { goal: Some("ship it".into()), ..Default::default() };
+    let mut live = session::spawn(LiveOptions {
+        url,
+        token: None,
+        startup: vec![goal.clone()],
+        ..Default::default()
+    })
+    .expect("spawn driver");
+
+    assert!(
+        matches!(next_request(&mut live, &reports), Payload::NewSession { .. }),
+        "startup flags start a session"
+    );
+    // The server answers a new session without subscribing the connection,
+    // and refuses config from an unattached one: attach comes first.
+    match next_request(&mut live, &reports) {
+        Payload::Attach { session_id, .. } => assert_eq!(session_id, session),
+        other => panic!("expected attach before the startup config, got {other:?}"),
+    }
+    match next_request(&mut live, &reports) {
+        Payload::SetConfig { patch } => assert_eq!(patch.goal, goal.goal),
+        other => panic!("expected the startup config, got {other:?}"),
+    }
+
+    // A later /model goes to the same attached session, with no second attach.
+    live.act(UiAction::SelectModel("glm-5.4".into()));
+    match next_request(&mut live, &reports) {
+        Payload::SetConfig { patch } => assert_eq!(patch.model.as_deref(), Some("glm-5.4")),
+        other => panic!("expected the model change, got {other:?}"),
     }
 }
