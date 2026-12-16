@@ -13,6 +13,7 @@ pub mod demo;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod files;
 pub mod help;
+pub mod md;
 pub mod nav;
 pub mod portal;
 pub mod push;

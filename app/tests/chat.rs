@@ -799,3 +799,32 @@ fn the_context_gauge_shows_the_warning_mark_at_eighty_percent() {
     h.wait_for("the calm gauge", |s| s.contains("ctx 41% (74k/180k)"));
     assert!(!h.screen().contains("41%!"));
 }
+
+#[test]
+fn assistant_markdown_renders_without_its_marks() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    snapshot.running = false;
+    snapshot.running_label = "idle".into();
+    snapshot.history.push(row(TranscriptEntry::Assistant {
+        text: "### Findings\nThe **router** uses `match` arms.\n\n| File | Size |\n|---|---|\n| lib.rs | 5.9 KB |\n| a.rs | 12 B |\n```\nlet **x** = 1;\n```".into(),
+    }));
+    h.push(&snapshot);
+    h.wait_for("markdown row", |s| s.contains("Findings"));
+    let screen = h.screen();
+    assert!(!screen.contains("###"), "heading marks shown\n{screen}");
+    assert!(screen.contains("The router uses match arms."), "inline marks shown\n{screen}");
+    assert!(screen.contains("File   \u{2502} Size"), "table header not aligned\n{screen}");
+    assert!(screen.contains("lib.rs \u{2502} 5.9 KB"), "table row not aligned\n{screen}");
+    assert!(screen.contains("a.rs   \u{2502} 12 B"), "table row not aligned\n{screen}");
+    assert!(screen.contains("let **x** = 1;"), "code is not verbatim\n{screen}");
+    assert!(!screen.contains("```"), "fences shown\n{screen}");
+    // The bold run is drawn bold.
+    let buf = h.term.backend().buffer();
+    let (row_index, line) =
+        screen.lines().enumerate().find(|(_, l)| l.contains("The router uses")).expect("body line");
+    let start = line[..line.find("router").expect("router")].chars().count();
+    let cell = &buf.content[row_index * COLS as usize + start];
+    assert_eq!(cell.symbol(), "r");
+    assert!(cell.modifier.contains(ratatui::style::Modifier::BOLD), "bold run not bold\n{screen}");
+}

@@ -1179,6 +1179,8 @@ pub enum Style {
     Tool,
     /// Shell output lines (dim; the command header is `Bold`).
     Dim,
+    /// A line of a fenced code block in assistant text (terminal).
+    Code,
     /// The web's welcome for a blank session: one row (the model's name),
     /// drawn as the empty state. The terminal keeps its banner lines.
     Welcome,
@@ -1189,7 +1191,21 @@ pub enum Style {
 pub struct Line {
     pub style: Style,
     pub text: String,
+    /// Inline markdown runs (bold, italic, code) of a terminal assistant
+    /// line; `text` is then their plain text. Empty: the line is drawn as
+    /// `text` in its style.
+    pub spans: Vec<crate::md::Span>,
 }
+
+impl Line {
+    pub fn new(style: Style, text: impl Into<String>) -> Self {
+        Self { style, text: text.into(), spans: Vec::new() }
+    }
+}
+
+/// The most inline runs a terminal line draws as runs; the rest of the line
+/// is one plain run in the last slot.
+pub const MAX_SPANS: usize = 16;
 
 /// The pending approval as the screen shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1291,7 +1307,7 @@ impl Model {
                 if WEB_CONTROLS {
                     // The web draws the welcome as one empty state (its model
                     // name is the row's text); the terminal's banner lines stay.
-                    vec![Line { style: Style::Welcome, text: s.model.clone() }]
+                    vec![Line::new(Style::Welcome, s.model.clone())]
                 } else {
                     transcript_lines(&welcome)
                 }
@@ -1444,7 +1460,7 @@ pub fn transcript_lines(history: &[RenderedRow]) -> Vec<Line> {
                     (true, _) => Style::Dim,
                     _ => style,
                 };
-                Line { style, text: text.clone() }
+                Line::new(style, text.clone())
             })
         })
         .collect()
@@ -1465,20 +1481,61 @@ pub fn terminal_turns(lines: Vec<Line>, history: &[RenderedRow]) -> Vec<Line> {
         let task = matches!(row.entry, TranscriptEntry::Task { .. });
         let assistant = matches!(row.entry, TranscriptEntry::Assistant { .. });
         if task && !out.is_empty() {
-            out.push(Line { style: Style::Plain, text: " ".into() });
+            out.push(Line::new(Style::Plain, " "));
         }
-        for (index, mut line) in source.by_ref().take(row.lines.len()).enumerate() {
+        for (index, line) in source.by_ref().take(row.lines.len()).enumerate() {
             if assistant {
-                line.text = if index == 0 {
-                    assistant_marked(&line.text)
-                } else {
-                    format!("  {}", line.text.replace('\n', "\n  "))
-                };
+                out.extend(markdown_lines(&line.text, index == 0));
+            } else {
+                out.push(line);
             }
-            out.push(line);
         }
     }
     out
+}
+
+/// Committed assistant text as terminal lines, its markdown rendered
+/// ([`crate::md`]): headings bold in the primary colour, code lines in the
+/// info colour, rules dim, and body lines as inline runs. The first line
+/// opens with [`ASSISTANT_MARK`] when `marked`; every other line is indented
+/// under it.
+pub fn markdown_lines(text: &str, marked: bool) -> Vec<Line> {
+    use crate::md::{LineKind, Span, SpanKind};
+    let rendered = crate::md::render(text);
+    let rendered = if rendered.is_empty() {
+        vec![crate::md::MdLine { kind: LineKind::Body, spans: Vec::new() }]
+    } else {
+        rendered
+    };
+    rendered
+        .into_iter()
+        .enumerate()
+        .map(|(index, md)| {
+            let lead = if index == 0 && marked { ASSISTANT_MARK } else { "  " };
+            let plain = md.text();
+            match md.kind {
+                LineKind::Heading => Line::new(Style::Bold, format!("{lead}{plain}")),
+                LineKind::Rule => Line::new(Style::Dim, format!("{lead}{plain}")),
+                LineKind::Code => Line::new(Style::Code, format!("{lead}{plain}")),
+                LineKind::Body => {
+                    let mut spans = vec![Span::new(SpanKind::Plain, lead)];
+                    spans.extend(md.spans);
+                    if spans.len() > MAX_SPANS {
+                        let rest: String =
+                            spans[MAX_SPANS - 1..].iter().map(|s| s.text.as_str()).collect();
+                        spans.truncate(MAX_SPANS - 1);
+                        spans.push(Span::new(SpanKind::Plain, rest));
+                    }
+                    let text = spans.iter().map(|s| s.text.as_str()).collect();
+                    if spans.iter().all(|s| s.kind == SpanKind::Plain) {
+                        Line::new(Style::Plain, text)
+                    } else {
+                        Line { style: Style::Plain, text, spans }
+                    }
+                }
+            }
+        })
+        .collect()
 }
 
 /// Assistant text as the terminal shows it: [`ASSISTANT_MARK`] first, later
@@ -2316,6 +2373,7 @@ pub(crate) fn style_token(style: Style) -> &'static str {
         Style::Meta => "muted-foreground",
         Style::Tool => "tool",
         Style::Dim => "dim",
+        Style::Code => "info",
         Style::Welcome => "muted-foreground",
     }
 }
@@ -2350,8 +2408,56 @@ fn styled_line(model: Signal<Model>, at: Position, style: Style) -> impl IntoEle
     match style {
         Style::Bold => line.font_weight(FontWeight::BOLD),
         Style::Meta => line.italic(),
-        Style::Plain | Style::Tool | Style::Dim | Style::Welcome => line,
+        Style::Plain | Style::Tool | Style::Dim | Style::Code | Style::Welcome => line,
     }
+}
+
+/// The inline run in `slot` of the line at `at` (see [`MAX_SPANS`]).
+fn span_at(model: Signal<Model>, at: Position, slot: usize) -> Option<crate::md::Span> {
+    model.with(|m| m.lines.get(at.index()).and_then(|l| l.spans.get(slot).cloned()))
+}
+
+fn has_spans(model: Signal<Model>, at: Position) -> bool {
+    model.with(|m| m.lines.get(at.index()).is_some_and(|l| !l.spans.is_empty()))
+}
+
+/// The colour token of an inline run.
+fn span_token(kind: crate::md::SpanKind) -> &'static str {
+    use crate::md::SpanKind;
+    match kind {
+        SpanKind::Plain | SpanKind::Bold => "foreground",
+        SpanKind::Italic => "muted-foreground",
+        SpanKind::Code => "info",
+    }
+}
+
+/// A body line drawn as its inline runs: one paragraph whose children are
+/// the runs, two per slot (normal weight and bold; only one has text), so a
+/// recycled cell keeps its shape while the runs change.
+fn span_line(model: Signal<Model>, at: Position) -> impl IntoElement {
+    use crate::md::SpanKind;
+    let mut line = text("");
+    for slot in 0..MAX_SPANS {
+        let normal = text(move || {
+            span_at(model, at, slot)
+                .filter(|s| s.kind != SpanKind::Bold)
+                .map(|s| s.text)
+                .unwrap_or_default()
+        })
+        .text_color(move || {
+            token_ink(span_at(model, at, slot).map_or("foreground", |s| span_token(s.kind)))
+        });
+        let bold = text(move || {
+            span_at(model, at, slot)
+                .filter(|s| s.kind == SpanKind::Bold)
+                .map(|s| s.text)
+                .unwrap_or_default()
+        })
+        .font_weight(FontWeight::BOLD)
+        .text_color(move || token_ink("foreground"));
+        line = line.child(normal).child(bold);
+    }
+    line
 }
 
 /// One transcript cell. Cells are recycled, so each region reads the row
@@ -2367,8 +2473,16 @@ fn transcript_row(model: Signal<Model>, at: Position) -> impl IntoElement {
             move || styled_line(model, at, Style::Meta),
         ))
         .child(when(
-            move || is_style(model, at, Style::Plain),
+            move || is_style(model, at, Style::Plain) && !has_spans(model, at),
             move || styled_line(model, at, Style::Plain),
+        ))
+        .child(when(
+            move || is_style(model, at, Style::Plain) && has_spans(model, at),
+            move || span_line(model, at),
+        ))
+        .child(when(
+            move || is_style(model, at, Style::Code),
+            move || styled_line(model, at, Style::Code),
         ))
         .child(when(
             move || is_style(model, at, Style::Tool),
