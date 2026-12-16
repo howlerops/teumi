@@ -383,6 +383,24 @@ fn an_ended_agent_keeps_its_row_and_offers_no_kill() {
 }
 
 #[test]
+fn o_opens_an_ended_agents_own_session() {
+    let child = Uuid::from_u128(0xc1);
+    let mut h = chat_with(vec![agent(AgentState::Running)]);
+    h.ctrl_key("a");
+    h.wait_for("agent screen", |s| s.contains("[reviewer] running"));
+    // While it runs, `o` is steer text, not the open control.
+    let running =
+        AgentRowView { session_id: Some(child.to_string()), ..agent(AgentState::Running) };
+    h.push(&fixture(vec![running]));
+    assert!(!h.screen().contains("open transcript"), "{}", h.screen());
+    let ended = AgentRowView { session_id: Some(child.to_string()), ..agent(AgentState::Done) };
+    h.push(&fixture(vec![ended]));
+    h.wait_for("open hint", |s| s.contains("o open transcript"));
+    h.key("o");
+    assert_eq!(h.action(), Some(UiAction::Attach(child)));
+}
+
+#[test]
 fn ctrl_a_without_agents_does_nothing() {
     let mut h = chat_with(vec![]);
     h.ctrl_key("a");

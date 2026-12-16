@@ -451,6 +451,21 @@ pub fn bindings() -> Vec<Binding> {
             expect: || Routed::Nav(NavStep::AskKill),
         },
         Binding {
+            label: "o",
+            what: "open an ended sub-agent's own session (its transcript)",
+            key: Key::Char('o'),
+            chord: false,
+            alt: false,
+            facts: || {
+                with(|f| {
+                    f.screen = Screen::Agent;
+                    f.agent_transcript = Some(session_id());
+                })
+            },
+            draft: "",
+            expect: || Routed::Nav(NavStep::Attach(session_id())),
+        },
+        Binding {
             label: "y / n",
             what: "confirm or cancel the pending delete or kill",
             key: Key::Char('y'),

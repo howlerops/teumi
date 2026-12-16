@@ -5,8 +5,8 @@
 //! or the shared table.
 
 use modron_mobile_core::view::{
-    auth_row_hint, AGENT_ENDED_LABEL, AGENT_KILL_LABEL, AGENT_NONE_LABEL, APPROVER_LABEL,
-    AUTH_CODE_LABEL, AUTH_KEY_HINT, AUTH_KEY_PLACEHOLDER, AUTH_KEY_SAVE_HINT,
+    auth_row_hint, AGENT_ENDED_LABEL, AGENT_KILL_LABEL, AGENT_NONE_LABEL, AGENT_OPEN_LABEL,
+    APPROVER_LABEL, AUTH_CODE_LABEL, AUTH_KEY_HINT, AUTH_KEY_PLACEHOLDER, AUTH_KEY_SAVE_HINT,
     AUTH_NO_PROVIDERS_LABEL, AUTH_TITLE_LABEL, AUTH_VISIT_LABEL, AUTH_WAITING_LABEL,
     CONFIRM_NO_LABEL, CONFIRM_YES_LABEL, COPIED_LABEL, COPY_LABEL, DELETE_LABEL, HELP_TITLE,
     MODELS_EMPTY_LABEL, NO_INVITES_LABEL, REFRESH_LABEL, REVOKE_LABEL, SHARE_LABEL, SIGN_IN_LABEL,
@@ -1456,6 +1456,10 @@ pub(crate) fn agent_panel(nav: Signal<NavView>, actions: UnboundedSender<UiActio
     let state = move || {
         nav.with(|n| match &n.agent {
             Some(a) if a.running => a.state_word.clone(),
+            // The terminal names the key that opens the agent's own session.
+            Some(a) if n.agent_transcript.is_some() => {
+                format!("{} ({AGENT_ENDED_LABEL}) · o {AGENT_OPEN_LABEL}", a.state_word)
+            }
             Some(a) => format!("{} ({AGENT_ENDED_LABEL})", a.state_word),
             None => String::new(),
         })

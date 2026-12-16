@@ -1483,6 +1483,7 @@ fn build_agent_with(
         on_tool_event: sinks.on_tool_event,
         personas: Default::default(),
         role_prompt: String::new(),
+        subagent_depth: 0,
         background_subagents: Default::default(),
         roles: config::model_roles(cfg),
     };
@@ -1605,6 +1606,9 @@ fn build_agent_with(
                 provider: p.provider,
                 allow: p.allow.unwrap_or_default(),
                 deny: p.deny.unwrap_or_default(),
+                tools: p.tools,
+                budget_tokens: p.budget_tokens,
+                spawns: p.spawns.unwrap_or_default(),
                 ..Default::default()
             },
         );

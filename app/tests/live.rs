@@ -869,8 +869,18 @@ fn agent_picker_asks_for_personas_and_enter_sends_the_chosen_one() {
     let session = Uuid::new_v4();
     let script = Script {
         personas: Some(vec![
-            PersonaWire { name: "planner".into(), model: None, summary: "plans the work".into() },
-            PersonaWire { name: "reviewer".into(), model: None, summary: String::new() },
+            PersonaWire {
+                name: "planner".into(),
+                model: None,
+                summary: "plans the work".into(),
+                source: None,
+            },
+            PersonaWire {
+                name: "reviewer".into(),
+                model: None,
+                summary: String::new(),
+                source: None,
+            },
         ]),
         ..Script::default()
     };
@@ -907,6 +917,7 @@ fn agent_picker_first_row_clears_the_persona_with_an_empty_name() {
             name: "planner".into(),
             model: None,
             summary: "plans the work".into(),
+            source: None,
         }]),
         ..Script::default()
     };

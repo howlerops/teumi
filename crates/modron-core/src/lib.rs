@@ -884,6 +884,11 @@ pub struct EngineConfig {
     /// Role instructions appended to the assembled system prompt (a
     /// subagent's agent-file body; additive, empty by default).
     pub role_prompt: String,
+    /// How deep this engine runs as a subagent: 0 for the session itself,
+    /// 1 for its children, 2 for theirs. A child gets `delegate` only when
+    /// its agent lists `spawns` and the next level stays within
+    /// [`subagent::MAX_SUBAGENT_DEPTH`].
+    pub subagent_depth: u8,
     /// Ordered per-tier fallback candidates (remote-control hardening,
     /// additive; `None` by default). Index 0 of each list is the tier's
     /// PRIMARY model; the rest are same-tier alternates on other
@@ -991,6 +996,7 @@ impl Default for EngineConfig {
             async_router: None,
             personas: Default::default(),
             role_prompt: String::new(),
+            subagent_depth: 0,
             tier_fallbacks: None,
             background_subagents: Arc::new(std::sync::Mutex::new(Default::default())),
             steer: None,

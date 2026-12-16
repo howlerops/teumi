@@ -239,6 +239,9 @@ persona name in its `persona` argument.
 | `provider` | string | the catalog provider of `model` | Provider for the forced model. |
 | `allow` | list of tool names | `[]` | Added to the `--allow` list. |
 | `deny` | list of tool names | `[]` | Added to the `--deny` list. Deny wins. |
+| `tools` | list of tool names | every tool | As a subagent, the only tools it may use. A `delegate` call can narrow this. |
+| `budget_tokens` | integer | 100000 | As a subagent, the token budget when the call names none. |
+| `spawns` | list of agent names | `[]` | Agents this one may start in turn as a subagent. See Nesting below. |
 
 ## Agent files (`.modron/agents/*.md`)
 
@@ -265,6 +268,7 @@ You are a code reviewer. ...
 | `model` | model id, a family (`opus`, `sonnet`, `haiku`, `fable`) or `inherit` | routed as usual | Forces the agent's model. A family picks its newest catalog model. |
 | `provider` | string | the catalog provider of `model` | Provider for the model. |
 | `budget_tokens` | integer | 100000 | Token budget when the call names none (max 200000). |
+| `spawns` | list | `[]` | Agents this one may start in turn. See Nesting below. |
 
 An agent file can only narrow what a subagent may do. It cannot auto-approve a
 tool; an `allow` key is ignored.
@@ -277,6 +281,16 @@ tools), `~/.config/modron/agents/*.md`, `[agents.<name>]`, then the project's
 Built-in agents: `general` (all tools, 100k tokens, the default when a call
 names no agent), `explore` (read-only search, 30k), `plan` (read-only plan,
 60k), `reviewer` (reviews the current changes, 60k).
+
+Nesting is opt-in and two levels deep. A subagent gets `delegate` only when
+its agent lists `spawns`, and then it may start only those agents, in the
+foreground, each with at most its own budget. The agents it starts never get
+`delegate`, whatever their own `spawns` say.
+
+`/agent` (also `/agents`) lists every agent with its description and, for one
+defined in a file or the config, where it came from. On the agent screen
+(Ctrl+A), `o` opens a finished subagent's own session to read its whole
+transcript.
 
 ## `[mcp.servers.<name>]`
 

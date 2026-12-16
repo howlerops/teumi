@@ -547,6 +547,9 @@ pub struct NavView {
     pub agent: Option<AgentRowView>,
     /// Whether the open agent still takes a steer or a kill.
     pub agent_live: bool,
+    /// The ended agent's own session, when the core named it: the target of
+    /// the open-transcript control (`o`).
+    pub agent_transcript: Option<Uuid>,
     /// The inline confirmation line, when one waits for y or n.
     pub confirm: Option<String>,
     /// Whether the composer's command suggestions are hidden (Esc).
@@ -1088,6 +1091,17 @@ impl Nav {
     /// Whether the open agent still takes a steer or a kill.
     pub fn agent_live(&self) -> bool {
         self.top() == Screen::Agent && self.agent_row.as_ref().is_some_and(|r| r.running)
+    }
+
+    /// The open agent's own session, once it has ended and the core named
+    /// it. A running agent's session is still being written, so it stays
+    /// closed until the agent ends.
+    pub fn agent_transcript(&self) -> Option<Uuid> {
+        if self.top() != Screen::Agent {
+            return None;
+        }
+        let row = self.agent_row.as_ref().filter(|r| !r.running)?;
+        row.session_id.as_deref().and_then(|id| Uuid::parse_str(id).ok())
     }
 
     /// Whether a confirmation waits for y or n.
@@ -1690,6 +1704,7 @@ impl Nav {
             agents: self.agents.clone(),
             agent: if agent_open { self.agent_row.clone() } else { None },
             agent_live: self.agent_live(),
+            agent_transcript: self.agent_transcript(),
             confirm: self.pending.as_ref().map(|p| p.text.clone()),
             slash_hidden: self.slash_hidden,
             slash_selected: self.slash_sel,

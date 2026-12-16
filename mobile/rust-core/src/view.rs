@@ -479,6 +479,8 @@ pub const CONFIRM_YES_LABEL: &str = "y";
 pub const CONFIRM_NO_LABEL: &str = "n";
 /// The sub-agent screen: its controls and states.
 pub const AGENT_KILL_LABEL: &str = "kill";
+/// Opens an ended sub-agent's own session (its full transcript).
+pub const AGENT_OPEN_LABEL: &str = "open transcript";
 pub const AGENT_STEER_PLACEHOLDER: &str = "steer this agent";
 pub const AGENT_ENDED_LABEL: &str = "ended";
 pub const AGENT_NONE_LABEL: &str = "no agent";
@@ -725,14 +727,27 @@ pub fn task_status_summary(ahead: u64, files: &[TaskFileStat]) -> String {
 }
 
 /// The persona picker's one-line text: `name - summary`, or the name alone
-/// when the persona has no prompt summary.
+/// when the persona has no summary. An agent defined in a file or the
+/// config names where, so a project's own agents stand out from the
+/// built-in ones: `reviewer - Review diffs. (.claude/agents)`.
 pub fn persona_row_text(persona: &PersonaWire) -> String {
-    if persona.summary.is_empty() {
+    let mut text = if persona.summary.is_empty() {
         persona.name.clone()
     } else {
         format!("{} - {}", persona.name, persona.summary)
+    };
+    if let Some(source) = persona
+        .source
+        .as_deref()
+        .filter(|s| *s != AGENT_SOURCE_BUILTIN)
+    {
+        text.push_str(&format!(" ({source})"));
     }
+    text
 }
+
+/// The `source` the core sends for its built-in agents (rows leave it out).
+pub const AGENT_SOURCE_BUILTIN: &str = "built-in";
 
 /// One persona picker row. `current` is the session's persona name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1595,6 +1610,10 @@ pub struct AgentRowView {
     pub state: modron_types::AgentState,
     pub state_word: String,
     pub running: bool,
+    /// The sub-agent's own session id, once the core reports it (attach it
+    /// to read the agent's full transcript). Absent on older cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 impl AgentRowView {
@@ -1611,6 +1630,7 @@ impl AgentRowView {
                 state,
                 modron_types::AgentState::Running | modron_types::AgentState::WaitingApproval
             ),
+            session_id: row.session_id.clone(),
         }
     }
 }
@@ -3770,14 +3790,29 @@ mod app4_shared_copy_tests {
             name: "reviewer".into(),
             model: None,
             summary: "Review diffs.".into(),
+            source: None,
         };
         let bare = PersonaWire {
             name: "writer".into(),
             model: None,
             summary: String::new(),
+            source: None,
         };
         assert_eq!(persona_row_text(&with), "reviewer - Review diffs.");
         assert_eq!(persona_row_text(&bare), "writer");
+        let filed = PersonaWire {
+            source: Some(".claude/agents".into()),
+            ..with.clone()
+        };
+        assert_eq!(
+            persona_row_text(&filed),
+            "reviewer - Review diffs. (.claude/agents)"
+        );
+        let builtin = PersonaWire {
+            source: Some("built-in".into()),
+            ..with.clone()
+        };
+        assert_eq!(persona_row_text(&builtin), "reviewer - Review diffs.");
         assert!(persona_row(&with, Some("reviewer")).current);
         assert!(!persona_row(&bare, Some("reviewer")).current);
         assert!(!persona_row(&with, None).current);

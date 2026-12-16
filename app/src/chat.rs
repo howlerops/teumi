@@ -581,6 +581,8 @@ pub struct KeyFacts {
     pub first_agent: Option<String>,
     /// Whether the open agent still takes a steer or a kill (Agent only).
     pub agent_live: bool,
+    /// The ended agent's own session `o` opens (Agent only).
+    pub agent_transcript: Option<Uuid>,
     /// Whether a confirmation waits for y or n.
     pub confirming: bool,
     /// Whether a turn is running (Esc interrupts it).
@@ -1007,6 +1009,11 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
         Screen::Agent => {
             return match key {
                 Key::Escape => Routed::Nav(NavStep::Back),
+                // `o` on an ended agent opens its own session (its transcript).
+                Key::Char('o') if !facts.agent_live => match facts.agent_transcript {
+                    Some(id) => Routed::Nav(NavStep::Attach(id)),
+                    None => Routed::Ignored,
+                },
                 // An ended agent takes no steer and no kill: its keys are consumed.
                 _ if !facts.agent_live => Routed::Ignored,
                 Key::Char('k') if draft.is_empty() => Routed::Nav(NavStep::AskKill),
@@ -2100,6 +2107,7 @@ impl Host {
             selected_model: self.nav.selected_model(),
             first_agent: self.nav.first_agent(),
             agent_live: self.nav.agent_live(),
+            agent_transcript: self.nav.agent_transcript(),
             confirming: self.nav.confirming(),
             running: self.running,
             recalling: history_pos().is_some(),
@@ -3642,6 +3650,7 @@ mod tests {
         selected_model: None,
         first_agent: None,
         agent_live: false,
+        agent_transcript: None,
         confirming: false,
         running: false,
         recalling: false,

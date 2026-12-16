@@ -789,10 +789,15 @@ pub struct PersonaWire {
     /// The forced model, when the persona sets one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// First line of the persona's system prompt: sanitized for display
-    /// and at most 80 characters. Empty when the persona has no prompt.
+    /// One line about the agent: its `description`, else the first line of
+    /// its role instructions or system prompt. Sanitized for display and at
+    /// most 80 characters. Empty when the agent has none of these.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
+    /// Where the agent is defined (`built-in`, `.claude/agents`,
+    /// `.modron/agents`, `config.toml`, ...). Absent on older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// One changed file in a task's diff (from `git diff --numstat`).
@@ -1541,11 +1546,13 @@ mod tests {
                 name: "reviewer".into(),
                 model: Some("claude-haiku-4-5".into()),
                 summary: "You review diffs for correctness.".into(),
+                source: None,
             },
             PersonaWire {
                 name: "writer".into(),
                 model: None,
                 summary: String::new(),
+                source: None,
             },
         ];
         let reply = Frame {

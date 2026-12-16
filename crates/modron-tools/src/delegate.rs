@@ -150,9 +150,18 @@ fn prepare_job(
         .map(str::trim)
         .filter(|n| !n.is_empty());
     let personas = &engine.config.personas;
+    let nested = engine.config.subagent_depth > 0;
     // No agent named: the `general` agent when it is defined (its budget),
-    // else the plain parent-shaped child.
+    // else the plain parent-shaped child. A subagent's own children must be
+    // one of the agents its `spawns` lists, never the plain child.
     let persona = match named {
+        None if nested && !personas.contains_key(DEFAULT_AGENT) => {
+            let allowed: Vec<&str> = personas.keys().map(|s| s.as_str()).collect();
+            return Err(format!(
+                "name an `agent`: this subagent may start {}",
+                allowed.join(", ")
+            ));
+        }
         None => personas.get(DEFAULT_AGENT),
         Some(name) => match personas.get(name) {
             Some(persona) => Some(persona),
@@ -191,6 +200,11 @@ fn prepare_job(
         .or(persona.and_then(|p| p.budget_tokens))
         .unwrap_or(DEFAULT_BUDGET_TOKENS)
         .clamp(1_000, MAX_BUDGET_TOKENS);
+    // A nested child never gets more than its parent subagent's own budget.
+    let budget = match engine.config.max_total_tokens {
+        cap if nested && cap > 0 => budget.min(cap.max(1_000)),
+        _ => budget,
+    };
     // The call can narrow the agent's tools, never widen them.
     let tool_filter = narrow_tools(asked_tools, persona.and_then(|p| p.tools.clone()));
     let task = match shared_context {
@@ -496,6 +510,28 @@ impl Tool for DelegateTool {
                 MAX_BYTES,
             ));
         };
+        // Nested delegation (a subagent starting its own): only at the
+        // levels `subagent::may_nest` allows, in the foreground, and in the
+        // parent's own worktree.
+        let depth = engine.config.subagent_depth;
+        if depth >= modron_core::subagent::MAX_SUBAGENT_DEPTH {
+            return Ok(tool_err(
+                NAME,
+                "subagents nest two levels at most; finish this task yourself",
+                MAX_BYTES,
+            ));
+        }
+        if depth > 0 {
+            for key in ["background", "isolate"] {
+                if args.get(key).and_then(|v| v.as_bool()).unwrap_or(false) {
+                    return Ok(tool_err(
+                        NAME,
+                        format!("a subagent's own subagents run in the foreground; drop `{key}`"),
+                        MAX_BYTES,
+                    ));
+                }
+            }
+        }
         let schema = args.get("output_schema").filter(|v| !v.is_null());
         if let Some(schema) = schema {
             if let Err(message) = subagent_output::check_schema(schema) {
@@ -913,6 +949,122 @@ mod phase5i_tests {
             engine: Some(Arc::clone(engine)),
             session_id: None,
         }
+    }
+
+    /// An agent that lists `spawns` starts its own subagent; the grandchild
+    /// runs without `delegate`, so nesting stops at two levels.
+    #[tokio::test]
+    async fn an_agent_with_spawns_starts_its_own_subagent() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(
+            MockProvider::new()
+                .then_tool_call(
+                    "c1",
+                    "delegate",
+                    serde_json::json!({"agent": "explore", "task": "find the callers"}),
+                )
+                .then_text("found three callers")
+                .then_text("lead: three callers, all in core"),
+        );
+        let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), provider.clone());
+        let mut registry = modron_core::ToolRegistry::new();
+        registry.register(Arc::new(DelegateTool));
+        let mut personas = std::collections::BTreeMap::new();
+        personas.insert(
+            "lead".to_string(),
+            modron_core::PersonaSpec {
+                spawns: vec!["explore".into()],
+                ..Default::default()
+            },
+        );
+        personas.insert("explore".to_string(), modron_core::PersonaSpec::default());
+        let engine = Arc::new(modron_core::Engine {
+            selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+            providers,
+            tools: Arc::new(registry),
+            store: Arc::new(InMemoryStore::default()),
+            config: modron_core::EngineConfig {
+                personas,
+                approvals: modron_core::ApprovalPolicy {
+                    mode: modron_core::ApprovalMode::ApproveAll,
+                    ..Default::default()
+                },
+                ..modron_core::EngineConfig::default()
+            },
+        });
+        let outcome = DelegateTool
+            .execute(
+                serde_json::json!({"agent": "lead", "task": "map the callers"}),
+                &ctx_with(&engine, dir.path()),
+            )
+            .await
+            .unwrap();
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(
+            outcome.content.contains("lead: three callers"),
+            "{}",
+            outcome.content
+        );
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        let has_delegate = |i: usize| requests[i].tools.iter().any(|t| t.name == "delegate");
+        // The lead child keeps `delegate`; its explore child does not.
+        assert!(has_delegate(0));
+        assert!(!has_delegate(1));
+    }
+
+    /// A subagent cannot start the plain child, nest past two levels, or
+    /// run its own children in the background.
+    #[tokio::test]
+    async fn nested_calls_are_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_at = |depth: u8| {
+            let mut personas = std::collections::BTreeMap::new();
+            personas.insert("explore".to_string(), modron_core::PersonaSpec::default());
+            Arc::new(modron_core::Engine {
+                selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+                providers: HashMap::new(),
+                tools: Arc::new(modron_core::ToolRegistry::new()),
+                store: Arc::new(InMemoryStore::default()),
+                config: modron_core::EngineConfig {
+                    personas,
+                    subagent_depth: depth,
+                    ..modron_core::EngineConfig::default()
+                },
+            })
+        };
+        let run = |engine: Arc<modron_core::Engine>, args: serde_json::Value| {
+            let ctx = ctx_with(&engine, dir.path());
+            async move { DelegateTool.execute(args, &ctx).await.unwrap() }
+        };
+        let no_agent = run(engine_at(1), serde_json::json!({"task": "x"})).await;
+        assert!(no_agent.is_error);
+        assert!(
+            no_agent.content.contains("may start explore"),
+            "{}",
+            no_agent.content
+        );
+        let background = run(
+            engine_at(1),
+            serde_json::json!({"agent": "explore", "task": "x", "background": true}),
+        )
+        .await;
+        assert!(
+            background.content.contains("run in the foreground"),
+            "{}",
+            background.content
+        );
+        let too_deep = run(
+            engine_at(2),
+            serde_json::json!({"agent": "explore", "task": "x"}),
+        )
+        .await;
+        assert!(
+            too_deep.content.contains("two levels at most"),
+            "{}",
+            too_deep.content
+        );
     }
 
     /// The swarm row names the agent and what it is doing, not a generic

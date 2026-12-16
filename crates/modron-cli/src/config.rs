@@ -190,6 +190,12 @@ pub struct AgentPersona {
     pub allow: Option<Vec<String>>,
     /// Extra tool deny list (merged with --deny; wins).
     pub deny: Option<Vec<String>>,
+    /// The only tools this agent gets as a subagent (a call can narrow it).
+    pub tools: Option<Vec<String>>,
+    /// Token budget when a `delegate` call names none.
+    pub budget_tokens: Option<u64>,
+    /// Agents this one may start in turn as a subagent (two levels at most).
+    pub spawns: Option<Vec<String>>,
 }
 
 /// `[mcp]` section (Phase 5a).
