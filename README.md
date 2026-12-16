@@ -24,9 +24,11 @@ One line per feature. The detail is in the linked document.
   a plan with the `plan` tool. A client then approves it (the run switches to build and
   executes the plan) or asks for a revision. The `/plan` command only adds a plan-first
   instruction to the prompt; it does not set the phase. See PROTOCOL_V2.md section 3.
-- **Sub-agents (`delegate`).** A subtask runs as a child with its own transcript, an
-  optional persona, and optional `background` and `isolate` modes. Several delegate calls
-  in one turn can run concurrently. A child's approval requests go to the parent's approver
+- **Sub-agents (`delegate`).** A subtask runs as a child with its own transcript, a named
+  agent (built-in `general`, `explore`, `plan`, `reviewer`, or your own agent files, including
+  Claude Code's `.claude/agents/*.md`), and optional `background` and `isolate` modes. One call
+  can pass `tasks` (up to 8, 4 at a time) with a shared `context` and get one combined result;
+  several delegate calls in one turn also run concurrently. A child's approval requests go to the parent's approver
   while the parent run is live. Clients can steer or kill one live child. Details:
   PROTOCOL_V2.md section 4.
 - **Reviewer pass and claim checks.** A run that finishes with a diff gets one tool-less

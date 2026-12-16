@@ -111,6 +111,246 @@ fn narrow_tools(asked: Option<Vec<String>>, allowed: Option<Vec<String>>) -> Opt
     }
 }
 
+/// Most children one batch call may name.
+const MAX_BATCH_TASKS: usize = 8;
+/// Children of one batch that run at the same time; the rest wait.
+const MAX_PARALLEL_CHILDREN: usize = 4;
+/// Room for a batch's combined result (each brief gets an equal share).
+const MAX_BATCH_BYTES: usize = 24 * 1024;
+
+/// One child, resolved from a call (or one item of a batch): its row label,
+/// the full task text, the agent, the tool filter and the budget.
+struct Job {
+    label: String,
+    task: String,
+    persona: Option<modron_core::PersonaSpec>,
+    tool_filter: Option<Vec<String>>,
+    budget: u64,
+}
+
+/// Resolves one child from `item` (the call's own arguments, or one entry
+/// of `tasks`). An unknown agent is an error listing what exists, never a
+/// silent fall-through to another agent.
+fn prepare_job(
+    engine: &modron_core::Engine,
+    item: &serde_json::Value,
+    shared_context: Option<&str>,
+) -> Result<Job, String> {
+    let task = item
+        .get("task")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| "missing `task`".to_string())?;
+    let named = item
+        .get("agent")
+        .or_else(|| item.get("persona"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    let personas = &engine.config.personas;
+    // No agent named: the `general` agent when it is defined (its budget),
+    // else the plain parent-shaped child.
+    let persona = match named {
+        None => personas.get(DEFAULT_AGENT),
+        Some(name) => match personas.get(name) {
+            Some(persona) => Some(persona),
+            None => {
+                let available: Vec<&str> = personas.keys().map(|s| s.as_str()).collect();
+                return Err(format!(
+                    "unknown agent `{name}` — configured: {}",
+                    if available.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        available.join(", ")
+                    }
+                ));
+            }
+        },
+    };
+    let agent_name = named.unwrap_or(if personas.contains_key(DEFAULT_AGENT) {
+        DEFAULT_AGENT
+    } else {
+        NAME
+    });
+    let label = modron_core::subagent::child_label(
+        agent_name,
+        item.get("description").and_then(|v| v.as_str()),
+        task,
+    );
+    let asked_tools = item.get("tools").and_then(|v| v.as_array()).map(|items| {
+        items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect::<Vec<String>>()
+    });
+    let budget = item
+        .get("budget_tokens")
+        .and_then(|v| v.as_u64())
+        .or(persona.and_then(|p| p.budget_tokens))
+        .unwrap_or(DEFAULT_BUDGET_TOKENS)
+        .clamp(1_000, MAX_BUDGET_TOKENS);
+    // The call can narrow the agent's tools, never widen them.
+    let tool_filter = narrow_tools(asked_tools, persona.and_then(|p| p.tools.clone()));
+    let task = match shared_context {
+        Some(context) => format!("{context}\n\n## Your task\n{task}"),
+        None => task.to_string(),
+    };
+    Ok(Job {
+        label,
+        task,
+        persona: persona.cloned(),
+        tool_filter,
+        budget,
+    })
+}
+
+/// Runs a batch: every item is checked first (one bad item fails the call
+/// before any child starts), then up to [`MAX_PARALLEL_CHILDREN`] run at
+/// once. The result lists each child in order, with its own outcome; the
+/// call is an error only when every child failed.
+async fn run_batch(
+    engine: &std::sync::Arc<modron_core::Engine>,
+    ctx: &ToolCtx,
+    items: &serde_json::Value,
+    shared_context: Option<&str>,
+    args: &serde_json::Value,
+) -> ToolOutcome {
+    let Some(items) = items.as_array() else {
+        return tool_err(NAME, "`tasks` must be an array of objects", MAX_BYTES);
+    };
+    if items.is_empty() {
+        return tool_err(NAME, "`tasks` is empty", MAX_BYTES);
+    }
+    if items.len() > MAX_BATCH_TASKS {
+        return tool_err(
+            NAME,
+            format!(
+                "`tasks` has {} items; at most {MAX_BATCH_TASKS} per call",
+                items.len()
+            ),
+            MAX_BYTES,
+        );
+    }
+    for key in ["background", "isolate"] {
+        if args.get(key).and_then(|v| v.as_bool()).unwrap_or(false) {
+            return tool_err(
+                NAME,
+                format!("`{key}` works with a single `task`, not with `tasks`"),
+                MAX_BYTES,
+            );
+        }
+    }
+    let mut jobs = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        if !item.is_object() {
+            return tool_err(
+                NAME,
+                format!("`tasks[{index}]` must be an object with a `task`"),
+                MAX_BYTES,
+            );
+        }
+        match prepare_job(engine, item, shared_context) {
+            Ok(job) => jobs.push(job),
+            Err(message) => {
+                return tool_err(NAME, format!("`tasks[{index}]`: {message}"), MAX_BYTES);
+            }
+        }
+    }
+
+    let owner = modron_core::subagent::ChildOwner::for_session(ctx.session_id);
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_CHILDREN));
+    // A JoinSet aborts its children when dropped, so a cancelled turn stops
+    // the whole batch.
+    let mut set = tokio::task::JoinSet::new();
+    let labels: Vec<String> = jobs.iter().map(|job| job.label.clone()).collect();
+    for (index, job) in jobs.into_iter().enumerate() {
+        let engine = std::sync::Arc::clone(engine);
+        let slots = std::sync::Arc::clone(&slots);
+        let dir = ctx.working_dir.clone();
+        set.spawn(async move {
+            let _slot = slots.acquire_owned().await;
+            let report = modron_core::subagent::delegate_labeled(
+                owner,
+                &job.label,
+                &engine,
+                &job.task,
+                job.persona.as_ref(),
+                job.tool_filter.as_deref(),
+                job.budget,
+                Some(&dir),
+            )
+            .await;
+            (index, report)
+        });
+    }
+    let mut reports: Vec<Option<Result<modron_core::subagent::ExploreReport, String>>> =
+        (0..labels.len()).map(|_| None).collect();
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((index, report)) => reports[index] = Some(report.map_err(|e| e.to_string())),
+            Err(e) => tracing::warn!(error = %e, "batch subagent task ended abnormally"),
+        }
+    }
+
+    let share = MAX_BATCH_BYTES / labels.len();
+    let mut usage = modron_core::Usage::default();
+    let mut ok = 0usize;
+    let mut sections = Vec::with_capacity(labels.len());
+    for (index, (label, report)) in labels.iter().zip(reports).enumerate() {
+        let n = index + 1;
+        let section = match report {
+            Some(Ok(report)) => {
+                usage.input_tokens = usage.input_tokens.saturating_add(report.usage.input_tokens);
+                usage.output_tokens = usage
+                    .output_tokens
+                    .saturating_add(report.usage.output_tokens);
+                usage.cached_input_tokens = usage
+                    .cached_input_tokens
+                    .saturating_add(report.usage.cached_input_tokens);
+                let state = if report.killed {
+                    "stopped"
+                } else if report.brief.trim().is_empty() {
+                    "no result"
+                } else {
+                    ok += 1;
+                    "done"
+                };
+                format!(
+                    "### {n}. {label} ({state} · {} tok · {} turns)\n{}",
+                    report.usage.total(),
+                    report.turns,
+                    reduce_output(report.brief, share)
+                )
+            }
+            Some(Err(message)) => {
+                format!(
+                    "### {n}. {label} (failed)\n{}",
+                    reduce_output(message, share)
+                )
+            }
+            None => format!("### {n}. {label} (failed)\nthe subagent ended without a result"),
+        };
+        sections.push(section);
+    }
+    let total = labels.len();
+    let failed = total - ok;
+    let head = if failed == 0 {
+        format!("{total} subagents finished.")
+    } else {
+        format!("{total} subagents finished: {ok} done, {failed} did not.")
+    };
+    ToolOutcome {
+        content: reduce_output(
+            format!("{head}\n\n{}", sections.join("\n\n")),
+            MAX_BATCH_BYTES + 1024,
+        ),
+        is_error: ok == 0,
+        usage: Some(usage),
+        meta: None,
+    }
+}
+
 pub struct DelegateTool;
 
 impl Default for DelegateTool {
@@ -127,23 +367,39 @@ impl Tool for DelegateTool {
             description: "Spawn a subagent in an isolated context to run a subtask end-to-end \
                           (its own budget and session; results come back as a summary). \
                           Pick an agent by name (see Subagents in the system prompt) and give \
-                          a short description. Several delegate calls in one turn run in \
-                          parallel. Use for self-contained subtasks; the parent context only \
+                          a short description. For several independent subtasks, pass \
+                          `tasks` (with shared `context`) to run them in parallel. Use for self-contained subtasks; the parent context only \
                           sees the result."
                 .to_string(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "description": {"type": "string", "description": "A 3-6 word label for the subagent, shown to the user (e.g. \"Audit rate limiter\")."},
-                    "task": {"type": "string", "description": "The subtask to run."},
+                    "task": {"type": "string", "description": "The subtask to run. Use this or `tasks`."},
                     "agent": {"type": "string", "description": "Agent to run (see Subagents in the system prompt). Default: general."},
                     "persona": {"type": "string", "description": "Older name for `agent`."},
                     "tools": {"type": "array", "items": {"type": "string"}, "description": "Optional tool allow-list for the subagent."},
                     "budget_tokens": {"type": "integer", "description": "Max tokens (default: the agent's budget, else 100000; max 200000)."},
-                    "background": {"type": "boolean", "description": "Run detached; check later with delegate_status."},
-                    "isolate": {"type": "boolean", "description": "Run in a git worktree under .modron/worktrees/ (requires git; results reported, never auto-merged)."}
+                    "context": {"type": "string", "description": "Background every subagent of this call gets before its task (files, decisions, constraints)."},
+                    "tasks": {
+                        "type": "array",
+                        "description": "Run several subagents at once (up to 8, 4 at a time) and get one combined result. Each item takes task, description, agent, tools and budget_tokens.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "task": {"type": "string"},
+                                "description": {"type": "string"},
+                                "agent": {"type": "string"},
+                                "tools": {"type": "array", "items": {"type": "string"}},
+                                "budget_tokens": {"type": "integer"}
+                            },
+                            "required": ["task"]
+                        }
+                    },
+                    "background": {"type": "boolean", "description": "Run detached; check later with delegate_status (single task only)."},
+                    "isolate": {"type": "boolean", "description": "Run in a git worktree under .modron/worktrees/ (requires git; results reported, never auto-merged; single task only)."}
                 },
-                "required": ["task"]
+                "required": []
             }),
         }
     }
@@ -161,39 +417,6 @@ impl Tool for DelegateTool {
                 MAX_BYTES,
             ));
         }
-        let Some(task) = args.get("task").and_then(|v| v.as_str()) else {
-            return Ok(tool_err(NAME, "missing `task`", MAX_BYTES));
-        };
-        let asked_budget = args.get("budget_tokens").and_then(|v| v.as_u64());
-        let asked_tools = args.get("tools").and_then(|v| v.as_array()).map(|items| {
-            items
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect::<Vec<String>>()
-        });
-
-        let named = args
-            .get("agent")
-            .or_else(|| args.get("persona"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|n| !n.is_empty());
-        let row_label = modron_core::subagent::child_label(
-            named.unwrap_or_else(|| {
-                if ctx
-                    .engine
-                    .as_ref()
-                    .is_some_and(|e| e.config.personas.contains_key(DEFAULT_AGENT))
-                {
-                    DEFAULT_AGENT
-                } else {
-                    NAME
-                }
-            }),
-            args.get("description").and_then(|v| v.as_str()),
-            task,
-        );
-
         let Some(engine) = ctx.engine.as_ref() else {
             return Ok(tool_err(
                 NAME,
@@ -201,40 +424,38 @@ impl Tool for DelegateTool {
                 MAX_BYTES,
             ));
         };
+        let shared_context = args
+            .get("context")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
 
-        // Persona resolution: named personas come from the engine config;
-        // an unknown name is an error outcome listing what exists (never a
-        // silent fall-through to the wrong agent).
-        let persona = match named {
-            // No agent named: the `general` agent when it is defined (its
-            // budget), else the plain parent-shaped child.
-            None => engine.config.personas.get(DEFAULT_AGENT),
-            Some(name) => match engine.config.personas.get(name) {
-                Some(persona) => Some(persona),
-                None => {
-                    let available: Vec<&str> =
-                        engine.config.personas.keys().map(|s| s.as_str()).collect();
-                    return Ok(tool_err(
-                        NAME,
-                        format!(
-                            "unknown agent `{name}` — configured: {}",
-                            if available.is_empty() {
-                                "(none)".to_string()
-                            } else {
-                                available.join(", ")
-                            }
-                        ),
-                        MAX_BYTES,
-                    ));
-                }
-            },
+        // Batch form: `tasks` runs several children at once and returns one
+        // combined result.
+        if let Some(items) = args.get("tasks") {
+            if args.get("task").is_some() {
+                return Ok(tool_err(
+                    NAME,
+                    "pass either `task` or `tasks`, not both",
+                    MAX_BYTES,
+                ));
+            }
+            return Ok(run_batch(engine, ctx, items, shared_context, &args).await);
+        }
+
+        let job = match prepare_job(engine, &args, shared_context) {
+            Ok(job) => job,
+            Err(message) => return Ok(tool_err(NAME, message, MAX_BYTES)),
         };
-        let budget = asked_budget
-            .or(persona.and_then(|p| p.budget_tokens))
-            .unwrap_or(DEFAULT_BUDGET_TOKENS)
-            .clamp(1_000, MAX_BUDGET_TOKENS);
-        // The call can narrow the agent's tools, never widen them.
-        let tool_filter = narrow_tools(asked_tools, persona.and_then(|p| p.tools.clone()));
+        let Job {
+            label: row_label,
+            task,
+            persona,
+            tool_filter,
+            budget,
+        } = job;
+        let task = task.as_str();
+        let persona = persona.as_ref();
 
         // Worktree isolation (Phase 5i I3): the child's working dir becomes
         // a fresh git worktree; results are reported, never auto-merged.
@@ -638,6 +859,150 @@ mod phase5i_tests {
                 "builder · Fix the rate limiter".to_string(),
                 "delegate · Count the callers of foo".to_string(),
             ]
+        );
+    }
+
+    /// A batch runs every item, hands each child the shared context, and
+    /// returns one result that lists the children in order.
+    #[tokio::test]
+    async fn a_batch_runs_every_task_and_lists_each_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_text("finding")
+                .then_text("finding"),
+        );
+        let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), mock.clone());
+        let engine = Arc::new(modron_core::Engine {
+            selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+            providers,
+            tools: Arc::new(modron_core::ToolRegistry::new()),
+            store: Arc::new(InMemoryStore::default()),
+            config: modron_core::EngineConfig::default(),
+        });
+        let ctx = ctx_with(&engine, dir.path());
+        let out = DelegateTool
+            .execute(
+                serde_json::json!({
+                    "context": "The repo is a Rust workspace.",
+                    "tasks": [
+                        {"task": "Read the README", "description": "Read README"},
+                        {"task": "Count the crates", "description": "Count crates"}
+                    ]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.starts_with("2 subagents finished."),
+            "{}",
+            out.content
+        );
+        let first = out
+            .content
+            .find("### 1. delegate · Read README (done")
+            .unwrap();
+        let second = out
+            .content
+            .find("### 2. delegate · Count crates (done")
+            .unwrap();
+        assert!(first < second, "{}", out.content);
+        let asked: Vec<String> = mock
+            .requests()
+            .iter()
+            .map(|r| r.messages[0].content.clone())
+            .collect();
+        assert_eq!(asked.len(), 2);
+        assert!(
+            asked
+                .iter()
+                .all(|text| text.starts_with("The repo is a Rust workspace.\n\n## Your task\n")),
+            "{asked:?}"
+        );
+        assert!(out.usage.is_some());
+    }
+
+    /// One bad item fails the whole call before any child starts, and the
+    /// batch refuses the single-task options.
+    #[tokio::test]
+    async fn a_batch_checks_every_item_before_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockProvider::new().then_text("never"));
+        let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), mock.clone());
+        let engine = Arc::new(modron_core::Engine {
+            selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+            providers,
+            tools: Arc::new(modron_core::ToolRegistry::new()),
+            store: Arc::new(InMemoryStore::default()),
+            config: modron_core::EngineConfig::default(),
+        });
+        let ctx = ctx_with(&engine, dir.path());
+        for (args, expect) in [
+            (
+                serde_json::json!({"tasks": [{"task": "ok"}, {"task": "x", "agent": "nope"}]}),
+                "`tasks[1]`: unknown agent `nope`",
+            ),
+            (
+                serde_json::json!({"tasks": [{"task": "ok"}, {"description": "no task"}]}),
+                "`tasks[1]`: missing `task`",
+            ),
+            (serde_json::json!({"tasks": []}), "`tasks` is empty"),
+            (
+                serde_json::json!({"tasks": [{"task": "a"}], "background": true}),
+                "`background` works with a single `task`",
+            ),
+            (
+                serde_json::json!({"task": "a", "tasks": [{"task": "b"}]}),
+                "either `task` or `tasks`",
+            ),
+            (serde_json::json!({}), "missing `task`"),
+        ] {
+            let out = DelegateTool.execute(args, &ctx).await.unwrap();
+            assert!(
+                out.is_error && out.content.contains(expect),
+                "{}",
+                out.content
+            );
+        }
+        let many: Vec<serde_json::Value> = (0..9)
+            .map(|i| serde_json::json!({"task": format!("t{i}")}))
+            .collect();
+        let out = DelegateTool
+            .execute(serde_json::json!({"tasks": many}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            out.is_error && out.content.contains("at most 8"),
+            "{}",
+            out.content
+        );
+        assert!(mock.requests().is_empty(), "no child may start");
+    }
+
+    /// A batch where every child fails is an error; the text says why.
+    #[tokio::test]
+    async fn a_batch_where_every_child_fails_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // An empty script: every child's first turn errors.
+        let engine = engine_with(MockProvider::new(), None);
+        let ctx = ctx_with(&engine, dir.path());
+        let out = DelegateTool
+            .execute(
+                serde_json::json!({"tasks": [{"task": "a"}, {"task": "b"}]}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content
+                .starts_with("2 subagents finished: 0 done, 2 did not."),
+            "{}",
+            out.content
         );
     }
 
