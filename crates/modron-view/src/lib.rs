@@ -83,6 +83,48 @@ impl ToolEvent {
 /// in every client but never sent to the model.
 pub const PRIVATE_SHELL_MARK: &str = "private";
 
+/// The mark that opens a harness note: a message the harness sent the
+/// model (self-check, verification, review, escalation), not words the
+/// person or the model wrote.
+pub const HARNESS_NOTE_MARK: &str = "\u{21b3} ";
+
+/// The shared row text of a [`TranscriptEntry::User`] entry. Every such
+/// entry is the harness talking to the model, so clients show a short dim
+/// note instead of the full prompt text. Review findings stay listed, since
+/// they say what the model is about to fix.
+pub fn harness_note_rows(text: &str) -> Vec<String> {
+    let trimmed = text.trim_start();
+    let label = if trimmed.starts_with("Before finishing:") {
+        "self-check: re-reading the task before finishing".to_string()
+    } else if trimmed.starts_with("Verification passed") {
+        "verification passed".to_string()
+    } else if trimmed.starts_with("The verification command failed") {
+        "verification failed, the model is fixing it".to_string()
+    } else if trimmed.starts_with("Verification failed after") {
+        "verification kept failing, escalated for one re-check".to_string()
+    } else if trimmed.starts_with("An independent review") {
+        "review found issues, the model is fixing them".to_string()
+    } else {
+        let first = trimmed.lines().next().unwrap_or_default().trim();
+        let short: String = first.chars().take(100).collect();
+        if short.chars().count() < first.chars().count() {
+            format!("{short}...")
+        } else {
+            short
+        }
+    };
+    let mut rows = vec![format!("{HARNESS_NOTE_MARK}{label}")];
+    if trimmed.starts_with("An independent review") {
+        rows.extend(
+            trimmed
+                .lines()
+                .filter(|line| line.starts_with("- "))
+                .map(|line| format!("  {line}")),
+        );
+    }
+    rows
+}
+
 /// The shared row text of a shell entry: the `$ <command>` header, then one
 /// row per output line. A private entry's header carries
 /// [`PRIVATE_SHELL_MARK`]. Every client renders shell rows through this.
@@ -1484,5 +1526,46 @@ mod shell_tests {
         let text = "Shell command run by the user with `!` (not a model tool call):\n$ ls\nx";
         let entries = replay(&[SessionEvent::Task { text: text.into() }]);
         assert!(matches!(&entries[..], [TranscriptEntry::Task { .. }]));
+    }
+}
+
+#[cfg(test)]
+mod harness_note_tests {
+    use super::*;
+
+    #[test]
+    fn the_self_check_nudge_becomes_one_short_note() {
+        let nudge = "Before finishing: re-read the ORIGINAL task instruction and list every \
+                     concrete requirement it names. Fix any mismatch you find, then finish.";
+        assert_eq!(
+            harness_note_rows(nudge),
+            vec![format!(
+                "{HARNESS_NOTE_MARK}self-check: re-reading the task before finishing"
+            )]
+        );
+    }
+
+    #[test]
+    fn review_feedback_keeps_its_findings() {
+        let text = "An independent review of your changes found these issues. Fix them, \
+                    then finish; the review runs again:\n- P1 src/a.rs:3 - wrong port";
+        assert_eq!(
+            harness_note_rows(text),
+            vec![
+                format!("{HARNESS_NOTE_MARK}review found issues, the model is fixing them"),
+                "  - P1 src/a.rs:3 - wrong port".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn other_harness_text_shows_its_first_line_only() {
+        let rows = harness_note_rows("Verification passed:\nall 12 tests ok");
+        assert_eq!(
+            rows,
+            vec![format!("{HARNESS_NOTE_MARK}verification passed")]
+        );
+        let rows = harness_note_rows("something new\nsecond line");
+        assert_eq!(rows, vec![format!("{HARNESS_NOTE_MARK}something new")]);
     }
 }

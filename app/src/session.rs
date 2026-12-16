@@ -341,7 +341,10 @@ pub struct Driver {
     /// Credentials actions waiting for a session (see [`needs_session`]):
     /// they run, in order, once one is attached.
     held: Vec<UiAction>,
-    /// A session was asked for on this connection for the held actions.
+    /// The driver asked for a new session on this connection (for the
+    /// startup flags or for held actions). The server answers without
+    /// subscribing this connection, so the driver attaches once the id
+    /// arrives (see [`Driver::attach_asked`]).
     session_asked: bool,
 }
 
@@ -480,13 +483,12 @@ impl Driver {
                         self.status.fail(no_session_to_continue(&self.options.url));
                         return false;
                     }
-                    None if !self.options.startup.is_empty() => {
-                        let _ = self.client.new_session(None);
-                    }
+                    None if !self.options.startup.is_empty() => self.ask_session(),
                     None => {}
                 }
             }
         }
+        self.attach_asked(&state);
         self.run_held(&state);
         // The startup config waits for a session: SetConfig needs one attached.
         if !self.startup_sent && state.session_id.is_some() {
@@ -517,22 +519,15 @@ impl Driver {
 
     /// Runs the held credentials actions once a session is attached. With
     /// none, and no session choice still pending, it asks for a new session
-    /// once per connection. The server answers a new session without
-    /// subscribing this connection, so the driver attaches to it before the
-    /// held actions run: a sign-in's progress and outcome are published to
-    /// the session's subscribers.
+    /// once per connection. The driver attaches to that session before the
+    /// held actions run ([`Driver::attach_asked`]): a sign-in's progress and
+    /// outcome are published to the session's subscribers.
     fn run_held(&mut self, state: &ViewModelSnapshot) {
         if self.held.is_empty() {
             return;
         }
         match state.session_id {
-            Some(session) => {
-                if self.session_asked {
-                    self.session_asked = false;
-                    if let Err(error) = self.client.attach(session, 0) {
-                        self.client.note_local_error(error.to_string());
-                    }
-                }
+            Some(_) => {
                 for action in std::mem::take(&mut self.held) {
                     apply(&self.client, action);
                 }
@@ -542,13 +537,34 @@ impl Driver {
                 && state.connection == ConnectionState::Connected
                 && self.stage == Stage::Ready =>
             {
-                self.session_asked = true;
-                if let Err(error) = self.client.new_session(None) {
-                    self.session_asked = false;
-                    self.client.note_local_error(error.to_string());
-                }
+                self.ask_session();
             }
             None => {}
+        }
+    }
+
+    /// Asks the server for a new session on this connection.
+    fn ask_session(&mut self) {
+        self.session_asked = true;
+        if let Err(error) = self.client.new_session(None) {
+            self.session_asked = false;
+            self.client.note_local_error(error.to_string());
+        }
+    }
+
+    /// Attaches to the session the driver asked for, once its id arrives:
+    /// the server's new-session answer does not subscribe this connection,
+    /// and config changes (`/model`, the startup flags) and sign-in
+    /// progress need the connection attached.
+    fn attach_asked(&mut self, state: &ViewModelSnapshot) {
+        if !self.session_asked {
+            return;
+        }
+        if let Some(session) = state.session_id {
+            self.session_asked = false;
+            if let Err(error) = self.client.attach(session, 0) {
+                self.client.note_local_error(error.to_string());
+            }
         }
     }
 
@@ -576,7 +592,7 @@ impl Driver {
             self.stage = Stage::Listing(Instant::now() + LIST_WAIT);
         } else if !self.options.startup.is_empty() {
             // Startup flags need a session to configure: start one now.
-            let _ = self.client.new_session(None);
+            self.ask_session();
         }
     }
 
