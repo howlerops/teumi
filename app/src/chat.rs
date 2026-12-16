@@ -85,6 +85,14 @@ pub enum UiAction {
     SetApprovalMode(ApprovalModeWire),
     SetPhase(Phase),
     SetEffort(Option<Effort>),
+    /// `/max-tokens <tokens>`: the context limit for future turns.
+    SetContextLimit(u64),
+    /// `/autocompact on|off|<percent>`: autocompaction on or off and/or its
+    /// trigger as a percent of the context window (1..=99).
+    SetAutoCompact {
+        on: Option<bool>,
+        percent: Option<u8>,
+    },
     SetSandbox(SandboxPolicy),
     /// A screen-navigation step: from a key (through `Host::route`) or a tap
     /// (the web header). The host applies it; it never reaches the driver.
@@ -1759,8 +1767,9 @@ impl Host {
                 &raw.context_label,
                 raw.cumulative_tokens,
                 raw.session_cache_pct,
+                &raw.compaction_note,
             ),
-            None => modron_mobile_core::view::context_note("", 0, None),
+            None => modron_mobile_core::view::context_note("", 0, None, ""),
         };
         self.local_note = Some((text, Instant::now()));
         self.republish();

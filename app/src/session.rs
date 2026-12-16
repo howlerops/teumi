@@ -661,6 +661,10 @@ fn apply(client: &RemoteClient, action: UiAction) {
         }
         UiAction::SetPhase(phase) => client.set_phase(phase),
         UiAction::SetEffort(effort) => client.set_effort(effort),
+        UiAction::SetContextLimit(tokens) => client.set_context_limit(tokens),
+        UiAction::SetAutoCompact { on, percent } => {
+            client.set_auto_compact(on, percent.map(|p| f64::from(p) / 100.0))
+        }
         UiAction::SetSandbox(policy) => {
             client.set_config(ConfigPatch { sandbox: Some(policy), ..Default::default() })
         }

@@ -244,6 +244,49 @@ pub fn context_label(gauge: Option<ContextGaugeWire>) -> String {
     }
 }
 
+/// The status line's word while autocompaction is off.
+pub const AUTO_COMPACT_OFF_LABEL: &str = "auto-compact off";
+
+/// The `/context` line on compaction: the cap, then either
+/// `auto-compact off` or where autocompaction fires and how many tokens are
+/// left before it (`limit 180k · auto-compact at 80% (144k), 70k to go`).
+/// The trigger is a fraction of the meter's window (the model's window
+/// when smaller than the cap), or of the cap before the meter is known.
+/// Empty until the server reports its settings.
+pub fn compaction_note(
+    gauge: Option<ContextGaugeWire>,
+    limit: Option<u64>,
+    auto_compact: Option<bool>,
+    threshold: Option<f64>,
+) -> String {
+    let Some(limit) = limit else {
+        return String::new();
+    };
+    let mut note = format!("limit {}", compact_tokens(limit));
+    match (auto_compact, threshold) {
+        (Some(false), _) => note.push_str(&format!(" \u{b7} {AUTO_COMPACT_OFF_LABEL}")),
+        (_, Some(frac)) => {
+            let window = gauge.map(|g| g.window).filter(|w| *w > 0).unwrap_or(limit);
+            let at = (window as f64 * frac).round() as u64;
+            let pct = (frac * 100.0).round() as u64;
+            note.push_str(&format!(
+                " \u{b7} auto-compact at {pct}% ({})",
+                compact_tokens(at)
+            ));
+            if let Some(gauge) = gauge {
+                let left = at.saturating_sub(gauge.used);
+                if left == 0 {
+                    note.push_str(", before the next turn");
+                } else {
+                    note.push_str(&format!(", {} to go", compact_tokens(left)));
+                }
+            }
+        }
+        _ => {}
+    }
+    note
+}
+
 /// The longest goal the status area shows, in characters (cut with `short`).
 pub const GOAL_MAX_CHARS: usize = 60;
 
@@ -261,7 +304,12 @@ pub fn goal_label(goal: &str) -> String {
 /// The `/context` note: the context gauge (`ctx 41% (74k/180k)`, empty when
 /// unknown), the session's cumulative tokens and cache hit rate, worded as
 /// the status line words them.
-pub fn context_note(context: &str, tokens: u64, cache_pct: Option<f64>) -> String {
+pub fn context_note(
+    context: &str,
+    tokens: u64,
+    cache_pct: Option<f64>,
+    compaction: &str,
+) -> String {
     let gauge = if context.is_empty() {
         "ctx window unknown"
     } else {
@@ -270,6 +318,9 @@ pub fn context_note(context: &str, tokens: u64, cache_pct: Option<f64>) -> Strin
     let mut note = format!("context: {gauge} \u{b7} {tokens} tok");
     if let Some(pct) = cache_pct {
         note.push_str(&format!(" \u{b7} cache {pct:.0}%"));
+    }
+    if !compaction.is_empty() {
+        note.push_str(&format!(" \u{b7} {compaction}"));
     }
     note
 }
@@ -1411,6 +1462,15 @@ pub struct SessionViewModel {
     /// The context occupancy (`ContextChanged`, snapshot); `None` hides
     /// the meter.
     pub context: Option<ContextGaugeWire>,
+    /// The per-turn context cap (`max_input_tokens`), the autocompaction
+    /// switch and its trigger fraction (snapshot, `ConfigChanged`). `None`
+    /// until the server reports them (an older server never does).
+    #[serde(default)]
+    pub context_limit: Option<u64>,
+    #[serde(default)]
+    pub auto_compact: Option<bool>,
+    #[serde(default)]
+    pub compact_threshold: Option<f64>,
     /// Permission rules in evaluation order (`ConfigPatch.rules`,
     /// snapshot).
     pub rules: Vec<RuleWire>,
@@ -1606,6 +1666,11 @@ pub struct ViewModelSnapshot {
     pub effort_label: String,
     /// `ctx 41% (74k/180k)`, empty when the context is unknown.
     pub context_label: String,
+    /// The autocompaction line for `/context` ([`compaction_note`]): the
+    /// limit, the trigger and the tokens left before it. Empty until the
+    /// server reports its settings.
+    #[serde(default)]
+    pub compaction_note: String,
     /// Permission rules as `effect spec` lines (the settings view).
     pub rules: Vec<String>,
     pub cumulative_usage: Usage,
@@ -1677,6 +1742,11 @@ impl ViewModelSnapshot {
         if !context.is_empty() {
             status_line.push_str(&format!(" · {context}"));
         }
+        // With autocompaction off nothing rescues a full context, so the
+        // status line says so (on is the quiet default).
+        if vm.auto_compact == Some(false) {
+            status_line.push_str(&format!(" · {AUTO_COMPACT_OFF_LABEL}"));
+        }
         if let Some(folder) = session_folder_name(vm) {
             status_line.push_str(&format!(" · in {folder}"));
         }
@@ -1729,6 +1799,12 @@ impl ViewModelSnapshot {
             phase_label: phase_label(vm.phase).to_string(),
             effort_label: effort_label(vm.effort),
             context_label: context_label(vm.context),
+            compaction_note: compaction_note(
+                vm.context,
+                vm.context_limit,
+                vm.auto_compact,
+                vm.compact_threshold,
+            ),
             rules: vm
                 .rules
                 .iter()
@@ -2068,6 +2144,9 @@ pub(crate) fn fold_snapshot(
         .plan_pending
         .then(|| PendingPlanView::new(&[] as &[PlanItem]));
     vm.context = live.context;
+    vm.context_limit = live.max_input_tokens;
+    vm.auto_compact = live.auto_compact;
+    vm.compact_threshold = live.compact_threshold;
     vm.rules = live.rules.clone();
     // C5: the server's real approval mode and sandbox (an absent field
     // keeps the client's default), and the server's allow/deny lists, so
@@ -2257,12 +2336,21 @@ mod tests {
     fn context_note_words_the_gauge_tokens_and_cache() {
         use super::context_note;
         assert_eq!(
-            context_note("ctx 41% (74k/180k)", 1234, Some(33.0)),
+            context_note("ctx 41% (74k/180k)", 1234, Some(33.0), ""),
             "context: ctx 41% (74k/180k) \u{b7} 1234 tok \u{b7} cache 33%"
         );
         assert_eq!(
-            context_note("", 0, None),
+            context_note("", 0, None, ""),
             "context: ctx window unknown \u{b7} 0 tok"
+        );
+        assert_eq!(
+            context_note(
+                "ctx 1% (2k/180k)",
+                9,
+                None,
+                "limit 180k \u{b7} auto-compact off"
+            ),
+            "context: ctx 1% (2k/180k) \u{b7} 9 tok \u{b7} limit 180k \u{b7} auto-compact off"
         );
     }
 
@@ -3018,6 +3106,51 @@ mod tests {
             })),
             "ctx 0% (0/200)"
         );
+    }
+
+    #[test]
+    fn the_compaction_note_names_the_limit_the_trigger_and_what_is_left() {
+        let gauge = |used, window| Some(ContextGaugeWire { used, window });
+        assert_eq!(compaction_note(None, None, Some(true), Some(0.8)), "");
+        assert_eq!(
+            compaction_note(None, Some(180_000), Some(true), Some(0.8)),
+            "limit 180k \u{b7} auto-compact at 80% (144k)"
+        );
+        assert_eq!(
+            compaction_note(gauge(74_000, 180_000), Some(180_000), Some(true), Some(0.8)),
+            "limit 180k \u{b7} auto-compact at 80% (144k), 70k to go"
+        );
+        // A smaller model window is the trigger's base, as in the engine.
+        assert_eq!(
+            compaction_note(gauge(10_000, 128_000), Some(500_000), Some(true), Some(0.5)),
+            "limit 500k \u{b7} auto-compact at 50% (64k), 54k to go"
+        );
+        assert_eq!(
+            compaction_note(
+                gauge(150_000, 180_000),
+                Some(180_000),
+                Some(true),
+                Some(0.8)
+            ),
+            "limit 180k \u{b7} auto-compact at 80% (144k), before the next turn"
+        );
+        assert_eq!(
+            compaction_note(gauge(1, 180_000), Some(180_000), Some(false), Some(0.8)),
+            "limit 180k \u{b7} auto-compact off"
+        );
+    }
+
+    #[test]
+    fn the_status_line_says_when_auto_compact_is_off() {
+        let mut vm = SessionViewModel {
+            auto_compact: Some(true),
+            ..SessionViewModel::default()
+        };
+        let on = ViewModelSnapshot::from_vm(&vm).status_line;
+        assert!(!on.contains("auto-compact"), "{on}");
+        vm.auto_compact = Some(false);
+        let off = ViewModelSnapshot::from_vm(&vm).status_line;
+        assert!(off.contains(" \u{b7} auto-compact off"), "{off}");
     }
 
     #[test]
