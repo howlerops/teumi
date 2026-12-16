@@ -167,6 +167,15 @@ is never rendered in the transcript.
 - `Compact { session_id }` runs a real compaction between runs.
   `LiveState.context: Option<ContextGauge { used, window }>` is the true
   occupancy of the next request, not cumulative tokens.
+- `ConfigPatch.max_input_tokens: Option<u64>` sets the per-turn context cap
+  for future turns (below `MIN_CONTEXT_LIMIT`, 8000, the patch is
+  rejected); the server republishes the context gauge at once.
+  `ConfigPatch.auto_compact: Option<bool>` and
+  `ConfigPatch.compact_threshold: Option<f64>` (strictly between 0 and 1)
+  turn autocompaction on or off and move its trigger. `LiveState` reports all
+  three as `max_input_tokens`, `auto_compact` and `compact_threshold`. UI
+  effect: the status line says `auto-compact off` while it is off, and
+  `/context` names the limit, the trigger and the tokens left before it.
 
 ## 7a. Model catalog
 

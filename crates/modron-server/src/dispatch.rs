@@ -1110,7 +1110,15 @@ async fn dispatch_frame(
                 return Flow::Continue;
             };
             match handle.apply_config(&patch) {
-                Ok(()) => handle.publish(Payload::ConfigChanged { patch }),
+                Ok(()) => {
+                    let new_limit = patch.max_input_tokens.is_some();
+                    handle.publish(Payload::ConfigChanged { patch });
+                    // A new cap moves the meter's window now, not after the
+                    // next run.
+                    if new_limit {
+                        handle.refresh_context().await;
+                    }
+                }
                 Err(e) => send(ctx, error(request_id, e.to_string())),
             }
         }

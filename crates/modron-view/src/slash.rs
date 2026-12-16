@@ -105,6 +105,20 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Session,
     },
     SlashSpec {
+        name: "autocompact",
+        usage: "/autocompact [on|off|<percent>]",
+        about: "compact on its own once context reaches a percent of the window (default 80); bare shows it",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "max-tokens",
+        usage: "/max-tokens [tokens]",
+        about: "context limit for future turns, e.g. 500k or 1m; bare shows it",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
         name: "effort",
         usage: "/effort <low|medium|high|xhigh|max|off>",
         about: "reasoning effort for future turns; off uses the provider default",
@@ -514,6 +528,12 @@ mod tests {
         let cases: &[(&str, &str, Scope)] = &[
             ("sessions", "/sessions", Scope::Client),
             ("compact", "/compact", Scope::Session),
+            (
+                "autocompact",
+                "/autocompact [on|off|<percent>]",
+                Scope::Session,
+            ),
+            ("max-tokens", "/max-tokens [tokens]", Scope::Session),
             (
                 "effort",
                 "/effort <low|medium|high|xhigh|max|off>",

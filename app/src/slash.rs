@@ -21,6 +21,7 @@ use modron_mobile_core::view::{
     SLASH_NEEDS_ARG_PREFIX, SLASH_UNKNOWN_LABEL,
 };
 use modron_mobile_core::{ApprovalModeWire, Effort, Phase, SandboxPolicy};
+use modron_protocol::MIN_CONTEXT_LIMIT;
 use modron_view::slash::{slash_lookup, SLASH_COMMANDS};
 
 use crate::chat::{UiAction, WEB_CONTROLS};
@@ -55,6 +56,22 @@ pub fn set_project_commands(names: &[String]) {
 /// The project command names last recorded by [`set_project_commands`].
 pub fn project_commands() -> Vec<String> {
     PROJECT_COMMANDS.lock().map(|known| known.clone()).unwrap_or_default()
+}
+
+/// A token count as typed: `500000`, `500_000`, `500k`, `1m` or `1.5m`
+/// (case-insensitive). `None` for anything else, zero included.
+pub fn parse_tokens(text: &str) -> Option<u64> {
+    let text = text.trim().to_ascii_lowercase().replace(['_', ','], "");
+    let (number, scale) = match text.strip_suffix('k') {
+        Some(rest) => (rest, 1_000.0),
+        None => match text.strip_suffix('m') {
+            Some(rest) => (rest, 1_000_000.0),
+            None => (text.as_str(), 1.0),
+        },
+    };
+    let value: f64 = number.trim().parse().ok()?;
+    let tokens = (value * scale).round();
+    (value.is_finite() && tokens >= 1.0 && tokens <= u64::MAX as f64).then_some(tokens as u64)
 }
 
 /// One popup row per project command, in the given order. Usage takes the
@@ -314,6 +331,30 @@ pub fn run_with(line: &str, commands: &[String]) -> UiAction {
         "exit" | "quit" | "q" => UiAction::Exit,
         "clear" => UiAction::Clear,
         "context" => UiAction::Context,
+        // Bare forms show the current settings through the /context note.
+        "max-tokens" => match args {
+            "" => UiAction::Context,
+            text => match parse_tokens(text) {
+                Some(tokens) if tokens >= MIN_CONTEXT_LIMIT => UiAction::SetContextLimit(tokens),
+                Some(_) => UiAction::Notice(format!(
+                    "the context limit must be at least {}",
+                    modron_view::compact_tokens(MIN_CONTEXT_LIMIT)
+                )),
+                None => usage("max-tokens"),
+            },
+        },
+        "autocompact" => match args.to_ascii_lowercase().as_str() {
+            "" => UiAction::Context,
+            "on" => UiAction::SetAutoCompact { on: Some(true), percent: None },
+            "off" => UiAction::SetAutoCompact { on: Some(false), percent: None },
+            text => match text.trim_end_matches('%').trim().parse::<u8>() {
+                // A percent turns it on as well: setting a trigger means wanting it.
+                Ok(pct) if (1..=99).contains(&pct) => {
+                    UiAction::SetAutoCompact { on: Some(true), percent: Some(pct) }
+                }
+                _ => usage("autocompact"),
+            },
+        },
         "theme" => match args {
             "" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Theme)),
             name => match Choice::parse(name) {
@@ -528,6 +569,34 @@ mod tests {
             run("/model claude-haiku-5-5"),
             UiAction::SelectModel("claude-haiku-5-5".into())
         );
+    }
+
+    #[test]
+    fn max_tokens_and_autocompact_parse_their_arguments() {
+        assert_eq!(run("/max-tokens 500k"), UiAction::SetContextLimit(500_000));
+        assert_eq!(run("/max-tokens 1M"), UiAction::SetContextLimit(1_000_000));
+        assert_eq!(run("/max-tokens 1.5m"), UiAction::SetContextLimit(1_500_000));
+        assert_eq!(run("/max-tokens 200_000"), UiAction::SetContextLimit(200_000));
+        assert_eq!(run("/max-tokens"), UiAction::Context);
+        assert!(matches!(run("/max-tokens 100"), UiAction::Notice(n) if n.contains("at least 8k")));
+        assert!(matches!(run("/max-tokens lots"), UiAction::Notice(_)));
+        assert_eq!(run("/autocompact"), UiAction::Context);
+        assert_eq!(
+            run("/autocompact off"),
+            UiAction::SetAutoCompact { on: Some(false), percent: None }
+        );
+        assert_eq!(
+            run("/autocompact ON"),
+            UiAction::SetAutoCompact { on: Some(true), percent: None }
+        );
+        assert_eq!(
+            run("/autocompact 90%"),
+            UiAction::SetAutoCompact { on: Some(true), percent: Some(90) }
+        );
+        assert!(matches!(run("/autocompact 100"), UiAction::Notice(_)));
+        assert!(matches!(run("/autocompact 0"), UiAction::Notice(_)));
+        assert_eq!(parse_tokens("0"), None);
+        assert_eq!(parse_tokens("-5k"), None);
     }
 
     #[test]

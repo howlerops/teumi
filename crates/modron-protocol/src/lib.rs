@@ -698,7 +698,29 @@ pub struct ConfigPatch {
     /// and their model ids, with unset roles shown as `router`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roles: Option<Box<ModelRoles>>,
+    /// The per-turn context cap for future turns (`max_input_tokens`), in
+    /// tokens; the selected model's own window still applies when smaller.
+    /// Below [`MIN_CONTEXT_LIMIT`] the whole patch is rejected. Absent
+    /// leaves it alone. Echoed in `ConfigChanged`; `LiveState.max_input_tokens`
+    /// reports the result. UI effect: the context meter's window follows on
+    /// the next `ContextChanged`, and `/context` names the limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<u64>,
+    /// Turns autocompaction on or off for future turns (`[compaction]
+    /// enabled`). Absent leaves it alone. UI effect: while off, the status
+    /// line ends its context meter with `auto-compact off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact: Option<bool>,
+    /// The autocompaction trigger for future turns, as a fraction of the
+    /// context window (`[compaction] threshold_frac`), strictly between 0
+    /// and 1; anything else rejects the whole patch. Absent leaves it alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_threshold: Option<f64>,
 }
+
+/// The smallest context cap a `SetConfig` may set: below this the system
+/// prompt and tool list alone would not fit.
+pub const MIN_CONTEXT_LIMIT: u64 = 8_000;
 
 /// The approval-mode knob (`ask`/`yolo`/`deny`), mirrored because the core
 /// enum's serde names are fixed by config files (`approve_all`, not
@@ -934,6 +956,18 @@ pub struct LiveState {
     /// when every role is unset; older peers omit it and still parse.
     #[serde(default, skip_serializing_if = "ModelRoles::is_empty")]
     pub roles: ModelRoles,
+    /// The per-turn context cap in force (`max_input_tokens`). UI effect:
+    /// `/context` names it. Older peers omit it and still parse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<u64>,
+    /// Whether autocompaction is on. UI effect: while off, the status line
+    /// says `auto-compact off`. Older peers omit it and still parse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact: Option<bool>,
+    /// The autocompaction trigger as a fraction of the window. UI effect:
+    /// `/context` names it as a percent. Older peers omit it and still parse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_threshold: Option<f64>,
     /// A proposed plan awaits a decision (see `PlanProposed`). UI effect:
     /// shows the plan decision block on attach. Omitted when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

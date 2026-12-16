@@ -926,6 +926,29 @@ impl RemoteClient {
         })
     }
 
+    /// Set the per-turn context cap for future turns, in tokens (the
+    /// server rejects values below `MIN_CONTEXT_LIMIT`).
+    pub fn set_context_limit(&self, tokens: u64) -> Result<(), ClientError> {
+        self.set_config(ConfigPatch {
+            max_input_tokens: Some(tokens),
+            ..ConfigPatch::default()
+        })
+    }
+
+    /// Turn autocompaction on or off, and/or move its trigger (a fraction
+    /// of the context window), for future turns. `None` leaves that part.
+    pub fn set_auto_compact(
+        &self,
+        on: Option<bool>,
+        threshold: Option<f64>,
+    ) -> Result<(), ClientError> {
+        self.set_config(ConfigPatch {
+            auto_compact: on,
+            compact_threshold: threshold,
+            ..ConfigPatch::default()
+        })
+    }
+
     /// Ask the provider for a reasoning summary on future turns (H7b). This
     /// is the request side only; the reasoning DISPLAY stays gated by
     /// `set_show_reasoning`.
@@ -1818,6 +1841,15 @@ fn apply_config(vm: &mut SessionViewModel, patch: &ConfigPatch) {
     if let Some(rules) = &patch.rules {
         vm.rules = rules.clone();
     }
+    if let Some(limit) = patch.max_input_tokens {
+        vm.context_limit = Some(limit);
+    }
+    if let Some(on) = patch.auto_compact {
+        vm.auto_compact = Some(on);
+    }
+    if let Some(frac) = patch.compact_threshold {
+        vm.compact_threshold = Some(frac);
+    }
 }
 
 /// A composer line read as a shell command (decision 1, PLAN.md 10.2a).
@@ -2340,6 +2372,33 @@ mod tests {
             ),
         ]);
         assert!(cleared.plan_pending.is_none());
+    }
+
+    #[test]
+    fn config_changed_context_limit_and_autocompact_fold_into_the_view() {
+        let mut vm = SessionViewModel::default();
+        apply_config(
+            &mut vm,
+            &ConfigPatch {
+                max_input_tokens: Some(400_000),
+                auto_compact: Some(false),
+                compact_threshold: Some(0.7),
+                ..ConfigPatch::default()
+            },
+        );
+        assert_eq!(vm.context_limit, Some(400_000));
+        assert_eq!(vm.auto_compact, Some(false));
+        assert_eq!(vm.compact_threshold, Some(0.7));
+        // An unrelated patch leaves them alone.
+        apply_config(
+            &mut vm,
+            &ConfigPatch {
+                goal: Some("ship".into()),
+                ..ConfigPatch::default()
+            },
+        );
+        assert_eq!(vm.context_limit, Some(400_000));
+        assert_eq!(vm.auto_compact, Some(false));
     }
 
     #[test]

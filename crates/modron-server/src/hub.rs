@@ -495,6 +495,16 @@ impl SessionHandle {
                 config.reasoning_summary,
             )
         };
+        // The context cap and compaction knobs, read under one engine lock
+        // that is dropped before the tracker lock (as above).
+        let (max_input_tokens, auto_compact, compact_threshold) = {
+            let config = &self.engine_cell().config;
+            (
+                config.max_input_tokens,
+                config.compaction.enabled,
+                config.compaction.threshold_frac,
+            )
+        };
         let tracker = lock(&self.tracker);
         LiveState {
             approval_mode,
@@ -506,6 +516,9 @@ impl SessionHandle {
             effort,
             reasoning_summary,
             roles: self.engine_cell().config.roles.clone(),
+            max_input_tokens: Some(max_input_tokens),
+            auto_compact: Some(auto_compact),
+            compact_threshold: Some(compact_threshold),
             plan_pending: self.plan_pending.load(Ordering::Relaxed),
             running: self.busy.load(Ordering::Relaxed),
             streaming_text: lock(&self.text).clone(),
@@ -1273,6 +1286,26 @@ impl SessionHandle {
         // H7c: a roles patch replaces the whole set (all-unset clears it).
         if let Some(roles) = &patch.roles {
             config.roles = (**roles).clone();
+        }
+        // The context cap and autocompaction knobs (/max-tokens,
+        // /autocompact): validated here so a bad value rejects the patch.
+        if let Some(limit) = patch.max_input_tokens {
+            if limit < modron_protocol::MIN_CONTEXT_LIMIT {
+                anyhow::bail!(
+                    "context limit {limit} is too small (the least is {})",
+                    modron_protocol::MIN_CONTEXT_LIMIT
+                );
+            }
+            config.max_input_tokens = limit;
+        }
+        if let Some(on) = patch.auto_compact {
+            config.compaction.enabled = on;
+        }
+        if let Some(frac) = patch.compact_threshold {
+            if !(frac.is_finite() && frac > 0.0 && frac < 1.0) {
+                anyhow::bail!("auto-compact threshold {frac} must be between 0 and 1");
+            }
+            config.compaction.threshold_frac = frac;
         }
         if let Some(allow) = &patch.allow {
             config.approvals.allow = allow.clone();
@@ -2811,6 +2844,56 @@ mod tests {
             .unwrap();
         assert_eq!(handle.engine_cell().config.effort, None);
         assert_eq!(handle.live_state().effort, None);
+    }
+
+    #[test]
+    fn context_limit_and_autocompact_patches_reach_the_engine_and_live_state() {
+        let hub = test_hub();
+        let id = SessionId::new_v4();
+        let handle = hub.ensure_session(id, None);
+        let live = handle.live_state();
+        assert_eq!(live.auto_compact, Some(true));
+        assert_eq!(live.compact_threshold, Some(0.8));
+        handle
+            .apply_config(&ConfigPatch {
+                max_input_tokens: Some(500_000),
+                auto_compact: Some(false),
+                compact_threshold: Some(0.9),
+                ..ConfigPatch::default()
+            })
+            .unwrap();
+        let config = handle.engine_cell().config.clone();
+        assert_eq!(config.max_input_tokens, 500_000);
+        assert!(!config.compaction.enabled);
+        assert_eq!(config.compaction.threshold_frac, 0.9);
+        let live = handle.live_state();
+        assert_eq!(live.max_input_tokens, Some(500_000));
+        assert_eq!(live.auto_compact, Some(false));
+        assert_eq!(live.compact_threshold, Some(0.9));
+
+        // A bad value rejects the whole patch and changes nothing.
+        for bad in [
+            ConfigPatch {
+                max_input_tokens: Some(100),
+                auto_compact: Some(true),
+                ..ConfigPatch::default()
+            },
+            ConfigPatch {
+                compact_threshold: Some(1.0),
+                auto_compact: Some(true),
+                ..ConfigPatch::default()
+            },
+            ConfigPatch {
+                compact_threshold: Some(f64::NAN),
+                ..ConfigPatch::default()
+            },
+        ] {
+            assert!(handle.apply_config(&bad).is_err(), "{bad:?}");
+        }
+        let config = handle.engine_cell().config.clone();
+        assert_eq!(config.max_input_tokens, 500_000);
+        assert!(!config.compaction.enabled);
+        assert_eq!(config.compaction.threshold_frac, 0.9);
     }
 
     /// A successful plan-phase run with a recorded plan proposes it, sets

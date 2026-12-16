@@ -134,6 +134,13 @@ Autocompaction summarises older history when the context grows. The CLI flags
 `--no-compact` and `--compact-threshold` override the matching keys. The order
 is: engine default, then this section, then flags.
 
+In the app, `/autocompact on`, `/autocompact off` and `/autocompact 90` change
+`enabled` and `threshold_frac` for the current session, and `/max-tokens 500k`
+changes `max_input_tokens` the same way (the selected model's own window
+still applies when it is smaller). Bare `/autocompact` and `/max-tokens` show
+the current values with the context meter. These changes last for the
+session; put the keys in this file to keep them.
+
 | Key | Type | Default | Effect |
 |---|---|---|---|
 | `enabled` | bool | `true` | Turns autocompaction on or off. |
