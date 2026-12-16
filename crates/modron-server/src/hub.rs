@@ -544,7 +544,7 @@ impl SessionHandle {
             pending_approval: lock(&self.live_approval).front().cloned(),
             cumulative_usage: *lock(&self.usage),
             model: lock(&self.model).clone(),
-            provider: lock(&self.provider).clone(),
+            provider: self.provider_label(),
             goal: lock(&self.goal).clone(),
             persona: lock(&self.persona).clone(),
             queued: lock(&self.queue).iter().cloned().collect(),
@@ -1217,6 +1217,11 @@ impl SessionHandle {
             .join("\n")
     }
 
+    /// The provider this session's next turn goes to (the status label).
+    pub fn provider_label(&self) -> String {
+        lock(&self.provider).clone()
+    }
+
     /// Mutate the session's engine config for future turns (the wire's
     /// `SetConfig`). The model/provider switch follows the TUI's /model:
     /// provider follows the catalog (or the explicit patch), and the
@@ -1247,9 +1252,10 @@ impl SessionHandle {
             }
             // Pin the selector: the router would otherwise keep routing to
             // its own cheap/strong tiers (the live bug the TUI guards).
-            engine.selector = Arc::new(modron_core::testing::StaticSelector::new(
+            engine.selector = Arc::new(modron_core::PinnedSelector::new(
                 model,
                 config.default_provider.clone(),
+                modron_core::PINNED_BY_MODEL_REASON,
             ));
             model_label = Some(model.clone());
             provider_label = Some(config.default_provider.clone());
@@ -1502,7 +1508,11 @@ impl SessionHub {
         };
         template.config.default_model = model.to_string();
         template.config.default_provider = provider.to_string();
-        template.selector = Arc::new(modron_core::testing::StaticSelector::new(model, provider));
+        template.selector = Arc::new(modron_core::PinnedSelector::new(
+            model,
+            provider,
+            modron_core::PINNED_DEFAULT_REASON,
+        ));
         self.set_engine(template);
     }
 
@@ -2603,6 +2613,42 @@ mod tests {
             })
             .unwrap();
         assert_eq!(handle.engine_cell().config.phase, Phase::Plan);
+    }
+
+    fn any_select_request() -> modron_core::SelectRequest {
+        modron_core::SelectRequest {
+            task: "hi".into(),
+            action: modron_core::ActionKind::Chat,
+            context_tokens: 0,
+            budget_remaining_usd: None,
+        }
+    }
+
+    /// A `/model` switch pins the model with a plain reason (not a test
+    /// stub's), moves the provider with the model through the catalog, and
+    /// a saved default pins future sessions the same way.
+    #[test]
+    fn a_model_switch_pins_with_a_plain_reason_and_follows_the_catalog_provider() {
+        let hub = test_hub();
+        let id = SessionId::new_v4();
+        let handle = hub.ensure_session(id, None);
+        handle
+            .apply_config(&ConfigPatch {
+                model: Some("claude-haiku-5-5".into()),
+                ..ConfigPatch::default()
+            })
+            .unwrap();
+        let choice = handle.engine_cell().selector.select(&any_select_request());
+        assert_eq!(choice.model, "claude-haiku-5-5");
+        assert_eq!(choice.provider, "anthropic");
+        assert_eq!(choice.reason, modron_core::PINNED_BY_MODEL_REASON);
+        assert_eq!(handle.provider_label(), "anthropic");
+        assert_eq!(handle.live_state().provider, "anthropic");
+
+        hub.apply_default_model("claude-opus-5-5", "anthropic");
+        let template = lock(&hub.inner.template).clone().expect("template");
+        let choice = template.selector.select(&any_select_request());
+        assert_eq!(choice.reason, modron_core::PINNED_DEFAULT_REASON);
     }
 
     /// A persona switch is remembered for the live state (the picker's

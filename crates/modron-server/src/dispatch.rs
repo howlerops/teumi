@@ -1112,6 +1112,15 @@ async fn dispatch_frame(
             match handle.apply_config(&patch) {
                 Ok(()) => {
                     let new_limit = patch.max_input_tokens.is_some();
+                    // A model (or persona) switch moves the provider with it
+                    // through the catalog; clients only learn that from the
+                    // patch, so name the provider the server resolved.
+                    let mut patch = patch;
+                    if patch.provider.is_none()
+                        && (patch.model.is_some() || patch.persona.is_some())
+                    {
+                        patch.provider = Some(handle.provider_label());
+                    }
                     handle.publish(Payload::ConfigChanged { patch });
                     // A new cap moves the meter's window now, not after the
                     // next run.
