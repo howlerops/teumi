@@ -596,7 +596,10 @@ impl AuthState {
     }
 
     pub fn signed_in(self) -> bool {
-        matches!(self, AuthState::Subscription | AuthState::ApiKey | AuthState::Other)
+        matches!(
+            self,
+            AuthState::Subscription | AuthState::ApiKey | AuthState::Other
+        )
     }
 }
 
