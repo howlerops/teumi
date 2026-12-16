@@ -2015,6 +2015,10 @@ impl FoldState {
                     done: row.done,
                     started_ms: None,
                     state: row.state,
+                    agent: row.agent.clone(),
+                    parent_id: row.parent_id.clone(),
+                    session_id: row.session_id.clone(),
+                    task: row.task.clone(),
                 })
                 .collect(),
         };
@@ -3380,6 +3384,7 @@ mod c3f_tests {
             done,
             started_ms: None,
             state,
+            ..SwarmRow::default()
         }
     }
 

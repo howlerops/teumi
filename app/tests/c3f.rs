@@ -218,6 +218,7 @@ fn agent(state: AgentState) -> AgentRowView {
         done: None,
         started_ms: None,
         state,
+        ..SwarmRow::default()
     })
 }
 

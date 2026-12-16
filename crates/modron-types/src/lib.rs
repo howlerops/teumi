@@ -646,8 +646,17 @@ pub enum ToolActivity {
         bytes: usize,
         call_id: Option<String>,
     },
-    /// A subagent began (Phase 5h): `label` is the persona or "explore".
-    SubagentStarted { id: String, label: String },
+    /// A subagent began (Phase 5h): `label` is "agent · what it does".
+    /// `agent` names the agent it runs (`general`, `explore`, a file's
+    /// name), `parent_id` the subagent that started it (`None` for a child
+    /// of the main run), `task` the first line of its task, capped.
+    SubagentStarted {
+        id: String,
+        label: String,
+        agent: Option<String>,
+        parent_id: Option<String>,
+        task: Option<String>,
+    },
     /// Subagent heartbeat (Phase 5h): emitted after each child turn so UIs
     /// can render live per-agent progress rows.
     SubagentProgress {
@@ -656,6 +665,9 @@ pub enum ToolActivity {
         turns: u32,
         tokens: u64,
         last_tool: Option<String>,
+        /// The child's own session, once it has one, so a client can open
+        /// its transcript.
+        session_id: Option<String>,
     },
     /// A subagent settled.
     SubagentFinished {
@@ -664,6 +676,8 @@ pub enum ToolActivity {
         tokens: u64,
         turns: u32,
         is_error: bool,
+        /// The child's own session (see `SubagentProgress`).
+        session_id: Option<String>,
     },
     /// A subagent's state changed (H3d): `WaitingApproval` while its ask is
     /// pending, `Running` once answered, `Killed` just before a user stop's

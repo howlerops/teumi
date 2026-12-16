@@ -2164,6 +2164,9 @@ mod tests {
                     activity: modron_protocol::WireToolActivity::SubagentStarted {
                         id: "agent-1".into(),
                         label: "delegate".into(),
+                        agent: None,
+                        parent_id: None,
+                        task: None,
                     },
                 },
             ),

@@ -1097,6 +1097,16 @@ pub enum WireToolActivity {
     SubagentStarted {
         id: String,
         label: String,
+        /// Additive: the agent the child runs (`general`, `explore`, ...).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        /// Additive: the subagent that started this one; absent for a child
+        /// of the main run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_id: Option<String>,
+        /// Additive: the first line of the child's task, capped.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
     },
     SubagentProgress {
         id: String,
@@ -1105,6 +1115,9 @@ pub enum WireToolActivity {
         tokens: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_tool: Option<String>,
+        /// Additive: the child's own session id, once it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
     SubagentFinished {
         id: String,
@@ -1112,6 +1125,9 @@ pub enum WireToolActivity {
         tokens: u64,
         turns: u32,
         is_error: bool,
+        /// Additive: the child's own session id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
     /// Mirror of core `ToolActivity::SubagentState` (H3d): the row's state
     /// word updates in place.
@@ -1147,9 +1163,18 @@ impl From<&ToolActivity> for WireToolActivity {
                 bytes: *bytes as u64,
                 call_id: call_id.clone(),
             },
-            ToolActivity::SubagentStarted { id, label } => Self::SubagentStarted {
+            ToolActivity::SubagentStarted {
+                id,
+                label,
+                agent,
+                parent_id,
+                task,
+            } => Self::SubagentStarted {
                 id: id.clone(),
                 label: label.clone(),
+                agent: agent.clone(),
+                parent_id: parent_id.clone(),
+                task: task.clone(),
             },
             ToolActivity::SubagentProgress {
                 id,
@@ -1157,12 +1182,14 @@ impl From<&ToolActivity> for WireToolActivity {
                 turns,
                 tokens,
                 last_tool,
+                session_id,
             } => Self::SubagentProgress {
                 id: id.clone(),
                 label: label.clone(),
                 turns: *turns,
                 tokens: *tokens,
                 last_tool: last_tool.clone(),
+                session_id: session_id.clone(),
             },
             ToolActivity::SubagentFinished {
                 id,
@@ -1170,12 +1197,14 @@ impl From<&ToolActivity> for WireToolActivity {
                 tokens,
                 turns,
                 is_error,
+                session_id,
             } => Self::SubagentFinished {
                 id: id.clone(),
                 label: label.clone(),
                 tokens: *tokens,
                 turns: *turns,
                 is_error: *is_error,
+                session_id: session_id.clone(),
             },
             ToolActivity::SubagentState { id, label, state } => Self::SubagentState {
                 id: id.clone(),
@@ -1212,19 +1241,33 @@ impl From<WireToolActivity> for ToolActivity {
                 bytes: bytes as usize,
                 call_id,
             },
-            WireToolActivity::SubagentStarted { id, label } => Self::SubagentStarted { id, label },
+            WireToolActivity::SubagentStarted {
+                id,
+                label,
+                agent,
+                parent_id,
+                task,
+            } => Self::SubagentStarted {
+                id,
+                label,
+                agent,
+                parent_id,
+                task,
+            },
             WireToolActivity::SubagentProgress {
                 id,
                 label,
                 turns,
                 tokens,
                 last_tool,
+                session_id,
             } => Self::SubagentProgress {
                 id,
                 label,
                 turns,
                 tokens,
                 last_tool,
+                session_id,
             },
             WireToolActivity::SubagentFinished {
                 id,
@@ -1232,12 +1275,14 @@ impl From<WireToolActivity> for ToolActivity {
                 tokens,
                 turns,
                 is_error,
+                session_id,
             } => Self::SubagentFinished {
                 id,
                 label,
                 tokens,
                 turns,
                 is_error,
+                session_id,
             },
             WireToolActivity::SubagentState { id, label, state } => {
                 Self::SubagentState { id, label, state }
@@ -1310,6 +1355,18 @@ pub struct WireSwarmRow {
     /// running (the `done` flag still decides done and failed).
     #[serde(default)]
     pub state: AgentState,
+    /// Additive: the agent the row runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Additive: the subagent that started this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// Additive: the child's own session id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Additive: the first line of the child's task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
 }
 
 #[cfg(test)]
@@ -2186,6 +2243,9 @@ mod tests {
             ToolActivity::SubagentStarted {
                 id: "a".into(),
                 label: "explore".into(),
+                agent: None,
+                parent_id: None,
+                task: None,
             },
             ToolActivity::SubagentProgress {
                 id: "a".into(),
@@ -2193,6 +2253,7 @@ mod tests {
                 turns: 3,
                 tokens: 900,
                 last_tool: Some("grep".into()),
+                session_id: None,
             },
             ToolActivity::SubagentFinished {
                 id: "a".into(),
@@ -2200,6 +2261,7 @@ mod tests {
                 tokens: 900,
                 turns: 3,
                 is_error: false,
+                session_id: None,
             },
             ToolActivity::SubagentState {
                 id: "a".into(),
@@ -2329,6 +2391,38 @@ mod tests {
     }
 
     #[test]
+    fn subagent_linkage_fields_are_additive() {
+        let old: WireToolActivity =
+            serde_json::from_str(r#"{"kind":"subagent_started","id":"a1","label":"explore"}"#)
+                .unwrap();
+        assert_eq!(
+            old,
+            WireToolActivity::SubagentStarted {
+                id: "a1".into(),
+                label: "explore".into(),
+                agent: None,
+                parent_id: None,
+                task: None,
+            }
+        );
+        let json = serde_json::to_value(&old).unwrap();
+        assert!(
+            json.get("parent_id").is_none(),
+            "absent fields stay off the wire"
+        );
+        let finished = WireToolActivity::SubagentFinished {
+            id: "a1".into(),
+            label: "explore".into(),
+            tokens: 5,
+            turns: 1,
+            is_error: false,
+            session_id: Some("s1".into()),
+        };
+        let back: ToolActivity = finished.clone().into();
+        assert_eq!(WireToolActivity::from(&back), finished, "round trip");
+    }
+
+    #[test]
     fn swarm_row_state_is_additive_on_the_wire() {
         let row = WireSwarmRow {
             id: "a1".into(),
@@ -2338,6 +2432,10 @@ mod tests {
             last_tool: None,
             done: None,
             state: AgentState::WaitingApproval,
+            agent: None,
+            parent_id: None,
+            session_id: None,
+            task: None,
         };
         let json = serde_json::to_value(&row).unwrap();
         assert_eq!(json["state"], "waiting_approval");

@@ -47,6 +47,15 @@ impl ChildMeter {
         (s.turns, s.usage.total())
     }
 
+    /// The child's own session id, once its run created one.
+    fn session(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session
+            .map(|id| id.to_string())
+    }
+
     /// The child's usage so far (a killed child reports what it spent).
     fn usage(&self) -> crate::Usage {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).usage
@@ -729,6 +738,9 @@ async fn run_child(
         sink(crate::ToolActivity::SubagentStarted {
             id: subagent_id.clone(),
             label: label.clone(),
+            agent: label_agent(&label),
+            parent_id: None,
+            task: Some(one_line(task, TASK_PREVIEW_CHARS)).filter(|t| !t.is_empty()),
         });
     }
     let meter = Arc::new(ChildMeter {
@@ -742,20 +754,12 @@ async fn run_child(
         parent_sink.clone().map(|parent| {
             let sink: Arc<dyn Fn(crate::ToolActivity) + Send + Sync> =
                 Arc::new(move |activity: crate::ToolActivity| {
-                    let heartbeat = match &activity {
-                        crate::ToolActivity::Done { name, .. } => {
-                            let (turns, tokens) = progress_meter.snapshot();
-                            crate::ToolActivity::SubagentProgress {
-                                id: progress_id.clone(),
-                                label: progress_label.clone(),
-                                turns,
-                                tokens,
-                                last_tool: Some(name.clone()),
-                            }
-                        }
-                        other => other.clone(),
-                    };
-                    parent(heartbeat);
+                    parent(forward_child_activity(
+                        &progress_id,
+                        &progress_label,
+                        &progress_meter,
+                        activity,
+                    ));
                 });
             sink
         });
@@ -819,6 +823,7 @@ async fn run_child(
                     tokens: usage.total(),
                     turns,
                     is_error: true,
+                    session_id: meter.session(),
                 });
             }
             drop(guard);
@@ -842,6 +847,7 @@ async fn run_child(
             tokens,
             turns,
             is_error,
+            session_id: meter.session(),
         });
     }
     let RunSummary {
@@ -857,6 +863,55 @@ async fn run_child(
         killed: false,
         spend_usd: meter.spend_usd(),
     })
+}
+
+/// Room for the task preview on a `SubagentStarted` event.
+const TASK_PREVIEW_CHARS: usize = 160;
+
+/// The agent name at the front of a row label (`explore · Find callers` ->
+/// `explore`).
+fn label_agent(label: &str) -> Option<String> {
+    let agent = label.split(" · ").next().unwrap_or("").trim();
+    (!agent.is_empty()).then(|| agent.to_string())
+}
+
+/// What the parent sees of one event from a child's run. The child's own
+/// tool starts and finishes become heartbeats on its row (naming the tool),
+/// so they never show as the parent's tools. A subagent the child started
+/// keeps its own events, tagged with this child as its parent.
+fn forward_child_activity(
+    id: &str,
+    label: &str,
+    meter: &ChildMeter,
+    activity: crate::ToolActivity,
+) -> crate::ToolActivity {
+    match activity {
+        crate::ToolActivity::Start { name, .. } | crate::ToolActivity::Done { name, .. } => {
+            let (turns, tokens) = meter.snapshot();
+            crate::ToolActivity::SubagentProgress {
+                id: id.to_string(),
+                label: label.to_string(),
+                turns,
+                tokens,
+                last_tool: Some(name),
+                session_id: meter.session(),
+            }
+        }
+        crate::ToolActivity::SubagentStarted {
+            id: child,
+            label: child_label,
+            agent,
+            parent_id,
+            task,
+        } => crate::ToolActivity::SubagentStarted {
+            id: child,
+            label: child_label,
+            agent,
+            parent_id: parent_id.or_else(|| Some(id.to_string())),
+            task,
+        },
+        other => other,
+    }
 }
 
 /// H3d: wrap a child's approver so each ask is bracketed by a
@@ -2019,5 +2074,126 @@ mod h3d_tests {
             .collect();
         assert_eq!(finished, vec![(true, "the brief".to_string())]);
         assert!(live_agents(session).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod forward_tests {
+    use super::*;
+    use crate::testing::{InMemoryStore, MockProvider, StaticSelector};
+    use crate::{EngineConfig, ToolActivity};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    fn meter_with_session() -> (ChildMeter, SessionId) {
+        let meter = ChildMeter::default();
+        let session = uuid::Uuid::new_v4();
+        meter.state.lock().unwrap().session = Some(session);
+        (meter, session)
+    }
+
+    /// A child's own tool calls become heartbeats on its row, never tools
+    /// of the parent.
+    #[test]
+    fn child_tool_starts_become_heartbeats() {
+        let (meter, session) = meter_with_session();
+        let start = ToolActivity::Start {
+            name: "grep".into(),
+            call_id: Some("c1".into()),
+        };
+        match forward_child_activity("a1", "explore · Find callers", &meter, start) {
+            ToolActivity::SubagentProgress {
+                id,
+                last_tool,
+                session_id,
+                ..
+            } => {
+                assert_eq!(id, "a1");
+                assert_eq!(last_tool.as_deref(), Some("grep"));
+                assert_eq!(session_id, Some(session.to_string()));
+            }
+            other => panic!("expected a heartbeat, got {other:?}"),
+        }
+    }
+
+    /// A subagent the child starts is tagged with the child as its parent;
+    /// one already tagged keeps its parent.
+    #[test]
+    fn grandchildren_name_their_parent() {
+        let meter = ChildMeter::default();
+        let started = |parent_id: Option<&str>| ToolActivity::SubagentStarted {
+            id: "g1".into(),
+            label: "explore".into(),
+            agent: Some("explore".into()),
+            parent_id: parent_id.map(str::to_string),
+            task: None,
+        };
+        for (given, expect) in [(None, "a1"), (Some("b2"), "b2")] {
+            match forward_child_activity("a1", "general", &meter, started(given)) {
+                ToolActivity::SubagentStarted { parent_id, .. } => {
+                    assert_eq!(parent_id.as_deref(), Some(expect));
+                }
+                other => panic!("expected a start, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            label_agent("reviewer · Check the diff").as_deref(),
+            Some("reviewer")
+        );
+        assert_eq!(label_agent("").as_deref(), None);
+    }
+
+    /// A child's start names its agent and task, and its finish names the
+    /// child's own session.
+    #[tokio::test]
+    async fn the_row_carries_agent_task_and_session() {
+        let mut providers: HashMap<String, Arc<dyn crate::ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), Arc::new(MockProvider::new().then_text("ok")));
+        let events: Arc<Mutex<Vec<ToolActivity>>> = Arc::default();
+        let seen = Arc::clone(&events);
+        let sink: Arc<crate::ToolActivitySink> = Arc::new(move |a: ToolActivity| {
+            seen.lock().unwrap().push(a);
+        });
+        let store = Arc::new(InMemoryStore::default());
+        let engine = Engine {
+            selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+            providers,
+            tools: Arc::new(ToolRegistry::new()),
+            store: store.clone(),
+            config: EngineConfig {
+                on_tool_event: Some(sink),
+                ..EngineConfig::default()
+            },
+        };
+        delegate_labeled(
+            ChildOwner::for_session(None),
+            "explore · Find callers",
+            &engine,
+            "Find every caller of refresh_token\nand list them",
+            None,
+            None,
+            10_000,
+            None,
+        )
+        .await
+        .unwrap();
+        let listed = store.list().await.unwrap();
+        let events = events.lock().unwrap().clone();
+        let ToolActivity::SubagentStarted { agent, task, .. } = &events[0] else {
+            panic!("first event is the start: {events:?}");
+        };
+        assert_eq!(agent.as_deref(), Some("explore"));
+        assert_eq!(task.as_deref(), Some("Find every caller of refresh_token"));
+        let session = events.iter().find_map(|e| match e {
+            ToolActivity::SubagentFinished { session_id, .. } => session_id.clone(),
+            _ => None,
+        });
+        assert_eq!(session, Some(listed[0].id.to_string()));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ToolActivity::Start { .. })),
+            "no child tool leaks to the parent"
+        );
     }
 }

@@ -998,6 +998,10 @@ async fn snapshot_seeds_live_tools_and_subagents() {
                         last_tool: Some("grep".into()),
                         done: None,
                         state: modron_types::AgentState::Running,
+                        agent: None,
+                        parent_id: None,
+                        session_id: None,
+                        task: None,
                     }],
                     ..LiveState::default()
                 },
