@@ -11,20 +11,20 @@
 class Modron < Formula
   desc "Token-efficient Rust AI coding agent harness"
   homepage "https://github.com/jbeck018/modron"
-  version "0.1.4"
+  version "0.1.6"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/jbeck018/modron/releases/download/v0.1.4/modron-aarch64-apple-darwin.tar.gz"
-      sha256 "e5221e924a77b7ec31c1024bfaba650bab7e9f5d8ec2624350c332fd84a83bbf"
+      url "https://github.com/jbeck018/modron/releases/download/v0.1.6/modron-aarch64-apple-darwin.tar.gz"
+      sha256 "d846464535326f13ecd8bea9d769549c556cc9d9a278c55e64183effa7c834f8"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/jbeck018/modron/releases/download/v0.1.4/modron-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "fab344d5d5893594f8add2ff810ab09b6bb12801a0584b7560e92dbf0964b1eb"
+      url "https://github.com/jbeck018/modron/releases/download/v0.1.6/modron-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "5a818c3b65563533a416fb6619d58b8f28d343bb8cb8cecab7628b13207a7939"
     end
   end
 
