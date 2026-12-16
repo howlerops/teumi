@@ -543,9 +543,9 @@ pub const AUTH_SIGN_IN_HINT: &str = "sign in (browser)";
 pub const AUTH_KEY_HINT: &str = "paste an API key";
 pub const AUTH_KEY_SAVE_HINT: &str = "enter save - esc back";
 pub const AUTH_KEY_PLACEHOLDER: &str = "paste an API key";
-pub const AUTH_WAITING_LABEL: &str = "waiting for the sign-in... esc backs out";
+pub const AUTH_WAITING_LABEL: &str = "esc goes back to the list";
 pub const AUTH_CODE_LABEL: &str = "code";
-pub const AUTH_VISIT_LABEL: &str = "open";
+pub const AUTH_VISIT_LABEL: &str = "browser didn't open? visit";
 /// The terminal's key for the key entry on a credentials row (`k`, any row).
 pub const AUTH_KEY_KEY: &str = "k";
 /// The web's two actions on an OAuth-capable row (buttons): sign in through
@@ -553,14 +553,169 @@ pub const AUTH_KEY_KEY: &str = "k";
 pub const AUTH_ROW_SIGN_IN_LABEL: &str = "sign in";
 pub const AUTH_ROW_KEY_LABEL: &str = "api key";
 
-/// The terminal's hint on the selected credentials row: Enter does the
-/// row's default (sign in for an OAuth provider, else the key entry), and `k`
-/// always opens the key entry.
-pub fn auth_row_hint(oauth_capable: bool) -> String {
+/// The core's provider status for a stored subscription sign-in and for a
+/// key in the environment (crates/modron-protocol AuthProviderWire.status).
+pub const AUTH_STATUS_SUBSCRIPTION: &str = "subscription (oauth)";
+pub const AUTH_STATUS_API_KEY: &str = "api key";
+
+/// One credentials row's state, from the core's status and the live
+/// sign-in progress for that provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthState {
+    NotSetUp,
+    Subscription,
+    ApiKey,
+    SigningIn,
+    Failed,
+    /// A credential the core reports in words this client does not know
+    /// (shown verbatim); like the core, anything but "not configured"
+    /// counts as set up.
+    Other,
+}
+
+impl AuthState {
+    /// The row's mark: a tick when it works, a ring when nothing is set up,
+    /// a dot while the browser sign-in runs, a cross when it failed.
+    pub fn mark(self) -> &'static str {
+        match self {
+            AuthState::Subscription | AuthState::ApiKey | AuthState::Other => "\u{2713}",
+            AuthState::NotSetUp => "\u{25cb}",
+            AuthState::SigningIn => "\u{25cf}",
+            AuthState::Failed => "\u{2717}",
+        }
+    }
+
+    /// The theme token the mark takes.
+    pub fn token(self) -> &'static str {
+        match self {
+            AuthState::Subscription | AuthState::ApiKey | AuthState::Other => "success",
+            AuthState::NotSetUp => "muted-foreground",
+            AuthState::SigningIn => "warning",
+            AuthState::Failed => "destructive",
+        }
+    }
+
+    pub fn signed_in(self) -> bool {
+        matches!(self, AuthState::Subscription | AuthState::ApiKey | AuthState::Other)
+    }
+}
+
+/// The state of provider `id` with core status `status`. A sign-in running
+/// for that provider wins over the stored status; a finished one counts as
+/// signed in until the refreshed rows arrive.
+pub fn auth_state(id: &str, status: &str, progress: Option<&OAuthProgressView>) -> AuthState {
+    let stored = match status {
+        AUTH_NOT_CONFIGURED => AuthState::NotSetUp,
+        AUTH_STATUS_SUBSCRIPTION => AuthState::Subscription,
+        AUTH_STATUS_API_KEY => AuthState::ApiKey,
+        _ => AuthState::Other,
+    };
+    match progress
+        .filter(|p| p.provider == id)
+        .map(|p| p.stage.as_str())
+    {
+        Some("failed") => AuthState::Failed,
+        Some("done") if !stored.signed_in() => AuthState::Subscription,
+        Some("done") | None => stored,
+        Some(_) => AuthState::SigningIn,
+    }
+}
+
+/// The words for a row's state (a status this client does not know is
+/// shown as the core sent it).
+pub fn auth_state_text(state: AuthState, status: &str) -> String {
+    match state {
+        AuthState::NotSetUp => "not set up".into(),
+        AuthState::Subscription => "signed in with your subscription".into(),
+        AuthState::ApiKey => "API key saved".into(),
+        AuthState::SigningIn => "signing in...".into(),
+        AuthState::Failed => "sign-in failed".into(),
+        AuthState::Other => status.to_string(),
+    }
+}
+
+/// The terminal's keys on the selected credentials row, named for what
+/// each does on that row's state: Enter is the row's default (sign in
+/// through the browser for an OAuth provider, else the key entry), `k`
+/// opens the key entry and `d` signs out of a working row.
+pub fn auth_row_hint(oauth_capable: bool, state: AuthState) -> String {
+    let signed_in = state.signed_in();
+    let mut keys = Vec::new();
     if oauth_capable {
-        format!("enter {AUTH_SIGN_IN_HINT} - {AUTH_KEY_KEY} {AUTH_KEY_HINT}")
+        keys.push(match state {
+            AuthState::Subscription => "enter sign in again".to_string(),
+            AuthState::Failed => "enter try again".to_string(),
+            _ => "enter sign in with the browser".to_string(),
+        });
+        keys.push(if state == AuthState::ApiKey {
+            format!("{AUTH_KEY_KEY} replace the API key")
+        } else {
+            format!("{AUTH_KEY_KEY} use an API key instead")
+        });
+    } else if signed_in {
+        keys.push("enter replace the API key".to_string());
     } else {
-        format!("enter {AUTH_KEY_HINT}")
+        keys.push(format!("enter {AUTH_KEY_HINT}"));
+    }
+    if signed_in {
+        keys.push("d sign out".to_string());
+    }
+    keys.join(" \u{00b7} ")
+}
+
+/// The sign-in panel under the provider rows while a browser sign-in runs
+/// or just ended. `label` is the provider's one name (its row label). The
+/// token or key never appears: a finished sign-in only says it worked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthPanel {
+    pub title: String,
+    /// The outcome or the next step, and its theme token.
+    pub status: String,
+    pub status_token: &'static str,
+    /// While waiting: the device code to type in the browser, if any.
+    pub code: Option<String>,
+    /// While waiting: the address to open when no browser window appeared.
+    pub url: Option<String>,
+    /// The keys that apply now (empty when there is nothing to press).
+    pub hint: String,
+}
+
+pub fn auth_panel(progress: &OAuthProgressView, label: &str) -> AuthPanel {
+    match progress.stage.as_str() {
+        "done" => AuthPanel {
+            title: format!("Signed in to {label}"),
+            status: format!("\u{2713} {label} is ready to use"),
+            status_token: "success",
+            code: None,
+            url: None,
+            hint: String::new(),
+        },
+        "failed" => AuthPanel {
+            title: format!("Sign-in to {label} failed"),
+            status: format!("\u{2717} {}", progress.message),
+            status_token: "destructive",
+            code: None,
+            url: None,
+            hint: format!("enter try again \u{00b7} {AUTH_KEY_KEY} use an API key instead"),
+        },
+        _ => AuthPanel {
+            title: format!("Signing in to {label}"),
+            status: if progress.user_code.is_some() {
+                "enter the code below in the browser window that opened".into()
+            } else {
+                "approve the sign-in in the browser window that opened".into()
+            },
+            status_token: "foreground",
+            code: progress
+                .user_code
+                .as_ref()
+                .map(|c| format!("{AUTH_CODE_LABEL}: {c}")),
+            url: progress
+                .url
+                .as_ref()
+                .map(|u| format!("{AUTH_VISIT_LABEL} {u}")),
+            hint: AUTH_WAITING_LABEL.to_string(),
+        },
     }
 }
 
@@ -593,10 +748,10 @@ pub fn scrolled_up_hint(lines_above: usize) -> String {
     }
 }
 
-/// One credentials row: the core's label and status, verbatim, joined by
-/// `: ` (the same shape as the settings rows).
-pub fn auth_row_line(label: &str, status: &str) -> String {
-    format!("{label}: {status}")
+/// One credentials row after its mark: the provider's name and its state,
+/// e.g. `Anthropic (Claude)  signed in with your subscription`.
+pub fn auth_row_line(label: &str, state: AuthState, status: &str) -> String {
+    format!("{label}  {}", auth_state_text(state, status))
 }
 
 /// Whether a provider status counts as signed in (anything but the core's
@@ -3891,21 +4046,118 @@ mod auth_copy_tests {
     }
 
     #[test]
-    fn the_row_hint_names_both_actions_for_an_oauth_provider() {
+    fn the_row_hint_names_what_each_key_does_on_that_row() {
         assert_eq!(
-            auth_row_hint(true),
-            "enter sign in (browser) - k paste an API key"
+            auth_row_hint(true, AuthState::NotSetUp),
+            "enter sign in with the browser \u{00b7} k use an API key instead"
         );
-        assert_eq!(auth_row_hint(false), "enter paste an API key");
+        assert_eq!(
+            auth_row_hint(true, AuthState::Subscription),
+            "enter sign in again \u{00b7} k use an API key instead \u{00b7} d sign out"
+        );
+        assert_eq!(
+            auth_row_hint(false, AuthState::NotSetUp),
+            "enter paste an API key"
+        );
+        assert_eq!(
+            auth_row_hint(false, AuthState::ApiKey),
+            "enter replace the API key \u{00b7} d sign out"
+        );
         assert_eq!(AUTH_KEY_KEY, "k");
     }
 
     #[test]
-    fn auth_rows_join_the_core_label_and_status_with_a_colon() {
+    fn a_row_names_the_provider_and_a_plain_state() {
+        let state = auth_state("anthropic", "subscription (oauth)", None);
+        assert_eq!(state, AuthState::Subscription);
+        assert_eq!(state.mark(), "\u{2713}");
         assert_eq!(
-            auth_row_line("Anthropic", "subscription (oauth)"),
-            "Anthropic: subscription (oauth)"
+            auth_row_line("Anthropic (Claude)", state, "subscription (oauth)"),
+            "Anthropic (Claude)  signed in with your subscription"
         );
+        assert_eq!(
+            auth_state_text(auth_state("groq", "not configured", None), ""),
+            "not set up"
+        );
+        assert_eq!(
+            auth_state_text(auth_state("zai", "api key", None), ""),
+            "API key saved"
+        );
+        assert_eq!(auth_state_text(AuthState::Other, "keychain"), "keychain");
+    }
+
+    fn progress(stage: &str, message: &str) -> OAuthProgressView {
+        OAuthProgressView {
+            provider: "anthropic".into(),
+            stage: stage.into(),
+            message: message.into(),
+            url: Some("https://claude.ai/oauth".into()),
+            user_code: None,
+        }
+    }
+
+    #[test]
+    fn a_running_sign_in_sets_only_its_own_row_and_ends_on_one_outcome() {
+        let waiting = progress("waiting", "approve in the browser window");
+        assert_eq!(
+            auth_state("anthropic", "not configured", Some(&waiting)),
+            AuthState::SigningIn
+        );
+        assert_eq!(
+            auth_state("groq", "not configured", Some(&waiting)),
+            AuthState::NotSetUp
+        );
+        let done = progress("done", "claude signed in (sk-...AQAA)");
+        assert_eq!(
+            auth_state("anthropic", "not configured", Some(&done)),
+            AuthState::Subscription
+        );
+        assert_eq!(
+            auth_state("anthropic", "api key", Some(&done)),
+            AuthState::ApiKey
+        );
+        let failed = progress("failed", "state mismatch");
+        assert_eq!(
+            auth_state("anthropic", "subscription (oauth)", Some(&failed)),
+            AuthState::Failed
+        );
+    }
+
+    #[test]
+    fn the_sign_in_panel_says_what_to_do_then_ends_without_the_token() {
+        let panel = auth_panel(
+            &progress("waiting", "approve in the browser window"),
+            "Anthropic (Claude)",
+        );
+        assert_eq!(panel.title, "Signing in to Anthropic (Claude)");
+        assert_eq!(
+            panel.status,
+            "approve the sign-in in the browser window that opened"
+        );
+        assert_eq!(
+            panel.url.as_deref(),
+            Some("browser didn't open? visit https://claude.ai/oauth")
+        );
+        assert_eq!(panel.hint, AUTH_WAITING_LABEL);
+
+        let done = auth_panel(
+            &progress("done", "claude signed in (sk-...AQAA)"),
+            "Anthropic (Claude)",
+        );
+        assert_eq!(done.title, "Signed in to Anthropic (Claude)");
+        assert!(!done.status.contains("sk-"), "{}", done.status);
+        assert!(done.url.is_none() && done.hint.is_empty());
+
+        let failed = auth_panel(&progress("failed", "state mismatch"), "Anthropic (Claude)");
+        assert_eq!(failed.title, "Sign-in to Anthropic (Claude) failed");
+        assert_eq!(failed.status, "\u{2717} state mismatch");
+        assert!(failed.hint.starts_with("enter try again"));
+
+        let mut device = progress("waiting", "enter the code");
+        device.user_code = Some("ABCD-1234".into());
+        let panel = auth_panel(&device, "OpenAI / ChatGPT");
+        assert_eq!(panel.code.as_deref(), Some("code: ABCD-1234"));
+        assert!(panel.status.starts_with("enter the code below"));
     }
 
     #[test]

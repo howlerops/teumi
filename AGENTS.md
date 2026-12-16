@@ -78,7 +78,7 @@ rule, not by memory.
 | Chat chrome | Ruled composer with a `>` prompt glyph; one segmented colour status bar (live state, model and usage, provider and connection, hint; no server address) and openers docked under it; fallback warnings in bold yellow; Enter sends; `esc to interrupt` hint | Top bar (sessions, title and connection state with a details row, settings, help), status strip above a bordered composer, send / stop / queue / attach buttons; the Esc hint is not shown |
 | Connection loss | Status word `reconnecting` while the driver retries; no retry key (Esc leaves) | The same word in a banner with a `retry now` button |
 | Confirmations | Inline question with y / n keys | Modal dialog with the same two words as buttons |
-| Credentials rows | Enter does the row's default; `k` opens key entry; a hint line on the selected row | `sign in` and `api key` buttons on a row that can sign in |
+| Credentials rows | Enter does the row's default; `k` opens key entry; `d` signs out; the selected row's hint names what each key does on that row; the sign-in panel ends with `esc goes back to the list` while it waits | `sign in` and `api key` buttons on a row that can sign in; no key hints |
 | Help | General, Commands and Shortcuts tabs | General and Commands only (the shortcuts are terminal keys) |
 | Empty session | Welcome banner lines | One empty-state block with the same title, tagline and model line |
 | Push notifications | None (a terminal has no push service) | "notify this device" row in settings, web push through the bridge |

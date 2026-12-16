@@ -8,11 +8,11 @@
 
 use modron_mobile_core::client::TASK_STATUS_REFRESH_BATCH;
 use modron_mobile_core::view::{
-    auth_is_signed_in, auth_row_line, delete_confirm_text, kill_confirm_text, remove_confirm_text,
-    sandbox_label, AgentRowView, OAuthProgressView, MODEL_ROLE_CHEAP, MODEL_ROLE_CURRENT,
-    MODEL_ROLE_FALLBACK, MODEL_ROLE_STRONG, PERSONA_CLEAR_LABEL, PICKER_NONE_LABEL,
-    SETTING_AGENT_LABEL, SETTING_ALLOW_LABEL, SETTING_AUTH_LABEL, SETTING_DENY_LABEL,
-    SETTING_THEME_LABEL,
+    auth_is_signed_in, auth_row_line, auth_state, delete_confirm_text, kill_confirm_text,
+    remove_confirm_text, sandbox_label, AgentRowView, AuthState, OAuthProgressView,
+    MODEL_ROLE_CHEAP, MODEL_ROLE_CURRENT, MODEL_ROLE_FALLBACK, MODEL_ROLE_STRONG,
+    PERSONA_CLEAR_LABEL, PICKER_NONE_LABEL, SETTING_AGENT_LABEL, SETTING_ALLOW_LABEL,
+    SETTING_AUTH_LABEL, SETTING_DENY_LABEL, SETTING_THEME_LABEL,
 };
 use modron_mobile_core::view::{
     automation_interval_error, automation_row, merge_confirm_text, AUTOMATION_FIELDS_NEEDED,
@@ -424,9 +424,16 @@ pub struct AuthRow {
 }
 
 impl AuthRow {
-    /// The row as the screen shows it: `label: status`.
-    pub fn line(&self) -> String {
-        auth_row_line(&self.label, &self.status)
+    /// The row's state: the core's status, overridden by a browser sign-in
+    /// running (or just ended) for this provider.
+    pub fn state(&self, progress: Option<&OAuthProgressView>) -> AuthState {
+        auth_state(&self.id, &self.status, progress)
+    }
+
+    /// The row as the screen shows it after its mark: the provider's name
+    /// and its state in plain words.
+    pub fn line(&self, progress: Option<&OAuthProgressView>) -> String {
+        auth_row_line(&self.label, self.state(progress), &self.status)
     }
 
     /// Whether the core counts this row as signed in (not "not configured").
@@ -2202,7 +2209,7 @@ mod auth_tests {
     }
 
     #[test]
-    fn the_rows_show_the_core_label_and_status_verbatim() {
+    fn the_rows_show_the_provider_name_and_a_plain_state() {
         let snap = snapshot(vec![
             provider("anthropic", "Anthropic", "subscription (oauth)", true),
             provider("openai", "OpenAI", "not configured", false),
@@ -2210,8 +2217,11 @@ mod auth_tests {
         let nav = auth_nav(&snap);
         let view = nav.view();
         assert_eq!(view.screen, Screen::Auth);
-        let lines: Vec<String> = view.auth.iter().map(AuthRow::line).collect();
-        assert_eq!(lines, vec!["Anthropic: subscription (oauth)", "OpenAI: not configured"]);
+        let lines: Vec<String> = view.auth.iter().map(|r| r.line(None)).collect();
+        assert_eq!(
+            lines,
+            vec!["Anthropic  signed in with your subscription", "OpenAI  not set up"]
+        );
     }
 
     #[test]
