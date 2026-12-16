@@ -993,10 +993,7 @@ mod label_tests {
             None,
             "\n  Find   every caller of refresh_token in the server crate and list them\nmore",
         );
-        assert_eq!(
-            label,
-            "delegate · Find every caller of refresh_token in…"
-        );
+        assert_eq!(label, "delegate · Find every caller of refresh_token in…");
         assert!(label.chars().count() <= "delegate · ".chars().count() + 40);
     }
 
