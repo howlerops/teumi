@@ -1,7 +1,7 @@
 {
   "name": "Modron",
   "id": "dev.modron.app",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "build": 1,
   "rust": ".",
   "root": "App",
