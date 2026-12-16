@@ -1256,6 +1256,8 @@ pub struct Model {
     pub queued: Vec<String>,
     /// Steers accepted but not yet persisted as tasks (dim echoes).
     pub pending_steers: Vec<String>,
+    /// The live todo list over the composer (the shared `todo_rows`).
+    pub todo: Vec<String>,
     pub plan: Option<PlanBlock>,
     /// The live turn summary (`⏺ 21 tools · glob ×9 …`), when tools ran.
     pub turn_summary: Option<String>,
@@ -1349,6 +1351,7 @@ impl Model {
             }),
             queued: s.queued.clone(),
             pending_steers: s.pending_steers.clone(),
+            todo: s.todo_rows.clone(),
             plan: s.plan_pending.as_ref().map(|p| PlanBlock {
                 lines: p.lines.clone(),
                 labels: p.options.iter().map(|o| o.label.clone()).collect(),
@@ -2831,6 +2834,27 @@ fn queue_chips(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl
     column
 }
 
+/// The live todo list's rows: the title and up to
+/// `modron_mobile_core::view::TODO_MAX_ITEMS` items plus their fold rows.
+const TODO_SLOTS: usize = modron_mobile_core::view::TODO_MAX_ITEMS + 2;
+
+fn todo_rows(m: &Model) -> Vec<String> {
+    m.todo.clone()
+}
+
+/// A todo row's colour by its mark: the title in the primary colour, the
+/// item in progress in the warning colour, finished items green, blocked
+/// ones red and waiting ones muted.
+fn todo_token(line: &str) -> &'static str {
+    match line.trim_start().chars().next() {
+        Some('\u{2713}') => "success",
+        Some('\u{25b8}') => "warning",
+        Some('\u{2717}') => "destructive",
+        Some('\u{25cb}') | Some('\u{2026}') => "muted-foreground",
+        _ => "primary",
+    }
+}
+
 fn steer_rows(m: &Model) -> Vec<String> {
     m.pending_steers.iter().map(|s| modron_mobile_core::view::steer_echo(s)).collect()
 }
@@ -3416,6 +3440,7 @@ pub fn screen(
                     .text_color(move || token_ink("foreground"))
             },
         ))
+        .child(row_slots(model, TODO_SLOTS, todo_rows, todo_token, false))
         .child(when(move || model.with(|m| m.approval.is_some()), {
             let actions = actions.clone();
             move || approval_strip(model, actions.clone())

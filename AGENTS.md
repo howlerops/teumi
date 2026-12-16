@@ -66,6 +66,7 @@ rule, not by memory.
 | Input | Terminal keys (Esc, Ctrl+T, Shift+Tab, Ctrl+J newline, Ctrl+V image paste, `!` and `!!` shell passthrough) | Mouse and native shortcuts; a stop control instead of Esc; an attach control for images |
 | Scrollback and selection | Alt screen; PgUp/PgDn/Home/End scroll; terminal selection; wraps at terminal width | Wheel and native scrolling; reflows with the window (content model stays width-independent) |
 | Approval surface | Inline status strip, y / n / a keys | Strip with buttons |
+| Live todo list | The newest plan sits over the composer as "Plan n/m" and its items with coloured marks; past six items it folds finished ones into one row and the tail into "N more" (`modron_mobile_core::view::todo_rows`, `app/src/chat.rs` `todo_token`); hidden once every item is done and the run has ended | Not shown; the plan stays in the transcript |
 | Committed tool groups | Each call is a titled block (`modron_view::tool_block_title`: mark, tool, what it acted on, nonzero exit, time); bash and failed calls preview three dim output lines with a "more lines" fold, other calls a line count; groups over eight calls keep their summary line and show failures and the last three (`app/src/chat.rs` `tool_blocks`) | One collapsed summary row per group |
 | Tool detail panel | Ctrl+T panel, Up/Down to move a row | Tap on the turn summary toggles it |
 | Theming | ANSI palette, Oculus tokens | System appearance, semantic roles mapped to browser colors |

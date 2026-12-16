@@ -973,3 +973,24 @@ fn a_tool_call_is_a_titled_block_with_folded_output() {
     assert!(screen.contains("\u{2026} 2 more lines \u{b7} ctrl+t to open"), "{screen}");
     assert!(!screen.contains("fn route() {}"), "a read's content is not previewed\n{screen}");
 }
+
+#[test]
+fn the_live_todo_list_sits_over_the_composer_with_its_progress() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    snapshot.todo_rows = vec![
+        "Plan 1/3".into(),
+        "  \u{2713} read the router".into(),
+        "  \u{25b8} fix the match arms".into(),
+        "  \u{25cb} run the tests".into(),
+    ];
+    h.push(&snapshot);
+    h.wait_for("todo list", |s| s.contains("Plan 1/3"));
+    let screen = h.screen();
+    let rows: Vec<&str> = screen.lines().collect();
+    let title = rows.iter().position(|r| r.contains("Plan 1/3")).expect("title");
+    let prompt = rows.iter().position(|r| r.contains("\u{276f} Message")).expect("composer");
+    assert!(title < prompt, "todo list not over the composer\n{screen}");
+    assert!(rows[title + 2].contains("\u{25b8} fix the match arms"), "{screen}");
+    assert!(rows[title + 3].contains("\u{25cb} run the tests"), "{screen}");
+}
