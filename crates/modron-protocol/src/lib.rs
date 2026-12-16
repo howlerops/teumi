@@ -2504,6 +2504,7 @@ mod tests {
                         is_error: false,
                         done: true,
                         call_id: None,
+                        ..Default::default()
                     }],
                     ..LiveState::default()
                 },

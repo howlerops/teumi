@@ -50,7 +50,7 @@ use serde::{Deserialize, Serialize};
 
 /// One grouped tool event for the collapsed tool view (lifted from the
 /// TUI's `ToolEvent`; same fields, wire-safe).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolEvent {
     pub name: String,
     /// Output size in bytes (filled at Done).
@@ -61,6 +61,146 @@ pub struct ToolEvent {
     /// it to find the call's arguments). Absent in older JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
+    /// What the call acted on, from its arguments ([`tool_title`]): the
+    /// command, path, pattern or address. Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The first [`TOOL_OUTPUT_KEEP`] lines of the result (a bash result
+    /// without its closing `exit code` line).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output: Vec<String>,
+    /// How many lines the whole result had (same rule as `output`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub output_lines: u32,
+    /// A bash call's exit code, from its result's last line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<i32>,
+    /// When the live call started (epoch ms), to time it at Done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<u64>,
+    /// How long the call ran, measured live (absent in a replayed log).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u64>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// How many result lines a [`ToolEvent`] keeps for its preview.
+pub const TOOL_OUTPUT_KEEP: usize = 12;
+
+/// The longest title a tool block shows; longer ones end in `...`.
+pub const TOOL_TITLE_CHARS: usize = 80;
+
+/// What a tool call acted on, read from its arguments: a bash command's
+/// first line, a file path, a search pattern (with its path), an address,
+/// a query or a sub-agent's task. `None` when no such argument is present.
+pub fn tool_title(name: &str, args: &serde_json::Value) -> Option<String> {
+    let field = |key: &str| {
+        args.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let raw = match name {
+        "grep" | "glob" => field("pattern").map(|pattern| match field("path") {
+            Some(path) => format!("{pattern} in {path}"),
+            None => pattern.to_string(),
+        }),
+        _ => [
+            "command",
+            "path",
+            "file_path",
+            "pattern",
+            "url",
+            "query",
+            "task",
+            "name",
+        ]
+        .into_iter()
+        .find_map(field)
+        .map(str::to_string),
+    }?;
+    let first = raw.lines().next().unwrap_or_default().trim();
+    let more = raw.trim().lines().count() > 1;
+    let cut = first.chars().count() > TOOL_TITLE_CHARS;
+    let mut title: String = first.chars().take(TOOL_TITLE_CHARS).collect();
+    if cut || more {
+        title.push_str("...");
+    }
+    Some(title)
+}
+
+/// Fills a finished [`ToolEvent`]'s result fields from the result text:
+/// the kept preview lines, the total line count and a bash exit code.
+pub fn fill_tool_output(event: &mut ToolEvent, content: &str) {
+    let mut lines: Vec<&str> = content.lines().collect();
+    if event.name == "bash" {
+        if let Some(last) = lines.last() {
+            if let Some(code) = last.strip_prefix("exit code: ") {
+                event.exit = code.trim().parse().ok();
+                lines.pop();
+            }
+        }
+    }
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    event.output_lines = lines.len() as u32;
+    event.output = lines
+        .iter()
+        .take(TOOL_OUTPUT_KEEP)
+        .map(|l| l.replace('\t', "    ").trim_end().to_string())
+        .collect();
+}
+
+/// How long a call ran, for a tool block: `340ms`, `2.1s`, `1m 05s`.
+pub fn tool_duration(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{}m {:02}s", ms / 60_000, (ms % 60_000) / 1000)
+    }
+}
+
+/// The title row of a tool block: the status mark, the tool, what it acted
+/// on, then a nonzero exit code and the time it took, e.g.
+/// `✓ bash  cargo test · 2.1s` or `✗ bash  cargo test · exit 101 · 9.4s`.
+/// A call with no title shows its result size instead.
+pub fn tool_block_title(event: &ToolEvent) -> String {
+    let mark = if !event.done {
+        "\u{25cf}"
+    } else if event.is_error || event.exit.is_some_and(|code| code != 0) {
+        "\u{2717}"
+    } else {
+        "\u{2713}"
+    };
+    let mut row = format!("{mark} {}", event.name);
+    match (&event.title, event.bytes) {
+        (Some(title), _) => {
+            row.push_str("  ");
+            row.push_str(title);
+        }
+        (None, Some(bytes)) if event.done => {
+            row.push_str(" \u{2014} ");
+            row.push_str(&human_bytes(bytes));
+        }
+        _ => {}
+    }
+    if !event.done {
+        row.push_str(" \u{2026}");
+    }
+    if let Some(code) = event.exit.filter(|code| *code != 0) {
+        row.push_str(&format!(" \u{b7} exit {code}"));
+    }
+    if let Some(ms) = event.ms {
+        row.push_str(" \u{b7} ");
+        row.push_str(&tool_duration(ms));
+    }
+    row
 }
 
 impl ToolEvent {
@@ -313,11 +453,21 @@ pub fn agent_finished_text(label: &str, ok: bool) -> String {
 
 /// Wall-clock epoch milliseconds (elapsed-time rendering without
 /// `Instant`, which is not serde-safe).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn now_epoch_ms() -> Option<u64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .map(|d| d.as_millis() as u64)
+}
+
+/// Wall-clock epoch milliseconds from the browser clock: std `SystemTime`
+/// panics on wasm32-unknown-unknown, and the web viewer calls this on
+/// every tool start.
+#[cfg(target_arch = "wasm32")]
+pub fn now_epoch_ms() -> Option<u64> {
+    let ms = js_sys::Date::now();
+    (ms.is_finite() && ms >= 0.0).then_some(ms as u64)
 }
 
 impl SwarmRow {
@@ -367,10 +517,9 @@ impl ActivityTracker {
             ToolActivity::Start { name, call_id } => {
                 self.turn_tools.push(ToolEvent {
                     name: name.clone(),
-                    bytes: None,
-                    is_error: false,
-                    done: false,
                     call_id: call_id.clone(),
+                    started_ms: now_epoch_ms(),
+                    ..ToolEvent::default()
                 });
             }
             ToolActivity::Done {
@@ -388,6 +537,10 @@ impl ActivityTracker {
                     event.done = true;
                     event.is_error = *is_error;
                     event.bytes = Some(*bytes as u64);
+                    event.ms = event
+                        .started_ms
+                        .zip(now_epoch_ms())
+                        .map(|(start, now)| now.saturating_sub(start));
                     if event.call_id.is_none() {
                         event.call_id = call_id.clone();
                     }
@@ -398,6 +551,7 @@ impl ActivityTracker {
                         is_error: *is_error,
                         done: true,
                         call_id: call_id.clone(),
+                        ..ToolEvent::default()
                     });
                 }
             }
@@ -665,6 +819,8 @@ pub struct ReplayFolder {
     entries: Vec<TranscriptEntry>,
     // call_id -> tool name from the most recent assistant message.
     call_names: std::collections::HashMap<String, String>,
+    // call_id -> the call's title (`tool_title`), same lifetime.
+    call_titles: std::collections::HashMap<String, String>,
     turn_tools: Vec<ToolEvent>,
 }
 
@@ -677,6 +833,7 @@ impl ReplayFolder {
     pub fn reset(&mut self) {
         self.entries.clear();
         self.call_names.clear();
+        self.call_titles.clear();
         self.turn_tools.clear();
     }
 
@@ -731,6 +888,9 @@ impl ReplayFolder {
                     self.flush_tools();
                     for call in &message.tool_calls {
                         self.call_names.insert(call.id.clone(), call.name.clone());
+                        if let Some(title) = tool_title(&call.name, &call.arguments) {
+                            self.call_titles.insert(call.id.clone(), title);
+                        }
                     }
                     if !message.content.is_empty() {
                         // Generative-UI split: ```modron-ui blocks become
@@ -759,13 +919,17 @@ impl ReplayFolder {
                     .get(call_id)
                     .cloned()
                     .unwrap_or_else(|| "tool".to_string());
-                self.turn_tools.push(ToolEvent {
+                let mut event = ToolEvent {
                     name,
                     bytes: Some(outcome.content.len() as u64),
                     is_error: outcome.is_error,
                     done: true,
                     call_id: Some(call_id.clone()),
-                });
+                    title: self.call_titles.get(call_id).cloned(),
+                    ..ToolEvent::default()
+                };
+                fill_tool_output(&mut event, &outcome.content);
+                self.turn_tools.push(event);
             }
             SessionEvent::ModelSelected { model, reason, .. } => {
                 self.flush_tools();
@@ -988,6 +1152,7 @@ mod tests {
             is_error: false,
             done: true,
             call_id: None,
+            ..Default::default()
         }]);
         assert_eq!(single, "⏺ 1 tool · read");
 
@@ -998,6 +1163,7 @@ mod tests {
                 is_error: false,
                 done: true,
                 call_id: None,
+                ..Default::default()
             })
             .collect();
         events.push(ToolEvent {
@@ -1006,6 +1172,7 @@ mod tests {
             is_error: false,
             done: true,
             call_id: None,
+            ..Default::default()
         });
         let line = tool_summary_line(&events);
         assert!(
@@ -1291,6 +1458,7 @@ mod tests {
                 is_error: false,
                 done: true,
                 call_id: None,
+                ..Default::default()
             }],
         };
         let json = serde_json::to_string(&entry).unwrap();
@@ -1617,5 +1785,122 @@ mod harness_note_tests {
         );
         let rows = harness_note_rows("something new\nsecond line");
         assert_eq!(rows, vec![format!("{HARNESS_NOTE_MARK}something new")]);
+    }
+}
+
+#[cfg(test)]
+mod tool_block_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_title_names_what_the_call_acted_on() {
+        assert_eq!(
+            tool_title("bash", &json!({"command": "cargo test -p modron-view"})).as_deref(),
+            Some("cargo test -p modron-view")
+        );
+        assert_eq!(
+            tool_title("bash", &json!({"command": "cd app\ncargo build"})).as_deref(),
+            Some("cd app...")
+        );
+        assert_eq!(
+            tool_title("read", &json!({"path": "src/lib.rs"})).as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            tool_title("grep", &json!({"pattern": "fn main", "path": "crates"})).as_deref(),
+            Some("fn main in crates")
+        );
+        assert_eq!(tool_title("plan", &json!({"items": []})), None);
+        let long = "x".repeat(200);
+        let title = tool_title("bash", &json!({ "command": long })).unwrap();
+        assert_eq!(title.chars().count(), TOOL_TITLE_CHARS + 3);
+    }
+
+    #[test]
+    fn a_bash_result_keeps_its_exit_code_apart_from_its_output() {
+        let mut event = ToolEvent {
+            name: "bash".into(),
+            ..ToolEvent::default()
+        };
+        let body: String = (1..=20).map(|i| format!("line {i}\n")).collect();
+        fill_tool_output(&mut event, &format!("{body}\nexit code: 101"));
+        assert_eq!(event.exit, Some(101));
+        assert_eq!(event.output_lines, 20);
+        assert_eq!(event.output.len(), TOOL_OUTPUT_KEEP);
+        assert_eq!(event.output[0], "line 1");
+    }
+
+    #[test]
+    fn a_block_title_shows_the_command_exit_and_time() {
+        let mut event = ToolEvent {
+            name: "bash".into(),
+            done: true,
+            bytes: Some(10),
+            title: Some("cargo test".into()),
+            ms: Some(9_400),
+            ..ToolEvent::default()
+        };
+        assert_eq!(
+            tool_block_title(&event),
+            "\u{2713} bash  cargo test \u{b7} 9.4s"
+        );
+        event.exit = Some(101);
+        assert_eq!(
+            tool_block_title(&event),
+            "\u{2717} bash  cargo test \u{b7} exit 101 \u{b7} 9.4s"
+        );
+        let read = ToolEvent {
+            name: "read".into(),
+            done: true,
+            bytes: Some(2150),
+            ..ToolEvent::default()
+        };
+        assert_eq!(tool_block_title(&read), "\u{2713} read \u{2014} 2.1 KB");
+        let live = ToolEvent {
+            name: "grep".into(),
+            ..ToolEvent::default()
+        };
+        assert_eq!(tool_block_title(&live), "\u{25cf} grep \u{2026}");
+    }
+
+    #[test]
+    fn durations_read_in_plain_units() {
+        assert_eq!(tool_duration(340), "340ms");
+        assert_eq!(tool_duration(2_140), "2.1s");
+        assert_eq!(tool_duration(65_000), "1m 05s");
+    }
+
+    #[test]
+    fn replay_carries_the_title_and_output_into_the_summary() {
+        let call = modron_types::ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "ls"}),
+        };
+        let mut message = modron_types::Message::assistant("");
+        message.tool_calls = vec![call];
+        let log = vec![
+            SessionEvent::Message {
+                parent_id: None,
+                message,
+            },
+            SessionEvent::ToolResult {
+                call_id: "c1".into(),
+                outcome: modron_types::ToolOutcome {
+                    content: "a.rs\nb.rs\nexit code: 0".into(),
+                    is_error: false,
+                    usage: None,
+                    meta: None,
+                },
+            },
+        ];
+        let entries = replay(&log);
+        let Some(TranscriptEntry::ToolSummary { events, .. }) = entries.last() else {
+            panic!("no summary: {entries:?}");
+        };
+        assert_eq!(events[0].title.as_deref(), Some("ls"));
+        assert_eq!(events[0].output, vec!["a.rs", "b.rs"]);
+        assert_eq!(events[0].exit, Some(0));
     }
 }

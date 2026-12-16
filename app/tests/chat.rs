@@ -922,3 +922,75 @@ fn a_turn_opens_on_a_shaded_prompt_and_narration_is_dim_italic() {
     );
     assert!(!plain.modifier.contains(Modifier::ITALIC), "answer italic\n{screen}");
 }
+
+#[test]
+fn a_tool_call_is_a_titled_block_with_folded_output() {
+    use modron_view::ToolEvent;
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    snapshot.running = false;
+    snapshot.running_label = "idle".into();
+    let output: Vec<String> = (1..=5).map(|i| format!("test case {i} ... ok")).collect();
+    let events = vec![
+        ToolEvent {
+            name: "read".into(),
+            bytes: Some(400),
+            done: true,
+            title: Some("src/router.rs".into()),
+            output: vec!["fn route() {}".into(); 2],
+            output_lines: 40,
+            ms: Some(12),
+            ..ToolEvent::default()
+        },
+        ToolEvent {
+            name: "bash".into(),
+            bytes: Some(900),
+            done: true,
+            title: Some("cargo test -p router".into()),
+            output,
+            output_lines: 5,
+            exit: Some(101),
+            ms: Some(9_400),
+            ..ToolEvent::default()
+        },
+    ];
+    snapshot.history.push(row(TranscriptEntry::ToolSummary {
+        line: modron_view::tool_summary_line(&events),
+        events,
+    }));
+    h.push(&snapshot);
+    h.wait_for("tool blocks", |s| s.contains("cargo test -p router"));
+    let screen = h.screen();
+    assert!(screen.contains("\u{2713} read  src/router.rs \u{b7} 12ms"), "{screen}");
+    assert!(screen.contains("\u{23bf} 40 lines"), "read shows a count\n{screen}");
+    assert!(
+        screen.contains("\u{2717} bash  cargo test -p router \u{b7} exit 101 \u{b7} 9.4s"),
+        "{screen}"
+    );
+    assert!(screen.contains("\u{23bf} test case 1 ... ok"), "{screen}");
+    assert!(screen.contains("test case 3 ... ok"), "{screen}");
+    assert!(!screen.contains("test case 4 ... ok"), "preview not folded\n{screen}");
+    assert!(screen.contains("\u{2026} 2 more lines \u{b7} ctrl+t to open"), "{screen}");
+    assert!(!screen.contains("fn route() {}"), "a read's content is not previewed\n{screen}");
+}
+
+#[test]
+fn the_live_todo_list_sits_over_the_composer_with_its_progress() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    snapshot.todo_rows = vec![
+        "Plan 1/3".into(),
+        "  \u{2713} read the router".into(),
+        "  \u{25b8} fix the match arms".into(),
+        "  \u{25cb} run the tests".into(),
+    ];
+    h.push(&snapshot);
+    h.wait_for("todo list", |s| s.contains("Plan 1/3"));
+    let screen = h.screen();
+    let rows: Vec<&str> = screen.lines().collect();
+    let title = rows.iter().position(|r| r.contains("Plan 1/3")).expect("title");
+    let prompt = rows.iter().position(|r| r.contains("\u{276f} Message")).expect("composer");
+    assert!(title < prompt, "todo list not over the composer\n{screen}");
+    assert!(rows[title + 2].contains("\u{25b8} fix the match arms"), "{screen}");
+    assert!(rows[title + 3].contains("\u{25cb} run the tests"), "{screen}");
+}

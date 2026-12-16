@@ -2303,6 +2303,7 @@ dependencies = [
 name = "modron-view"
 version = "0.1.5"
 dependencies = [
+ "js-sys",
  "modron-types",
  "serde",
  "serde_json",

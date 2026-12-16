@@ -402,7 +402,8 @@ async fn live_streaming_commits_on_turn_done() {
     loop {
         let snap = client.state();
         if snap.streaming_text == "There are 42 files."
-            && snap.tool_lines == vec!["✓ glob — 2.1 KB"]
+            && snap.tool_lines.len() == 1
+            && snap.tool_lines[0].starts_with("✓ glob — 2.1 KB")
         {
             break;
         }
@@ -989,6 +990,7 @@ async fn snapshot_seeds_live_tools_and_subagents() {
                         is_error: false,
                         done: true,
                         call_id: None,
+                        ..Default::default()
                     }],
                     subagents: vec![modron_protocol::WireSwarmRow {
                         id: "a1".into(),
@@ -2100,6 +2102,7 @@ async fn tool_detail_shows_the_live_turn_then_the_last_committed_group() {
         is_error: false,
         done: true,
         call_id: None,
+        ..Default::default()
     };
     let read = ToolEvent {
         name: "read".into(),
@@ -2107,21 +2110,20 @@ async fn tool_detail_shows_the_live_turn_then_the_last_committed_group() {
         is_error: true,
         done: true,
         call_id: None,
+        ..Default::default()
     };
     // Live turn: every event row, in order, with the TUI panel's formatter.
     wait_for(&client, |snap| snap.tool_lines.len() == 2).await;
     let snap = client.state();
     assert_eq!(snap.tool_detail.len(), 2);
     client.list_sessions().expect("signal A");
-    assert_eq!(
-        snap.tool_detail,
-        vec![glob.summary(), read.summary()],
-        "rows are the modron-view ToolEvent::summary strings, in order"
-    );
-    // The shared formatter's own rows: the byte size and the mark come from
-    // modron-view, not from copies written here.
-    assert_eq!(snap.tool_detail[0], glob.summary());
-    assert_eq!(snap.tool_detail[1], read.summary());
+    // Rows open with the modron-view summary strings, in order; a live
+    // call's measured time may follow (` \u{b7} 3ms`).
+    let timed = |row: &str, event: &ToolEvent| {
+        row == event.summary() || row.starts_with(&format!("{} \u{b7} ", event.summary()))
+    };
+    assert!(timed(&snap.tool_detail[0], &glob), "{:?}", snap.tool_detail);
+    assert!(timed(&snap.tool_detail[1], &read), "{:?}", snap.tool_detail);
     assert_eq!(
         snap.tool_detail_title,
         modron_view::tool_summary_line(&[glob.clone(), read.clone()]),
@@ -2134,9 +2136,10 @@ async fn tool_detail_shows_the_live_turn_then_the_last_committed_group() {
         snap.tool_lines.is_empty() && snap.tool_detail.len() == 2
     })
     .await;
-    assert_eq!(
-        client.state().tool_detail,
-        vec![glob.summary(), read.summary()]
+    let detail = client.state().tool_detail;
+    assert!(
+        timed(&detail[0], &glob) && timed(&detail[1], &read),
+        "{detail:?}"
     );
 
     // A new live turn with no finished group yet shows its own rows.
@@ -2147,6 +2150,7 @@ async fn tool_detail_shows_the_live_turn_then_the_last_committed_group() {
         is_error: false,
         done: false,
         call_id: None,
+        ..Default::default()
     };
     wait_for(&client, |snap| {
         snap.tool_lines == vec![running_bash.summary()]
@@ -2162,6 +2166,7 @@ async fn tool_detail_shows_the_live_turn_then_the_last_committed_group() {
             is_error: false,
             done: false,
             call_id: None,
+            ..Default::default()
         }])
     );
 

@@ -1154,15 +1154,102 @@ pub const TOOL_PREVIEW_INDENT: &str = "    ";
 pub fn tool_detail_rows(events: &[ToolEvent], calls: &BTreeMap<String, ToolCall>) -> Vec<String> {
     let mut rows = Vec::with_capacity(events.len());
     for event in events {
-        rows.push(event.summary());
-        let Some(call) = event.call_id.as_ref().and_then(|id| calls.get(id)) else {
-            continue;
-        };
+        let event = titled(event, calls);
+        rows.push(modron_view::tool_block_title(&event));
+        if let Some(call) = event.call_id.as_ref().and_then(|id| calls.get(id)) {
+            rows.extend(
+                // The title shows a short command; a cut one shows whole.
+                change_rows(&call.name, &call.arguments, TOOL_PREVIEW_ROWS, false)
+                    .into_iter()
+                    .map(|row| format!("{TOOL_PREVIEW_INDENT}{row}")),
+            );
+        }
+        // The kept result lines: the panel is where a block's folded
+        // output opens up.
         rows.extend(
-            change_rows(&call.name, &call.arguments, TOOL_PREVIEW_ROWS, true)
-                .into_iter()
-                .map(|row| format!("{TOOL_PREVIEW_INDENT}{row}")),
+            event
+                .output
+                .iter()
+                .map(|line| format!("{TOOL_PREVIEW_INDENT}{line}")),
         );
+        let hidden = (event.output_lines as usize).saturating_sub(event.output.len());
+        if hidden > 0 {
+            rows.push(format!("{TOOL_PREVIEW_INDENT}\u{2026} {hidden} more lines"));
+        }
+    }
+    rows
+}
+
+/// The event with its title filled from the call's arguments when the
+/// event itself carries none (a live call: its Start frame names only the
+/// tool).
+pub fn titled(event: &ToolEvent, calls: &BTreeMap<String, ToolCall>) -> ToolEvent {
+    let mut event = event.clone();
+    if event.title.is_none() {
+        event.title = event
+            .call_id
+            .as_ref()
+            .and_then(|id| calls.get(id))
+            .and_then(|call| modron_view::tool_title(&call.name, &call.arguments));
+    }
+    event
+}
+
+/// The most items the live todo list shows; with more, the finished ones
+/// fold into one `✓ n done` row.
+pub const TODO_MAX_ITEMS: usize = 6;
+
+/// The live todo list for the composer: the newest plan the model wrote
+/// with its `plan` tool, as a `Plan n/m` title then one row per item (the
+/// shared marks of `modron_view::plan_lines`, without the done criteria).
+/// Shown while the plan has unfinished items and either belongs to the
+/// latest task or a run is going; a finished plan leaves once the run ends.
+pub fn todo_rows(history: &[RenderedRow], running: bool) -> Vec<String> {
+    let task = history
+        .iter()
+        .rposition(|row| matches!(row.entry, TranscriptEntry::Task { .. }));
+    let Some((at, items)) =
+        history
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(at, row)| match &row.entry {
+                TranscriptEntry::Plan { items } => Some((at, items)),
+                _ => None,
+            })
+    else {
+        return Vec::new();
+    };
+    let done = items.iter().filter(|item| item.status == "done").count();
+    let current = task.is_none_or(|task| at > task);
+    if items.is_empty() || (done == items.len() && !running) || !(current || running) {
+        return Vec::new();
+    }
+    let mut rows = vec![format!("Plan {done}/{}", items.len())];
+    let row = |item: &modron_types::PlanItem| {
+        let mark = match item.status.as_str() {
+            "done" => "\u{2713}",
+            "active" => "\u{25b8}",
+            "blocked" => "\u{2717}",
+            _ => "\u{25cb}",
+        };
+        format!("  {mark} {}", item.text)
+    };
+    if items.len() <= TODO_MAX_ITEMS {
+        rows.extend(items.iter().map(row));
+    } else {
+        rows.push(format!("  \u{2713} {done} done"));
+        rows.extend(
+            items
+                .iter()
+                .filter(|item| item.status != "done")
+                .take(TODO_MAX_ITEMS - 1)
+                .map(row),
+        );
+        let left = items.len() - done;
+        if left > TODO_MAX_ITEMS - 1 {
+            rows.push(format!("  \u{2026} {} more", left - (TODO_MAX_ITEMS - 1)));
+        }
     }
     rows
 }
@@ -1688,6 +1775,10 @@ pub struct ViewModelSnapshot {
     /// provider. Empty when the routed model is not in the catalog.
     #[serde(default)]
     pub shown_provider: String,
+    /// The live todo list over the composer ([`todo_rows`]): a `Plan n/m`
+    /// title, then the items. Empty when there is no open plan.
+    #[serde(default)]
+    pub todo_rows: Vec<String>,
     pub streaming_text: String,
     pub streaming_reasoning: String,
     /// Whether reasoning streaming is opted in (default off; mirrored
@@ -1877,10 +1968,15 @@ impl ViewModelSnapshot {
             status_line,
             status_parts: parts,
             shown_provider,
+            todo_rows: todo_rows(&vm.history, vm.running),
             streaming_text: vm.streaming_text.clone(),
             streaming_reasoning: vm.streaming_reasoning.clone(),
             show_reasoning: vm.show_reasoning,
-            tool_lines: vm.turn_tools.iter().map(ToolEvent::summary).collect(),
+            tool_lines: vm
+                .turn_tools
+                .iter()
+                .map(|event| modron_view::tool_block_title(&titled(event, &vm.tool_calls)))
+                .collect(),
             turn_summary_line: vm.turn_summary_line(),
             tool_detail: tool_detail_rows(detail, &vm.tool_calls),
             tool_detail_title: if detail.is_empty() {
@@ -2039,10 +2135,26 @@ impl FoldState {
                 if matches!(entry, TranscriptEntry::ToolSummary { .. }) {
                     self.committed_tools = true;
                 }
-                commit(vm, entry.clone());
+                commit(vm, self.timed(entry.clone()));
             }
         }
         self.reset_to_prefix();
+    }
+
+    /// A committed tool summary with each call's live duration (the log
+    /// carries no times; the live tracker measured them by call id).
+    fn timed(&self, mut entry: TranscriptEntry) -> TranscriptEntry {
+        if let TranscriptEntry::ToolSummary { events, .. } = &mut entry {
+            for event in events.iter_mut().filter(|e| e.ms.is_none()) {
+                event.ms = self
+                    .tracker
+                    .turn_tools
+                    .iter()
+                    .find(|live| live.call_id.is_some() && live.call_id == event.call_id)
+                    .and_then(|live| live.ms);
+            }
+        }
+        entry
     }
 
     /// Reset the folder to the naming prefix: the group's rows are all
@@ -2094,11 +2206,12 @@ impl FoldState {
         // group first, a ToolResult joins it). A trailing ToolSummary
         // stays open inside the folder until the next boundary — the
         // old `held` bookkeeping, done by the shared fold.
-        for entry in self.folder.push(&event) {
+        let landed: Vec<TranscriptEntry> = self.folder.push(&event).to_vec();
+        for entry in landed {
             if matches!(entry, TranscriptEntry::ToolSummary { .. }) {
                 self.committed_tools = true;
             }
-            commit(vm, entry.clone());
+            commit(vm, self.timed(entry));
         }
         // Usage accounting: persisted Usage events are ground truth.
         if let SessionEvent::Usage { usage, .. } = event {
@@ -2880,6 +2993,56 @@ mod tests {
     }
 
     #[test]
+    fn the_todo_list_counts_done_items_and_folds_a_long_plan() {
+        let item = |text: &str, status: &str| modron_types::PlanItem {
+            text: text.into(),
+            done_criteria: "it works".into(),
+            status: status.into(),
+        };
+        let row = |entry: TranscriptEntry| RenderedRow {
+            lines: entry_lines(&entry),
+            entry,
+        };
+        let task = row(TranscriptEntry::Task {
+            text: "fix it".into(),
+        });
+        let plan = |items| row(TranscriptEntry::Plan { items });
+        let history = vec![
+            task.clone(),
+            plan(vec![
+                item("read", "done"),
+                item("fix", "active"),
+                item("test", "pending"),
+            ]),
+        ];
+        assert_eq!(
+            todo_rows(&history, true),
+            vec![
+                "Plan 1/3",
+                "  \u{2713} read",
+                "  \u{25b8} fix",
+                "  \u{25cb} test"
+            ]
+        );
+        // A finished plan leaves once the run ends; an older task's plan
+        // does not follow a new task that is not running.
+        let finished = vec![task.clone(), plan(vec![item("read", "done")])];
+        assert!(todo_rows(&finished, false).is_empty());
+        let mut older = history.clone();
+        older.push(task.clone());
+        assert!(todo_rows(&older, false).is_empty());
+        // A long plan folds its finished items.
+        let mut items: Vec<_> = (0..4).map(|i| item(&format!("d{i}"), "done")).collect();
+        items.extend((0..7).map(|i| item(&format!("p{i}"), "pending")));
+        let rows = todo_rows(&[task, plan(items)], true);
+        assert_eq!(rows[0], "Plan 4/11");
+        assert_eq!(rows[1], "  \u{2713} 4 done");
+        assert_eq!(rows[2], "  \u{25cb} p0");
+        assert_eq!(rows.last().map(String::as_str), Some("  \u{2026} 2 more"));
+        assert_eq!(rows.len(), 2 + TODO_MAX_ITEMS - 1 + 1);
+    }
+
+    #[test]
     fn the_tool_panel_shows_what_each_call_changed() {
         let mut calls = BTreeMap::new();
         calls.insert(
@@ -2900,6 +3063,7 @@ mod tests {
             is_error: false,
             done: true,
             call_id: call.map(str::to_string),
+            ..Default::default()
         };
         let rows = tool_detail_rows(
             &[
@@ -2909,7 +3073,7 @@ mod tests {
             ],
             &calls,
         );
-        assert_eq!(rows[0], event("edit", None).summary());
+        assert_eq!(rows[0], "\u{2713} edit  src/lib.rs");
         assert_eq!(rows[1], "    - a");
         assert_eq!(rows[4], "    \u{2026} 3 more lines", "capped at four rows");
         assert_eq!(
@@ -2927,7 +3091,11 @@ mod tests {
             },
         );
         let rows = tool_detail_rows(&[event("bash", Some("c3"))], &calls);
-        assert_eq!(rows[1], "    $ ls", "the panel shows even a short command");
+        assert_eq!(
+            rows,
+            vec!["\u{2713} bash  ls"],
+            "the title shows a short command"
+        );
     }
 
     #[test]
