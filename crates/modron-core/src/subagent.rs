@@ -668,8 +668,11 @@ async fn run_child(
     let subagent_id = subagent_id.to_string();
     let label = label.to_string();
     let mut registry = ToolRegistry::new();
+    // Nesting is opt-in: the child keeps `delegate` only when its agent
+    // lists `spawns` and its own children stay within the depth cap.
+    let nests = may_nest(parent.config.subagent_depth, persona);
     for spec in parent.tools.specs() {
-        if spec.name == "delegate" {
+        if spec.name == "delegate" && !nests {
             continue;
         }
         let allowed = match tool_filter {
@@ -1023,8 +1026,32 @@ pub(crate) fn child_config(
         effort: parent.effort,
         // Sub-agents inherit the reasoning-summary opt-in too.
         reasoning_summary: parent.reasoning_summary,
+        subagent_depth: parent.subagent_depth.saturating_add(1),
+        // A nesting child sees only the agents its own agent may spawn, so
+        // `delegate` and the agent list in its prompt offer nothing else.
+        personas: match persona {
+            Some(p) if may_nest(parent.subagent_depth, Some(p)) => parent
+                .personas
+                .iter()
+                .filter(|(name, _)| p.spawns.iter().any(|s| s == *name))
+                .map(|(name, spec)| (name.clone(), spec.clone()))
+                .collect(),
+            _ => Default::default(),
+        },
         ..EngineConfig::default()
     }
+}
+
+/// The deepest a subagent can run: the session's children are level 1,
+/// their children level 2, and a level-2 child never gets `delegate`.
+pub const MAX_SUBAGENT_DEPTH: u8 = 2;
+
+/// Whether a child started at `parent_depth + 1` keeps `delegate`: its
+/// agent lists `spawns`, and its own children would still be within
+/// [`MAX_SUBAGENT_DEPTH`].
+pub fn may_nest(parent_depth: u8, persona: Option<&crate::PersonaSpec>) -> bool {
+    persona.is_some_and(|p| !p.spawns.is_empty())
+        && parent_depth.saturating_add(2) <= MAX_SUBAGENT_DEPTH
 }
 
 /// Short unique id for worktrees and background subagents.
@@ -1201,6 +1228,36 @@ mod tests {
             price_lookup: Some(Arc::new(|_: &str| Some((1.0, 1.0)))),
             ..EngineConfig::default()
         }
+    }
+
+    #[test]
+    fn nesting_is_opt_in_and_stops_at_two_levels() {
+        let lead = crate::PersonaSpec {
+            spawns: vec!["explore".into()],
+            ..Default::default()
+        };
+        let plain = crate::PersonaSpec::default();
+        assert!(may_nest(0, Some(&lead)));
+        assert!(!may_nest(0, Some(&plain)));
+        assert!(!may_nest(0, None));
+        // A level-1 child's own children would be level 3.
+        assert!(!may_nest(1, Some(&lead)));
+
+        let mut parent = strict_parent_config();
+        parent.personas.insert("lead".into(), lead.clone());
+        parent.personas.insert("explore".into(), plain.clone());
+        parent.personas.insert("general".into(), plain.clone());
+        let child = child_config(&parent, Some(&lead), None, 1_000, None);
+        assert_eq!(child.subagent_depth, 1);
+        assert_eq!(child.personas.keys().collect::<Vec<_>>(), vec!["explore"]);
+        // A child of a non-nesting agent sees no agents at all.
+        assert!(child_config(&parent, Some(&plain), None, 1_000, None)
+            .personas
+            .is_empty());
+        // Level 2 never nests, whatever its agent says.
+        let grandchild = child_config(&child, Some(&lead), None, 1_000, None);
+        assert_eq!(grandchild.subagent_depth, 2);
+        assert!(grandchild.personas.is_empty());
     }
 
     #[test]
