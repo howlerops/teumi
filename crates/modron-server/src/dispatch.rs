@@ -3129,6 +3129,7 @@ mod tests {
             provider: None,
             allow: Vec::new(),
             deny: Vec::new(),
+            ..Default::default()
         };
         personas.insert(
             "writer".to_string(),

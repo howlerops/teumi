@@ -116,6 +116,12 @@ pub fn load_memory(dir: &Path) -> String {
     String::new()
 }
 
+/// The same checks as `read_context_file`, for other modules (agent files): a regular file
+/// that stays inside `root`, capped at `cap` bytes.
+pub(crate) fn read_capped_file(path: &Path, root: &Path, cap: usize) -> Option<String> {
+    read_context_file(path, root, cap)
+}
+
 /// Reads one instruction or skill file found under `root`, for the context
 /// loaders. Never fails the run: a refused or unreadable file is logged with
 /// `tracing::warn!` and yields `None`, so the caller skips it.

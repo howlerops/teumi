@@ -1652,6 +1652,10 @@ impl Engine {
         } else {
             self.config.system.clone()
         };
+        let base = match self.config.role_prompt.trim() {
+            "" => base,
+            role => format!("{base}\n\n## Your role\n{role}"),
+        };
         let memory_block = context::memory_section(&memory);
         let system = if memory_block.is_empty() {
             base
@@ -5690,6 +5694,30 @@ mod claim_pass_tests {
             mode: ApprovalMode::ApproveAll,
             ..ApprovalPolicy::default()
         }
+    }
+
+    /// An agent file's body joins the normal prompt as a role section; the
+    /// tool list stays.
+    #[test]
+    fn role_prompt_is_appended_after_the_tool_list() {
+        let config = EngineConfig {
+            role_prompt: "You review code.".into(),
+            ..EngineConfig::default()
+        };
+        let h = build(
+            vec![],
+            config,
+            vec![NamedTool {
+                name: "read",
+                passes: true,
+            }],
+        );
+        let system = h.engine.assemble_system(&h.engine.tools.specs());
+        let tools_at = system.find("- read:").expect("tool list kept");
+        let role_at = system
+            .find("## Your role\nYou review code.")
+            .expect("role section");
+        assert!(tools_at < role_at);
     }
 
     /// Named agents reach the system prompt only when `delegate` is there to

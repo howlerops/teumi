@@ -940,6 +940,9 @@ pub(crate) fn child_config(
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| parent.working_dir.clone()),
         system: persona.and_then(|p| p.system.clone()).unwrap_or_default(),
+        role_prompt: persona
+            .and_then(|p| p.instructions.clone())
+            .unwrap_or_default(),
         default_model: String::new(),
         default_provider: String::new(),
         max_turns: 24,
@@ -1169,6 +1172,7 @@ mod tests {
             provider: None,
             allow: vec!["read".into()],
             deny: vec!["write".into(), "bash".into()],
+            ..Default::default()
         };
         let child = child_config(&parent, Some(&persona), None, 1_000, None);
         assert!(child.approvals.deny.contains(&"bash".to_string()));

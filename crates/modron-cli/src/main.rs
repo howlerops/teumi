@@ -1482,6 +1482,7 @@ fn build_agent_with(
         on_delta: sinks.on_delta,
         on_tool_event: sinks.on_tool_event,
         personas: Default::default(),
+        role_prompt: String::new(),
         background_subagents: Default::default(),
         roles: config::model_roles(cfg),
     };
@@ -1589,26 +1590,31 @@ fn build_agent_with(
         // system prompt — the model finds them via tool_search.
         registry.mark_on_demand(&registered);
     }
-    // Personas (Phase 5c A2): catalog-resolve providers so delegates can
-    // force (model, provider) pairs without a catalog dependency in core.
-    let mut personas = std::collections::BTreeMap::new();
+    // Agents (first-class subagents): built-ins, agent files and
+    // `[agents.*]`, merged by `modron_core::agents::resolve_agents`. Providers
+    // are catalog-resolved here so delegates can force (model, provider)
+    // pairs without a catalog dependency in core.
+    let mut configured = std::collections::BTreeMap::new();
     for (name, p) in cfg.agents.clone().unwrap_or_default() {
-        let provider = match (p.provider.clone(), p.model.clone()) {
-            (Some(provider), _) => Some(provider),
-            (None, Some(model)) => modron_router::lookup(&model).map(|info| info.provider.clone()),
-            (None, None) => None,
-        };
-        personas.insert(
+        configured.insert(
             name,
             modron_core::PersonaSpec {
                 description: p.description,
                 system: p.system,
                 model: p.model,
-                provider,
+                provider: p.provider,
                 allow: p.allow.unwrap_or_default(),
                 deny: p.deny.unwrap_or_default(),
+                ..Default::default()
             },
         );
+    }
+    let user_agents_dir =
+        config::config_path().and_then(|path| path.parent().map(|dir| dir.join("agents")));
+    let mut personas =
+        modron_core::agents::resolve_agents(&working_dir, user_agents_dir.as_deref(), configured);
+    for (name, spec) in personas.iter_mut() {
+        resolve_agent_model(name, spec);
     }
     engine_config.personas = personas;
     // Build the router FIRST even when pinning: its config errors (unknown
@@ -2174,6 +2180,43 @@ type SelectorWithFallbacks = (
     Arc<dyn modron_core::ModelSelector>,
     Option<Arc<modron_core::TierFallbacks>>,
 );
+
+/// Model families an agent file may name instead of a model id (Claude
+/// Code's `model: sonnet`). Each resolves to the newest catalog model of the
+/// family.
+const AGENT_MODEL_FAMILIES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
+
+/// Fills an agent's provider from the model catalog, and turns a family
+/// alias (`sonnet`) into the newest catalog id. A model that cannot be
+/// resolved without an explicit provider is dropped with a warning, so the
+/// agent routes as usual instead of failing every call.
+fn resolve_agent_model(name: &str, spec: &mut modron_core::PersonaSpec) {
+    let Some(model) = spec.model.clone() else {
+        return;
+    };
+    if spec.provider.is_some() {
+        return;
+    }
+    if let Some(info) = modron_router::lookup(&model) {
+        spec.provider = Some(info.provider.clone());
+        return;
+    }
+    let family = model.to_ascii_lowercase();
+    if AGENT_MODEL_FAMILIES.contains(&family.as_str()) {
+        let prefix = format!("claude-{family}-");
+        if let Some(info) = modron_router::catalog()
+            .iter()
+            .filter(|m| m.name.starts_with(&prefix))
+            .max_by(|a, b| a.name.cmp(&b.name))
+        {
+            spec.model = Some(info.name.clone());
+            spec.provider = Some(info.provider.clone());
+            return;
+        }
+    }
+    tracing::warn!(agent = name, model = %model, "agent model not in the catalog and no provider set; routing as usual");
+    spec.model = None;
+}
 
 /// Build the active selector from `[router]` config (Phase-3a R1).
 /// Default mode is `learned` (corpus centroids + heuristic fallback — the

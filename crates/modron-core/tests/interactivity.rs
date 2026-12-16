@@ -401,6 +401,7 @@ async fn delegate_runs_child_with_persona_model() {
             provider: Some("anthropic".into()),
             allow: vec!["write".into()],
             deny: vec![],
+            ..Default::default()
         },
     );
 
@@ -582,6 +583,7 @@ async fn parallel_delegates_run_concurrently() {
             provider: Some("anthropic".into()),
             allow: vec!["write".into()],
             deny: vec![],
+            ..Default::default()
         },
     );
 
