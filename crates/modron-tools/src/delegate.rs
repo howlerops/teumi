@@ -16,8 +16,11 @@ use std::sync::Mutex;
 
 const NAME: &str = "delegate";
 const MERGE_NAME: &str = "merge_worktree";
+/// The agent a call runs when it names none (when defined).
+const DEFAULT_AGENT: &str = "general";
 const MAX_BYTES: usize = 10 * 1024;
-const DEFAULT_BUDGET_TOKENS: u64 = 30_000;
+/// Budget when neither the call nor the agent names one.
+const DEFAULT_BUDGET_TOKENS: u64 = modron_core::agents::GENERAL_BUDGET_TOKENS;
 const MAX_BUDGET_TOKENS: u64 = 200_000;
 /// Process-wide cap on background delegates that are running at once.
 const MAX_BACKGROUND_DELEGATES: usize = 4;
@@ -96,6 +99,18 @@ pub fn abort_background_delegates() -> usize {
     aborted
 }
 
+/// The child's tool filter: the call's list narrowed to the agent's list.
+/// A call can narrow an agent's tools, never widen them.
+fn narrow_tools(asked: Option<Vec<String>>, allowed: Option<Vec<String>>) -> Option<Vec<String>> {
+    match (asked, allowed) {
+        (Some(asked), Some(allowed)) => {
+            Some(asked.into_iter().filter(|t| allowed.contains(t)).collect())
+        }
+        (Some(asked), None) => Some(asked),
+        (None, allowed) => allowed,
+    }
+}
+
 pub struct DelegateTool;
 
 impl Default for DelegateTool {
@@ -111,18 +126,20 @@ impl Tool for DelegateTool {
             name: NAME.to_string(),
             description: "Spawn a subagent in an isolated context to run a subtask end-to-end \
                           (its own budget and session; results come back as a summary). \
-                          Optionally shape it with a named persona (see system prompt) and a \
-                          tool filter. Use for self-contained subtasks; the parent context \
-                          only sees the result."
+                          Pick an agent by name (see Subagents in the system prompt) and give \
+                          a short description. Several delegate calls in one turn run in \
+                          parallel. Use for self-contained subtasks; the parent context only \
+                          sees the result."
                 .to_string(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "description": {"type": "string", "description": "A 3-6 word label for the subagent, shown to the user (e.g. \"Audit rate limiter\")."},
                     "task": {"type": "string", "description": "The subtask to run."},
-                    "persona": {"type": "string", "description": "Optional persona name (from [agents] config)."},
+                    "agent": {"type": "string", "description": "Agent to run (see Subagents in the system prompt). Default: general."},
+                    "persona": {"type": "string", "description": "Older name for `agent`."},
                     "tools": {"type": "array", "items": {"type": "string"}, "description": "Optional tool allow-list for the subagent."},
-                    "budget_tokens": {"type": "integer", "description": "Max tokens (default 30000, max 200000)."},
+                    "budget_tokens": {"type": "integer", "description": "Max tokens (default: the agent's budget, else 100000; max 200000)."},
                     "background": {"type": "boolean", "description": "Run detached; check later with delegate_status."},
                     "isolate": {"type": "boolean", "description": "Run in a git worktree under .modron/worktrees/ (requires git; results reported, never auto-merged)."}
                 },
@@ -147,21 +164,32 @@ impl Tool for DelegateTool {
         let Some(task) = args.get("task").and_then(|v| v.as_str()) else {
             return Ok(tool_err(NAME, "missing `task`", MAX_BYTES));
         };
-        let budget = args
-            .get("budget_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(DEFAULT_BUDGET_TOKENS)
-            .clamp(1_000, MAX_BUDGET_TOKENS);
-        let tool_filter = args.get("tools").and_then(|v| v.as_array()).map(|items| {
+        let asked_budget = args.get("budget_tokens").and_then(|v| v.as_u64());
+        let asked_tools = args.get("tools").and_then(|v| v.as_array()).map(|items| {
             items
                 .iter()
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect::<Vec<String>>()
         });
 
-        let persona_name = args.get("persona").and_then(|v| v.as_str());
+        let named = args
+            .get("agent")
+            .or_else(|| args.get("persona"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
         let row_label = modron_core::subagent::child_label(
-            persona_name.unwrap_or(NAME),
+            named.unwrap_or_else(|| {
+                if ctx
+                    .engine
+                    .as_ref()
+                    .is_some_and(|e| e.config.personas.contains_key(DEFAULT_AGENT))
+                {
+                    DEFAULT_AGENT
+                } else {
+                    NAME
+                }
+            }),
             args.get("description").and_then(|v| v.as_str()),
             task,
         );
@@ -177,7 +205,10 @@ impl Tool for DelegateTool {
         // Persona resolution: named personas come from the engine config;
         // an unknown name is an error outcome listing what exists (never a
         // silent fall-through to the wrong agent).
-        let persona = match args.get("persona").and_then(|v| v.as_str()) {
+        let persona = match named {
+            // No agent named: the `general` agent when it is defined (its
+            // budget), else the plain parent-shaped child.
+            None => engine.config.personas.get(DEFAULT_AGENT),
             Some(name) => match engine.config.personas.get(name) {
                 Some(persona) => Some(persona),
                 None => {
@@ -186,7 +217,7 @@ impl Tool for DelegateTool {
                     return Ok(tool_err(
                         NAME,
                         format!(
-                            "unknown persona `{name}` — configured: {}",
+                            "unknown agent `{name}` — configured: {}",
                             if available.is_empty() {
                                 "(none)".to_string()
                             } else {
@@ -197,8 +228,13 @@ impl Tool for DelegateTool {
                     ));
                 }
             },
-            None => None,
         };
+        let budget = asked_budget
+            .or(persona.and_then(|p| p.budget_tokens))
+            .unwrap_or(DEFAULT_BUDGET_TOKENS)
+            .clamp(1_000, MAX_BUDGET_TOKENS);
+        // The call can narrow the agent's tools, never widen them.
+        let tool_filter = narrow_tools(asked_tools, persona.and_then(|p| p.tools.clone()));
 
         // Worktree isolation (Phase 5i I3): the child's working dir becomes
         // a fresh git worktree; results are reported, never auto-merged.
@@ -456,6 +492,18 @@ mod tests {
         assert!(outcome.content.contains("no engine attached"));
     }
 
+    #[test]
+    fn a_call_narrows_but_never_widens_an_agents_tools() {
+        let v = |items: &[&str]| Some(items.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(narrow_tools(None, None), None);
+        assert_eq!(narrow_tools(None, v(&["read"])), v(&["read"]));
+        assert_eq!(narrow_tools(v(&["bash"]), None), v(&["bash"]));
+        assert_eq!(
+            narrow_tools(v(&["read", "bash"]), v(&["read", "grep"])),
+            v(&["read"])
+        );
+    }
+
     #[tokio::test]
     async fn unknown_persona_lists_configured_agents() {
         let dir = tempfile::tempdir().unwrap();
@@ -491,7 +539,7 @@ mod tests {
             .await
             .unwrap();
         assert!(outcome.is_error);
-        assert!(outcome.content.contains("unknown persona `nope`"));
+        assert!(outcome.content.contains("unknown agent `nope`"));
         assert!(outcome.content.contains("configured: reviewer"));
     }
 }

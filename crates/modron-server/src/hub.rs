@@ -2618,6 +2618,7 @@ mod tests {
                 provider: None,
                 allow: Vec::new(),
                 deny: Vec::new(),
+                ..Default::default()
             },
         );
         hub.set_engine(Engine {
@@ -2671,6 +2672,7 @@ mod tests {
                 provider: None,
                 allow: vec!["read".into()],
                 deny: vec!["bash".into()],
+                ..Default::default()
             },
         );
         hub.set_engine(Engine {

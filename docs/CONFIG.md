@@ -240,6 +240,44 @@ persona name in its `persona` argument.
 | `allow` | list of tool names | `[]` | Added to the `--allow` list. |
 | `deny` | list of tool names | `[]` | Added to the `--deny` list. Deny wins. |
 
+## Agent files (`.modron/agents/*.md`)
+
+Subagents that `delegate` can start. Each file is markdown with a frontmatter
+block; the body is the agent's role, appended to its normal system prompt.
+
+```markdown
+---
+name: reviewer
+description: Reviews the current diff for bugs and missing tests.
+tools: [read, glob, grep, bash]
+model: sonnet
+budget_tokens: 60000
+---
+You are a code reviewer. ...
+```
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `name` | string | the file name | Letters, digits, `-` and `_`. |
+| `description` | string | unset | Listed to the model so it can pick the agent. |
+| `tools` | list | every tool | The only tools the agent may use. A `delegate` call can narrow this, never widen it. |
+| `deny` | list | `[]` | Added to the deny list (`disallowed_tools` also works). |
+| `model` | model id, a family (`opus`, `sonnet`, `haiku`, `fable`) or `inherit` | routed as usual | Forces the agent's model. A family picks its newest catalog model. |
+| `provider` | string | the catalog provider of `model` | Provider for the model. |
+| `budget_tokens` | integer | 100000 | Token budget when the call names none (max 200000). |
+
+An agent file can only narrow what a subagent may do. It cannot auto-approve a
+tool; an `allow` key is ignored.
+
+Lookup, later wins: built-in agents, `.claude/agents/*.md` (Claude Code agent
+files work as-is; `Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write` map to modron's
+tools), `~/.config/modron/agents/*.md`, `[agents.<name>]`, then the project's
+`.modron/agents/*.md`.
+
+Built-in agents: `general` (all tools, 100k tokens, the default when a call
+names no agent), `explore` (read-only search, 30k), `plan` (read-only plan,
+60k), `reviewer` (reviews the current changes, 60k).
+
 ## `[mcp.servers.<name>]`
 
 Each server is either a stdio child or a Streamable HTTP endpoint. Set exactly

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub mod agents;
 pub mod auth;
 pub mod b64;
 pub mod bitmap_compact;
@@ -478,6 +479,23 @@ pub struct PersonaSpec {
     pub allow: Vec<String>,
     #[serde(default)]
     pub deny: Vec<String>,
+    /// Tools the child may use at all (a registry filter, not an approval
+    /// grant). `None` = every parent tool. Agent files set this from `tools`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    /// Default token budget when the `delegate` call names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<u64>,
+    /// Role instructions appended to the child's normal system prompt (an
+    /// agent file's body). Unlike `system`, the tool list and memory stay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Where the definition came from (`built-in`, `.modron/agents`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Agents this one may start in turn (nesting). Empty = none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spawns: Vec<String>,
 }
 
 /// Async decision-model seam (Phase-3b M0): consulted by the engine AFTER
@@ -863,6 +881,9 @@ pub struct EngineConfig {
     /// additive). The CLI fills these from `[agents.*]` with catalog-resolved
     /// providers.
     pub personas: std::collections::BTreeMap<String, PersonaSpec>,
+    /// Role instructions appended to the assembled system prompt (a
+    /// subagent's agent-file body; additive, empty by default).
+    pub role_prompt: String,
     /// Ordered per-tier fallback candidates (remote-control hardening,
     /// additive; `None` by default). Index 0 of each list is the tier's
     /// PRIMARY model; the rest are same-tier alternates on other
@@ -969,6 +990,7 @@ impl Default for EngineConfig {
             on_tool_event: None,
             async_router: None,
             personas: Default::default(),
+            role_prompt: String::new(),
             tier_fallbacks: None,
             background_subagents: Arc::new(std::sync::Mutex::new(Default::default())),
             steer: None,
