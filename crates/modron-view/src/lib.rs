@@ -453,11 +453,21 @@ pub fn agent_finished_text(label: &str, ok: bool) -> String {
 
 /// Wall-clock epoch milliseconds (elapsed-time rendering without
 /// `Instant`, which is not serde-safe).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn now_epoch_ms() -> Option<u64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .map(|d| d.as_millis() as u64)
+}
+
+/// Wall-clock epoch milliseconds from the browser clock: std `SystemTime`
+/// panics on wasm32-unknown-unknown, and the web viewer calls this on
+/// every tool start.
+#[cfg(target_arch = "wasm32")]
+pub fn now_epoch_ms() -> Option<u64> {
+    let ms = js_sys::Date::now();
+    (ms.is_finite() && ms >= 0.0).then_some(ms as u64)
 }
 
 impl SwarmRow {
