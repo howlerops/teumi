@@ -338,6 +338,11 @@ pub struct Driver {
     staged: Vec<String>,
     /// The startup config went out for the current connection.
     startup_sent: bool,
+    /// Credentials actions waiting for a session (see [`needs_session`]):
+    /// they run, in order, once one is attached.
+    held: Vec<UiAction>,
+    /// A session was asked for on this connection for the held actions.
+    session_asked: bool,
 }
 
 impl Driver {
@@ -371,6 +376,8 @@ impl Driver {
                 last: String::new(),
                 staged: Vec::new(),
                 startup_sent: false,
+                held: Vec::new(),
+                session_asked: false,
             }),
             Err(e) => {
                 let _ = out.send(ViewModelSnapshot {
@@ -393,6 +400,11 @@ impl Driver {
         loop {
             match self.actions.try_recv() {
                 Ok(UiAction::RetryConnection) => self.retry_now(),
+                Ok(action)
+                    if needs_session(&action) && self.client.state().session_id.is_none() =>
+                {
+                    self.held.push(action);
+                }
                 Ok(action) => apply(&self.client, action),
                 Err(TryRecvError::Empty) => break,
                 // The view is gone: nothing left to drive.
@@ -440,6 +452,7 @@ impl Driver {
             ConnectionState::Disconnected => {
                 self.linked = false;
                 self.startup_sent = false;
+                self.session_asked = false;
                 let ticketed = self.ticketed();
                 self.status.reconnecting.store(!ticketed, Ordering::SeqCst);
                 let due = *self
@@ -474,6 +487,7 @@ impl Driver {
                 }
             }
         }
+        self.run_held(&state);
         // The startup config waits for a session: SetConfig needs one attached.
         if !self.startup_sent && state.session_id.is_some() {
             self.startup_sent = true;
@@ -499,6 +513,43 @@ impl Driver {
             }
         }
         true
+    }
+
+    /// Runs the held credentials actions once a session is attached. With
+    /// none, and no session choice still pending, it asks for a new session
+    /// once per connection. The server answers a new session without
+    /// subscribing this connection, so the driver attaches to it before the
+    /// held actions run: a sign-in's progress and outcome are published to
+    /// the session's subscribers.
+    fn run_held(&mut self, state: &ViewModelSnapshot) {
+        if self.held.is_empty() {
+            return;
+        }
+        match state.session_id {
+            Some(session) => {
+                if self.session_asked {
+                    self.session_asked = false;
+                    if let Err(error) = self.client.attach(session, 0) {
+                        self.client.note_local_error(error.to_string());
+                    }
+                }
+                for action in std::mem::take(&mut self.held) {
+                    apply(&self.client, action);
+                }
+            }
+            None if !self.session_asked
+                && self.linked
+                && state.connection == ConnectionState::Connected
+                && self.stage == Stage::Ready =>
+            {
+                self.session_asked = true;
+                if let Err(error) = self.client.new_session(None) {
+                    self.session_asked = false;
+                    self.client.note_local_error(error.to_string());
+                }
+            }
+            None => {}
+        }
     }
 
     /// The connection label with the address (and the note, when set).
@@ -823,6 +874,14 @@ const SHARE_TITLE: &str = "modron session";
 
 /// Runs a call that needs the attached session. With none, the shared
 /// no-session word is the snapshot's error (the call is refused locally).
+/// The credentials actions: sign in, save a key, remove a provider. The
+/// server takes them with a session id (a sign-in streams its progress to
+/// that session), and a fresh launch has none until the first message. The
+/// driver holds them and starts a session for them instead of refusing.
+fn needs_session(action: &UiAction) -> bool {
+    matches!(action, UiAction::AuthStart(_) | UiAction::SetKey(_) | UiAction::AuthRemove(_))
+}
+
 fn with_session(
     client: &RemoteClient,
     call: impl FnOnce(Uuid) -> Result<(), ClientError>,
