@@ -233,6 +233,7 @@ persona name in its `persona` argument.
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
+| `description` | string | unset | One line on when to use the agent. Listed to the model (with the name) so it can pick the agent for `delegate`. |
 | `system` | string | unset | Replaces the assembled system prompt for the persona. |
 | `model` | string (model id) | unset | Forces every routing decision onto this model. This is a pin. |
 | `provider` | string | the catalog provider of `model` | Provider for the forced model. |

@@ -812,8 +812,10 @@ impl Team<'_> {
         }
         let task = worker_task(self.goal, &item);
         let owner = ChildOwner::for_session(Some(self.session));
-        let outcome = subagent::delegate_owned(
+        let row = subagent::child_label(&format!("worker {label}"), None, &item.task);
+        let outcome = subagent::delegate_labeled(
             owner,
+            &row,
             self.engine,
             &task,
             None,

@@ -50,6 +50,46 @@ pub fn build_system_prompt(tools: &[ToolSpec], memory: &str) -> String {
     prompt.trim_end().to_string()
 }
 
+/// Agents listed in the system prompt, at most.
+const MAX_LISTED_AGENTS: usize = 24;
+/// Characters of one agent's description kept in the listing.
+const AGENT_DESCRIPTION_CHARS: usize = 160;
+
+/// The `## Subagents` block: one line per named agent the `delegate` tool
+/// can start (`- name: description`). Empty when there are none, so no dead
+/// header reaches the prompt. Agents without a description still list, so
+/// the model knows the name exists.
+pub fn agents_section(agents: &std::collections::BTreeMap<String, crate::PersonaSpec>) -> String {
+    if agents.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n\n## Subagents\nStart one with `delegate` (pass `persona` = the name and a short `description`). \
+         Several delegate calls in one turn run in parallel.\n",
+    );
+    for (name, spec) in agents.iter().take(MAX_LISTED_AGENTS) {
+        let description = spec
+            .description
+            .as_deref()
+            .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|d| !d.is_empty());
+        match description {
+            Some(d) => {
+                let d: String = d.chars().take(AGENT_DESCRIPTION_CHARS).collect();
+                out.push_str(&format!("- {name}: {d}\n"));
+            }
+            None => out.push_str(&format!("- {name}\n")),
+        }
+    }
+    if agents.len() > MAX_LISTED_AGENTS {
+        out.push_str(&format!(
+            "- ({} more not listed)\n",
+            agents.len() - MAX_LISTED_AGENTS
+        ));
+    }
+    out.trim_end().to_string()
+}
+
 /// Format the project-memory block appended to the system prompt.
 /// Empty input yields an empty string — no dead headers in the prompt.
 pub fn memory_section(memory: &str) -> String {
@@ -817,6 +857,45 @@ pub fn parse_skill_frontmatter(text: &str) -> (Option<String>, Option<String>) {
         }
     }
     (name, description)
+}
+
+#[cfg(test)]
+mod agents_section_tests {
+    use super::agents_section;
+    use crate::PersonaSpec;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn no_agents_means_no_section() {
+        assert_eq!(agents_section(&BTreeMap::new()), "");
+    }
+
+    #[test]
+    fn agents_list_with_their_descriptions() {
+        let mut agents = BTreeMap::new();
+        agents.insert(
+            "reviewer".to_string(),
+            PersonaSpec {
+                description: Some("Reviews a diff\n for bugs.".into()),
+                ..Default::default()
+            },
+        );
+        agents.insert("scout".to_string(), PersonaSpec::default());
+        let section = agents_section(&agents);
+        assert!(section.starts_with("\n\n## Subagents\n"));
+        assert!(section.contains("- reviewer: Reviews a diff for bugs."));
+        assert!(section.contains("- scout\n") || section.ends_with("- scout"));
+    }
+
+    #[test]
+    fn long_lists_are_capped() {
+        let agents: BTreeMap<String, PersonaSpec> = (0..30)
+            .map(|i| (format!("a{i:02}"), PersonaSpec::default()))
+            .collect();
+        let section = agents_section(&agents);
+        assert!(section.contains("(6 more not listed)"));
+        assert!(!section.contains("- a29"));
+    }
 }
 
 #[cfg(test)]

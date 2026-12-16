@@ -297,8 +297,10 @@ pub struct ExploreReport {
 /// Run one explore subagent (read-only, cheap tier, no persona).
 pub async fn explore(parent: &Engine, task: &str, budget_tokens: u64) -> Result<ExploreReport> {
     // `explore` opts out of the `subagent` role (H7c): it stays on the router.
+    let label = child_label("explore", None, task);
     delegate_owned_inner(
         ChildOwner::default(),
+        Some(&label),
         parent,
         task,
         None,
@@ -308,6 +310,48 @@ pub async fn explore(parent: &Engine, task: &str, budget_tokens: u64) -> Result<
         false,
     )
     .await
+}
+
+/// Characters of a task kept when it stands in for a missing description.
+const LABEL_TASK_CHARS: usize = 40;
+
+/// The label a sub-agent's row shows: `<agent> · <description>`. Without a
+/// description the task's first line stands in, cut to a short phrase, so
+/// two children of the same agent never read the same.
+pub fn child_label(agent: &str, description: Option<&str>, task: &str) -> String {
+    let agent = agent.trim();
+    let agent = if agent.is_empty() { "delegate" } else { agent };
+    let phrase = match description.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => one_line(d, LABEL_TASK_CHARS * 2),
+        None => one_line(task, LABEL_TASK_CHARS),
+    };
+    if phrase.is_empty() {
+        agent.to_string()
+    } else {
+        format!("{agent} · {phrase}")
+    }
+}
+
+/// The first non-empty line of `text`, whitespace collapsed, cut at `max`
+/// characters with an ellipsis.
+fn one_line(text: &str, max: usize) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let line: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= max {
+        line
+    } else {
+        let cut: String = line.chars().take(max.saturating_sub(1)).collect();
+        // Prefer a word boundary when one is not too far back.
+        let cut = match cut.rfind(' ') {
+            Some(at) if cut[..at].chars().count() * 2 >= max => cut[..at].to_string(),
+            _ => cut,
+        };
+        format!("{}…", cut.trim_end())
+    }
 }
 
 /// Run a delegated subagent (Phase 5c A2): isolated context, its own budget
@@ -499,6 +543,35 @@ pub async fn delegate_owned(
 ) -> Result<ExploreReport> {
     delegate_owned_inner(
         owner,
+        None,
+        parent,
+        task,
+        persona,
+        tool_filter,
+        budget_tokens,
+        working_dir,
+        true,
+    )
+    .await
+}
+
+/// [`delegate_owned`] with the row label the user sees (see
+/// [`child_label`]). The `delegate` tool and team workers name their children
+/// this way; `delegate_owned` keeps the generic `delegate` / `persona` label.
+#[allow(clippy::too_many_arguments)]
+pub async fn delegate_labeled(
+    owner: ChildOwner,
+    label: &str,
+    parent: &Engine,
+    task: &str,
+    persona: Option<&crate::PersonaSpec>,
+    tool_filter: Option<&[String]>,
+    budget_tokens: u64,
+    working_dir: Option<&std::path::Path>,
+) -> Result<ExploreReport> {
+    delegate_owned_inner(
+        owner,
+        Some(label),
         parent,
         task,
         persona,
@@ -515,6 +588,7 @@ pub async fn delegate_owned(
 #[allow(clippy::too_many_arguments)]
 async fn delegate_owned_inner(
     owner: ChildOwner,
+    label: Option<&str>,
     parent: &Engine,
     task: &str,
     persona: Option<&crate::PersonaSpec>,
@@ -524,10 +598,10 @@ async fn delegate_owned_inner(
     subagent_role: bool,
 ) -> Result<ExploreReport> {
     let subagent_id = uuid::Uuid::new_v4().to_string();
-    let label = if persona.is_some() {
-        "persona".to_string()
-    } else {
-        "delegate".to_string()
+    let label = match label.map(str::trim).filter(|l| !l.is_empty()) {
+        Some(label) => label.to_string(),
+        None if persona.is_some() => "persona".to_string(),
+        None => "delegate".to_string(),
     };
     let outcome: Result<ExploreReport> = async {
         if task.trim().is_empty() {
@@ -901,6 +975,36 @@ pub fn new_worktree_id() -> String {
 }
 
 #[cfg(test)]
+mod label_tests {
+    use super::child_label;
+
+    #[test]
+    fn label_joins_agent_and_description() {
+        assert_eq!(
+            child_label("reviewer", Some("Review the auth diff"), "long task"),
+            "reviewer · Review the auth diff"
+        );
+    }
+
+    #[test]
+    fn label_falls_back_to_the_first_line_of_the_task() {
+        let label = child_label(
+            "delegate",
+            None,
+            "\n  Find   every caller of refresh_token in the server crate and list them\nmore",
+        );
+        assert_eq!(label, "delegate · Find every caller of refresh_token in…");
+        assert!(label.chars().count() <= "delegate · ".chars().count() + 40);
+    }
+
+    #[test]
+    fn label_survives_blank_inputs() {
+        assert_eq!(child_label("", Some("  "), ""), "delegate");
+        assert_eq!(child_label("explore", None, "   "), "explore");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::{InMemoryStore, MockProvider, StaticSelector};
@@ -1059,6 +1163,7 @@ mod tests {
     fn child_config_unions_parent_and_persona_deny_lists() {
         let parent = strict_parent_config();
         let persona = crate::PersonaSpec {
+            description: None,
             system: Some("be terse".into()),
             model: None,
             provider: None,

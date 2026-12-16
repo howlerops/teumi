@@ -2612,6 +2612,7 @@ mod tests {
         personas.insert(
             "reviewer".to_string(),
             PersonaSpec {
+                description: None,
                 system: Some("Review.".into()),
                 model: None,
                 provider: None,
@@ -2664,6 +2665,7 @@ mod tests {
         personas.insert(
             "reviewer".to_string(),
             PersonaSpec {
+                description: None,
                 system: Some("Review.".into()),
                 model: None,
                 provider: None,

@@ -118,6 +118,7 @@ impl Tool for DelegateTool {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "description": {"type": "string", "description": "A 3-6 word label for the subagent, shown to the user (e.g. \"Audit rate limiter\")."},
                     "task": {"type": "string", "description": "The subtask to run."},
                     "persona": {"type": "string", "description": "Optional persona name (from [agents] config)."},
                     "tools": {"type": "array", "items": {"type": "string"}, "description": "Optional tool allow-list for the subagent."},
@@ -157,6 +158,13 @@ impl Tool for DelegateTool {
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect::<Vec<String>>()
         });
+
+        let persona_name = args.get("persona").and_then(|v| v.as_str());
+        let row_label = modron_core::subagent::child_label(
+            persona_name.unwrap_or(NAME),
+            args.get("description").and_then(|v| v.as_str()),
+            task,
+        );
 
         let Some(engine) = ctx.engine.as_ref() else {
             return Ok(tool_err(
@@ -259,18 +267,17 @@ impl Tool for DelegateTool {
             bg.lock().unwrap().insert(
                 id.clone(),
                 modron_core::BackgroundDelegate {
-                    label: persona_for_task
-                        .as_ref()
-                        .map(|_| "persona".to_string())
-                        .unwrap_or_else(|| "delegate".to_string()),
+                    label: row_label.clone(),
                     status: modron_core::BackgroundStatus::Running,
                 },
             );
             let registry = bg.clone();
             let task_id = id.clone();
+            let label = row_label.clone();
             let handle = tokio::spawn(async move {
-                let report = modron_core::subagent::delegate_owned(
+                let report = modron_core::subagent::delegate_labeled(
                     owner.detached(),
+                    &label,
                     &engine,
                     &task,
                     persona_for_task.as_ref(),
@@ -313,8 +320,9 @@ impl Tool for DelegateTool {
             )));
         }
 
-        match modron_core::subagent::delegate_owned(
+        match modron_core::subagent::delegate_labeled(
             owner,
+            &row_label,
             engine,
             task,
             persona,
@@ -528,6 +536,61 @@ mod phase5i_tests {
             engine: Some(Arc::clone(engine)),
             session_id: None,
         }
+    }
+
+    /// The swarm row names the agent and what it is doing, not a generic
+    /// `delegate` / `persona` word.
+    #[tokio::test]
+    async fn rows_carry_the_agent_and_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
+        providers.insert(
+            "mock".into(),
+            Arc::new(MockProvider::new().then_text("a").then_text("b")),
+        );
+        let mut personas = std::collections::BTreeMap::new();
+        personas.insert("builder".to_string(), modron_core::PersonaSpec::default());
+        let labels: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let seen = Arc::clone(&labels);
+        let sink: Arc<dyn Fn(modron_core::ToolActivity) + Send + Sync> =
+            Arc::new(move |activity| {
+                if let modron_core::ToolActivity::SubagentStarted { label, .. } = activity {
+                    seen.lock().unwrap().push(label);
+                }
+            });
+        let engine = Arc::new(modron_core::Engine {
+            selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+            providers,
+            tools: Arc::new(modron_core::ToolRegistry::new()),
+            store: Arc::new(InMemoryStore::default()),
+            config: modron_core::EngineConfig {
+                personas,
+                on_tool_event: Some(sink),
+                ..modron_core::EngineConfig::default()
+            },
+        });
+        let ctx = ctx_with(&engine, dir.path());
+        DelegateTool
+            .execute(
+                serde_json::json!({"task": "fix it", "persona": "builder", "description": "Fix the rate limiter"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        DelegateTool
+            .execute(
+                serde_json::json!({"task": "Count the callers of foo"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *labels.lock().unwrap(),
+            vec![
+                "builder · Fix the rate limiter".to_string(),
+                "delegate · Count the callers of foo".to_string(),
+            ]
+        );
     }
 
     #[tokio::test]

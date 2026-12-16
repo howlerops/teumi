@@ -177,6 +177,9 @@ pub struct SessionsConfig {
 /// `[agents.<name>]` — a Kilo-style custom mode.
 #[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
 pub struct AgentPersona {
+    /// One line on when to use this agent; listed to the model so it can
+    /// pick the agent for `delegate`.
+    pub description: Option<String>,
     /// Replaces the assembled system prompt entirely when set.
     pub system: Option<String>,
     /// Force every routing decision onto this model.

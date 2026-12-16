@@ -395,6 +395,7 @@ async fn delegate_runs_child_with_persona_model() {
     personas.insert(
         "builder".to_string(),
         PersonaSpec {
+            description: None,
             system: Some("You implement things.".into()),
             model: Some("claude-sonnet-4-5".into()),
             provider: Some("anthropic".into()),
@@ -575,6 +576,7 @@ async fn parallel_delegates_run_concurrently() {
     personas.insert(
         "builder".to_string(),
         PersonaSpec {
+            description: None,
             system: Some("You build.".into()),
             model: Some("claude-sonnet-4-5".into()),
             provider: Some("anthropic".into()),
