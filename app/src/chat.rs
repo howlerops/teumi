@@ -1184,6 +1184,13 @@ pub enum Style {
     /// A route warning (the shared `route_warning`): a model fell back
     /// after a sign-in failure.
     Warning,
+    /// The user's prompt in the terminal: bold on a shaded band, so each
+    /// turn starts at a line the eye can find.
+    Prompt,
+    /// Assistant text that came before tool calls in the same turn (the
+    /// model narrating its work): dim and italic, so the final answer
+    /// stands out.
+    Narration,
     /// The web's welcome for a blank session: one row (the model's name),
     /// drawn as the empty state. The terminal keeps its banner lines.
     Welcome,
@@ -1495,21 +1502,40 @@ pub const ASSISTANT_MARK: &str = "\u{25cf} ";
 pub fn terminal_turns(lines: Vec<Line>, history: &[RenderedRow]) -> Vec<Line> {
     let mut out = Vec::with_capacity(lines.len() + history.len());
     let mut source = lines.into_iter();
-    for row in history {
+    for (at, row) in history.iter().enumerate() {
         let task = matches!(row.entry, TranscriptEntry::Task { .. });
         let assistant = matches!(row.entry, TranscriptEntry::Assistant { .. });
         if task && !out.is_empty() {
             out.push(Line::new(Style::Plain, " "));
         }
+        let narration = assistant && tools_follow(&history[at + 1..]);
         for (index, line) in source.by_ref().take(row.lines.len()).enumerate() {
-            if assistant {
+            if narration {
+                let lead = if index == 0 { ASSISTANT_MARK } else { "  " };
+                out.push(Line::new(Style::Narration, format!("{lead}{}", line.text)));
+            } else if assistant {
                 out.extend(markdown_lines(&line.text, index == 0));
+            } else if task {
+                out.push(Line::new(Style::Prompt, line.text));
             } else {
                 out.push(line);
             }
         }
     }
     out
+}
+
+/// Whether tool activity follows in the same turn (before the next task):
+/// the assistant text before it is narration, not the turn's answer.
+fn tools_follow(rest: &[RenderedRow]) -> bool {
+    rest.iter().take_while(|row| !matches!(row.entry, TranscriptEntry::Task { .. })).any(|row| {
+        matches!(
+            row.entry,
+            TranscriptEntry::ToolSummary { .. }
+                | TranscriptEntry::Shell { .. }
+                | TranscriptEntry::Swarm { .. }
+        )
+    })
 }
 
 /// Committed assistant text as terminal lines, its markdown rendered
@@ -2394,6 +2420,8 @@ pub(crate) fn style_token(style: Style) -> &'static str {
         Style::Code => "info",
         Style::Warning => "warning",
         Style::Welcome => "muted-foreground",
+        Style::Prompt => "primary",
+        Style::Narration => "dim",
     }
 }
 
@@ -2428,8 +2456,16 @@ fn styled_line(model: Signal<Model>, at: Position, style: Style) -> impl IntoEle
         Style::Bold => line.font_weight(FontWeight::BOLD),
         Style::Meta => line.italic(),
         Style::Warning => line.font_weight(FontWeight::BOLD),
+        Style::Narration => line.italic(),
+        Style::Prompt => line.font_weight(FontWeight::BOLD),
         Style::Plain | Style::Tool | Style::Dim | Style::Code | Style::Welcome => line,
     }
+}
+
+/// The user's prompt line: bold on the theme's `secondary` band across the
+/// whole row.
+fn prompt_line(model: Signal<Model>, at: Position) -> impl IntoElement {
+    view().bg(ui::tok("secondary")).child(styled_line(model, at, Style::Prompt))
 }
 
 /// The inline run in `slot` of the line at `at` (see [`MAX_SPANS`]).
@@ -2515,6 +2551,11 @@ fn transcript_row(model: Signal<Model>, at: Position) -> impl IntoElement {
         .child(when(
             move || is_style(model, at, Style::Dim),
             move || styled_line(model, at, Style::Dim),
+        ))
+        .child(when(move || is_style(model, at, Style::Prompt), move || prompt_line(model, at)))
+        .child(when(
+            move || is_style(model, at, Style::Narration),
+            move || styled_line(model, at, Style::Narration),
         ))
 }
 

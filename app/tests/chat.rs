@@ -883,3 +883,42 @@ fn the_status_bar_is_one_coloured_line_without_the_address() {
     assert!(cell_at("ctx 91%").modifier.contains(Modifier::BOLD), "full context not bold");
     assert_ne!(cell_at("claude-opus-5").fg, cell_at("18.4k").fg, "segments share one colour");
 }
+
+#[test]
+fn a_turn_opens_on_a_shaded_prompt_and_narration_is_dim_italic() {
+    use ratatui::style::Modifier;
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    snapshot.running = false;
+    snapshot.running_label = "idle".into();
+    snapshot.history.push(row(TranscriptEntry::ToolSummary {
+        line: "\u{23fa} 2 tools \u{b7} read \u{d7}2".into(),
+        events: Vec::new(),
+    }));
+    snapshot.history.push(row(TranscriptEntry::Assistant { text: "The router is fixed.".into() }));
+    h.push(&snapshot);
+    h.wait_for("answer", |s| s.contains("The router is fixed."));
+    let screen = h.screen();
+    let buf = h.term.backend().buffer();
+    let cell_of = |needle: &str| {
+        let (row_index, line) =
+            screen.lines().enumerate().find(|(_, l)| l.contains(needle)).expect(needle);
+        let start = line[..line.find(needle).expect(needle)].chars().count();
+        (row_index, buf.content[row_index * COLS as usize + start].clone())
+    };
+    // The prompt is bold on a band that runs past its text.
+    let (prompt_row, prompt) = cell_of("fix the router crate");
+    assert!(prompt.modifier.contains(Modifier::BOLD), "prompt not bold\n{screen}");
+    let band_end = buf.content[prompt_row * COLS as usize + COLS as usize - 2].clone();
+    assert_eq!(band_end.bg, prompt.bg, "band does not span the row\n{screen}");
+    let (_, plain) = cell_of("The router is fixed.");
+    assert_ne!(prompt.bg, plain.bg, "prompt has no band\n{screen}");
+    // Text before the tools is narration; the last text is the answer.
+    let (_, narration) = cell_of("Looking at the router now.");
+    assert!(narration.modifier.contains(Modifier::ITALIC), "narration not italic\n{screen}");
+    assert!(
+        narration.fg != plain.fg || narration.modifier.contains(Modifier::DIM),
+        "narration not dimmed\n{screen}"
+    );
+    assert!(!plain.modifier.contains(Modifier::ITALIC), "answer italic\n{screen}");
+}
