@@ -284,8 +284,14 @@ pub enum StreamDelta {
     /// The provider failed before sending any output and the turn will be
     /// sent again after a backoff. `retry` counts retries from 1; `wait_ms`
     /// is the backoff about to start. UI effect: a transient "retrying (n),
-    /// waiting Xs" line until the next delta of the turn arrives.
-    Retrying { retry: u32, wait_ms: u64 },
+    /// waiting Xs" line until the next delta of the turn arrives. `reason`
+    /// is why the last attempt failed, in a few words (`anthropic rate
+    /// limited (429)`); empty when the provider gave none.
+    Retrying {
+        retry: u32,
+        wait_ms: u64,
+        reason: String,
+    },
     /// The stream terminated cleanly.
     Done,
 }

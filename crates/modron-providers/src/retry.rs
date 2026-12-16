@@ -322,6 +322,7 @@ impl ModelProvider for RetryingProvider {
                     let _ = tx.send(modron_core::StreamDelta::Retrying {
                         retry: attempt,
                         wait_ms: wait.as_millis() as u64,
+                        reason: retry_reason(&err),
                     });
                     (self.delay)(wait).await;
                     continue;
@@ -337,6 +338,24 @@ impl ModelProvider for RetryingProvider {
 /// "request failed:"): the request or stream died at the transport layer.
 /// Used for the nothing-emitted streaming replay — semantic failures
 /// (HTTP 4xx, malformed payloads) fail fast instead.
+/// Why a retried attempt failed, in a few words for the status line:
+/// `anthropic rate limited (429)`, `zai server error (503)`, `openai
+/// timed out`. The full message stays in the log and, when the retries
+/// run out, in the turn's error.
+pub fn retry_reason(err: &Error) -> String {
+    match err {
+        Error::Provider { provider, message } => match http_status(message) {
+            Some(429) => format!("{provider} rate limited (429)"),
+            Some(529) => format!("{provider} overloaded (529)"),
+            Some(code) if code >= 500 => format!("{provider} server error ({code})"),
+            Some(code) => format!("{provider} error ({code})"),
+            None if message.starts_with("timeout:") => format!("{provider} timed out"),
+            None => format!("{provider} connection failed"),
+        },
+        _ => String::new(),
+    }
+}
+
 fn is_transport_death(err: &Error) -> bool {
     match err {
         Error::Provider { message, .. } => {
@@ -345,6 +364,44 @@ fn is_transport_death(err: &Error) -> bool {
                 || message.starts_with("request failed:")
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod reason_tests {
+    use super::*;
+
+    fn provider_err(message: &str) -> Error {
+        Error::Provider {
+            provider: "anthropic".into(),
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn the_retry_reason_names_the_provider_and_what_failed() {
+        assert_eq!(
+            retry_reason(&provider_err(
+                "HTTP 429 Too Many Requests: rate_limit_error [retry-after=8s]"
+            )),
+            "anthropic rate limited (429)"
+        );
+        assert_eq!(
+            retry_reason(&provider_err("HTTP 529 overloaded")),
+            "anthropic overloaded (529)"
+        );
+        assert_eq!(
+            retry_reason(&provider_err("HTTP 503 unavailable")),
+            "anthropic server error (503)"
+        );
+        assert_eq!(
+            retry_reason(&provider_err("timeout: no response")),
+            "anthropic timed out"
+        );
+        assert_eq!(
+            retry_reason(&provider_err("connection error: reset")),
+            "anthropic connection failed"
+        );
     }
 }
 
@@ -421,8 +478,13 @@ mod tests {
         while let Ok(delta) = rx.try_recv() {
             match delta {
                 StreamDelta::Text(t) => texts.push(t),
-                StreamDelta::Retrying { retry, wait_ms } => {
+                StreamDelta::Retrying {
+                    retry,
+                    wait_ms,
+                    reason,
+                } => {
                     assert!(texts.is_empty(), "the notice comes before the replay");
+                    assert!(!reason.is_empty(), "the notice says why it retries");
                     assert!(wait_ms > 0, "the notice carries the backoff");
                     retries.push(retry);
                 }

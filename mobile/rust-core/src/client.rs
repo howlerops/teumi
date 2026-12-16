@@ -1665,8 +1665,16 @@ fn fold_frame(shared: &Shared, frame: Frame) {
                     vm.streaming_reasoning.push_str(&text);
                 }
             }
-            WireDelta::Retrying { retry, wait_ms } => {
-                vm.retry = Some(crate::view::RetryNotice { retry, wait_ms });
+            WireDelta::Retrying {
+                retry,
+                wait_ms,
+                reason,
+            } => {
+                vm.retry = Some(crate::view::RetryNotice {
+                    retry,
+                    wait_ms,
+                    reason,
+                });
             }
             WireDelta::Done => {}
         },
@@ -2567,6 +2575,7 @@ mod tests {
                 WireDelta::Retrying {
                     retry: 1,
                     wait_ms: 500,
+                    reason: String::new(),
                 },
             ),
         );
@@ -2580,10 +2589,14 @@ mod tests {
                 WireDelta::Retrying {
                     retry: 2,
                     wait_ms: 2_000,
+                    reason: "anthropic rate limited (429)".into(),
                 },
             ),
         );
-        assert_eq!(client.state().running_label, "retrying (2), waiting 2s");
+        assert_eq!(
+            client.state().running_label,
+            "retrying (2), waiting 2s: anthropic rate limited (429)"
+        );
         fold_frame(
             &client.shared,
             frame(
