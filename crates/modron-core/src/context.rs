@@ -64,8 +64,8 @@ pub fn agents_section(agents: &std::collections::BTreeMap<String, crate::Persona
         return String::new();
     }
     let mut out = String::from(
-        "\n\n## Subagents\nStart one with `delegate` (pass `persona` = the name and a short `description`). \
-         Several delegate calls in one turn run in parallel.\n",
+        "\n\n## Subagents\nStart one with `delegate` (pass `agent` = the name and a short `description`). \
+         For independent subtasks, pass `tasks` (and shared `context`) to run them in parallel.\n",
     );
     for (name, spec) in agents.iter().take(MAX_LISTED_AGENTS) {
         let description = spec

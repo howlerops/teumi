@@ -36,6 +36,7 @@ mod read;
 pub mod reduce;
 mod remember;
 mod skill;
+mod subagent_output;
 mod tool_search;
 pub mod validate;
 mod verify;

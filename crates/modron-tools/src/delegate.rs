@@ -10,6 +10,7 @@
 
 use crate::common::{internal_tool_error, tool_err};
 use crate::reduce::reduce_output;
+use crate::subagent_output;
 use crate::validate::validate_args;
 use modron_core::{Tool, ToolCtx, ToolOutcome, ToolSpec};
 use std::sync::Mutex;
@@ -111,6 +112,316 @@ fn narrow_tools(asked: Option<Vec<String>>, allowed: Option<Vec<String>>) -> Opt
     }
 }
 
+/// Most children one batch call may name.
+const MAX_BATCH_TASKS: usize = 8;
+/// Children of one batch that run at the same time; the rest wait.
+const MAX_PARALLEL_CHILDREN: usize = 4;
+/// Room for a batch's combined result (each brief gets an equal share).
+const MAX_BATCH_BYTES: usize = 24 * 1024;
+
+/// One child, resolved from a call (or one item of a batch): its row label,
+/// the full task text, the agent, the tool filter and the budget.
+struct Job {
+    label: String,
+    task: String,
+    persona: Option<modron_core::PersonaSpec>,
+    tool_filter: Option<Vec<String>>,
+    budget: u64,
+}
+
+/// Resolves one child from `item` (the call's own arguments, or one entry
+/// of `tasks`). An unknown agent is an error listing what exists, never a
+/// silent fall-through to another agent.
+fn prepare_job(
+    engine: &modron_core::Engine,
+    item: &serde_json::Value,
+    shared_context: Option<&str>,
+) -> Result<Job, String> {
+    let task = item
+        .get("task")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| "missing `task`".to_string())?;
+    let named = item
+        .get("agent")
+        .or_else(|| item.get("persona"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    let personas = &engine.config.personas;
+    // No agent named: the `general` agent when it is defined (its budget),
+    // else the plain parent-shaped child.
+    let persona = match named {
+        None => personas.get(DEFAULT_AGENT),
+        Some(name) => match personas.get(name) {
+            Some(persona) => Some(persona),
+            None => {
+                let available: Vec<&str> = personas.keys().map(|s| s.as_str()).collect();
+                return Err(format!(
+                    "unknown agent `{name}` — configured: {}",
+                    if available.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        available.join(", ")
+                    }
+                ));
+            }
+        },
+    };
+    let agent_name = named.unwrap_or(if personas.contains_key(DEFAULT_AGENT) {
+        DEFAULT_AGENT
+    } else {
+        NAME
+    });
+    let label = modron_core::subagent::child_label(
+        agent_name,
+        item.get("description").and_then(|v| v.as_str()),
+        task,
+    );
+    let asked_tools = item.get("tools").and_then(|v| v.as_array()).map(|items| {
+        items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect::<Vec<String>>()
+    });
+    let budget = item
+        .get("budget_tokens")
+        .and_then(|v| v.as_u64())
+        .or(persona.and_then(|p| p.budget_tokens))
+        .unwrap_or(DEFAULT_BUDGET_TOKENS)
+        .clamp(1_000, MAX_BUDGET_TOKENS);
+    // The call can narrow the agent's tools, never widen them.
+    let tool_filter = narrow_tools(asked_tools, persona.and_then(|p| p.tools.clone()));
+    let task = match shared_context {
+        Some(context) => format!("{context}\n\n## Your task\n{task}"),
+        None => task.to_string(),
+    };
+    Ok(Job {
+        label,
+        task,
+        persona: persona.cloned(),
+        tool_filter,
+        budget,
+    })
+}
+
+/// Runs a batch: every item is checked first (one bad item fails the call
+/// before any child starts), then up to [`MAX_PARALLEL_CHILDREN`] run at
+/// once. The result lists each child in order, with its own outcome; the
+/// call is an error only when every child failed.
+async fn run_batch(
+    engine: &std::sync::Arc<modron_core::Engine>,
+    ctx: &ToolCtx,
+    items: &serde_json::Value,
+    shared_context: Option<&str>,
+    schema: Option<&serde_json::Value>,
+    args: &serde_json::Value,
+) -> ToolOutcome {
+    let Some(items) = items.as_array() else {
+        return tool_err(NAME, "`tasks` must be an array of objects", MAX_BYTES);
+    };
+    if items.is_empty() {
+        return tool_err(NAME, "`tasks` is empty", MAX_BYTES);
+    }
+    if items.len() > MAX_BATCH_TASKS {
+        return tool_err(
+            NAME,
+            format!(
+                "`tasks` has {} items; at most {MAX_BATCH_TASKS} per call",
+                items.len()
+            ),
+            MAX_BYTES,
+        );
+    }
+    for key in ["background", "isolate"] {
+        if args.get(key).and_then(|v| v.as_bool()).unwrap_or(false) {
+            return tool_err(
+                NAME,
+                format!("`{key}` works with a single `task`, not with `tasks`"),
+                MAX_BYTES,
+            );
+        }
+    }
+    let mut jobs = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        if !item.is_object() {
+            return tool_err(
+                NAME,
+                format!("`tasks[{index}]` must be an object with a `task`"),
+                MAX_BYTES,
+            );
+        }
+        match prepare_job(engine, item, shared_context) {
+            Ok(mut job) => {
+                if let Some(schema) = schema {
+                    job.task.push_str(&subagent_output::schema_prompt(schema));
+                }
+                jobs.push(job);
+            }
+            Err(message) => {
+                return tool_err(NAME, format!("`tasks[{index}]`: {message}"), MAX_BYTES);
+            }
+        }
+    }
+
+    let owner = modron_core::subagent::ChildOwner::for_session(ctx.session_id);
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_CHILDREN));
+    // A JoinSet aborts its children when dropped, so a cancelled turn stops
+    // the whole batch.
+    let mut set = tokio::task::JoinSet::new();
+    let labels: Vec<String> = jobs.iter().map(|job| job.label.clone()).collect();
+    for (index, job) in jobs.into_iter().enumerate() {
+        let engine = std::sync::Arc::clone(engine);
+        let slots = std::sync::Arc::clone(&slots);
+        let dir = ctx.working_dir.clone();
+        let schema = schema.cloned();
+        set.spawn(async move {
+            let _slot = slots.acquire_owned().await;
+            let report = modron_core::subagent::delegate_labeled(
+                owner,
+                &job.label,
+                &engine,
+                &job.task,
+                job.persona.as_ref(),
+                job.tool_filter.as_deref(),
+                job.budget,
+                Some(&dir),
+            )
+            .await;
+            let typed = match (report, schema) {
+                (Ok(mut report), Some(schema)) if !report.killed => {
+                    let typed =
+                        finish_typed(owner, &job.label, &engine, &dir, &schema, &mut report).await;
+                    (Ok(report), Some(typed))
+                }
+                (report, _) => (report, None),
+            };
+            (index, typed)
+        });
+    }
+    type Typed = Option<Result<serde_json::Value, String>>;
+    let mut reports: Vec<Option<(Result<modron_core::subagent::ExploreReport, String>, Typed)>> =
+        (0..labels.len()).map(|_| None).collect();
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((index, (report, typed))) => {
+                reports[index] = Some((report.map_err(|e| e.to_string()), typed));
+            }
+            Err(e) => tracing::warn!(error = %e, "batch subagent task ended abnormally"),
+        }
+    }
+
+    let share = MAX_BATCH_BYTES / labels.len();
+    let mut usage = modron_core::Usage::default();
+    let mut ok = 0usize;
+    let mut sections = Vec::with_capacity(labels.len());
+    for (index, (label, report)) in labels.iter().zip(reports).enumerate() {
+        let n = index + 1;
+        let section = match report {
+            Some((Ok(report), typed)) => {
+                add_usage(&mut usage, &report.usage);
+                let (state, text) = match typed {
+                    _ if report.killed => ("stopped", report.brief),
+                    Some(Ok(value)) => {
+                        ok += 1;
+                        (
+                            "done",
+                            serde_json::to_string_pretty(&value).unwrap_or_default(),
+                        )
+                    }
+                    Some(Err(problem)) => (
+                        "result did not match output_schema",
+                        format!("{problem}\n\nIts answer:\n{}", report.brief),
+                    ),
+                    None if report.brief.trim().is_empty() => ("no result", report.brief),
+                    None => {
+                        ok += 1;
+                        ("done", report.brief)
+                    }
+                };
+                format!(
+                    "### {n}. {label} ({state} · {} tok · {} turns)\n{}",
+                    report.usage.total(),
+                    report.turns,
+                    reduce_output(text, share)
+                )
+            }
+            Some((Err(message), _)) => {
+                format!(
+                    "### {n}. {label} (failed)\n{}",
+                    reduce_output(message, share)
+                )
+            }
+            None => format!("### {n}. {label} (failed)\nthe subagent ended without a result"),
+        };
+        sections.push(section);
+    }
+    let total = labels.len();
+    let failed = total - ok;
+    let head = if failed == 0 {
+        format!("{total} subagents finished.")
+    } else {
+        format!("{total} subagents finished: {ok} done, {failed} did not.")
+    };
+    ToolOutcome {
+        content: reduce_output(
+            format!("{head}\n\n{}", sections.join("\n\n")),
+            MAX_BATCH_BYTES + 1024,
+        ),
+        is_error: ok == 0,
+        usage: Some(usage),
+        meta: None,
+    }
+}
+
+/// Tokens one repair run may spend turning an answer into the schema.
+const REPAIR_BUDGET_TOKENS: u64 = 8_000;
+
+fn add_usage(total: &mut modron_core::Usage, more: &modron_core::Usage) {
+    total.input_tokens = total.input_tokens.saturating_add(more.input_tokens);
+    total.output_tokens = total.output_tokens.saturating_add(more.output_tokens);
+    total.cached_input_tokens = total
+        .cached_input_tokens
+        .saturating_add(more.cached_input_tokens);
+}
+
+/// Reads a child's answer as the typed result `schema` asks for. When it
+/// does not match, one tool-less repair run rewrites it; its spend is added
+/// to `report`. The error says what was still wrong.
+async fn finish_typed(
+    owner: modron_core::subagent::ChildOwner,
+    label: &str,
+    engine: &modron_core::Engine,
+    dir: &std::path::Path,
+    schema: &serde_json::Value,
+    report: &mut modron_core::subagent::ExploreReport,
+) -> Result<serde_json::Value, String> {
+    let problem = match subagent_output::typed_result(schema, &report.brief) {
+        Ok(value) => return Ok(value),
+        Err(problem) => problem,
+    };
+    let repair = modron_core::subagent::delegate_labeled(
+        owner,
+        &format!("{label} · format"),
+        engine,
+        &subagent_output::repair_task(schema, &report.brief, &problem),
+        None,
+        Some(&[]),
+        REPAIR_BUDGET_TOKENS,
+        Some(dir),
+    )
+    .await;
+    match repair {
+        Ok(fixed) => {
+            add_usage(&mut report.usage, &fixed.usage);
+            report.turns = report.turns.saturating_add(fixed.turns);
+            subagent_output::typed_result(schema, &fixed.brief)
+        }
+        Err(e) => Err(format!("{problem} (repair failed: {e})")),
+    }
+}
+
 pub struct DelegateTool;
 
 impl Default for DelegateTool {
@@ -127,23 +438,40 @@ impl Tool for DelegateTool {
             description: "Spawn a subagent in an isolated context to run a subtask end-to-end \
                           (its own budget and session; results come back as a summary). \
                           Pick an agent by name (see Subagents in the system prompt) and give \
-                          a short description. Several delegate calls in one turn run in \
-                          parallel. Use for self-contained subtasks; the parent context only \
+                          a short description. For several independent subtasks, pass \
+                          `tasks` (with shared `context`) to run them in parallel. Use for self-contained subtasks; the parent context only \
                           sees the result."
                 .to_string(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "description": {"type": "string", "description": "A 3-6 word label for the subagent, shown to the user (e.g. \"Audit rate limiter\")."},
-                    "task": {"type": "string", "description": "The subtask to run."},
+                    "task": {"type": "string", "description": "The subtask to run. Use this or `tasks`."},
                     "agent": {"type": "string", "description": "Agent to run (see Subagents in the system prompt). Default: general."},
                     "persona": {"type": "string", "description": "Older name for `agent`."},
                     "tools": {"type": "array", "items": {"type": "string"}, "description": "Optional tool allow-list for the subagent."},
                     "budget_tokens": {"type": "integer", "description": "Max tokens (default: the agent's budget, else 100000; max 200000)."},
-                    "background": {"type": "boolean", "description": "Run detached; check later with delegate_status."},
-                    "isolate": {"type": "boolean", "description": "Run in a git worktree under .modron/worktrees/ (requires git; results reported, never auto-merged)."}
+                    "context": {"type": "string", "description": "Background every subagent of this call gets before its task (files, decisions, constraints)."},
+                    "tasks": {
+                        "type": "array",
+                        "description": "Run several subagents at once (up to 8, 4 at a time) and get one combined result. Each item takes task, description, agent, tools and budget_tokens.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "task": {"type": "string"},
+                                "description": {"type": "string"},
+                                "agent": {"type": "string"},
+                                "tools": {"type": "array", "items": {"type": "string"}},
+                                "budget_tokens": {"type": "integer"}
+                            },
+                            "required": ["task"]
+                        }
+                    },
+                    "output_schema": {"type": "object", "description": "A JSON Schema the result must match. The subagent ends with that JSON and you get it back as JSON (checked; one repair try). Applies to every item of `tasks`."},
+                    "background": {"type": "boolean", "description": "Run detached; check later with delegate_status (single task only)."},
+                    "isolate": {"type": "boolean", "description": "Run in a git worktree under .modron/worktrees/ (requires git; results reported, never auto-merged; single task only)."}
                 },
-                "required": ["task"]
+                "required": []
             }),
         }
     }
@@ -161,39 +489,6 @@ impl Tool for DelegateTool {
                 MAX_BYTES,
             ));
         }
-        let Some(task) = args.get("task").and_then(|v| v.as_str()) else {
-            return Ok(tool_err(NAME, "missing `task`", MAX_BYTES));
-        };
-        let asked_budget = args.get("budget_tokens").and_then(|v| v.as_u64());
-        let asked_tools = args.get("tools").and_then(|v| v.as_array()).map(|items| {
-            items
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect::<Vec<String>>()
-        });
-
-        let named = args
-            .get("agent")
-            .or_else(|| args.get("persona"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|n| !n.is_empty());
-        let row_label = modron_core::subagent::child_label(
-            named.unwrap_or_else(|| {
-                if ctx
-                    .engine
-                    .as_ref()
-                    .is_some_and(|e| e.config.personas.contains_key(DEFAULT_AGENT))
-                {
-                    DEFAULT_AGENT
-                } else {
-                    NAME
-                }
-            }),
-            args.get("description").and_then(|v| v.as_str()),
-            task,
-        );
-
         let Some(engine) = ctx.engine.as_ref() else {
             return Ok(tool_err(
                 NAME,
@@ -201,40 +496,58 @@ impl Tool for DelegateTool {
                 MAX_BYTES,
             ));
         };
+        let schema = args.get("output_schema").filter(|v| !v.is_null());
+        if let Some(schema) = schema {
+            if let Err(message) = subagent_output::check_schema(schema) {
+                return Ok(tool_err(NAME, message, MAX_BYTES));
+            }
+            if args
+                .get("background")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                return Ok(tool_err(
+                    NAME,
+                    "`output_schema` works in the foreground, not with `background`",
+                    MAX_BYTES,
+                ));
+            }
+        }
+        let shared_context = args
+            .get("context")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
 
-        // Persona resolution: named personas come from the engine config;
-        // an unknown name is an error outcome listing what exists (never a
-        // silent fall-through to the wrong agent).
-        let persona = match named {
-            // No agent named: the `general` agent when it is defined (its
-            // budget), else the plain parent-shaped child.
-            None => engine.config.personas.get(DEFAULT_AGENT),
-            Some(name) => match engine.config.personas.get(name) {
-                Some(persona) => Some(persona),
-                None => {
-                    let available: Vec<&str> =
-                        engine.config.personas.keys().map(|s| s.as_str()).collect();
-                    return Ok(tool_err(
-                        NAME,
-                        format!(
-                            "unknown agent `{name}` — configured: {}",
-                            if available.is_empty() {
-                                "(none)".to_string()
-                            } else {
-                                available.join(", ")
-                            }
-                        ),
-                        MAX_BYTES,
-                    ));
-                }
-            },
+        // Batch form: `tasks` runs several children at once and returns one
+        // combined result.
+        if let Some(items) = args.get("tasks") {
+            if args.get("task").is_some() {
+                return Ok(tool_err(
+                    NAME,
+                    "pass either `task` or `tasks`, not both",
+                    MAX_BYTES,
+                ));
+            }
+            return Ok(run_batch(engine, ctx, items, shared_context, schema, &args).await);
+        }
+
+        let mut job = match prepare_job(engine, &args, shared_context) {
+            Ok(job) => job,
+            Err(message) => return Ok(tool_err(NAME, message, MAX_BYTES)),
         };
-        let budget = asked_budget
-            .or(persona.and_then(|p| p.budget_tokens))
-            .unwrap_or(DEFAULT_BUDGET_TOKENS)
-            .clamp(1_000, MAX_BUDGET_TOKENS);
-        // The call can narrow the agent's tools, never widen them.
-        let tool_filter = narrow_tools(asked_tools, persona.and_then(|p| p.tools.clone()));
+        if let Some(schema) = schema {
+            job.task.push_str(&subagent_output::schema_prompt(schema));
+        }
+        let Job {
+            label: row_label,
+            task,
+            persona,
+            tool_filter,
+            budget,
+        } = job;
+        let task = task.as_str();
+        let persona = persona.as_ref();
 
         // Worktree isolation (Phase 5i I3): the child's working dir becomes
         // a fresh git worktree; results are reported, never auto-merged.
@@ -368,9 +681,25 @@ impl Tool for DelegateTool {
         )
         .await
         {
-            Ok(report) => {
+            Ok(mut report) => {
                 // H3d: a user stop is a failed call; its spend still counts.
                 let killed = report.killed;
+                let mut mismatch = false;
+                if let (Some(schema), false) = (schema, killed) {
+                    let dir = child_working_dir.clone();
+                    match finish_typed(owner, &row_label, engine, &dir, schema, &mut report).await {
+                        Ok(value) => {
+                            report.brief = serde_json::to_string_pretty(&value).unwrap_or_default();
+                        }
+                        Err(problem) => {
+                            mismatch = true;
+                            report.brief = format!(
+                                "the subagent's result did not match output_schema: {problem}\n\nIts answer:\n{}",
+                                report.brief
+                            );
+                        }
+                    }
+                }
                 let mut brief = report.brief;
                 if isolate {
                     brief = format!(
@@ -389,7 +718,7 @@ impl Tool for DelegateTool {
                 );
                 Ok(ToolOutcome {
                     content: body,
-                    is_error: killed || brief.is_empty(),
+                    is_error: killed || mismatch || brief.is_empty(),
                     usage: Some(report.usage),
                     meta: None,
                 })
@@ -638,6 +967,273 @@ mod phase5i_tests {
                 "builder · Fix the rate limiter".to_string(),
                 "delegate · Count the callers of foo".to_string(),
             ]
+        );
+    }
+
+    /// A batch runs every item, hands each child the shared context, and
+    /// returns one result that lists the children in order.
+    #[tokio::test]
+    async fn a_batch_runs_every_task_and_lists_each_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_text("finding")
+                .then_text("finding"),
+        );
+        let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), mock.clone());
+        let engine = Arc::new(modron_core::Engine {
+            selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+            providers,
+            tools: Arc::new(modron_core::ToolRegistry::new()),
+            store: Arc::new(InMemoryStore::default()),
+            config: modron_core::EngineConfig::default(),
+        });
+        let ctx = ctx_with(&engine, dir.path());
+        let out = DelegateTool
+            .execute(
+                serde_json::json!({
+                    "context": "The repo is a Rust workspace.",
+                    "tasks": [
+                        {"task": "Read the README", "description": "Read README"},
+                        {"task": "Count the crates", "description": "Count crates"}
+                    ]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.starts_with("2 subagents finished."),
+            "{}",
+            out.content
+        );
+        let first = out
+            .content
+            .find("### 1. delegate · Read README (done")
+            .unwrap();
+        let second = out
+            .content
+            .find("### 2. delegate · Count crates (done")
+            .unwrap();
+        assert!(first < second, "{}", out.content);
+        let asked: Vec<String> = mock
+            .requests()
+            .iter()
+            .map(|r| r.messages[0].content.clone())
+            .collect();
+        assert_eq!(asked.len(), 2);
+        assert!(
+            asked
+                .iter()
+                .all(|text| text.starts_with("The repo is a Rust workspace.\n\n## Your task\n")),
+            "{asked:?}"
+        );
+        assert!(out.usage.is_some());
+    }
+
+    /// One bad item fails the whole call before any child starts, and the
+    /// batch refuses the single-task options.
+    #[tokio::test]
+    async fn a_batch_checks_every_item_before_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockProvider::new().then_text("never"));
+        let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), mock.clone());
+        let engine = Arc::new(modron_core::Engine {
+            selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+            providers,
+            tools: Arc::new(modron_core::ToolRegistry::new()),
+            store: Arc::new(InMemoryStore::default()),
+            config: modron_core::EngineConfig::default(),
+        });
+        let ctx = ctx_with(&engine, dir.path());
+        for (args, expect) in [
+            (
+                serde_json::json!({"tasks": [{"task": "ok"}, {"task": "x", "agent": "nope"}]}),
+                "`tasks[1]`: unknown agent `nope`",
+            ),
+            (
+                serde_json::json!({"tasks": [{"task": "ok"}, {"description": "no task"}]}),
+                "`tasks[1]`: missing `task`",
+            ),
+            (serde_json::json!({"tasks": []}), "`tasks` is empty"),
+            (
+                serde_json::json!({"tasks": [{"task": "a"}], "background": true}),
+                "`background` works with a single `task`",
+            ),
+            (
+                serde_json::json!({"task": "a", "tasks": [{"task": "b"}]}),
+                "either `task` or `tasks`",
+            ),
+            (serde_json::json!({}), "missing `task`"),
+        ] {
+            let out = DelegateTool.execute(args, &ctx).await.unwrap();
+            assert!(
+                out.is_error && out.content.contains(expect),
+                "{}",
+                out.content
+            );
+        }
+        let many: Vec<serde_json::Value> = (0..9)
+            .map(|i| serde_json::json!({"task": format!("t{i}")}))
+            .collect();
+        let out = DelegateTool
+            .execute(serde_json::json!({"tasks": many}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            out.is_error && out.content.contains("at most 8"),
+            "{}",
+            out.content
+        );
+        assert!(mock.requests().is_empty(), "no child may start");
+    }
+
+    fn mock_engine(mock: &Arc<MockProvider>) -> Arc<modron_core::Engine> {
+        let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), mock.clone());
+        Arc::new(modron_core::Engine {
+            selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+            providers,
+            tools: Arc::new(modron_core::ToolRegistry::new()),
+            store: Arc::new(InMemoryStore::default()),
+            config: modron_core::EngineConfig::default(),
+        })
+    }
+
+    fn count_schema() -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {"count": {"type": "integer"}},
+            "required": ["count"]
+        })
+    }
+
+    /// A typed call gets the checked JSON back, and the child was told the
+    /// schema.
+    #[tokio::test]
+    async fn a_typed_call_returns_the_checked_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock =
+            Arc::new(MockProvider::new().then_text("Counted.\n```json\n{\"count\": 3}\n```"));
+        let engine = mock_engine(&mock);
+        let out = DelegateTool
+            .execute(
+                serde_json::json!({"task": "count the crates", "output_schema": count_schema()}),
+                &ctx_with(&engine, dir.path()),
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.starts_with("{\n  \"count\": 3\n}"),
+            "{}",
+            out.content
+        );
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1, "no repair run when the answer matches");
+        assert!(requests[0].messages[0].content.contains("## Result format"));
+    }
+
+    /// An answer that does not match gets one tool-less repair run; when
+    /// that fails too, the call is an error that says why.
+    #[tokio::test]
+    async fn a_mismatched_answer_gets_one_repair_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_text("There are three crates.")
+                .then_text("```json\n{\"count\": 3}\n```"),
+        );
+        let engine = mock_engine(&mock);
+        let ctx = ctx_with(&engine, dir.path());
+        let args = serde_json::json!({"task": "count", "output_schema": count_schema()});
+        let out = DelegateTool.execute(args.clone(), &ctx).await.unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("\"count\": 3"), "{}", out.content);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].tools.is_empty(), "the repair run has no tools");
+        assert!(requests[1].messages[0]
+            .content
+            .contains("the answer has no JSON value"));
+
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_text("{\"count\": \"three\"}")
+                .then_text("still not right"),
+        );
+        let engine = mock_engine(&mock);
+        let out = DelegateTool
+            .execute(args, &ctx_with(&engine, dir.path()))
+            .await
+            .unwrap();
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.starts_with(
+                "the subagent's result did not match output_schema: the answer has no JSON value"
+            ),
+            "{}",
+            out.content
+        );
+        assert_eq!(mock.requests().len(), 2, "one repair try, no more");
+    }
+
+    #[tokio::test]
+    async fn a_typed_call_refuses_background_and_bad_schemas() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockProvider::new());
+        let engine = mock_engine(&mock);
+        let ctx = ctx_with(&engine, dir.path());
+        let out = DelegateTool
+            .execute(
+                serde_json::json!({"task": "a", "background": true, "output_schema": count_schema()}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(
+            out.is_error && out.content.contains("foreground"),
+            "{}",
+            out.content
+        );
+        let out = DelegateTool
+            .execute(
+                serde_json::json!({"task": "a", "output_schema": {"description": "x".repeat(9000)}}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(
+            out.is_error && out.content.contains("at most"),
+            "{}",
+            out.content
+        );
+        assert!(mock.requests().is_empty());
+    }
+
+    /// A batch where every child fails is an error; the text says why.
+    #[tokio::test]
+    async fn a_batch_where_every_child_fails_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // An empty script: every child's first turn errors.
+        let engine = engine_with(MockProvider::new(), None);
+        let ctx = ctx_with(&engine, dir.path());
+        let out = DelegateTool
+            .execute(
+                serde_json::json!({"tasks": [{"task": "a"}, {"task": "b"}]}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content
+                .starts_with("2 subagents finished: 0 done, 2 did not."),
+            "{}",
+            out.content
         );
     }
 
