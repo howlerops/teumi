@@ -1502,7 +1502,18 @@ pub const ASSISTANT_MARK: &str = "\u{25cf} ";
 pub fn terminal_turns(lines: Vec<Line>, history: &[RenderedRow]) -> Vec<Line> {
     let mut out = Vec::with_capacity(lines.len() + history.len());
     let mut source = lines.into_iter();
+    let newest_tools =
+        history.iter().rposition(|row| matches!(row.entry, TranscriptEntry::ToolSummary { .. }));
     for (at, row) in history.iter().enumerate() {
+        if let TranscriptEntry::ToolSummary { events, .. } = &row.entry {
+            let summary: Vec<Line> = source.by_ref().take(row.lines.len()).collect();
+            if events.is_empty() {
+                out.extend(summary);
+            } else {
+                out.extend(tool_blocks(&summary, events, newest_tools == Some(at)));
+            }
+            continue;
+        }
         let task = matches!(row.entry, TranscriptEntry::Task { .. });
         let assistant = matches!(row.entry, TranscriptEntry::Assistant { .. });
         if task && !out.is_empty() {
@@ -1520,6 +1531,61 @@ pub fn terminal_turns(lines: Vec<Line>, history: &[RenderedRow]) -> Vec<Line> {
             } else {
                 out.push(line);
             }
+        }
+    }
+    out
+}
+
+/// Groups with more calls than this show their summary line, then blocks
+/// for the failed calls and the last [`TOOL_BLOCKS_TAIL`] only.
+pub const TOOL_BLOCKS_MAX: usize = 8;
+
+/// How many of a large group's last calls get a block.
+pub const TOOL_BLOCKS_TAIL: usize = 3;
+
+/// How many output lines a block shows folded.
+pub const TOOL_PREVIEW_LINES: usize = 3;
+
+/// A committed tool group as titled blocks (terminal): each call's title
+/// row ([`modron_view::tool_block_title`]: mark, tool, what it acted on,
+/// a nonzero exit code, the time), then its folded output in dim lines.
+/// A bash call or a failed one previews its first lines; any other call
+/// shows its one line of result or how many lines it returned. A large
+/// group keeps its summary line and shows blocks for the failures and the
+/// last few calls. `newest` adds the key that opens the full output.
+pub fn tool_blocks(summary: &[Line], events: &[modron_view::ToolEvent], newest: bool) -> Vec<Line> {
+    let failed = |e: &modron_view::ToolEvent| e.is_error || e.exit.is_some_and(|code| code != 0);
+    let mut out = Vec::new();
+    let shown: Vec<usize> = if events.len() > TOOL_BLOCKS_MAX {
+        out.extend(summary.iter().cloned());
+        let tail = events.len() - TOOL_BLOCKS_TAIL;
+        (0..events.len()).filter(|&i| i >= tail || failed(&events[i])).collect()
+    } else {
+        (0..events.len()).collect()
+    };
+    let last = events.len() - 1;
+    for index in shown {
+        let event = &events[index];
+        out.push(Line::new(Style::Tool, modron_view::tool_block_title(event)));
+        let preview = (event.name == "bash" || failed(event))
+            && (events.len() <= TOOL_BLOCKS_MAX || failed(event) || index == last);
+        let total = event.output_lines as usize;
+        if preview && !event.output.is_empty() {
+            let shown_lines = event.output.len().min(TOOL_PREVIEW_LINES);
+            for (n, text) in event.output.iter().take(shown_lines).enumerate() {
+                let lead = if n == 0 { "  \u{23bf} " } else { "    " };
+                out.push(Line::new(Style::Dim, format!("{lead}{text}")));
+            }
+            let hidden = total.saturating_sub(shown_lines);
+            if hidden > 0 {
+                let key = if newest { " \u{b7} ctrl+t to open" } else { "" };
+                out.push(Line::new(Style::Dim, format!("    \u{2026} {hidden} more lines{key}")));
+            }
+        } else if !preview && total == 1 {
+            let only = event.output.first().map(String::as_str).unwrap_or_default();
+            out.push(Line::new(Style::Dim, format!("  \u{23bf} {only}")));
+        } else if !preview && total > 1 {
+            out.push(Line::new(Style::Dim, format!("  \u{23bf} {total} lines")));
         }
     }
     out
@@ -3560,6 +3626,36 @@ fn action_is_empty(action: &UiAction) -> bool {
 mod tests {
     use super::*;
     use crate::nav::Screen;
+
+    #[test]
+    fn a_large_tool_group_keeps_its_summary_and_shows_failures_and_the_tail() {
+        use modron_view::ToolEvent;
+        let mut events: Vec<ToolEvent> = (0..12)
+            .map(|i| ToolEvent {
+                name: "glob".into(),
+                done: true,
+                title: Some(format!("p{i}")),
+                ..ToolEvent::default()
+            })
+            .collect();
+        events[2].is_error = true;
+        events[2].output = vec!["no such directory".into()];
+        events[2].output_lines = 1;
+        let summary = vec![Line::new(Style::Tool, "\u{23fa} 12 tools \u{b7} glob \u{d7}12")];
+        let lines = tool_blocks(&summary, &events, false);
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "\u{23fa} 12 tools \u{b7} glob \u{d7}12",
+                "\u{2717} glob  p2",
+                "  \u{23bf} no such directory",
+                "\u{2713} glob  p9",
+                "\u{2713} glob  p10",
+                "\u{2713} glob  p11",
+            ]
+        );
+    }
 
     fn bar_text(m: &Model) -> String {
         status_bar(m).into_iter().map(|s| s.text).collect()

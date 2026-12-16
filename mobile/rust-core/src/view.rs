@@ -1139,17 +1139,45 @@ pub const TOOL_PREVIEW_INDENT: &str = "    ";
 pub fn tool_detail_rows(events: &[ToolEvent], calls: &BTreeMap<String, ToolCall>) -> Vec<String> {
     let mut rows = Vec::with_capacity(events.len());
     for event in events {
-        rows.push(event.summary());
-        let Some(call) = event.call_id.as_ref().and_then(|id| calls.get(id)) else {
-            continue;
-        };
+        let event = titled(event, calls);
+        rows.push(modron_view::tool_block_title(&event));
+        if let Some(call) = event.call_id.as_ref().and_then(|id| calls.get(id)) {
+            rows.extend(
+                // The title shows a short command; a cut one shows whole.
+                change_rows(&call.name, &call.arguments, TOOL_PREVIEW_ROWS, false)
+                    .into_iter()
+                    .map(|row| format!("{TOOL_PREVIEW_INDENT}{row}")),
+            );
+        }
+        // The kept result lines: the panel is where a block's folded
+        // output opens up.
         rows.extend(
-            change_rows(&call.name, &call.arguments, TOOL_PREVIEW_ROWS, true)
-                .into_iter()
-                .map(|row| format!("{TOOL_PREVIEW_INDENT}{row}")),
+            event
+                .output
+                .iter()
+                .map(|line| format!("{TOOL_PREVIEW_INDENT}{line}")),
         );
+        let hidden = (event.output_lines as usize).saturating_sub(event.output.len());
+        if hidden > 0 {
+            rows.push(format!("{TOOL_PREVIEW_INDENT}\u{2026} {hidden} more lines"));
+        }
     }
     rows
+}
+
+/// The event with its title filled from the call's arguments when the
+/// event itself carries none (a live call: its Start frame names only the
+/// tool).
+pub fn titled(event: &ToolEvent, calls: &BTreeMap<String, ToolCall>) -> ToolEvent {
+    let mut event = event.clone();
+    if event.title.is_none() {
+        event.title = event
+            .call_id
+            .as_ref()
+            .and_then(|id| calls.get(id))
+            .and_then(|call| modron_view::tool_title(&call.name, &call.arguments));
+    }
+    event
 }
 
 /// The router's reason in plain words, for the model row. The stored reason
@@ -1860,7 +1888,11 @@ impl ViewModelSnapshot {
             streaming_text: vm.streaming_text.clone(),
             streaming_reasoning: vm.streaming_reasoning.clone(),
             show_reasoning: vm.show_reasoning,
-            tool_lines: vm.turn_tools.iter().map(ToolEvent::summary).collect(),
+            tool_lines: vm
+                .turn_tools
+                .iter()
+                .map(|event| modron_view::tool_block_title(&titled(event, &vm.tool_calls)))
+                .collect(),
             turn_summary_line: vm.turn_summary_line(),
             tool_detail: tool_detail_rows(detail, &vm.tool_calls),
             tool_detail_title: if detail.is_empty() {
@@ -2019,10 +2051,26 @@ impl FoldState {
                 if matches!(entry, TranscriptEntry::ToolSummary { .. }) {
                     self.committed_tools = true;
                 }
-                commit(vm, entry.clone());
+                commit(vm, self.timed(entry.clone()));
             }
         }
         self.reset_to_prefix();
+    }
+
+    /// A committed tool summary with each call's live duration (the log
+    /// carries no times; the live tracker measured them by call id).
+    fn timed(&self, mut entry: TranscriptEntry) -> TranscriptEntry {
+        if let TranscriptEntry::ToolSummary { events, .. } = &mut entry {
+            for event in events.iter_mut().filter(|e| e.ms.is_none()) {
+                event.ms = self
+                    .tracker
+                    .turn_tools
+                    .iter()
+                    .find(|live| live.call_id.is_some() && live.call_id == event.call_id)
+                    .and_then(|live| live.ms);
+            }
+        }
+        entry
     }
 
     /// Reset the folder to the naming prefix: the group's rows are all
@@ -2074,11 +2122,12 @@ impl FoldState {
         // group first, a ToolResult joins it). A trailing ToolSummary
         // stays open inside the folder until the next boundary — the
         // old `held` bookkeeping, done by the shared fold.
-        for entry in self.folder.push(&event) {
+        let landed: Vec<TranscriptEntry> = self.folder.push(&event).to_vec();
+        for entry in landed {
             if matches!(entry, TranscriptEntry::ToolSummary { .. }) {
                 self.committed_tools = true;
             }
-            commit(vm, entry.clone());
+            commit(vm, self.timed(entry));
         }
         // Usage accounting: persisted Usage events are ground truth.
         if let SessionEvent::Usage { usage, .. } = event {
@@ -2880,6 +2929,7 @@ mod tests {
             is_error: false,
             done: true,
             call_id: call.map(str::to_string),
+            ..Default::default()
         };
         let rows = tool_detail_rows(
             &[
@@ -2889,7 +2939,7 @@ mod tests {
             ],
             &calls,
         );
-        assert_eq!(rows[0], event("edit", None).summary());
+        assert_eq!(rows[0], "\u{2713} edit  src/lib.rs");
         assert_eq!(rows[1], "    - a");
         assert_eq!(rows[4], "    \u{2026} 3 more lines", "capped at four rows");
         assert_eq!(
@@ -2907,7 +2957,11 @@ mod tests {
             },
         );
         let rows = tool_detail_rows(&[event("bash", Some("c3"))], &calls);
-        assert_eq!(rows[1], "    $ ls", "the panel shows even a short command");
+        assert_eq!(
+            rows,
+            vec!["\u{2713} bash  ls"],
+            "the title shows a short command"
+        );
     }
 
     #[test]
