@@ -1957,11 +1957,13 @@ mod tests {
                         name: "reviewer".into(),
                         model: None,
                         summary: "Review diffs.".into(),
+                        source: None,
                     },
                     PersonaWire {
                         name: "writer".into(),
                         model: Some("claude-haiku-4-5".into()),
                         summary: String::new(),
+                        source: None,
                     },
                 ],
             },

@@ -185,7 +185,7 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         name: "agent",
         usage: "/agent [name]",
         about: "switch persona (picker)",
-        aliases: &["persona"],
+        aliases: &["persona", "agents"],
         scope: Scope::Session,
     },
     SlashSpec {

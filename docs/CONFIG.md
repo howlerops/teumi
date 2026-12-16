@@ -278,6 +278,11 @@ Built-in agents: `general` (all tools, 100k tokens, the default when a call
 names no agent), `explore` (read-only search, 30k), `plan` (read-only plan,
 60k), `reviewer` (reviews the current changes, 60k).
 
+`/agent` (also `/agents`) lists every agent with its description and, for one
+defined in a file or the config, where it came from. On the agent screen
+(Ctrl+A), `o` opens a finished subagent's own session to read its whole
+transcript.
+
 ## `[mcp.servers.<name>]`
 
 Each server is either a stdio child or a Streamable HTTP endpoint. Set exactly

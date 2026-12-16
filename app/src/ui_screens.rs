@@ -10,13 +10,13 @@
 //! hints on the save controls); their constants stay in the shared table.
 
 use modron_mobile_core::view::{
-    AGENT_ENDED_LABEL, AGENT_KILL_LABEL, AGENT_NONE_LABEL, APPROVER_LABEL, AUTH_KEY_HINT,
-    AUTH_KEY_PLACEHOLDER, AUTH_NO_PROVIDERS_LABEL, AUTH_ROW_KEY_LABEL, AUTH_ROW_SIGN_IN_LABEL,
-    AUTOMATIONS_EMPTY_LABEL, AUTOMATIONS_NO_MATCH_LABEL, AUTOMATION_ADD_LABEL,
-    CLOUD_ACCOUNTS_EMPTY_LABEL, CLOUD_ACCOUNTS_LABEL, CLOUD_ACCOUNT_ADD_LABEL,
-    CLOUD_ACCOUNT_PICK_LABEL, CLOUD_BRANCH_LABEL, CLOUD_NO_ACCOUNT_LABEL, CLOUD_OPEN_LABEL,
-    CLOUD_REPOS_EMPTY_LABEL, CLOUD_REPO_PICK_LABEL, CLOUD_RUNS_EMPTY_LABEL, CLOUD_RUNS_LABEL,
-    CLOUD_RUN_LABEL, CLOUD_START_LABEL, CLOUD_STOP_LABEL, CLOUD_TOKEN_HINT,
+    AGENT_ENDED_LABEL, AGENT_KILL_LABEL, AGENT_NONE_LABEL, AGENT_OPEN_LABEL, APPROVER_LABEL,
+    AUTH_KEY_HINT, AUTH_KEY_PLACEHOLDER, AUTH_NO_PROVIDERS_LABEL, AUTH_ROW_KEY_LABEL,
+    AUTH_ROW_SIGN_IN_LABEL, AUTOMATIONS_EMPTY_LABEL, AUTOMATIONS_NO_MATCH_LABEL,
+    AUTOMATION_ADD_LABEL, CLOUD_ACCOUNTS_EMPTY_LABEL, CLOUD_ACCOUNTS_LABEL,
+    CLOUD_ACCOUNT_ADD_LABEL, CLOUD_ACCOUNT_PICK_LABEL, CLOUD_BRANCH_LABEL, CLOUD_NO_ACCOUNT_LABEL,
+    CLOUD_OPEN_LABEL, CLOUD_REPOS_EMPTY_LABEL, CLOUD_REPO_PICK_LABEL, CLOUD_RUNS_EMPTY_LABEL,
+    CLOUD_RUNS_LABEL, CLOUD_RUN_LABEL, CLOUD_START_LABEL, CLOUD_STOP_LABEL, CLOUD_TOKEN_HINT,
     CLOUD_TOKEN_PLACEHOLDER, CLOUD_WAKE_LABEL, CONFIRM_NO_LABEL, CONFIRM_YES_LABEL, COPIED_LABEL,
     COPY_LABEL, DELETE_LABEL, MODELS_EMPTY_LABEL, NO_INVITES_LABEL, PUSH_LABEL, REMOVE_LABEL,
     REVOKE_LABEL, SAVE_DEFAULT_LABEL, SHARE_LABEL, TASKS_EMPTY_LABEL, TASKS_NO_MATCH_LABEL,
@@ -1168,6 +1168,19 @@ pub(crate) fn agent_panel(
             })
         },
     );
+    // An ended agent's own session opens like any session row.
+    let open_actions = actions.clone();
+    let open = when(
+        move || nav.with(|n| n.agent_transcript.is_some()),
+        move || {
+            let open_actions = open_actions.clone();
+            ui::button(AGENT_OPEN_LABEL, Variant::Outline, Size::Sm, move || {
+                if let Some(id) = nav.with(|n| n.agent_transcript) {
+                    let _ = open_actions.send(UiAction::Nav(NavStep::Attach(id)));
+                }
+            })
+        },
+    );
     ui::gutter(view().flex_col().gap(px(8.0)).py(px(8.0)).w_full())
         .child(ui::card_list(ui::static_row(
             view()
@@ -1176,7 +1189,7 @@ pub(crate) fn agent_panel(
                 .flex_1()
                 .child(ui::body(title).truncate())
                 .child(ui::caption(state)),
-            Some(kill.into_element()),
+            Some(view().flex_row().gap(px(8.0)).child(open).child(kill).into_element()),
         )))
         .child(confirm(nav, actions))
 }

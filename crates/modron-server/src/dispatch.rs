@@ -1257,15 +1257,35 @@ pub(crate) fn persona_rows(
         .map(|(name, spec)| modron_protocol::PersonaWire {
             name: name.clone(),
             model: spec.model.clone(),
-            summary: persona_summary(spec.system.as_deref()),
+            summary: persona_summary(agent_blurb(spec)),
+            source: spec.source.clone(),
         })
         .collect()
 }
 
-/// The first line of a system prompt, trimmed, display-sanitized and capped
+/// The text an agent row summarizes: its `description`, else its role
+/// instructions (an agent file's body), else its system prompt. Blank text
+/// falls through to the next.
+fn agent_blurb(spec: &modron_core::PersonaSpec) -> Option<&str> {
+    [
+        spec.description.as_deref(),
+        spec.instructions.as_deref(),
+        spec.system.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|text| !text.trim().is_empty())
+}
+
+/// The first non-blank line of a system prompt, trimmed, display-sanitized and capped
 /// at 80 characters. Empty when the persona has no prompt.
 pub(crate) fn persona_summary(system: Option<&str>) -> String {
-    let first = system.unwrap_or("").lines().next().unwrap_or("").trim();
+    let first = system
+        .unwrap_or("")
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
     modron_view::sanitize_display(first)
         .chars()
         .take(PERSONA_SUMMARY_MAX)
@@ -3114,6 +3134,41 @@ mod tests {
         assert_eq!(persona_summary(Some("")), "");
         let long = "x".repeat(200);
         assert_eq!(persona_summary(Some(&long)).chars().count(), 80);
+        assert_eq!(
+            persona_summary(Some("\n\n  Find callers.\n")),
+            "Find callers."
+        );
+    }
+
+    /// An agent row reads its description first, then its role
+    /// instructions, then its system prompt, and names its source.
+    #[test]
+    fn agent_rows_prefer_the_description_and_name_their_source() {
+        let mut personas = std::collections::BTreeMap::new();
+        personas.insert(
+            "explore".to_string(),
+            modron_core::PersonaSpec {
+                description: Some("Read-only search.".into()),
+                instructions: Some("You search.".into()),
+                source: Some("built-in".into()),
+                ..Default::default()
+            },
+        );
+        personas.insert(
+            "fixer".to_string(),
+            modron_core::PersonaSpec {
+                description: Some("  ".into()),
+                instructions: Some("\nFix one bug.\nThen stop.".into()),
+                system: Some("ignored".into()),
+                source: Some(".claude/agents".into()),
+                ..Default::default()
+            },
+        );
+        let rows = persona_rows(&personas);
+        assert_eq!(rows[0].summary, "Read-only search.");
+        assert_eq!(rows[0].source.as_deref(), Some("built-in"));
+        assert_eq!(rows[1].summary, "Fix one bug.");
+        assert_eq!(rows[1].source.as_deref(), Some(".claude/agents"));
     }
 
     /// Rows come out sorted by name with their model and summary, and the
