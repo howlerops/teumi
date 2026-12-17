@@ -327,8 +327,8 @@ function startWsServer(opts = {}) {
           send({ session: SESSION, seq: 7, type: 'o_auth_progress', provider: frame.provider, stage: 'waiting', message: 'enter the code in the browser window', url: 'https://auth.openai.com/codex/device', user_code: 'WXYZ-1234' });
           // The outcome: a `done` progress (shown on this screen) and a note (the transcript).
           setTimeout(() => {
-            send({ session: SESSION, seq: 8, type: 'o_auth_progress', provider: frame.provider, stage: 'done', message: 'chatgpt signed in (sk-...ab12)' });
-            send({ session: SESSION, seq: 9, type: 'note', text: 'openai-compat: chatgpt signed in (sk-...ab12)' });
+            send({ session: SESSION, seq: 8, type: 'o_auth_progress', provider: frame.provider, stage: 'done', message: 'signed in with your subscription' });
+            send({ session: SESSION, seq: 9, type: 'note', text: 'OpenAI / ChatGPT: signed in with your subscription' });
           }, 300);
         } else if (frame.type === 'list_sessions') {
           // The sessions screen's refresh: answer with the scripted rows.
@@ -1670,7 +1670,10 @@ async function testChatGptSignIn(browser, base) {
       throw new Error('no user code on the page: ' + (await page.evaluate(() => document.body.innerText)).slice(0, 600) + ' / ' + e.message);
     });
     if (!(await page.content()).includes('auth.openai.com/codex/device')) throw new Error('the sign-in URL is not shown');
-    await page.waitForFunction(() => document.body.innerText.includes('chatgpt signed in'), null, { timeout: TIMEOUT });
+    // The panel ends on its outcome, by the row's name.
+    await page.waitForFunction(() => document.body.innerText.includes('OpenAI / ChatGPT is ready to use'), null, { timeout: TIMEOUT }).catch(async (e) => {
+      throw new Error('no sign-in outcome on the page: ' + (await page.evaluate(() => document.body.innerText)).slice(0, 600) + ' / ' + e.message);
+    });
     if (ws.received.includes('auth_set_key')) throw new Error('ChatGPT sign-in sent a key');
     if (errors.length) throw new Error('page errors: ' + errors.join('; '));
     await page.close();

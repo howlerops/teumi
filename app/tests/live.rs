@@ -968,7 +968,7 @@ fn d_on_a_signed_in_provider_asks_then_y_sends_auth_remove() {
     h.type_text("/auth");
     h.wait_draft("/auth");
     h.send(key("Enter"));
-    h.wait_for("the signed-in row", Some(&mut live), |s| s.contains("Anthropic: configured"));
+    h.wait_for("the signed-in row", Some(&mut live), |s| s.contains("Anthropic  configured"));
     h.send(key("d"));
     h.wait_for("the removal question", Some(&mut live), |s| {
         s.contains("remove Anthropic credentials? y / n")

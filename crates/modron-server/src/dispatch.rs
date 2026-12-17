@@ -1706,6 +1706,8 @@ async fn handle_auth_start(
     };
     let publish = move |payload: Payload| handle.publish(payload);
     let provider_kind = provider.clone();
+    // One name per provider: the registry's (the settings row's label).
+    let provider_name = provider_display_name(&provider);
     tokio::spawn(async move {
         let progress =
             |stage: &str, message: &str, url: Option<String>, user_code: Option<String>| {
@@ -1735,10 +1737,7 @@ async fn handle_auth_start(
                     .await?;
                     let tokens = modron_core::auth::oauth::exchange_code(&session, &code).await?;
                     modron_core::auth::oauth::save_tokens(&tokens)?;
-                    Ok(format!(
-                        "claude signed in ({})",
-                        modron_core::auth::mask_key(&tokens.access_token)
-                    ))
+                    Ok("signed in with your subscription".to_string())
                 }
                 "zai" => {
                     let session = modron_core::auth::oauth::zai::prepare_login()?;
@@ -1763,8 +1762,8 @@ async fn handle_auth_start(
                         .map_err(|e| anyhow::anyhow!("cannot save key: {e}"))?;
                     std::env::set_var("ZAI_API_KEY", &key);
                     Ok(format!(
-                        "z.ai signed in{} - GLM coding plan key saved",
-                        email.map(|e| format!(" ({e})")).unwrap_or_default()
+                        "signed in{} - GLM coding plan key saved",
+                        email.map(|e| format!(" as {e}")).unwrap_or_default()
                     ))
                 }
                 _ => {
@@ -1786,10 +1785,7 @@ async fn handle_auth_start(
                             account_id: account,
                         },
                     )?;
-                    Ok(format!(
-                        "chatgpt signed in ({})",
-                        modron_core::auth::mask_key(&tokens.access_token)
-                    ))
+                    Ok("signed in with your subscription".to_string())
                 }
             }
         }
@@ -1798,19 +1794,21 @@ async fn handle_auth_start(
             Ok(text) => {
                 progress("done", &text, None, None);
                 publish(Payload::Note {
-                    text: format!("{provider_kind}: {text}"),
+                    text: format!("{provider_name}: {text}"),
                 });
             }
             Err(e) => {
                 progress("failed", &e.to_string(), None, None);
                 publish(Payload::Note {
-                    text: format!("{provider_kind} sign-in failed: {e}"),
+                    text: format!("{provider_name}: sign-in failed: {e}"),
                 });
             }
         }
-        // Providers statuses changed; the settings page re-reads
-        // them on the next AuthProviders round trip. Nudge by
-        // noting completion (clients refresh on the done stage).
+        // The provider rows changed: push them so the settings page shows
+        // the new state without another round trip.
+        publish(Payload::AuthProviders {
+            rows: auth_provider_rows(),
+        });
     });
     send(
         ctx,
@@ -1818,7 +1816,10 @@ async fn handle_auth_start(
             request_id,
             Some(session_id),
             Payload::Note {
-                text: format!("{provider}: sign-in started - watch the session for the code"),
+                text: format!(
+                    "{}: sign-in started - finish it in the browser window",
+                    provider_display_name(&provider)
+                ),
             },
         ),
     );
@@ -2266,6 +2267,16 @@ async fn attach(
 }
 
 /// Provider auth status rows (the AuthProvidersReq answer).
+/// The provider's one name (the registry's, as the settings rows show
+/// it); the id when the registry does not know it.
+fn provider_display_name(provider_id: &str) -> String {
+    modron_core::auth::provider_registry()
+        .iter()
+        .find(|info| info.provider_id == provider_id)
+        .map(|info| info.name.to_string())
+        .unwrap_or_else(|| provider_id.to_string())
+}
+
 fn auth_provider_rows() -> Vec<modron_protocol::AuthProviderWire> {
     use modron_core::auth::{oauth_capable, oauth_signed_in, provider_registry};
     provider_registry()

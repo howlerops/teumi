@@ -5,12 +5,11 @@
 //! or the shared table.
 
 use modron_mobile_core::view::{
-    auth_row_hint, AGENT_ENDED_LABEL, AGENT_KILL_LABEL, AGENT_NONE_LABEL, AGENT_OPEN_LABEL,
-    APPROVER_LABEL, AUTH_CODE_LABEL, AUTH_KEY_HINT, AUTH_KEY_PLACEHOLDER, AUTH_KEY_SAVE_HINT,
-    AUTH_NO_PROVIDERS_LABEL, AUTH_TITLE_LABEL, AUTH_VISIT_LABEL, AUTH_WAITING_LABEL,
-    CONFIRM_NO_LABEL, CONFIRM_YES_LABEL, COPIED_LABEL, COPY_LABEL, DELETE_LABEL, HELP_TITLE,
-    MODELS_EMPTY_LABEL, NO_INVITES_LABEL, REFRESH_LABEL, REVOKE_LABEL, SHARE_LABEL, SIGN_IN_LABEL,
-    SIGN_IN_PLACEHOLDER, SIGN_OUT_LABEL, VIEWER_LABEL,
+    auth_panel, auth_row_hint, AuthState, AGENT_ENDED_LABEL, AGENT_KILL_LABEL, AGENT_NONE_LABEL,
+    AGENT_OPEN_LABEL, APPROVER_LABEL, AUTH_KEY_HINT, AUTH_KEY_PLACEHOLDER, AUTH_KEY_SAVE_HINT,
+    AUTH_NO_PROVIDERS_LABEL, AUTH_TITLE_LABEL, CONFIRM_NO_LABEL, CONFIRM_YES_LABEL, COPIED_LABEL,
+    COPY_LABEL, DELETE_LABEL, HELP_TITLE, MODELS_EMPTY_LABEL, NO_INVITES_LABEL, REFRESH_LABEL,
+    REVOKE_LABEL, SHARE_LABEL, SIGN_IN_LABEL, SIGN_IN_PLACEHOLDER, SIGN_OUT_LABEL, VIEWER_LABEL,
 };
 use modron_mobile_core::{
     FILTER_LABEL, NEW_SESSION_LABEL, SESSIONS_EMPTY_LABEL, SESSIONS_LABEL, SESSIONS_NO_MATCH_LABEL,
@@ -564,38 +563,49 @@ fn auth_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl I
         .child(confirm_line(nav, confirm_actions))
 }
 
-/// One credentials row: `label: status`, marked when selected. Its hint
-/// (sign in or paste a key) shows on the selected row.
+/// One credentials row: a coloured state mark, the provider's name and
+/// its state in plain words, marked when selected. The selected row's keys
+/// (named for what each does on that row) show under it.
 fn auth_row(
     nav: Signal<NavView>,
     i: usize,
     actions: UnboundedSender<UiAction>,
 ) -> impl IntoElement {
     let selected = move || nav.with(|n| n.selected == i);
-    let line = move || {
-        nav.with(|n| {
-            let line = n.auth.get(i).map(|r| r.line()).unwrap_or_default();
-            if n.selected == i {
-                format!("> {line}")
-            } else {
-                line
-            }
-        })
+    let state = move || {
+        nav.with(|n| n.auth.get(i).map(|r| r.state(n.auth_progress.as_ref())))
+            .unwrap_or(AuthState::Other)
     };
-    let mut row = view().flex_col().child(text(line).text_color(move || {
-        token_ink(style_token(if selected() { Style::Bold } else { Style::Plain }))
-    }));
+    let prefix = move || if selected() { "> " } else { "  " };
+    let mark = move || state().mark().to_string();
+    let line = move || {
+        nav.with(|n| n.auth.get(i).map(|r| r.line(n.auth_progress.as_ref())).unwrap_or_default())
+    };
+    let head = view()
+        .flex_row()
+        .child(text(prefix).text_color(move || token_ink(style_token(Style::Plain))))
+        .child(text(mark).text_color(move || token_ink(state().token())))
+        .child(text(move || format!(" {}", line())).text_color(move || {
+            token_ink(style_token(if selected() { Style::Bold } else { Style::Plain }))
+        }));
+    let mut row = view().flex_col().child(head);
     if !WEB_CONTROLS {
         // The keys for the selected row (the web draws them as buttons).
         let hint = move || {
             nav.with(|n| {
-                n.auth.get(i).filter(|_| n.selected == i).map(|r| auth_row_hint(r.oauth_capable))
+                n.auth
+                    .get(i)
+                    .filter(|_| n.selected == i)
+                    .map(|r| auth_row_hint(r.oauth_capable, r.state(n.auth_progress.as_ref())))
             })
             .unwrap_or_default()
         };
         row = row.child(when(
             move || nav.with(|n| n.selected == i && n.auth.get(i).is_some()),
-            move || text(hint).text_color(muted()),
+            move || {
+                text(move || format!("    {}", hint()))
+                    .text_color(move || token_ink(style_token(Style::Plain)))
+            },
         ));
     }
     if WEB_CONTROLS {
@@ -907,49 +917,51 @@ fn cloud_repo_row(
         .child(text(line).text_color(move || token_ink(style_token(Style::Plain))))
 }
 
-/// The browser sign-in progress: the stage, the message, the URL to open
-/// and the device code, from the snapshot's `oauth` (the core's words).
+/// The browser sign-in panel under the rows: what to do while it waits
+/// (the browser, the address to open if no window came up, the device
+/// code), then one outcome line when it ends. The provider goes by its row
+/// name; no token or key is shown.
 pub(crate) fn auth_progress(nav: Signal<NavView>) -> impl IntoElement {
-    let head = move || {
+    let panel = move || {
         nav.with(|n| {
-            n.auth_progress
-                .as_ref()
-                .map(|p| format!("{}: {}", p.provider, p.stage))
-                .unwrap_or_default()
+            n.auth_progress.as_ref().map(|p| {
+                let label = n
+                    .auth
+                    .iter()
+                    .find(|r| r.id == p.provider)
+                    .map(|r| r.label.clone())
+                    .unwrap_or_else(|| p.provider.clone());
+                auth_panel(p, &label)
+            })
         })
-    };
-    let message = move || {
-        nav.with(|n| n.auth_progress.as_ref().map(|p| p.message.clone()).unwrap_or_default())
     };
     view()
         .flex_col()
-        .child(text(head).font_weight(FontWeight::BOLD))
-        .child(text(message))
+        .child(text(" "))
+        .child(
+            text(move || panel().map(|p| p.title).unwrap_or_default())
+                .font_weight(FontWeight::BOLD),
+        )
+        .child(
+            text(move || panel().map(|p| p.status).unwrap_or_default()).text_color(move || {
+                token_ink(panel().map(|p| p.status_token).unwrap_or("foreground"))
+            }),
+        )
         .child(when(
-            move || nav.with(|n| n.auth_progress.as_ref().and_then(|p| p.url.as_ref()).is_some()),
+            move || panel().is_some_and(|p| p.code.is_some()),
             move || {
-                text(move || {
-                    nav.with(|n| {
-                        let url = n.auth_progress.as_ref().and_then(|p| p.url.clone());
-                        format!("{AUTH_VISIT_LABEL}: {}", url.unwrap_or_default())
-                    })
-                })
+                text(move || panel().and_then(|p| p.code).unwrap_or_default())
+                    .font_weight(FontWeight::BOLD)
             },
         ))
         .child(when(
-            move || {
-                nav.with(|n| n.auth_progress.as_ref().and_then(|p| p.user_code.as_ref()).is_some())
-            },
-            move || {
-                text(move || {
-                    nav.with(|n| {
-                        let code = n.auth_progress.as_ref().and_then(|p| p.user_code.clone());
-                        format!("{AUTH_CODE_LABEL}: {}", code.unwrap_or_default())
-                    })
-                })
-            },
+            move || panel().is_some_and(|p| p.url.is_some()),
+            move || text(move || panel().and_then(|p| p.url).unwrap_or_default()),
         ))
-        .when(!WEB_CONTROLS, |v| v.child(text(AUTH_WAITING_LABEL).text_color(muted())))
+        .child(when(
+            move || !WEB_CONTROLS && panel().is_some_and(|p| !p.hint.is_empty()),
+            move || text(move || panel().map(|p| p.hint).unwrap_or_default()).text_color(muted()),
+        ))
 }
 
 /// The masked key entry for the open provider (`input().masked(true)`, the
