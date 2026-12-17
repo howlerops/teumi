@@ -1777,3 +1777,4 @@ clear it). A packet is DONE only with evidence (commit + gate result).
 - 2026-12-16: release v0.1.6 (UX round PRs #23, #25, #27, #29: markdown, tool blocks, status bar, fallback warning, todo list; subagent support PRs #20, #22, #24, #26, #28).
 - 2026-12-17: release v0.1.7 (clearer provider sign-in PR #32; /model pinned label and routed provider, new Anthropic sign-in used at once, retry reason, plain composer PR #33).
 - 2026-12-16: Homebrew formula moves to the v0.1.6 release binaries.
+- 2026-12-17: Homebrew formula moves to the v0.1.7 release binaries.
