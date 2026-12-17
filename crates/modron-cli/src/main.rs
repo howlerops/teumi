@@ -1762,9 +1762,18 @@ fn stdout_delta_sink() -> Arc<modron_core::DeltaSink> {
         StreamDelta::Reasoning(_) => {}
         StreamDelta::ToolCallReady(_) => {}
         // Stderr, so piped output stays the model's text alone.
-        StreamDelta::Retrying { retry, wait_ms } => {
+        StreamDelta::Retrying {
+            retry,
+            wait_ms,
+            reason,
+        } => {
+            let why = if reason.is_empty() {
+                String::new()
+            } else {
+                format!(": {reason}")
+            };
             eprintln!(
-                "modron: retrying ({retry}), waiting {}s",
+                "modron: retrying ({retry}), waiting {}s{why}",
                 wait_ms.div_ceil(1000).max(1)
             );
         }

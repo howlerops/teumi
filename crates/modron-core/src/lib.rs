@@ -439,6 +439,49 @@ pub trait ModelSelector: Send + Sync {
     }
 }
 
+/// A [`ModelSelector`] pinned to one model and provider by the user (a
+/// `/model` switch or a saved default). `reason` is shown with the routed
+/// model, so it says why this model runs, in the user's words.
+#[derive(Clone, Debug)]
+pub struct PinnedSelector {
+    pub model: String,
+    pub provider: String,
+    pub reason: String,
+}
+
+/// The reason a `/model` switch pins its model with.
+pub const PINNED_BY_MODEL_REASON: &str = "pinned by /model";
+/// The reason a saved default model pins it with.
+pub const PINNED_DEFAULT_REASON: &str = "saved default";
+
+impl PinnedSelector {
+    /// Pin every selection to `model` served by `provider`, shown with
+    /// `reason`.
+    pub fn new(
+        model: impl Into<String>,
+        provider: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            model: model.into(),
+            provider: provider.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
+impl ModelSelector for PinnedSelector {
+    fn select(&self, _req: &SelectRequest) -> ModelChoice {
+        ModelChoice {
+            model: self.model.clone(),
+            provider: self.provider.clone(),
+            reason: self.reason.clone(),
+            confident: true,
+            context_window: None,
+        }
+    }
+}
+
 /// Verdict of an async decision model (Phase-3b M0): which tier should take
 /// the task. Router-not-judge — it classifies complexity, never quality.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

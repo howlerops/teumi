@@ -1047,6 +1047,10 @@ pub enum WireDelta {
     Retrying {
         retry: u32,
         wait_ms: u64,
+        /// Why the last attempt failed, in a few words (additive; absent
+        /// from older servers).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reason: String,
     },
     Done,
 }
@@ -1058,9 +1062,14 @@ impl WireDelta {
             StreamDelta::Text(text) => Some(Self::Text { text: text.clone() }),
             StreamDelta::Reasoning(text) => Some(Self::Reasoning { text: text.clone() }),
             StreamDelta::ToolCallReady(_) => None,
-            StreamDelta::Retrying { retry, wait_ms } => Some(Self::Retrying {
+            StreamDelta::Retrying {
+                retry,
+                wait_ms,
+                reason,
+            } => Some(Self::Retrying {
                 retry: *retry,
                 wait_ms: *wait_ms,
+                reason: reason.clone(),
             }),
             StreamDelta::Done => Some(Self::Done),
         }
@@ -1071,9 +1080,14 @@ impl WireDelta {
         match self {
             Self::Text { text } => StreamDelta::Text(text.clone()),
             Self::Reasoning { text } => StreamDelta::Reasoning(text.clone()),
-            Self::Retrying { retry, wait_ms } => StreamDelta::Retrying {
+            Self::Retrying {
+                retry,
+                wait_ms,
+                reason,
+            } => StreamDelta::Retrying {
                 retry: *retry,
                 wait_ms: *wait_ms,
+                reason: reason.clone(),
             },
             Self::Done => StreamDelta::Done,
         }
@@ -2215,6 +2229,7 @@ mod tests {
         let retry = StreamDelta::Retrying {
             retry: 2,
             wait_ms: 2000,
+            reason: String::new(),
         };
         let wire = WireDelta::from_core(&retry).unwrap();
         assert_eq!(wire.to_core(), retry);

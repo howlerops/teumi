@@ -41,7 +41,15 @@ pub struct AnthropicProvider {
     /// rotate, so two concurrent 401s must not both POST the same
     /// single-use token (the loser's rotation kills the sign-in).
     refresh_lock: tokio::sync::Mutex<()>,
+    /// Where a newer subscription sign-in is read from before each request
+    /// (the stored token file for a client built from the environment).
+    /// A sign-in made while modron runs then takes effect on the next
+    /// turn, with no restart; `None` keeps the tokens it was built with.
+    sign_in_source: Option<SignInSource>,
 }
+
+/// Reads the current stored subscription sign-in: `(access, refresh)`.
+pub type SignInSource = std::sync::Arc<dyn Fn() -> Option<(String, Option<String>)> + Send + Sync>;
 
 /// How the provider authenticates.
 enum Auth {
@@ -73,6 +81,7 @@ impl AnthropicProvider {
             base_url: DEFAULT_BASE_URL.to_string(),
             http: build_client()?,
             refresh_lock: tokio::sync::Mutex::new(()),
+            sign_in_source: None,
         })
     }
 
@@ -91,6 +100,7 @@ impl AnthropicProvider {
             base_url: DEFAULT_BASE_URL.to_string(),
             http: build_client()?,
             refresh_lock: tokio::sync::Mutex::new(()),
+            sign_in_source: None,
         })
     }
 
@@ -136,6 +146,7 @@ impl AnthropicProvider {
         body: &Value,
         streaming: bool,
     ) -> Result<reqwest::Response> {
+        self.adopt_stored_sign_in();
         // Header values are extracted under a scoped guard: the future
         // must be Send, so no guard may live across the await.
         let (bearer, api_key) = {
@@ -232,6 +243,55 @@ impl AnthropicProvider {
             refresh_token: tokens.refresh_token,
         };
         Ok(true)
+    }
+
+    /// Follow the stored subscription sign-in (`~/.modron/auth`): before
+    /// each request a sign-in newer than the one in use replaces it, and a
+    /// sign-in made after an API-key start switches to the subscription
+    /// (the same precedence as the factory).
+    pub fn following_stored_sign_in(self) -> Self {
+        self.with_sign_in_source(std::sync::Arc::new(|| {
+            modron_core::auth::oauth::load_tokens()
+                .ok()
+                .flatten()
+                .map(|tokens| (tokens.access_token, tokens.refresh_token))
+        }))
+    }
+
+    /// [`Self::following_stored_sign_in`] with the sign-in read from
+    /// `source` (the test seam).
+    pub fn with_sign_in_source(mut self, source: SignInSource) -> Self {
+        self.sign_in_source = Some(source);
+        self
+    }
+
+    /// Swap in the stored sign-in when it differs from the one in use.
+    fn adopt_stored_sign_in(&self) {
+        let Some(source) = &self.sign_in_source else {
+            return;
+        };
+        let Some((access_token, refresh_token)) = source() else {
+            return;
+        };
+        let current = match &*self.auth.read().expect("auth lock") {
+            Auth::Subscription { access_token, .. } => Some(access_token.clone()),
+            Auth::ApiKey(_) => None,
+        };
+        if current.as_deref() != Some(access_token.as_str()) {
+            tracing::info!("anthropic: using the newer stored subscription sign-in");
+            *self.auth.write().expect("auth lock") = Auth::Subscription {
+                access_token,
+                refresh_token,
+            };
+        }
+    }
+
+    #[cfg(test)]
+    fn current_bearer(&self) -> Option<String> {
+        match &*self.auth.read().expect("auth lock") {
+            Auth::Subscription { access_token, .. } => Some(access_token.clone()),
+            Auth::ApiKey(_) => None,
+        }
     }
 
     /// Point the client at another deployment (proxy, gateway, Bedrock-style
@@ -1059,6 +1119,49 @@ impl ModelProvider for AnthropicProvider {
             "turn complete"
         );
         Ok(parsed)
+    }
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_newer_stored_sign_in_replaces_the_one_in_use() {
+        type Stored = Option<(String, Option<String>)>;
+        let stored: Arc<Mutex<Stored>> = Arc::new(Mutex::new(None));
+        let read = Arc::clone(&stored);
+        let provider =
+            AnthropicProvider::from_subscription("old-access", Some("old-refresh".into()))
+                .unwrap()
+                .with_sign_in_source(Arc::new(move || read.lock().unwrap().clone()));
+        // Nothing stored: the tokens it was built with stay.
+        provider.adopt_stored_sign_in();
+        assert_eq!(provider.current_bearer().as_deref(), Some("old-access"));
+        // A sign-in made while it runs takes over on the next request.
+        *stored.lock().unwrap() = Some(("new-access".into(), Some("new-refresh".into())));
+        provider.adopt_stored_sign_in();
+        assert_eq!(provider.current_bearer().as_deref(), Some("new-access"));
+        assert!(provider.is_subscription());
+    }
+
+    #[test]
+    fn a_sign_in_after_an_api_key_start_switches_to_the_subscription() {
+        let provider = AnthropicProvider::new("sk-ant-key")
+            .unwrap()
+            .with_sign_in_source(Arc::new(|| Some(("signed-in".into(), None))));
+        assert!(!provider.is_subscription());
+        provider.adopt_stored_sign_in();
+        assert!(provider.is_subscription());
+        assert_eq!(provider.system_prefix(), CLAUDE_CODE_SYSTEM_PREFIX);
+    }
+
+    #[test]
+    fn a_client_without_a_source_keeps_its_key() {
+        let provider = AnthropicProvider::new("sk-ant-key").unwrap();
+        provider.adopt_stored_sign_in();
+        assert!(!provider.is_subscription());
     }
 }
 

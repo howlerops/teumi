@@ -770,6 +770,9 @@ async fn set_config_updates_labels_and_echoes() {
         Payload::ConfigChanged { patch } => {
             assert_eq!(patch.model.as_deref(), Some("mock-model"));
             assert_eq!(patch.goal.as_deref(), Some("ship it"));
+            // The server names the provider the model switch resolved, so
+            // the client's status bar moves with it.
+            assert!(patch.provider.is_some(), "{patch:?}");
         }
         other => panic!("expected config_changed, got {other:?}"),
     }

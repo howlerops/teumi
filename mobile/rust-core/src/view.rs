@@ -1643,24 +1643,36 @@ pub enum ConnectionState {
 }
 
 /// A provider retry the session is waiting out (from a `Retrying` delta).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetryNotice {
     /// Retries so far, from 1.
     pub retry: u32,
     /// The backoff before this retry, in milliseconds.
     pub wait_ms: u64,
+    /// Why the last attempt failed (`anthropic rate limited (429)`);
+    /// empty when the server did not say.
+    #[serde(default)]
+    pub reason: String,
 }
 
 /// The running word while a provider retry is pending: `retrying (2),
-/// waiting 3s`. The wait rounds up to whole seconds, then minutes past 60s.
-pub fn retry_label(notice: RetryNotice) -> String {
+/// waiting 3s: anthropic rate limited (429)`. The wait rounds up to whole
+/// seconds, then minutes past 60s; the reason follows when there is one.
+pub fn retry_label(notice: &RetryNotice) -> String {
     let secs = notice.wait_ms.div_ceil(1000).max(1);
     let wait = if secs < 60 {
         format!("{secs}s")
     } else {
         format!("{}m {:02}s", secs / 60, secs % 60)
     };
-    format!("retrying ({}), waiting {wait}", notice.retry)
+    if notice.reason.is_empty() {
+        format!("retrying ({}), waiting {wait}", notice.retry)
+    } else {
+        format!(
+            "retrying ({}), waiting {wait}: {}",
+            notice.retry, notice.reason
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2118,7 +2130,7 @@ impl ViewModelSnapshot {
             session_id: vm.session_id,
             server_version: vm.server_version.clone(),
             running: vm.running,
-            running_label: match (vm.running, vm.retry) {
+            running_label: match (vm.running, &vm.retry) {
                 (true, Some(notice)) => retry_label(notice),
                 (true, None) => "running".to_string(),
                 (false, _) => "idle".to_string(),
@@ -3295,7 +3307,13 @@ mod tests {
 
     #[test]
     fn retry_waits_read_in_whole_seconds_then_minutes() {
-        let label = |retry, wait_ms| retry_label(RetryNotice { retry, wait_ms });
+        let label = |retry, wait_ms| {
+            retry_label(&RetryNotice {
+                retry,
+                wait_ms,
+                reason: String::new(),
+            })
+        };
         assert_eq!(label(1, 0), "retrying (1), waiting 1s");
         assert_eq!(label(1, 500), "retrying (1), waiting 1s");
         assert_eq!(label(3, 8_000), "retrying (3), waiting 8s");

@@ -47,9 +47,7 @@ mod terminal {
         App,
     };
     use modron_mobile_core::{default_socket_path, device_token_from_env};
-    use nsh_platform_tui::{
-        run_app, AppOptions, AppView, CacheOptions, Input, Modifiers, Root, RunEvent,
-    };
+    use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root, RunEvent};
     use ratatui::{backend::CrosstermBackend, widgets::Paragraph, Terminal};
     use uuid::Uuid;
 
@@ -409,7 +407,7 @@ mod terminal {
         let mut last_ctrl_c: Option<Instant> = None;
         let result = (|| -> io::Result<()> {
             let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-            run_app(&mut term, &mut view, |wait| {
+            modron_app::plain::run_app(&mut term, &mut view, |wait| {
                 if status.fatal().is_some() || modron_app::chat::quit_requested() {
                     return Ok(RunEvent::Exit);
                 }

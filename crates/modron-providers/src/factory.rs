@@ -60,12 +60,34 @@ pub fn provider_from_env_with(
                 if let Some(base_url) = env("ANTHROPIC_BASE_URL") {
                     provider = provider.with_base_url(base_url);
                 }
-                return Ok(Arc::new(provider));
+                return Ok(Arc::new(provider.following_stored_sign_in()));
             }
-            Ok(None) => {}
+            // No sign-in yet: the API key, still following the token file
+            // so a sign-in made while modron runs takes over.
+            Ok(None) => {
+                return Ok(Arc::new(
+                    anthropic_from_config(&env)?.following_stored_sign_in(),
+                ))
+            }
         }
     }
     provider_from_config(provider_id, env)
+}
+
+/// The API-key Anthropic client from a config source.
+fn anthropic_from_config(env: &impl Fn(&str) -> Option<String>) -> Result<AnthropicProvider> {
+    let api_key = env("ANTHROPIC_API_KEY").ok_or_else(|| {
+        missing_key(
+            "ANTHROPIC_API_KEY",
+            "get a key at https://console.anthropic.com — or sign in with a Claude \
+             subscription (TUI: /auth → Anthropic → sign in with browser)",
+        )
+    })?;
+    let mut provider = AnthropicProvider::new(api_key)?;
+    if let Some(base_url) = env("ANTHROPIC_BASE_URL") {
+        provider = provider.with_base_url(base_url);
+    }
+    Ok(provider)
 }
 
 /// Build a provider from a config source. `env` is the lookup seam — pass a
@@ -103,20 +125,7 @@ pub fn provider_from_config(
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Arc<dyn ModelProvider>> {
     match provider_id {
-        "anthropic" => {
-            let api_key = env("ANTHROPIC_API_KEY").ok_or_else(|| {
-                missing_key(
-                    "ANTHROPIC_API_KEY",
-                    "get a key at https://console.anthropic.com — or sign in with a Claude \
-                     subscription (TUI: /auth → Anthropic → sign in with browser)",
-                )
-            })?;
-            let mut provider = AnthropicProvider::new(api_key)?;
-            if let Some(base_url) = env("ANTHROPIC_BASE_URL") {
-                provider = provider.with_base_url(base_url);
-            }
-            Ok(Arc::new(provider))
-        }
+        "anthropic" => Ok(Arc::new(anthropic_from_config(&env)?)),
         "openai-compat" => {
             let base_url = env("OPENAI_BASE_URL");
             match env("OPENAI_API_KEY") {
