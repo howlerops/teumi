@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "modron-cli"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "modron-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1047,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "modron-mcp"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "modron-mobile-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "futures-timer",
  "futures-util",
@@ -1082,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "modron-protocol"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "modron-types",
  "modron-view",
@@ -1093,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "modron-providers"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1110,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "modron-router"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "modron-core",
@@ -1124,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "modron-server"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1150,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "modron-store"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1167,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "modron-tools"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1192,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "modron-types"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "jiff",
  "serde",
@@ -1202,7 +1202,7 @@ dependencies = [
 
 [[package]]
 name = "modron-view"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "js-sys",
  "modron-types",
