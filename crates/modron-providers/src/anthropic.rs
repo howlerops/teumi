@@ -1041,18 +1041,6 @@ fn last_markable_block(message: &Value) -> Option<usize> {
         .rposition(can_carry_cache_control)
 }
 
-/// Count `cache_control` markers in the system blocks and tools.
-fn count_markers(items: Option<&Value>) -> usize {
-    items
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter(|b| b.get("cache_control").is_some())
-                .count()
-        })
-        .unwrap_or(0)
-}
-
 /// Finalize prompt-cache breakpoints on an assembled body: rewrite the
 /// existing system/tool markers to the configured TTL, then add rolling
 /// conversation breakpoints within the 4-breakpoint cap. Body-only, so it
@@ -1685,6 +1673,18 @@ mod tests {
             "{}",
             key_provider.messages_url()
         );
+    }
+
+    /// Count `cache_control` markers in the system blocks and tools.
+    fn count_markers(items: Option<&Value>) -> usize {
+        items
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter(|b| b.get("cache_control").is_some())
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     /// cache_control markers in system + tools only (conversation
