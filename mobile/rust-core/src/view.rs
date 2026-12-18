@@ -1509,7 +1509,18 @@ pub fn plain_route_reason(reason: &str) -> String {
         }
     }
     let lower = rest.to_ascii_lowercase();
-    let plain = if lower.starts_with("budget pressure") {
+    let plain = if lower.starts_with("pinned by ") || lower.starts_with("set in config") {
+        // A pin names itself; the inner router reason that follows is
+        // audit trail, not the answer.
+        let end = rest.find(':').unwrap_or(rest.len());
+        return rest[..end].trim().to_string();
+    } else if lower.starts_with("pair lead") {
+        "pair lead"
+    } else if lower.starts_with("persona:") {
+        "set by the agent"
+    } else if lower.starts_with("pin:") {
+        "pinned"
+    } else if lower.starts_with("budget pressure") {
         "budget nearly spent"
     } else if lower.starts_with("config override") {
         "set in config"
@@ -3733,6 +3744,15 @@ mod tests {
             ),
             ("config override: action=Plan \u{2192} m", "set in config"),
             ("budget pressure: $0.20 remaining of the cap \u{2192} cheap tier", "budget nearly spent"),
+            (
+                "pinned by --model: forced model m \u{2014} learned: cos(cheap)=0.3 cos(strong)=0.2 \u{2192} Cheap tier",
+                "pinned by --model",
+            ),
+            ("set in config: forced model m \u{2014} heuristic: cheap tier", "set in config"),
+            ("pinned by --provider: forced model m \u{2014} x \u{2192} Strong tier", "pinned by --provider"),
+            ("pinned by /model", "pinned by /model"),
+            ("pair lead: forced model m \u{2014} x \u{2192} Cheap tier", "pair lead"),
+            ("persona: forced model m \u{2014} x \u{2192} Cheap tier", "set by the agent"),
             ("default", "default"),
         ];
         for (reason, plain) in cases {

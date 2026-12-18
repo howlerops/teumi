@@ -1754,10 +1754,11 @@ fn build_agent_opt(
             None => match &pair {
                 // Pair mode replaces per-turn routing: every lead turn runs
                 // on the lead model; the partner runs as the `partner` agent.
-                Some(pair) => Arc::new(modron_core::subagent::ForcedSelector::pin(
+                Some(pair) => Arc::new(modron_core::subagent::ForcedSelector::pin_labeled(
                     router,
                     pair.lead.0.clone(),
                     pair.lead.1.clone(),
+                    "pair lead",
                 )),
                 None => router,
             },
@@ -1775,10 +1776,11 @@ fn build_agent_opt(
             // fallback must never silently swap it.
             tier_fallbacks = None;
             // A pin (H7c): roles yield to it, exactly like a persona model.
-            Arc::new(modron_core::subagent::ForcedSelector::pin(
+            Arc::new(modron_core::subagent::ForcedSelector::pin_labeled(
                 router,
                 engine_config.default_model.clone(),
                 choice.id(),
+                pin_reason_label(cli.model.is_some(), cfg.default_model.is_some()),
             )) as Arc<dyn modron_core::ModelSelector>
         }
         _ => router,
@@ -1796,6 +1798,18 @@ fn build_agent_opt(
         store,
         resume: cli.resume.flatten(),
     })
+}
+
+/// What the per-turn model row says about a `--provider` pin: the flag that
+/// chose the model, the config default, or only the provider.
+fn pin_reason_label(model_flag: bool, config_default: bool) -> &'static str {
+    if model_flag {
+        "pinned by --model"
+    } else if config_default {
+        "set in config"
+    } else {
+        "pinned by --provider"
+    }
 }
 
 /// Every factory-buildable provider id except "mock" (what a session can
@@ -4185,6 +4199,37 @@ fn print_usage_row(model: &str, usage: &Usage, cost: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_provider_pin_names_what_pinned_the_model() {
+        assert_eq!(pin_reason_label(true, true), "pinned by --model");
+        assert_eq!(pin_reason_label(false, true), "set in config");
+        assert_eq!(pin_reason_label(false, false), "pinned by --provider");
+    }
+
+    #[test]
+    fn a_labeled_pin_leads_the_reason_with_its_label() {
+        use modron_core::ModelSelector;
+        let inner: Arc<dyn ModelSelector> = Arc::new(modron_router::HeuristicSelector::default());
+        let pin = modron_core::subagent::ForcedSelector::pin_labeled(
+            inner,
+            "claude-sonnet-5-5",
+            "anthropic",
+            pin_reason_label(true, false),
+        );
+        let choice = pin.select(&modron_core::SelectRequest {
+            task: "rename a function".into(),
+            action: modron_core::ActionKind::Edit,
+            context_tokens: 100,
+            budget_remaining_usd: None,
+        });
+        assert_eq!(choice.model, "claude-sonnet-5-5");
+        assert!(
+            choice.reason.starts_with("pinned by --model: "),
+            "{}",
+            choice.reason
+        );
+        assert!(pin.pinned());
+    }
 
     #[test]
     fn only_bare_modron_and_modron_tui_start_the_app() {
