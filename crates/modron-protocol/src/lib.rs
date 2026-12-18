@@ -606,6 +606,11 @@ pub enum Decision {
     /// Execute this call and every later mutating call this run (the
     /// TUI's sticky `a`).
     AllowAll,
+    /// Execute this call and auto-approve every later call of the SAME tool
+    /// for the rest of the session (additive). Distinct from `AllowAll`,
+    /// which covers every tool, for the rest of the run only. UI effect:
+    /// label `allow <tool> for session`, key `s` in the terminal.
+    AllowTool,
     Deny,
 }
 
@@ -621,13 +626,19 @@ pub enum PlanDecision {
 
 impl Decision {
     /// Every decision, in protocol order (approval sheet and strip rows).
-    pub const ALL: [Decision; 3] = [Decision::AllowOnce, Decision::AllowAll, Decision::Deny];
+    pub const ALL: [Decision; 4] = [
+        Decision::AllowOnce,
+        Decision::AllowAll,
+        Decision::AllowTool,
+        Decision::Deny,
+    ];
 
     /// The shared approval-decision words (AGENTS.md invariant 1).
     pub const fn label(self) -> &'static str {
         match self {
             Decision::AllowOnce => "allow once",
             Decision::AllowAll => "allow all",
+            Decision::AllowTool => "allow tool for session",
             Decision::Deny => "deny",
         }
     }
@@ -1472,6 +1483,7 @@ mod tests {
     fn shared_label_words_are_stable() {
         assert_eq!(Decision::AllowOnce.label(), "allow once");
         assert_eq!(Decision::AllowAll.label(), "allow all");
+        assert_eq!(Decision::AllowTool.label(), "allow tool for session");
         assert_eq!(Decision::Deny.label(), "deny");
         assert_eq!(ApprovalModeWire::Deny.label(), "deny");
         assert_eq!(ApprovalModeWire::Ask.label(), "ask");

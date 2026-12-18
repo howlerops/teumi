@@ -703,9 +703,10 @@ impl RemoteClient {
         ))
     }
 
-    /// Answer a pending approval: the three shared decisions
-    /// (`allow once` / `allow all` / `deny`); allow-all is
-    /// sticky for the rest of the run, resolved server-side.
+    /// Answer a pending approval: the shared decisions (`allow once` /
+    /// `allow all` / `allow <tool> for session` / `deny`); allow-all is
+    /// sticky for the rest of the run, allow-tool for the session,
+    /// both resolved server-side.
     pub fn approve(
         &self,
         request_id: impl Into<String>,
@@ -724,6 +725,24 @@ impl RemoteClient {
         let mut st = self.shared.state.lock().unwrap();
         crate::view::resolve_approval(&mut st.vm, &request_id);
         Ok(())
+    }
+
+    /// "Type to deny and steer": deny the front pending approval and send
+    /// `text` to the model as a steer. The model sees the denial in its tool
+    /// result and the steer text at the next safe boundary. With no pending
+    /// approval this is a plain [`send_message`](Self::send_message).
+    pub fn deny_and_steer(&self, text: impl Into<String>) -> Result<(), ClientError> {
+        let front = {
+            let st = self.shared.state.lock().unwrap();
+            st.vm
+                .pending_approvals
+                .front()
+                .map(|p| p.request_id.clone())
+        };
+        if let Some(request_id) = front {
+            self.approve(request_id, Decision::Deny)?;
+        }
+        self.send_message(text)
     }
 
     /// The attached session, the target of every session-scoped command

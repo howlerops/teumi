@@ -529,7 +529,10 @@ async fn approval_pending_then_resolved() {
     assert_eq!(approval.tool, "edit");
     assert!(approval.args_summary.contains("a.rs"));
     let labels: Vec<String> = approval.options.iter().map(|o| o.label.clone()).collect();
-    assert_eq!(labels, vec!["allow once", "allow all", "deny"]);
+    assert_eq!(
+        labels,
+        vec!["allow once", "allow all", "allow edit for session", "deny"]
+    );
 
     let taken = client.take_pending_approval().expect("take drains");
     assert_eq!(taken.request_id, "req-9");
@@ -617,6 +620,82 @@ async fn approval_wait_without_a_delta_still_steers() {
     tokio::time::timeout(std::time::Duration::from_secs(5), server)
         .await
         .expect("the server saw the frame")
+        .expect("server task");
+}
+
+/// "Type to deny and steer": the pending approval is denied, then the text
+/// goes to the model as a steer, in that order.
+#[tokio::test]
+async fn deny_and_steer_denies_the_pending_approval_then_steers() {
+    let listener = bind_server().await;
+    let url = url_of(&listener).await;
+    let session = session_id();
+
+    let server = tokio::spawn(async move {
+        let mut ws = accept_ws(&listener).await;
+        greet(&mut ws).await;
+        let _attach = read_frame(&mut ws).await;
+        send_frame(
+            &mut ws,
+            &snapshot_frame(session, 0, vec![], LiveState::default()),
+        )
+        .await;
+        send_frame(
+            &mut ws,
+            &Frame::event(
+                Some(session),
+                1,
+                Payload::ApprovalRequested {
+                    request_id: "req-5".into(),
+                    call: modron_types::ToolCall {
+                        id: "c5".into(),
+                        name: "bash".into(),
+                        arguments: serde_json::json!({"command": "rm -rf build"}),
+                    },
+                    agent: None,
+                    deadline_ms: None,
+                },
+            ),
+        )
+        .await;
+        match read_frame(&mut ws).await.payload {
+            Payload::Approve {
+                request_id,
+                decision,
+            } => {
+                assert_eq!(request_id, "req-5");
+                assert_eq!(decision, Decision::Deny);
+            }
+            other => panic!("expected the deny first, got {other:?}"),
+        }
+        match read_frame(&mut ws).await.payload {
+            Payload::Steer { session_id, text } => {
+                assert_eq!(session_id, session);
+                assert_eq!(text, "keep build/, clean dist/ instead");
+            }
+            other => panic!("expected the steer second, got {other:?}"),
+        }
+    });
+
+    let client = connect_client(&url).await;
+    client.attach(session, 0).expect("attach");
+    wait_attached(&client, session).await;
+    loop {
+        if client.state().pending_approval.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    client
+        .deny_and_steer("keep build/, clean dist/ instead")
+        .expect("deny and steer");
+    assert!(
+        client.state().pending_approval.is_none(),
+        "the denial clears the strip at once"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("the server saw both frames")
         .expect("server task");
 }
 

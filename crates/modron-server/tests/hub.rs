@@ -570,6 +570,58 @@ async fn approval_timeout_publishes_a_deny_resolution() {
     assert!(handle.live_state().pending_approval.is_none());
 }
 
+/// The next `ApprovalRequested` on `rx`, skipping other frames.
+async fn next_approval_request(
+    rx: &mut broadcast::Receiver<modron_server::hub::LiveFrame>,
+) -> String {
+    loop {
+        let frame = parse_live(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        if let Payload::ApprovalRequested { request_id, .. } = frame.payload {
+            return request_id;
+        }
+    }
+}
+
+/// `AllowTool` approves the call and every later call of THAT tool for the
+/// session (also in a later run); another tool still asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allow_tool_covers_that_tool_for_the_session_only() {
+    let (hub, id) = test_hub();
+    let handle = hub.handle(&id).unwrap();
+    let mut rx = handle.subscribe();
+    let call = |name: &str| ToolCall {
+        id: format!("c-{name}"),
+        name: name.into(),
+        arguments: serde_json::json!({}),
+    };
+    let ask = |handle: &Arc<modron_server::hub::SessionHandle>, name: &str| {
+        let handle = Arc::clone(handle);
+        let call = call(name);
+        tokio::spawn(async move { handle.approve_gate(&call, None) })
+    };
+    let first = ask(&handle, "write");
+    let request_id = next_approval_request(&mut rx).await;
+    handle.resolve(&request_id, Decision::AllowTool).unwrap();
+    assert!(first.await.unwrap(), "the call itself is allowed");
+    // Allowed tool: no new request, approved at once.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), ask(&handle, "write"))
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    // A different tool still asks, and the sticky run-wide flag stays off.
+    let other = ask(&handle, "bash");
+    let request_id = next_approval_request(&mut rx).await;
+    handle.resolve(&request_id, Decision::Deny).unwrap();
+    assert!(!other.await.unwrap());
+}
+
 /// The approval reasons the engine words its tool result from: a timeout is
 /// reported as such, an explicit deny as a denial. The reason is noted on the
 /// thread that ran the gate, so the spawned task reads it back itself.

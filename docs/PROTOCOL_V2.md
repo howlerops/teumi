@@ -104,7 +104,7 @@ flips the phase to `build` and starts a run with the plan as the task.
 UI effect: `PlanProposed` blocks on a decision exactly like an approval
 (strip, buttons or sheet per target).
 
-## 3b. Approval deadline (additive)
+## 3b. Approval deadline, per-tool allow, deny and steer (additive)
 
 - `ApprovalRequested` and the snapshot's `PendingApproval` gain
   `deadline_ms: Option<u64>`: unix milliseconds after which the server
@@ -113,6 +113,15 @@ UI effect: `PlanProposed` blocks on a decision exactly like an approval
   time left. A timeout publishes `ApprovalResolved { decision: deny }`, and
   the model's tool result reads "approval request timed out (no answer from
   the user)"; an explicit deny reads "denied by the user".
+
+- `Decision` gains `allow_tool`: execute this call and auto-approve every
+  later call of the SAME tool for the rest of the session (distinct from
+  `allow_all`, which covers every tool for the rest of the run). The
+  `ApprovalResolved` echo carries it. UI effect: label `allow <tool> for
+  session`, key `s` in the terminal. An older client that cannot decode the
+  variant fails on that frame, as with every additive enum value.
+- "Type to deny and steer" adds no frame: the client sends `Approve { deny }`
+  and then `Steer { text }` (the composer text).
 
 ## 4. Sub-agents (H3)
 

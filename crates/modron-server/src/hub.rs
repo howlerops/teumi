@@ -352,6 +352,9 @@ pub struct SessionHandle {
     /// Sticky approve-rest (the TUI's `a` answer): every later mutating
     /// call in this session auto-approves.
     allow_rest: AtomicBool,
+    /// Tools the user allowed for the rest of the session (the `s`
+    /// answer): later calls of these tools auto-approve, in any run.
+    allow_tools: Mutex<std::collections::HashSet<String>>,
     /// Canonical grouped tool view for Snapshot `live`.
     tracker: Mutex<ActivityTracker>,
     /// In-flight streaming buffers (cleared on the `Done` delta).
@@ -698,7 +701,10 @@ impl SessionHandle {
     /// outlives its parent run is refused, never parked. Top-level asks come
     /// from the run itself, so they skip that check.
     pub fn approve_gate(&self, call: &ToolCall, agent: Option<&str>) -> bool {
-        if agent.is_none() && self.allow_rest.load(Ordering::Relaxed) {
+        if agent.is_none()
+            && (self.allow_rest.load(Ordering::Relaxed)
+                || lock(&self.allow_tools).contains(&call.name))
+        {
             return true;
         }
         let approval_timeout = self.approval_timeout();
@@ -722,9 +728,10 @@ impl SessionHandle {
             // no approver may outlive its run.
             return false;
         }
-        if self.allow_rest.load(Ordering::Relaxed) {
+        if self.allow_rest.load(Ordering::Relaxed) || lock(&self.allow_tools).contains(&call.name) {
             // Sticky allow-all of this run covers its children too: they
-            // all ask through this one gate.
+            // all ask through this one gate, and so does a tool the user
+            // allowed for the session.
             return true;
         }
         {
@@ -806,6 +813,15 @@ impl SessionHandle {
             .ok_or_else(|| format!("unknown or already-resolved request id {request_id}"))?;
         if decision == Decision::AllowAll {
             self.allow_rest.store(true, Ordering::Relaxed);
+        }
+        if decision == Decision::AllowTool {
+            if let Some(tool) = lock(&self.live_approval)
+                .iter()
+                .find(|p| p.request_id == request_id)
+                .map(|p| p.call.name.clone())
+            {
+                lock(&self.allow_tools).insert(tool);
+            }
         }
         lock(&self.live_approval).retain(|p| p.request_id != request_id);
         let _ = respond.send(decision != Decision::Deny);
@@ -1707,6 +1723,7 @@ impl SessionHub {
             shared_store,
             approval_timeout: Mutex::new(default_approval_timeout()),
             allow_rest: AtomicBool::new(false),
+            allow_tools: Mutex::new(std::collections::HashSet::new()),
             tracker: Mutex::new(ActivityTracker::new()),
             text: Mutex::new(String::new()),
             reasoning: Mutex::new(String::new()),

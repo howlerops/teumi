@@ -185,7 +185,14 @@ fn pending(snapshot: &mut ViewModelSnapshot) {
         arguments_text: "{}".into(),
         options: DECISION_LABELS
             .iter()
-            .map(|(decision, label)| DecisionOption { decision: *decision, label: (*label).into() })
+            .map(|(decision, label)| DecisionOption {
+                decision: *decision,
+                label: if *decision == modron_protocol::Decision::AllowTool {
+                    modron_mobile_core::view::allow_tool_label("edit")
+                } else {
+                    (*label).into()
+                },
+            })
             .collect(),
         deadline_ms: None,
     });
@@ -322,7 +329,10 @@ fn approval_options_are_spaced_apart() {
     h.wait_for("approval labels", |s| s.contains("allow once"));
     let screen = h.screen();
     assert!(!screen.contains("oncea "), "approval options ran together\n{screen}");
-    assert!(screen.contains("allow once   a allow all   n deny"), "{screen}");
+    assert!(
+        screen.contains("allow once   a allow all   s allow edit for session   n deny"),
+        "{screen}"
+    );
 }
 
 #[test]
@@ -414,8 +424,57 @@ fn a_during_pending_approval_decides_option_one() {
     assert_eq!(h.action(), Some(UiAction::Decide(1)));
     h.send(key("y"));
     assert_eq!(h.action(), Some(UiAction::Decide(0)));
-    h.send(key("n"));
+    h.send(key("s"));
     assert_eq!(h.action(), Some(UiAction::Decide(2)));
+    h.send(key("n"));
+    assert_eq!(h.action(), Some(UiAction::Decide(3)));
+}
+
+#[test]
+fn the_session_allow_option_names_the_tool() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    pending(&mut snapshot);
+    h.push(&snapshot);
+    h.wait_for("session option", |s| s.contains("s allow edit for session"));
+    assert!(h.screen().contains("n deny"), "{}", h.screen());
+}
+
+#[test]
+fn typing_text_during_an_approval_and_enter_denies_and_steers() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    pending(&mut snapshot);
+    h.push(&snapshot);
+    h.wait_for("approval", |s| s.contains("type to deny and steer"));
+    // `a`, `s` and `n` are letters of the steer once it has started.
+    // One key at a time, as a person types: the router reads the composer
+    // text the engine has applied, so each letter waits for the one before.
+    let mut typed = String::new();
+    for c in "use a sandbox".chars() {
+        h.send(key(&c.to_string()));
+        typed.push(c);
+        h.wait_for("the letter applied", |_| modron_app::chat::composer_text() == typed);
+    }
+    h.send(key("Enter"));
+    assert_eq!(h.action(), Some(UiAction::DenySteer("use a sandbox".into())));
+}
+
+#[test]
+fn a_slash_command_during_an_approval_is_still_a_command() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    pending(&mut snapshot);
+    h.push(&snapshot);
+    h.wait_for("approval", |s| s.contains("allow all"));
+    let mut typed = String::new();
+    for c in "/help".chars() {
+        h.send(key(&c.to_string()));
+        typed.push(c);
+        h.wait_for("the letter applied", |_| modron_app::chat::composer_text() == typed);
+    }
+    h.send(key("Enter"));
+    assert!(!matches!(h.action(), Some(UiAction::DenySteer(_))));
 }
 
 #[test]
@@ -636,7 +695,7 @@ fn esc_denies_a_pending_approval_instead_of_interrupting() {
     h.push(&snapshot);
     h.wait_for("approval", |s| s.contains("allow all"));
     h.send(key("Escape"));
-    assert_eq!(h.action(), Some(UiAction::Decide(2)));
+    assert_eq!(h.action(), Some(UiAction::Decide(3)));
 }
 
 #[test]
@@ -707,7 +766,7 @@ fn a_new_prompt_restarts_the_window_even_when_the_last_one_was_old() {
     h.host.push_at(&approval_named("req-1"), first);
     h.wait_for("first approval", |s| s.contains("allow all"));
     assert!(!h.send_at(key("n"), first + Duration::from_secs(5)));
-    assert_eq!(h.action(), Some(UiAction::Decide(2)));
+    assert_eq!(h.action(), Some(UiAction::Decide(3)));
     // A later prompt with a fresh id, shown at 10 s: a key at 10.1 s is ignored.
     let later = first + Duration::from_secs(10);
     h.host.push_at(&approval_named("req-3"), later);
