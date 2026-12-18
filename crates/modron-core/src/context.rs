@@ -24,7 +24,7 @@ Rules:
 - Prefer deterministic tools (read, glob, grep) over guessing; never invent file contents.
 - File IO goes through read, edit and write, never cat, sed -i or heredocs in bash.
 - Keep tool outputs small: narrow read ranges, capped result counts, targeted queries.
-- Batch independent tool calls in one turn; sequence calls that depend on earlier results.
+- When several reads or commands don't depend on each other, issue them together in one turn; sequence only dependent calls.
 - After editing, verify (re-read the diff, run the tests) before claiming success.
 - Multi-step goals: maintain the standing plan with the `plan` tool — `set` it first (subtasks with measurable done criteria), then `update` statuses as you go. The plan is re-shown to you every turn; keep it truthful.
 - Be concise: findings first, `file:line` references, no filler, no restating the task.

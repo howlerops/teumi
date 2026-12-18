@@ -5911,6 +5911,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_turn_with_a_read_and_a_command_runs_both() {
+        let log: ToolLog = Arc::default();
+        let tools: Vec<Arc<dyn Tool>> = ["read", "bash"]
+            .into_iter()
+            .map(|name| {
+                Arc::new(RecordingTool {
+                    name,
+                    log: Arc::clone(&log),
+                }) as Arc<dyn Tool>
+            })
+            .collect();
+        let batch = TurnResponse {
+            tool_calls: vec![
+                ToolCall {
+                    id: "r".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "a.go"}),
+                },
+                ToolCall {
+                    id: "t".into(),
+                    name: "bash".into(),
+                    arguments: json!({"command": "go test ./..."}),
+                },
+            ],
+            ..call("read")
+        };
+        let engine = engine_over(vec![batch, text("done")], approve_all_config(), tools);
+        let summary = engine.run_task("look and test").await.unwrap();
+        assert_eq!(summary.turns, 2, "one tool turn, one answer");
+        let names: Vec<String> = log.lock().unwrap().iter().map(|(n, _)| n.clone()).collect();
+        assert_eq!(names, ["read", "bash"]);
+    }
+
+    #[tokio::test]
     async fn a_tail_runs_in_bash_with_a_hint() {
         let all = ["read", "edit", "write"];
         let (out, ran, log) = bash_served("tail -n 5 log.txt", approve_all_config(), &all).await;
