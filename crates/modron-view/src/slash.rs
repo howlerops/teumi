@@ -114,7 +114,7 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "trim",
         usage: "/trim [on|off]",
-        about: "trim noisy command output (git, cargo, tests, installs) before the model reads it; bare shows it",
+        about: "trim noisy command output (git, cargo, tests, installs, docker) before the model reads it; bare shows it",
         aliases: &[],
         scope: Scope::Session,
     },

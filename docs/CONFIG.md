@@ -126,7 +126,7 @@ Other tokens, such as `GITHUB_TOKEN`, are kept so that tools can work.
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
-| `compress_output` | bool | `true` | Trims the output of common commands before the model reads it: git status, log and push/pull, cargo build/test/nextest, pytest, jest/vitest, go test, npm/pnpm/yarn/bun and pip installs, plus progress bars and repeated lines from any unpiped command. Error, warning and `file:line` lines are always kept, verbose flags (`-v`, `--nocapture` and the like) and piped commands are left alone, and the full output is saved to a private file named in a one-line footer. A `bash` call with `raw: true` skips trimming. Env: `MODRON_COMPRESS_OUTPUT=0` turns it off and wins over this key. |
+| `compress_output` | bool | `true` | Trims the output of common commands before the model reads it: git status, log and push/pull, cargo build/test/nextest, pytest, jest/vitest, go test, npm/pnpm/yarn/bun, pip and uv installs, docker build/pull/push, make and go build, plus progress bars and repeated lines from any unpiped command. Error, warning and `file:line` lines are always kept, verbose flags (`-v`, `--nocapture` and the like) and piped commands are left alone, and the full output is saved to a private file named in a one-line footer. A `bash` call with `raw: true` skips trimming. Env: `MODRON_COMPRESS_OUTPUT=0` turns it off and wins over this key. |
 
 In the app, `/trim off` and `/trim on` change it for the running modron process
 (every session a server hosts follows), and bare `/trim` shows it with the
