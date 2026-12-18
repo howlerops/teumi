@@ -537,6 +537,27 @@ pub const AUTH_NOT_CONFIGURED: &str = "not configured";
 /// idle hint, lib.rs HINTS, with an ASCII dash).
 pub const AUTH_FIRST_RUN_HINT: &str = "try /auth: sign in or reuse existing logins";
 pub const AUTH_NO_PROVIDERS_LABEL: &str = "no providers listed yet";
+
+/// First-run setup (both targets): two steps, the provider and then the
+/// default model. The step lines head the credentials and the models screens
+/// while setup runs; the server's one-line reason (`ProviderSetupWire`) sits
+/// under the first.
+pub const SETUP_STEPS: u8 = 2;
+pub const SETUP_PROVIDER_HINT: &str =
+    "enter signs in or opens the key field - esc skips (settings has the rest)";
+pub const SETUP_MODEL_HINT: &str =
+    "enter picks it and starts the chat - esc keeps the recommended model";
+
+/// The heading of a setup step: `set up modron - step 1 of 2: choose a
+/// provider`.
+pub fn setup_step_line(step: u8, provider: Option<&str>) -> String {
+    let what = match (step, provider) {
+        (1, _) => "choose a provider".to_string(),
+        (_, Some(provider)) => format!("pick the default model for {provider}"),
+        (_, None) => "pick the default model".to_string(),
+    };
+    format!("set up modron - step {step} of {SETUP_STEPS}: {what}")
+}
 /// Row hints: an OAuth-capable provider signs in through the browser on the
 /// server; a key-only provider takes a pasted key (old TUI AuthMethod labels).
 pub const AUTH_SIGN_IN_HINT: &str = "sign in (browser)";
@@ -1775,6 +1796,10 @@ pub struct SessionViewModel {
     /// Provider auth rows (answers to `auth_providers`; the settings
     /// providers card renders these).
     pub providers: Vec<modron_protocol::AuthProviderWire>,
+    /// The server runs with no usable provider (answers to `auth_providers`
+    /// carry it; absent once a credential made one usable): clients open
+    /// first-run setup on it.
+    pub provider_setup: Option<modron_protocol::ProviderSetupWire>,
     /// The router's default-model picture (answers to
     /// `router_defaults_req`; the settings defaults card renders it).
     pub router_defaults: Option<modron_protocol::RouterDefaults>,
@@ -2025,6 +2050,9 @@ pub struct ViewModelSnapshot {
     pub automations: Vec<modron_protocol::AutomationWire>,
     /// Provider auth rows (the settings providers card renders these).
     pub providers: Vec<modron_protocol::AuthProviderWire>,
+    /// The server has no usable provider: the pinned provider and the
+    /// one-line reason (first-run setup).
+    pub provider_setup: Option<modron_protocol::ProviderSetupWire>,
     /// The router's default-model picture (the settings defaults card).
     pub router_defaults: Option<modron_protocol::RouterDefaults>,
     /// The model picker rows, one per catalog entry, in the server's
@@ -2209,6 +2237,7 @@ impl ViewModelSnapshot {
             sessions: vm.sessions.clone(),
             automations: vm.automations.clone(),
             providers: vm.providers.clone(),
+            provider_setup: vm.provider_setup.clone(),
             router_defaults: vm.router_defaults.clone(),
             models: vm
                 .models
@@ -4494,6 +4523,27 @@ mod cloud_view_tests {
         assert_eq!(
             cloud_account_remove_text("octocat"),
             "remove octocat? y / n"
+        );
+    }
+}
+
+#[cfg(test)]
+mod setup_copy_tests {
+    use super::*;
+
+    #[test]
+    fn the_setup_step_lines_name_the_step_and_the_provider() {
+        assert_eq!(
+            setup_step_line(1, None),
+            "set up modron - step 1 of 2: choose a provider"
+        );
+        assert_eq!(
+            setup_step_line(2, Some("groq")),
+            "set up modron - step 2 of 2: pick the default model for groq"
+        );
+        assert_eq!(
+            setup_step_line(2, None),
+            "set up modron - step 2 of 2: pick the default model"
         );
     }
 }

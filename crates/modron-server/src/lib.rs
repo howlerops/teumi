@@ -36,7 +36,8 @@ pub mod wake;
 pub mod ws;
 
 pub use dispatch::{ConnCtx, Flow, ServerState};
-pub use hub::{BroadcastingStore, RunFuture, SessionHandle, SessionHub};
+pub use hub::{BroadcastingStore, ProviderReloader, RunFuture, SessionHandle, SessionHub};
+pub use modron_protocol::ProviderSetupWire;
 pub use pairing::{
     check_token, default_clients_dir, generate_token, grant, list, revoke, DeviceToken,
 };

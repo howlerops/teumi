@@ -1706,7 +1706,10 @@ fn fold_frame(shared: &Shared, frame: Frame) {
         Payload::ConfigChanged { patch } => apply_config(vm, &patch),
         Payload::Sessions { sessions } => vm.sessions = sessions,
         Payload::Automations { rows } => vm.automations = rows,
-        Payload::AuthProviders { rows } => vm.providers = rows,
+        Payload::AuthProviders { rows, setup } => {
+            vm.providers = rows;
+            vm.provider_setup = setup;
+        }
         Payload::RouterDefaults {
             authed,
             recommended_cheap,
@@ -2312,6 +2315,37 @@ mod tests {
         }
         let st = shared.state.lock().unwrap();
         ViewModelSnapshot::from_vm(&st.vm)
+    }
+
+    /// First-run setup: `auth_providers.setup` marks the no-provider state
+    /// and the next frame without it clears it.
+    #[test]
+    fn auth_providers_folds_the_no_provider_setup_mark_and_its_absence_clears_it() {
+        let marked = Frame::event(
+            None,
+            1,
+            Payload::AuthProviders {
+                rows: Vec::new(),
+                setup: Some(modron_protocol::ProviderSetupWire {
+                    provider: "anthropic".into(),
+                    reason: "anthropic: no API key - add one below".into(),
+                }),
+            },
+        );
+        let cleared = Frame::event(
+            None,
+            2,
+            Payload::AuthProviders {
+                rows: Vec::new(),
+                setup: None,
+            },
+        );
+        let snap = folded_all(vec![marked.clone()]);
+        assert_eq!(
+            snap.provider_setup.map(|s| s.reason).as_deref(),
+            Some("anthropic: no API key - add one below")
+        );
+        assert_eq!(folded_all(vec![marked, cleared]).provider_setup, None);
     }
 
     #[test]

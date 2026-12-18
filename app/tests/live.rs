@@ -497,7 +497,7 @@ fn start_server(session: Uuid, script: Script) -> (String, mpsc::Receiver<Payloa
                         let rows = script.providers.clone();
                         send_frame(
                             &mut ws,
-                            &Frame::event(Some(session), 3, Payload::AuthProviders { rows }),
+                            &Frame::event(Some(session), 3, Payload::AuthProviders { rows, setup: None }),
                         )
                         .await;
                     }

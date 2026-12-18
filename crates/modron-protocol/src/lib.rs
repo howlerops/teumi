@@ -501,8 +501,18 @@ pub enum Payload {
     Automations { rows: Vec<AutomationWire> },
     /// Answer to `publish_page`: the share URL of the rendered page.
     PagePublished { url: String },
-    /// Answer to `auth_providers`: one row per registry provider.
-    AuthProviders { rows: Vec<AuthProviderWire> },
+    /// Answer to `auth_providers`: one row per registry provider. `setup`
+    /// (additive) is present only while the server runs with no usable
+    /// provider (it started without a key or sign-in): the provider it
+    /// wanted and the one-line reason. Clients open their first-run setup
+    /// (credentials, then the default model) on it. Absent once a
+    /// credential saved through `auth_set_key` or a finished `auth_start`
+    /// sign-in has made a provider usable, and from older servers.
+    AuthProviders {
+        rows: Vec<AuthProviderWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setup: Option<ProviderSetupWire>,
+    },
     /// A run completed.
     TurnDone { summary: WireRunSummary },
     /// A run errored.
@@ -848,6 +858,17 @@ pub struct ModelWire {
     pub available: bool,
     /// `"cheap"` or `"strong"` when the catalog marks the model's tier.
     pub tier: Option<String>,
+}
+
+/// The server has no usable provider (see `Payload::AuthProviders`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSetupWire {
+    /// The provider the server tried to start (a pinned `--provider`, the
+    /// configured default, or the built-in default).
+    pub provider: String,
+    /// One line for the setup screen, e.g. `anthropic: no API key - add one
+    /// below`.
+    pub reason: String,
 }
 
 /// One provider row for the onboarding/settings surfaces.

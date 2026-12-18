@@ -337,6 +337,33 @@ server -> client  auth_providers { rows }  (uncorrelated, to the same connection
 - Local connections only. A relayed tunnel refuses `auth_remove` for every
   role (owner, approver, viewer), as it does for `auth_set_key`.
 
+## 7d. First-run setup (no usable provider)
+
+`modron serve` starts even when no provider can be built (no key, no
+sign-in). It then runs in a "no provider" state:
+
+```
+server -> client  auth_providers { rows, setup: { provider, reason } }
+```
+
+- `setup` is additive and present only while no provider is usable.
+  `provider` is the provider the server tried to start (a pinned
+  `--provider`, the configured default, or the built-in default); `reason`
+  is one line for the setup screen, e.g. `anthropic: no API key - add one
+  below`.
+- UI effect (every client): open first-run setup. Step 1 lists the
+  providers (the `rows`), takes a key (`auth_set_key`) or starts a
+  sign-in (`auth_start`). Step 2 picks the default model for the
+  provider that became usable (`persist_default_model`). Then the chat.
+- After `auth_set_key` succeeds, or an `auth_start` sign-in finishes, the
+  server rebuilds its providers from the saved credentials, registers them
+  with the engine template and every live session, and sends
+  `auth_providers` without `setup`. No restart is needed. A session that was
+  started with no provider adopts the rebuilt default model, tiers and
+  fallbacks; a later `set_config` model pin still wins.
+- A submit while no provider is usable fails the turn with the same reason
+  line.
+
 ## 8. Host and handoff (C6)
 
 ```

@@ -25,6 +25,7 @@ pub mod config;
 pub mod evals;
 mod mcp_preset;
 mod mcp_trust;
+mod secret;
 pub mod upgrade;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -676,16 +677,21 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     if app_entry(&cli) {
         use std::io::IsTerminal as _;
         if matches!(cli.command, Some(Command::Tui)) || std::io::stdout().is_terminal() {
-            let mut app_cli = cli.clone();
-            // First run with no provider key: onboarding picks one (bare only).
-            let needs_onboarding = cli.command.is_none()
+            // No credential yet is not a reason to stop short of the app: the
+            // server it starts runs without a provider and the app opens its
+            // first-run setup (provider, then default model). Only a sign-in
+            // another tool already holds is offered first, by the existing
+            // detection (reuse, or `s` for the manual list); the line-mode
+            // wizard no longer sits in front of the app otherwise.
+            let reuse_offer = cli.command.is_none()
                 && cli.provider.is_none()
                 && cli.connect.is_none()
-                && !onboarding::has_any_key();
-            if needs_onboarding && onboarding::run_onboarding()? == "mock" {
-                app_cli.provider = Some(ProviderChoice::Mock);
+                && !onboarding::has_any_key()
+                && !modron_core::auth::discovery::find_existing_signins().is_empty();
+            if reuse_offer {
+                onboarding::run_onboarding()?;
             }
-            exec_app(&app_cli);
+            exec_app(&cli);
         }
         // Bare `modron` with piped stdout: help, as before.
         Cli::command().print_help()?;
@@ -888,16 +894,26 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             modron_server::rc::refresh_portal_credentials_logged(bridge, token).await;
         }
         let mcp = spawn_mcp_servers(&cfg, &working_dir).await?;
-        let agent = build_agent_with(
+        // No usable provider is not fatal here: the app opens its first-run
+        // setup against this server (see `serve_provider_setup`).
+        let agent = build_agent_opt(
             &cli,
             &cfg,
             false,
             AgentSinks::for_mode(RunMode::HEADLESS),
             &mcp,
+            true,
         )?;
+        let provider_setup = serve_provider_setup(&agent.engine);
+        if let Some(setup) = &provider_setup {
+            eprintln!("note: {} (the app opens its setup)", setup.reason);
+        }
+        let provider_reloader = serve_provider_reloader(&cli, Arc::new(mcp));
         return modron_server::run_serve(
             agent.engine,
             &modron_server::ServeOptions {
+                provider_setup,
+                provider_reloader: Some(provider_reloader),
                 listen: Some(listen.clone()),
                 bridge_base: bridge.clone(),
                 require_token: *require_token,
@@ -1246,6 +1262,23 @@ fn build_agent_with(
     sinks: AgentSinks,
     mcp: &[McpRegistration],
 ) -> anyhow::Result<Agent> {
+    build_agent_opt(cli, cfg, interactive, sinks, mcp, false)
+}
+
+/// [`build_agent_with`] that can build an engine with NO provider
+/// (`allow_no_provider`): `modron serve` uses it so the app can open its
+/// first-run setup instead of the server exiting 1. The engine then names
+/// the provider it wanted in `config.default_provider` and has an empty
+/// `providers` map; a credential saved later is picked up by the server's
+/// reloader (see [`serve_provider_reloader`]).
+fn build_agent_opt(
+    cli: &Cli,
+    cfg: &config::Config,
+    interactive: bool,
+    sinks: AgentSinks,
+    mcp: &[McpRegistration],
+    allow_no_provider: bool,
+) -> anyhow::Result<Agent> {
     let engine_defaults = EngineConfig::default();
     let sessions_dir = cli
         .sessions_dir
@@ -1501,7 +1534,7 @@ fn build_agent_with(
     // user sees a note; a provider-specific default model follows the
     // switch unless the user pinned a model explicitly.
     let (provider_id, main_provider) = match build_provider(&provider_id) {
-        Ok(provider) => (provider_id, provider),
+        Ok(provider) => (provider_id, Some(provider)),
         Err(err) => match detect_available_provider(&provider_id) {
             Some(alt) => {
                 let note =
@@ -1509,7 +1542,30 @@ fn build_agent_with(
                 eprintln!("note: {note}");
                 tracing::warn!("{note}");
                 let provider = build_provider(&alt)?;
-                (alt, provider)
+                (alt, Some(provider))
+            }
+            // The server's first-run state: nothing can start. Keep the
+            // wanted provider's name (the setup screen says why it did not
+            // start) unless a saved sign-in of another provider builds.
+            None if allow_no_provider => {
+                let usable = BUILDABLE_PROVIDER_IDS
+                    .iter()
+                    .filter(|id| **id != provider_id)
+                    .find_map(|id| build_provider(id).ok().map(|p| (id.to_string(), p)));
+                match usable {
+                    Some((alt, provider)) => {
+                        tracing::warn!(
+                            "provider `{provider_id}` unavailable ({err:#}) - using `{alt}`"
+                        );
+                        (alt, Some(provider))
+                    }
+                    None => {
+                        tracing::warn!(
+                            "no provider can start ({err:#}) - serving the first-run setup"
+                        );
+                        (provider_id, None)
+                    }
+                }
             }
             None => return Err(err),
         },
@@ -1523,7 +1579,9 @@ fn build_agent_with(
             engine_config.default_model = m;
         }
     }
-    providers.insert(provider_id.clone(), main_provider);
+    if let Some(main_provider) = main_provider {
+        providers.insert(provider_id.clone(), main_provider);
+    }
 
     // Register every OTHER provider that can build from the environment
     // (API keys, saved sign-ins). /model switches the engine's provider
@@ -1531,19 +1589,7 @@ fn build_agent_with(
     // hard error ("no provider registered under `chatgpt`"). The list is
     // every factory-buildable id except "mock": a set GEMINI_API_KEY or
     // GROQ_API_KEY must not leave `/model gemini-2.5-pro` dead on arrival.
-    for extra_id in [
-        "anthropic",
-        "openai-compat",
-        "openai-responses",
-        "chatgpt",
-        "zai",
-        "google",
-        "groq",
-        "cerebras",
-        "mistral",
-        "nvidia",
-        "openrouter",
-    ] {
+    for extra_id in BUILDABLE_PROVIDER_IDS {
         if !providers.contains_key(extra_id) {
             if let Ok(built) = build_provider(extra_id) {
                 providers.insert(extra_id.to_string(), built);
@@ -1681,6 +1727,57 @@ fn build_agent_with(
         engine,
         store,
         resume: cli.resume.flatten(),
+    })
+}
+
+/// Every factory-buildable provider id except "mock" (what a session can
+/// switch to with `/model`).
+const BUILDABLE_PROVIDER_IDS: [&str; 11] = [
+    "anthropic",
+    "openai-compat",
+    "openai-responses",
+    "chatgpt",
+    "zai",
+    "google",
+    "groq",
+    "cerebras",
+    "mistral",
+    "nvidia",
+    "openrouter",
+];
+
+/// The server's credential reloader: rebuilds the engine from what is saved
+/// now (a key written in the first-run setup, a finished sign-in), reading
+/// config.toml again so a default model saved since start applies. The
+/// server registers the new providers without a restart.
+fn serve_provider_reloader(
+    cli: &Cli,
+    mcp: Arc<Vec<McpRegistration>>,
+) -> modron_server::ProviderReloader {
+    let cli = cli.clone();
+    modron_server::ProviderReloader(Arc::new(move || {
+        let cfg = config::load();
+        let agent = build_agent_opt(
+            &cli,
+            &cfg,
+            false,
+            AgentSinks::for_mode(RunMode::HEADLESS),
+            &mcp,
+            true,
+        )?;
+        Ok(agent.engine)
+    }))
+}
+
+/// The no-provider mark for a freshly built server engine: the provider it
+/// wanted and why it did not start; `None` when a provider is usable.
+fn serve_provider_setup(engine: &Engine) -> Option<modron_server::ProviderSetupWire> {
+    engine.providers.is_empty().then(|| {
+        let provider = engine.config.default_provider.clone();
+        modron_server::ProviderSetupWire {
+            reason: modron_core::auth::no_provider_reason(&provider),
+            provider,
+        }
     })
 }
 
