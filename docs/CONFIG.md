@@ -164,6 +164,18 @@ session; put the keys in this file to keep them.
 | `summary_max_bytes` | integer | `2048` | Size limit for the summary text. |
 | `bitmap_compaction` | bool | `true` | When `false`, keeps the summary text only and drops the bitmap attachment. |
 
+## [cache]
+
+Anthropic prompt caching. Modron marks the system prompt, the last tool and
+the last one or two conversation turns as cache breakpoints (at most 4 per
+request), so each turn reads the previous turn's prefix from cache. This is
+done in the request body, identically for API-key and subscription sign-in.
+OpenAI-compatible providers are unaffected.
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `ttl` | string | `"5m"` | Cache lifetime on every breakpoint: `"5m"` or `"1h"`. `"1h"` sends `"ttl": "1h"` in `cache_control` (no beta header is added); cache writes cost more than with `"5m"`, so use it for sessions with long pauses between turns. Anything else is a startup error. |
+
 ## [sessions]
 
 | Key | Type | Default | Effect |

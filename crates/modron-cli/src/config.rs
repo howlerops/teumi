@@ -66,6 +66,9 @@ pub struct Config {
     /// Autocompaction tuning (Phase-2a D2); CLI flags override these.
     #[serde(default)]
     pub compaction: Option<CompactionConfig>,
+    /// `[cache]`: prompt-cache lifetime (`ttl = "5m"` or `"1h"`).
+    #[serde(default)]
+    pub cache: Option<CacheConfig>,
     /// Tool behaviour (`[tools]`): output trimming for `bash` and the bash
     /// interceptor.
     #[serde(default)]
@@ -370,6 +373,12 @@ pub struct CompactionConfig {
     /// Kill-switch for the bitmap compaction attachment (default on): set
     /// `false` to keep summary text only.
     pub bitmap_compaction: Option<bool>,
+}
+
+/// `[cache]` section: Anthropic prompt-cache TTL, `"5m"` (default) or `"1h"`.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+pub struct CacheConfig {
+    pub ttl: Option<String>,
 }
 
 /// `[tools]` section.
@@ -793,6 +802,15 @@ mod tests {
         assert_eq!(tools.bash_interceptor, Some(false));
         std::fs::write(&path, "default_model = \"m\"\n").unwrap();
         assert!(load_from(&path, no_env).tools.is_none());
+    }
+
+    #[test]
+    fn cache_ttl_section_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[cache]\nttl = \"1h\"\n").unwrap();
+        let cache = load_from(&path, |_| None).cache.expect("cache section");
+        assert_eq!(cache.ttl.as_deref(), Some("1h"));
     }
 
     #[test]
