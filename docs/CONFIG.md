@@ -246,6 +246,7 @@ Turn it off for one run with `--no-pair`, or for good with `enabled = false`.
 | `partner_max_turns` | integer | 80 | Model turns the partner may take per hand-off (at most 200). |
 | `partner_budget_tokens` | integer | 200000 | Token budget per hand-off (at most 200000). |
 | `persistent` | bool | `true` | The partner keeps its session across hand-offs, so it remembers its own earlier work and gets only the lead's new messages. |
+| `keep_warm` | bool | `true` | When the lead is on Anthropic and a hand-off runs past 4 minutes, send the lead's last request again with `max_tokens: 1` every 4 minutes, so its prompt cache (5-minute lifetime) is still there when the partner reports. Each replay costs about a tenth of the conversation's input price, charged to the lead. |
 | `handoff_context` | `full` or `brief` | `full` | `full` sends the lead's conversation so far with each task (a cheap partner does better with it); `brief` sends only the lead's written brief. |
 
 An agent named `partner` in your agent files or `[agents.partner]` replaces the

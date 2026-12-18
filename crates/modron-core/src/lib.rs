@@ -1000,6 +1000,13 @@ pub struct EngineConfig {
     /// inherit it. Not sent on compaction, reviewer or router/judge requests.
     /// Changes the displayed thinking only, never billing.
     pub reasoning_summary: bool,
+    /// Cache keep-warm (pair mode; default `None` = off). While a turn's
+    /// tools run longer than this, the engine sends the turn's request
+    /// again with `max_tokens: 1` once per interval, so the provider's
+    /// prompt cache outlives a long hand-off. Anthropic only: other
+    /// providers keep no cache this would refresh. Sub-agents never
+    /// inherit it.
+    pub keep_warm: Option<std::time::Duration>,
 }
 
 /// Per-tier ordered fallback candidates for [`EngineConfig::tier_fallbacks`].
@@ -1076,6 +1083,7 @@ impl Default for EngineConfig {
             effort: None,
             roles: ModelRoles::default(),
             reasoning_summary: false,
+            keep_warm: None,
         }
     }
 }

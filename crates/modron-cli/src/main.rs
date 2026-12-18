@@ -1495,6 +1495,7 @@ fn build_agent_with(
         on_tool_event: sinks.on_tool_event,
         personas: Default::default(),
         role_prompt: String::new(),
+        keep_warm: None,
         subagent_depth: 0,
         background_subagents: Default::default(),
         roles: config::model_roles(cfg),
@@ -1659,6 +1660,9 @@ fn build_agent_with(
             );
         }
         engine_config.role_prompt = lead_prompt(pair);
+        if pair.keep_warm {
+            engine_config.keep_warm = Some(PAIR_KEEP_WARM_EVERY);
+        }
         eprintln!(
             "note: pair mode — lead: {} ({}), partner: {} ({}). Off: --no-pair or [pair] enabled = false",
             pair.lead.0, pair.lead.1, pair.partner.0, pair.partner.1
@@ -2261,6 +2265,10 @@ const AGENT_MODEL_FAMILIES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
 /// resolved without an explicit provider is dropped with a warning, so the
 /// agent routes as usual instead of failing every call.
 /// Pair mode, resolved: `(model, provider)` for the lead and the partner.
+/// How often pair mode replays an Anthropic lead's last request while the
+/// partner works: inside the prompt cache's 5-minute lifetime.
+const PAIR_KEEP_WARM_EVERY: std::time::Duration = std::time::Duration::from_secs(240);
+
 #[derive(Debug, Clone, PartialEq)]
 struct PairPlan {
     lead: (String, String),
@@ -2271,6 +2279,8 @@ struct PairPlan {
     full_context: bool,
     /// The partner keeps its session across hand-offs.
     persistent: bool,
+    /// Keep an Anthropic lead's prompt cache warm while the partner works.
+    keep_warm: bool,
 }
 
 /// Whether pair mode runs, and with which models. `--no-pair` and
@@ -2343,6 +2353,7 @@ fn resolve_pair(
                 .unwrap_or(pair::DEFAULT_PARTNER_BUDGET_TOKENS),
             full_context: pcfg.handoff_context.as_deref() != Some("brief"),
             persistent: pcfg.persistent.unwrap_or(true),
+            keep_warm: pcfg.keep_warm.unwrap_or(true),
         }),
         _ => {
             if asked {
