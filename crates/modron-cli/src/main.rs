@@ -577,7 +577,14 @@ async fn main() {
     if let Some(rest) = app::passthrough_args(&argv) {
         std::process::exit(app::launch(rest));
     }
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    // The default `--working-dir .` reached clients verbatim, so the welcome
+    // and status line read `in .`. Make it absolute once, lexically (no
+    // symlink resolution, no filesystem access), so every session reports
+    // the real folder.
+    if let Ok(absolute) = std::path::absolute(&cli.working_dir) {
+        cli.working_dir = absolute;
+    }
     if let Some(Command::App { .. }) = &cli.command {
         eprintln!(
             "modron app: `app` must be the first argument (`modron app --model x`); \
