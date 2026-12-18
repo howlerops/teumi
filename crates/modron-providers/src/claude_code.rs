@@ -184,7 +184,7 @@ pub fn patch_cch(body: &mut [u8]) -> bool {
         return false;
     };
     let idx = search_from + rel;
-    let hash = xxhash_rust::xxh64::xxh64(body, CCH_SEED);
+    let hash = twox_hash::XxHash64::oneshot(CCH_SEED, body);
     let cch = format!("{:05x}", hash & 0xf_ffff);
     body[idx + 4..idx + 9].copy_from_slice(cch.as_bytes());
     true
