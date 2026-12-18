@@ -1097,6 +1097,7 @@ impl ReplayFolder {
                     ..ToolEvent::default()
                 };
                 fill_tool_output(&mut event, &outcome.content);
+                event.changes = reported_changes(outcome);
                 self.turn_tools.push(event);
             }
             SessionEvent::ModelSelected { model, reason, .. } => {
@@ -1288,6 +1289,29 @@ pub fn trimmed_bytes(outcome: &modron_types::ToolOutcome) -> u64 {
     }
 }
 
+/// The most rows of a reported change a client keeps.
+const MAX_REPORTED_CHANGES: usize = 40;
+
+/// The per-file diff rows a tool reported in its outcome's `meta.changes`
+/// (a `bash` call that changed files in a git working tree): the same
+/// `- ` / `+ ` rows as an edit's, with a bare path row heading each file.
+/// Empty when the tool reported none.
+pub fn reported_changes(outcome: &modron_types::ToolOutcome) -> Vec<String> {
+    outcome
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("changes"))
+        .and_then(|v| v.as_array())
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| r.as_str())
+                .take(MAX_REPORTED_CHANGES)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// [`trimmed_bytes`] summed over a log, and how many results it trimmed.
 pub fn trimmed_totals(events: &[SessionEvent]) -> (u64, u32) {
     let mut bytes = 0u64;
@@ -1329,6 +1353,24 @@ mod trim_stat_tests {
             call_id: "c".into(),
             outcome,
         }
+    }
+
+    #[test]
+    fn a_bash_result_carries_its_reported_file_changes_into_the_tool_event() {
+        let rows = json!(["a.js", "- let a = 1;", "+ let c = 1;"]);
+        let event = result(Some(json!({"changes": rows})));
+        let SessionEvent::ToolResult { outcome, .. } = &event else {
+            unreachable!()
+        };
+        assert_eq!(
+            reported_changes(outcome),
+            ["a.js", "- let a = 1;", "+ let c = 1;"]
+        );
+        assert!(reported_changes(&modron_types::ToolOutcome::ok("x")).is_empty());
+        let flood = json!({"changes": (0..100).map(|i| i.to_string()).collect::<Vec<_>>()});
+        let mut big = modron_types::ToolOutcome::ok("x");
+        big.meta = Some(flood);
+        assert_eq!(reported_changes(&big).len(), MAX_REPORTED_CHANGES);
     }
 
     #[test]

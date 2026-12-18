@@ -478,3 +478,19 @@ or a machine without git, sends nothing.
 Effect: SET the status surface's changed-files count; the status line shows
 `*3` after the folder, and nothing at 0 or before the first count. No other
 state. An older client ignores the frame; an older server never sends it.
+
+## 12. Files a bash call changed (additive)
+
+No new frame. A `bash` tool result run in a git working tree may carry
+`meta.changes` (on the `ToolResult` outcome, next to `meta.compression`): an
+array of strings in the shape of `ToolEvent.changes`. Each changed file is a
+bare path row (with ` (new file)`, ` (deleted)`, ` (binary)` or ` (too large
+to diff)` when that applies) followed by its `- ` / `+ ` rows, at most 4
+files and 24 rows, ending in a `... N more lines` or `... N more files
+changed` row when cut. The tool takes a git snapshot before the command and
+compares after it; it does nothing for a command that cannot write, outside a
+repository, or past its time box.
+
+Effect: SET the committed tool event's `changes` (modron-view
+`reported_changes`), which both targets already draw under the call's title.
+An older client ignores the key; an older server never sends it.

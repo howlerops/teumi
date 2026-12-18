@@ -77,6 +77,11 @@ impl Tool for BashTool {
             .unwrap_or(DEFAULT_TIMEOUT_MS)
             .clamp(1, MAX_TIMEOUT_MS);
 
+        // Files this command changes, for a per-file diff on the result:
+        // a git working tree's state before the run (nothing for a command
+        // that cannot write or outside a repository).
+        let snapshot = crate::change_diff::Snapshot::take(&ctx.working_dir, command).await;
+
         // Sandbox routing (A2, D6): under Seatbelt (macOS) or Bubblewrap
         // (Linux) the whole shell runs inside the OS sandbox (network denied,
         // writes fenced to the workspace + temp dirs). Both paths share the
@@ -189,13 +194,14 @@ impl Tool for BashTool {
                     reduce_output(relay_oversized(shown), body_budget(truncated)),
                     truncated,
                 );
-                let meta = trimmed.map(|(_, filter)| {
+                let mut meta = trimmed.map(|(_, filter)| {
                     json!({"compression": {
                         "filter": filter,
                         "raw_bytes": untrimmed_view_len(&text, truncated),
                         "sent_bytes": body.len(),
                     }})
                 });
+                attach_changes(&mut meta, snapshot).await;
                 let content = if body.is_empty() {
                     code_line
                 } else {
@@ -217,11 +223,29 @@ impl Tool for BashTool {
                 let text = merged_output(&out, &err);
                 let body =
                     with_truncation_marker(reduce_output(text, body_budget(truncated)), truncated);
-                Ok(ToolOutcome::err(format!(
+                let mut outcome = ToolOutcome::err(format!(
                     "{body}\ncommand timed out after {timeout_ms} ms and was killed; partial output above"
-                )))
+                ));
+                attach_changes(&mut outcome.meta, snapshot).await;
+                Ok(outcome)
             }
         }
+    }
+}
+
+/// Adds the per-file diff of what the command changed to the outcome's
+/// `meta` as `changes` (the rows a client shows under the call's title).
+async fn attach_changes(meta: &mut Option<Value>, snapshot: Option<crate::change_diff::Snapshot>) {
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    let rows = snapshot.rows().await;
+    if rows.is_empty() {
+        return;
+    }
+    let map = meta.get_or_insert_with(|| json!({}));
+    if let Some(map) = map.as_object_mut() {
+        map.insert("changes".into(), json!(rows));
     }
 }
 
@@ -640,6 +664,42 @@ mod tests {
         let out = run(json!({"command": "echo oops >&2"}), dir.path()).await;
         assert!(!out.is_error, "{out:?}");
         assert!(out.content.contains("oops"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_command_that_edits_a_tracked_file_reports_a_per_file_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join("a.txt"), "old\nkeep\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let out = run(
+            json!({"command": "printf 'new\\nkeep\\n' > a.txt"}),
+            dir.path(),
+        )
+        .await;
+        assert!(!out.is_error, "{out:?}");
+        let rows = out.meta.as_ref().and_then(|m| m.get("changes")).unwrap();
+        assert_eq!(rows, &json!(["a.txt", "- old", "+ new"]));
+
+        // A command that changes nothing, and a read-only one, carry no
+        // `changes`.
+        let quiet = run(json!({"command": "true"}), dir.path()).await;
+        assert!(quiet.meta.as_ref().and_then(|m| m.get("changes")).is_none());
+        let ls = run(json!({"command": "ls"}), dir.path()).await;
+        assert!(ls.meta.is_none(), "{ls:?}");
     }
 
     #[tokio::test]
