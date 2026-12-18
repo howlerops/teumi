@@ -3982,11 +3982,13 @@ async fn run_sessions_list(sessions_dir: &Path) -> anyhow::Result<()> {
                     let entry = per_model.entry(model.clone()).or_default();
                     entry.input_tokens += u.input_tokens;
                     entry.output_tokens += u.output_tokens;
+                    entry.cached_input_tokens += u.cached_input_tokens;
                 }
             }
             for (model, u) in per_model {
-                if let Some(info) = modron_router::lookup(&model) {
-                    cost += info.cost_usd(u.input_tokens, u.output_tokens);
+                let row = usage_row_cost(&model, &u);
+                if !row.is_nan() {
+                    cost += row;
                 }
             }
         }
@@ -4087,14 +4089,12 @@ async fn run_usage(sessions_dir: &Path, last: Option<usize>) -> anyhow::Result<(
         total.input_tokens += usage.input_tokens;
         total.output_tokens += usage.output_tokens;
         total.cached_input_tokens += usage.cached_input_tokens;
-        let cost = match modron_router::lookup(model) {
-            Some(info) => info.cost_usd(usage.input_tokens, usage.output_tokens),
-            None => f64::NAN,
-        };
+        let cost = usage_row_cost(model, usage);
         total_cost += cost;
         print_usage_row(model, usage, cost);
     }
     print_usage_row("total", &total, total_cost);
+    print_subagent_split(&order, &per_model);
     if compactions > 0 {
         println!("autocompactions: {compactions}");
     }
@@ -4170,15 +4170,55 @@ fn print_usage_table(events: &[SessionEvent]) -> anyhow::Result<()> {
         total.input_tokens += usage.input_tokens;
         total.output_tokens += usage.output_tokens;
         total.cached_input_tokens += usage.cached_input_tokens;
-        let cost = match modron_router::lookup(model) {
-            Some(info) => info.cost_usd(usage.input_tokens, usage.output_tokens),
-            None => f64::NAN, // unknown model: no honest price to quote
-        };
+        let cost = usage_row_cost(model, usage);
         total_cost += cost;
         print_usage_row(model, usage, cost);
     }
     print_usage_row("total", &total, total_cost);
+    print_subagent_split(&order, &per_model);
     Ok(())
+}
+
+/// Estimated USD for one usage row, cache reads at the cache rate. A
+/// `subagent (tool: model)` row (the pair partner, or any subagent) is
+/// priced at the model that ran it. `NaN` when the catalog has no price
+/// for the model: no made-up number.
+fn usage_row_cost(label: &str, usage: &Usage) -> f64 {
+    let model = modron_core::subagent::delegated_model(label).unwrap_or(label);
+    match modron_router::lookup(model) {
+        Some(info) => modron_core::usage_cost_usd((info.input_per_m, info.output_per_m), usage),
+        None => f64::NAN,
+    }
+}
+
+/// Lead and subagent spend side by side, `None` when no subagent ran (or
+/// nothing has a price). Unpriced rows count as $0.
+fn subagent_split(order: &[String], per_model: &HashMap<String, Usage>) -> Option<(f64, f64)> {
+    let mut lead = 0.0;
+    let mut sub = 0.0;
+    let mut saw_sub = false;
+    for label in order {
+        let cost = usage_row_cost(label, &per_model[label]);
+        let cost = if cost.is_nan() { 0.0 } else { cost };
+        if label.starts_with("subagent (") {
+            saw_sub = true;
+            sub += cost;
+        } else {
+            lead += cost;
+        }
+    }
+    (saw_sub && lead + sub > 0.0).then_some((lead, sub))
+}
+
+/// One line under the usage table when subagents ran: how the estimated
+/// spend splits between the lead and the partner/subagents.
+fn print_subagent_split(order: &[String], per_model: &HashMap<String, Usage>) {
+    if let Some((lead, sub)) = subagent_split(order, per_model) {
+        println!(
+            "lead ${lead:.4} · subagents ${sub:.4} ({:.0}% of the estimated spend)",
+            100.0 * sub / (lead + sub)
+        );
+    }
 }
 
 /// Provider-reported cache-hit rate as a rounded percentage: cached input
@@ -4394,6 +4434,32 @@ mod tests {
         assert_eq!(read_rewind_cut(dir.path(), id), Some(4));
     }
     use super::*;
+
+    #[test]
+    fn subagent_rows_are_priced_at_their_own_model() {
+        let usage = Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            ..Usage::default()
+        };
+        let flash = modron_router::lookup("deepseek-flash").unwrap().input_per_m;
+        let row = usage_row_cost("subagent (delegate: deepseek-flash)", &usage);
+        assert!((row - flash).abs() < 1e-9, "{row} vs {flash}");
+        assert!(usage_row_cost("subagent (delegate)", &usage).is_nan());
+
+        let order = vec![
+            "claude-opus-5-5".to_string(),
+            "subagent (delegate: deepseek-flash)".to_string(),
+        ];
+        let per_model: HashMap<String, Usage> = order.iter().map(|m| (m.clone(), usage)).collect();
+        let (lead, sub) = subagent_split(&order, &per_model).unwrap();
+        let opus = modron_router::lookup("claude-opus-5-5")
+            .unwrap()
+            .input_per_m;
+        assert!((lead - opus).abs() < 1e-9);
+        assert!((sub - flash).abs() < 1e-9);
+        assert_eq!(subagent_split(&order[..1], &per_model), None);
+    }
 
     fn pair_for(args: &[&str], cfg: &config::Config, authed: &[&str]) -> Option<PairPlan> {
         let mut line = vec!["modron"];
