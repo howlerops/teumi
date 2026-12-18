@@ -1320,6 +1320,13 @@ fn build_agent_opt(
     // `[tools] compress_output` (MODRON_COMPRESS_OUTPUT wins): bash output
     // trimming is process-wide, set once here before any tool runs.
     modron_tools::compress::configure(cfg.tools.as_ref().and_then(|t| t.compress_output));
+    // `[cache] ttl`: prompt-cache lifetime, process-wide, body-only.
+    if let Some(value) = cfg.cache.as_ref().and_then(|c| c.ttl.as_deref()) {
+        match modron_providers::CacheTtl::parse(value) {
+            Some(ttl) => modron_providers::set_cache_ttl(ttl),
+            None => anyhow::bail!("[cache].ttl must be \"5m\" or \"1h\", got \"{value}\""),
+        }
+    }
     // Precedence: engine default < [compaction] in config.toml < CLI flags.
     let mut compaction = CompactionPolicy::default();
     if let Some(section) = &cfg.compaction {
