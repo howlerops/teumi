@@ -136,12 +136,23 @@ pub fn catalog_provider_authenticated(provider_id: &str) -> bool {
 
 /// Open `url` in the user's browser. Best-effort: returns false when no
 /// opener exists (callers still render the URL as the manual fallback).
+///
+/// Stdio is discarded (omp/`openPath` pattern): Chrome's zygote and
+/// `xdg-open` otherwise inherit the TTY and dump `Broken pipe` noise into
+/// the login prompt.
 pub fn open_browser(url: &str) -> bool {
+    use std::process::{Command, Stdio};
     #[cfg(target_os = "macos")]
     const OPENER: &str = "open";
     #[cfg(not(target_os = "macos"))]
     const OPENER: &str = "xdg-open";
-    std::process::Command::new(OPENER).arg(url).spawn().is_ok()
+    Command::new(OPENER)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
 }
 
 /// The env file where keys are saved.
@@ -1620,8 +1631,58 @@ pub mod oauth {
         }
     }
 
-    const SUCCESS_PAGE: &str = "Authorized. Return to your terminal.";
-    const FAILURE_PAGE: &str = "Sign-in was not completed. Return to your terminal and try again.";
+    /// Branded HTML success page (omp/OpenCode loopback pattern): short
+    /// confirmation, Close button, auto-close after a few seconds.
+    const SUCCESS_PAGE: &str = r#"<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Modron · signed in</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+font-family:ui-sans-serif,system-ui,sans-serif;background:#0c0c0e;color:#f2f2f3}
+.card{text-align:center;padding:2rem 1.5rem;max-width:22rem}
+.mark{font-size:.75rem;letter-spacing:.12em;text-transform:uppercase;color:#8b8b93;margin:0 0 .75rem}
+h1{font-size:1.35rem;font-weight:600;margin:0 0 .5rem}
+p{margin:0 0 1.25rem;color:#a8a8b0;line-height:1.45}
+button{appearance:none;border:0;border-radius:8px;padding:.65rem 1.1rem;font:inherit;
+background:#f2f2f3;color:#0c0c0e;cursor:pointer}
+@media (prefers-color-scheme:light){
+body{background:#f7f7f8;color:#121214}
+.mark,.card p{color:#5c5c66}
+button{background:#121214;color:#f7f7f8}
+}
+</style></head><body><div class="card">
+<p class="mark">Modron</p>
+<h1>Signed in</h1>
+<p>You can close this window and return to the terminal.</p>
+<button type="button" onclick="window.close()">Close</button>
+</div><script>setTimeout(function(){window.close()},2500)</script>
+</body></html>"#;
+
+    const FAILURE_PAGE: &str = r#"<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Modron · sign-in not completed</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+font-family:ui-sans-serif,system-ui,sans-serif;background:#0c0c0e;color:#f2f2f3}
+.card{text-align:center;padding:2rem 1.5rem;max-width:22rem}
+.mark{font-size:.75rem;letter-spacing:.12em;text-transform:uppercase;color:#8b8b93;margin:0 0 .75rem}
+h1{font-size:1.35rem;font-weight:600;margin:0 0 .5rem}
+p{margin:0 0 1.25rem;color:#a8a8b0;line-height:1.45}
+button{appearance:none;border:0;border-radius:8px;padding:.65rem 1.1rem;font:inherit;
+background:#f2f2f3;color:#0c0c0e;cursor:pointer}
+@media (prefers-color-scheme:light){
+body{background:#f7f7f8;color:#121214}
+.mark,.card p{color:#5c5c66}
+button{background:#121214;color:#f7f7f8}
+}
+</style></head><body><div class="card">
+<p class="mark">Modron</p>
+<h1>Sign-in not completed</h1>
+<p>Return to the terminal and try again.</p>
+<button type="button" onclick="window.close()">Close</button>
+</div></body></html>"#;
 
     /// Answer one callback connection. Only a request that validates
     /// (right path, matching state, a code or an authorization error) gets
@@ -1659,7 +1720,7 @@ pub mod oauth {
             }
         };
         let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
             page.len()
         );
         let _ = socket.write_all(response.as_bytes()).await;
@@ -3679,7 +3740,10 @@ pub mod oauth {
                 assert!(!wrong_state.contains("Authorized"), "{wrong_state}");
                 let real = raw_get(addr, "/callback?code=the%2Bcode%3D&state=S-123");
                 assert!(real.starts_with("HTTP/1.1 200"), "{real}");
-                assert!(real.contains("Authorized"), "{real}");
+                assert!(
+                    real.contains("text/html") && real.contains("Signed in"),
+                    "{real}"
+                );
             });
             let code = await_callback(v4, v6, "S-123", std::time::Duration::from_secs(10))
                 .await

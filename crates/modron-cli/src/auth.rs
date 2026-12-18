@@ -334,14 +334,17 @@ pub(crate) async fn claude_login() -> anyhow::Result<()> {
 
     let session = modron_core::auth::oauth::prepare_login()?;
 
-    println!("Anthropic subscription auth (Claude Code / omp wire; ToS-gray; API keys remain first-class).");
-    println!("1. Opening the approval page in your browser:");
-    println!("{}", session.url);
+    // omp-style quiet happy path: print URL, bind callback, then open the
+    // browser (open after listen so an instant Approve cannot miss it).
+    println!();
+    println!("  Open this URL in your browser to sign in with Claude:");
+    println!("  {}", session.url);
+    println!();
+    println!("  Waiting for you to finish in the browser…");
     println!(
-        "2. Waiting for the localhost:{} callback — if the browser cannot reach this machine,",
-        session.port
+        "  If the browser cannot reach this machine, paste the final redirect URL or code#state."
     );
-    println!("   paste the final redirect URL or code#state and press Enter.");
+    println!();
 
     let code = {
         let callback = modron_core::auth::oauth::wait_for_callback(
@@ -356,26 +359,28 @@ pub(crate) async fn claude_login() -> anyhow::Result<()> {
                 result = &mut callback => break result?,
                 line = lines.next_line() => {
                     match line? {
-                        Some(pasted) => {
+                        Some(pasted) if !pasted.trim().is_empty() => {
                             match modron_core::auth::oauth::parse_manual_code(
                                 &pasted,
                                 &session.state,
                             ) {
                                 Ok(code) => break code,
-                                Err(err) => eprintln!("paste rejected: {err}"),
+                                Err(err) => eprintln!("  paste rejected: {err}"),
                             }
                         }
+                        Some(_) => {}
                         None => continue,
                     }
                 }
             }
         }
     };
+    println!("  Finishing sign-in…");
     let tokens = modron_core::auth::oauth::exchange_code(&session, &code).await?;
     modron_core::auth::oauth::save_tokens(&tokens)?;
     println!(
-        "tokens stored — `--provider anthropic` now rides the subscription automatically \
-         (a saved API key stays the fallback; /auth → Anthropic → remove to go back)"
+        "  ✓ Anthropic is ready ({}) — Claude subscription signed in",
+        modron_core::auth::mask_key(&tokens.access_token)
     );
     Ok(())
 }
