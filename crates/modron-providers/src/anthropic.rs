@@ -220,7 +220,10 @@ impl AnthropicProvider {
                         crate::claude_code::tools_used_header(body),
                     )
                     .header("x-client-request-id", crate::claude_code::new_request_id())
-                    .header("Accept-Encoding", "gzip, deflate, br, zstd")
+                    // Do not set Accept-Encoding by hand: reqwest then skips
+                    // decompression and a br/gzip body becomes
+                    // "malformed response: expected value at line 1". Let
+                    // the client advertise and decode (gzip/brotli/deflate).
                     .header("Connection", "keep-alive");
                 for (key, value) in crate::claude_code::stainless_headers() {
                     request = request.header(key, value);

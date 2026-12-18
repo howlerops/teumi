@@ -295,13 +295,36 @@ pub(crate) async fn finish_json(
     response: reqwest::Response,
 ) -> Result<serde_json::Value> {
     let response = check_status(provider_id, response).await?;
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let content_encoding = response
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let status = response.status().as_u16();
     let text = response
         .text()
         .await
         .map_err(|err| crate::transport_error(provider_id, err))?;
-    serde_json::from_str(&text).map_err(|err| Error::Provider {
-        provider: provider_id.to_string(),
-        message: format!("malformed response: {err}"),
+    serde_json::from_str(&text).map_err(|err| {
+        tracing::warn!(
+            provider = provider_id,
+            status,
+            content_type = %content_type,
+            content_encoding = %content_encoding,
+            body_prefix = %crate::snippet(&text, 400),
+            "success response was not JSON"
+        );
+        Error::Provider {
+            provider: provider_id.to_string(),
+            message: format!("malformed response: {err}"),
+        }
     })
 }
 
