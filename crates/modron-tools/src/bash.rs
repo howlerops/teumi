@@ -1,6 +1,7 @@
 //! `bash` tool (LEDGER T1) — shell execution with output caps and timeouts.
 
-use crate::common::{arg_str, internal_tool_error, opt_u64, tool_err};
+use crate::common::{arg_str, internal_tool_error, opt_bool, opt_u64, tool_err};
+use crate::compress;
 use crate::reduce::reduce_output;
 use crate::validate::validate_args;
 use async_trait::async_trait;
@@ -37,8 +38,11 @@ impl Tool for BashTool {
             name: "bash".into(),
             description:
                 "Run a shell command (`sh -c`) in the working dir. Captures stdout+stderr \
-                          and the exit code; output capped at 10KB. Optional timeout_ms (default \
-                          30000, max 120000); timeouts kill the process. Long-running services \
+                          and the exit code; output capped at 10KB. Output of common commands \
+                          (git, cargo, test runners, installers) is trimmed to what matters, with \
+                          a pointer to the full text; raw: true skips the trimming. Optional \
+                          timeout_ms (default 30000, max 120000); timeouts kill the process. \
+                          Long-running services \
                           (servers, daemons) MUST be started fully detached so they survive the \
                           call: `setsid nohup CMD >log 2>&1 </dev/null &` — attached children are \
                           killed with the process group when the call times out."
@@ -47,7 +51,8 @@ impl Tool for BashTool {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Shell command to run."},
-                    "timeout_ms": {"type": "integer", "description": "Timeout in ms (default 30000, max 120000)."}
+                    "timeout_ms": {"type": "integer", "description": "Timeout in ms (default 30000, max 120000)."},
+                    "raw": {"type": "boolean", "description": "Return the full output, without command-aware trimming."}
                 },
                 "required": ["command"]
             }),
@@ -67,6 +72,7 @@ impl Tool for BashTool {
         let Some(command) = arg_str(&args, "command") else {
             return Ok(tool_err(NAME, "missing `command`", MAX_BYTES));
         };
+        let raw = opt_bool(&args, "raw").unwrap_or(false);
         let timeout_ms = opt_u64(&args, "timeout_ms")
             .unwrap_or(DEFAULT_TIMEOUT_MS)
             .clamp(1, MAX_TIMEOUT_MS);
@@ -150,10 +156,28 @@ impl Tool for BashTool {
                     Some(code) => format!("exit code: {code}"),
                     None => "exit code: terminated by signal".to_string(),
                 };
+                // Command-aware trimming (on by default; `raw: true` or the
+                // process switch turns it off). The raw text is kept on disk.
+                let trimmed = if raw || !compress::enabled() {
+                    None
+                } else {
+                    trim_output(command, &text, status.code())
+                };
+                let shown = match &trimmed {
+                    Some((body, _)) => body.as_str(),
+                    None => text.as_str(),
+                };
                 let body = with_truncation_marker(
-                    reduce_output(relay_oversized(&text), body_budget(truncated)),
+                    reduce_output(relay_oversized(shown), body_budget(truncated)),
                     truncated,
                 );
+                let meta = trimmed.map(|(_, filter)| {
+                    json!({"compression": {
+                        "filter": filter,
+                        "raw_bytes": untrimmed_view_len(&text, truncated),
+                        "sent_bytes": body.len(),
+                    }})
+                });
                 let content = if body.is_empty() {
                     code_line
                 } else {
@@ -163,7 +187,7 @@ impl Tool for BashTool {
                     content,
                     is_error: status.code().is_none_or(|c| c != 0),
                     usage: None,
-                    meta: None,
+                    meta,
                 })
             }
             Ok(Err(e)) => Err(internal_tool_error(NAME, format!("wait failed: {e}"))),
@@ -228,6 +252,34 @@ async fn kill_child_tree(child: &mut tokio::process::Child) {
     }
     let _ = child.kill().await;
     let _ = child.wait().await;
+}
+
+/// Runs the command-aware filter over `text`. On a trim, the full text is
+/// saved to the private relay directory and the body ends with a footer
+/// naming the filter and that file. Returns the body and the filter label.
+fn trim_output(command: &str, text: &str, code: Option<i32>) -> Option<(String, &'static str)> {
+    let trimmed = compress::compress(command, text, code)?;
+    let full = relay_to_dir(&relay_dir(), text);
+    let footer = compress::footer(&trimmed, full.as_deref());
+    let body = if trimmed.text.trim().is_empty() {
+        footer
+    } else {
+        format!("{}\n{footer}", trimmed.text)
+    };
+    Some((body, trimmed.filter))
+}
+
+/// How many bytes of output the model would have seen without trimming:
+/// the same relay summary and cap the untrimmed path applies, so savings
+/// are counted against what really would have been sent.
+fn untrimmed_view_len(text: &str, truncated: bool) -> usize {
+    const PLACEHOLDER: &str = "/run/user/1000/modron-relay/1766000000-0123abcd.txt";
+    let shown = if text.len() > RELAY_THRESHOLD_BYTES {
+        summarize_relayed(text, Path::new(PLACEHOLDER))
+    } else {
+        text.to_string()
+    };
+    with_truncation_marker(reduce_output(shown, body_budget(truncated)), truncated).len()
 }
 
 /// Phase 13 token-efficient I/O: output above this size is relayed to disk
@@ -920,5 +972,59 @@ mod tests {
         assert!(out.content.contains("PATH="), "{out:?}");
         assert!(!out.content.contains("sekrit"), "{out:?}");
         assert!(!out.content.contains("MODRON_TEST_FAKE_API_KEY"), "{out:?}");
+    }
+
+    /// A stand-in `cargo` that prints a build with 60 `Compiling` lines.
+    #[cfg(unix)]
+    fn fake_cargo(dir: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("cargo");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\ni=0\nwhile [ $i -lt 60 ]; do echo \"   Compiling dep-$i v1.0.$i\"; i=$((i+1)); done\n\
+             echo 'error: could not compile `app`'\nexit 101\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn known_commands_are_trimmed_with_a_way_back() {
+        let dir = tempdir().unwrap();
+        fake_cargo(dir.path());
+        let out = run(json!({"command": "./cargo build"}), dir.path()).await;
+        assert!(out.is_error, "exit 101 stays an error: {out:?}");
+        assert!(!out.content.contains("Compiling"), "{}", out.content);
+        assert!(out.content.contains("error: could not compile `app`"));
+        assert!(out.content.ends_with("exit code: 101"), "{}", out.content);
+        let footer = out
+            .content
+            .lines()
+            .find(|l| l.starts_with("[modron trimmed 60 of 61 lines of cargo build output"))
+            .unwrap_or_else(|| panic!("footer missing: {}", out.content));
+        let path = footer
+            .split("full output: ")
+            .nth(1)
+            .and_then(|rest| rest.split(" (or rerun").next())
+            .expect("footer names the saved file");
+        let saved = std::fs::read_to_string(path).expect("saved raw output");
+        assert!(saved.contains("   Compiling dep-59 v1.0.59"));
+        let meta = out.meta.expect("savings recorded");
+        assert_eq!(meta["compression"]["filter"], "cargo build");
+        let raw = meta["compression"]["raw_bytes"].as_u64().unwrap();
+        let sent = meta["compression"]["sent_bytes"].as_u64().unwrap();
+        assert!(sent < raw / 2, "raw {raw} sent {sent}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn raw_true_skips_trimming() {
+        let dir = tempdir().unwrap();
+        fake_cargo(dir.path());
+        let out = run(json!({"command": "./cargo build", "raw": true}), dir.path()).await;
+        assert!(out.content.contains("   Compiling dep-0 v1.0.0"));
+        assert!(!out.content.contains("[modron trimmed"));
+        assert!(out.meta.is_none());
     }
 }

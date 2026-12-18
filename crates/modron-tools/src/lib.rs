@@ -20,6 +20,7 @@
 
 mod bash;
 mod common;
+pub mod compress;
 mod delegate;
 mod diagnostics;
 mod edit;
