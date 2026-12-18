@@ -938,6 +938,9 @@ pub fn build_body(req: &TurnRequest) -> Value {
 ///   "input_schema"}`; the LAST tool also carries
 ///   `cache_control: {"type": "ephemeral"}` — prompt cache breakpoint #2,
 ///   marking the end of the cacheable tools+system prefix.
+/// - the last content block of the last message also carries
+///   `cache_control` — breakpoint #3, so each turn reads the conversation
+///   so far from cache.
 pub fn build_body_with_prefix(req: &TurnRequest, system_prefix: &str) -> Value {
     let mut body = build_body_inner(req);
     if system_prefix.is_empty() {
@@ -1055,6 +1058,22 @@ fn build_body_inner(req: &TurnRequest) -> Value {
         } else {
             messages.push(json!({ "role": role, "content": blocks }));
             last_role = Some(role);
+        }
+    }
+
+    // Prompt cache breakpoint #3: the last content block of the last
+    // message, so the next turn (and a keep-warm replay) reads the whole
+    // conversation so far from cache instead of paying for it again.
+    // Thinking blocks cannot carry cache_control.
+    if let Some(block) = messages
+        .last_mut()
+        .and_then(|m| m.get_mut("content"))
+        .and_then(Value::as_array_mut)
+        .and_then(|blocks| blocks.last_mut())
+    {
+        let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind != "thinking" && kind != "redacted_thinking" {
+            block["cache_control"] = json!({ "type": "ephemeral" });
         }
     }
 
@@ -1810,7 +1829,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_control_appears_exactly_twice_on_last_tool_only() {
+    fn cache_control_marks_system_last_tool_and_last_message_only() {
         let mut req = sample_request();
         req.tools.push(ToolSpec {
             name: "read".into(),
@@ -1824,12 +1843,13 @@ mod tests {
         });
         let body = build_body(&req);
 
-        // Exactly two breakpoints in the whole body: system block + last tool.
+        // Exactly three breakpoints in the whole body: system block, last
+        // tool, last message.
         let serialized = body.to_string();
         assert_eq!(
             serialized.matches("cache_control").count(),
-            2,
-            "body must carry exactly two cache_control breakpoints: {serialized}"
+            3,
+            "body must carry exactly three cache_control breakpoints: {serialized}"
         );
 
         let tools = body["tools"].as_array().unwrap();
@@ -1861,7 +1881,7 @@ mod tests {
         let tools = body["tools"].as_array().unwrap();
         assert!(tools[0].get("cache_control").is_none());
         assert_eq!(tools[1]["cache_control"]["type"], "ephemeral");
-        assert_eq!(body.to_string().matches("cache_control").count(), 1);
+        assert_eq!(body.to_string().matches("cache_control").count(), 2);
     }
 
     #[test]
@@ -1882,7 +1902,24 @@ mod tests {
         assert_eq!(system[0]["type"], "text");
         assert_eq!(system[0]["text"], "You are Modron.");
         assert_eq!(system[0]["cache_control"]["type"], "ephemeral");
-        assert_eq!(body.to_string().matches("cache_control").count(), 1);
+        assert_eq!(body.to_string().matches("cache_control").count(), 2);
+    }
+
+    #[test]
+    fn only_the_last_message_block_is_a_breakpoint() {
+        let mut req = sample_request();
+        req.messages
+            .push(Message::tool_result("toolu_2", &ToolOutcome::err("boom")));
+        let body = build_body(&req);
+        let messages = body["messages"].as_array().unwrap();
+        let last = messages.last().unwrap()["content"].as_array().unwrap();
+        assert_eq!(last.last().unwrap()["cache_control"]["type"], "ephemeral");
+        let marked = messages
+            .iter()
+            .flat_map(|m| m["content"].as_array().unwrap())
+            .filter(|b| b.get("cache_control").is_some())
+            .count();
+        assert_eq!(marked, 1, "one message breakpoint: {messages:?}");
     }
 
     #[test]
@@ -1912,8 +1949,8 @@ mod tests {
         assert!(body.get("tools").is_none());
         assert_eq!(
             body.to_string().matches("cache_control").count(),
-            0,
-            "no breakpoints without a system block or tools"
+            1,
+            "only the message breakpoint without a system block or tools"
         );
     }
 

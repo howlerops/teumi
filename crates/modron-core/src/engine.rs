@@ -598,6 +598,82 @@ struct RunLoopState {
     /// start and refreshed after any turn whose tools included `plan`. It
     /// feeds the transient per-turn tail message only, never the transcript.
     current_plan: Option<Vec<modron_types::PlanItem>>,
+    /// The provider and request of the latest model turn: what the cache
+    /// keep-warm replays while that turn's tools run.
+    warm_request: Option<(Arc<dyn ModelProvider>, Arc<TurnRequest>)>,
+}
+
+/// Who serves the prompt cache a keep-warm replay refreshes.
+const KEEP_WARM_PROVIDER: &str = "anthropic";
+
+/// Replays of a turn's request while its tools run (see
+/// [`EngineConfig::keep_warm`]). Dropping it stops the replays, so an
+/// early return or a cancelled run never leaves one behind.
+struct KeepWarm {
+    task: tokio::task::JoinHandle<()>,
+    spent: Arc<std::sync::Mutex<Vec<Usage>>>,
+    model: String,
+}
+
+impl KeepWarm {
+    /// Start replaying `request` every `every` on `provider`, from the
+    /// first `every` on.
+    fn start(
+        provider: Arc<dyn ModelProvider>,
+        request: &TurnRequest,
+        every: std::time::Duration,
+    ) -> Self {
+        let replay = Arc::new(TurnRequest {
+            max_tokens: 1,
+            ..request.clone()
+        });
+        let spent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&spent);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                match provider.turn(Arc::clone(&replay)).await {
+                    Ok(response) => {
+                        tracing::info!(
+                            model = %replay.model,
+                            cached = response.usage.cached_input_tokens,
+                            "cache keep-warm replay"
+                        );
+                        if let Ok(mut spent) = sink.lock() {
+                            spent.push(response.usage);
+                        }
+                    }
+                    // A failed replay only costs the cache; stop trying.
+                    Err(err) => {
+                        tracing::info!(error = %err, "cache keep-warm replay failed; stopping");
+                        return;
+                    }
+                }
+            }
+        });
+        Self {
+            task,
+            spent,
+            model: request.model.clone(),
+        }
+    }
+
+    /// Stop replaying and hand back what each finished replay used.
+    fn stop(self) -> (String, Vec<Usage>) {
+        self.task.abort();
+        let spent = self
+            .spent
+            .lock()
+            .map(|mut s| std::mem::take(&mut *s))
+            .unwrap_or_default();
+        (self.model.clone(), spent)
+    }
+}
+
+impl Drop for KeepWarm {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl RunLoopState {
@@ -624,6 +700,7 @@ impl RunLoopState {
             review_feedback_rounds: 0,
             stop_label: "end_turn",
             current_plan: None,
+            warm_request: None,
         }
     }
 }
@@ -994,7 +1071,9 @@ impl Engine {
             }
 
             // Dispatch the tool calls (gate arming, hook pipeline, result
-            // bookkeeping — see [`Self::dispatch_turn_tools`]).
+            // bookkeeping — see [`Self::dispatch_turn_tools`]). A long
+            // hand-off keeps this turn's prompt cache warm meanwhile.
+            let warm = self.start_keep_warm(&state);
             self.dispatch_turn_tools(
                 session_id,
                 &turn.response.tool_calls,
@@ -1003,6 +1082,9 @@ impl Engine {
                 &mut state,
             )
             .await?;
+            if let Some(warm) = warm {
+                self.charge_keep_warm(session_id, warm, &mut state).await?;
+            }
             self.run_turn_end_hook(
                 session_id,
                 state.turns,
@@ -1260,6 +1342,7 @@ impl Engine {
                 effort: self.config.effort,
                 reasoning_summary: self.config.reasoning_summary,
             });
+            state.warm_request = Some((Arc::clone(&provider), Arc::clone(&request)));
             tracing::info!(
                 turn = state.turns + 1,
                 provider = provider.id(),
@@ -1388,6 +1471,41 @@ impl Engine {
     /// (concurrently when all read-only), and bookkeep each result —
     /// delegated spend, `ToolResult` events, transcript tool messages,
     /// memory hits, verify evidence.
+    /// Start the cache keep-warm for the tools about to run, when it is on
+    /// and the turn's provider keeps a prompt cache.
+    fn start_keep_warm(&self, state: &RunLoopState) -> Option<KeepWarm> {
+        let every = self.config.keep_warm.filter(|d| !d.is_zero())?;
+        let (provider, request) = state.warm_request.as_ref()?;
+        (provider.id() == KEEP_WARM_PROVIDER)
+            .then(|| KeepWarm::start(Arc::clone(provider), request, every))
+    }
+
+    /// Stop the keep-warm and charge its replays to the run, at the
+    /// replayed model's price, like any other turn of that model.
+    async fn charge_keep_warm(
+        &self,
+        session_id: SessionId,
+        warm: KeepWarm,
+        state: &mut RunLoopState,
+    ) -> Result<()> {
+        let (model, spent) = warm.stop();
+        for usage in spent {
+            state.governor.feed_turn(usage);
+            add_usage(&mut state.total, &usage);
+            state.spend_usd += self.turn_cost_usd(&model, &usage);
+            self.store
+                .append(
+                    session_id,
+                    &SessionEvent::Usage {
+                        model: model.clone(),
+                        usage,
+                    },
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn dispatch_turn_tools(
         &self,
         session_id: SessionId,
@@ -4635,6 +4753,123 @@ mod tests {
             )),
             "the log names the child's model"
         );
+    }
+
+    /// A tool that takes a while, like a partner working on a hand-off.
+    struct SlowTool;
+    #[async_trait]
+    impl Tool for SlowTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "slow".into(),
+                description: "test slow tool".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        async fn execute(&self, _args: serde_json::Value, _ctx: &ToolCtx) -> Result<ToolOutcome> {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            Ok(ToolOutcome::ok("slow done"))
+        }
+    }
+
+    /// Answers like Anthropic: a tool call, then an answer; a one-token
+    /// request is a keep-warm replay and reads the cache.
+    struct CachingProvider {
+        id: &'static str,
+        calls: std::sync::Mutex<Vec<u32>>,
+    }
+    #[async_trait]
+    impl ModelProvider for CachingProvider {
+        fn id(&self) -> &str {
+            self.id
+        }
+        async fn turn(&self, req: Arc<TurnRequest>) -> Result<TurnResponse> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(req.max_tokens);
+            let main_turns = calls.iter().filter(|m| **m > 1).count();
+            if req.max_tokens == 1 {
+                return Ok(TurnResponse {
+                    text: String::new(),
+                    tool_calls: Vec::new(),
+                    usage: Usage {
+                        input_tokens: 1_000,
+                        output_tokens: 1,
+                        cached_input_tokens: 1_000,
+                    },
+                    stop_reason: StopReason::MaxTokens,
+                    provider_blocks: Vec::new(),
+                });
+            }
+            Ok(if main_turns == 1 {
+                call("slow")
+            } else {
+                TurnResponse {
+                    text: "all done".into(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    stop_reason: StopReason::EndTurn,
+                    provider_blocks: Vec::new(),
+                }
+            })
+        }
+    }
+
+    async fn run_with_keep_warm(id: &'static str) -> (Vec<u32>, Vec<SessionEvent>) {
+        use crate::SessionStore;
+        use std::collections::HashMap;
+        let store = Arc::new(crate::testing::InMemoryStore::default());
+        let provider = Arc::new(CachingProvider {
+            id,
+            calls: Default::default(),
+        });
+        let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
+        providers.insert(id.into(), provider.clone());
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(SlowTool));
+        let engine = Engine {
+            selector: Arc::new(crate::testing::StaticSelector::new("lead", id)),
+            providers,
+            tools: Arc::new(tools),
+            store: store.clone(),
+            config: EngineConfig {
+                keep_warm: Some(std::time::Duration::from_millis(40)),
+                approvals: crate::ApprovalPolicy {
+                    mode: ApprovalMode::ApproveAll,
+                    ..crate::ApprovalPolicy::default()
+                },
+                ..EngineConfig::default()
+            },
+        };
+        let summary = engine.run_task("lead hands off").await.unwrap();
+        assert_eq!(summary.answer, "all done");
+        let calls = provider.calls.lock().unwrap().clone();
+        (calls, store.load(summary.session_id).await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn keep_warm_replays_the_lead_request_while_a_tool_runs() {
+        let (calls, events) = run_with_keep_warm("anthropic").await;
+        let replays = calls.iter().filter(|m| **m == 1).count();
+        assert!(replays >= 1, "replays every 40ms for 150ms: {calls:?}");
+        assert_eq!(
+            calls.last(),
+            Some(&MAX_OUTPUT_TOKENS),
+            "no replay after the tool"
+        );
+        let charged = events
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::Usage { model, usage } if model == "lead" && usage.cached_input_tokens == 1_000))
+            .count();
+        assert_eq!(
+            charged, replays,
+            "every replay is charged to the lead model"
+        );
+    }
+
+    #[tokio::test]
+    async fn keep_warm_skips_providers_without_a_prompt_cache() {
+        let (calls, _) = run_with_keep_warm("openai-compat").await;
+        assert!(calls.iter().all(|m| *m > 1), "{calls:?}");
     }
 
     #[tokio::test]
