@@ -3876,6 +3876,26 @@ mod tests {
         assert_eq!(shown.len(), 4, "the one-line result gives way to the diff: {shown:?}");
     }
 
+    #[test]
+    fn a_bash_call_that_changed_files_shows_a_diff_per_file_under_the_title() {
+        let event = modron_view::ToolEvent {
+            name: "bash".into(),
+            title: Some("sed -i s/a/c/ a.js".into()),
+            done: true,
+            exit: Some(0),
+            output: vec!["done".into()],
+            output_lines: 1,
+            changes: vec!["a.js".into(), "- let a;".into(), "+ let c;".into()],
+            ..modron_view::ToolEvent::default()
+        };
+        let lines = tool_blocks(&[], &[event], true);
+        let shown: Vec<(Style, &str)> = lines.iter().map(|l| (l.style, l.text.as_str())).collect();
+        assert_eq!(shown[1], (Style::Dim, "    a.js"));
+        assert_eq!(shown[2], (Style::Removed, "    - let a;"));
+        assert_eq!(shown[3], (Style::Added, "    + let c;"));
+        assert!(shown[4].1.contains("done"), "the output preview follows: {shown:?}");
+    }
+
     fn assistant_rows(text: &str) -> Vec<RenderedRow> {
         vec![RenderedRow {
             entry: TranscriptEntry::Assistant { text: text.into() },

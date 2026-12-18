@@ -260,6 +260,17 @@ impl ForcedSelector {
         Self::labeled(inner, model, provider, "pin")
     }
 
+    /// A pin with its own label, which leads the reason and is what the
+    /// user reads (`pinned by --model`, `set in config`, `pair lead`).
+    pub fn pin_labeled(
+        inner: Arc<dyn ModelSelector>,
+        model: impl Into<String>,
+        provider: impl Into<String>,
+        label: &'static str,
+    ) -> Self {
+        Self::labeled(inner, model, provider, label)
+    }
+
     /// A configured [`crate::ModelRoles`] model forced onto a child. Does
     /// not pin: the reason string says `role`.
     pub fn role(
