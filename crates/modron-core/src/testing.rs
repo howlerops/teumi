@@ -372,6 +372,7 @@ mod tests {
             max_tokens: 100,
             effort: None,
             reasoning_summary: false,
+            uncached_tail: 0,
         };
 
         assert_eq!(
@@ -413,6 +414,7 @@ mod tests {
                 max_tokens: 1,
                 effort: None,
                 reasoning_summary: false,
+                uncached_tail: 0,
             }))
             .await
             .unwrap();

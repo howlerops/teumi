@@ -940,7 +940,8 @@ pub fn build_body(req: &TurnRequest) -> Value {
 ///   marking the end of the cacheable tools+system prefix.
 /// - the last content block of the last message also carries
 ///   `cache_control` — breakpoint #3, so each turn reads the conversation
-///   so far from cache.
+///   so far from cache. Request-only trailing messages
+///   ([`TurnRequest::uncached_tail`]) stay after it.
 pub fn build_body_with_prefix(req: &TurnRequest, system_prefix: &str) -> Value {
     let mut body = build_body_inner(req);
     if system_prefix.is_empty() {
@@ -978,7 +979,16 @@ fn build_body_inner(req: &TurnRequest) -> Value {
     // thinking content (conservative; the blocks stay in the log).
     let thinking_on = req.reasoning_summary && summarized_thinking_supported(&req.model);
 
-    for message in &req.messages {
+    // The last message the next turn repeats: request-only trailing
+    // messages (the plan message) stay out of the cached prefix.
+    let cached_last = req
+        .messages
+        .len()
+        .checked_sub(req.uncached_tail.min(req.messages.len()) + 1);
+    // Wire position (message, block) of `cached_last`'s last block.
+    let mut breakpoint: Option<(usize, usize)> = None;
+
+    for (index, message) in req.messages.iter().enumerate() {
         let (role, blocks): (&'static str, Vec<Value>) = match message.role {
             Role::User => {
                 // Multimodal (Phase 7): attachments become content blocks
@@ -1059,18 +1069,26 @@ fn build_body_inner(req: &TurnRequest) -> Value {
             messages.push(json!({ "role": role, "content": blocks }));
             last_role = Some(role);
         }
+        if Some(index) == cached_last {
+            let wire = messages.len() - 1;
+            let count = messages[wire]["content"].as_array().map_or(0, Vec::len);
+            breakpoint = count.checked_sub(1).map(|block| (wire, block));
+        }
     }
 
     // Prompt cache breakpoint #3: the last content block of the last
-    // message, so the next turn (and a keep-warm replay) reads the whole
-    // conversation so far from cache instead of paying for it again.
-    // Thinking blocks cannot carry cache_control.
-    if let Some(block) = messages
-        .last_mut()
-        .and_then(|m| m.get_mut("content"))
-        .and_then(Value::as_array_mut)
-        .and_then(|blocks| blocks.last_mut())
-    {
+    // message the next turn repeats, so the next turn (and a keep-warm
+    // replay) reads the whole conversation so far from cache instead of
+    // paying for it again. A request-only plan message after it would
+    // change every turn: a breakpoint on it would be written and never
+    // read. Thinking blocks cannot carry cache_control.
+    if let Some(block) = breakpoint.and_then(|(wire, block)| {
+        messages
+            .get_mut(wire)
+            .and_then(|m| m.get_mut("content"))
+            .and_then(Value::as_array_mut)
+            .and_then(|blocks| blocks.get_mut(block))
+    }) {
         let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
         if kind != "thinking" && kind != "redacted_thinking" {
             block["cache_control"] = json!({ "type": "ephemeral" });
@@ -1588,6 +1606,7 @@ mod tests {
             max_tokens: 8192,
             effort: None,
             reasoning_summary: false,
+            uncached_tail: 0,
         }
     }
 
@@ -1607,6 +1626,7 @@ mod tests {
             max_tokens: 128,
             effort: None,
             reasoning_summary: false,
+            uncached_tail: 0,
         };
         let body = build_body(&req);
         let content = &body["messages"][0]["content"];
@@ -1634,6 +1654,7 @@ mod tests {
             max_tokens: 128,
             effort: None,
             reasoning_summary: false,
+            uncached_tail: 0,
         };
         let body = build_body(&req);
         let content = &body["messages"][0]["content"];
@@ -1894,6 +1915,7 @@ mod tests {
             max_tokens: 16,
             effort: None,
             reasoning_summary: false,
+            uncached_tail: 0,
         };
         let body = build_body(&req);
         assert!(body.get("tools").is_none());
@@ -1943,6 +1965,7 @@ mod tests {
             max_tokens: 16,
             effort: None,
             reasoning_summary: false,
+            uncached_tail: 0,
         };
         let body = build_body(&req);
         assert!(body.get("system").is_none());

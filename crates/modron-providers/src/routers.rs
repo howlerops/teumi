@@ -43,6 +43,7 @@ impl AsyncRouter for LlmJudgeRouter {
             // Router judge stays on the provider default (H7a).
             effort: None,
             reasoning_summary: false,
+            uncached_tail: 0,
         };
         let response = match self.provider.turn(std::sync::Arc::new(request)).await {
             Ok(response) => response,

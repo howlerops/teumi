@@ -1166,12 +1166,17 @@ impl Engine {
     /// there is a plan or the run is in Plan phase, the transient tail
     /// message. The tail lives only in the request; the transcript and the
     /// persisted log never see it.
-    fn turn_messages(&self, state: &RunLoopState) -> Vec<Message> {
+    ///
+    /// Returns the messages and how many of them at the end are
+    /// request-only ([`TurnRequest::uncached_tail`]).
+    fn turn_messages(&self, state: &RunLoopState) -> (Vec<Message>, usize) {
         let mut messages = state.transcript.clone();
+        let mut transient = 0;
         if let Some(tail) = plan_tail_message(self.config.phase, state.current_plan.as_deref()) {
             messages.push(tail);
+            transient = 1;
         }
-        messages
+        (messages, transient)
     }
 
     /// True when a steer message is queued for the active run.
@@ -1368,14 +1373,16 @@ impl Engine {
 
             // Shared by Arc: retries/escalation re-send it without
             // re-cloning the transcript.
+            let (messages, uncached_tail) = self.turn_messages(state);
             let request = std::sync::Arc::new(TurnRequest {
                 model: model.clone(),
                 system: system.to_string(),
-                messages: self.turn_messages(state),
+                messages,
                 tools: tool_specs.to_vec(),
                 max_tokens: MAX_OUTPUT_TOKENS,
                 effort: self.config.effort,
                 reasoning_summary: self.config.reasoning_summary,
+                uncached_tail,
             });
             state.warm_request = Some((Arc::clone(&provider), Arc::clone(&request)));
             tracing::info!(
@@ -2885,6 +2892,7 @@ impl Engine {
             max_tokens: MAX_OUTPUT_TOKENS,
             effort: None,
             reasoning_summary: false,
+            uncached_tail: 0,
         });
         match provider.turn(request).await {
             Ok(response) => Some((response.text, response.usage, model)),
@@ -2975,6 +2983,7 @@ impl Engine {
             // check must not inherit the main run's thinking budget.
             effort: None,
             reasoning_summary: false,
+            uncached_tail: 0,
         });
         tracing::info!(provider = provider.id(), model = %model, "review turn: independent reviewer");
         let turn_started = std::time::Instant::now();
@@ -3167,16 +3176,18 @@ impl Engine {
             .await?;
         state.transcript.push(handoff);
 
+        let (messages, uncached_tail) = self.turn_messages(state);
         let request = std::sync::Arc::new(TurnRequest {
             model: model.clone(),
             system: format!("{system}{ESCALATION_SYSTEM_ADDENDUM}"),
-            messages: self.turn_messages(state),
+            messages,
             // No tools: see the doc comment — a tool call the harness
             // cannot service must not be provoked.
             tools: Vec::new(),
             max_tokens: MAX_OUTPUT_TOKENS,
             effort: self.config.effort,
             reasoning_summary: self.config.reasoning_summary,
+            uncached_tail,
         });
         tracing::info!(
             provider = provider.id(),
@@ -3396,6 +3407,7 @@ impl Engine {
             // Summarizer stays on the provider default (H7a).
             effort: None,
             reasoning_summary: false,
+            uncached_tail: 0,
         });
         tracing::info!(
             provider = provider.id(),
@@ -6252,6 +6264,9 @@ mod tests {
         let second = &requests[1].messages;
         assert_eq!(second.len(), 4, "task, plan call, plan result, tail");
         assert_eq!(second.last().unwrap().content, PLAN_TAIL);
+        // Both requests say the tail is request-only, so a prompt cache
+        // breakpoint stays before it.
+        assert!(requests.iter().all(|r| r.uncached_tail == 1));
 
         // The tail is never persisted: no event carries it.
         let session = engine.store.list().await.unwrap()[0].id;

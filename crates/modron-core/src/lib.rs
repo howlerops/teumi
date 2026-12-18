@@ -275,6 +275,12 @@ pub struct TurnRequest {
     /// `false` keeps the request bytes identical to a build without it.
     /// Display visibility only: it does not change billing or behaviour.
     pub reasoning_summary: bool,
+    /// How many trailing `messages` exist only in this request (the
+    /// per-turn plan message): the next turn will not repeat them. A
+    /// provider with a prompt cache puts its conversation breakpoint just
+    /// before them, so the next turn can read the conversation from cache.
+    /// `0` = every message is part of the conversation.
+    pub uncached_tail: usize,
 }
 
 #[derive(Clone, Debug)]

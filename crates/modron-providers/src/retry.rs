@@ -466,6 +466,7 @@ mod tests {
                     max_tokens: 16,
                     effort: None,
                     reasoning_summary: false,
+                    uncached_tail: 0,
                 }),
                 tx,
             )
@@ -544,6 +545,7 @@ mod tests {
                     max_tokens: 16,
                     effort: None,
                     reasoning_summary: false,
+                    uncached_tail: 0,
                 }),
                 tx,
             )
@@ -609,6 +611,7 @@ mod tests {
             max_tokens: 16,
             effort: None,
             reasoning_summary: false,
+            uncached_tail: 0,
         })
     }
 
@@ -971,6 +974,7 @@ mod tests {
                 max_tokens: 16,
                 effort: None,
                 reasoning_summary: false,
+                uncached_tail: 0,
             }))
             .await
             .unwrap();
