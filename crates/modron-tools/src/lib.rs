@@ -19,6 +19,7 @@
 //!   metadata calls is accepted for MVP.
 
 mod bash;
+mod change_diff;
 mod common;
 pub mod compress;
 mod delegate;
