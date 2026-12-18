@@ -499,6 +499,16 @@ pub fn bindings() -> Vec<Binding> {
             expect: || Routed::Nav(NavStep::AskSettingRemove(0)),
         },
         Binding {
+            label: "u (credentials)",
+            what: "reuses a sign-in another tool on this machine holds (Claude Code, Codex CLI) for the selected provider",
+            key: Key::Char('u'),
+            chord: false,
+            alt: false,
+            facts: || with(|f| f.screen = Screen::Auth),
+            draft: "",
+            expect: || Routed::Nav(NavStep::ReuseRow(0)),
+        },
+        Binding {
             label: "d (credentials)",
             what: "removes a signed-in provider's saved credentials (y confirms, n cancels); a row not signed in has no remove",
             key: Key::Char('d'),

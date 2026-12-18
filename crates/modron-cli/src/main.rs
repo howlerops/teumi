@@ -704,18 +704,9 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         if matches!(cli.command, Some(Command::Tui)) || std::io::stdout().is_terminal() {
             // No credential yet is not a reason to stop short of the app: the
             // server it starts runs without a provider and the app opens its
-            // first-run setup (provider, then default model). Only a sign-in
-            // another tool already holds is offered first, by the existing
-            // detection (reuse, or `s` for the manual list); the line-mode
-            // wizard no longer sits in front of the app otherwise.
-            let reuse_offer = cli.command.is_none()
-                && cli.provider.is_none()
-                && cli.connect.is_none()
-                && !onboarding::has_any_key()
-                && !modron_core::auth::discovery::find_existing_signins().is_empty();
-            if reuse_offer {
-                onboarding::run_onboarding()?;
-            }
+            // first-run setup (provider, then default model). A sign-in
+            // another tool already holds is offered there too (`u` on its
+            // row), so no line-mode wizard sits in front of the app.
             exec_app(&cli);
         }
         // Bare `modron` with piped stdout: help, as before.
@@ -1865,6 +1856,8 @@ fn serve_provider_setup(engine: &Engine) -> Option<modron_server::ProviderSetupW
         modron_server::ProviderSetupWire {
             reason: modron_core::auth::no_provider_reason(&provider),
             provider,
+            // The setup screen offers these before a new sign-in.
+            reusable: modron_server::dispatch::reusable_signins(),
         }
     })
 }

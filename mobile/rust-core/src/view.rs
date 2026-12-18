@@ -589,6 +589,39 @@ pub fn setup_step_line(step: u8, provider: Option<&str>) -> String {
     };
     format!("set up modron - step {step} of {SETUP_STEPS}: {what}")
 }
+/// The terminal's key on a credentials row whose provider has a sign-in
+/// another tool holds (`ProviderSetupWire::reusable`): reuse it.
+pub const AUTH_REUSE_KEY: &str = "u";
+
+/// The reuse action on such a row: `u reuse the Claude Code sign-in` (the
+/// terminal's hint), and the web's button.
+pub fn auth_reuse_hint(source: &str) -> String {
+    format!("{AUTH_REUSE_KEY} reuse the {source} sign-in")
+}
+pub const AUTH_ROW_REUSE_LABEL: &str = "reuse sign-in";
+
+/// The setup line naming the sign-ins other tools hold, one per provider:
+/// `found your Claude Code sign-in (anthropic) - u on its row reuses it`.
+/// `None` when there are none.
+pub fn setup_reuse_line(reusable: &[modron_protocol::ReusableSigninWire]) -> Option<String> {
+    if reusable.is_empty() {
+        return None;
+    }
+    let found = reusable
+        .iter()
+        .map(|r| format!("your {} sign-in ({})", r.source, r.provider))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let rows = if reusable.len() == 1 {
+        "its row"
+    } else {
+        "a row"
+    };
+    Some(format!(
+        "found {found} - {AUTH_REUSE_KEY} on {rows} reuses it"
+    ))
+}
+
 /// Row hints: an OAuth-capable provider signs in through the browser on the
 /// server; a key-only provider takes a pasted key (old TUI AuthMethod labels).
 pub const AUTH_SIGN_IN_HINT: &str = "sign in (browser)";
@@ -1498,6 +1531,18 @@ pub fn todo_rows(history: &[RenderedRow], running: bool) -> Vec<String> {
 /// does not know is shown as written.
 pub fn plain_route_reason(reason: &str) -> String {
     let mut rest = reason.trim();
+    // A forced model (`--provider` with `--model`, pair mode's lead, an
+    // agent's own model, a role) still carries the router's verdict after
+    // the dash, but the router did not choose it: say who did.
+    for (label, plain) in [
+        ("pin: forced model ", "pinned"),
+        ("persona: forced model ", "set by the agent"),
+        ("role: forced model ", "set for this role"),
+    ] {
+        if rest.starts_with(label) {
+            return plain.to_string();
+        }
+    }
     // Wrappers that only say which router decided: the inner reason is the
     // one worth reading.
     loop {
@@ -3734,6 +3779,14 @@ mod tests {
             ("config override: action=Plan \u{2192} m", "set in config"),
             ("budget pressure: $0.20 remaining of the cap \u{2192} cheap tier", "budget nearly spent"),
             ("default", "default"),
+            (
+                "pin: forced model m \u{2014} heuristic: action=Chat, short task (12 chars) \u{2192} cheap tier",
+                "pinned",
+            ),
+            (
+                "persona: forced model m \u{2014} heuristic: action=Edit \u{2192} strong tier",
+                "set by the agent",
+            ),
         ];
         for (reason, plain) in cases {
             assert_eq!(line(reason), format!("model: m ({plain})"), "{reason}");
@@ -4522,6 +4575,29 @@ mod auth_copy_tests {
             "enter replace the API key \u{00b7} d sign out"
         );
         assert_eq!(AUTH_KEY_KEY, "k");
+        let claude = modron_protocol::ReusableSigninWire {
+            provider: "anthropic".into(),
+            source: "Claude Code".into(),
+        };
+        let codex = modron_protocol::ReusableSigninWire {
+            provider: "chatgpt".into(),
+            source: "Codex CLI".into(),
+        };
+        assert_eq!(setup_reuse_line(&[]), None);
+        assert_eq!(
+            setup_reuse_line(std::slice::from_ref(&claude)).as_deref(),
+            Some("found your Claude Code sign-in (anthropic) - u on its row reuses it")
+        );
+        assert_eq!(
+            setup_reuse_line(&[claude, codex]).as_deref(),
+            Some(
+                "found your Claude Code sign-in (anthropic) and your Codex CLI sign-in (chatgpt) - u on a row reuses it"
+            )
+        );
+        assert_eq!(
+            auth_reuse_hint("Claude Code"),
+            "u reuse the Claude Code sign-in"
+        );
     }
 
     #[test]

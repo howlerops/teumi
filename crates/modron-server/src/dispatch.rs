@@ -358,6 +358,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::AuthStart { .. }
         | Payload::AuthSetKey { .. }
         | Payload::AuthRemove { .. }
+        | Payload::AuthReuse { .. }
         | Payload::PersistRouter { .. }
         | Payload::PersistDefaultModel { .. } => Err(SERVER_WIDE),
         Payload::Welcome { .. }
@@ -770,6 +771,12 @@ async fn dispatch_frame(
             provider,
         } => {
             handle_auth_remove(state, ctx, request_id, session_id, provider);
+        }
+        Payload::AuthReuse {
+            session_id,
+            provider,
+        } => {
+            handle_auth_reuse(state, ctx, request_id, session_id, provider);
         }
         Payload::RouterDefaultsReq {} => {
             handle_router_defaults_req(state, ctx, request_id).await;
@@ -1922,6 +1929,96 @@ async fn handle_auth_set_key(
     }
 }
 
+/// AuthReuse (local connections only, like auth_set_key): copy a sign-in
+/// another tool on this machine holds (Claude Code, Codex CLI) into
+/// Modron's own store, reload the providers, then answer with a correlated
+/// `note` and a fresh `auth_providers` frame. The other tool keeps its copy.
+fn handle_auth_reuse(
+    state: &Arc<ServerState>,
+    ctx: &mut ConnCtx,
+    request_id: Option<u64>,
+    _session_id: SessionId,
+    provider: String,
+) {
+    let found = modron_core::auth::discovery::find_existing_signins()
+        .into_iter()
+        .find(|signin| signin.provider_id == provider);
+    let Some(signin) = found else {
+        send(
+            ctx,
+            error_kind(
+                request_id,
+                format!(
+                    "{}: no sign-in from another tool was found on this machine",
+                    provider_display_name(&provider)
+                ),
+                modron_protocol::ErrorKind::NotFound,
+            ),
+        );
+        return;
+    };
+    if let Err(e) = modron_core::auth::discovery::import_signin(&signin) {
+        send(
+            ctx,
+            error(
+                request_id,
+                format!("cannot reuse the sign-in from {}: {e}", signin.source),
+            ),
+        );
+        return;
+    }
+    reload_after_credential(&state.hub);
+    send(
+        ctx,
+        reply(
+            request_id,
+            None,
+            Payload::Note {
+                text: format!(
+                    "{}: reusing the sign-in from {} ({})",
+                    signin.provider_label(),
+                    reuse_source(&signin.source),
+                    signin.token_mask()
+                ),
+            },
+        ),
+    );
+    send(
+        ctx,
+        reply(
+            None,
+            None,
+            Payload::AuthProviders {
+                rows: auth_provider_rows(),
+                setup: state.hub.provider_setup(),
+            },
+        ),
+    );
+}
+
+/// The tool's name from a detected sign-in's source (`Claude Code
+/// (~/.claude/.credentials.json)` reads `Claude Code`).
+pub fn reuse_source(source: &str) -> String {
+    source
+        .split(" (")
+        .next()
+        .unwrap_or(source)
+        .trim()
+        .to_string()
+}
+
+/// The sign-ins other tools on this machine hold that the setup screen can
+/// offer to reuse (see `ProviderSetupWire::reusable`).
+pub fn reusable_signins() -> Vec<modron_protocol::ReusableSigninWire> {
+    modron_core::auth::discovery::find_existing_signins()
+        .into_iter()
+        .map(|signin| modron_protocol::ReusableSigninWire {
+            provider: signin.provider_id.to_string(),
+            source: reuse_source(&signin.source),
+        })
+        .collect()
+}
+
 /// AuthRemove (local connections only, like auth_set_key): delete what
 /// Modron stored for a provider (the env-file key line and Modron's own
 /// OAuth tokens), then answer with a correlated `note` and a fresh
@@ -2406,6 +2503,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Personas { .. } => "personas",
         Payload::AuthSetKey { .. } => "auth_set_key",
         Payload::AuthRemove { .. } => "auth_remove",
+        Payload::AuthReuse { .. } => "auth_reuse",
         Payload::AuthProviders { .. } | Payload::AuthProvidersReq {} => "auth_providers",
         Payload::PersistRouter { .. } => "persist_router",
         Payload::PersistDefaultModel { .. } => "persist_default_model",
@@ -3100,6 +3198,14 @@ mod tests {
                 [false, false, false, false],
             ),
             (
+                "auth_reuse",
+                Payload::AuthReuse {
+                    session_id: own,
+                    provider: "p".into(),
+                },
+                [false, false, false, false],
+            ),
+            (
                 "persist_router",
                 Payload::PersistRouter {
                     cheap: "a".into(),
@@ -3172,6 +3278,7 @@ mod tests {
         "auth_start",
         "auth_set_key",
         "auth_remove",
+        "auth_reuse",
         "persist_router",
         "ping",
         "router_defaults_req",
@@ -3419,6 +3526,7 @@ mod tests {
             .set_provider_setup(Some(modron_protocol::ProviderSetupWire {
                 provider: "anthropic".into(),
                 reason: reason.clone(),
+                reusable: Vec::new(),
             }));
         let (mut ctx, mut rx) = authed_ctx();
         handle_frame(
@@ -3481,6 +3589,115 @@ mod tests {
     }
 
     /// providers get a NotFound error.
+    /// AuthReuse copies a sign-in another tool holds (here a Codex CLI file
+    /// in a fake home) into Modron's own store; the note names the tool and
+    /// never the token. A provider with nothing to reuse is refused.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // serialises env mutation; single-threaded runtime
+    async fn auth_reuse_imports_another_tool_s_sign_in() {
+        let _guard = CREDENTIAL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (state, _dir) = test_state();
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let codex = home.path().join(".codex");
+        std::fs::create_dir_all(&codex).unwrap();
+        let token = "tok_reuse_fixture_0123456789";
+        std::fs::write(
+            codex.join("auth.json"),
+            format!(
+                r#"{{"tokens":{{"access_token":"{token}","refresh_token":"r_fixture","account_id":"acct_fixture"}}}}"#
+            ),
+        )
+        .unwrap();
+        let saved_home = std::env::var_os("HOME");
+        let saved_config = std::env::var_os("MODRON_CONFIG");
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("MODRON_CONFIG", &config);
+
+        let reusable = reusable_signins();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut local = ConnCtx::new(tx);
+        local.authed = true;
+        handle_frame(
+            &state,
+            &mut local,
+            true,
+            Frame::request(
+                1,
+                Payload::AuthReuse {
+                    session_id: SessionId::new_v4(),
+                    provider: "chatgpt".into(),
+                },
+            ),
+        )
+        .await;
+        let note = next_outbound(&mut rx).await;
+        handle_frame(
+            &state,
+            &mut local,
+            true,
+            Frame::request(
+                2,
+                Payload::AuthReuse {
+                    session_id: SessionId::new_v4(),
+                    provider: "groq".into(),
+                },
+            ),
+        )
+        .await;
+        let _rows = next_outbound(&mut rx).await;
+        let refused = next_outbound(&mut rx).await;
+        let stored = home
+            .path()
+            .join(".modron")
+            .join("auth")
+            .join("openai.json")
+            .exists();
+
+        match saved_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match saved_config {
+            Some(v) => std::env::set_var("MODRON_CONFIG", v),
+            None => std::env::remove_var("MODRON_CONFIG"),
+        }
+
+        // (A Mac's keychain may add a Claude Code entry; the Codex file is
+        // what this test placed.)
+        assert!(
+            reusable.contains(&modron_protocol::ReusableSigninWire {
+                provider: "chatgpt".into(),
+                source: "Codex CLI".into(),
+            }),
+            "{reusable:?}"
+        );
+        match note {
+            Outbound::Reply(frame) => match frame.payload {
+                Payload::Note { text } => {
+                    assert!(
+                        text.contains("reusing the sign-in from Codex CLI"),
+                        "{text}"
+                    );
+                    assert!(!text.contains(token), "the token leaked: {text}");
+                }
+                other => panic!("expected a note, got {other:?}"),
+            },
+            other => panic!("expected a reply, got {other:?}"),
+        }
+        assert!(stored, "the sign-in is in Modron's own store");
+        match refused {
+            Outbound::Reply(frame) => match frame.payload {
+                Payload::Error { kind, .. } => {
+                    assert_eq!(kind, Some(modron_protocol::ErrorKind::NotFound))
+                }
+                other => panic!("expected an error, got {other:?}"),
+            },
+            other => panic!("expected a reply, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // serialises env mutation; single-threaded runtime
     async fn auth_remove_local_updates_the_rows() {

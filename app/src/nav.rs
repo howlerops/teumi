@@ -7,6 +7,7 @@
 //! table.
 
 use modron_mobile_core::client::TASK_STATUS_REFRESH_BATCH;
+use modron_mobile_core::view::setup_reuse_line;
 use modron_mobile_core::view::{
     auth_is_signed_in, auth_row_line, auth_state, delete_confirm_text, kill_confirm_text,
     remove_confirm_text, sandbox_label, setup_step_line, AgentRowView, AuthState,
@@ -140,6 +141,10 @@ pub enum NavStep {
     /// The sign-in button on an OAuth-capable row (web): select it and start
     /// the browser sign-in. A key-only row ignores it.
     SignInRow(usize),
+    /// `u` on a credentials row (terminal), or its reuse button (web): select
+    /// it and reuse the sign-in another tool holds for that provider. A row
+    /// with nothing to reuse ignores it.
+    ReuseRow(usize),
     /// Esc during the key entry: close it, the typed text is dropped.
     AuthCancelKey,
     /// The key entry was submitted: close it (the view has sent the key).
@@ -422,6 +427,9 @@ pub struct AuthRow {
     pub label: String,
     pub status: String,
     pub oauth_capable: bool,
+    /// The tool holding a sign-in Modron can reuse for this provider (the
+    /// server's setup mark lists it), e.g. `Claude Code`.
+    pub reuse: Option<String>,
 }
 
 impl AuthRow {
@@ -486,6 +494,12 @@ pub fn auth_rows(s: &ViewModelSnapshot) -> Vec<AuthRow> {
             label: p.label.clone(),
             status: p.status.clone(),
             oauth_capable: p.oauth_capable,
+            reuse: s
+                .provider_setup
+                .iter()
+                .flat_map(|setup| &setup.reusable)
+                .find(|r| r.provider == p.id)
+                .map(|r| r.source.clone()),
         })
         .collect()
 }
@@ -643,8 +657,9 @@ struct Pending {
     actions: Vec<UiAction>,
 }
 
-/// The most setup heading lines a screen shows (step, reason, keys).
-pub const SETUP_SLOTS: usize = 3;
+/// The most setup heading lines a screen shows (step, reason, reusable
+/// sign-ins, keys).
+pub const SETUP_SLOTS: usize = 4;
 
 /// Which of the two first-run setup steps is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -664,6 +679,8 @@ pub struct Setup {
     pub reason: Option<String>,
     /// The provider that became usable (step 2 lists its models).
     pub provider: Option<String>,
+    /// Sign-ins other tools hold that step 1 offers to reuse.
+    pub reusable: Vec<modron_protocol::ReusableSigninWire>,
 }
 
 /// The navigation state the host owns.
@@ -1024,6 +1041,7 @@ impl Nav {
             (SetupStep::Provider, Screen::Auth) => {
                 let mut lines = vec![setup_step_line(1, None)];
                 lines.extend(setup.reason.clone());
+                lines.extend(setup_reuse_line(&setup.reusable));
                 lines.push(SETUP_PROVIDER_HINT.to_string());
                 lines
             }
@@ -1290,6 +1308,11 @@ impl Nav {
                 step: SetupStep::Provider,
                 reason: snapshot.provider_setup.as_ref().map(|s| s.reason.clone()),
                 provider: snapshot.provider_setup.as_ref().map(|s| s.provider.clone()),
+                reusable: snapshot
+                    .provider_setup
+                    .as_ref()
+                    .map(|s| s.reusable.clone())
+                    .unwrap_or_default(),
             });
             self.apply(NavStep::Open(Screen::Auth))
         } else {
@@ -1695,6 +1718,12 @@ impl Nav {
                 self.selected = index.min(self.auth.len().saturating_sub(1));
                 if let Some(row) = self.auth.get(self.selected).filter(|r| r.oauth_capable) {
                     return vec![UiAction::AuthStart(row.id.clone())];
+                }
+            }
+            NavStep::ReuseRow(index) if self.top() == Screen::Auth && self.auth_key.is_none() => {
+                self.selected = index.min(self.auth.len().saturating_sub(1));
+                if let Some(row) = self.auth.get(self.selected).filter(|r| r.reuse.is_some()) {
+                    return vec![UiAction::AuthReuse(row.id.clone())];
                 }
             }
             NavStep::AuthCancelKey | NavStep::AuthKeyDone => self.auth_key = None,
@@ -2612,6 +2641,7 @@ mod auth_tests {
         snap.provider_setup = Some(ProviderSetupWire {
             provider: "anthropic".into(),
             reason: "anthropic: no API key \u{2014} add one below".into(),
+            reusable: Vec::new(),
         });
         snap
     }
@@ -2640,6 +2670,30 @@ mod auth_tests {
         assert!(lines[2].contains("esc skips"), "{lines:?}");
         // The same snapshot again does not reopen or restart anything.
         assert!(nav.first_run(&snap).is_empty());
+    }
+
+    /// A sign-in Claude Code holds: step 1 names it under the reason, the
+    /// anthropic row carries it, and `u` on that row reuses it (another row
+    /// has nothing to reuse and ignores `u`).
+    #[test]
+    fn step_one_offers_a_sign_in_another_tool_holds() {
+        let mut nav = Nav::default();
+        let mut snap = no_provider();
+        if let Some(setup) = snap.provider_setup.as_mut() {
+            setup.reusable = vec![modron_protocol::ReusableSigninWire {
+                provider: "anthropic".into(),
+                source: "Claude Code".into(),
+            }];
+        }
+        nav.observe(&snap);
+        assert_eq!(nav.first_run(&snap), vec![UiAction::ListAuth]);
+        let lines = nav.view().setup_lines;
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines[2], "found your Claude Code sign-in (anthropic) - u on its row reuses it");
+        assert_eq!(nav.auth[0].reuse.as_deref(), Some("Claude Code"));
+        assert_eq!(nav.auth[1].reuse, None);
+        assert!(nav.apply(NavStep::ReuseRow(1)).is_empty(), "groq has nothing to reuse");
+        assert_eq!(nav.apply(NavStep::ReuseRow(0)), vec![UiAction::AuthReuse("anthropic".into())]);
     }
 
     /// A live no-provider server starts its sessions with no provider at
@@ -3537,12 +3591,14 @@ mod cloud_nav_tests {
                 label: "OpenAI".into(),
                 status: "not configured".into(),
                 oauth_capable: false,
+                reuse: None,
             },
             AuthRow {
                 id: "anthropic".into(),
                 label: "Anthropic".into(),
                 status: "subscription (oauth)".into(),
                 oauth_capable: true,
+                reuse: None,
             },
         ];
         let mut nav = Nav { auth: rows, ..Nav::default() };

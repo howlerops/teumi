@@ -564,6 +564,12 @@ pub enum Payload {
     /// and the note is shown. Running sessions keep the provider object they
     /// were built with; removal does not stop them.
     AuthRemove { session_id: Uuid, provider: String },
+    /// Reuse a sign-in another tool on the SERVER's machine already holds
+    /// (Claude Code, Codex CLI), as listed in
+    /// [`ProviderSetupWire::reusable`]: the server copies it into Modron's
+    /// own store and reloads its providers. Answered by a correlated `note`
+    /// and followed by a fresh `auth_providers` frame, like `auth_set_key`.
+    AuthReuse { session_id: Uuid, provider: String },
     /// The router's default-model picture: what is signed in, the
     /// derived recommendation, and the active fallback chains. The
     /// settings page prefills its defaults card from this.
@@ -898,6 +904,19 @@ pub struct ProviderSetupWire {
     /// One line for the setup screen, e.g. `anthropic: no API key - add one
     /// below`.
     pub reason: String,
+    /// Sign-ins another tool on the server's machine holds that Modron can
+    /// reuse (`auth_reuse`) instead of a new sign-in. Empty when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reusable: Vec<ReusableSigninWire>,
+}
+
+/// A sign-in another tool holds (see [`ProviderSetupWire::reusable`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReusableSigninWire {
+    /// The provider it signs in to, e.g. `anthropic`.
+    pub provider: String,
+    /// The tool that holds it, e.g. `Claude Code`.
+    pub source: String,
 }
 
 /// One provider row for the onboarding/settings surfaces.
@@ -1531,6 +1550,37 @@ mod tests {
         assert_eq!(ApprovalModeWire::Deny.label(), "deny");
         assert_eq!(ApprovalModeWire::Ask.label(), "ask");
         assert_eq!(ApprovalModeWire::ApproveAll.label(), "yolo");
+    }
+
+    /// `auth_reuse` uses its snake_case tag, and a setup mark with no
+    /// reusable sign-ins reads the same as an older server's.
+    #[test]
+    fn auth_reuse_and_the_reusable_list_roundtrip() {
+        let payload = Payload::AuthReuse {
+            session_id: Uuid::new_v4(),
+            provider: "anthropic".into(),
+        };
+        let tag = serde_json::to_value(&payload).unwrap();
+        assert_eq!(tag["type"], "auth_reuse");
+        let mut setup = ProviderSetupWire {
+            provider: "anthropic".into(),
+            reason: "no key".into(),
+            reusable: vec![ReusableSigninWire {
+                provider: "anthropic".into(),
+                source: "Claude Code".into(),
+            }],
+        };
+        let json = serde_json::to_string(&setup).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ProviderSetupWire>(&json).unwrap(),
+            setup
+        );
+        setup.reusable.clear();
+        let json = serde_json::to_string(&setup).unwrap();
+        assert!(!json.contains("reusable"), "{json}");
+        let older: ProviderSetupWire =
+            serde_json::from_str(r#"{"provider":"anthropic","reason":"no key"}"#).unwrap();
+        assert_eq!(older, setup);
     }
 
     /// `auth_remove` carries the session and provider id intact and uses the

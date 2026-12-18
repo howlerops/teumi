@@ -2882,6 +2882,7 @@ mod tests {
         modron_protocol::ProviderSetupWire {
             provider: "anthropic".into(),
             reason: "anthropic: no API key - add one below".into(),
+            reusable: Vec::new(),
         }
     }
 

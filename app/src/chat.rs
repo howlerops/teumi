@@ -248,6 +248,9 @@ pub enum UiAction {
     ListPersonas,
     /// Credentials: remove a signed-in provider's saved credentials (`auth_remove`).
     AuthRemove(String),
+    /// Credentials: reuse a sign-in another tool on the server's machine
+    /// holds for this provider (`auth_reuse`).
+    AuthReuse(String),
     /// Settings: remove an allow (`allow`) or deny entry by its tool name.
     RemoveToolRule {
         allow: bool,
@@ -1091,6 +1094,7 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
                 Key::Down => Routed::Nav(NavStep::Move(1)),
                 Key::Char('d') => Routed::Nav(NavStep::AskAuthRemove(facts.selected_index)),
                 Key::Char('k') => Routed::Nav(NavStep::KeyRow(facts.selected_index)),
+                Key::Char('u') => Routed::Nav(NavStep::ReuseRow(facts.selected_index)),
                 _ => Routed::Ignored,
             };
         }
@@ -4765,6 +4769,17 @@ mod auth_key_tests {
             route_key(Key::Escape, false, false, auth(true), ""),
             Routed::Nav(NavStep::AuthCancelKey)
         );
+    }
+
+    #[test]
+    fn u_reuses_another_tool_s_sign_in_and_is_typed_once_the_key_entry_is_open() {
+        let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let on_row = KeyFacts { selected_index: 0, ..auth(false) };
+        assert_eq!(
+            route_key(Key::Char('u'), false, false, on_row, ""),
+            Routed::Nav(NavStep::ReuseRow(0))
+        );
+        assert_eq!(route_key(Key::Char('u'), false, false, auth(true), ""), Routed::Composer);
     }
 
     #[test]

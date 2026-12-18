@@ -12,15 +12,16 @@
 use modron_mobile_core::view::{
     AGENT_ENDED_LABEL, AGENT_KILL_LABEL, AGENT_NONE_LABEL, AGENT_OPEN_LABEL, APPROVER_LABEL,
     AUTH_KEY_HINT, AUTH_KEY_PLACEHOLDER, AUTH_NO_PROVIDERS_LABEL, AUTH_ROW_KEY_LABEL,
-    AUTH_ROW_SIGN_IN_LABEL, AUTOMATIONS_EMPTY_LABEL, AUTOMATIONS_NO_MATCH_LABEL,
-    AUTOMATION_ADD_LABEL, CLOUD_ACCOUNTS_EMPTY_LABEL, CLOUD_ACCOUNTS_LABEL,
-    CLOUD_ACCOUNT_ADD_LABEL, CLOUD_ACCOUNT_PICK_LABEL, CLOUD_BRANCH_LABEL, CLOUD_NO_ACCOUNT_LABEL,
-    CLOUD_OPEN_LABEL, CLOUD_REPOS_EMPTY_LABEL, CLOUD_REPO_PICK_LABEL, CLOUD_RUNS_EMPTY_LABEL,
-    CLOUD_RUNS_LABEL, CLOUD_RUN_LABEL, CLOUD_START_LABEL, CLOUD_STOP_LABEL, CLOUD_TOKEN_HINT,
-    CLOUD_TOKEN_PLACEHOLDER, CLOUD_WAKE_LABEL, CONFIRM_NO_LABEL, CONFIRM_YES_LABEL, COPIED_LABEL,
-    COPY_LABEL, DELETE_LABEL, MODELS_EMPTY_LABEL, NO_INVITES_LABEL, PUSH_LABEL, REMOVE_LABEL,
-    REVOKE_LABEL, SAVE_DEFAULT_LABEL, SHARE_LABEL, TASKS_EMPTY_LABEL, TASKS_NO_MATCH_LABEL,
-    TASK_MERGE_LABEL, TASK_NEW_LABEL, VAULT_NOTE_LABEL, VIEWER_LABEL,
+    AUTH_ROW_REUSE_LABEL, AUTH_ROW_SIGN_IN_LABEL, AUTOMATIONS_EMPTY_LABEL,
+    AUTOMATIONS_NO_MATCH_LABEL, AUTOMATION_ADD_LABEL, CLOUD_ACCOUNTS_EMPTY_LABEL,
+    CLOUD_ACCOUNTS_LABEL, CLOUD_ACCOUNT_ADD_LABEL, CLOUD_ACCOUNT_PICK_LABEL, CLOUD_BRANCH_LABEL,
+    CLOUD_NO_ACCOUNT_LABEL, CLOUD_OPEN_LABEL, CLOUD_REPOS_EMPTY_LABEL, CLOUD_REPO_PICK_LABEL,
+    CLOUD_RUNS_EMPTY_LABEL, CLOUD_RUNS_LABEL, CLOUD_RUN_LABEL, CLOUD_START_LABEL, CLOUD_STOP_LABEL,
+    CLOUD_TOKEN_HINT, CLOUD_TOKEN_PLACEHOLDER, CLOUD_WAKE_LABEL, CONFIRM_NO_LABEL,
+    CONFIRM_YES_LABEL, COPIED_LABEL, COPY_LABEL, DELETE_LABEL, MODELS_EMPTY_LABEL,
+    NO_INVITES_LABEL, PUSH_LABEL, REMOVE_LABEL, REVOKE_LABEL, SAVE_DEFAULT_LABEL, SHARE_LABEL,
+    TASKS_EMPTY_LABEL, TASKS_NO_MATCH_LABEL, TASK_MERGE_LABEL, TASK_NEW_LABEL, VAULT_NOTE_LABEL,
+    VIEWER_LABEL,
 };
 use modron_mobile_core::{
     FILTER_LABEL, NEW_SESSION_LABEL, SESSIONS_EMPTY_LABEL, SESSIONS_NO_MATCH_LABEL,
@@ -315,6 +316,7 @@ fn credential_row(
     let press = actions.clone();
     let sign_in = actions.clone();
     let key = actions.clone();
+    let reuse = actions.clone();
     let shown = move || nav.with(|n| n.auth.get(i).is_some_and(|r| r.signed_in()));
     let remove = when(shown, move || {
         let remove = actions.clone();
@@ -344,7 +346,21 @@ fn credential_row(
                 let _ = key.send(UiAction::Nav(NavStep::KeyRow(i)));
             }))
     });
-    view().flex_col().child(row).child(buttons)
+    // A sign-in another tool holds for this provider: reuse it.
+    let reusable =
+        move || nav.with(|n| n.auth.get(i).is_some_and(|r| r.reuse.is_some() && !r.signed_in()));
+    let reuse_button = when(reusable, move || {
+        let reuse = reuse.clone();
+        view().flex_row().px(px(ui::GUTTER)).py(px(8.0)).child(ui::button(
+            AUTH_ROW_REUSE_LABEL,
+            Variant::Default,
+            Size::Sm,
+            move || {
+                let _ = reuse.send(UiAction::Nav(NavStep::ReuseRow(i)));
+            },
+        ))
+    });
+    view().flex_col().child(row).child(reuse_button).child(buttons)
 }
 
 /// The masked key entry for the open provider. The field is a view signal that
