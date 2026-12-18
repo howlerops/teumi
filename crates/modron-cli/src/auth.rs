@@ -23,7 +23,7 @@ use anyhow::anyhow;
 pub(super) async fn run_auth(action: AuthAction, provider: Option<&str>) -> anyhow::Result<()> {
     match action {
         AuthAction::Login => match login_route(provider)? {
-            LoginRoute::Claude => login().await,
+            LoginRoute::Claude => claude_login().await,
             LoginRoute::ChatGpt => chatgpt_login().await,
         },
         AuthAction::Add => add_provider_wizard().await,
@@ -120,7 +120,7 @@ async fn add_provider_wizard() -> anyhow::Result<()> {
     std::io::stdin().read_line(&mut line)?;
     let choice = line.trim();
     if choice.eq_ignore_ascii_case("o") {
-        return login().await;
+        return claude_login().await;
     }
     if choice.eq_ignore_ascii_case("g") {
         return chatgpt_login().await;
@@ -327,7 +327,9 @@ pub(crate) async fn chatgpt_login() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn login() -> anyhow::Result<()> {
+/// Claude subscription OAuth (Claude Code / omp wire). Used by
+/// `auth login`, the `auth add` wizard, and first-run onboarding.
+pub(crate) async fn claude_login() -> anyhow::Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let session = modron_core::auth::oauth::prepare_login()?;
