@@ -1498,6 +1498,18 @@ pub fn todo_rows(history: &[RenderedRow], running: bool) -> Vec<String> {
 /// does not know is shown as written.
 pub fn plain_route_reason(reason: &str) -> String {
     let mut rest = reason.trim();
+    // A forced model (`--provider` with `--model`, pair mode's lead, an
+    // agent's own model, a role) still carries the router's verdict after
+    // the dash, but the router did not choose it: say who did.
+    for (label, plain) in [
+        ("pin: forced model ", "pinned"),
+        ("persona: forced model ", "set by the agent"),
+        ("role: forced model ", "set for this role"),
+    ] {
+        if rest.starts_with(label) {
+            return plain.to_string();
+        }
+    }
     // Wrappers that only say which router decided: the inner reason is the
     // one worth reading.
     loop {
@@ -3734,6 +3746,14 @@ mod tests {
             ("config override: action=Plan \u{2192} m", "set in config"),
             ("budget pressure: $0.20 remaining of the cap \u{2192} cheap tier", "budget nearly spent"),
             ("default", "default"),
+            (
+                "pin: forced model m \u{2014} heuristic: action=Chat, short task (12 chars) \u{2192} cheap tier",
+                "pinned",
+            ),
+            (
+                "persona: forced model m \u{2014} heuristic: action=Edit \u{2192} strong tier",
+                "set by the agent",
+            ),
         ];
         for (reason, plain) in cases {
             assert_eq!(line(reason), format!("model: m ({plain})"), "{reason}");
