@@ -1798,6 +1798,12 @@ pub struct Host {
     navs: UnboundedSender<NavView>,
     /// Option count of the pending approval, when one is pending.
     pending: Option<usize>,
+    /// The approval the user just answered: its request id and the snapshot's
+    /// `last_error` at that moment. The strip stays hidden (and its keys
+    /// dead) until the core drops the request, a different request shows, or
+    /// a new error arrives (the server refused the answer and the core put
+    /// the request back).
+    answered: Option<(String, Option<String>)>,
     /// Whether a proposed plan waits for a decision.
     plan_pending: bool,
     /// Messages held for the next run (the queue chips).
@@ -1870,6 +1876,7 @@ pub fn link() -> (Host, Client) {
             note_text: None,
             note_since: Instant::now(),
             note_gone: false,
+            answered: None,
             local_note: None,
         },
         Client { snapshots: snap_rx, actions: act_tx, nav: nav_rx },
@@ -1887,7 +1894,8 @@ impl Host {
     /// type-ahead window when the prompt is new).
     pub fn push_at(&mut self, snapshot: &ViewModelSnapshot, now: Instant) {
         track_prompt(prompt_key(snapshot), now);
-        self.pending = snapshot.pending_approval.as_ref().map(|p| p.options.len());
+        self.settle_answered(snapshot);
+        self.pending = self.shown_approval(snapshot).map(|p| p.options.len());
         self.plan_pending = snapshot.plan_pending.is_some();
         self.queued = snapshot.queued.len();
         self.running = snapshot.running;
@@ -1931,10 +1939,52 @@ impl Host {
 
     fn presented(&self, raw: &ViewModelSnapshot) -> ViewModelSnapshot {
         let mut shown = shown_copy(raw, self.clear_floor, self.note_gone);
+        if self.shown_approval(raw).is_none() {
+            shown.pending_approval = None;
+        }
         if let Some((text, _)) = &self.local_note {
             shown.last_note = Some(text.clone());
         }
         shown
+    }
+
+    /// The approval the strip shows for `raw`: the front one, unless the user
+    /// already answered that very request.
+    fn shown_approval<'a>(
+        &self,
+        raw: &'a ViewModelSnapshot,
+    ) -> Option<&'a modron_mobile_core::PendingApprovalView> {
+        let pending = raw.pending_approval.as_ref()?;
+        match &self.answered {
+            Some((id, _)) if *id == pending.request_id => None,
+            _ => Some(pending),
+        }
+    }
+
+    /// Forgets the answered request once the core has moved on (it is gone
+    /// from the snapshot) or the server refused the answer (a new error).
+    fn settle_answered(&mut self, raw: &ViewModelSnapshot) {
+        let Some((id, error)) = &self.answered else {
+            return;
+        };
+        let still_there = raw.pending_approval.as_ref().is_some_and(|p| p.request_id == *id);
+        if !still_there || raw.last_error != *error {
+            self.answered = None;
+        }
+    }
+
+    /// Hides the front approval the moment its answer is sent: the strip
+    /// must not linger (nor take a second key) while the server catches up.
+    fn answer_approval(&mut self) {
+        let Some(raw) = self.raw.as_ref() else {
+            return;
+        };
+        let Some(front) = raw.pending_approval.as_ref() else {
+            return;
+        };
+        self.answered = Some((front.request_id.clone(), raw.last_error.clone()));
+        self.pending = None;
+        self.republish();
     }
 
     /// Sends the latest snapshot again (the note expired, or `/clear` ran).
@@ -2066,7 +2116,12 @@ impl Host {
                 action if action.is_portal() || (self.vault_on && action.is_vault()) => {
                     self.portal.push_back(action)
                 }
-                action => return Some(action),
+                action => {
+                    if matches!(action, UiAction::Decide(_) | UiAction::DenySteer(_)) {
+                        self.answer_approval();
+                    }
+                    return Some(action);
+                }
             }
         }
     }
