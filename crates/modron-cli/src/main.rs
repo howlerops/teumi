@@ -22,6 +22,7 @@ use daemon as modron_daemon;
 pub mod auth;
 mod checksums;
 pub mod config;
+mod error_line;
 pub mod evals;
 mod mcp_preset;
 mod mcp_trust;
@@ -602,8 +603,9 @@ async fn main() {
         std::process::exit(2);
     }
     init_tracing(cli.verbose, tui_session(&cli));
+    let verbose = cli.verbose;
     if let Err(err) = run(cli).await {
-        eprintln!("error: {err:#}");
+        eprintln!("error: {}", error_line::error_text(err.as_ref(), verbose));
         std::process::exit(1);
     }
 }
@@ -3535,7 +3537,10 @@ async fn run_chat(cli: &Cli, cfg: &config::Config) -> anyhow::Result<()> {
                     summary.tool_calls
                 );
             }
-            Err(err) => eprintln!("error: {err:#}\n(continuing — type the next task)"),
+            Err(err) => eprintln!(
+                "error: {}\n(continuing — type the next task)",
+                error_line::error_text(&err, cli.verbose)
+            ),
         }
     }
     if let Some(id) = session_id {
