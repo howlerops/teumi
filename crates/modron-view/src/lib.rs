@@ -822,6 +822,9 @@ pub struct ReplayFolder {
     // call_id -> the call's title (`tool_title`), same lifetime.
     call_titles: std::collections::HashMap<String, String>,
     turn_tools: Vec<ToolEvent>,
+    // The previous message was the finish gate's self-check nudge: a
+    // one-line assistant reply to it folds into a harness note.
+    after_self_check: bool,
 }
 
 impl ReplayFolder {
@@ -835,6 +838,7 @@ impl ReplayFolder {
         self.call_names.clear();
         self.call_titles.clear();
         self.turn_tools.clear();
+        self.after_self_check = false;
     }
 
     /// Fold one event; returns the entries it produced (zero or more).
@@ -880,12 +884,33 @@ impl ReplayFolder {
             SessionEvent::Message { message, .. } => match message.role {
                 modron_types::Role::User => {
                     self.flush_tools();
+                    self.after_self_check = message
+                        .content
+                        .trim_start()
+                        .starts_with("Before finishing:");
                     self.entries.push(TranscriptEntry::User {
                         text: message.content.clone(),
                     });
                 }
                 modron_types::Role::Assistant => {
                     self.flush_tools();
+                    // The reply to the self-check is the model confirming,
+                    // not a second answer: a single short line becomes a
+                    // dim harness note. Anything longer (a mismatch found)
+                    // renders as the assistant text it is.
+                    let reply_to_check = std::mem::take(&mut self.after_self_check);
+                    let line = message.content.trim();
+                    if reply_to_check
+                        && message.tool_calls.is_empty()
+                        && !line.is_empty()
+                        && !line.contains('\n')
+                        && line.chars().count() <= 160
+                    {
+                        self.entries.push(TranscriptEntry::User {
+                            text: format!("self-check: {line}"),
+                        });
+                        return;
+                    }
                     for call in &message.tool_calls {
                         self.call_names.insert(call.id.clone(), call.name.clone());
                         if let Some(title) = tool_title(&call.name, &call.arguments) {
@@ -1750,6 +1775,48 @@ mod shell_tests {
 #[cfg(test)]
 mod harness_note_tests {
     use super::*;
+
+    fn msg(role: modron_types::Role, text: &str) -> SessionEvent {
+        SessionEvent::Message {
+            parent_id: None,
+            message: modron_types::Message {
+                role,
+                content: text.into(),
+                ..modron_types::Message::user("")
+            },
+        }
+    }
+
+    #[test]
+    fn a_one_line_reply_to_the_self_check_is_a_note_not_an_answer() {
+        let entries = replay(&[
+            msg(modron_types::Role::Assistant, "Done: the CLI works."),
+            msg(
+                modron_types::Role::User,
+                "Before finishing: silently re-check.",
+            ),
+            msg(modron_types::Role::Assistant, "All requirements verified."),
+        ]);
+        assert!(matches!(
+            entries.last(),
+            Some(TranscriptEntry::User { text }) if text == "self-check: All requirements verified."
+        ));
+        // A multi-line reply (a mismatch was found) stays an answer.
+        let entries = replay(&[
+            msg(
+                modron_types::Role::User,
+                "Before finishing: silently re-check.",
+            ),
+            msg(
+                modron_types::Role::Assistant,
+                "Fixed the port.\nAlso the name.",
+            ),
+        ]);
+        assert!(matches!(
+            entries.last(),
+            Some(TranscriptEntry::Assistant { .. })
+        ));
+    }
 
     #[test]
     fn the_self_check_nudge_becomes_one_short_note() {
