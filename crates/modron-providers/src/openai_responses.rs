@@ -49,8 +49,8 @@ const DEBUG_REQUEST_DIR_ENV: &str = "MODRON_DEBUG_REQUEST_DIR";
 static DEBUG_REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use crate::http::{
-    build_client, check_status, drain_sse, with_401_retry, within_idle, REQUEST_TIMEOUT,
-    STREAM_IDLE_TIMEOUT,
+    build_client, check_status, drain_sse, with_401_retry, within_idle, StreamPeek,
+    REQUEST_TIMEOUT, STREAM_IDLE_TIMEOUT,
 };
 const DONE_SENTINEL: &str = "[DONE]";
 
@@ -187,11 +187,12 @@ impl OpenAiResponsesProvider {
         // Streaming failures arrive as a plain (non-SSE) error body; the
         // shared status check maps them to the canonical error text.
         let response = check_status(self.provider_id, response).await?;
+        let peek = StreamPeek::from_response(&response);
 
         let mut acc = ResponsesAccumulator::new(self.provider_id);
         drain_sse(
             self.provider_id,
-            response.bytes_stream(),
+            peek.wrap(response.bytes_stream()),
             STREAM_IDLE_TIMEOUT,
             |payload| {
                 if payload == DONE_SENTINEL {
@@ -202,7 +203,19 @@ impl OpenAiResponsesProvider {
             },
         )
         .await?;
-        let parsed = acc.finish()?;
+        let parsed = match acc.finish() {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                if matches!(
+                    &err,
+                    Error::Provider { message, .. }
+                        if message.starts_with("incomplete stream:")
+                ) {
+                    peek.log_incomplete(self.provider_id, "stream ended without completion");
+                }
+                return Err(err);
+            }
+        };
         let _ = tx.send(modron_core::StreamDelta::Done);
         Ok(parsed)
     }
@@ -617,7 +630,7 @@ impl ResponsesAccumulator {
         if !self.done && self.usage.is_none() {
             return Err(Error::Provider {
                 provider: self.provider.into(),
-                message: "connection error: stream ended before completion".into(),
+                message: "incomplete stream: ended before completion".into(),
             });
         }
         let stop_reason = if self.tools.is_empty() {

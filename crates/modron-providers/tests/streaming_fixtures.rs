@@ -15,7 +15,7 @@
 //! 4. tool-call arguments split across >=3 delta fragments (and across TCP
 //!    segment boundaries mid-JSON) reassemble and parse to identical JSON;
 //! 5. a connection dropped mid-stream surfaces as a non-retryable
-//!    `connection error: …` provider error in the retry.rs taxonomy —
+//!    `incomplete stream: …` provider error (not a transport death) —
 //!    streaming is deliberately NOT auto-retried here (a retried stream
 //!    would re-emit deltas); the policy is decided above this layer.
 
@@ -535,7 +535,7 @@ async fn anthropic_provider_blocks_from_another_provider_are_not_replayed() {
 }
 
 #[tokio::test]
-async fn anthropic_truncated_stream_is_connection_error_not_retryable() {
+async fn anthropic_truncated_stream_is_incomplete_not_retryable() {
     // The server writes a partial stream and closes: no message_stop ever.
     let body = sse_body(ANTHROPIC_TRUNCATED_STREAM);
     let (addr, server) = spawn_sse_server(vec![(sse_response(&body), 0)]).await;
@@ -553,7 +553,7 @@ async fn anthropic_truncated_stream_is_connection_error_not_retryable() {
         Error::Provider { provider, message } => {
             assert_eq!(provider, "anthropic");
             assert!(
-                message.starts_with("connection error: "),
+                message.starts_with("incomplete stream: "),
                 "taxonomy prefix expected, got: {message}"
             );
         }
@@ -720,7 +720,7 @@ async fn openai_streaming_without_usage_chunk_reports_zeros() {
 }
 
 #[tokio::test]
-async fn openai_truncated_stream_is_connection_error_not_retryable() {
+async fn openai_truncated_stream_is_incomplete_not_retryable() {
     let body = sse_body(OPENAI_TRUNCATED_STREAM);
     let (addr, server) = spawn_sse_server(vec![(sse_response(&body), 0)]).await;
     let provider = OpenAiCompatProvider::new("sk-test-key")
@@ -737,7 +737,7 @@ async fn openai_truncated_stream_is_connection_error_not_retryable() {
         Error::Provider { provider, message } => {
             assert_eq!(provider, "openai-compat");
             assert!(
-                message.starts_with("connection error: "),
+                message.starts_with("incomplete stream: "),
                 "taxonomy prefix expected, got: {message}"
             );
         }

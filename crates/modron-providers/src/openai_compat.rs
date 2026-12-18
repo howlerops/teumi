@@ -27,7 +27,7 @@ pub const PROVIDER_ID: &str = "openai-compat";
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 use crate::http::{
-    build_client, check_status, drain_sse, post_json, within_idle, STREAM_IDLE_TIMEOUT,
+    build_client, check_status, drain_sse, post_json, within_idle, StreamPeek, STREAM_IDLE_TIMEOUT,
 };
 
 /// Any OpenAI-compatible chat-completions endpoint.
@@ -161,8 +161,8 @@ impl OpenAiCompatProvider {
     /// Transport failures use the same message-prefix taxonomy as
     /// [`crate::retry::is_retryable`] (`timeout: …`, `connection error: …`,
     /// `request failed: …`) so the policy can be decided above this layer.
-    /// A stream that ends without `[DONE]` is a truncated response and fails
-    /// with a `connection error: …` prefix rather than a partial result.
+    /// A stream that ends without `[DONE]` is incomplete (`incomplete
+    /// stream: …`) — not a transport death — so retries fail fast.
     async fn turn_streaming_inner(
         &self,
         req: &TurnRequest,
@@ -184,11 +184,12 @@ impl OpenAiCompatProvider {
         let response = self
             .send_chat(body, |body| self.post_stream(&url, body))
             .await?;
+        let peek = StreamPeek::from_response(&response);
 
         let mut acc = OaiStreamAccumulator::default();
         drain_sse(
             PROVIDER_ID,
-            response.bytes_stream(),
+            peek.wrap(response.bytes_stream()),
             STREAM_IDLE_TIMEOUT,
             |payload| {
                 if payload == DONE_SENTINEL {
@@ -199,7 +200,19 @@ impl OpenAiCompatProvider {
             },
         )
         .await?;
-        let parsed = acc.finish()?;
+        let parsed = match acc.finish() {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                if matches!(
+                    &err,
+                    Error::Provider { message, .. }
+                        if message.starts_with("incomplete stream:")
+                ) {
+                    peek.log_incomplete(PROVIDER_ID, "stream ended without [DONE]");
+                }
+                return Err(err);
+            }
+        };
         tracing::debug!(
             provider = PROVIDER_ID,
             stop = ?parsed.stop_reason,
@@ -319,7 +332,7 @@ impl OaiStreamAccumulator {
         if !self.done {
             return Err(Error::Provider {
                 provider: PROVIDER_ID.into(),
-                message: "connection error: stream ended before [DONE]".into(),
+                message: "incomplete stream: ended before [DONE]".into(),
             });
         }
 

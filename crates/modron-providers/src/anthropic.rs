@@ -28,7 +28,7 @@ const REPLAY_API: &str = "messages";
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 use crate::http::{
-    build_client, check_status, drain_sse, finish_json, with_401_retry, within_idle,
+    build_client, check_status, drain_sse, finish_json, with_401_retry, within_idle, StreamPeek,
     REQUEST_TIMEOUT, STREAM_IDLE_TIMEOUT,
 };
 
@@ -46,6 +46,9 @@ pub struct AnthropicProvider {
     /// A sign-in made while modron runs then takes effect on the next
     /// turn, with no restart; `None` keeps the tokens it was built with.
     sign_in_source: Option<SignInSource>,
+    /// API key to restore when a followed subscription sign-in is removed
+    /// (logout). Set when the client started from a key or adopted one.
+    fallback_api_key: std::sync::Mutex<Option<String>>,
     /// Claude Code session id for OAuth `metadata.user_id` (stable per client).
     session_id: String,
     /// Account uuid from the stored OAuth grant, when known.
@@ -68,6 +71,9 @@ enum Auth {
         access_token: String,
         refresh_token: Option<String>,
     },
+    /// Stored subscription tokens were removed (logout) and no API key
+    /// remains. Requests fail fast instead of sending a stale bearer.
+    SignedOut,
 }
 
 /// The Messages API validates that subscription requests carry Claude
@@ -79,12 +85,14 @@ impl AnthropicProvider {
     /// Create a client against the public API (`https://api.anthropic.com`).
     /// Fails only if the HTTP client cannot be built (TLS backend init).
     pub fn new(api_key: impl Into<String>) -> Result<Self> {
+        let api_key = api_key.into();
         Ok(Self {
-            auth: std::sync::RwLock::new(Auth::ApiKey(api_key.into())),
+            auth: std::sync::RwLock::new(Auth::ApiKey(api_key.clone())),
             base_url: DEFAULT_BASE_URL.to_string(),
             http: build_client()?,
             refresh_lock: tokio::sync::Mutex::new(()),
             sign_in_source: None,
+            fallback_api_key: std::sync::Mutex::new(Some(api_key)),
             session_id: crate::claude_code::new_session_id(),
             account_id: std::sync::RwLock::new(None),
         })
@@ -106,6 +114,7 @@ impl AnthropicProvider {
             http: build_client()?,
             refresh_lock: tokio::sync::Mutex::new(()),
             sign_in_source: None,
+            fallback_api_key: std::sync::Mutex::new(None),
             session_id: crate::claude_code::new_session_id(),
             account_id: std::sync::RwLock::new(None),
         })
@@ -117,6 +126,10 @@ impl AnthropicProvider {
             &*self.auth.read().expect("auth lock"),
             Auth::Subscription { .. }
         )
+    }
+
+    fn is_signed_out(&self) -> bool {
+        matches!(&*self.auth.read().expect("auth lock"), Auth::SignedOut)
     }
 
     /// The system-prefix requirement for this auth mode (subscription
@@ -156,6 +169,12 @@ impl AnthropicProvider {
         streaming: bool,
     ) -> Result<reqwest::Response> {
         self.adopt_stored_sign_in();
+        if self.is_signed_out() {
+            return Err(Error::Provider {
+                provider: PROVIDER_ID.into(),
+                message: "not signed in: run `/auth` → Anthropic or set ANTHROPIC_API_KEY".into(),
+            });
+        }
         if self.is_subscription() {
             let _ = self.refresh_if_needed().await?;
         }
@@ -166,6 +185,7 @@ impl AnthropicProvider {
             match &*auth {
                 Auth::ApiKey(key) => (None, Some(key.clone())),
                 Auth::Subscription { access_token, .. } => (Some(access_token.clone()), None),
+                Auth::SignedOut => unreachable!("checked above"),
             }
         };
         let thinking = body.get("thinking").map(|v| !v.is_null()).unwrap_or(false);
@@ -269,14 +289,26 @@ impl AnthropicProvider {
             Ok(path) => Some(modron_core::auth::RefreshFileLock::acquire(&path).await),
             Err(_) => None,
         };
-        if let Ok(Some(disk)) = oauth::load_tokens() {
-            if let Some(adopted) = adopt_rotated_tokens(&stale_access, &refresh_token, disk) {
-                *self.auth.write().expect("auth lock") = Auth::Subscription {
-                    access_token: adopted.access_token,
-                    refresh_token: adopted.refresh_token,
-                };
-                return Ok(true);
+        match oauth::load_tokens() {
+            Ok(None) => {
+                // Logout deleted the file: do not refresh with a stale
+                // token or rewrite credentials onto disk.
+                self.clear_subscription_auth();
+                return Err(Error::Provider {
+                    provider: PROVIDER_ID.into(),
+                    message: "not signed in: stored subscription tokens were removed".into(),
+                });
             }
+            Ok(Some(disk)) => {
+                if let Some(adopted) = adopt_rotated_tokens(&stale_access, &refresh_token, disk) {
+                    *self.auth.write().expect("auth lock") = Auth::Subscription {
+                        access_token: adopted.access_token,
+                        refresh_token: adopted.refresh_token,
+                    };
+                    return Ok(true);
+                }
+            }
+            Err(_) => {}
         }
         let refreshed = oauth::refresh_tokens(&refresh_token).await.map_err(|e| {
             let message = e.to_string();
@@ -316,9 +348,10 @@ impl AnthropicProvider {
     }
 
     /// Follow the stored subscription sign-in (`~/.modron/auth`): before
-    /// each request a sign-in newer than the one in use replaces it, and a
+    /// each request a sign-in newer than the one in use replaces it, a
     /// sign-in made after an API-key start switches to the subscription
-    /// (the same precedence as the factory).
+    /// (the same precedence as the factory), and a logout that removes
+    /// the file drops the in-memory tokens without waiting for a 401.
     pub fn following_stored_sign_in(self) -> Self {
         if let Ok(Some(tokens)) = modron_core::auth::oauth::load_tokens() {
             *self.account_id.write().expect("account lock") = tokens.account_id;
@@ -338,24 +371,75 @@ impl AnthropicProvider {
         self
     }
 
-    /// Swap in the stored sign-in when it differs from the one in use.
+    /// Drop in-memory subscription tokens after logout: restore a known
+    /// API key when one exists, otherwise [`Auth::SignedOut`].
+    fn clear_subscription_auth(&self) {
+        let fallback = self
+            .fallback_api_key
+            .lock()
+            .expect("fallback lock")
+            .clone()
+            .or_else(|| {
+                std::env::var("ANTHROPIC_API_KEY")
+                    .ok()
+                    .filter(|key| !key.is_empty())
+            });
+        let mut auth = self.auth.write().expect("auth lock");
+        match fallback {
+            Some(key) => {
+                tracing::info!("anthropic: stored subscription sign-in was removed; using API key");
+                *auth = Auth::ApiKey(key);
+            }
+            None => {
+                tracing::info!("anthropic: stored subscription sign-in was removed");
+                *auth = Auth::SignedOut;
+            }
+        }
+    }
+
+    /// Swap in the stored sign-in when it differs from the one in use, or
+    /// clear in-memory subscription tokens when the store is empty.
     fn adopt_stored_sign_in(&self) {
         let Some(source) = &self.sign_in_source else {
             return;
         };
-        let Some((access_token, refresh_token)) = source() else {
-            return;
-        };
-        let current = match &*self.auth.read().expect("auth lock") {
-            Auth::Subscription { access_token, .. } => Some(access_token.clone()),
-            Auth::ApiKey(_) => None,
-        };
-        if current.as_deref() != Some(access_token.as_str()) {
-            tracing::info!("anthropic: using the newer stored subscription sign-in");
-            *self.auth.write().expect("auth lock") = Auth::Subscription {
-                access_token,
-                refresh_token,
-            };
+        match source() {
+            Some((access_token, refresh_token)) => {
+                let prior_key = {
+                    let mut auth = self.auth.write().expect("auth lock");
+                    let same = matches!(
+                        &*auth,
+                        Auth::Subscription {
+                            access_token: current,
+                            ..
+                        } if current == &access_token
+                    );
+                    if same {
+                        return;
+                    }
+                    let prior_key = match &*auth {
+                        Auth::ApiKey(key) => Some(key.clone()),
+                        _ => None,
+                    };
+                    tracing::info!("anthropic: using the newer stored subscription sign-in");
+                    *auth = Auth::Subscription {
+                        access_token,
+                        refresh_token,
+                    };
+                    prior_key
+                };
+                if let Some(key) = prior_key {
+                    *self.fallback_api_key.lock().expect("fallback lock") = Some(key);
+                }
+            }
+            None => {
+                if matches!(
+                    &*self.auth.read().expect("auth lock"),
+                    Auth::Subscription { .. }
+                ) {
+                    self.clear_subscription_auth();
+                }
+            }
         }
     }
 
@@ -363,7 +447,7 @@ impl AnthropicProvider {
     fn current_bearer(&self) -> Option<String> {
         match &*self.auth.read().expect("auth lock") {
             Auth::Subscription { access_token, .. } => Some(access_token.clone()),
-            Auth::ApiKey(_) => None,
+            Auth::ApiKey(_) | Auth::SignedOut => None,
         }
     }
 
@@ -409,9 +493,9 @@ impl AnthropicProvider {
     /// Transport failures use the same message-prefix taxonomy as
     /// [`crate::retry::is_retryable`] (`timeout: …`, `connection error: …`,
     /// `request failed: …`) so the policy can be decided above this layer.
-    /// A stream that ends without `message_stop` is a truncated response and
-    /// fails with a `connection error: …` prefix rather than a partial
-    /// result.
+    /// A stream that ends without `message_stop` is an incomplete response
+    /// (`incomplete stream: …`) — not a transport death — so the retry
+    /// layer fails fast instead of replaying for ~45s.
     async fn turn_streaming_inner(
         &self,
         req: &TurnRequest,
@@ -438,16 +522,29 @@ impl AnthropicProvider {
         // Streaming failures arrive as a plain (non-SSE) error body; the
         // shared status check maps them to the canonical error text.
         let response = check_status(PROVIDER_ID, response).await?;
+        let peek = StreamPeek::from_response(&response);
 
         let mut acc = StreamAccumulator::default();
         drain_sse(
             PROVIDER_ID,
-            response.bytes_stream(),
+            peek.wrap(response.bytes_stream()),
             STREAM_IDLE_TIMEOUT,
             |payload| acc.ingest(payload, &tx).map(|()| false),
         )
         .await?;
-        let mut parsed = acc.finish()?;
+        let mut parsed = match acc.finish() {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                if matches!(
+                    &err,
+                    Error::Provider { message, .. }
+                        if message.starts_with("incomplete stream:")
+                ) {
+                    peek.log_incomplete(PROVIDER_ID, "stream ended without message_stop");
+                }
+                return Err(err);
+            }
+        };
         if self.is_subscription() {
             strip_response_tool_prefixes(&mut parsed);
         }
@@ -698,7 +795,7 @@ impl StreamAccumulator {
         if !self.saw_stop {
             return Err(Error::Provider {
                 provider: PROVIDER_ID.into(),
-                message: "connection error: stream ended before message_stop".into(),
+                message: "incomplete stream: ended before message_stop".into(),
             });
         }
         if !self.saw_message_start {
@@ -1285,13 +1382,15 @@ mod sign_in_tests {
     #[test]
     fn a_newer_stored_sign_in_replaces_the_one_in_use() {
         type Stored = Option<(String, Option<String>)>;
-        let stored: Arc<Mutex<Stored>> = Arc::new(Mutex::new(None));
+        let stored: Arc<Mutex<Stored>> = Arc::new(Mutex::new(Some((
+            "old-access".into(),
+            Some("old-refresh".into()),
+        ))));
         let read = Arc::clone(&stored);
         let provider =
             AnthropicProvider::from_subscription("old-access", Some("old-refresh".into()))
                 .unwrap()
                 .with_sign_in_source(Arc::new(move || read.lock().unwrap().clone()));
-        // Nothing stored: the tokens it was built with stay.
         provider.adopt_stored_sign_in();
         assert_eq!(provider.current_bearer().as_deref(), Some("old-access"));
         // A sign-in made while it runs takes over on the next request.
@@ -1299,6 +1398,48 @@ mod sign_in_tests {
         provider.adopt_stored_sign_in();
         assert_eq!(provider.current_bearer().as_deref(), Some("new-access"));
         assert!(provider.is_subscription());
+    }
+
+    #[test]
+    fn a_cleared_store_drops_in_memory_subscription_tokens() {
+        type Stored = Option<(String, Option<String>)>;
+        let stored: Arc<Mutex<Stored>> = Arc::new(Mutex::new(Some((
+            "old-access".into(),
+            Some("old-refresh".into()),
+        ))));
+        let read = Arc::clone(&stored);
+        let provider =
+            AnthropicProvider::from_subscription("old-access", Some("old-refresh".into()))
+                .unwrap()
+                .with_sign_in_source(Arc::new(move || read.lock().unwrap().clone()));
+        *stored.lock().unwrap() = None;
+        provider.adopt_stored_sign_in();
+        assert!(provider.is_signed_out());
+        assert_eq!(provider.current_bearer(), None);
+    }
+
+    #[test]
+    fn a_cleared_store_restores_the_api_key_fallback() {
+        type Stored = Option<(String, Option<String>)>;
+        let stored: Arc<Mutex<Stored>> = Arc::new(Mutex::new(None));
+        let read = Arc::clone(&stored);
+        let provider = AnthropicProvider::new("sk-ant-key")
+            .unwrap()
+            .with_sign_in_source(Arc::new(move || read.lock().unwrap().clone()));
+        *stored.lock().unwrap() = Some(("signed-in".into(), None));
+        provider.adopt_stored_sign_in();
+        assert!(provider.is_subscription());
+        *stored.lock().unwrap() = None;
+        provider.adopt_stored_sign_in();
+        assert!(!provider.is_subscription());
+        assert!(!provider.is_signed_out());
+        assert_eq!(
+            match &*provider.auth.read().expect("auth lock") {
+                Auth::ApiKey(key) => key.as_str(),
+                _ => "",
+            },
+            "sk-ant-key"
+        );
     }
 
     #[test]

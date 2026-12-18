@@ -49,13 +49,30 @@ pub(crate) fn transport_error(provider: &str, err: reqwest::Error) -> Error {
     }
 }
 
-/// Build the canonical non-success HTTP error: `HTTP <status>: <body snippet>`.
+/// Build the canonical non-success HTTP error: `HTTP <status>: <detail>`.
+/// JSON bodies use the upstream `error.message` (or `message`) when present
+/// so the TUI shows a sentence instead of raw JSON; otherwise a flat snippet.
 /// [`retry::is_retryable`] parses this shape to decide on retries.
 pub(crate) fn http_error(provider: &str, status: reqwest::StatusCode, body: &str) -> Error {
     Error::Provider {
         provider: provider.to_string(),
-        message: format!("HTTP {status}: {}", snippet(body, 300)),
+        message: format!("HTTP {status}: {}", http_error_detail(body)),
     }
+}
+
+/// Prefer a provider error sentence; fall back to a single-line body snippet.
+pub(crate) fn http_error_detail(body: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        for path in ["/error/message", "/message"] {
+            if let Some(message) = value.pointer(path).and_then(|v| v.as_str()) {
+                let trimmed = message.trim();
+                if !trimmed.is_empty() {
+                    return snippet(trimmed, 300);
+                }
+            }
+        }
+    }
+    snippet(body, 300)
 }
 
 /// First `max_chars` characters of `s` on a single line, with an ellipsis
@@ -81,5 +98,20 @@ mod tests {
         assert_eq!(snippet("a\nb", 10), "a b");
         assert_eq!(snippet("abcdef", 3), "abc…");
         assert_eq!(snippet("abc", 10), "abc");
+    }
+
+    #[test]
+    fn http_error_detail_prefers_json_error_message() {
+        assert_eq!(
+            http_error_detail(
+                r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#
+            ),
+            "Rate limited"
+        );
+        assert_eq!(
+            http_error_detail(r#"{"error":{"message":"nope","type":"invalid_request_error"}}"#),
+            "nope"
+        );
+        assert_eq!(http_error_detail("plain\ntext"), "plain text");
     }
 }
