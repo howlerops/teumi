@@ -311,7 +311,7 @@ with `turn_done` and no `notify`.
 ```
 client -> server  { "type": "auth_remove", "session_id": <uuid>, "provider": "<id>" }
 server -> client  note (correlated to the request)
-server -> client  auth_providers { rows }  (uncorrelated, to the same connection)
+server -> client  auth_providers { rows, importable? }  (uncorrelated, to the same connection)
 ```
 
 - `provider` must be an auth-registry id (`anthropic`, `openai-compat`,
@@ -336,6 +336,31 @@ server -> client  auth_providers { rows }  (uncorrelated, to the same connection
   with.
 - Local connections only. A relayed tunnel refuses `auth_remove` for every
   role (owner, approver, viewer), as it does for `auth_set_key`.
+
+## 7d. Reusing an external sign-in (AUTH-IMPORT, additive)
+
+```
+server -> client  auth_providers { rows, importable?: [{ provider, source }] }
+client -> server  { "type": "auth_import", "session_id": <uuid>, "provider": "<id>" }
+server -> client  note (correlated to the request)
+server -> client  auth_providers { rows, importable? }  (uncorrelated)
+```
+
+- `auth_providers.importable` lists sign-ins another tool already holds
+  that Modron can copy into its own store: Claude Code
+  (`~/.claude/.credentials.json` or the macOS keychain) as `anthropic`,
+  and Codex CLI (`~/.codex/auth.json`) as `chatgpt`. Absent or empty when
+  none are found, or when Modron already stores that provider's tokens
+  (those are "signed in", not importable). Older servers omit the key.
+- `auth_import.provider` must match one entry's `provider`. Any other id
+  gets `error` with kind `not_found`. The source tool's copy is untouched.
+- UI effect (every client): on `auth_providers`, show each importable
+  entry above the provider list as a reuse row (for example "Use your
+  Claude Code sign-in"); Enter / tap imports it. After `auth_import`, show
+  the note and replace the rows (that entry leaves `importable`; the
+  matching registry row shows subscription).
+- Local connections only. A relayed tunnel refuses `auth_import` for every
+  role, as it does for `auth_set_key` and `auth_remove`.
 
 ## 8. Host and handoff (C6)
 

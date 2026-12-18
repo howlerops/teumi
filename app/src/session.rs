@@ -805,6 +805,9 @@ fn apply(client: &RemoteClient, action: UiAction) {
         // The host sets the quit flag and never forwards it.
         UiAction::Exit => Ok(()),
         UiAction::AuthStart(provider) => with_session(client, |s| client.auth_start(s, &provider)),
+        UiAction::AuthImport(provider) => {
+            with_session(client, |s| client.auth_import(s, &provider))
+        }
         UiAction::SetKey(secret) => {
             with_session(client, |s| client.auth_set_key(s, &secret.provider, &secret.key))
         }
@@ -896,7 +899,13 @@ const SHARE_TITLE: &str = "modron session";
 /// that session), and a fresh launch has none until the first message. The
 /// driver holds them and starts a session for them instead of refusing.
 fn needs_session(action: &UiAction) -> bool {
-    matches!(action, UiAction::AuthStart(_) | UiAction::SetKey(_) | UiAction::AuthRemove(_))
+    matches!(
+        action,
+        UiAction::AuthStart(_)
+            | UiAction::AuthImport(_)
+            | UiAction::SetKey(_)
+            | UiAction::AuthRemove(_)
+    )
 }
 
 fn with_session(

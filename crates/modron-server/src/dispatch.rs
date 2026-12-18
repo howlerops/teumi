@@ -290,7 +290,7 @@ const SERVER_WIDE: &str = "this request is not available through a remote-contro
 /// submit that starts a new session or names another one, attach to another
 /// session, merge_task (it writes the repository's base branch), automations,
 /// remote_control, publish_page, auth_start, auth_set_key, auth_remove,
-/// persist_router and
+/// auth_import, persist_router and
 /// persist_default_model (server-wide settings and credentials). Shell is
 /// Owner-only: the owner's own `!` command, never a guest's.
 pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTier, &'static str> {
@@ -358,6 +358,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::AuthStart { .. }
         | Payload::AuthSetKey { .. }
         | Payload::AuthRemove { .. }
+        | Payload::AuthImport { .. }
         | Payload::PersistRouter { .. }
         | Payload::PersistDefaultModel { .. } => Err(SERVER_WIDE),
         Payload::Welcome { .. }
@@ -770,6 +771,12 @@ async fn dispatch_frame(
         } => {
             handle_auth_remove(state, ctx, request_id, session_id, provider);
         }
+        Payload::AuthImport {
+            session_id,
+            provider,
+        } => {
+            handle_auth_import(state, ctx, request_id, session_id, provider);
+        }
         Payload::RouterDefaultsReq {} => {
             handle_router_defaults_req(state, ctx, request_id).await;
         }
@@ -782,11 +789,7 @@ async fn dispatch_frame(
         Payload::AuthProvidersReq {} | Payload::AuthProviders { .. } => {
             // AuthProvidersReq is the documented request shape; the
             // reply-shaped frame still works for older clients.
-            let rows = auth_provider_rows();
-            send(
-                ctx,
-                reply(request_id, None, Payload::AuthProviders { rows }),
-            );
+            send(ctx, reply(request_id, None, auth_providers_payload()));
         }
         Payload::PersistDefaultModel { model, provider } => {
             handle_persist_default_model(state, ctx, request_id, model, provider);
@@ -1815,9 +1818,7 @@ async fn handle_auth_start(
         }
         // The provider rows changed: push them so the settings page shows
         // the new state without another round trip.
-        publish(Payload::AuthProviders {
-            rows: auth_provider_rows(),
-        });
+        publish(auth_providers_payload());
     });
     send(
         ctx,
@@ -1929,18 +1930,60 @@ fn handle_auth_remove(
             send(ctx, reply(request_id, None, Payload::Note { text }));
             // Uncorrelated on purpose: the request id was answered by the
             // note above. Clients fold this frame by its payload.
+            send(ctx, reply(None, None, auth_providers_payload()));
+        }
+        Err(message) => send(ctx, error(request_id, message)),
+    }
+}
+
+/// AuthImport (local connections only): copy a detected external sign-in
+/// into Modron's own token store, then answer with a correlated `note` and
+/// a fresh `auth_providers` frame (that entry leaves `importable`).
+fn handle_auth_import(
+    _state: &Arc<ServerState>,
+    ctx: &mut ConnCtx,
+    request_id: Option<u64>,
+    _session_id: SessionId,
+    provider: String,
+) {
+    let found = modron_core::auth::discovery::find_existing_signins();
+    let Some(signin) = found.iter().find(|s| s.provider_id == provider) else {
+        send(
+            ctx,
+            error_kind(
+                request_id,
+                format!("no importable sign-in for {provider}"),
+                modron_protocol::ErrorKind::NotFound,
+            ),
+        );
+        return;
+    };
+    match modron_core::auth::discovery::import_signin(signin) {
+        Ok(()) => {
             send(
                 ctx,
                 reply(
+                    request_id,
                     None,
-                    None,
-                    Payload::AuthProviders {
-                        rows: auth_provider_rows(),
+                    Payload::Note {
+                        text: format!(
+                            "{}: sign-in reused from {} ({})",
+                            signin.provider_label(),
+                            signin.source,
+                            signin.token_mask()
+                        ),
                     },
                 ),
             );
+            send(ctx, reply(None, None, auth_providers_payload()));
         }
-        Err(message) => send(ctx, error(request_id, message)),
+        Err(e) => send(
+            ctx,
+            error(
+                request_id,
+                format!("cannot import from {}: {e}", signin.source),
+            ),
+        ),
     }
 }
 
@@ -2308,6 +2351,24 @@ fn auth_provider_rows() -> Vec<modron_protocol::AuthProviderWire> {
         .collect()
 }
 
+/// External sign-ins the credentials screen can reuse (Claude Code / Codex).
+fn importable_signins() -> Vec<modron_protocol::ImportableSignInWire> {
+    modron_core::auth::discovery::find_existing_signins()
+        .into_iter()
+        .map(|s| modron_protocol::ImportableSignInWire {
+            provider: s.provider_id.to_string(),
+            source: s.source,
+        })
+        .collect()
+}
+
+fn auth_providers_payload() -> Payload {
+    Payload::AuthProviders {
+        rows: auth_provider_rows(),
+        importable: importable_signins(),
+    }
+}
+
 /// The variant name for misuse diagnostics (no Debug on Payload, so read
 /// the serde tag shape instead).
 fn variant_name(payload: &Payload) -> &'static str {
@@ -2367,6 +2428,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Personas { .. } => "personas",
         Payload::AuthSetKey { .. } => "auth_set_key",
         Payload::AuthRemove { .. } => "auth_remove",
+        Payload::AuthImport { .. } => "auth_import",
         Payload::AuthProviders { .. } | Payload::AuthProvidersReq {} => "auth_providers",
         Payload::PersistRouter { .. } => "persist_router",
         Payload::PersistDefaultModel { .. } => "persist_default_model",
@@ -3061,6 +3123,14 @@ mod tests {
                 [false, false, false, false],
             ),
             (
+                "auth_import",
+                Payload::AuthImport {
+                    session_id: own,
+                    provider: "anthropic".into(),
+                },
+                [false, false, false, false],
+            ),
+            (
                 "persist_router",
                 Payload::PersistRouter {
                     cheap: "a".into(),
@@ -3133,6 +3203,7 @@ mod tests {
         "auth_start",
         "auth_set_key",
         "auth_remove",
+        "auth_import",
         "persist_router",
         "ping",
         "router_defaults_req",
@@ -3395,7 +3466,7 @@ mod tests {
         let mut local = ConnCtx::new(tx);
         local.authed = true;
         let groq_row = |frame: &Frame| match &frame.payload {
-            Payload::AuthProviders { rows } => rows
+            Payload::AuthProviders { rows, .. } => rows
                 .iter()
                 .find(|r| r.id == "groq")
                 .map(|r| r.status.clone()),

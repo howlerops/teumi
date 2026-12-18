@@ -685,16 +685,9 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     if app_entry(&cli) {
         use std::io::IsTerminal as _;
         if matches!(cli.command, Some(Command::Tui)) || std::io::stdout().is_terminal() {
-            let mut app_cli = cli.clone();
-            // First run with no provider key: onboarding picks one (bare only).
-            let needs_onboarding = cli.command.is_none()
-                && cli.provider.is_none()
-                && cli.connect.is_none()
-                && !onboarding::has_any_key();
-            if needs_onboarding && onboarding::run_onboarding()? == "mock" {
-                app_cli.provider = Some(ProviderChoice::Mock);
-            }
-            exec_app(&app_cli);
+            // First-run credentials (including reuse of Claude Code / Codex
+            // sign-ins) live in the app's Auth screen, not a line-mode prompt.
+            exec_app(&cli);
         }
         // Bare `modron` with piped stdout: help, as before.
         Cli::command().print_help()?;

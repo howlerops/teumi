@@ -5,11 +5,12 @@
 //! or the shared table.
 
 use modron_mobile_core::view::{
-    auth_panel, auth_row_hint, AuthState, AGENT_ENDED_LABEL, AGENT_KILL_LABEL, AGENT_NONE_LABEL,
-    AGENT_OPEN_LABEL, APPROVER_LABEL, AUTH_KEY_HINT, AUTH_KEY_PLACEHOLDER, AUTH_KEY_SAVE_HINT,
-    AUTH_NO_PROVIDERS_LABEL, AUTH_TITLE_LABEL, CONFIRM_NO_LABEL, CONFIRM_YES_LABEL, COPIED_LABEL,
-    COPY_LABEL, DELETE_LABEL, HELP_TITLE, MODELS_EMPTY_LABEL, NO_INVITES_LABEL, REFRESH_LABEL,
-    REVOKE_LABEL, SHARE_LABEL, SIGN_IN_LABEL, SIGN_IN_PLACEHOLDER, SIGN_OUT_LABEL, VIEWER_LABEL,
+    auth_panel, auth_row_hint_for, AuthState, AGENT_ENDED_LABEL, AGENT_KILL_LABEL,
+    AGENT_NONE_LABEL, AGENT_OPEN_LABEL, APPROVER_LABEL, AUTH_KEY_HINT, AUTH_KEY_PLACEHOLDER,
+    AUTH_KEY_SAVE_HINT, AUTH_NO_PROVIDERS_LABEL, AUTH_TITLE_LABEL, CONFIRM_NO_LABEL,
+    CONFIRM_YES_LABEL, COPIED_LABEL, COPY_LABEL, DELETE_LABEL, HELP_TITLE, MODELS_EMPTY_LABEL,
+    NO_INVITES_LABEL, REFRESH_LABEL, REVOKE_LABEL, SHARE_LABEL, SIGN_IN_LABEL, SIGN_IN_PLACEHOLDER,
+    SIGN_OUT_LABEL, VIEWER_LABEL,
 };
 use modron_mobile_core::{
     FILTER_LABEL, NEW_SESSION_LABEL, SESSIONS_EMPTY_LABEL, SESSIONS_LABEL, SESSIONS_NO_MATCH_LABEL,
@@ -593,10 +594,13 @@ fn auth_row(
         // The keys for the selected row (the web draws them as buttons).
         let hint = move || {
             nav.with(|n| {
-                n.auth
-                    .get(i)
-                    .filter(|_| n.selected == i)
-                    .map(|r| auth_row_hint(r.oauth_capable, r.state(n.auth_progress.as_ref())))
+                n.auth.get(i).filter(|_| n.selected == i).map(|r| {
+                    auth_row_hint_for(
+                        r.oauth_capable,
+                        r.importable,
+                        r.state(n.auth_progress.as_ref()),
+                    )
+                })
             })
             .unwrap_or_default()
         };

@@ -569,6 +569,10 @@ pub const AUTH_KEY_KEY: &str = "k";
 /// the browser, or paste an API key. A key-only row has the key action alone.
 pub const AUTH_ROW_SIGN_IN_LABEL: &str = "sign in";
 pub const AUTH_ROW_KEY_LABEL: &str = "api key";
+/// Terminal hint on an importable reuse row (Claude Code / Codex).
+pub const AUTH_IMPORT_HINT: &str = "enter reuse this sign-in";
+/// Web button on an importable reuse row.
+pub const AUTH_ROW_IMPORT_LABEL: &str = "reuse";
 
 /// The core's provider status for a stored subscription sign-in and for a
 /// key in the environment (crates/modron-protocol AuthProviderWire.status).
@@ -657,8 +661,18 @@ pub fn auth_state_text(state: AuthState, status: &str) -> String {
 /// The terminal's keys on the selected credentials row, named for what
 /// each does on that row's state: Enter is the row's default (sign in
 /// through the browser for an OAuth provider, else the key entry), `k`
-/// opens the key entry and `d` signs out of a working row.
+/// opens the key entry and `d` signs out of a working row. An importable
+/// reuse row only offers Enter.
 pub fn auth_row_hint(oauth_capable: bool, state: AuthState) -> String {
+    auth_row_hint_for(oauth_capable, false, state)
+}
+
+/// Like [`auth_row_hint`], with `importable` for a reuse row (Claude Code /
+/// Codex) whose Enter imports that sign-in.
+pub fn auth_row_hint_for(oauth_capable: bool, importable: bool, state: AuthState) -> String {
+    if importable {
+        return AUTH_IMPORT_HINT.to_string();
+    }
     let signed_in = state.signed_in();
     let mut keys = Vec::new();
     if oauth_capable {
@@ -681,6 +695,15 @@ pub fn auth_row_hint(oauth_capable: bool, state: AuthState) -> String {
         keys.push("d sign out".to_string());
     }
     keys.join(" \u{00b7} ")
+}
+
+/// Credentials-row label for an importable external sign-in.
+pub fn importable_signin_label(provider: &str) -> String {
+    match provider {
+        "anthropic" => "Use your Claude Code sign-in".into(),
+        "chatgpt" => "Use your Codex sign-in".into(),
+        other => format!("Use your {other} sign-in"),
+    }
 }
 
 /// The sign-in panel under the provider rows while a browser sign-in runs
@@ -1800,6 +1823,10 @@ pub struct SessionViewModel {
     /// Provider auth rows (answers to `auth_providers`; the settings
     /// providers card renders these).
     pub providers: Vec<modron_protocol::AuthProviderWire>,
+    /// External sign-ins the credentials screen can reuse (`auth_providers`
+    /// additive `importable`). Empty from older servers.
+    #[serde(default)]
+    pub importable: Vec<modron_protocol::ImportableSignInWire>,
     /// The router's default-model picture (answers to
     /// `router_defaults_req`; the settings defaults card renders it).
     pub router_defaults: Option<modron_protocol::RouterDefaults>,
@@ -2050,6 +2077,10 @@ pub struct ViewModelSnapshot {
     pub automations: Vec<modron_protocol::AutomationWire>,
     /// Provider auth rows (the settings providers card renders these).
     pub providers: Vec<modron_protocol::AuthProviderWire>,
+    /// External sign-ins the credentials screen can reuse (above the
+    /// provider list). Empty from older servers.
+    #[serde(default)]
+    pub importable: Vec<modron_protocol::ImportableSignInWire>,
     /// The router's default-model picture (the settings defaults card).
     pub router_defaults: Option<modron_protocol::RouterDefaults>,
     /// The model picker rows, one per catalog entry, in the server's
@@ -2245,6 +2276,7 @@ impl ViewModelSnapshot {
             sessions: vm.sessions.clone(),
             automations: vm.automations.clone(),
             providers: vm.providers.clone(),
+            importable: vm.importable.clone(),
             router_defaults: vm.router_defaults.clone(),
             models: vm
                 .models

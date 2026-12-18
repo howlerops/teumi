@@ -414,31 +414,42 @@ pub struct TaskRow {
 }
 
 /// One credentials row: the core's label and status (shown verbatim), and
-/// whether Enter starts the browser sign-in or opens the key entry.
+/// whether Enter starts the browser sign-in or opens the key entry. An
+/// `importable` row reuses an external sign-in (Claude Code / Codex).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthRow {
     pub id: String,
     pub label: String,
     pub status: String,
     pub oauth_capable: bool,
+    pub importable: bool,
 }
 
 impl AuthRow {
     /// The row's state: the core's status, overridden by a browser sign-in
-    /// running (or just ended) for this provider.
+    /// running (or just ended) for this provider. Importable rows stay
+    /// unset until reused.
     pub fn state(&self, progress: Option<&OAuthProgressView>) -> AuthState {
-        auth_state(&self.id, &self.status, progress)
+        if self.importable {
+            AuthState::NotSetUp
+        } else {
+            auth_state(&self.id, &self.status, progress)
+        }
     }
 
     /// The row as the screen shows it after its mark: the provider's name
-    /// and its state in plain words.
+    /// and its state in plain words (or the source for an importable row).
     pub fn line(&self, progress: Option<&OAuthProgressView>) -> String {
-        auth_row_line(&self.label, self.state(progress), &self.status)
+        if self.importable {
+            format!("{}  {}", self.label, self.status)
+        } else {
+            auth_row_line(&self.label, self.state(progress), &self.status)
+        }
     }
 
     /// Whether the core counts this row as signed in (not "not configured").
     pub fn signed_in(&self) -> bool {
-        auth_is_signed_in(&self.status)
+        !self.importable && auth_is_signed_in(&self.status)
     }
 }
 
@@ -475,18 +486,29 @@ impl SettingRow {
     }
 }
 
-/// The credentials rows from the snapshot's provider list, in the core's
-/// order. A row is OAuth-capable when the core says so.
+/// The credentials rows: importable reuse rows first, then the snapshot's
+/// provider list in the core's order. A row is OAuth-capable when the core
+/// says so.
 pub fn auth_rows(s: &ViewModelSnapshot) -> Vec<AuthRow> {
-    s.providers
+    let mut rows: Vec<AuthRow> = s
+        .importable
         .iter()
-        .map(|p| AuthRow {
-            id: p.id.clone(),
-            label: p.label.clone(),
-            status: p.status.clone(),
-            oauth_capable: p.oauth_capable,
+        .map(|i| AuthRow {
+            id: i.provider.clone(),
+            label: modron_mobile_core::view::importable_signin_label(&i.provider),
+            status: i.source.clone(),
+            oauth_capable: false,
+            importable: true,
         })
-        .collect()
+        .collect();
+    rows.extend(s.providers.iter().map(|p| AuthRow {
+        id: p.id.clone(),
+        label: p.label.clone(),
+        status: p.status.clone(),
+        oauth_capable: p.oauth_capable,
+        importable: false,
+    }));
+    rows
 }
 
 /// One model picker row: the model name and its line (`model (role)`).
@@ -786,10 +808,10 @@ impl Nav {
     }
 
     /// The API-key rows show the vault's state: saved, or not configured.
-    /// Subscription rows keep the core's state.
+    /// Subscription and importable reuse rows keep the core's state.
     fn apply_vault(&mut self) {
         let Some(rows) = &self.vault else { return };
-        for row in self.auth.iter_mut().filter(|r| !r.oauth_capable) {
+        for row in self.auth.iter_mut().filter(|r| !r.oauth_capable && !r.importable) {
             if let Some((_, set)) = rows.iter().find(|(id, _)| *id == row.id) {
                 row.status = if *set {
                     modron_mobile_core::view::VAULT_SAVED_LABEL.to_string()
@@ -1525,6 +1547,9 @@ impl Nav {
             }
             NavStep::Activate if self.top() == Screen::Auth && self.auth_key.is_none() => {
                 if let Some(row) = self.auth.get(self.selected).cloned() {
+                    if row.importable {
+                        return vec![UiAction::AuthImport(row.id)];
+                    }
                     if row.oauth_capable {
                         return vec![UiAction::AuthStart(row.id)];
                     }
@@ -1553,7 +1578,7 @@ impl Nav {
             }
             NavStep::KeyRow(index) if self.top() == Screen::Auth && self.auth_key.is_none() => {
                 self.selected = index.min(self.auth.len().saturating_sub(1));
-                if let Some(row) = self.auth.get(self.selected) {
+                if let Some(row) = self.auth.get(self.selected).filter(|r| !r.importable) {
                     self.auth_key = Some(row.id.clone());
                 }
             }
@@ -2241,6 +2266,30 @@ mod auth_tests {
         let mut nav = auth_nav(&snap);
         assert_eq!(nav.apply(NavStep::Activate), vec![UiAction::AuthStart("anthropic".into())]);
         assert_eq!(nav.view().auth_key, None);
+    }
+
+    #[test]
+    fn importable_rows_sit_above_providers_and_enter_imports() {
+        let snap = ViewModelSnapshot {
+            providers: vec![provider("anthropic", "Anthropic", "not configured", true)],
+            importable: vec![modron_protocol::ImportableSignInWire {
+                provider: "anthropic".into(),
+                source: "Claude Code (~/.claude/.credentials.json)".into(),
+            }],
+            ..Default::default()
+        };
+        let mut nav = auth_nav(&snap);
+        let view = nav.view();
+        assert_eq!(view.auth.len(), 2);
+        assert!(view.auth[0].importable);
+        assert_eq!(
+            view.auth[0].line(None),
+            "Use your Claude Code sign-in  Claude Code (~/.claude/.credentials.json)"
+        );
+        assert_eq!(nav.apply(NavStep::Activate), vec![UiAction::AuthImport("anthropic".into())]);
+        assert_eq!(nav.view().auth_key, None);
+        nav.apply(NavStep::Move(1));
+        assert_eq!(nav.apply(NavStep::Activate), vec![UiAction::AuthStart("anthropic".into())]);
     }
 
     #[test]
@@ -3196,12 +3245,14 @@ mod cloud_nav_tests {
                 label: "OpenAI".into(),
                 status: "not configured".into(),
                 oauth_capable: false,
+                importable: false,
             },
             AuthRow {
                 id: "anthropic".into(),
                 label: "Anthropic".into(),
                 status: "subscription (oauth)".into(),
                 oauth_capable: true,
+                importable: false,
             },
         ];
         let mut nav = Nav { auth: rows, ..Nav::default() };

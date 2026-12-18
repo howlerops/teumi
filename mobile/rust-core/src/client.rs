@@ -1182,6 +1182,19 @@ impl RemoteClient {
         ))
     }
 
+    /// Import a detected external sign-in (Claude Code / Codex) into
+    /// Modron's store. The outcome arrives as a note and refreshed rows
+    /// (including `importable`) land in the snapshot.
+    pub fn auth_import(&self, session_id: Uuid, provider: &str) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::AuthImport {
+                session_id,
+                provider: provider.into(),
+            },
+        ))
+    }
+
     /// Create an empty session without submitting a task.
     pub fn new_session(&self, title: Option<&str>) -> Result<(), ClientError> {
         self.explicit_session();
@@ -1715,7 +1728,10 @@ fn fold_frame(shared: &Shared, frame: Frame) {
         Payload::ConfigChanged { patch } => apply_config(vm, &patch),
         Payload::Sessions { sessions } => vm.sessions = sessions,
         Payload::Automations { rows } => vm.automations = rows,
-        Payload::AuthProviders { rows } => vm.providers = rows,
+        Payload::AuthProviders { rows, importable } => {
+            vm.providers = rows;
+            vm.importable = importable;
+        }
         Payload::RouterDefaults {
             authed,
             recommended_cheap,

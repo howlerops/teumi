@@ -501,8 +501,16 @@ pub enum Payload {
     Automations { rows: Vec<AutomationWire> },
     /// Answer to `publish_page`: the share URL of the rendered page.
     PagePublished { url: String },
-    /// Answer to `auth_providers`: one row per registry provider.
-    AuthProviders { rows: Vec<AuthProviderWire> },
+    /// Answer to `auth_providers`: one row per registry provider, plus any
+    /// external sign-ins the server can import (additive `importable`;
+    /// absent on older servers, empty when none).
+    /// UI effect: replace the credentials rows; show each `importable`
+    /// entry above the provider list as a reuse row (Enter imports it).
+    AuthProviders {
+        rows: Vec<AuthProviderWire>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        importable: Vec<ImportableSignInWire>,
+    },
     /// A run completed.
     TurnDone { summary: WireRunSummary },
     /// A run errored.
@@ -542,6 +550,13 @@ pub enum Payload {
     /// and the note is shown. Running sessions keep the provider object they
     /// were built with; removal does not stop them.
     AuthRemove { session_id: Uuid, provider: String },
+    /// Import a detected external sign-in (Claude Code / Codex) into
+    /// Modron's own token store. Local connections only. `provider` is a
+    /// discovery id (`anthropic` or `chatgpt`). Answered by a correlated
+    /// `note` and a fresh `auth_providers` frame (that provider leaves
+    /// `importable` and shows as signed in on its registry row).
+    /// UI effect: show the note; replace the credentials rows.
+    AuthImport { session_id: Uuid, provider: String },
     /// The router's default-model picture: what is signed in, the
     /// derived recommendation, and the active fallback chains. The
     /// settings page prefills its defaults card from this.
@@ -864,6 +879,17 @@ pub struct AuthProviderWire {
     /// "api key" | "subscription (oauth)" | "not configured"
     pub status: String,
     pub oauth_capable: bool,
+}
+
+/// An external sign-in the server found and can import into Modron's store
+/// (Claude Code, Codex). Additive on `auth_providers` (docs/PROTOCOL_V2.md
+/// section 7d).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportableSignInWire {
+    /// Discovery provider id (`anthropic` | `chatgpt`).
+    pub provider: String,
+    /// Human source label (e.g. "Claude Code (~/.claude/.credentials.json)").
+    pub source: String,
 }
 
 /// The session's context occupancy on the wire (H9b): the estimated size of
@@ -1504,6 +1530,63 @@ mod tests {
                 assert_eq!(provider, "anthropic");
             }
             _ => panic!("auth_remove did not round-trip to AuthRemove"),
+        }
+    }
+
+    /// `auth_import` and additive `auth_providers.importable` round-trip;
+    /// an older shape without `importable` still parses as empty.
+    #[test]
+    fn auth_import_and_importable_roundtrip() {
+        let session = Uuid::new_v4();
+        let frame = Frame::request(
+            11,
+            Payload::AuthImport {
+                session_id: session,
+                provider: "anthropic".into(),
+            },
+        );
+        assert_eq!(
+            serde_json::to_value(&frame.payload).unwrap()["type"],
+            "auth_import"
+        );
+        match roundtrip(&frame).payload {
+            Payload::AuthImport {
+                session_id,
+                provider,
+            } => {
+                assert_eq!(session_id, session);
+                assert_eq!(provider, "anthropic");
+            }
+            _ => panic!("auth_import did not round-trip"),
+        }
+
+        let with = Payload::AuthProviders {
+            rows: vec![AuthProviderWire {
+                id: "anthropic".into(),
+                label: "Anthropic".into(),
+                status: "not configured".into(),
+                oauth_capable: true,
+            }],
+            importable: vec![ImportableSignInWire {
+                provider: "anthropic".into(),
+                source: "Claude Code (~/.claude/.credentials.json)".into(),
+            }],
+        };
+        let json = serde_json::to_string(&with).unwrap();
+        assert!(json.contains("importable"), "{json}");
+        match serde_json::from_str::<Payload>(&json).unwrap() {
+            Payload::AuthProviders { importable, .. } => {
+                assert_eq!(importable[0].provider, "anthropic");
+            }
+            _ => panic!("expected auth_providers"),
+        }
+        let legacy = r#"{"type":"auth_providers","rows":[]}"#;
+        match serde_json::from_str::<Payload>(legacy).unwrap() {
+            Payload::AuthProviders { rows, importable } => {
+                assert!(rows.is_empty());
+                assert!(importable.is_empty());
+            }
+            _ => panic!("legacy auth_providers must parse"),
         }
     }
 

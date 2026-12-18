@@ -1122,6 +1122,7 @@ async fn auth_remove_sends_the_provider_and_folds_the_refreshed_rows() {
                         status: "not configured".into(),
                         oauth_capable: true,
                     }],
+                    importable: Vec::new(),
                 },
             },
         )

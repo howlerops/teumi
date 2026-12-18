@@ -198,6 +198,8 @@ pub enum UiAction {
     ListAuth,
     /// Credentials: start the server-side browser sign-in for a provider.
     AuthStart(String),
+    /// Credentials: import a detected external sign-in (Claude Code / Codex).
+    AuthImport(String),
     /// Credentials: save a pasted API key. The key never appears in logs:
     /// [`SecretKey`] prints redacted.
     SetKey(SecretKey),
