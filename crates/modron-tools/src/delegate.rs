@@ -328,6 +328,8 @@ async fn run_batch(
 
     let share = MAX_BATCH_BYTES / labels.len();
     let mut usage = modron_core::Usage::default();
+    let mut spend_usd = 0.0;
+    let mut model_tokens: std::collections::BTreeMap<String, u64> = Default::default();
     let mut ok = 0usize;
     let mut sections = Vec::with_capacity(labels.len());
     for (index, (label, report)) in labels.iter().zip(reports).enumerate() {
@@ -335,6 +337,10 @@ async fn run_batch(
         let section = match report {
             Some((Ok(report), typed)) => {
                 add_usage(&mut usage, &report.usage);
+                spend_usd += report.spend_usd;
+                if !report.model.is_empty() {
+                    *model_tokens.entry(report.model.clone()).or_default() += report.usage.total();
+                }
                 let (state, text) = match typed {
                     _ if report.killed => ("stopped", report.brief),
                     Some(Ok(value)) => {
@@ -385,7 +391,14 @@ async fn run_batch(
         ),
         is_error: ok == 0,
         usage: Some(usage),
-        meta: None,
+        meta: Some(serde_json::json!({
+            "delegated_spend_usd": spend_usd,
+            "delegated_model": model_tokens
+                .into_iter()
+                .max_by_key(|(_, tokens)| *tokens)
+                .map(|(model, _)| model)
+                .unwrap_or_default(),
+        })),
     }
 }
 
@@ -430,6 +443,7 @@ async fn finish_typed(
         Ok(fixed) => {
             add_usage(&mut report.usage, &fixed.usage);
             report.turns = report.turns.saturating_add(fixed.turns);
+            report.spend_usd += fixed.spend_usd;
             subagent_output::typed_result(schema, &fixed.brief)
         }
         Err(e) => Err(format!("{problem} (repair failed: {e})")),
@@ -736,6 +750,7 @@ impl Tool for DelegateTool {
                         }
                     }
                 }
+                let meta = modron_core::subagent::spend_meta(&report);
                 let mut brief = report.brief;
                 if isolate {
                     brief = format!(
@@ -756,7 +771,7 @@ impl Tool for DelegateTool {
                     content: body,
                     is_error: killed || mismatch || brief.is_empty(),
                     usage: Some(report.usage),
-                    meta: None,
+                    meta: Some(meta),
                 })
             }
             Err(e) => Err(internal_tool_error(NAME, e.to_string())),

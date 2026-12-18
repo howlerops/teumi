@@ -39,6 +39,9 @@ struct MeterState {
     usage: crate::Usage,
     /// The child's priced spend in USD (0 with no price lookup).
     spend_usd: f64,
+    /// Tokens per model the child's own turns used (delegated usage of its
+    /// own children is left out).
+    model_tokens: std::collections::BTreeMap<String, u64>,
 }
 
 impl ChildMeter {
@@ -59,6 +62,16 @@ impl ChildMeter {
     /// The child's usage so far (a killed child reports what it spent).
     fn usage(&self) -> crate::Usage {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).usage
+    }
+
+    /// The model that took most of the child's tokens ("" before any turn).
+    fn main_model(&self) -> String {
+        let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        s.model_tokens
+            .iter()
+            .max_by_key(|(_, tokens)| **tokens)
+            .map(|(model, _)| model.clone())
+            .unwrap_or_default()
     }
 
     /// The child's priced spend so far.
@@ -95,11 +108,16 @@ impl MeteredStore {
                         .usage
                         .cached_input_tokens
                         .saturating_add(usage.cached_input_tokens);
+                    // A nested delegate's usage is logged as
+                    // `subagent (<tool>: <model>)`: price it at that model.
+                    let priced = delegated_model(model).unwrap_or(model);
                     if let Some(lookup) = self.meter.price.as_ref() {
-                        if let Some((in_per_m, out_per_m)) = lookup(model) {
-                            s.spend_usd += usage.input_tokens as f64 / 1_000_000.0 * in_per_m
-                                + usage.output_tokens as f64 / 1_000_000.0 * out_per_m;
+                        if let Some(price) = lookup(priced) {
+                            s.spend_usd += crate::usage_cost_usd(price, usage);
                         }
+                    }
+                    if !model.starts_with("subagent (") {
+                        *s.model_tokens.entry(model.clone()).or_default() += usage.total();
                     }
                 }
                 SessionEvent::TurnTrace { turn, .. } => s.turns = s.turns.max(*turn),
@@ -301,6 +319,26 @@ pub struct ExploreReport {
     /// Priced spend of the child in USD (0 without a price lookup). Team
     /// mode sums it against the spend cap.
     pub spend_usd: f64,
+    /// The model that took most of the child's tokens ("" when unknown).
+    pub model: String,
+}
+
+/// The model inside a delegated usage label (`subagent (delegate:
+/// deepseek-flash)` -> `deepseek-flash`); `None` for any other label.
+pub fn delegated_model(label: &str) -> Option<&str> {
+    let inner = label.strip_prefix("subagent (")?.strip_suffix(')')?;
+    let (_, model) = inner.split_once(": ")?;
+    let model = model.trim();
+    (!model.is_empty()).then_some(model)
+}
+
+/// The `ToolOutcome::meta` a subagent tool returns so the parent charges
+/// the child's spend at the child's own model, not the parent's.
+pub fn spend_meta(report: &ExploreReport) -> serde_json::Value {
+    serde_json::json!({
+        "delegated_spend_usd": report.spend_usd,
+        "delegated_model": report.model,
+    })
 }
 
 /// Run one explore subagent (read-only, cheap tier, no persona).
@@ -836,6 +874,7 @@ async fn run_child(
                 turns,
                 killed: true,
                 spend_usd: meter.spend_usd(),
+                model: meter.main_model(),
             });
         }
     };
@@ -865,6 +904,7 @@ async fn run_child(
         turns,
         killed: false,
         spend_usd: meter.spend_usd(),
+        model: meter.main_model(),
     })
 }
 
@@ -1062,6 +1102,18 @@ pub fn new_worktree_id() -> String {
 #[cfg(test)]
 mod label_tests {
     use super::child_label;
+
+    #[test]
+    fn delegated_model_reads_the_usage_label() {
+        use super::delegated_model;
+        assert_eq!(
+            delegated_model("subagent (delegate: deepseek-flash)"),
+            Some("deepseek-flash")
+        );
+        assert_eq!(delegated_model("subagent (delegate)"), None);
+        assert_eq!(delegated_model("claude-opus-5-5"), None);
+        assert_eq!(delegated_model("subagent (delegate: )"), None);
+    }
 
     #[test]
     fn label_joins_agent_and_description() {

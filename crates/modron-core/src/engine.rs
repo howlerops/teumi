@@ -1540,13 +1540,29 @@ impl Engine {
             // accounting to the token.
             if let Some(usage) = outcome.usage {
                 state.governor.feed_turn(usage);
-                state.spend_usd += self.turn_cost_usd(model, &usage);
+                // The child priced its own turns at its own models; only a
+                // tool that reports no spend is charged at this turn's model.
+                let meta = outcome.meta.as_ref();
+                let child_spend = meta
+                    .and_then(|m| m.get("delegated_spend_usd"))
+                    .and_then(|v| v.as_f64());
+                let child_model = meta
+                    .and_then(|m| m.get("delegated_model"))
+                    .and_then(|v| v.as_str())
+                    .filter(|m| !m.is_empty());
+                state.spend_usd += match child_spend {
+                    Some(usd) if usd.is_finite() && usd >= 0.0 => usd,
+                    _ => self.turn_cost_usd(model, &usage),
+                };
                 add_usage(&mut state.total, &usage);
                 self.store
                     .append(
                         session_id,
                         &SessionEvent::Usage {
-                            model: format!("subagent ({})", call.name),
+                            model: match child_model {
+                                Some(child) => format!("subagent ({}: {child})", call.name),
+                                None => format!("subagent ({})", call.name),
+                            },
                             usage,
                         },
                     )
@@ -1628,13 +1644,7 @@ impl Engine {
         let Some(lookup) = self.config.price_lookup.as_ref() else {
             return 0.0;
         };
-        match lookup(model) {
-            Some((in_per_m, out_per_m)) => {
-                usage.input_tokens as f64 / 1_000_000.0 * in_per_m
-                    + usage.output_tokens as f64 / 1_000_000.0 * out_per_m
-            }
-            None => 0.0,
-        }
+        lookup(model).map_or(0.0, |price| crate::usage_cost_usd(price, usage))
     }
 
     /// System prompt for the whole run: `config.system` if the caller set one,
@@ -4537,6 +4547,90 @@ mod tests {
             summary.answer.contains("spend cap"),
             "the cap note is still appended: {:?}",
             summary.answer
+        );
+    }
+
+    /// A stand-in for `delegate`: spent a million tokens behind its
+    /// interface, priced by the child at $0.01.
+    struct CheapChildTool;
+    #[async_trait]
+    impl Tool for CheapChildTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "delegate".into(),
+                description: "test delegate".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        async fn execute(&self, _args: serde_json::Value, _ctx: &ToolCtx) -> Result<ToolOutcome> {
+            Ok(ToolOutcome {
+                content: "child done".into(),
+                is_error: false,
+                usage: Some(Usage {
+                    input_tokens: 1_000_000,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                }),
+                meta: Some(json!({
+                    "delegated_spend_usd": 0.01,
+                    "delegated_model": "cheap-partner",
+                })),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_spend_is_charged_at_the_child_price() {
+        // The lead's model costs $10 per million input tokens. Charging the
+        // child's million tokens at that rate would trip the $0.50 cap; the
+        // child's own $0.01 does not.
+        use crate::SessionStore;
+        use std::collections::HashMap;
+        let store = Arc::new(crate::testing::InMemoryStore::default());
+        let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
+        providers.insert(
+            "mock".into(),
+            Arc::new(crate::testing::MockProvider::with_script(vec![
+                call("delegate"),
+                TurnResponse {
+                    text: "all done".into(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    stop_reason: StopReason::EndTurn,
+                    provider_blocks: Vec::new(),
+                },
+            ])),
+        );
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(CheapChildTool));
+        let engine = Engine {
+            selector: Arc::new(crate::testing::StaticSelector::new("lead", "mock")),
+            providers,
+            tools: Arc::new(tools),
+            store: store.clone(),
+            config: EngineConfig {
+                max_cost_usd: Some(0.5),
+                price_lookup: Some(Arc::new(|_: &str| Some((10.0, 10.0)))),
+                approvals: crate::ApprovalPolicy {
+                    mode: ApprovalMode::ApproveAll,
+                    ..crate::ApprovalPolicy::default()
+                },
+                ..EngineConfig::default()
+            },
+        };
+        let summary = engine.run_task("lead and partner").await.unwrap();
+        assert!(
+            !summary.answer.contains("spend cap"),
+            "the child's spend is its own price: {:?}",
+            summary.answer
+        );
+        let events = store.load(summary.session_id).await.unwrap();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                SessionEvent::Usage { model, .. } if model == "subagent (delegate: cheap-partner)"
+            )),
+            "the log names the child's model"
         );
     }
 
