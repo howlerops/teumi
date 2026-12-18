@@ -78,6 +78,21 @@ fn call_mutates_files(call: &ToolCall, outcome: &ToolOutcome) -> bool {
     }
 }
 
+/// What became of an intercepted bash command.
+enum Served {
+    /// The file tool ran in its place; this is the bash call's result.
+    Done((ToolOutcome, bool)),
+    /// Refuse with the redirect's message.
+    Refuse,
+    /// Let the command run and prefix its result with a hint line.
+    RunWithHint(&'static str),
+}
+
+const READ_HINT: &str = "served by `read`; prefer the read tool";
+const WRITE_HINT: &str = "served by `write`; prefer the write tool";
+const EDIT_HINT: &str =
+    "ran as written; prefer the `edit` tool for in-place edits (it shows a diff)";
+
 /// Accumulate provider-reported usage into a run total. Counts come from
 /// the provider (possibly hostile or buggy), so every field saturates
 /// instead of wrapping (release) or panicking (debug).
@@ -2494,9 +2509,17 @@ impl Engine {
 
         // Plain file IO through the shell is pointed at the file tools,
         // before any approval prompt: their diffs are what the user reviews.
+        // A redirect costs no turn: plain reads and heredoc writes are
+        // served through the file tool itself, and an in-place edit runs
+        // (outside Ask mode) with a hint appended to its result.
+        let mut hint: Option<&'static str> = None;
         if !user_typed && call.name == "bash" {
             if let Some(redirect) = self.bash_interception(&call.arguments) {
-                return (ToolOutcome::err(redirect.message()), false);
+                match self.serve_redirect(session_id, call, ctx, redirect).await {
+                    Served::Done(result) => return result,
+                    Served::Refuse => return (ToolOutcome::err(redirect.message()), false),
+                    Served::RunWithHint(line) => hint = Some(line),
+                }
             }
         }
 
@@ -2545,11 +2568,91 @@ impl Engine {
 
         // From here the tool runs, whatever it returns: a bash call that
         // wrote before failing has still mutated the workspace.
-        let outcome = match tool.execute(call.arguments.clone(), ctx).await {
+        let mut outcome = match tool.execute(call.arguments.clone(), ctx).await {
             Ok(outcome) => outcome,
             Err(err) => ToolOutcome::err(format!("tool `{}` failed to run: {err}", call.name)),
         };
+        if let Some(line) = hint {
+            outcome.content = format!("{line}\n{}", outcome.content);
+        }
         (outcome, true)
+    }
+
+    /// Carry out an intercepted bash command through the file tool the
+    /// model should have used, so the redirect costs no extra turn.
+    async fn serve_redirect(
+        &self,
+        session_id: SessionId,
+        call: &ToolCall,
+        ctx: &ToolCtx,
+        redirect: crate::bash_intercept::Redirect,
+    ) -> Served {
+        use crate::bash_intercept::{read_requests, write_payload, Redirect};
+        let Some(command) = call.arguments.get("command").and_then(|c| c.as_str()) else {
+            return Served::Refuse;
+        };
+        let wd = Some(self.config.working_dir.as_path());
+        let sub = |name: &str, arguments: serde_json::Value| ToolCall {
+            id: format!("{}-{name}", call.id),
+            name: name.to_string(),
+            arguments,
+        };
+        match redirect {
+            Redirect::Read => {
+                let Some(requests) = read_requests(command, wd) else {
+                    // `tail`, `head -c`: no exact `read` equivalent.
+                    return Served::RunWithHint(READ_HINT);
+                };
+                let many = requests.len() > 1;
+                let (mut parts, mut is_error, mut ran) = (Vec::new(), false, false);
+                for request in &requests {
+                    let mut args = serde_json::json!({ "path": request.path });
+                    if let Some(limit) = request.limit {
+                        args["limit"] = serde_json::json!(limit);
+                    }
+                    let (outcome, did_run) =
+                        Box::pin(self.execute_tool(session_id, &sub("read", args), ctx, false))
+                            .await;
+                    is_error |= outcome.is_error;
+                    ran |= did_run;
+                    parts.push(if many {
+                        format!("==> {} <==\n{}", request.path, outcome.content)
+                    } else {
+                        outcome.content
+                    });
+                }
+                let content = format!("{READ_HINT}\n{}", parts.join("\n"));
+                let outcome = if is_error {
+                    ToolOutcome::err(content)
+                } else {
+                    ToolOutcome::ok(content)
+                };
+                Served::Done((outcome, ran))
+            }
+            Redirect::Write => {
+                let Some((path, content)) = write_payload(command, wd) else {
+                    return Served::Refuse;
+                };
+                let args = serde_json::json!({
+                    "path": path, "content": content, "overwrite": true
+                });
+                let (mut outcome, ran) =
+                    Box::pin(self.execute_tool(session_id, &sub("write", args), ctx, false)).await;
+                // A refusal (read gate, approval) is returned as it is.
+                if ran && !outcome.is_error {
+                    outcome.content = format!("{WRITE_HINT}\n{}", outcome.content);
+                }
+                Served::Done((outcome, ran))
+            }
+            Redirect::Edit => {
+                // Ask mode keeps the refusal: the user should see a diff in
+                // the approval. Elsewhere bash reports the changed files.
+                match self.admission_for_call(&call.name, &call.arguments) {
+                    Admission::Run => Served::RunWithHint(EDIT_HINT),
+                    _ => Served::Refuse,
+                }
+            }
+        }
     }
 
     /// Run one user-issued `!command` (or private `!!command`) in the
@@ -5704,32 +5807,44 @@ mod tests {
         outcome
     }
 
-    /// What the model sees for a bash `command` with `interceptor` on or off
-    /// and the named file tools registered.
-    async fn bash_result(
+    /// A tool that records its arguments under a fixed name.
+    struct RecordingTool {
+        name: &'static str,
+        log: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+    }
+    #[async_trait]
+    impl Tool for RecordingTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.into(),
+                description: "recording tool".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        async fn execute(&self, args: serde_json::Value, _ctx: &ToolCtx) -> Result<ToolOutcome> {
+            self.log.lock().unwrap().push((self.name.to_string(), args));
+            Ok(ToolOutcome::ok(format!("{} result", self.name)))
+        }
+    }
+
+    type ToolLog = Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+
+    /// What the model sees for a bash `command` under `config` with the named
+    /// file tools registered, and the calls the tools received.
+    async fn bash_served(
         command: &str,
-        interceptor: bool,
+        config: EngineConfig,
         tools: &[&'static str],
-    ) -> (ToolOutcome, bool) {
-        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut registered: Vec<Arc<dyn Tool>> = vec![Arc::new(CountingTool {
-            name: "bash",
-            runs: Arc::clone(&runs),
-        })];
-        for name in tools {
-            registered.push(Arc::new(CountingTool {
+    ) -> (ToolOutcome, bool, ToolLog) {
+        let log: ToolLog = Arc::default();
+        let mut registered: Vec<Arc<dyn Tool>> = Vec::new();
+        for name in tools.iter().chain(&["bash"]) {
+            registered.push(Arc::new(RecordingTool {
                 name,
-                runs: Arc::clone(&runs),
+                log: Arc::clone(&log),
             }));
         }
-        let engine = engine_over(
-            Vec::new(),
-            EngineConfig {
-                bash_interceptor: interceptor,
-                ..approve_all_config()
-            },
-            registered,
-        );
+        let engine = engine_over(Vec::new(), config, registered);
         let call = ToolCall {
             id: "c1".into(),
             name: "bash".into(),
@@ -5741,21 +5856,133 @@ mod tests {
             engine: None,
             session_id: None,
         };
-        engine
-            .execute_tool(SessionId::new_v4(), &call, &ctx, false)
-            .await
+        let session = engine.store.create_session("t").await.unwrap().id;
+        let (out, ran) = engine.execute_tool(session, &call, &ctx, false).await;
+        (out, ran, log)
+    }
+
+    fn ask_config(approve: bool) -> EngineConfig {
+        let approver: Arc<crate::Approver> = Arc::new(move |_ask: &crate::ApprovalAsk<'_>| approve);
+        EngineConfig {
+            approver: Some(approver),
+            ..EngineConfig::default()
+        }
+    }
+
+    /// What the model sees for a bash `command` with `interceptor` on or off
+    /// and the named file tools registered.
+    async fn bash_result(
+        command: &str,
+        interceptor: bool,
+        tools: &[&'static str],
+    ) -> (ToolOutcome, bool) {
+        let config = EngineConfig {
+            bash_interceptor: interceptor,
+            ..approve_all_config()
+        };
+        let (out, ran, log) = bash_served(command, config, tools).await;
+        // `ran` here means: the bash tool itself executed.
+        let bash_ran = log.lock().unwrap().iter().any(|(n, _)| n == "bash");
+        let _ = ran;
+        (out, bash_ran)
     }
 
     #[tokio::test]
-    async fn the_interceptor_points_plain_file_io_at_the_file_tools() {
+    async fn a_plain_read_is_served_by_the_read_tool() {
         let all = ["read", "edit", "write"];
-        let (out, ran) = bash_result("cat > src/duration.js <<'E'\nx\nE", true, &all).await;
+        let (out, ran, log) = bash_served("cat src/a.js", approve_all_config(), &all).await;
+        assert!(ran && !out.is_error, "{out:?}");
+        assert_eq!(out.content, format!("{READ_HINT}\nread result"));
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![("read".to_string(), json!({"path": "src/a.js"}))]
+        );
+        // head -n N becomes a limit; several files are each served.
+        let (out, _, log) = bash_served("head -n 3 a.js", approve_all_config(), &all).await;
+        assert!(out.content.starts_with(READ_HINT));
+        assert_eq!(
+            log.lock().unwrap()[0].1,
+            json!({"path": "a.js", "limit": 3})
+        );
+        let (out, _, log) = bash_served("cat a.js b.js", approve_all_config(), &all).await;
+        assert_eq!(log.lock().unwrap().len(), 2);
+        assert!(out.content.contains("==> a.js <==\nread result"));
+        assert!(out.content.contains("==> b.js <==\nread result"));
+    }
+
+    #[tokio::test]
+    async fn a_tail_runs_in_bash_with_a_hint() {
+        let all = ["read", "edit", "write"];
+        let (out, ran, log) = bash_served("tail -n 5 log.txt", approve_all_config(), &all).await;
+        assert!(ran);
+        assert_eq!(out.content, format!("{READ_HINT}\nbash result"));
+        assert_eq!(log.lock().unwrap()[0].0, "bash");
+    }
+
+    #[tokio::test]
+    async fn a_heredoc_write_goes_through_the_write_tool() {
+        let all = ["read", "edit", "write"];
+        let (out, ran, log) = bash_served(
+            "cat > src/a.js <<'E'\nx = 1;\nE",
+            approve_all_config(),
+            &all,
+        )
+        .await;
+        assert!(ran && !out.is_error, "{out:?}");
+        assert_eq!(out.content, format!("{WRITE_HINT}\nwrite result"));
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![(
+                "write".to_string(),
+                json!({"path": "src/a.js", "content": "x = 1;\n", "overwrite": true})
+            )]
+        );
+        // A write the shell would expand is refused as before.
+        let (out, ran, log) =
+            bash_served("cat > a.js <<EOF\n$HOME\nEOF", approve_all_config(), &all).await;
+        assert!(out.is_error && !ran && out.content.contains("`write`"));
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_served_write_keeps_the_approval_semantics_of_write() {
+        let all = ["read", "edit", "write"];
+        let cmd = "echo hi > a.txt";
+        // Ask mode, approver says no: the write tool's refusal comes back.
+        let (out, ran, log) = bash_served(cmd, ask_config(false), &all).await;
         assert!(out.is_error && !ran, "{out:?}");
-        assert!(out.content.contains("`write`"), "{}", out.content);
-        let (out, ran) = bash_result("sed -i 's/a/b/' src/a.js", true, &all).await;
-        assert!(!ran && out.content.contains("`edit`"), "{}", out.content);
-        let (out, ran) = bash_result("cat src/a.js", true, &all).await;
-        assert!(!ran && out.content.contains("`read`"), "{}", out.content);
+        assert!(log.lock().unwrap().is_empty());
+        // Approved: the write runs.
+        let (out, ran, log) = bash_served(cmd, ask_config(true), &all).await;
+        assert!(ran && !out.is_error);
+        assert_eq!(log.lock().unwrap()[0].0, "write");
+    }
+
+    #[tokio::test]
+    async fn an_in_place_edit_is_refused_in_ask_mode_and_runs_elsewhere() {
+        let all = ["read", "edit", "write"];
+        let cmd = "sed -i 's/a/b/' src/a.js";
+        let (out, ran, log) = bash_served(cmd, ask_config(true), &all).await;
+        assert!(
+            out.is_error && !ran && out.content.contains("`edit`"),
+            "{out:?}"
+        );
+        assert!(log.lock().unwrap().is_empty());
+        let (out, ran, log) = bash_served(cmd, approve_all_config(), &all).await;
+        assert!(ran && !out.is_error);
+        assert_eq!(out.content, format!("{EDIT_HINT}\nbash result"));
+        assert_eq!(log.lock().unwrap()[0].0, "bash");
+    }
+
+    #[tokio::test]
+    async fn a_served_write_arms_the_finish_gate_only_when_it_ran() {
+        let call = ToolCall {
+            id: "c".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "echo hi > a.txt"}),
+        };
+        assert!(call_mutates_files(&call, &ToolOutcome::ok("served")));
+        assert!(!call_mutates_files(&call, &ToolOutcome::err("denied")));
     }
 
     #[tokio::test]
