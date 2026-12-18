@@ -280,9 +280,8 @@ fn manual_provider_flow(
     write!(stdout, "  press Enter to open, or type the key now: ")?;
     stdout.flush()?;
 
-    let mut key_line = String::new();
-    stdin.read_line(&mut key_line)?;
-    let key = key_line.trim().to_string();
+    // Hidden on a terminal: a key typed here must not echo.
+    let key = crate::secret::read_secret("")?;
 
     if key.is_empty() {
         // Open the browser and prompt again.
@@ -290,12 +289,11 @@ fn manual_provider_flow(
         writeln!(stdout, "  opened {} — paste your key here:", opt.key_url)?;
         write!(stdout, "  key: ")?;
         stdout.flush()?;
-        let mut key2 = String::new();
-        stdin.read_line(&mut key2)?;
-        if key2.trim().is_empty() {
+        let key2 = crate::secret::read_secret("")?;
+        if key2.is_empty() {
             anyhow::bail!("no key provided — set {} and rerun", opt.env_var);
         }
-        return save_and_confirm(opt, key2.trim());
+        return save_and_confirm(opt, &key2);
     }
 
     save_and_confirm(opt, &key)
@@ -343,7 +341,8 @@ fn save_and_confirm(opt: &ProviderOption, key: &str) -> anyhow::Result<String> {
     writeln!(std::io::stdout())?;
     writeln!(
         std::io::stdout(),
-        "  ✓ key saved to {} (mode 0600)",
+        "  ✓ saved {} - key stored in {} (mode 0600)",
+        crate::secret::mask(key),
         path.display()
     )?;
     writeln!(std::io::stdout(), "  ✓ default provider: {provider_id}\n")?;

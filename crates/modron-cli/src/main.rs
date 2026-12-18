@@ -25,6 +25,7 @@ pub mod config;
 pub mod evals;
 mod mcp_preset;
 mod mcp_trust;
+mod secret;
 pub mod upgrade;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
