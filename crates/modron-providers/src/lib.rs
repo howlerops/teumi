@@ -12,6 +12,7 @@
 //! serving SSE fixtures (see `tests/streaming_fixtures.rs`).
 
 pub mod anthropic;
+pub mod claude_code;
 pub mod factory;
 pub mod http;
 pub mod openai_compat;

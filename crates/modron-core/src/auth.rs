@@ -775,12 +775,11 @@ pub mod discovery {
             DetectedCredentials::Anthropic {
                 access_token,
                 refresh_token,
-            } => oauth::save_tokens(&oauth::TokenSet {
-                access_token: access_token.clone(),
-                refresh_token: refresh_token.clone(),
-                expires_in: None,
-                id_token: None,
-            }),
+            } => {
+                let mut tokens = oauth::TokenSet::new(access_token.clone());
+                tokens.refresh_token = refresh_token.clone();
+                oauth::save_tokens(&tokens)
+            }
         }
     }
 
@@ -1281,9 +1280,9 @@ mod tests {
 // Moved from modron-cli so the TUI can run the same flow interactively.
 // Flow (RFC 7636): prepare_login() builds the authorize URL (pure);
 // wait_for_callback() listens once on localhost; exchange_code() trades
-// the code for tokens at the documented endpoint. STATUS: unverified
-// against the live endpoint (needs a subscription + browser round-trip).
-// ToS-gray: API keys remain the first-class path.
+// the code for tokens at api.anthropic.com. Refresh renews at
+// platform.claude.com (Claude Code / omp wire). ToS-gray: API keys remain
+// the first-class path.
 
 #[cfg(test)]
 mod remove_credential_tests {
@@ -1465,8 +1464,31 @@ pub mod oauth {
     /// widely-integrated id for subscription flows.
     pub const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
     pub const AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
-    pub const TOKEN_URL: &str = "https://console.anthropic.com/v1/oauth/token";
-    pub const SCOPES: &str = "org:create_api_key user:profile user:inference";
+    /// Authorization-code exchange (login). Claude Code / omp use the
+    /// api.anthropic.com token endpoint here — console.anthropic.com issues
+    /// console-only tokens that cannot drive Messages inference.
+    pub const EXCHANGE_URL: &str = "https://api.anthropic.com/v1/oauth/token";
+    /// Refresh renewals go through platform.claude.com (Claude Code's
+    /// axios path); login and refresh URLs are intentionally different.
+    pub const REFRESH_URL: &str = "https://platform.claude.com/v1/oauth/token";
+    /// Back-compat alias for the login exchange URL.
+    pub const TOKEN_URL: &str = EXCHANGE_URL;
+    /// Login scopes (Claude Code / omp `anthropic.kdl`).
+    pub const SCOPES: &str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
+    /// Refresh scopes: Claude Code's set — `org:create_api_key` is login-only;
+    /// `user:plugins` is refresh-only. A grant from before a scope existed
+    /// falls back to a no-scope retry on `invalid_scope`.
+    pub const REFRESH_SCOPES: &str =
+        "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins";
+    /// axios version bundled by Claude Code 2.1.336; its default User-Agent
+    /// signs the OAuth token refresh.
+    pub const CLAUDE_CODE_AXIOS_VERSION: &str = "1.15.2";
+    /// Renew within this window of the server-reported access expiry
+    /// (Claude Code / omp `window-ms 300000`).
+    pub const REFRESH_WINDOW_MS: u64 = 300_000;
+    /// Absolute lifetime of an Anthropic OAuth grant family after interactive
+    /// login (~30 days). Refresh-token rotation does not extend it.
+    pub const GRANT_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
     /// The localhost callback port (one-shot listener).
     pub const CALLBACK_PORT: u16 = 54545;
 
@@ -1747,7 +1769,7 @@ pub mod oauth {
     /// the body — learned live: form encoding or a missing state both
     /// answer "Invalid request format".
     pub async fn exchange_code(session: &LoginSession, code: &str) -> anyhow::Result<TokenSet> {
-        exchange_code_at(TOKEN_URL, session, code).await
+        exchange_code_at(EXCHANGE_URL, session, code).await
     }
 
     /// Endpoint-parameterized [`exchange_code`] (tests point it at a
@@ -1775,10 +1797,16 @@ pub mod oauth {
         let (status, text) = read_token_response(response).await?;
         let body: Value = serde_json::from_str(&text)
             .map_err(|e| anyhow!("HTTP {status}: malformed token response: {e}"))?;
-        parse_token_response(&body).map_err(|e| match status.is_success() {
+        if let Some(err) = oauth_error_message(&body) {
+            return Err(anyhow!("HTTP {status}: {err}"));
+        }
+        let mut tokens = parse_token_response(&body).map_err(|e| match status.is_success() {
             true => e,
             false => anyhow!("HTTP {status}: {e:#}"),
-        })
+        })?;
+        stamp_absolute_expiry(&mut tokens);
+        tokens.granted_at_ms = Some(now_ms());
+        Ok(tokens)
     }
 
     /// The JSON body of the authorization_code exchange (mirrors Claude
@@ -1794,33 +1822,162 @@ pub mod oauth {
         })
     }
 
-    /// Refresh a Claude-subscription access token. Same custom-JSON
-    /// endpoint; refresh tokens ROTATE — the response carries a NEW
-    /// refresh_token and the old one dies, so callers must persist the
-    /// returned pair.
-    /// Endpoint-parameterized refresh (tests point it at a
-    /// mock and assert the wire format).
+    /// Refresh a Claude-subscription access token at [`REFRESH_URL`].
+    /// Refresh tokens ROTATE — the response carries a NEW refresh_token
+    /// and the old one dies, so callers must persist the returned pair.
+    pub async fn refresh_tokens(refresh_token: &str) -> anyhow::Result<TokenSet> {
+        refresh_tokens_at(REFRESH_URL, refresh_token).await
+    }
+
+    /// Endpoint-parameterized refresh (tests point it at a mock and
+    /// assert the wire format). Matches Claude Code: JSON body with
+    /// refresh scopes, axios Accept/User-Agent headers, and one retry
+    /// without `scope` when the server answers `invalid_scope`.
     pub async fn refresh_tokens_at(
         token_url: &str,
         refresh_token: &str,
     ) -> anyhow::Result<TokenSet> {
+        match refresh_tokens_once(token_url, refresh_token, true).await {
+            Ok(tokens) => Ok(tokens),
+            Err(err) if is_invalid_scope(&err.to_string()) => {
+                refresh_tokens_once(token_url, refresh_token, false).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn refresh_tokens_once(
+        token_url: &str,
+        refresh_token: &str,
+        with_scopes: bool,
+    ) -> anyhow::Result<TokenSet> {
         let client = oauth_client()?;
+        let mut body = json!({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": CLIENT_ID,
+        });
+        if with_scopes {
+            body["scope"] = json!(REFRESH_SCOPES);
+        }
         let response = client
             .post(token_url)
-            .json(&json!({
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-                "client_id": CLIENT_ID,
-            }))
+            .header("Accept", "application/json, text/plain, */*")
+            .header("User-Agent", format!("axios/{CLAUDE_CODE_AXIOS_VERSION}"))
+            .json(&body)
             .send()
             .await?;
         let (status, text) = read_token_response(response).await?;
-        let body: Value = serde_json::from_str(&text)
+        let parsed: Value = serde_json::from_str(&text)
             .map_err(|e| anyhow!("HTTP {status}: malformed token response: {e}"))?;
-        parse_token_response(&body).map_err(|e| match status.is_success() {
+        if let Some(err) = oauth_error_message(&parsed) {
+            let msg = format!("HTTP {status}: {err}");
+            return Err(anyhow!(msg));
+        }
+        let mut tokens = parse_token_response(&parsed).map_err(|e| match status.is_success() {
             true => e,
             false => anyhow!("HTTP {status}: {e:#}"),
+        })?;
+        stamp_absolute_expiry(&mut tokens);
+        // Org is fixed at login; never rewrite it from a refresh response.
+        tokens.org_id = None;
+        tokens.org_name = None;
+        Ok(tokens)
+    }
+
+    fn is_invalid_scope(message: &str) -> bool {
+        message.contains("invalid_scope")
+    }
+
+    /// Surface Anthropic's token-endpoint error object when present.
+    fn oauth_error_message(body: &Value) -> Option<String> {
+        let error = body.get("error")?.as_str()?;
+        let description = body
+            .get("error_description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        Some(if description.is_empty() {
+            error.to_string()
+        } else {
+            format!("{error}: {description}")
         })
+    }
+
+    /// True when a refresh failure means the grant is dead and only a
+    /// fresh interactive login recovers it. Claude Code ends a login only
+    /// on `invalid_grant`; a held account (`account_on_hold`) can appeal.
+    pub fn is_definitive_oauth_failure(message: &str) -> bool {
+        let lower = message.to_ascii_lowercase();
+        lower.contains("invalid_grant") && !lower.contains("account_on_hold")
+    }
+
+    /// Fill `expires_at_ms` / `refresh_expires_at_ms` from relative
+    /// `expires_in` fields when the absolute stamps are missing.
+    pub fn stamp_absolute_expiry(tokens: &mut TokenSet) {
+        let now = now_ms();
+        if tokens.expires_at_ms.is_none() {
+            if let Some(secs) = tokens.expires_in {
+                tokens.expires_at_ms = Some(now.saturating_add(secs.saturating_mul(1000)));
+            }
+        }
+        if tokens.refresh_expires_at_ms.is_none() {
+            if let Some(secs) = tokens.refresh_expires_in {
+                tokens.refresh_expires_at_ms = Some(now.saturating_add(secs.saturating_mul(1000)));
+            }
+        }
+    }
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// Whether the access token should be renewed now (inside the Claude
+    /// Code 5-minute window, or already past expiry).
+    pub fn needs_refresh(tokens: &TokenSet) -> bool {
+        match tokens.expires_at_ms {
+            Some(at) => now_ms().saturating_add(REFRESH_WINDOW_MS) >= at,
+            None => false,
+        }
+    }
+
+    /// Estimated end of the grant family when the server stated no
+    /// `refresh_token_expires_in` (omp's 30-day display heuristic).
+    pub fn grant_expires_at_ms(tokens: &TokenSet) -> Option<u64> {
+        tokens.refresh_expires_at_ms.or_else(|| {
+            tokens
+                .granted_at_ms
+                .map(|at| at.saturating_add(GRANT_TTL_MS))
+        })
+    }
+
+    /// Merge a refresh response into the stored credential: keep login
+    /// grant end unless refresh reports an earlier one; keep org from
+    /// the stored row; keep previous refresh token when omitted.
+    pub fn merge_refreshed(stored: &TokenSet, mut refreshed: TokenSet) -> TokenSet {
+        if refreshed.refresh_token.is_none() {
+            refreshed.refresh_token = stored.refresh_token.clone();
+        }
+        refreshed.granted_at_ms = stored.granted_at_ms.or(refreshed.granted_at_ms);
+        refreshed.org_id = stored.org_id.clone();
+        refreshed.org_name = stored.org_name.clone();
+        refreshed.account_id = refreshed.account_id.or_else(|| stored.account_id.clone());
+        refreshed.email = refreshed.email.or_else(|| stored.email.clone());
+        refreshed.scope = refreshed.scope.or_else(|| stored.scope.clone());
+        refreshed.refresh_expires_at_ms = match (
+            stored.refresh_expires_at_ms,
+            refreshed.refresh_expires_at_ms,
+        ) {
+            (None, Some(_)) => None, // per-rotation lifetime is not a grant end
+            (Some(stored_end), Some(refresh_end)) => Some(stored_end.min(refresh_end)),
+            (Some(stored_end), None) => Some(stored_end),
+            (None, None) => None,
+        };
+        refreshed.refresh_expires_in = None;
+        stamp_absolute_expiry(&mut refreshed);
+        refreshed
     }
 
     /// Read a token-endpoint response as (status, body text): the status
@@ -1891,9 +2048,10 @@ pub mod oauth {
     }
 
     /// Build the authorize URL the user opens in a browser.
+    /// Includes Claude Code's `code=true` authorize param.
     pub fn authorize_url(challenge: &str, state: &str, port: u16) -> String {
         format!(
-            "{AUTHORIZE_URL}?client_id={CLIENT_ID}&response_type=code&redirect_uri=http://localhost:{port}/callback&scope={}&code_challenge={challenge}&code_challenge_method=S256&state={state}",
+            "{AUTHORIZE_URL}?code=true&client_id={CLIENT_ID}&response_type=code&redirect_uri=http://localhost:{port}/callback&scope={}&code_challenge={challenge}&code_challenge_method=S256&state={state}",
             SCOPES.replace(' ', "%20")
         )
     }
@@ -1908,6 +2066,40 @@ pub mod oauth {
         /// OIDC id token when the flow returns one (OpenAI carries the
         /// chatgpt_account_id claim here).
         pub id_token: Option<String>,
+        /// Server-stated refresh-token lifetime in seconds (login only).
+        pub refresh_expires_in: Option<u64>,
+        /// Absolute access-token expiry (unix ms).
+        pub expires_at_ms: Option<u64>,
+        /// Absolute refresh/grant expiry (unix ms).
+        pub refresh_expires_at_ms: Option<u64>,
+        /// When the interactive login that minted this grant family ran.
+        pub granted_at_ms: Option<u64>,
+        pub account_id: Option<String>,
+        pub email: Option<String>,
+        pub org_id: Option<String>,
+        pub org_name: Option<String>,
+        pub scope: Option<String>,
+    }
+
+    impl TokenSet {
+        /// Access token only; every other field starts empty.
+        pub fn new(access_token: impl Into<String>) -> Self {
+            Self {
+                access_token: access_token.into(),
+                refresh_token: None,
+                expires_in: None,
+                id_token: None,
+                refresh_expires_in: None,
+                expires_at_ms: None,
+                refresh_expires_at_ms: None,
+                granted_at_ms: None,
+                account_id: None,
+                email: None,
+                org_id: None,
+                org_name: None,
+                scope: None,
+            }
+        }
     }
 
     impl std::fmt::Debug for TokenSet {
@@ -1917,6 +2109,10 @@ pub mod oauth {
                 .field("refresh_token", &redacted_opt(&self.refresh_token))
                 .field("expires_in", &self.expires_in)
                 .field("id_token", &redacted_opt(&self.id_token))
+                .field("expires_at_ms", &self.expires_at_ms)
+                .field("granted_at_ms", &self.granted_at_ms)
+                .field("account_id", &self.account_id)
+                .field("email", &self.email)
                 .finish()
         }
     }
@@ -1962,6 +2158,8 @@ pub mod oauth {
                 )
             })?
             .to_string();
+        let account = body.get("account");
+        let organization = body.get("organization");
         Ok(TokenSet {
             access_token,
             refresh_token: body
@@ -1973,7 +2171,38 @@ pub mod oauth {
                 .get("id_token")
                 .and_then(|v| v.as_str())
                 .map(String::from),
+            refresh_expires_in: body
+                .get("refresh_token_expires_in")
+                .and_then(|v| v.as_u64()),
+            expires_at_ms: body.get("expires_at_ms").and_then(|v| v.as_u64()),
+            refresh_expires_at_ms: body.get("refresh_expires_at_ms").and_then(|v| v.as_u64()),
+            granted_at_ms: body.get("granted_at_ms").and_then(|v| v.as_u64()),
+            account_id: nested_str(account, "uuid").or_else(|| {
+                body.get("account_id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            }),
+            email: nested_str(account, "email_address")
+                .or_else(|| body.get("email").and_then(|v| v.as_str()).map(String::from)),
+            org_id: nested_str(organization, "uuid").or_else(|| {
+                body.get("org_id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            }),
+            org_name: nested_str(organization, "name").or_else(|| {
+                body.get("org_name")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            }),
+            scope: body.get("scope").and_then(|v| v.as_str()).map(String::from),
         })
+    }
+
+    fn nested_str(parent: Option<&Value>, key: &str) -> Option<String> {
+        parent
+            .and_then(|v| v.get(key))
+            .and_then(|v| v.as_str())
+            .map(String::from)
     }
 
     /// Token storage: `~/.modron/auth/anthropic.json`, 0600.
@@ -1994,6 +2223,15 @@ pub mod oauth {
             "access_token": tokens.access_token,
             "refresh_token": tokens.refresh_token,
             "expires_in": tokens.expires_in,
+            "refresh_token_expires_in": tokens.refresh_expires_in,
+            "expires_at_ms": tokens.expires_at_ms,
+            "refresh_expires_at_ms": tokens.refresh_expires_at_ms,
+            "granted_at_ms": tokens.granted_at_ms,
+            "account_id": tokens.account_id,
+            "email": tokens.email,
+            "org_id": tokens.org_id,
+            "org_name": tokens.org_name,
+            "scope": tokens.scope,
             "saved_at": modron_types::Timestamp::now().to_rfc3339(),
         });
         super::write_private(&path, &body.to_string())?;
@@ -2011,7 +2249,27 @@ pub mod oauth {
             return Ok(None);
         };
         let value: Value = serde_json::from_str(&text)?;
-        Ok(Some(parse_token_response(&value)?))
+        let mut tokens = parse_token_response(&value)?;
+        // Legacy files only had expires_in + saved_at: reconstruct absolute
+        // expiry so proactive refresh still works.
+        if tokens.expires_at_ms.is_none() {
+            if let (Some(secs), Some(saved)) = (
+                tokens.expires_in,
+                value.get("saved_at").and_then(|v| v.as_str()),
+            ) {
+                if let Some(at) = modron_types::Timestamp::parse_rfc3339(saved) {
+                    let saved_ms = (at.as_second().saturating_mul(1000)
+                        + i64::from(at.subsec_nanosecond() / 1_000_000))
+                        as u64;
+                    tokens.expires_at_ms = Some(saved_ms.saturating_add(secs.saturating_mul(1000)));
+                    if tokens.granted_at_ms.is_none() {
+                        tokens.granted_at_ms = Some(saved_ms);
+                    }
+                }
+            }
+        }
+        stamp_absolute_expiry(&mut tokens);
+        Ok(Some(tokens))
     }
 
     /// Extract `code` and `state` from a callback URL query. A callback
@@ -2656,8 +2914,56 @@ pub mod oauth {
             let session = prepare_login().unwrap();
             assert!(session.url.starts_with("https://claude.ai/oauth/authorize"));
             assert!(session.url.contains("code_challenge_method=S256"));
+            assert!(session.url.contains("code=true"), "{}", session.url);
+            assert!(
+                session.url.contains("user%3Asessions%3Aclaude_code")
+                    || session.url.contains("user:sessions:claude_code"),
+                "login scopes include claude_code session: {}",
+                session.url
+            );
             assert!(session.verifier.len() >= 43);
             assert!(!session.url.contains(&session.verifier));
+        }
+
+        #[test]
+        fn authorize_url_matches_omp_wire() {
+            let url = authorize_url("chal", "st", 54545);
+            assert!(url.contains("code=true"));
+            assert!(url.contains("client_id=9d1c250a"));
+            assert!(url.contains("redirect_uri=http://localhost:54545/callback"));
+            assert_eq!(EXCHANGE_URL, "https://api.anthropic.com/v1/oauth/token");
+            assert_eq!(REFRESH_URL, "https://platform.claude.com/v1/oauth/token");
+        }
+
+        #[test]
+        fn merge_refreshed_keeps_login_grant_end_and_org() {
+            let mut stored = TokenSet::new("a");
+            stored.refresh_token = Some("r".into());
+            stored.granted_at_ms = Some(1_000);
+            stored.refresh_expires_at_ms = Some(1_000);
+            stored.org_id = Some("org".into());
+            stored.org_name = Some("Team".into());
+            let mut refreshed = TokenSet::new("a2");
+            refreshed.refresh_token = Some("r2".into());
+            refreshed.expires_in = Some(3600);
+            refreshed.refresh_expires_at_ms = Some(2_000);
+            refreshed.org_id = Some("drift".into());
+            let merged = merge_refreshed(&stored, refreshed);
+            assert_eq!(merged.refresh_expires_at_ms, Some(1_000));
+            assert_eq!(merged.org_id.as_deref(), Some("org"));
+            assert_eq!(merged.granted_at_ms, Some(1_000));
+            assert!(merged.expires_at_ms.is_some());
+        }
+
+        #[test]
+        fn definitive_oauth_failure_ignores_account_hold() {
+            assert!(is_definitive_oauth_failure(
+                "HTTP 400: invalid_grant: Refresh token expired"
+            ));
+            assert!(!is_definitive_oauth_failure(
+                "HTTP 400: invalid_grant: account_on_hold"
+            ));
+            assert!(!is_definitive_oauth_failure("HTTP 401: invalid_client"));
         }
 
         #[test]
@@ -3061,6 +3367,7 @@ pub mod oauth {
             assert_eq!(tokens.access_token, "at-3");
             assert_eq!(tokens.refresh_token.as_deref(), Some("rt-ROTATED"));
             assert_eq!(tokens.expires_in, Some(28800));
+            assert!(tokens.expires_at_ms.is_some());
             let request = rx.recv().unwrap();
             assert!(
                 request.contains(r#""grant_type":"refresh_token""#),
@@ -3068,6 +3375,60 @@ pub mod oauth {
             );
             assert!(request.contains(r#""refresh_token":"rt-old""#), "{request}");
             assert!(request.contains(r#""client_id":"9d1c250a"#), "{request}");
+            assert!(
+                request.contains(r#""scope":"user:profile user:inference"#),
+                "refresh scopes present: {request}"
+            );
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("user-agent: axios/1.15.2"),
+                "{request}"
+            );
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("accept: application/json, text/plain, */*"),
+                "{request}"
+            );
+        }
+
+        #[tokio::test]
+        async fn token_refresh_retries_without_scopes_on_invalid_scope() {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let token_url = format!("http://{addr}/oauth/token");
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            std::thread::spawn(move || {
+                for (status, body) in [
+                    ("HTTP/1.1 400 Bad Request", r#"{"error":"invalid_scope"}"#),
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"access_token":"scoped-down","refresh_token":"rt-next","expires_in":3600}"#,
+                    ),
+                ] {
+                    let (mut sock, _) = listener.accept().unwrap();
+                    let mut buf = [0u8; 8192];
+                    let n = sock.read(&mut buf).unwrap();
+                    let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                    let resp = format!(
+                        "{status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                }
+            });
+            let tokens = refresh_tokens_at(&token_url, "rt-old").await.unwrap();
+            assert_eq!(tokens.access_token, "scoped-down");
+            let first = rx.recv().unwrap();
+            let second = rx.recv().unwrap();
+            assert!(first.contains(r#""scope":"#), "{first}");
+            assert!(
+                !second.contains(r#""scope":"#),
+                "retry omits scope: {second}"
+            );
         }
 
         /// Serve one canned HTTP response; returns the base URL.
@@ -3087,12 +3448,10 @@ pub mod oauth {
 
         #[test]
         fn secret_fields_never_appear_in_debug_output() {
-            let tokens = TokenSet {
-                access_token: "SECRET-AT-1".into(),
-                refresh_token: Some("SECRET-RT-1".into()),
-                expires_in: Some(28800),
-                id_token: Some("SECRET-ID-1".into()),
-            };
+            let mut tokens = TokenSet::new("SECRET-AT-1");
+            tokens.refresh_token = Some("SECRET-RT-1".into());
+            tokens.expires_in = Some(28800);
+            tokens.id_token = Some("SECRET-ID-1".into());
             let dbg = format!("{tokens:?}");
             for secret in ["SECRET-AT-1", "SECRET-RT-1", "SECRET-ID-1"] {
                 assert!(!dbg.contains(secret), "{dbg}");

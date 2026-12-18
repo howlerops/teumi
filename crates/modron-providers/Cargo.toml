@@ -19,6 +19,9 @@ reqwest = { workspace = true, features = ["stream"] }
 tokio.workspace = true
 # S1 streaming: `futures::StreamExt` drives the reqwest byte stream.
 futures.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+xxhash-rust.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

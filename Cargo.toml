@@ -49,6 +49,8 @@ tempfile = "3"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 libc = "0.2"
 sha2 = "0.10"
+# Claude Code OAuth billing `cch` attestation (xxHash64 low-20-bits).
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
 
 [profile.release]
 lto = true
