@@ -46,6 +46,10 @@ pub struct AnthropicProvider {
     /// A sign-in made while modron runs then takes effect on the next
     /// turn, with no restart; `None` keeps the tokens it was built with.
     sign_in_source: Option<SignInSource>,
+    /// Claude Code session id for OAuth `metadata.user_id` (stable per client).
+    session_id: String,
+    /// Account uuid from the stored OAuth grant, when known.
+    account_id: std::sync::RwLock<Option<String>>,
 }
 
 /// Reads the current stored subscription sign-in: `(access, refresh)`.
@@ -66,11 +70,10 @@ enum Auth {
     },
 }
 
-/// Beta flags the Messages API requires for subscription (OAuth) traffic.
-const OAUTH_BETA: &str = "oauth-2025-04-20,claude-code-20250219";
-/// The Messages API validates that subscription requests carry a system
-/// prompt starting with this sentence.
-const CLAUDE_CODE_SYSTEM_PREFIX: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+/// The Messages API validates that subscription requests carry Claude
+/// Code's identity sentence (see [`crate::claude_code::SYSTEM_INSTRUCTION`]).
+#[cfg(test)]
+const CLAUDE_CODE_SYSTEM_PREFIX: &str = crate::claude_code::SYSTEM_INSTRUCTION;
 
 impl AnthropicProvider {
     /// Create a client against the public API (`https://api.anthropic.com`).
@@ -82,6 +85,8 @@ impl AnthropicProvider {
             http: build_client()?,
             refresh_lock: tokio::sync::Mutex::new(()),
             sign_in_source: None,
+            session_id: crate::claude_code::new_session_id(),
+            account_id: std::sync::RwLock::new(None),
         })
     }
 
@@ -101,6 +106,8 @@ impl AnthropicProvider {
             http: build_client()?,
             refresh_lock: tokio::sync::Mutex::new(()),
             sign_in_source: None,
+            session_id: crate::claude_code::new_session_id(),
+            account_id: std::sync::RwLock::new(None),
         })
     }
 
@@ -113,7 +120,9 @@ impl AnthropicProvider {
     }
 
     /// The system-prefix requirement for this auth mode (subscription
-    /// only; empty = none).
+    /// only; empty = none). Kept for tests; live requests use separate
+    /// billing + identity system blocks via [`build_subscription_body`].
+    #[cfg(test)]
     fn system_prefix(&self) -> &'static str {
         if self.is_subscription() {
             CLAUDE_CODE_SYSTEM_PREFIX
@@ -147,6 +156,9 @@ impl AnthropicProvider {
         streaming: bool,
     ) -> Result<reqwest::Response> {
         self.adopt_stored_sign_in();
+        if self.is_subscription() {
+            let _ = self.refresh_if_needed().await?;
+        }
         // Header values are extracted under a scoped guard: the future
         // must be Send, so no guard may live across the await.
         let (bearer, api_key) = {
@@ -156,18 +168,45 @@ impl AnthropicProvider {
                 Auth::Subscription { access_token, .. } => (Some(access_token.clone()), None),
             }
         };
+        let thinking = body.get("thinking").map(|v| !v.is_null()).unwrap_or(false);
+        let mut wire = body.to_string().into_bytes();
+        if bearer.is_some() {
+            let _ = crate::claude_code::patch_cch(&mut wire);
+        }
         let mut request = self
             .http
             .post(url)
             .header("anthropic-version", ANTHROPIC_VERSION)
-            .json(body);
+            .header("Content-Type", "application/json")
+            .body(wire);
         if !streaming {
             request = request.timeout(REQUEST_TIMEOUT);
         }
         let request = match (bearer, api_key) {
-            (Some(token), _) => request
-                .header("Authorization", format!("Bearer {token}"))
-                .header("anthropic-beta", OAUTH_BETA),
+            (Some(token), _) => {
+                let betas = crate::claude_code::agent_betas(thinking).join(",");
+                let mut request = request
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("anthropic-beta", betas)
+                    .header("Accept", "application/json")
+                    .header("User-Agent", crate::claude_code::user_agent())
+                    .header("x-app", "cli")
+                    .header("anthropic-dangerous-direct-browser-access", "true")
+                    .header("X-Claude-Code-Session-Id", &self.session_id)
+                    .header("x-claude-code-request-class", "main")
+                    .header("x-claude-1p-request-class", "main")
+                    .header(
+                        "x-claude-code-sandy-plover",
+                        crate::claude_code::tools_used_header(body),
+                    )
+                    .header("x-client-request-id", crate::claude_code::new_request_id())
+                    .header("Accept-Encoding", "gzip, deflate, br, zstd")
+                    .header("Connection", "keep-alive");
+                for (key, value) in crate::claude_code::stainless_headers() {
+                    request = request.header(key, value);
+                }
+                request
+            }
             (None, Some(key)) => request.header("x-api-key", key),
             (None, None) => unreachable!("auth is always one of the two"),
         };
@@ -175,6 +214,20 @@ impl AnthropicProvider {
             .send()
             .await
             .map_err(|err| crate::transport_error(PROVIDER_ID, err))
+    }
+
+    /// Proactive Claude Code refresh window (5 minutes before expiry).
+    async fn refresh_if_needed(&self) -> Result<bool> {
+        use modron_core::auth::oauth;
+        let due = oauth::load_tokens()
+            .ok()
+            .flatten()
+            .is_some_and(|tokens| oauth::needs_refresh(&tokens));
+        if due {
+            self.refresh_if_possible().await
+        } else {
+            Ok(false)
+        }
     }
 
     /// Refresh an expired subscription access token. True when the tokens
@@ -225,19 +278,36 @@ impl AnthropicProvider {
                 return Ok(true);
             }
         }
-        let tokens = oauth::refresh_tokens_at(oauth::TOKEN_URL, &refresh_token)
-            .await
-            .map_err(|e| Error::Provider {
+        let refreshed = oauth::refresh_tokens(&refresh_token).await.map_err(|e| {
+            let message = e.to_string();
+            let hint = if oauth::is_definitive_oauth_failure(&message) {
+                " — run /auth and sign in again"
+            } else {
+                ""
+            };
+            Error::Provider {
                 provider: PROVIDER_ID.into(),
-                message: format!("subscription token refresh failed: {e}"),
-            })?;
-        let tokens = keep_previous_refresh_token(&refresh_token, tokens);
+                message: format!("subscription token refresh failed: {message}{hint}"),
+            }
+        })?;
+        let stored = oauth::load_tokens().ok().flatten().unwrap_or_else(|| {
+            let mut tokens = oauth::TokenSet::new(&stale_access);
+            tokens.refresh_token = Some(refresh_token.clone());
+            tokens
+        });
+        let tokens = oauth::merge_refreshed(
+            &stored,
+            keep_previous_refresh_token(&refresh_token, refreshed),
+        );
         // Persist BEFORE swapping in memory: rotation means a crash must
         // never leave only the dead refresh token on disk.
         oauth::save_tokens(&tokens).map_err(|e| Error::Provider {
             provider: PROVIDER_ID.into(),
             message: format!("cannot persist refreshed tokens: {e}"),
         })?;
+        if let Some(account) = tokens.account_id.clone() {
+            *self.account_id.write().expect("account lock") = Some(account);
+        }
         *self.auth.write().expect("auth lock") = Auth::Subscription {
             access_token: tokens.access_token,
             refresh_token: tokens.refresh_token,
@@ -250,6 +320,9 @@ impl AnthropicProvider {
     /// sign-in made after an API-key start switches to the subscription
     /// (the same precedence as the factory).
     pub fn following_stored_sign_in(self) -> Self {
+        if let Ok(Some(tokens)) = modron_core::auth::oauth::load_tokens() {
+            *self.account_id.write().expect("account lock") = tokens.account_id;
+        }
         self.with_sign_in_source(std::sync::Arc::new(|| {
             modron_core::auth::oauth::load_tokens()
                 .ok()
@@ -344,8 +417,8 @@ impl AnthropicProvider {
         req: &TurnRequest,
         tx: UnboundedSender<StreamDelta>,
     ) -> Result<TurnResponse> {
-        let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
-        let mut body = build_body_with_prefix(req, self.system_prefix());
+        let url = self.messages_url();
+        let mut body = self.request_body(req);
         body["stream"] = json!(true);
         tracing::debug!(
             provider = PROVIDER_ID,
@@ -374,7 +447,10 @@ impl AnthropicProvider {
             |payload| acc.ingest(payload, &tx).map(|()| false),
         )
         .await?;
-        let parsed = acc.finish()?;
+        let mut parsed = acc.finish()?;
+        if self.is_subscription() {
+            strip_response_tool_prefixes(&mut parsed);
+        }
         tracing::debug!(
             provider = PROVIDER_ID,
             stop = ?parsed.stop_reason,
@@ -1093,8 +1169,8 @@ impl ModelProvider for AnthropicProvider {
     }
 
     async fn turn(&self, req: std::sync::Arc<TurnRequest>) -> Result<TurnResponse> {
-        let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
-        let body = build_body_with_prefix(&req, self.system_prefix());
+        let url = self.messages_url();
+        let body = self.request_body(&req);
         // Log shapes and sizes only — never the API key or full body.
         tracing::debug!(
             provider = PROVIDER_ID,
@@ -1109,7 +1185,10 @@ impl ModelProvider for AnthropicProvider {
         // Text + status-check + parse tail is the shared [`finish_json`]
         // (the 401 retry already ran inside post_messages).
         let value = finish_json(PROVIDER_ID, response).await?;
-        let parsed = parse_response(value)?;
+        let mut parsed = parse_response(value)?;
+        if self.is_subscription() {
+            strip_response_tool_prefixes(&mut parsed);
+        }
         tracing::debug!(
             provider = PROVIDER_ID,
             stop = ?parsed.stop_reason,
@@ -1120,6 +1199,82 @@ impl ModelProvider for AnthropicProvider {
         );
         Ok(parsed)
     }
+}
+
+impl AnthropicProvider {
+    /// Build the Messages body for the active auth mode.
+    fn request_body(&self, req: &TurnRequest) -> Value {
+        if self.is_subscription() {
+            let account = self.account_id.read().expect("account lock").clone();
+            build_subscription_body(req, &self.session_id, account.as_deref())
+        } else {
+            build_body(req)
+        }
+    }
+
+    /// omp/Claude Code always hit `/v1/messages?beta=true` for OAuth.
+    fn messages_url(&self) -> String {
+        let base = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
+        if self.is_subscription() {
+            format!("{base}?beta=true")
+        } else {
+            base
+        }
+    }
+}
+
+fn strip_response_tool_prefixes(response: &mut TurnResponse) {
+    for call in &mut response.tool_calls {
+        call.name = crate::claude_code::strip_tool_prefix(&call.name);
+    }
+}
+
+/// Subscription (OAuth) Messages body: Claude Code system blocks, tool
+/// prefix, and metadata.user_id.
+pub fn build_subscription_body(
+    req: &TurnRequest,
+    session_id: &str,
+    account_id: Option<&str>,
+) -> Value {
+    let mut prefixed = req.clone();
+    for tool in &mut prefixed.tools {
+        tool.name = crate::claude_code::apply_tool_prefix(&tool.name);
+    }
+    for message in &mut prefixed.messages {
+        for call in &mut message.tool_calls {
+            call.name = crate::claude_code::apply_tool_prefix(&call.name);
+        }
+    }
+    let first_user = prefixed
+        .messages
+        .iter()
+        .find(|m| m.role == Role::User)
+        .map(|m| m.content.as_str())
+        .unwrap_or("");
+    let mut body = build_body_inner(&prefixed);
+    let mut system = vec![
+        json!({
+            "type": "text",
+            "text": crate::claude_code::billing_header(first_user),
+        }),
+        json!({
+            "type": "text",
+            "text": crate::claude_code::SYSTEM_INSTRUCTION,
+            "cache_control": { "type": "ephemeral" },
+        }),
+    ];
+    if !prefixed.system.is_empty() {
+        system.push(json!({
+            "type": "text",
+            "text": prefixed.system,
+            "cache_control": { "type": "ephemeral" },
+        }));
+    }
+    body["system"] = Value::Array(system);
+    body["metadata"] = json!({
+        "user_id": crate::claude_code::metadata_user_id(session_id, account_id),
+    });
+    body
 }
 
 #[cfg(test)]
@@ -1170,11 +1325,10 @@ mod tests {
     #[test]
     fn rotated_tokens_on_disk_are_adopted_and_own_tokens_are_not() {
         use modron_core::auth::oauth::TokenSet;
-        let disk = |access: &str, refresh: Option<&str>| TokenSet {
-            access_token: access.into(),
-            refresh_token: refresh.map(String::from),
-            expires_in: None,
-            id_token: None,
+        let disk = |access: &str, refresh: Option<&str>| {
+            let mut tokens = TokenSet::new(access);
+            tokens.refresh_token = refresh.map(String::from);
+            tokens
         };
         // Another process rotated both tokens: adopt, no network refresh.
         let adopted = adopt_rotated_tokens("old-access", "rt1", disk("new-access", Some("rt2")));
@@ -1194,29 +1348,51 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn subscription_mode_carries_the_required_system_prefix() {
-        // Subscription (OAuth) requests are server-validated to carry a
-        // system prompt beginning with the Claude Code sentence.
+    fn subscription_mode_carries_claude_code_system_blocks() {
+        // Subscription (OAuth) requests: billing header + identity + caller
+        // system, Claude Code tool prefix, and metadata.user_id.
         let provider = AnthropicProvider::from_subscription("at-token", Some("rt".into())).unwrap();
         assert!(provider.is_subscription());
-        let body = build_body_with_prefix(&sample_request(), provider.system_prefix());
+        let body = provider.request_body(&sample_request());
         let system = body["system"].as_array().unwrap();
-        let text = system[0]["text"].as_str().unwrap();
         assert!(
-            text.starts_with("You are Claude Code, Anthropic's official CLI for Claude."),
-            "{text}"
+            system[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("x-anthropic-billing-header:"),
+            "{system:?}"
         );
-        // The original system prompt survives after the prefix.
-        assert!(text.ends_with("You are Modron."), "{text}");
+        assert_eq!(
+            system[1]["text"].as_str().unwrap(),
+            "You are Claude Code, Anthropic's official CLI for Claude."
+        );
+        assert_eq!(system[2]["text"].as_str().unwrap(), "You are Modron.");
+        assert_eq!(body["tools"][0]["name"], "_glob");
+        assert!(body["metadata"]["user_id"]
+            .as_str()
+            .unwrap()
+            .contains("session_id"));
+        assert!(
+            provider.messages_url().ends_with("/v1/messages?beta=true"),
+            "{}",
+            provider.messages_url()
+        );
 
-        // API-key mode: no prefix, verbatim system.
+        // API-key mode: no fingerprint, verbatim system and tool names.
         let key_provider = AnthropicProvider::new("sk").unwrap();
         assert!(!key_provider.is_subscription());
         assert_eq!(key_provider.system_prefix(), "");
-        let body = build_body_with_prefix(&sample_request(), key_provider.system_prefix());
+        let body = key_provider.request_body(&sample_request());
         assert_eq!(
             body["system"][0]["text"].as_str().unwrap(),
             "You are Modron."
+        );
+        assert_eq!(body["tools"][0]["name"], "glob");
+        assert!(body.get("metadata").is_none());
+        assert!(
+            !key_provider.messages_url().contains("beta=true"),
+            "{}",
+            key_provider.messages_url()
         );
     }
 
