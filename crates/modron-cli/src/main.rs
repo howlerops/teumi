@@ -1609,6 +1609,7 @@ fn build_agent_with(
                 tools: p.tools,
                 budget_tokens: p.budget_tokens,
                 spawns: p.spawns.unwrap_or_default(),
+                max_turns: p.max_turns,
                 ..Default::default()
             },
         );

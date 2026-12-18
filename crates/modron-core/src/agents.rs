@@ -9,6 +9,7 @@
 //! tools: [read, glob, grep, bash]
 //! model: claude-sonnet-5-5
 //! budget_tokens: 60000
+//! max_turns: 40
 //! ---
 //! You review code...
 //! ```
@@ -37,6 +38,20 @@ const MAX_AGENT_FILES: usize = 64;
 /// Budget of the built-in `general` agent (and of `delegate` without an
 /// agent), in tokens.
 pub const GENERAL_BUDGET_TOKENS: u64 = 100_000;
+
+/// Model turns a subagent may take per call when its agent sets none.
+pub const DEFAULT_SUBAGENT_MAX_TURNS: u32 = 24;
+/// Upper bound on any agent's `max_turns` (a runaway child still stops).
+pub const MAX_SUBAGENT_MAX_TURNS: u32 = 200;
+
+/// The turn cap a child runs with: the agent's own, else the default,
+/// never above [`MAX_SUBAGENT_MAX_TURNS`] and never zero.
+pub fn subagent_max_turns(persona: Option<&PersonaSpec>) -> u32 {
+    persona
+        .and_then(|p| p.max_turns)
+        .unwrap_or(DEFAULT_SUBAGENT_MAX_TURNS)
+        .clamp(1, MAX_SUBAGENT_MAX_TURNS)
+}
 
 /// Where an agent definition came from (shown by `/agents`).
 pub const SOURCE_BUILTIN: &str = "built-in";
@@ -280,6 +295,14 @@ pub fn parse_agent_file(
         ),
         None => None,
     };
+    let max_turns = match scalar(&map, "max_turns").or_else(|| scalar(&map, "maxTurns")) {
+        Some(raw) => Some(
+            raw.replace('_', "")
+                .parse::<u32>()
+                .map_err(|_| format!("max_turns `{raw}` is not a whole number"))?,
+        ),
+        None => None,
+    };
     let spawns = list(&map, "spawns").unwrap_or_default();
     Ok((
         name,
@@ -295,6 +318,7 @@ pub fn parse_agent_file(
             instructions: (!body.is_empty()).then_some(body),
             source: Some(source.to_string()),
             spawns,
+            max_turns,
         },
     ))
 }
@@ -375,6 +399,14 @@ mod tests {
         assert_eq!(spec.tools, Some(vec!["read".into(), "grep".into()]));
         assert_eq!(spec.deny, vec!["bash".to_string()]);
         assert_eq!(spec.budget_tokens, Some(60_000));
+        assert_eq!(spec.max_turns, None);
+        let (_, long) = parse_agent_file(
+            "---\nname: partner\nmax_turns: 80\n---\nGo.\n",
+            "f",
+            SOURCE_USER,
+        )
+        .unwrap();
+        assert_eq!(long.max_turns, Some(80));
         assert_eq!(spec.model.as_deref(), Some("claude-sonnet-5-5"));
         assert_eq!(spec.instructions.as_deref(), Some("You review."));
         assert_eq!(spec.source.as_deref(), Some(SOURCE_PROJECT));
@@ -410,6 +442,7 @@ mod tests {
         assert!(parse_agent_file("no frontmatter", "f", SOURCE_USER).is_err());
         assert!(parse_agent_file("---\nname: a b\n---\n", "f", SOURCE_USER).is_err());
         assert!(parse_agent_file("---\nbudget_tokens: lots\n---\n", "f", SOURCE_USER).is_err());
+        assert!(parse_agent_file("---\nmax_turns: many\n---\n", "f", SOURCE_USER).is_err());
         assert!(parse_agent_file("---\nname: open\n", "f", SOURCE_USER).is_err());
     }
 

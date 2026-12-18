@@ -196,6 +196,8 @@ pub struct AgentPersona {
     pub budget_tokens: Option<u64>,
     /// Agents this one may start in turn as a subagent (two levels at most).
     pub spawns: Option<Vec<String>>,
+    /// Model turns per `delegate` call (default 24, at most 200).
+    pub max_turns: Option<u32>,
 }
 
 /// `[mcp]` section (Phase 5a).
