@@ -1299,6 +1299,9 @@ fn change_rows(
     rows
 }
 
+/// Columns of the raw error text in the detail panel.
+const ERROR_DETAIL_WIDTH: usize = 96;
+
 /// Rows of change shown under each tool in the detail panel.
 pub const TOOL_PREVIEW_ROWS: usize = 4;
 
@@ -2150,7 +2153,15 @@ impl ViewModelSnapshot {
                 .map(|event| modron_view::tool_block_title(&titled(event, &vm.tool_calls)))
                 .collect(),
             turn_summary_line: vm.turn_summary_line(),
-            tool_detail: tool_detail_rows(detail, &vm.tool_calls),
+            // The raw provider error follows the tool rows, so the panel
+            // keeps what the one-line error left out.
+            tool_detail: {
+                let mut rows = tool_detail_rows(detail, &vm.tool_calls);
+                if let Some(raw) = &vm.last_error {
+                    rows.extend(modron_view::error_detail_rows(raw, ERROR_DETAIL_WIDTH));
+                }
+                rows
+            },
             tool_detail_title: if detail.is_empty() {
                 String::new()
             } else {
@@ -2242,7 +2253,10 @@ impl ViewModelSnapshot {
                 })
                 .collect(),
             last_seq: vm.last_seq,
-            last_error: vm.last_error.clone(),
+            last_error: vm
+                .last_error
+                .as_deref()
+                .map(modron_view::provider_error_line),
             last_note: vm.last_note.clone(),
             oauth: vm.oauth.clone(),
             // Rows are rendered at commit time (`commit`/`fold_snapshot`);
@@ -3108,6 +3122,34 @@ mod tests {
             },
         );
         assert_eq!(model_of(&vm), "configured", "a new run starts unpicked");
+    }
+
+    #[test]
+    fn a_provider_error_shows_as_one_line_and_keeps_its_raw_text_in_the_detail() {
+        let raw = "provider `anthropic` error: HTTP 429 Too Many Requests: \
+{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Error\"},\"request_id\":\"req_011CAAAAAAAA\"}";
+        let vm = SessionViewModel {
+            last_error: Some(raw.into()),
+            ..SessionViewModel::default()
+        };
+        let snap = ViewModelSnapshot::from_vm(&vm);
+        assert_eq!(
+            snap.last_error.as_deref(),
+            Some("anthropic: rate limited (429) \u{b7} req_011CAAAA\u{2026}")
+        );
+        assert_eq!(snap.tool_detail[0], "error (full text)");
+        let joined: String = snap.tool_detail[1..]
+            .iter()
+            .map(|r| r.trim_start())
+            .collect();
+        assert_eq!(joined, raw);
+        let plain = SessionViewModel {
+            last_error: Some("not sent: closed".into()),
+            ..SessionViewModel::default()
+        };
+        let snap = ViewModelSnapshot::from_vm(&plain);
+        assert_eq!(snap.last_error.as_deref(), Some("not sent: closed"));
+        assert!(snap.tool_detail.is_empty());
     }
 
     #[test]

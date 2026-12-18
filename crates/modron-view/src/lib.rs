@@ -16,8 +16,11 @@
 //!   protocol snapshot).
 
 pub mod agents;
+pub mod errors;
 pub mod gen_ui;
 pub mod slash;
+
+pub use errors::{error_detail_rows, provider_error_line};
 
 /// The confirmation a `/model <name>` switch shows (both targets).
 pub fn model_pinned_note(model: &str) -> String {
