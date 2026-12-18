@@ -327,7 +327,8 @@ modron auth add|login|set|status|logout
                                 #   stdin when the key arg is omitted or '-'
 modron mcp info <name>          # tools with schema costs, resources, prompts
 modron mcp read <name> <uri>    # read one resource from a configured server
-modron eval [--models a,b] [--filter TEXT]
+modron eval [--models a,b] [--filter TEXT] [--suite mini|edit|long]
+            [--arms default,single,routed,pair,pair-fresh] [--repeats N]
                                 # mini-swe evals: verifier-scored task suite
 modron router eval              # score the model router offline
 modron bench [--models a,b] [--list] [--delay-ms N] [--json PATH]
@@ -542,6 +543,11 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
 
 `modron bench` compares models on a fixed task suite. `--list` prints the curated free-tier
 model list. `modron eval` scores verifier-checked mini-swe tasks (see `evals/mini_swe.toml`).
+`--suite long` runs many-file tasks (`evals/long_suite.toml`), and `--arms` compares the same
+tasks on one model (`single`), per-turn routing (`routed`) and pair mode with the model leading
+(`pair`, or `pair-fresh` for a new partner session per hand-off). The scorecard shows the resolved
+share, cost per run with the partner's share, lead turns and hand-offs; `--repeats` runs each task
+more than once. Evals spend real tokens on the providers they reach.
 `scripts/tb` adapts Terminal-Bench: a headless in-container agent adapter, a per-task scorecard
 (`score.py`), and a baseline TSV regression gate. Setup and pilot recipe:
 [scripts/tb/README.md](scripts/tb/README.md).
