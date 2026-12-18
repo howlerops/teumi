@@ -56,6 +56,12 @@ pub struct ServeOptions {
     /// The cloud run this process serves (`modron serve --run-id`, PLAN 10.10).
     /// Stored for the portal registration; `None` = not a cloud run.
     pub run_id: Option<String>,
+    /// Set when the server starts with no usable provider: first-run setup
+    /// (see `Payload::AuthProviders`). Cleared by a successful reload.
+    pub provider_setup: Option<modron_protocol::ProviderSetupWire>,
+    /// Rebuilds the engine from the saved credentials, so a key saved in
+    /// setup is picked up without a restart.
+    pub provider_reloader: Option<crate::hub::ProviderReloader>,
 }
 
 /// Time the on-exit hand-off may take before `modron serve` exits without it.
@@ -220,6 +226,10 @@ pub async fn bind_server(engine: Engine, options: &ServeOptions) -> anyhow::Resu
     let working_dir = template.config.working_dir.clone();
     template.store = Arc::clone(&broadcasting) as Arc<dyn modron_core::SessionStore>;
     hub.set_engine(template);
+    hub.set_provider_setup(options.provider_setup.clone());
+    if let Some(reloader) = &options.provider_reloader {
+        hub.set_provider_reloader(reloader.clone());
+    }
 
     // Task records persist under the server's data dir (the parent of the
     // device-token directory, `~/.modron` by default) so a restart keeps

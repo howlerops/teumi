@@ -392,6 +392,18 @@ impl SessionHandle {
         lock(&self.engine)
     }
 
+    /// A provider reload (see [`SessionHub::apply_reload`]) for this session.
+    fn adopt_reload(&self, fresh: &Engine) {
+        let adopted = {
+            let mut slot = self.engine_cell();
+            adopt_reload(&mut slot, fresh)
+        };
+        if adopted {
+            *lock(&self.model) = fresh.config.default_model.clone();
+            *lock(&self.provider) = fresh.config.default_provider.clone();
+        }
+    }
+
     /// Re-arm the adoption pin so the next engine `create_session` on this
     /// handle adopts this session. The pin is single-use: after a first run
     /// that wrote no event, a later submit on the still-empty session would
@@ -1458,6 +1470,24 @@ pub(crate) fn parse_rule_set(rules: &[RuleWire]) -> Result<RuleSet, String> {
     Ok(RuleSet::new(parsed))
 }
 
+/// Register the rebuilt providers on `engine`. An engine that had none also
+/// takes the rebuilt selector, default model and provider, and tier
+/// fallbacks (returns true then): its own were derived from nothing.
+fn adopt_reload(engine: &mut Engine, fresh: &Engine) -> bool {
+    let was_empty = engine.providers.is_empty();
+    for (id, provider) in &fresh.providers {
+        engine.providers.insert(id.clone(), Arc::clone(provider));
+    }
+    engine.config.provider_lookup = fresh.config.provider_lookup.clone();
+    if was_empty {
+        engine.selector = Arc::clone(&fresh.selector);
+        engine.config.default_model = fresh.config.default_model.clone();
+        engine.config.default_provider = fresh.config.default_provider.clone();
+        engine.config.tier_fallbacks = fresh.config.tier_fallbacks.clone();
+    }
+    was_empty
+}
+
 /// Cheap-cloneable map of live sessions plus the engine template every
 /// per-session engine clones from.
 ///
@@ -1473,6 +1503,22 @@ struct HubInner {
     sessions: Mutex<HashMap<SessionId, Arc<SessionHandle>>>,
     template: Mutex<Option<Engine>>,
     run_starter: OnceLock<RunStarter>,
+    /// Set while the server has no usable provider (first-run setup).
+    provider_setup: Mutex<Option<modron_protocol::ProviderSetupWire>>,
+    /// Rebuilds the engine from the saved credentials (set by `modron serve`).
+    reloader: OnceLock<ProviderReloader>,
+}
+
+/// Rebuilds an engine from the credentials saved now (the key file, the
+/// process environment, saved sign-ins). `modron serve` installs one so a key
+/// saved in the first-run setup is picked up without a restart.
+#[derive(Clone)]
+pub struct ProviderReloader(pub Arc<dyn Fn() -> anyhow::Result<Engine> + Send + Sync>);
+
+impl std::fmt::Debug for ProviderReloader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProviderReloader")
+    }
 }
 
 impl Clone for SessionHub {
@@ -1492,8 +1538,61 @@ impl SessionHub {
                 sessions: Mutex::new(HashMap::new()),
                 template: Mutex::new(None),
                 run_starter: OnceLock::new(),
+                provider_setup: Mutex::new(None),
+                reloader: OnceLock::new(),
             }),
         }
+    }
+
+    /// Mark the server as having no usable provider (or clear the mark).
+    pub fn set_provider_setup(&self, setup: Option<modron_protocol::ProviderSetupWire>) {
+        *lock(&self.inner.provider_setup) = setup;
+    }
+
+    /// The no-provider state, `None` once a provider is usable.
+    pub fn provider_setup(&self) -> Option<modron_protocol::ProviderSetupWire> {
+        lock(&self.inner.provider_setup).clone()
+    }
+
+    /// Install the credential reloader (first one wins).
+    pub fn set_provider_reloader(&self, reloader: ProviderReloader) {
+        let _ = self.inner.reloader.set(reloader);
+    }
+
+    /// Rebuild the providers from the credentials saved now and register them
+    /// with the template and every live session. Returns whether a provider
+    /// is usable afterwards (the no-provider mark is cleared then). With no
+    /// reloader installed this is a no-op returning `false`.
+    pub fn reload_providers(&self) -> anyhow::Result<bool> {
+        let Some(reloader) = self.inner.reloader.get() else {
+            return Ok(false);
+        };
+        let fresh = (reloader.0)()?;
+        Ok(self.apply_reload(&fresh))
+    }
+
+    /// Fold a rebuilt engine in (see [`SessionHub::reload_providers`]).
+    /// Providers are added to the template and to each session; only an
+    /// engine that had NO provider also adopts the rebuilt selector, default
+    /// model and fallbacks. An engine that already worked keeps its own.
+    pub fn apply_reload(&self, fresh: &Engine) -> bool {
+        if fresh.providers.is_empty() {
+            return false;
+        }
+        // Clone first: the scrutinee's guard would otherwise live through
+        // `set_engine`, which locks the same mutex.
+        let template = lock(&self.inner.template).clone();
+        if let Some(mut template) = template {
+            adopt_reload(&mut template, fresh);
+            self.set_engine(template);
+        }
+        let handles: Vec<Arc<SessionHandle>> =
+            lock(&self.inner.sessions).values().cloned().collect();
+        for handle in handles {
+            handle.adopt_reload(fresh);
+        }
+        self.set_provider_setup(None);
+        true
     }
 
     /// Install the template engine. Its store must already be the hub's
@@ -2613,6 +2712,93 @@ mod tests {
             })
             .unwrap();
         assert_eq!(handle.engine_cell().config.phase, Phase::Plan);
+    }
+
+    /// A rebuilt engine that has one usable provider and its own defaults.
+    fn rebuilt_engine() -> Engine {
+        let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
+        providers.insert(
+            "anthropic".into(),
+            Arc::new(modron_core::testing::rich_demo_provider()),
+        );
+        Engine {
+            selector: Arc::new(StaticSelector::new("claude-opus-5-5", "anthropic")),
+            providers,
+            tools: Arc::new(ToolRegistry::new()),
+            store: Arc::new(InMemoryStore::new()),
+            config: EngineConfig {
+                default_model: "claude-opus-5-5".into(),
+                default_provider: "anthropic".into(),
+                ..EngineConfig::default()
+            },
+        }
+    }
+
+    fn setup_mark() -> modron_protocol::ProviderSetupWire {
+        modron_protocol::ProviderSetupWire {
+            provider: "anthropic".into(),
+            reason: "anthropic: no API key - add one below".into(),
+        }
+    }
+
+    /// The server with no provider: the mark is set, a reload that finds no
+    /// provider keeps it, and one that finds a provider clears it and gives
+    /// the template and a live session the providers and the rebuilt
+    /// defaults (the session had none, so it takes them).
+    #[test]
+    fn a_reload_registers_providers_and_clears_the_no_provider_state() {
+        let hub = test_hub();
+        hub.set_provider_setup(Some(setup_mark()));
+        let id = SessionId::new_v4();
+        let handle = hub.ensure_session(id, None);
+        assert!(lock(&hub.inner.template)
+            .as_ref()
+            .unwrap()
+            .providers
+            .is_empty());
+
+        // A reloader that still finds nothing leaves the state alone.
+        assert!(!hub.apply_reload(&test_hub_engine()));
+        assert!(hub.provider_setup().is_some());
+
+        hub.set_provider_reloader(ProviderReloader(Arc::new(|| Ok(rebuilt_engine()))));
+        assert!(hub.reload_providers().unwrap());
+        assert_eq!(hub.provider_setup(), None, "usable now: the mark is gone");
+        let template = lock(&hub.inner.template).clone().unwrap();
+        assert!(template.providers.contains_key("anthropic"));
+        assert_eq!(template.config.default_provider, "anthropic");
+        let session = handle.engine_cell();
+        assert!(session.providers.contains_key("anthropic"));
+        assert_eq!(session.config.default_model, "claude-opus-5-5");
+        let choice = session.selector.select(&any_select_request());
+        assert_eq!(choice.provider, "anthropic");
+        drop(session);
+        assert_eq!(handle.live_state().provider, "anthropic");
+    }
+
+    /// An engine that already had a provider keeps its own selector and
+    /// defaults on a reload; it only gains the new providers.
+    #[test]
+    fn a_reload_keeps_the_defaults_of_an_engine_that_already_worked() {
+        let hub = test_hub();
+        {
+            let mut template = lock(&hub.inner.template).clone().unwrap();
+            template.providers.insert(
+                "mock".into(),
+                Arc::new(modron_core::testing::rich_demo_provider()),
+            );
+            hub.set_engine(template);
+        }
+        let handle = hub.ensure_session(SessionId::new_v4(), None);
+        assert!(hub.apply_reload(&rebuilt_engine()));
+        let session = handle.engine_cell();
+        assert!(session.providers.contains_key("mock"));
+        assert!(session.providers.contains_key("anthropic"));
+        assert_eq!(session.config.default_provider, "mock", "own default kept");
+    }
+
+    fn test_hub_engine() -> Engine {
+        lock(&test_hub().inner.template).clone().unwrap()
     }
 
     fn any_select_request() -> modron_core::SelectRequest {
