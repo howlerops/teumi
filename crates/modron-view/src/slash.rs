@@ -112,6 +112,13 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Session,
     },
     SlashSpec {
+        name: "trim",
+        usage: "/trim [on|off]",
+        about: "trim noisy command output (git, cargo, tests, installs, docker) before the model reads it; bare shows it",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
         name: "max-tokens",
         usage: "/max-tokens [tokens]",
         about: "context limit for future turns, e.g. 500k or 1m; bare shows it",
@@ -534,6 +541,7 @@ mod tests {
                 Scope::Session,
             ),
             ("max-tokens", "/max-tokens [tokens]", Scope::Session),
+            ("trim", "/trim [on|off]", Scope::Session),
             (
                 "effort",
                 "/effort <low|medium|high|xhigh|max|off>",

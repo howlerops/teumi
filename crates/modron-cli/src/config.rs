@@ -66,6 +66,9 @@ pub struct Config {
     /// Autocompaction tuning (Phase-2a D2); CLI flags override these.
     #[serde(default)]
     pub compaction: Option<CompactionConfig>,
+    /// Tool behaviour (`[tools]`): output trimming for `bash`.
+    #[serde(default)]
+    pub tools: Option<ToolsConfig>,
     /// The project's verify command (Phase-2a D3): when set, the `verify`
     /// tool is registered and the agent is told to run it after edits.
     #[serde(default)]
@@ -340,6 +343,15 @@ pub struct CompactionConfig {
     /// Kill-switch for the bitmap compaction attachment (default on): set
     /// `false` to keep summary text only.
     pub bitmap_compaction: Option<bool>,
+}
+
+/// `[tools]` section.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+pub struct ToolsConfig {
+    /// Trim the output of common commands (git, cargo, test runners,
+    /// installers) before it reaches the model (default on). Set `false` to
+    /// send command output as printed. `MODRON_COMPRESS_OUTPUT` overrides it.
+    pub compress_output: Option<bool>,
 }
 
 /// `[verify]` section (Phase-2a D3).
@@ -773,6 +785,17 @@ mod tests {
             None,
             "unset bitmap_compaction stays None (engine default wins)"
         );
+    }
+
+    #[test]
+    fn tools_section_parses_and_defaults_to_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[tools]\ncompress_output = false\n").unwrap();
+        let config = load_from(&path, no_env);
+        assert_eq!(config.tools.unwrap().compress_output, Some(false));
+        std::fs::write(&path, "default_model = \"x\"\n").unwrap();
+        assert!(load_from(&path, no_env).tools.is_none());
     }
 
     #[test]

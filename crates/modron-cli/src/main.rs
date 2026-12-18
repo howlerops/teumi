@@ -1268,6 +1268,9 @@ fn build_agent_with(
     if let Some(threshold) = cli.compact_threshold {
         validate_compact_threshold(threshold, "--compact-threshold")?;
     }
+    // `[tools] compress_output` (MODRON_COMPRESS_OUTPUT wins): bash output
+    // trimming is process-wide, set once here before any tool runs.
+    modron_tools::compress::configure(cfg.tools.as_ref().and_then(|t| t.compress_output));
     // Precedence: engine default < [compaction] in config.toml < CLI flags.
     let mut compaction = CompactionPolicy::default();
     if let Some(section) = &cfg.compaction {
@@ -3702,8 +3705,12 @@ async fn run_usage(sessions_dir: &Path, last: Option<usize>) -> anyhow::Result<(
     let mut per_model: HashMap<String, Usage> = HashMap::new();
     let mut sessions_with_usage = 0usize;
     let mut compactions = 0usize;
+    let (mut trimmed_bytes, mut trimmed_results) = (0u64, 0u32);
     for meta in sessions.iter().take(shown) {
         let events = store.load(meta.id).await.unwrap_or_default();
+        let (bytes, results) = modron_view::trimmed_totals(&events);
+        trimmed_bytes += bytes;
+        trimmed_results += results;
         let mut saw_usage = false;
         for event in &events {
             match event {
@@ -3762,6 +3769,13 @@ async fn run_usage(sessions_dir: &Path, last: Option<usize>) -> anyhow::Result<(
     print_usage_row("total", &total, total_cost);
     if compactions > 0 {
         println!("autocompactions: {compactions}");
+    }
+    if trimmed_results > 0 {
+        println!(
+            "output trimming: ~{} tok kept out of context over {trimmed_results} command{}",
+            modron_view::compact_tokens(modron_view::bytes_to_tokens(trimmed_bytes)),
+            if trimmed_results == 1 { "" } else { "s" }
+        );
     }
     Ok(())
 }

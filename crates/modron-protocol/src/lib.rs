@@ -716,6 +716,12 @@ pub struct ConfigPatch {
     /// and 1; anything else rejects the whole patch. Absent leaves it alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_threshold: Option<f64>,
+    /// Turns `bash` output trimming on or off (`/trim`, `[tools]
+    /// compress_output`). It is process-wide on the server: every session
+    /// it hosts follows. Absent leaves it alone. UI effect: while off, the
+    /// status line says `output trim off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_output: Option<bool>,
 }
 
 /// The smallest context cap a `SetConfig` may set: below this the system
@@ -973,6 +979,11 @@ pub struct LiveState {
     /// `/context` names it as a percent. Older peers omit it and still parse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_threshold: Option<f64>,
+    /// Whether `bash` output trimming is on. UI effect: while off, the
+    /// status line says `output trim off`. Older peers omit it and still
+    /// parse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_output: Option<bool>,
     /// A proposed plan awaits a decision (see `PlanProposed`). UI effect:
     /// shows the plan decision block on attach. Omitted when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
