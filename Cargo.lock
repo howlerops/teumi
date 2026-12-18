@@ -1137,6 +1137,7 @@ dependencies = [
  "modron-protocol",
  "modron-router",
  "modron-store",
+ "modron-tools",
  "modron-types",
  "modron-view",
  "reqwest",

@@ -949,6 +949,15 @@ impl RemoteClient {
         })
     }
 
+    /// Turn trimming of noisy command output (`bash`) on or off. The server
+    /// applies it process-wide, so every session it hosts follows.
+    pub fn set_trim_output(&self, on: bool) -> Result<(), ClientError> {
+        self.set_config(ConfigPatch {
+            trim_output: Some(on),
+            ..ConfigPatch::default()
+        })
+    }
+
     /// Ask the provider for a reasoning summary on future turns (H7b). This
     /// is the request side only; the reasoning DISPLAY stays gated by
     /// `set_show_reasoning`.
@@ -1857,6 +1866,9 @@ fn apply_config(vm: &mut SessionViewModel, patch: &ConfigPatch) {
     }
     if let Some(frac) = patch.compact_threshold {
         vm.compact_threshold = Some(frac);
+    }
+    if let Some(on) = patch.trim_output {
+        vm.trim_output = Some(on);
     }
 }
 

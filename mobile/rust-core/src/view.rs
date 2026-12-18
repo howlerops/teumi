@@ -247,6 +247,23 @@ pub fn context_label(gauge: Option<ContextGaugeWire>) -> String {
 /// The status line's word while autocompaction is off.
 pub const AUTO_COMPACT_OFF_LABEL: &str = "auto-compact off";
 
+/// The status-line part while `bash` output trimming is off (`/trim off`).
+pub const TRIM_OFF_LABEL: &str = "output trim off";
+
+/// Adds the `/trim` setting to the `/context` compaction line once the
+/// server has reported it: `... · output trim on`.
+pub fn with_trim_note(note: String, trim_output: Option<bool>) -> String {
+    let Some(on) = trim_output else {
+        return note;
+    };
+    let part = if on { "output trim on" } else { TRIM_OFF_LABEL };
+    if note.is_empty() {
+        part.to_string()
+    } else {
+        format!("{note} \u{b7} {part}")
+    }
+}
+
 /// The `/context` line on compaction: the cap, then either
 /// `auto-compact off` or where autocompaction fires and how many tokens are
 /// left before it (`limit 180k · auto-compact at 80% (144k), 70k to go`).
@@ -1763,6 +1780,10 @@ pub struct SessionViewModel {
     pub auto_compact: Option<bool>,
     #[serde(default)]
     pub compact_threshold: Option<f64>,
+    /// Whether the server trims noisy command output (`/trim`); `None` until
+    /// it reports it (an older server never does).
+    #[serde(default)]
+    pub trim_output: Option<bool>,
     /// Permission rules in evaluation order (`ConfigPatch.rules`,
     /// snapshot).
     pub rules: Vec<RuleWire>,
@@ -2107,6 +2128,10 @@ impl ViewModelSnapshot {
         if vm.auto_compact == Some(false) {
             part(StatusKind::Warning, AUTO_COMPACT_OFF_LABEL.to_string());
         }
+        // Trimming on is the quiet default; off costs tokens, so say it.
+        if vm.trim_output == Some(false) {
+            part(StatusKind::Warning, TRIM_OFF_LABEL.to_string());
+        }
         if let Some(folder) = session_folder_name(vm) {
             part(StatusKind::Folder, format!("in {folder}"));
         }
@@ -2186,11 +2211,14 @@ impl ViewModelSnapshot {
             phase_label: phase_label(vm.phase).to_string(),
             effort_label: effort_label(vm.effort),
             context_label: context_label(vm.context),
-            compaction_note: compaction_note(
-                vm.context,
-                vm.context_limit,
-                vm.auto_compact,
-                vm.compact_threshold,
+            compaction_note: with_trim_note(
+                compaction_note(
+                    vm.context,
+                    vm.context_limit,
+                    vm.auto_compact,
+                    vm.compact_threshold,
+                ),
+                vm.trim_output,
             ),
             rules: vm
                 .rules
@@ -2555,6 +2583,7 @@ pub(crate) fn fold_snapshot(
     vm.context_limit = live.max_input_tokens;
     vm.auto_compact = live.auto_compact;
     vm.compact_threshold = live.compact_threshold;
+    vm.trim_output = live.trim_output;
     vm.rules = live.rules.clone();
     // C5: the server's real approval mode and sandbox (an absent field
     // keeps the client's default), and the server's allow/deny lists, so
@@ -3636,6 +3665,31 @@ mod tests {
         vm.auto_compact = Some(false);
         let off = ViewModelSnapshot::from_vm(&vm).status_line;
         assert!(off.contains(" \u{b7} auto-compact off"), "{off}");
+    }
+
+    #[test]
+    fn trim_off_shows_on_the_status_line_and_both_states_in_context() {
+        let mut vm = SessionViewModel {
+            trim_output: Some(true),
+            ..SessionViewModel::default()
+        };
+        let on = ViewModelSnapshot::from_vm(&vm);
+        assert!(!on.status_line.contains("trim"), "{}", on.status_line);
+        assert_eq!(on.compaction_note, "output trim on");
+        vm.trim_output = Some(false);
+        vm.context_limit = Some(180_000);
+        let off = ViewModelSnapshot::from_vm(&vm);
+        assert!(
+            off.status_line.contains("output trim off"),
+            "{}",
+            off.status_line
+        );
+        assert!(
+            off.compaction_note.ends_with(" \u{b7} output trim off"),
+            "{}",
+            off.compaction_note
+        );
+        assert_eq!(with_trim_note("x".into(), None), "x");
     }
 
     #[test]

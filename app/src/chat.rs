@@ -94,6 +94,9 @@ pub enum UiAction {
         percent: Option<u8>,
     },
     SetSandbox(SandboxPolicy),
+    /// `/trim on|off`: trimming of noisy command output before the model
+    /// reads it (process-wide on the server).
+    SetTrimOutput(bool),
     /// A screen-navigation step: from a key (through `Host::route`) or a tap
     /// (the web header). The host applies it; it never reaches the driver.
     Nav(NavStep),

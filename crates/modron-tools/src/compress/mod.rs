@@ -57,7 +57,26 @@ pub fn enabled() -> bool {
     }
 }
 
-/// Turns compression on or off for the process (config file, `/compress`).
+/// Applies the config file's `[tools] compress_output` at startup. The
+/// environment switch, when set, wins over the file (it is the quick way to
+/// turn trimming off for one run); with neither, trimming is on. Only the
+/// first call counts, so building another agent later in the same process
+/// (a new session on a server) does not undo a `/trim` change.
+pub fn configure(from_config: Option<bool>) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| set_enabled(startup_value(from_config)));
+}
+
+/// What [`configure`] sets: the environment switch if set, else the file,
+/// else on.
+fn startup_value(from_config: Option<bool>) -> bool {
+    match std::env::var(ENV_SWITCH) {
+        Ok(value) => !is_off_word(&value),
+        Err(_) => from_config.unwrap_or(true),
+    }
+}
+
+/// Turns compression on or off for the process (startup config, `/trim`).
 pub fn set_enabled(on: bool) {
     ENABLED.store(if on { 1 } else { 2 }, Ordering::Relaxed);
 }
@@ -598,6 +617,15 @@ mod tests {
         assert!(is_off_word("false"));
         assert!(!is_off_word("1"));
         assert!(!is_off_word("on"));
+    }
+
+    #[test]
+    fn startup_value_follows_the_config_file_without_the_env_switch() {
+        if std::env::var(ENV_SWITCH).is_err() {
+            assert!(startup_value(None), "on by default");
+            assert!(!startup_value(Some(false)));
+            assert!(startup_value(Some(true)));
+        }
     }
 
     #[test]

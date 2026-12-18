@@ -122,6 +122,16 @@ Hooks do not inherit provider credentials. Variables whose names end in
 from the child environment. `PATH`, `HOME`, `SHELL` and similar names are kept.
 Other tokens, such as `GITHUB_TOKEN`, are kept so that tools can work.
 
+## [tools]
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `compress_output` | bool | `true` | Trims the output of common commands before the model reads it: git status, log and push/pull, cargo build/test/nextest, pytest, jest/vitest, go test, npm/pnpm/yarn/bun and pip installs, plus progress bars and repeated lines from any unpiped command. Error, warning and `file:line` lines are always kept, verbose flags (`-v`, `--nocapture` and the like) and piped commands are left alone, and the full output is saved to a private file named in a one-line footer. A `bash` call with `raw: true` skips trimming. Env: `MODRON_COMPRESS_OUTPUT=0` turns it off and wins over this key. |
+
+In the app, `/trim off` and `/trim on` change it for the running modron process
+(every session a server hosts follows), and bare `/trim` shows it with the
+context meter. While it is off the status line says `output trim off`.
+
 ## [verify]
 
 | Key | Type | Default | Effect |
@@ -432,6 +442,7 @@ here is not read by `modron`.
 | `MODRON_DEFAULT_PROVIDER` | Overrides `default_provider`. |
 | `MODRON_DEFAULT_MODEL` | Overrides `default_model`. |
 | `MODRON_MAX_INPUT_TOKENS` | Overrides `max_input_tokens`. |
+| `MODRON_COMPRESS_OUTPUT` | `0`, `false`, `off` or `no` turns off trimming of command output; any other value turns it on. Overrides `[tools] compress_output`. |
 | `MODRON_MAX_TOTAL_TOKENS` | Overrides `max_total_tokens`. |
 | `MODRON_GOAL_MAX_ITERATIONS` | Iteration cap for `--goal` runs. Default `10`. A non-numeric value is ignored. |
 | `RUST_LOG` | Tracing filter. Replaces the default `info`, or `debug` with `--verbose`. |

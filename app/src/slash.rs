@@ -355,6 +355,13 @@ pub fn run_with(line: &str, commands: &[String]) -> UiAction {
                 _ => usage("autocompact"),
             },
         },
+        // Bare `/trim` shows the setting through the /context note.
+        "trim" => match args.to_ascii_lowercase().as_str() {
+            "" => UiAction::Context,
+            "on" => UiAction::SetTrimOutput(true),
+            "off" => UiAction::SetTrimOutput(false),
+            _ => usage("trim"),
+        },
         "theme" => match args {
             "" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Theme)),
             name => match Choice::parse(name) {
@@ -594,6 +601,10 @@ mod tests {
             UiAction::SetAutoCompact { on: Some(true), percent: Some(90) }
         );
         assert!(matches!(run("/autocompact 100"), UiAction::Notice(_)));
+        assert_eq!(run("/trim"), UiAction::Context);
+        assert_eq!(run("/trim OFF"), UiAction::SetTrimOutput(false));
+        assert_eq!(run("/trim on"), UiAction::SetTrimOutput(true));
+        assert!(matches!(run("/trim maybe"), UiAction::Notice(_)));
         assert!(matches!(run("/autocompact 0"), UiAction::Notice(_)));
         assert_eq!(parse_tokens("0"), None);
         assert_eq!(parse_tokens("-5k"), None);

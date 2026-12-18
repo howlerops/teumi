@@ -1268,6 +1268,9 @@ fn build_agent_with(
     if let Some(threshold) = cli.compact_threshold {
         validate_compact_threshold(threshold, "--compact-threshold")?;
     }
+    // `[tools] compress_output` (MODRON_COMPRESS_OUTPUT wins): bash output
+    // trimming is process-wide, set once here before any tool runs.
+    modron_tools::compress::configure(cfg.tools.as_ref().and_then(|t| t.compress_output));
     // Precedence: engine default < [compaction] in config.toml < CLI flags.
     let mut compaction = CompactionPolicy::default();
     if let Some(section) = &cfg.compaction {
