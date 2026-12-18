@@ -60,8 +60,17 @@ impl MdLine {
     }
 }
 
-/// Renders markdown `text` as visual lines.
+/// Renders markdown `text` as visual lines, unwrapped.
 pub fn render(text: &str) -> Vec<MdLine> {
+    render_width(text, usize::MAX)
+}
+
+/// Renders markdown `text` as visual lines no wider than `width` columns:
+/// paragraphs, list items (hanging under their marker), quotes and headings
+/// are word-wrapped, code lines are cut, and tables wrap their cells (or
+/// become one `Header: value` block per row when the columns cannot fit).
+pub fn render_width(text: &str, width: usize) -> Vec<MdLine> {
+    let width = width.max(1);
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     let mut index = 0;
@@ -75,7 +84,9 @@ pub fn render(text: &str) -> Vec<MdLine> {
             {
                 fence = None;
             } else {
-                out.push(MdLine::new(LineKind::Code, vec![Span::new(SpanKind::Code, line)]));
+                for part in cut(line, width) {
+                    out.push(MdLine::new(LineKind::Code, vec![Span::new(SpanKind::Code, part)]));
+                }
             }
             index += 1;
             continue;
@@ -90,10 +101,10 @@ pub fn render(text: &str) -> Vec<MdLine> {
             while index < lines.len() && is_table_row(lines[index].trim_start()) {
                 index += 1;
             }
-            out.extend(table(&lines[start..index]));
+            out.extend(table(&lines[start..index], width));
             continue;
         }
-        out.push(block_line(line));
+        out.extend(block_line(line, width));
         index += 1;
     }
     out
@@ -110,14 +121,36 @@ fn fence_open(trimmed: &str) -> Option<String> {
     None
 }
 
-/// One line outside code and tables.
-fn block_line(line: &str) -> MdLine {
+/// A line cut into pieces of at most `width` characters.
+fn cut(line: &str, width: usize) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= width {
+        return vec![line.to_string()];
+    }
+    chars.chunks(width).map(|c| c.iter().collect()).collect()
+}
+
+/// The marker of a numbered list item (`12. ` or `3) `) at the start of
+/// `trimmed`, with the item's text after it.
+fn numbered(trimmed: &str) -> Option<(&str, &str)> {
+    let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 || digits > 9 {
+        return None;
+    }
+    let rest = &trimmed[digits..];
+    let mark = rest.chars().next().filter(|c| *c == '.' || *c == ')')?;
+    let body = rest[mark.len_utf8()..].strip_prefix(' ')?;
+    Some((&trimmed[..digits + 1], body))
+}
+
+/// One line outside code and tables, wrapped to `width`.
+fn block_line(line: &str, width: usize) -> Vec<MdLine> {
     let trimmed = line.trim_start();
     let indent = &line[..line.len() - trimmed.len()];
     let hashes = trimmed.chars().take_while(|c| *c == '#').count();
     if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
         let title = trimmed[hashes..].trim().trim_end_matches('#').trim_end();
-        let spans = inline(title)
+        let spans: Vec<Span> = inline(title)
             .into_iter()
             .map(|s| {
                 Span::new(
@@ -126,35 +159,115 @@ fn block_line(line: &str) -> MdLine {
                 )
             })
             .collect();
-        return MdLine::new(LineKind::Heading, spans);
+        return wrap_spans(&spans, width)
+            .into_iter()
+            .map(|l| MdLine::new(LineKind::Heading, l))
+            .collect();
     }
     if is_rule(trimmed) {
-        return MdLine::new(
+        return vec![MdLine::new(
             LineKind::Rule,
-            vec![Span::new(SpanKind::Plain, "\u{2500}".repeat(24))],
-        );
+            vec![Span::new(SpanKind::Plain, "\u{2500}".repeat(24.min(width)))],
+        )];
     }
-    let mut spans = Vec::new();
-    let rest = if let Some(item) = trimmed
+    // `first` leads the first visual line, `hang` every later one.
+    let (first, hang, rest) = if let Some(item) = trimmed
         .strip_prefix("- ")
         .or_else(|| trimmed.strip_prefix("* "))
         .or_else(|| trimmed.strip_prefix("+ "))
     {
-        spans.push(Span::new(SpanKind::Plain, format!("{indent}\u{2022} ")));
-        item
+        (format!("{indent}\u{2022} "), " ".repeat(indent.chars().count() + 2), item)
+    } else if let Some((mark, item)) = numbered(trimmed) {
+        let first = format!("{indent}{mark} ");
+        let hang = " ".repeat(first.chars().count());
+        (first, hang, item)
     } else if let Some(quote) =
         trimmed.strip_prefix("> ").or_else(|| (trimmed == ">").then_some(""))
     {
-        spans.push(Span::new(SpanKind::Plain, format!("{indent}\u{2502} ")));
-        quote
+        let lead = format!("{indent}\u{2502} ");
+        (lead.clone(), lead, quote)
     } else {
-        if !indent.is_empty() {
-            spans.push(Span::new(SpanKind::Plain, indent));
-        }
-        trimmed
+        (indent.to_string(), indent.to_string(), trimmed)
     };
-    spans.extend(inline(rest));
-    MdLine::new(LineKind::Body, merge(spans))
+    // A marker too wide to leave room for text does not hang.
+    let hang = if hang.chars().count() + 4 > width { String::new() } else { hang };
+    let room = width.saturating_sub(hang.chars().count()).max(1);
+    let body = merge(inline(rest));
+    wrap_spans(&body, room)
+        .into_iter()
+        .enumerate()
+        .map(|(n, spans)| {
+            let lead = if n == 0 { &first } else { &hang };
+            let mut all = Vec::new();
+            if !lead.is_empty() {
+                all.push(Span::new(SpanKind::Plain, lead.as_str()));
+            }
+            all.extend(spans);
+            MdLine::new(LineKind::Body, merge(all))
+        })
+        .collect()
+}
+
+/// `spans` broken into lines of at most `width` characters at spaces (a word
+/// longer than `width` is cut). Leading and trailing spaces of a line are
+/// dropped; the marks of each span carry over.
+pub fn wrap_spans(spans: &[Span], width: usize) -> Vec<Vec<Span>> {
+    let width = width.max(1);
+    let total: usize = spans.iter().map(|s| s.text.chars().count()).sum();
+    if total <= width {
+        return vec![spans.to_vec()];
+    }
+    let chars: Vec<(char, SpanKind)> =
+        spans.iter().flat_map(|s| s.text.chars().map(move |c| (c, s.kind))).collect();
+    let mut lines: Vec<Vec<(char, SpanKind)>> = Vec::new();
+    let mut cur: Vec<(char, SpanKind)> = Vec::new();
+    let flush = |cur: &mut Vec<(char, SpanKind)>, lines: &mut Vec<Vec<(char, SpanKind)>>| {
+        while cur.last().is_some_and(|(c, _)| c.is_whitespace()) {
+            cur.pop();
+        }
+        lines.push(std::mem::take(cur));
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        let space = chars[i].0.is_whitespace();
+        let mut j = i;
+        while j < chars.len() && chars[j].0.is_whitespace() == space {
+            j += 1;
+        }
+        let token = &chars[i..j];
+        i = j;
+        if space {
+            if !cur.is_empty() {
+                cur.extend_from_slice(token);
+            }
+        } else if cur.len() + token.len() <= width {
+            cur.extend_from_slice(token);
+        } else {
+            if !cur.is_empty() {
+                flush(&mut cur, &mut lines);
+            }
+            let mut rest = token;
+            while rest.len() > width {
+                lines.push(rest[..width].to_vec());
+                rest = &rest[width..];
+            }
+            cur.extend_from_slice(rest);
+        }
+    }
+    flush(&mut cur, &mut lines);
+    lines
+        .into_iter()
+        .map(|line| {
+            let mut out: Vec<Span> = Vec::new();
+            for (c, kind) in line {
+                match out.last_mut() {
+                    Some(last) if last.kind == kind => last.text.push(c),
+                    _ => out.push(Span::new(kind, c.to_string())),
+                }
+            }
+            out
+        })
+        .collect()
 }
 
 /// A thematic break: three or more of one of `-`, `*`, `_`, nothing else.
@@ -182,10 +295,62 @@ fn is_delimiter(cells: &[String]) -> bool {
         })
 }
 
-/// A pipe table with its columns aligned: cells padded to the widest in
-/// their column, `│` between them, a `─┼─` rule under the header. The
-/// header cells are bold.
-fn table(rows: &[&str]) -> Vec<MdLine> {
+/// The characters in a cell's spans.
+fn span_len(spans: &[Span]) -> usize {
+    spans.iter().map(|s| s.text.chars().count()).sum()
+}
+
+/// The longest unbreakable word in a cell.
+fn longest_word(spans: &[Span]) -> usize {
+    let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+    text.split_whitespace().map(|w| w.chars().count()).max().unwrap_or(0)
+}
+
+/// Column widths for a table of `width` columns: natural widths when they
+/// fit, else every column starts at its narrowest (its longest word, at
+/// least 3) and the spare room is shared by how much each still wants.
+/// `None` when even the narrowest widths do not fit.
+fn column_widths(natural: &[usize], narrow: &[usize], width: usize) -> Option<Vec<usize>> {
+    let seps = 3 * natural.len().saturating_sub(1);
+    if natural.iter().sum::<usize>() + seps <= width {
+        return Some(natural.to_vec());
+    }
+    let mins: Vec<usize> =
+        natural.iter().zip(narrow).map(|(nat, word)| (*word).clamp(3, (*nat).max(3))).collect();
+    let min_total = mins.iter().sum::<usize>() + seps;
+    if min_total > width {
+        return None;
+    }
+    let mut widths = mins.clone();
+    let mut spare = width - min_total;
+    let deficit: Vec<usize> =
+        natural.iter().zip(&mins).map(|(nat, min)| nat.saturating_sub(*min)).collect();
+    let want: usize = deficit.iter().sum();
+    if want > 0 {
+        for (w, d) in widths.iter_mut().zip(&deficit) {
+            let share = (spare * d).checked_div(want).unwrap_or(0).min(*d);
+            *w += share;
+        }
+        spare = width - seps - widths.iter().sum::<usize>();
+        // Rounding left a few columns; give them out by remaining want.
+        while spare > 0 {
+            let next = (0..widths.len())
+                .filter(|c| widths[*c] < natural[*c])
+                .max_by_key(|c| natural[*c] - widths[*c]);
+            let Some(c) = next else { break };
+            widths[c] += 1;
+            spare -= 1;
+        }
+    }
+    Some(widths)
+}
+
+/// A pipe table fitted to `width`: cells padded to their column, `│`
+/// between them, a `─┼─` rule under the header. The header cells are bold.
+/// When the natural widths do not fit, cell text wraps inside its column
+/// (a rule then separates the rows); when even the narrowest columns do not
+/// fit, each row becomes a block of `Header: value` lines.
+fn table(rows: &[&str], width: usize) -> Vec<MdLine> {
     let parsed: Vec<Vec<String>> = rows.iter().map(|r| cells(r)).collect();
     let delimiter = parsed.get(1).is_some_and(|r| is_delimiter(r));
     let body: Vec<(usize, Vec<Vec<Span>>)> = parsed
@@ -195,40 +360,117 @@ fn table(rows: &[&str]) -> Vec<MdLine> {
         .map(|(i, r)| (i, r.iter().map(|c| merge(inline(c))).collect()))
         .collect();
     let columns = body.iter().map(|(_, r)| r.len()).max().unwrap_or(0);
-    let mut widths = vec![0usize; columns];
+    let mut natural = vec![0usize; columns];
+    let mut narrow = vec![0usize; columns];
     for (_, row) in &body {
         for (col, cell) in row.iter().enumerate() {
-            let width = cell.iter().map(|s| s.text.chars().count()).sum::<usize>();
-            widths[col] = widths[col].max(width);
+            natural[col] = natural[col].max(span_len(cell));
+            narrow[col] = narrow[col].max(longest_word(cell));
         }
     }
+    let Some(widths) = column_widths(&natural, &narrow, width) else {
+        return records(&body, delimiter, columns, width);
+    };
+    let wrapped = widths != natural;
+    let rule = widths
+        .iter()
+        .map(|w| "\u{2500}".repeat(*w))
+        .collect::<Vec<_>>()
+        .join("\u{2500}\u{253c}\u{2500}");
     let mut out = Vec::new();
-    for (i, row) in &body {
+    let last_row = body.len().saturating_sub(1);
+    for (n, (i, row)) in body.iter().enumerate() {
         let header = delimiter && *i == 0;
-        let mut spans = Vec::new();
-        for (col, width) in widths.iter().enumerate() {
-            if col > 0 {
-                spans.push(Span::new(SpanKind::Plain, " \u{2502} "));
+        let cols: Vec<Vec<Vec<Span>>> = (0..columns)
+            .map(|col| {
+                let cell = row.get(col).cloned().unwrap_or_default();
+                let cell: Vec<Span> = cell
+                    .into_iter()
+                    .map(|s| {
+                        let kind = if header && s.kind == SpanKind::Plain {
+                            SpanKind::Bold
+                        } else {
+                            s.kind
+                        };
+                        Span::new(kind, s.text)
+                    })
+                    .collect();
+                wrap_spans(&cell, widths[col])
+            })
+            .collect();
+        let height = cols.iter().map(Vec::len).max().unwrap_or(1);
+        for k in 0..height {
+            let mut spans = Vec::new();
+            for (col, width) in widths.iter().enumerate() {
+                if col > 0 {
+                    spans.push(Span::new(SpanKind::Plain, " \u{2502} "));
+                }
+                let part = cols[col].get(k).cloned().unwrap_or_default();
+                let used = span_len(&part);
+                spans.extend(part);
+                if col + 1 < widths.len() {
+                    spans.push(Span::new(SpanKind::Plain, " ".repeat(width - used)));
+                }
             }
-            let cell = row.get(col).cloned().unwrap_or_default();
-            let used: usize = cell.iter().map(|s| s.text.chars().count()).sum();
-            for span in cell {
-                let kind =
-                    if header && span.kind == SpanKind::Plain { SpanKind::Bold } else { span.kind };
-                spans.push(Span::new(kind, span.text));
-            }
-            if col + 1 < widths.len() {
-                spans.push(Span::new(SpanKind::Plain, " ".repeat(width - used)));
-            }
+            out.push(MdLine::new(LineKind::Body, merge(spans)));
         }
-        out.push(MdLine::new(LineKind::Body, merge(spans)));
-        if header {
-            let rule = widths
-                .iter()
-                .map(|w| "\u{2500}".repeat(*w))
-                .collect::<Vec<_>>()
-                .join("\u{2500}\u{253c}\u{2500}");
-            out.push(MdLine::new(LineKind::Rule, vec![Span::new(SpanKind::Plain, rule)]));
+        if header || (wrapped && n < last_row) {
+            out.push(MdLine::new(LineKind::Rule, vec![Span::new(SpanKind::Plain, rule.clone())]));
+        }
+    }
+    out
+}
+
+/// A table too narrow for its columns: one block per row, `Header: value`
+/// lines, the value hanging under its first character, a blank line between
+/// rows.
+fn records(
+    body: &[(usize, Vec<Vec<Span>>)],
+    delimiter: bool,
+    columns: usize,
+    width: usize,
+) -> Vec<MdLine> {
+    let labels: Vec<String> = (0..columns)
+        .map(|col| match body.first() {
+            Some((_, header)) if delimiter => header
+                .get(col)
+                .map(|c| c.iter().map(|s| s.text.as_str()).collect())
+                .unwrap_or_default(),
+            _ => format!("col {}", col + 1),
+        })
+        .collect();
+    let rows = body.iter().filter(|(i, _)| !(delimiter && *i == 0));
+    let mut out = Vec::new();
+    for (n, (_, row)) in rows.enumerate() {
+        if n > 0 {
+            out.push(MdLine::new(LineKind::Body, Vec::new()));
+        }
+        for (col, label) in labels.iter().enumerate() {
+            let value = row.get(col).cloned().unwrap_or_default();
+            let head = format!("{label}: ");
+            let hang = head.chars().count();
+            // A label that leaves little room puts its value on its own lines.
+            let stacked = hang + 8 > width;
+            let room = if stacked { width.saturating_sub(2).max(1) } else { width - hang };
+            let parts = wrap_spans(&value, room);
+            if stacked {
+                out.push(MdLine::new(
+                    LineKind::Body,
+                    vec![Span::new(SpanKind::Bold, label.as_str())],
+                ));
+            }
+            for (k, part) in parts.into_iter().enumerate() {
+                let mut spans = Vec::new();
+                if stacked {
+                    spans.push(Span::new(SpanKind::Plain, "  "));
+                } else if k == 0 {
+                    spans.push(Span::new(SpanKind::Bold, head.as_str()));
+                } else {
+                    spans.push(Span::new(SpanKind::Plain, " ".repeat(hang)));
+                }
+                spans.extend(part);
+                out.push(MdLine::new(LineKind::Body, merge(spans)));
+            }
         }
     }
     out
@@ -430,5 +672,92 @@ mod tests {
     fn a_rule_is_a_line() {
         let lines = render("---");
         assert_eq!(lines[0].kind, LineKind::Rule);
+    }
+
+    const TABLE: &str = "| Decision | Choice | Rationale |\n|---|---|---|\n\
+| Tax base | Subtotal after discount | This is how sales tax usually works, and it keeps the discount semantics unchanged. |\n\
+| Rate source | taxRate in config.json | One default in config, and tests can inject a rate. |\n\
+| Rounding | Math.round once | Matches applyCode. |";
+
+    fn widest(lines: &[MdLine]) -> usize {
+        lines.iter().map(|l| l.text().chars().count()).max().unwrap_or(0)
+    }
+
+    #[test]
+    fn nothing_is_wider_than_the_width() {
+        let doc = format!(
+            "# A heading that is quite long indeed for a narrow terminal\n\n\
+             - a bullet whose text runs on and on past the edge of the screen\n\
+             1. a numbered item whose text runs on and on past the edge\n\
+             > a quote whose text runs on and on past the edge of the screen\n\
+             ```\nlet a_very_long_code_line = call_something(with, many, arguments, here);\n```\n{TABLE}"
+        );
+        for width in [40, 70, 120] {
+            let lines = render_width(&doc, width);
+            assert!(widest(&lines) <= width, "width {width}: {:?}", texts(&lines));
+        }
+    }
+
+    #[test]
+    fn list_items_hang_under_their_text() {
+        let lines = render_width("- alpha beta gamma delta epsilon", 16);
+        assert_eq!(texts(&lines), ["\u{2022} alpha beta", "  gamma delta", "  epsilon"]);
+        let lines = render_width("10. alpha beta gamma delta", 16);
+        assert_eq!(texts(&lines), ["10. alpha beta", "    gamma delta"]);
+        let lines = render_width("  - nested item that wraps around", 16);
+        assert_eq!(texts(&lines), ["  \u{2022} nested item", "    that wraps", "    around"]);
+    }
+
+    #[test]
+    fn quotes_repeat_their_bar_when_they_wrap() {
+        let lines = render_width("> alpha beta gamma delta", 14);
+        assert_eq!(texts(&lines), ["\u{2502} alpha beta", "\u{2502} gamma delta"]);
+    }
+
+    #[test]
+    fn wrapping_keeps_the_marks() {
+        let lines = render_width("plain **bold words here** end", 12);
+        assert_eq!(texts(&lines), ["plain bold", "words here", "end"]);
+        assert_eq!(lines[1].spans[0].kind, SpanKind::Bold);
+    }
+
+    fn columns_of(line: &str) -> Vec<usize> {
+        line.char_indices()
+            .filter(|(_, c)| matches!(c, '\u{2502}' | '\u{253c}'))
+            .map(|(i, _)| line[..i].chars().count())
+            .collect()
+    }
+
+    #[test]
+    fn a_wide_table_wraps_inside_its_cells_and_stays_aligned() {
+        for width in [40, 70, 120] {
+            let lines = render_width(TABLE, width);
+            let texts = texts(&lines);
+            assert!(widest(&lines) <= width, "width {width}: {texts:?}");
+            let Some(rule) = texts.iter().find(|t| t.contains('\u{253c}')) else { continue };
+            let want = columns_of(rule);
+            for line in texts.iter().filter(|t| t.contains('\u{2502}')) {
+                assert_eq!(columns_of(line), want, "width {width}: misaligned {line:?}");
+            }
+        }
+        let at70 = texts(&render_width(TABLE, 70));
+        assert!(at70.len() > 5, "cells wrapped onto more lines: {at70:?}");
+    }
+
+    #[test]
+    fn a_table_that_fits_is_unchanged_at_any_larger_width() {
+        let small = "| a | b |\n|---|---|\n| 1 | 2 |";
+        assert_eq!(texts(&render_width(small, 40)), texts(&render(small)));
+    }
+
+    #[test]
+    fn a_table_too_narrow_for_its_columns_becomes_records() {
+        let lines = render_width(TABLE, 24);
+        let texts = texts(&lines);
+        assert!(widest(&lines) <= 24, "{texts:?}");
+        assert_eq!(texts[0], "Decision: Tax base");
+        assert!(texts.iter().any(|t| t.starts_with("Rationale: ")), "{texts:?}");
+        assert!(texts.iter().all(|t| !t.contains('\u{2502}')), "{texts:?}");
+        assert!(texts.iter().any(String::is_empty), "records are separated: {texts:?}");
     }
 }

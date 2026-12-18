@@ -1510,6 +1510,37 @@ pub const ASSISTANT_MARK: &str = "\u{25cf} ";
 /// apart. `lines` is `transcript_lines(history)`; the web draws its own
 /// cards and prose instead.
 pub fn terminal_turns(lines: Vec<Line>, history: &[RenderedRow]) -> Vec<Line> {
+    terminal_turns_at(lines, history, term_cols())
+}
+
+/// The terminal's width in columns, as the host last reported it (0 until it
+/// has): assistant text wraps to it, hanging under its mark.
+static TERM_COLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Records the terminal width; true when it changed (the host then
+/// republishes so the transcript wraps again).
+pub fn set_term_cols(cols: usize) -> bool {
+    TERM_COLS.swap(cols, Ordering::SeqCst) != cols
+}
+
+fn term_cols() -> usize {
+    TERM_COLS.load(Ordering::SeqCst)
+}
+
+/// Columns the transcript leaves to the text after the two-column lead
+/// (the `●` mark or its indent) and a one-column margin; `usize::MAX`
+/// while the width is unknown.
+fn text_width(cols: usize) -> usize {
+    if cols == 0 {
+        usize::MAX
+    } else {
+        cols.saturating_sub(ASSISTANT_MARK.chars().count() + 1).max(8)
+    }
+}
+
+/// [`terminal_turns`] for a terminal `cols` wide (0: unknown, no wrapping).
+pub fn terminal_turns_at(lines: Vec<Line>, history: &[RenderedRow], cols: usize) -> Vec<Line> {
+    let width = text_width(cols);
     let mut out = Vec::with_capacity(lines.len() + history.len());
     let mut source = lines.into_iter();
     let newest_tools =
@@ -1532,10 +1563,14 @@ pub fn terminal_turns(lines: Vec<Line>, history: &[RenderedRow]) -> Vec<Line> {
         let narration = assistant && tools_follow(&history[at + 1..]);
         for (index, line) in source.by_ref().take(row.lines.len()).enumerate() {
             if narration {
-                let lead = if index == 0 { ASSISTANT_MARK } else { "  " };
-                out.push(Line::new(Style::Narration, format!("{lead}{}", line.text)));
+                let plain = [crate::md::Span::new(crate::md::SpanKind::Plain, line.text.as_str())];
+                for (n, part) in crate::md::wrap_spans(&plain, width).into_iter().enumerate() {
+                    let lead = if index == 0 && n == 0 { ASSISTANT_MARK } else { "  " };
+                    let text: String = part.iter().map(|s| s.text.as_str()).collect();
+                    out.push(Line::new(Style::Narration, format!("{lead}{text}")));
+                }
             } else if assistant {
-                out.extend(markdown_lines(&line.text, index == 0));
+                out.extend(markdown_lines_width(&line.text, index == 0, width));
             } else if task {
                 out.push(Line::new(Style::Prompt, line.text));
             } else {
@@ -1620,8 +1655,14 @@ fn tools_follow(rest: &[RenderedRow]) -> bool {
 /// opens with [`ASSISTANT_MARK`] when `marked`; every other line is indented
 /// under it.
 pub fn markdown_lines(text: &str, marked: bool) -> Vec<Line> {
+    markdown_lines_width(text, marked, usize::MAX)
+}
+
+/// [`markdown_lines`] with the text wrapped to `width` columns after the
+/// two-column lead (list items and quotes hang under their text).
+pub fn markdown_lines_width(text: &str, marked: bool, width: usize) -> Vec<Line> {
     use crate::md::{LineKind, Span, SpanKind};
-    let rendered = crate::md::render(text);
+    let rendered = crate::md::render_width(text, width);
     let rendered = if rendered.is_empty() {
         vec![crate::md::MdLine { kind: LineKind::Body, spans: Vec::new() }]
     } else {
@@ -1900,6 +1941,16 @@ impl Host {
     /// [`Host::tick`] on the app clock (the terminal loop and the web frame).
     pub fn tick_now(&mut self) -> bool {
         self.tick(Instant::now())
+    }
+
+    /// The terminal is `cols` wide: the transcript wraps to it. Republishes
+    /// when the width changed; true when it did.
+    pub fn resized(&mut self, cols: usize) -> bool {
+        let changed = set_term_cols(cols);
+        if changed {
+            self.republish();
+        }
+        changed
     }
 
     fn republish(&mut self) {
@@ -3659,6 +3710,32 @@ fn action_is_empty(action: &UiAction) -> bool {
 mod tests {
     use super::*;
     use crate::nav::Screen;
+
+    fn assistant_rows(text: &str) -> Vec<RenderedRow> {
+        vec![RenderedRow {
+            entry: TranscriptEntry::Assistant { text: text.into() },
+            lines: vec![text.into()],
+        }]
+    }
+
+    #[test]
+    fn assistant_text_wraps_to_the_terminal_and_hangs_under_the_mark() {
+        let text = "A paragraph that is long enough to wrap around the edge.\n\n\
+                    - a bullet that is long enough to wrap around the edge too\n\
+                    | A | B |\n|---|---|\n| one fairly long cell of text | another long cell of text |";
+        let history = assistant_rows(text);
+        for cols in [40usize, 70, 120] {
+            let lines = terminal_turns_at(transcript_lines(&history), &history, cols);
+            for line in &lines {
+                assert!(line.text.chars().count() < cols, "{cols}: {:?}", line.text);
+            }
+        }
+        let lines = terminal_turns_at(transcript_lines(&history), &history, 30);
+        assert!(lines[0].text.starts_with(ASSISTANT_MARK));
+        assert!(lines[1].text.starts_with("  ") && !lines[1].text.starts_with(ASSISTANT_MARK));
+        let bullet = lines.iter().position(|l| l.text.contains('\u{2022}')).expect("bullet");
+        assert!(lines[bullet + 1].text.starts_with("    "), "{:?}", lines[bullet + 1].text);
+    }
 
     #[test]
     fn a_large_tool_group_keeps_its_summary_and_shows_failures_and_the_tail() {
