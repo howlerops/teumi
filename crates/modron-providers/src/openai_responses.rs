@@ -862,6 +862,7 @@ mod tests {
             max_tokens: 1024,
             effort: None,
             reasoning_summary: false,
+            uncached_tail: 0,
         }
     }
 
