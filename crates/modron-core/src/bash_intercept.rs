@@ -211,6 +211,49 @@ fn is_plain_read(words: &[&str], working_dir: Option<&Path>) -> bool {
         && files.iter().all(|f| is_workspace_file(f, working_dir))
 }
 
+/// Workspace files a command printed whole with plain `cat`, for the
+/// read-before-edit gate: a model that ran `cat a.js; cat b.js` has seen
+/// both files, and refusing its next `write` until it reads them again only
+/// costs a turn. Each `;` / `&&` / `||` segment is judged on its own and
+/// counts only when it is exactly `cat [-n] FILE...`. A pipe, redirect or
+/// background `&` in a segment disqualifies it (the output went elsewhere
+/// or was cut), and anything the lexer declines yields nothing. `head` and
+/// `tail` never count: they show part of a file.
+pub fn shell_read_files(command: &str, working_dir: Option<&Path>) -> Vec<String> {
+    let Some((toks, rest)) = lex_first_line(command.trim()) else {
+        return Vec::new();
+    };
+    if !rest.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    let mut segment: Vec<&str> = Vec::new();
+    let mut clean = true;
+    let mut finish = |segment: &mut Vec<&str>, clean: &mut bool| {
+        if *clean && segment.first() == Some(&"cat") && is_plain_read(segment, working_dir) {
+            files.extend(
+                segment[1..]
+                    .iter()
+                    .filter(|arg| **arg != "-n")
+                    .map(|arg| (*arg).to_string()),
+            );
+        }
+        segment.clear();
+        *clean = true;
+    };
+    for tok in &toks {
+        match tok {
+            Tok::Word(word) => segment.push(word),
+            Tok::Op(op) if matches!(op.as_str(), ";" | "&&" | "||") => {
+                finish(&mut segment, &mut clean);
+            }
+            Tok::Op(_) => clean = false,
+        }
+    }
+    finish(&mut segment, &mut clean);
+    files
+}
+
 /// `sed -i ...` / `perl -i ...` (any flag cluster carrying `i`, or
 /// `--in-place`).
 fn is_in_place_edit(words: &[&str]) -> bool {
@@ -526,5 +569,48 @@ mod tests {
             assert!(redirect.message().contains(&format!("`{tool}`")));
             assert!(redirect.message().starts_with("refused: "));
         }
+    }
+
+    #[test]
+    fn cat_segments_of_a_command_list_count_as_reads() {
+        assert_eq!(
+            shell_read_files("cat src/duration.js; cat test/duration.test.js", None),
+            vec!["src/duration.js", "test/duration.test.js"]
+        );
+        assert_eq!(
+            shell_read_files("cat -n a.js && ls && cat b.js c.js", None),
+            vec!["a.js", "b.js", "c.js"]
+        );
+        assert_eq!(shell_read_files("cat a.js || true", None), vec!["a.js"]);
+    }
+
+    #[test]
+    fn partial_or_redirected_output_is_not_a_read() {
+        for command in [
+            "cat a.js | head -5",
+            "head -20 a.js",
+            "tail a.js",
+            "cat a.js > b.js",
+            "cat a.js 2>&1",
+            "cat a.js &",
+            "cat $(ls)",
+            "cat *.js",
+            "cat ../outside.js",
+            "cat /etc/hosts",
+            "ls src",
+            "",
+        ] {
+            assert!(shell_read_files(command, None).is_empty(), "{command}");
+        }
+        // A disqualified segment leaves its neighbours alone.
+        assert_eq!(
+            shell_read_files("cat a.js | wc -l; cat b.js", None),
+            vec!["b.js"]
+        );
+    }
+
+    #[test]
+    fn a_multi_line_command_is_not_judged_for_reads() {
+        assert!(shell_read_files("cat a.js\ncat b.js", None).is_empty());
     }
 }

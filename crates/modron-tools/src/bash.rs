@@ -167,6 +167,24 @@ impl Tool for BashTool {
                     Some((body, _)) => body.as_str(),
                     None => text.as_str(),
                 };
+                // Read-before-edit gate: a clean `cat FILE` (also inside a
+                // `;` / `&&` list) showed the whole file, so it unlocks the
+                // file for edit/write like the `read` tool does. Only when
+                // the full output reached the model: exit 0, not truncated,
+                // not trimmed.
+                if status.code() == Some(0) && !truncated && trimmed.is_none() {
+                    if let Some(engine) = &ctx.engine {
+                        for file in modron_core::bash_intercept::shell_read_files(
+                            command,
+                            Some(&ctx.working_dir),
+                        ) {
+                            let path = crate::common::resolve_path(&ctx.working_dir, &file);
+                            if path.is_file() {
+                                engine.tools.read_gate.mark_in(ctx.session_id, &path);
+                            }
+                        }
+                    }
+                }
                 let body = with_truncation_marker(
                     reduce_output(relay_oversized(shown), body_budget(truncated)),
                     truncated,
