@@ -602,9 +602,26 @@ async fn main() {
         std::process::exit(2);
     }
     init_tracing(cli.verbose, tui_session(&cli));
+    let verbose = cli.verbose;
     if let Err(err) = run(cli).await {
-        eprintln!("error: {err:#}");
+        eprintln!("{}", cli_error_text(&err, verbose));
         std::process::exit(1);
+    }
+}
+
+/// A user-facing CLI error as printed on stderr. A provider error becomes the
+/// one readable line the app shows (`modron_view::errors::provider_error_line`);
+/// `--verbose` adds the raw text under it. Other errors print as before.
+fn cli_error_text(err: &dyn std::fmt::Display, verbose: bool) -> String {
+    let raw = format!("{err:#}");
+    let line = modron_view::errors::provider_error_line(&raw);
+    if line == raw {
+        return format!("error: {raw}");
+    }
+    if verbose {
+        format!("error: {line}\n  raw: {raw}")
+    } else {
+        format!("error: {line}")
     }
 }
 
@@ -3519,7 +3536,10 @@ async fn run_chat(cli: &Cli, cfg: &config::Config) -> anyhow::Result<()> {
                     summary.tool_calls
                 );
             }
-            Err(err) => eprintln!("error: {err:#}\n(continuing — type the next task)"),
+            Err(err) => eprintln!(
+                "{}\n(continuing — type the next task)",
+                cli_error_text(&err, cli.verbose)
+            ),
         }
     }
     if let Some(id) = session_id {
@@ -4185,6 +4205,46 @@ fn print_usage_row(model: &str, usage: &Usage, cost: f64) {
 
 #[cfg(test)]
 mod tests {
+    use super::cli_error_text;
+
+    #[test]
+    fn provider_errors_print_as_one_readable_line() {
+        let not_found = anyhow::anyhow!(
+            "provider `anthropic` error: HTTP 404 Not Found: model: claude-nope-9-9"
+        );
+        let text = cli_error_text(&not_found, false);
+        assert_eq!(
+            text,
+            "error: anthropic: not found (404) - model: claude-nope-9-9"
+        );
+        let limited = anyhow::anyhow!(
+            "provider `anthropic` error: HTTP 429 Too Many Requests: {{\"type\":\"error\",\"error\":{{\"type\":\"rate_limit_error\",\"message\":\"Error\"}},\"request_id\":\"req_011CABCDEFGH\"}}"
+        );
+        let text = cli_error_text(&limited, false);
+        assert!(
+            text.starts_with("error: anthropic: rate limited (429)"),
+            "{text}"
+        );
+        assert!(
+            !text.contains('{') && text.contains("req_011CABCD"),
+            "{text}"
+        );
+        assert_eq!(text.lines().count(), 1);
+    }
+
+    #[test]
+    fn verbose_keeps_the_raw_text_and_other_errors_are_unchanged() {
+        let err =
+            anyhow::anyhow!("provider `openai` error: HTTP 500 Internal Server Error: boom boom");
+        let text = cli_error_text(&err, true);
+        assert!(
+            text.contains("\n  raw: provider `openai` error: HTTP 500"),
+            "{text}"
+        );
+        let other = anyhow::anyhow!("no such file: x.txt");
+        assert_eq!(cli_error_text(&other, false), "error: no such file: x.txt");
+        assert_eq!(cli_error_text(&other, true), "error: no such file: x.txt");
+    }
 
     #[test]
     fn only_bare_modron_and_modron_tui_start_the_app() {
