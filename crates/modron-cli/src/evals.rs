@@ -40,6 +40,10 @@ pub const MINI_SWE_TOML: &str = include_str!("../../../evals/mini_swe.toml");
 /// `modron eval --suite edit`; the mini-SWE suite stays the default.
 pub const EDIT_SUITE_TOML: &str = include_str!("edit_suite.toml");
 
+/// Longer tasks across many files, where a lead can hand broad work to a
+/// partner (`modron eval --suite long`).
+pub const LONG_SUITE_TOML: &str = include_str!("../../../evals/long_suite.toml");
+
 /// `--suite` choices for `modron eval`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum EvalSuite {
@@ -47,6 +51,9 @@ pub enum EvalSuite {
     Mini,
     /// The edit-focused benchmark (`crates/modron-cli/src/edit_suite.toml`).
     Edit,
+    /// Longer many-file tasks (`evals/long_suite.toml`), for comparing
+    /// single, routed and pair runs.
+    Long,
 }
 
 impl EvalSuite {
@@ -54,6 +61,7 @@ impl EvalSuite {
         match self {
             Self::Mini => MINI_SWE_TOML,
             Self::Edit => EDIT_SUITE_TOML,
+            Self::Long => LONG_SUITE_TOML,
         }
     }
 }
@@ -78,6 +86,116 @@ impl EditArm {
     }
 }
 
+/// `--arms` choices for `modron eval`: how each task's run picks models.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum EvalArm {
+    /// As configured, with no override (the default).
+    Default,
+    /// Every turn on the `--models` model, no routing, no pair.
+    Single,
+    /// The per-turn router picks each turn's model; no pair.
+    Routed,
+    /// Pair mode with the `--models` model leading and a persistent partner.
+    Pair,
+    /// Pair mode with a fresh partner session for each hand-off.
+    #[value(name = "pair-fresh")]
+    PairFresh,
+}
+
+impl EvalArm {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Single => "single",
+            Self::Routed => "routed",
+            Self::Pair => "pair",
+            Self::PairFresh => "pair-fresh",
+        }
+    }
+
+    /// Set up the CLI flags and config for this arm on `model`.
+    fn apply(self, cli: &mut Cli, cfg: &mut config::Config, model: &str) {
+        match self {
+            Self::Default => cli.model = Some(model.to_string()),
+            Self::Single => {
+                cli.model = Some(model.to_string());
+                cli.pair = false;
+                cli.no_pair = true;
+            }
+            Self::Routed => {
+                cli.model = None;
+                cfg.default_model = None;
+                cli.pair = false;
+                cli.no_pair = true;
+            }
+            Self::Pair | Self::PairFresh => {
+                cli.model = Some(model.to_string());
+                cli.pair = true;
+                cli.no_pair = false;
+                let mut pair = cfg.pair.clone().unwrap_or_default();
+                pair.enabled = Some(true);
+                pair.persistent = Some(self == Self::Pair);
+                cfg.pair = Some(pair);
+            }
+        }
+    }
+
+    fn is_pair(self) -> bool {
+        matches!(self, Self::Pair | Self::PairFresh)
+    }
+}
+
+/// What a run cost, read back from its session log: the lead's own turns
+/// (and keep-warm replays) at the lead models' prices, the partner's at
+/// the partner's, and how many hand-offs the lead made.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunCost {
+    pub lead_usd: f64,
+    pub partner_usd: f64,
+    pub handoffs: u32,
+}
+
+/// Price a session log with `price` (USD per million input and output
+/// tokens). A `subagent (delegate: model)` entry is the partner's spend at
+/// that model; any other entry is a lead turn at its own model. Unknown
+/// models cost nothing rather than a made-up price.
+pub fn run_cost(events: &[SessionEvent], price: &dyn Fn(&str) -> Option<(f64, f64)>) -> RunCost {
+    let mut cost = RunCost::default();
+    for event in events {
+        match event {
+            SessionEvent::Usage { model, usage } => {
+                let (partner, priced_as) = match model.strip_prefix("subagent (") {
+                    Some(rest) => (
+                        true,
+                        rest.trim_end_matches(')')
+                            .split_once(": ")
+                            .map(|(_, m)| m)
+                            .unwrap_or(""),
+                    ),
+                    None => (false, model.as_str()),
+                };
+                let usd = price(priced_as)
+                    .map(|p| modron_core::usage_cost_usd(p, usage))
+                    .unwrap_or(0.0);
+                if partner {
+                    cost.partner_usd += usd;
+                } else {
+                    cost.lead_usd += usd;
+                }
+            }
+            SessionEvent::Message { message, .. } => {
+                cost.handoffs += message
+                    .tool_calls
+                    .iter()
+                    .filter(|c| c.name == "delegate")
+                    .count() as u32;
+            }
+            _ => {}
+        }
+    }
+    cost
+}
+
 pub fn load_suite(toml_text: &str) -> anyhow::Result<Vec<EvalTask>> {
     #[derive(Deserialize)]
     struct Suite {
@@ -88,7 +206,7 @@ pub fn load_suite(toml_text: &str) -> anyhow::Result<Vec<EvalTask>> {
     Ok(suite.tasks)
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct EvalResult {
     pub id: String,
     pub model: String,
@@ -115,6 +233,21 @@ pub struct EvalResult {
     /// First few edit error messages, truncated (for the write-up).
     #[serde(default)]
     pub edit_error_samples: Vec<String>,
+    /// Which arm ran (`default`, `single`, `routed`, `pair`, `pair-fresh`).
+    #[serde(default)]
+    pub arm: String,
+    /// Which repeat of the task this was (1-based).
+    #[serde(default)]
+    pub repeat: u32,
+    /// Catalog-priced cost of the whole run (lead plus partner), USD.
+    #[serde(default)]
+    pub cost_usd: f64,
+    /// The partner's share of `cost_usd`.
+    #[serde(default)]
+    pub partner_cost_usd: f64,
+    /// `delegate` calls the lead made.
+    #[serde(default)]
+    pub handoffs: u32,
 }
 
 /// Edit-tool activity read back from a session log.
@@ -237,6 +370,7 @@ pub async fn run_eval_task(
                 edit_errors: 0,
                 edit_retries: 0,
                 edit_error_samples: Vec::new(),
+                ..EvalResult::default()
             });
         }
     }
@@ -257,6 +391,16 @@ pub async fn run_eval_task(
         },
         max_turns: task.max_turns.unwrap_or(16),
         max_total_tokens: task.budget_tokens.unwrap_or(300_000),
+        // The run's agents, lead instructions and cache keep-warm (pair
+        // mode), and its pricing, so an eval runs the way a session does.
+        personas: engine.config.personas.clone(),
+        role_prompt: engine.config.role_prompt.clone(),
+        keep_warm: engine.config.keep_warm,
+        price_lookup: engine.config.price_lookup.clone(),
+        provider_lookup: engine.config.provider_lookup.clone(),
+        tier_fallbacks: engine.config.tier_fallbacks.clone(),
+        effort: engine.config.effort,
+        reasoning_summary: engine.config.reasoning_summary,
         ..modron_core::EngineConfig::default()
     };
     let child_engine = Engine {
@@ -285,6 +429,7 @@ pub async fn run_eval_task(
                 edit_errors: 0,
                 edit_retries: 0,
                 edit_error_samples: Vec::new(),
+                ..EvalResult::default()
             });
         }
     };
@@ -318,10 +463,17 @@ pub async fn run_eval_task(
         usage,
         ..
     } = summary;
-    // Edit activity comes from the session log (the engine's own record).
-    let activity = match child_engine.store.load(session_id).await {
-        Ok(events) => edit_activity(&events),
-        Err(_) => EditActivity::default(),
+    // Edit activity and cost come from the session log (the engine's own
+    // record).
+    let events = child_engine
+        .store
+        .load(session_id)
+        .await
+        .unwrap_or_default();
+    let activity = edit_activity(&events);
+    let cost = match &child_engine.config.price_lookup {
+        Some(price) => run_cost(&events, price.as_ref()),
+        None => run_cost(&events, &|_| None),
     };
     let _ = PathBuf::from(&workspace); // workspace kept for post-mortem until process exit
     Ok(EvalResult {
@@ -338,22 +490,42 @@ pub async fn run_eval_task(
         edit_errors: activity.errors,
         edit_retries: activity.retries,
         edit_error_samples: activity.samples,
+        cost_usd: cost.lead_usd + cost.partner_usd,
+        partner_cost_usd: cost.partner_usd,
+        handoffs: cost.handoffs,
+        ..EvalResult::default()
     })
 }
 
+/// What `modron eval` runs: which tasks, models, arms and how often.
+pub(crate) struct EvalPlan<'a> {
+    pub models: Option<&'a str>,
+    pub filter: Option<&'a str>,
+    pub suite: EvalSuite,
+    pub edit_tool: EditArm,
+    pub delay_ms: Option<u64>,
+    pub arms: &'a [EvalArm],
+    pub repeats: u32,
+}
+
 /// `modron eval` (Phase 6c): run the suite (or a filter) across a model
-/// list, print the SWE-bench-style scorecard, persist to
-/// `~/.modron/evals/<ts>.jsonl`.
+/// list and arms, print the SWE-bench-style scorecard with cost per task,
+/// persist to `~/.modron/evals/<ts>.jsonl`.
 pub(crate) async fn run_evals(
     cli: &Cli,
     cfg: &config::Config,
-    models_arg: Option<&str>,
-    filter: Option<&str>,
-    suite: EvalSuite,
-    edit_tool: EditArm,
-    delay_ms: Option<u64>,
+    plan: EvalPlan<'_>,
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
+    let EvalPlan {
+        models: models_arg,
+        filter,
+        suite,
+        edit_tool,
+        delay_ms,
+        arms,
+        repeats,
+    } = plan;
 
     let tasks = load_suite(suite.toml())?;
     let tasks: Vec<_> = match filter {
@@ -380,6 +552,12 @@ pub(crate) async fn run_evals(
     if models.is_empty() {
         anyhow::bail!("--models parsed to an empty list");
     }
+    let arms: Vec<EvalArm> = if arms.is_empty() {
+        vec![EvalArm::Default]
+    } else {
+        arms.to_vec()
+    };
+    let repeats = repeats.max(1);
 
     let mcp = crate::spawn_mcp_servers(cfg, &cli.working_dir).await?;
     let stamp = modron_types::Timestamp::now()
@@ -388,74 +566,106 @@ pub(crate) async fn run_evals(
     let workspaces_root = std::env::temp_dir().join(format!("modron-evals-{stamp}"));
     std::fs::create_dir_all(&workspaces_root)?;
     let mut all: Vec<EvalResult> = Vec::new();
+    // (arm, model) in the order they ran, for the scorecard.
+    let mut groups: Vec<(String, String)> = Vec::new();
 
-    for model in &models {
-        println!(
-            "eval: {} tasks on {model} (suite {suite:?}, edit tool {})",
-            tasks.len(),
-            edit_tool.label()
-        );
-        for task in &tasks {
-            // Per-model config: force the model, approve mutations, exact
-            // task limits.
-            let mut model_cli = cli.clone();
-            model_cli.model = Some(model.clone());
-            model_cli.approve_all = true;
+    for arm in &arms {
+        // The router picks every turn's model itself: one pass, not one
+        // per listed model.
+        let arm_models: Vec<String> = if *arm == EvalArm::Routed {
+            vec!["router".to_string()]
+        } else {
+            models.clone()
+        };
+        for model in &arm_models {
+            println!(
+                "eval: {} tasks × {repeats} on {model} (arm {}, suite {suite:?}, edit tool {})",
+                tasks.len(),
+                arm.label(),
+                edit_tool.label()
+            );
+            let mut arm_cli = cli.clone();
+            let mut arm_cfg = cfg.clone();
+            arm.apply(&mut arm_cli, &mut arm_cfg, model);
+            arm_cli.approve_all = true;
             let mut agent = crate::build_agent_with(
-                &model_cli,
-                cfg,
+                &arm_cli,
+                &arm_cfg,
                 false,
                 AgentSinks::for_mode(crate::RunMode::HEADLESS),
                 &mcp,
             )?;
+            if arm.is_pair()
+                && !agent
+                    .engine
+                    .config
+                    .personas
+                    .contains_key(modron_router::pair::PARTNER_AGENT)
+            {
+                println!("    └ skipped: pair mode found no partner for {model}");
+                continue;
+            }
+            if *arm == EvalArm::Single {
+                let provider = modron_router::lookup(model)
+                    .map(|info| info.provider.clone())
+                    .unwrap_or_else(|| agent.engine.config.default_provider.clone());
+                agent.engine.selector = Arc::new(modron_core::subagent::ForcedSelector::pin(
+                    Arc::clone(&agent.engine.selector),
+                    model.clone(),
+                    provider,
+                ));
+            }
             if edit_tool == EditArm::EditLines {
                 agent.engine.tools = Arc::new(modron_tools::prefer_edit_lines(&agent.engine.tools));
             }
-            let mut task = task.clone();
-            if task.max_turns.is_none() {
-                task.max_turns = Some(16);
-            }
-            let mut result = run_eval_task(&agent.engine, &task, model, &workspaces_root).await?;
-            result.model = model.clone();
-            result.edit_tool = edit_tool.label().to_string();
-            println!(
-                "{:<3} {:<24} {:>4} turns {:>3} tools {:>7} tok {:>6} ms  edits {} (err {}, retry {})",
-                if result.passed { "✓" } else { "✗" },
-                result.id,
-                result.turns,
-                result.tool_calls,
-                result.tokens,
-                result.duration_ms,
-                result.edit_calls,
-                result.edit_errors,
-                result.edit_retries
-            );
-            if let Some(note) = &result.failure_note {
-                if !result.passed {
-                    println!("    └ {}", short(note, 110));
+            groups.push((arm.label().to_string(), model.clone()));
+            for task in &tasks {
+                for repeat in 1..=repeats {
+                    let mut task = task.clone();
+                    if task.max_turns.is_none() {
+                        task.max_turns = Some(16);
+                    }
+                    let slot = format!("{model}-{}-r{repeat}", arm.label());
+                    let mut result =
+                        run_eval_task(&agent.engine, &task, &slot, &workspaces_root).await?;
+                    result.model = model.clone();
+                    result.arm = arm.label().to_string();
+                    result.repeat = repeat;
+                    result.edit_tool = edit_tool.label().to_string();
+                    println!(
+                        "{:<3} {:<24} {:>4} turns {:>3} tools {:>7} tok ${:<7.4} {:>2} hand-offs {:>6} ms  edits {} (err {}, retry {})",
+                        if result.passed { "✓" } else { "✗" },
+                        result.id,
+                        result.turns,
+                        result.tool_calls,
+                        result.tokens,
+                        result.cost_usd,
+                        result.handoffs,
+                        result.duration_ms,
+                        result.edit_calls,
+                        result.edit_errors,
+                        result.edit_retries
+                    );
+                    if let Some(note) = &result.failure_note {
+                        if !result.passed {
+                            println!("    └ {}", short(note, 110));
+                        }
+                    }
+                    for sample in &result.edit_error_samples {
+                        println!("    edit error: {sample}");
+                    }
+                    all.push(result);
+                    if let Some(ms) = delay_ms {
+                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    }
                 }
-            }
-            for sample in &result.edit_error_samples {
-                println!("    edit error: {sample}");
-            }
-            all.push(result);
-            if let Some(ms) = delay_ms {
-                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
             }
         }
     }
 
-    // Scorecard per model (mini-SWE: resolved = passed the verifier).
     println!("\n=== eval scorecard (resolved = verifier exit 0) ===");
-    for model in &models {
-        let cases: Vec<&EvalResult> = all.iter().filter(|r| &r.model == model).collect();
-        let resolved = cases.iter().filter(|r| r.passed).count();
-        let tokens: u64 = cases.iter().map(|r| r.tokens).sum();
-        println!(
-            "{model:<20} resolved {resolved}/{} ({:.0}%) · {tokens} tok total",
-            cases.len(),
-            100.0 * resolved as f64 / cases.len().max(1) as f64
-        );
+    for line in scorecard(&groups, &all) {
+        println!("{line}");
     }
 
     // Persist (the accumulating eval record).
@@ -476,9 +686,181 @@ pub(crate) async fn run_evals(
     Ok(())
 }
 
+/// One scorecard line per (arm, model): resolved share, mean cost per
+/// task run (and the partner's share), mean lead turns, hand-offs.
+pub fn scorecard(groups: &[(String, String)], results: &[EvalResult]) -> Vec<String> {
+    groups
+        .iter()
+        .map(|(arm, model)| {
+            let cases: Vec<&EvalResult> = results
+                .iter()
+                .filter(|r| &r.arm == arm && &r.model == model)
+                .collect();
+            let n = cases.len().max(1) as f64;
+            let resolved = cases.iter().filter(|r| r.passed).count();
+            let cost: f64 = cases.iter().map(|r| r.cost_usd).sum();
+            let partner: f64 = cases.iter().map(|r| r.partner_cost_usd).sum();
+            let turns: u32 = cases.iter().map(|r| r.turns).sum();
+            let handoffs: u32 = cases.iter().map(|r| r.handoffs).sum();
+            let tokens: u64 = cases.iter().map(|r| r.tokens).sum();
+            format!(
+                "{arm:<10} {model:<24} resolved {resolved}/{} ({:.0}%) · ${:.4}/run (partner ${:.4}) · {:.1} lead turns/run · {handoffs} hand-offs · {tokens} tok",
+                cases.len(),
+                100.0 * resolved as f64 / n,
+                cost / n,
+                partner / n,
+                turns as f64 / n,
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every long-suite task is solvable and checked: verify fails on the
+    /// set-up workspace and passes after a known-good solution.
+    #[cfg(unix)]
+    #[test]
+    fn long_suite_tasks_fail_before_and_pass_after_a_reference_solution() {
+        let solutions: &[(&str, &str)] = &[
+            (
+                "rename-across-tree",
+                "sed -i.bak 's/old_greet/greet_user/g' lib.sh tools/*.sh && rm -f lib.sh.bak tools/*.bak",
+            ),
+            (
+                "todo-report",
+                r#"grep -rn --include='*.txt' 'TODO(' src | awk -F: '{
+  path = $1; line = $2; rest = substr($0, length(path) + length(line) + 3)
+  owner = rest; sub(/^TODO\(/, "", owner); sub(/\).*/, "", owner)
+  text = rest; sub(/^TODO\([a-z]+\): /, "", text)
+  printf "%s\t%s:%s\t%s\n", owner, path, line, text
+}' | LC_ALL=C sort -t "$(printf '\t')" -k1,1 -k2,2 > todo_report.tsv
+[ "$(wc -l < todo_report.tsv | tr -d ' ')" = 18 ]"#,
+            ),
+            (
+                "fix-three-bugs",
+                r#"cat > lib/max.sh << 'INNER'
+max_of() { local m=$1; for x in "$@"; do [ "$x" -gt "$m" ] && m=$x; done; echo $m; }
+INNER
+cat > lib/join.sh << 'INNER'
+join_by() { local sep=$1; shift; local out=$1; shift; for x in "$@"; do out="$out$sep$x"; done; echo "$out"; }
+INNER
+cat > lib/words.sh << 'INNER'
+count_words() { echo "$1" | wc -w | tr -d ' '; }
+INNER
+./tests.sh"#,
+            ),
+            (
+                "docs-index",
+                r#"for f in $(find docs -name '*.md'); do printf -- '- [%s](%s)\n' "$(head -n1 "$f" | sed 's/^# //')" "$f"; done | LC_ALL=C sort > INDEX.md
+[ "$(wc -l < INDEX.md | tr -d ' ')" = 12 ]"#,
+            ),
+        ];
+        let tasks = load_suite(LONG_SUITE_TOML).unwrap();
+        assert_eq!(tasks.len(), solutions.len());
+        let bash = |dir: &Path, script: &str| {
+            std::process::Command::new("bash")
+                .arg("-c")
+                .arg(script)
+                .current_dir(dir)
+                .output()
+                .unwrap()
+        };
+        for task in &tasks {
+            let (_, solution) = solutions
+                .iter()
+                .find(|(id, _)| *id == task.id)
+                .unwrap_or_else(|| panic!("no reference solution for {}", task.id));
+            let dir = tempfile::tempdir().unwrap();
+            let setup = bash(dir.path(), task.setup.as_deref().unwrap_or(""));
+            assert!(setup.status.success(), "{} setup: {setup:?}", task.id);
+            assert!(
+                !bash(dir.path(), &task.verify).status.success(),
+                "{} is already solved before the agent runs",
+                task.id
+            );
+            let solved = bash(dir.path(), solution);
+            assert!(solved.status.success(), "{} solution: {solved:?}", task.id);
+            let verify = bash(dir.path(), &task.verify);
+            assert!(verify.status.success(), "{} verify: {verify:?}", task.id);
+        }
+    }
+
+    #[test]
+    fn run_cost_splits_lead_and_partner_and_counts_hand_offs() {
+        use modron_core::{Message, ToolCall};
+        let price = |model: &str| match model {
+            "lead" => Some((10.0, 50.0)),
+            "partner" => Some((1.0, 5.0)),
+            _ => None,
+        };
+        let usage = |input, output| Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cached_input_tokens: 0,
+        };
+        let mut handoff = Message::assistant("");
+        handoff.tool_calls = vec![ToolCall {
+            id: "c1".into(),
+            name: "delegate".into(),
+            arguments: serde_json::json!({"task": "x", "agent": "partner"}),
+        }];
+        let events = vec![
+            SessionEvent::Usage {
+                model: "lead".into(),
+                usage: usage(1_000_000, 0),
+            },
+            SessionEvent::Message {
+                message: handoff,
+                parent_id: None,
+            },
+            SessionEvent::Usage {
+                model: "subagent (delegate: partner)".into(),
+                usage: usage(1_000_000, 1_000_000),
+            },
+            SessionEvent::Usage {
+                model: "unknown-model".into(),
+                usage: usage(1_000_000, 0),
+            },
+        ];
+        let cost = run_cost(&events, &price);
+        assert!((cost.lead_usd - 10.0).abs() < 1e-9, "{cost:?}");
+        assert!((cost.partner_usd - 6.0).abs() < 1e-9, "{cost:?}");
+        assert_eq!(cost.handoffs, 1);
+    }
+
+    #[test]
+    fn scorecard_groups_by_arm_and_model() {
+        let row = |arm: &str, passed, cost| EvalResult {
+            id: "t".into(),
+            model: "m".into(),
+            arm: arm.into(),
+            passed,
+            cost_usd: cost,
+            turns: 4,
+            ..EvalResult::default()
+        };
+        let results = vec![
+            row("single", true, 1.0),
+            row("single", false, 3.0),
+            row("pair", true, 0.5),
+        ];
+        let groups = vec![
+            ("single".to_string(), "m".to_string()),
+            ("pair".to_string(), "m".to_string()),
+        ];
+        let lines = scorecard(&groups, &results);
+        assert!(
+            lines[0].contains("resolved 1/2 (50%)") && lines[0].contains("$2.0000/run"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("resolved 1/1 (100%)") && lines[1].contains("$0.5000/run"),
+            "{lines:?}"
+        );
+    }
     use modron_core::testing::{MockProvider, StaticSelector};
     use modron_core::{StopReason, ToolCall, TurnResponse, Usage};
 

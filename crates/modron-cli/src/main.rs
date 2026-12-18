@@ -159,6 +159,13 @@ enum Command {
         /// Pause this many milliseconds after each task (rate limits).
         #[arg(long)]
         delay_ms: Option<u64>,
+        /// Comma-separated arms to compare on each model: default (as
+        /// configured), single, routed, pair, pair-fresh.
+        #[arg(long, value_enum, value_delimiter = ',', default_value = "default")]
+        arms: Vec<evals::EvalArm>,
+        /// Run each task this many times per arm and model.
+        #[arg(long, default_value_t = 1)]
+        repeats: u32,
     },
     /// Upgrade the binary from the latest GitHub release.
     Upgrade,
@@ -783,16 +790,22 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         suite,
         edit_tool,
         delay_ms,
+        arms,
+        repeats,
     }) = cli.command.clone()
     {
         return crate::evals::run_evals(
             &cli,
             &cfg,
-            models.as_deref(),
-            filter.as_deref(),
-            suite,
-            edit_tool,
-            delay_ms,
+            crate::evals::EvalPlan {
+                models: models.as_deref(),
+                filter: filter.as_deref(),
+                suite,
+                edit_tool,
+                delay_ms,
+                arms: &arms,
+                repeats,
+            },
         )
         .await;
     }
