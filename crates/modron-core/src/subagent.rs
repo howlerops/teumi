@@ -332,6 +332,102 @@ pub fn delegated_model(label: &str) -> Option<&str> {
     (!model.is_empty()).then_some(model)
 }
 
+/// Most characters of the lead's conversation a full-context hand-off
+/// carries (about 60k tokens); the newest part is kept.
+pub const MAX_HANDOFF_CHARS: usize = 240_000;
+/// A tool result in a hand-off transcript is cut to this many characters.
+const HANDOFF_RESULT_CHARS: usize = 2_000;
+/// Tool-call arguments in a hand-off transcript are cut to this many.
+const HANDOFF_ARGS_CHARS: usize = 300;
+
+/// The lead's conversation in `session` as plain text, for a child whose
+/// agent sets `full_context` (pair mode's partner): a cheap model does
+/// better with the whole conversation than with a short brief. `None` when
+/// the session cannot be read or holds no messages.
+pub async fn handoff_transcript(
+    engine: &Engine,
+    session: crate::SessionId,
+    max_chars: usize,
+) -> Option<String> {
+    let events = engine.store.load(session).await.ok()?;
+    let messages =
+        crate::engine::reconstruct_transcript(&events, engine.config.compaction.tail_messages);
+    render_handoff(&messages, max_chars)
+}
+
+/// Renders `messages` for a hand-off, keeping the newest within `max_chars`.
+pub fn render_handoff(messages: &[crate::Message], max_chars: usize) -> Option<String> {
+    let parts: Vec<String> = messages
+        .iter()
+        .map(render_handoff_message)
+        .filter(|p| !p.trim().is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut kept: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut used = 0usize;
+    for part in parts.iter().rev() {
+        let len = part.chars().count();
+        if used + len > max_chars {
+            if kept.is_empty() {
+                // One huge message: keep its end.
+                let skip = len.saturating_sub(max_chars);
+                kept.push_front(part.chars().skip(skip).collect());
+            }
+            break;
+        }
+        used += len + 2;
+        kept.push_front(part.clone());
+    }
+    let omitted = parts.len() - kept.len();
+    let body = Vec::from(kept).join("\n\n");
+    let note = if omitted > 0 {
+        format!("({omitted} earlier messages left out.)\n\n")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "## The lead's conversation so far\n\
+         The lead had this conversation before handing you the task below. \
+         Use it for context; the task is yours.\n\n{note}{body}"
+    ))
+}
+
+fn render_handoff_message(message: &crate::Message) -> String {
+    let cut = |text: &str, max: usize| -> String {
+        let mut out: String = text.chars().take(max).collect();
+        if text.chars().count() > max {
+            out.push_str(" [...]");
+        }
+        out
+    };
+    match message.role {
+        crate::Role::User => format!("User: {}", message.content.trim()),
+        crate::Role::Assistant => {
+            let mut out = String::new();
+            if !message.content.trim().is_empty() {
+                out.push_str(&format!("Lead: {}", message.content.trim()));
+            }
+            for call in &message.tool_calls {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&format!(
+                    "Lead called {} {}",
+                    call.name,
+                    cut(&call.arguments.to_string(), HANDOFF_ARGS_CHARS)
+                ));
+            }
+            out
+        }
+        crate::Role::Tool => format!(
+            "Result: {}",
+            cut(message.content.trim(), HANDOFF_RESULT_CHARS)
+        ),
+    }
+}
+
 /// The `ToolOutcome::meta` a subagent tool returns so the parent charges
 /// the child's spend at the child's own model, not the parent's.
 pub fn spend_meta(report: &ExploreReport) -> serde_json::Value {
@@ -781,7 +877,13 @@ async fn run_child(
             label: label.clone(),
             agent: label_agent(&label),
             parent_id: None,
-            task: Some(one_line(task, TASK_PREVIEW_CHARS)).filter(|t| !t.is_empty()),
+            // The row shows the task itself, not the context ahead of it.
+            task: Some(one_line(
+                task.rsplit_once("## Your task\n")
+                    .map_or(task, |(_, own)| own),
+                TASK_PREVIEW_CHARS,
+            ))
+            .filter(|t| !t.is_empty()),
         });
     }
     let meter = Arc::new(ChildMeter {
@@ -1102,6 +1204,41 @@ pub fn new_worktree_id() -> String {
 #[cfg(test)]
 mod label_tests {
     use super::child_label;
+
+    #[test]
+    fn handoff_keeps_the_newest_messages_and_cuts_tool_results() {
+        use crate::{Message, Role};
+        let call = crate::ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "cargo test"}),
+        };
+        let messages = vec![
+            Message::user("first ask that will be dropped"),
+            Message {
+                role: Role::Assistant,
+                content: "Running the tests.".into(),
+                tool_calls: vec![call],
+                ..Message::user("")
+            },
+            Message {
+                role: Role::Tool,
+                content: "x".repeat(5_000),
+                tool_call_id: Some("c1".into()),
+                ..Message::user("")
+            },
+            Message::user("now fix the failing test"),
+        ];
+        let full = super::render_handoff(&messages, 100_000).unwrap();
+        assert!(full.contains("User: first ask"));
+        assert!(full.contains("Lead called bash"));
+        assert!(full.contains("[...]"), "long results are cut");
+        let short = super::render_handoff(&messages, 2_100).unwrap();
+        assert!(!short.contains("first ask"));
+        assert!(short.contains("earlier messages left out"));
+        assert!(short.contains("now fix the failing test"));
+        assert!(super::render_handoff(&[], 1_000).is_none());
+    }
 
     #[test]
     fn delegated_model_reads_the_usage_label() {

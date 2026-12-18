@@ -204,6 +204,8 @@ pub struct AgentPersona {
     pub spawns: Option<Vec<String>>,
     /// Model turns per `delegate` call (default 24, at most 200).
     pub max_turns: Option<u32>,
+    /// Send the lead's conversation with each task, not only the task.
+    pub full_context: Option<bool>,
 }
 
 /// `[mcp]` section (Phase 5a).
@@ -335,6 +337,9 @@ pub struct PairConfig {
     pub partner_max_turns: Option<u32>,
     /// Token budget per hand-off (default 200000, the delegate maximum).
     pub partner_budget_tokens: Option<u64>,
+    /// What the partner gets with a task: `full` (default) sends the lead's
+    /// conversation so far; `brief` sends only the lead's written brief.
+    pub handoff_context: Option<String>,
 }
 
 /// `[router]` section (Phase-3a R1).

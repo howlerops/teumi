@@ -245,6 +245,7 @@ Turn it off for one run with `--no-pair`, or for good with `enabled = false`.
 | `partner` | string (model id) | picked as above | Partner model. Must be a model your providers reach. |
 | `partner_max_turns` | integer | 80 | Model turns the partner may take per hand-off (at most 200). |
 | `partner_budget_tokens` | integer | 200000 | Token budget per hand-off (at most 200000). |
+| `handoff_context` | `full` or `brief` | `full` | `full` sends the lead's conversation so far with each task (a cheap partner does better with it); `brief` sends only the lead's written brief. |
 
 An agent named `partner` in your agent files or `[agents.partner]` replaces the
 built-in one.
@@ -288,6 +289,7 @@ persona name in its `persona` argument.
 | `tools` | list of tool names | every tool | As a subagent, the only tools it may use. A `delegate` call can narrow this. |
 | `budget_tokens` | integer | 100000 | As a subagent, the token budget when the call names none. |
 | `max_turns` | integer | 24 | As a subagent, the model turns it may take per call (at most 200). |
+| `full_context` | bool | `false` | As a subagent, it gets the lead's conversation so far ahead of each task, not only the task. |
 | `spawns` | list of agent names | `[]` | Agents this one may start in turn as a subagent. See Nesting below. |
 
 ## Agent files (`.modron/agents/*.md`)
@@ -316,6 +318,7 @@ You are a code reviewer. ...
 | `provider` | string | the catalog provider of `model` | Provider for the model. |
 | `budget_tokens` | integer | 100000 | Token budget when the call names none (max 200000). |
 | `max_turns` | integer | 24 | Model turns per call (max 200). `maxTurns` also works. |
+| `full_context` | `true` or `false` | `false` | Send the lead's conversation so far with each task (newest 240k characters). |
 | `spawns` | list | `[]` | Agents this one may start in turn. See Nesting below. |
 
 An agent file can only narrow what a subagent may do. It cannot auto-approve a

@@ -303,6 +303,12 @@ pub fn parse_agent_file(
         ),
         None => None,
     };
+    let full_context = match scalar(&map, "full_context").as_deref() {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        Some(raw) => return Err(format!("full_context `{raw}` must be true or false")),
+        None => None,
+    };
     let spawns = list(&map, "spawns").unwrap_or_default();
     Ok((
         name,
@@ -319,6 +325,7 @@ pub fn parse_agent_file(
             source: Some(source.to_string()),
             spawns,
             max_turns,
+            full_context,
         },
     ))
 }
@@ -407,6 +414,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(long.max_turns, Some(80));
+        let (_, full) =
+            parse_agent_file("---\nfull_context: true\n---\nGo.\n", "f", SOURCE_USER).unwrap();
+        assert_eq!(full.full_context, Some(true));
+        assert!(parse_agent_file("---\nfull_context: yes\n---\n", "f", SOURCE_USER).is_err());
         assert_eq!(spec.model.as_deref(), Some("claude-sonnet-5-5"));
         assert_eq!(spec.instructions.as_deref(), Some("You review."));
         assert_eq!(spec.source.as_deref(), Some(SOURCE_PROJECT));
