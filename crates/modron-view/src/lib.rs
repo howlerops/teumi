@@ -150,6 +150,28 @@ pub fn tool_title(name: &str, args: &serde_json::Value) -> Option<String> {
     Some(title)
 }
 
+/// The line that starts a bash result's changed-files section, written by
+/// the bash tool above its `exit code` line.
+pub const BASH_CHANGES_MARKER: &str = "files changed by this command:";
+
+/// Change rows a bash block keeps; the rest fold into a count row.
+pub const BASH_CHANGE_ROWS: usize = 8;
+
+/// A bash result's changed-files section as change rows: `path:line`
+/// headers (dim) and `- ` / `+ ` rows, capped at [`BASH_CHANGE_ROWS`].
+fn bash_change_rows(section: &[&str]) -> Vec<String> {
+    let mut rows: Vec<String> = section
+        .iter()
+        .map(|l| l.replace('\t', "    ").trim_end().to_string())
+        .collect();
+    if rows.len() > BASH_CHANGE_ROWS {
+        let more = rows.len() - (BASH_CHANGE_ROWS - 1);
+        rows.truncate(BASH_CHANGE_ROWS - 1);
+        rows.push(format!("\u{2026} {more} more lines"));
+    }
+    rows
+}
+
 /// Fills a finished [`ToolEvent`]'s result fields from the result text:
 /// the kept preview lines, the total line count and a bash exit code.
 pub fn fill_tool_output(event: &mut ToolEvent, content: &str) {
@@ -160,6 +182,14 @@ pub fn fill_tool_output(event: &mut ToolEvent, content: &str) {
                 event.exit = code.trim().parse().ok();
                 lines.pop();
             }
+        }
+        // The files the command changed (modron-tools `file_changes`)
+        // become the block's change rows, not output.
+        if let Some(at) = lines.iter().rposition(|l| *l == BASH_CHANGES_MARKER) {
+            if event.changes.is_empty() {
+                event.changes = bash_change_rows(&lines[at + 1..]);
+            }
+            lines.truncate(at);
         }
     }
     while lines.last().is_some_and(|l| l.trim().is_empty()) {
@@ -2381,6 +2411,26 @@ mod tool_block_tests {
         assert_eq!(event.output_lines, 20);
         assert_eq!(event.output.len(), TOOL_OUTPUT_KEEP);
         assert_eq!(event.output[0], "line 1");
+    }
+
+    #[test]
+    fn a_bash_result_s_changed_files_become_change_rows() {
+        let mut event = ToolEvent {
+            name: "bash".into(),
+            ..ToolEvent::default()
+        };
+        let section: String = (1..=6).map(|i| format!("- old {i}\n+ new {i}\n")).collect();
+        fill_tool_output(
+            &mut event,
+            &format!("done\n{BASH_CHANGES_MARKER}\na.txt:1 (+6 -6)\n{section}exit code: 0"),
+        );
+        assert_eq!(event.exit, Some(0));
+        assert_eq!(event.output, vec!["done"]);
+        assert_eq!(event.output_lines, 1);
+        assert_eq!(event.changes.len(), BASH_CHANGE_ROWS);
+        assert_eq!(event.changes[0], "a.txt:1 (+6 -6)");
+        assert_eq!(event.changes[1], "- old 1");
+        assert_eq!(event.changes.last().unwrap(), "\u{2026} 6 more lines");
     }
 
     #[test]

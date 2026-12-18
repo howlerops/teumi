@@ -26,6 +26,7 @@ mod diagnostics;
 mod edit;
 mod edit_lines;
 mod explore;
+pub mod file_changes;
 mod glob;
 mod grep;
 mod interact;
