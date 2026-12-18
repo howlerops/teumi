@@ -352,7 +352,7 @@ modron eval [--models a,b] [--filter TEXT] [--suite mini|edit|long]
 modron router eval              # score the model router offline
 modron bench [--models a,b] [--list] [--delay-ms N] [--json PATH]
                                 # compare models on the fixed task suite
-modron usage [--last N]         # aggregate token/cost/cache-hit dashboard
+modron usage [--last N]         # aggregate token/cost/cache-hit dashboard; subagent rows (the pair partner) priced at their own model, with a lead vs subagents split
 modron sessions [list]          # stored sessions with tokens + est. cost
 modron sessions vacuum --older-than-days N [--dry-run]
                                   # delete stale sessions ([sessions] ttl_days in config)
