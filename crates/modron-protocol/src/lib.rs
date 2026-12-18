@@ -402,6 +402,11 @@ pub enum Payload {
         call: ToolCall,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<String>,
+        /// Unix milliseconds after which the server auto-denies the request
+        /// ("approval request timed out"); absent when the request never
+        /// times out. UI effect: a strip may show the time left.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_ms: Option<u64>,
     },
     /// The decision landed (echoed to every client).
     ApprovalResolved {
@@ -1024,6 +1029,9 @@ pub struct PendingApproval {
     /// The asking sub-agent's label, when a child asked (H3b).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Unix milliseconds of the auto-deny deadline, when one applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2125,6 +2133,7 @@ mod tests {
                         arguments: serde_json::json!({"path": "a.rs"}),
                     },
                     agent: None,
+                    deadline_ms: None,
                 },
             ),
             Frame::event(
@@ -2848,6 +2857,7 @@ mod tests {
                 arguments: serde_json::json!({}),
             },
             agent: Some("delegate".into()),
+            deadline_ms: None,
         };
         let json = serde_json::to_value(&child).unwrap();
         assert_eq!(json["agent"], "delegate");

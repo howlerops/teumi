@@ -481,6 +481,7 @@ async fn approval_pending_then_resolved() {
                         arguments: serde_json::json!({"path": "a.rs", "change": "fix"}),
                     },
                     agent: None,
+                    deadline_ms: None,
                 },
             ),
         )
@@ -582,6 +583,7 @@ async fn approval_wait_without_a_delta_still_steers() {
                         arguments: serde_json::json!({"command": "ls"}),
                     },
                     agent: None,
+                    deadline_ms: None,
                 },
             ),
         )
@@ -1699,6 +1701,7 @@ async fn approvals_queue_fifo_and_resolve_by_id() {
                         request_id: id.into(),
                         call: lj_call(id, "edit", "a.rs"),
                         agent: None,
+                        deadline_ms: None,
                     },
                 ),
             )
@@ -1794,6 +1797,7 @@ async fn snapshot_replaces_the_approval_queue_and_disconnect_clears_it() {
                         request_id: id.into(),
                         call: lj_call(id, "bash", "x"),
                         agent: None,
+                        deadline_ms: None,
                     },
                 ),
             )
@@ -1806,6 +1810,7 @@ async fn snapshot_replaces_the_approval_queue_and_disconnect_clears_it() {
                 request_id: "from-snapshot".into(),
                 call: lj_call("s", "edit", "b.rs"),
                 agent: None,
+                deadline_ms: None,
             }),
             ..LiveState::default()
         };

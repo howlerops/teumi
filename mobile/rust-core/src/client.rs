@@ -1686,8 +1686,9 @@ fn fold_frame(shared: &Shared, frame: Frame) {
             request_id,
             call,
             agent,
+            deadline_ms,
         } => {
-            crate::view::enqueue_approval(vm, request_id, &call, agent.as_deref());
+            crate::view::enqueue_approval(vm, request_id, &call, agent.as_deref(), deadline_ms);
         }
         Payload::ApprovalResolved { request_id, .. } => {
             crate::view::resolve_approval(vm, &request_id);

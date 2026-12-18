@@ -187,6 +187,7 @@ fn pending(snapshot: &mut ViewModelSnapshot) {
             .iter()
             .map(|(decision, label)| DecisionOption { decision: *decision, label: (*label).into() })
             .collect(),
+        deadline_ms: None,
     });
 }
 
@@ -322,6 +323,37 @@ fn approval_options_are_spaced_apart() {
     let screen = h.screen();
     assert!(!screen.contains("oncea "), "approval options ran together\n{screen}");
     assert!(screen.contains("allow once   a allow all   n deny"), "{screen}");
+}
+
+#[test]
+fn an_approval_near_its_deadline_says_when_it_auto_denies() {
+    let now =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64;
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    pending(&mut snapshot);
+    if let Some(p) = snapshot.pending_approval.as_mut() {
+        p.deadline_ms = Some(now + 30_000);
+    }
+    h.push(&snapshot);
+    h.wait_for("deadline note", |s| s.contains("auto-denies in"));
+}
+
+#[test]
+fn an_approval_far_from_its_deadline_stays_quiet() {
+    let now =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64;
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    pending(&mut snapshot);
+    if let Some(p) = snapshot.pending_approval.as_mut() {
+        p.deadline_ms = Some(now + 600_000);
+    }
+    h.push(&snapshot);
+    h.wait_for("approval", |s| s.contains("allow once"));
+    assert!(!h.screen().contains("auto-denies"), "{}", h.screen());
 }
 
 #[test]

@@ -1544,6 +1544,18 @@ pub struct PendingApprovalView {
     pub arguments_text: String,
     /// The three decisions with their shared labels, protocol order.
     pub options: Vec<DecisionOption>,
+    /// Unix milliseconds when the server auto-denies this request; `None`
+    /// when it never times out ([`approval_deadline_note`]).
+    #[serde(default)]
+    pub deadline_ms: Option<u64>,
+}
+
+/// The approval strip's time-left note, shown only in the last minute
+/// (`auto-denies in 42s`); `None` when no deadline applies or it is far off.
+/// Shared by both targets.
+pub fn approval_deadline_note(deadline_ms: Option<u64>, now_ms: u64) -> Option<String> {
+    let left_ms = deadline_ms?.saturating_sub(now_ms);
+    (left_ms <= 60_000).then(|| format!("auto-denies in {}s", left_ms.div_ceil(1000)))
 }
 
 /// One selectable decision on the approval sheet.
@@ -1584,6 +1596,7 @@ impl PendingApprovalView {
                     label: (*label).to_string(),
                 })
                 .collect(),
+            deadline_ms: None,
         }
     }
 }
@@ -2576,9 +2589,10 @@ pub(crate) fn fold_snapshot(
         request_id,
         call,
         agent,
+        deadline_ms,
     }) = &live.pending_approval
     {
-        enqueue_approval(vm, request_id.clone(), call, agent.as_deref());
+        enqueue_approval(vm, request_id.clone(), call, agent.as_deref(), *deadline_ms);
     }
     // Counters are re-derived from the log, not accumulated onto the old
     // values (a reattach would otherwise double-count).
@@ -2617,8 +2631,10 @@ pub(crate) fn enqueue_approval(
     request_id: String,
     call: &ToolCall,
     agent: Option<&str>,
+    deadline_ms: Option<u64>,
 ) {
-    let view = PendingApprovalView::for_agent(request_id, call, agent);
+    let mut view = PendingApprovalView::for_agent(request_id, call, agent);
+    view.deadline_ms = deadline_ms;
     match vm
         .pending_approvals
         .iter()
@@ -2835,6 +2851,24 @@ mod tests {
             format!("[delegate] {}", own.args_summary)
         );
         assert_eq!(child.tool, "bash");
+    }
+
+    #[test]
+    fn deadline_note_appears_only_in_the_last_minute() {
+        assert_eq!(approval_deadline_note(None, 0), None);
+        assert_eq!(approval_deadline_note(Some(600_000), 0), None);
+        assert_eq!(
+            approval_deadline_note(Some(60_000), 0).as_deref(),
+            Some("auto-denies in 60s")
+        );
+        assert_eq!(
+            approval_deadline_note(Some(10_001), 10_000).as_deref(),
+            Some("auto-denies in 1s")
+        );
+        assert_eq!(
+            approval_deadline_note(Some(5_000), 9_000).as_deref(),
+            Some("auto-denies in 0s")
+        );
     }
 
     #[test]

@@ -1233,6 +1233,9 @@ pub struct Approval {
     /// The change itself as diff rows (`- ` / `+ `), for file-changing
     /// tools; empty otherwise. The terminal shows up to [`PREVIEW_SLOTS`].
     pub preview: Vec<String>,
+    /// `auto-denies in 42s`, in the last minute before the server's
+    /// approval deadline (`modron_mobile_core::view::approval_deadline_note`).
+    pub deadline_note: Option<String>,
 }
 
 /// The proposed plan as the screen shows it: its checkbox lines and the
@@ -1354,6 +1357,10 @@ impl Model {
                     &p.tool,
                     &p.arguments,
                     PREVIEW_SLOTS,
+                ),
+                deadline_note: modron_mobile_core::view::approval_deadline_note(
+                    p.deadline_ms,
+                    unix_ms_now(),
                 ),
             }),
             queued: s.queued.clone(),
@@ -3104,6 +3111,20 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
             model.with(|m| m.approval.as_ref().map(|a| a.args_summary.clone()).unwrap_or_default())
         }))
         .child(preview_rows(model))
+        .child(when(
+            move || model.with(|m| m.approval.as_ref().is_some_and(|a| a.deadline_note.is_some())),
+            move || {
+                text(move || {
+                    model.with(|m| {
+                        m.approval
+                            .as_ref()
+                            .and_then(|a| a.deadline_note.clone())
+                            .unwrap_or_default()
+                    })
+                })
+                .text_color(move || token_ink(style_token(Style::Meta)))
+            },
+        ))
         .child(if WEB_CONTROLS {
             view().flex_row().child(option(0)).child(option(1)).child(option(2))
         } else {
@@ -3117,6 +3138,14 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
                 .child(text(APPROVAL_OPTION_GAP))
                 .child(option(2))
         })
+}
+
+/// Unix milliseconds now (the approval deadline's clock).
+fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// The approval's diff rows, one line each (clipped, never wrapped, so the

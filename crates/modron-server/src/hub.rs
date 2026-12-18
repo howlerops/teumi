@@ -55,6 +55,31 @@ pub const NO_PLAN_PENDING: &str = "no plan is pending";
 /// only after every hub lock is released, from the completed run's task.
 pub type RunStarter = Arc<dyn Fn(SessionId, String) + Send + Sync>;
 
+/// How long an unanswered approval waits before it is auto-denied. A client
+/// is attached and a person is deciding, so this is generous; the engine
+/// words the result as a timeout, not a refusal.
+pub const DEFAULT_APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The approval wait for a new session: `MODRON_APPROVAL_TIMEOUT_SECS`
+/// (seconds; `0` = wait forever) or [`DEFAULT_APPROVAL_TIMEOUT`].
+fn default_approval_timeout() -> Option<std::time::Duration> {
+    match std::env::var("MODRON_APPROVAL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        Some(0) => None,
+        Some(secs) => Some(std::time::Duration::from_secs(secs)),
+        None => Some(DEFAULT_APPROVAL_TIMEOUT),
+    }
+}
+
+fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Lock a mutex, recovering from poisoning. The hub's data stays usable
 /// after a panic elsewhere — same convention as `modron_core::testing`.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -323,7 +348,7 @@ pub struct SessionHandle {
     /// adoption pin ([`rearm_adoption`](Self::rearm_adoption)).
     shared_store: Arc<dyn SessionStore>,
     /// Approval wait before an auto-deny (injectable for tests; prod = 30s).
-    approval_timeout: Mutex<std::time::Duration>,
+    approval_timeout: Mutex<Option<std::time::Duration>>,
     /// Sticky approve-rest (the TUI's `a` answer): every later mutating
     /// call in this session auto-approves.
     allow_rest: AtomicBool,
@@ -649,15 +674,22 @@ impl SessionHandle {
     /// otherwise register the request, broadcast it to every attached
     /// client, and park the engine task on a sync channel until a client
     /// answers (or an interrupt drains the pending map with denials, or
-    /// the approval timeout elapses (30s in production) — an
-    /// unanswered request can never wedge the session).
+    /// the approval timeout elapses (10 minutes by default,
+    /// `MODRON_APPROVAL_TIMEOUT_SECS`, 0 = never) — an unanswered request
+    /// cannot wedge the session forever).
     /// Override the approval wait (tests: prove the timeout path without
     /// a 30s sleep).
     pub fn set_approval_timeout(&self, timeout: std::time::Duration) {
-        *lock(&self.approval_timeout) = timeout;
+        *lock(&self.approval_timeout) = Some(timeout);
     }
 
-    fn approval_timeout(&self) -> std::time::Duration {
+    /// Never auto-deny an unanswered approval (the default is
+    /// [`DEFAULT_APPROVAL_TIMEOUT`]).
+    pub fn clear_approval_timeout(&self) {
+        *lock(&self.approval_timeout) = None;
+    }
+
+    fn approval_timeout(&self) -> Option<std::time::Duration> {
         *lock(&self.approval_timeout)
     }
 
@@ -670,6 +702,8 @@ impl SessionHandle {
             return true;
         }
         let approval_timeout = self.approval_timeout();
+        let deadline_ms =
+            approval_timeout.map(|t| unix_ms_now().saturating_add(t.as_millis() as u64));
         let request_id = format!("req-{}", Uuid::new_v4());
         let (respond, receive) = std::sync::mpsc::channel::<bool>();
         // The insert + publish pair is atomic against interrupt(): if the
@@ -700,6 +734,7 @@ impl SessionHandle {
                 request_id: request_id.clone(),
                 call: call.clone(),
                 agent: agent.map(str::to_string),
+                deadline_ms,
             });
             self.publish_locked(
                 &mut seq,
@@ -707,6 +742,7 @@ impl SessionHandle {
                     request_id: request_id.clone(),
                     call: call.clone(),
                     agent: agent.map(str::to_string),
+                    deadline_ms,
                 },
             );
             self.publish_locked(
@@ -726,12 +762,23 @@ impl SessionHandle {
         // until the next abort (cycle-2 audit M2). An explicit resolve()
         // publishes its own echo - only the timeout path publishes here.
         use std::sync::mpsc::RecvTimeoutError;
-        let (allowed, timed_out) =
-            match tokio::task::block_in_place(|| receive.recv_timeout(approval_timeout)) {
+        let (allowed, timed_out) = tokio::task::block_in_place(|| match approval_timeout {
+            Some(limit) => match receive.recv_timeout(limit) {
                 Ok(allowed) => (allowed, false),
                 Err(RecvTimeoutError::Timeout) => (false, true),
                 Err(RecvTimeoutError::Disconnected) => (false, false),
-            };
+            },
+            None => (receive.recv().unwrap_or(false), false),
+        });
+        if !allowed {
+            // The engine words the tool result from this (it runs on this
+            // same thread): a timeout is not a denial by the user.
+            modron_core::note_approval_denial(if timed_out {
+                modron_core::ApprovalDenial::TimedOut
+            } else {
+                modron_core::ApprovalDenial::Denied
+            });
+        }
         {
             let mut seq = lock(&self.seq);
             let was_resolved = lock(&self.pending).remove(&request_id).is_none();
@@ -1658,7 +1705,7 @@ impl SessionHub {
             busy: AtomicBool::new(false),
             deleting: AtomicBool::new(false),
             shared_store,
-            approval_timeout: Mutex::new(std::time::Duration::from_secs(30)),
+            approval_timeout: Mutex::new(default_approval_timeout()),
             allow_rest: AtomicBool::new(false),
             tracker: Mutex::new(ActivityTracker::new()),
             text: Mutex::new(String::new()),

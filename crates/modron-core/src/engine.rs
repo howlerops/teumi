@@ -159,6 +159,18 @@ enum Admission {
     Refused(String),
 }
 
+/// The tool result for a call an interactive approver said no to. Unlike
+/// [`approval_block_hint`] (no approver at all: a non-interactive run), a
+/// person was asked here, so the message names what actually happened.
+fn approver_denial_message(reason: Option<crate::ApprovalDenial>) -> String {
+    match reason {
+        Some(crate::ApprovalDenial::TimedOut) => {
+            "approval request timed out (no answer from the user)".to_string()
+        }
+        _ => "denied by the user".to_string(),
+    }
+}
+
 /// The block message for an approval mode that will not run a gated call.
 fn approval_block_hint(mode: ApprovalMode) -> String {
     match mode {
@@ -2318,13 +2330,14 @@ impl Engine {
             Admission::Ask => {
                 // Ask mode with an interactive approver (Phase-1c I2): a
                 // denial falls through to the block.
+                let _ = crate::take_approval_denial();
                 let approved =
                     self.config.approver.as_ref().is_some_and(|approver| {
                         approver(&crate::ApprovalAsk { call, agent: None })
                     });
                 if !approved {
                     return (
-                        ToolOutcome::err(approval_block_hint(self.config.approvals.mode)),
+                        ToolOutcome::err(approver_denial_message(crate::take_approval_denial())),
                         false,
                     );
                 }
@@ -5345,6 +5358,83 @@ mod tests {
         engine.run_task("edit").await.unwrap();
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// What the model sees when `approver` answers a gated `write`.
+    async fn write_result_with(approver: Option<Arc<crate::Approver>>) -> ToolOutcome {
+        let config = EngineConfig {
+            approvals: crate::ApprovalPolicy {
+                mode: ApprovalMode::Ask,
+                ..crate::ApprovalPolicy::default()
+            },
+            approver,
+            ..EngineConfig::default()
+        };
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let write = Arc::new(CountingTool {
+            name: "write",
+            runs: Arc::clone(&runs),
+        });
+        let engine = engine_over(Vec::new(), config, vec![write as Arc<dyn Tool>]);
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "write".into(),
+            arguments: json!({"path": "src/a.rs"}),
+        };
+        let ctx = ToolCtx {
+            sandbox: engine.config.sandbox,
+            working_dir: engine.config.working_dir.clone(),
+            engine: None,
+            session_id: None,
+        };
+        let (outcome, ran) = engine
+            .execute_tool(SessionId::new_v4(), &call, &ctx, false)
+            .await;
+        assert!(!ran);
+        outcome
+    }
+
+    #[tokio::test]
+    async fn an_explicit_deny_says_denied_by_the_user() {
+        let approver: Arc<crate::Approver> = Arc::new(|_ask: &crate::ApprovalAsk<'_>| {
+            crate::note_approval_denial(crate::ApprovalDenial::Denied);
+            false
+        });
+        let outcome = write_result_with(Some(approver)).await;
+        assert!(outcome.is_error);
+        assert_eq!(outcome.content, "denied by the user");
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_approval_says_timed_out() {
+        let approver: Arc<crate::Approver> = Arc::new(|_ask: &crate::ApprovalAsk<'_>| {
+            crate::note_approval_denial(crate::ApprovalDenial::TimedOut);
+            false
+        });
+        let outcome = write_result_with(Some(approver)).await;
+        assert_eq!(
+            outcome.content,
+            "approval request timed out (no answer from the user)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_timeout_note_does_not_leak_into_a_later_denial() {
+        crate::note_approval_denial(crate::ApprovalDenial::TimedOut);
+        let (approver, _asked) = counting_approver(false);
+        let outcome = write_result_with(Some(approver)).await;
+        assert_eq!(outcome.content, "denied by the user");
+    }
+
+    #[tokio::test]
+    async fn no_approver_keeps_the_non_interactive_hint() {
+        let outcome = write_result_with(None).await;
+        assert!(
+            outcome.content.contains("non-interactive run")
+                && outcome.content.contains("--approve-all"),
+            "{}",
+            outcome.content
+        );
     }
 
     #[test]

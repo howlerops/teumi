@@ -104,6 +104,16 @@ flips the phase to `build` and starts a run with the plan as the task.
 UI effect: `PlanProposed` blocks on a decision exactly like an approval
 (strip, buttons or sheet per target).
 
+## 3b. Approval deadline (additive)
+
+- `ApprovalRequested` and the snapshot's `PendingApproval` gain
+  `deadline_ms: Option<u64>`: unix milliseconds after which the server
+  denies the request unanswered (default 10 minutes, `MODRON_APPROVAL_TIMEOUT_SECS`,
+  `0` = never; then the field is absent). UI effect: a strip may show the
+  time left. A timeout publishes `ApprovalResolved { decision: deny }`, and
+  the model's tool result reads "approval request timed out (no answer from
+  the user)"; an explicit deny reads "denied by the user".
+
 ## 4. Sub-agents (H3)
 
 - `ApprovalRequested` gains `agent: Option<String>` (the sub-agent label).

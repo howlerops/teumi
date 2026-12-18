@@ -433,6 +433,7 @@ here is not read by `modron`.
 | `MODRON_DEFAULT_MODEL` | Overrides `default_model`. |
 | `MODRON_MAX_INPUT_TOKENS` | Overrides `max_input_tokens`. |
 | `MODRON_MAX_TOTAL_TOKENS` | Overrides `max_total_tokens`. |
+| `MODRON_APPROVAL_TIMEOUT_SECS` | `modron serve` and the terminal app: how long an unanswered approval waits before it is denied, in seconds. Default `600`. `0` waits forever. The tool result then says "approval request timed out (no answer from the user)". |
 | `MODRON_GOAL_MAX_ITERATIONS` | Iteration cap for `--goal` runs. Default `10`. A non-numeric value is ignored. |
 | `RUST_LOG` | Tracing filter. Replaces the default `info`, or `debug` with `--verbose`. |
 | `MODRON_HANDOFF_ON_EXIT` | `modron serve`: `1` or `true` turns on `--handoff-on-exit`. |
