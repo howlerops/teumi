@@ -570,6 +570,160 @@ async fn approval_timeout_publishes_a_deny_resolution() {
     assert!(handle.live_state().pending_approval.is_none());
 }
 
+/// The next `ApprovalRequested` on `rx`, skipping other frames.
+async fn next_approval_request(
+    rx: &mut broadcast::Receiver<modron_server::hub::LiveFrame>,
+) -> String {
+    loop {
+        let frame = parse_live(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        if let Payload::ApprovalRequested { request_id, .. } = frame.payload {
+            return request_id;
+        }
+    }
+}
+
+/// `AllowTool` approves the call and every later call of THAT tool for the
+/// session (also in a later run); another tool still asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allow_tool_covers_that_tool_for_the_session_only() {
+    let (hub, id) = test_hub();
+    let handle = hub.handle(&id).unwrap();
+    let mut rx = handle.subscribe();
+    let call = |name: &str| ToolCall {
+        id: format!("c-{name}"),
+        name: name.into(),
+        arguments: serde_json::json!({}),
+    };
+    let ask = |handle: &Arc<modron_server::hub::SessionHandle>, name: &str| {
+        let handle = Arc::clone(handle);
+        let call = call(name);
+        tokio::spawn(async move { handle.approve_gate(&call, None) })
+    };
+    let first = ask(&handle, "write");
+    let request_id = next_approval_request(&mut rx).await;
+    handle.resolve(&request_id, Decision::AllowTool).unwrap();
+    assert!(first.await.unwrap(), "the call itself is allowed");
+    // Allowed tool: no new request, approved at once.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), ask(&handle, "write"))
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    // A different tool still asks, and the sticky run-wide flag stays off.
+    let other = ask(&handle, "bash");
+    let request_id = next_approval_request(&mut rx).await;
+    handle.resolve(&request_id, Decision::Deny).unwrap();
+    assert!(!other.await.unwrap());
+}
+
+/// The approval reasons the engine words its tool result from: a timeout is
+/// reported as such, an explicit deny as a denial. The reason is noted on the
+/// thread that ran the gate, so the spawned task reads it back itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_gate_notes_why_it_denied_and_exposes_the_deadline() {
+    let (hub, id) = test_hub();
+    let handle = hub.handle(&id).unwrap();
+    handle.set_approval_timeout(std::time::Duration::from_millis(150));
+    let mut rx = handle.subscribe();
+    let call = ToolCall {
+        id: "c1".into(),
+        name: "bash".into(),
+        arguments: serde_json::json!({}),
+    };
+    let gate = |handle: Arc<modron_server::hub::SessionHandle>, call: ToolCall| {
+        tokio::spawn(async move {
+            let allowed = handle.approve_gate(&call, None);
+            (allowed, modron_core::take_approval_denial())
+        })
+    };
+
+    // Unanswered: timed out, and the request carried a deadline.
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let timed = gate(Arc::clone(&handle), call.clone());
+    let frame = parse_live(
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    match frame.payload {
+        Payload::ApprovalRequested { deadline_ms, .. } => {
+            let deadline = deadline_ms.expect("a timeout applies, so the deadline is exposed");
+            assert!(
+                deadline >= before + 150 && deadline < before + 5_000,
+                "{deadline}"
+            );
+        }
+        other => panic!("expected approval_requested, got {other:?}"),
+    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), timed)
+            .await
+            .unwrap()
+            .unwrap(),
+        (false, Some(modron_core::ApprovalDenial::TimedOut))
+    );
+
+    // Explicit deny: not a timeout.
+    handle.set_approval_timeout(std::time::Duration::from_secs(60));
+    let denied = gate(Arc::clone(&handle), call.clone());
+    let request_id = loop {
+        let frame = parse_live(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        if let Payload::ApprovalRequested { request_id, .. } = frame.payload {
+            break request_id;
+        }
+    };
+    handle.resolve(&request_id, Decision::Deny).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), denied)
+            .await
+            .unwrap()
+            .unwrap(),
+        (false, Some(modron_core::ApprovalDenial::Denied))
+    );
+
+    // No timeout: the request carries no deadline and still resolves.
+    handle.clear_approval_timeout();
+    let open = gate(Arc::clone(&handle), call);
+    let request_id = loop {
+        let frame = parse_live(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        if let Payload::ApprovalRequested {
+            request_id,
+            deadline_ms,
+            ..
+        } = frame.payload
+        {
+            assert_eq!(deadline_ms, None);
+            break request_id;
+        }
+    };
+    handle.resolve(&request_id, Decision::AllowOnce).unwrap();
+    let (allowed, _) = tokio::time::timeout(Duration::from_secs(2), open)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(allowed);
+}
+
 /// Template engine over `store`, shared by the LG regression tests.
 fn engine_over(store: Arc<dyn SessionStore>) -> Engine {
     Engine {
@@ -653,6 +807,7 @@ async fn child_asks_carry_the_agent_label_and_share_allow_all() {
             request_id,
             call,
             agent,
+            ..
         } => {
             assert_eq!(call.name, "bash");
             assert_eq!(

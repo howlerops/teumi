@@ -1499,6 +1499,11 @@ fn build_agent_opt(
         },
         async_router,
         self_check_on_finish: true,
+        bash_interceptor: cfg
+            .tools
+            .as_ref()
+            .and_then(|t| t.bash_interceptor)
+            .unwrap_or(true),
         // config.toml top-level `escalate_on_check_failure = "<model id>"`:
         // one verify-failure escalation turn on that model (None = off).
         escalate_on_check_failure: cfg.escalate_on_check_failure.clone(),

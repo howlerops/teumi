@@ -38,15 +38,17 @@ rule, not by memory.
 1. **Copy and microcopy.** Labels, hints and formatted strings come from
    modron-view or mobile/rust-core: tool summary lines, per-event rows, swarm
    rows, byte formatting, the interrupt affordance, approval decisions (allow
-   once / allow all / deny), mode names (ask / yolo / deny). Grep the constants;
+   once / allow all / allow <tool> for session / deny), mode names (ask / yolo / deny). Grep the constants;
    do not retype them.
 2. **Grouping and replay.** Tool activity is grouped by modron-view's
    ActivityTracker (one summary line per turn, plus an expandable detail
    panel). Transcripts render replay() / TranscriptEntry order. No target
    reimplements grouping or replay.
 3. **Interaction semantics.** Submit sends the task; interrupt aborts the
-   active run; approvals resolve on the three decisions, with allow-all sticky
-   for the rest of the run; Esc backs out one screen; type-to-filter filters,
+   active run; approvals resolve on four decisions (allow once, allow all,
+   allow <tool> for session, deny), with allow-all sticky for the rest of the
+   run and allow-tool sticky for the session; text typed while an approval
+   is pending denies it and steers the model; Esc backs out one screen; type-to-filter filters,
    and Esc clears the filter before closing; a model switch pins the model AND
    follows the provider; config changes apply to future turns only.
 4. **Status surface.** These facts are visible at all times: connection state,
@@ -65,7 +67,7 @@ rule, not by memory.
 |---|---|---|
 | Input | Terminal keys (Esc, Ctrl+T, Shift+Tab, Ctrl+J newline, Ctrl+V image paste, `!` and `!!` shell passthrough) | Mouse and native shortcuts; a stop control instead of Esc; an attach control for images |
 | Scrollback and selection | Alt screen; PgUp/PgDn/Home/End scroll; terminal selection; wraps at terminal width | Wheel and native scrolling; reflows with the window (content model stays width-independent) |
-| Approval surface | Inline status strip, y / n / a keys | Strip with buttons |
+| Approval surface | Inline status strip, y / a / s / n keys; typing text and Enter denies and steers | Strip with buttons; the composer steers the same way |
 | Live todo list | The newest plan sits over the composer as "Plan n/m" and its items with coloured marks; past six items it folds finished ones into one row and the tail into "N more" (`modron_mobile_core::view::todo_rows`, `app/src/chat.rs` `todo_token`); hidden once every item is done and the run has ended | Not shown; the plan stays in the transcript |
 | Committed tool groups | Each call is a titled block (`modron_view::tool_block_title`: mark, tool, what it acted on, nonzero exit, time); bash and failed calls preview three dim output lines with a "more lines" fold, other calls a line count; groups over eight calls keep their summary line and show failures and the last three (`app/src/chat.rs` `tool_blocks`) | One collapsed summary row per group |
 | Tool detail panel | Ctrl+T panel, Up/Down to move a row | Tap on the turn summary toggles it |

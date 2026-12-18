@@ -402,6 +402,11 @@ pub enum Payload {
         call: ToolCall,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<String>,
+        /// Unix milliseconds after which the server auto-denies the request
+        /// ("approval request timed out"); absent when the request never
+        /// times out. UI effect: a strip may show the time left.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_ms: Option<u64>,
     },
     /// The decision landed (echoed to every client).
     ApprovalResolved {
@@ -611,6 +616,11 @@ pub enum Decision {
     /// Execute this call and every later mutating call this run (the
     /// TUI's sticky `a`).
     AllowAll,
+    /// Execute this call and auto-approve every later call of the SAME tool
+    /// for the rest of the session (additive). Distinct from `AllowAll`,
+    /// which covers every tool, for the rest of the run only. UI effect:
+    /// label `allow <tool> for session`, key `s` in the terminal.
+    AllowTool,
     Deny,
 }
 
@@ -626,13 +636,19 @@ pub enum PlanDecision {
 
 impl Decision {
     /// Every decision, in protocol order (approval sheet and strip rows).
-    pub const ALL: [Decision; 3] = [Decision::AllowOnce, Decision::AllowAll, Decision::Deny];
+    pub const ALL: [Decision; 4] = [
+        Decision::AllowOnce,
+        Decision::AllowAll,
+        Decision::AllowTool,
+        Decision::Deny,
+    ];
 
     /// The shared approval-decision words (AGENTS.md invariant 1).
     pub const fn label(self) -> &'static str {
         match self {
             Decision::AllowOnce => "allow once",
             Decision::AllowAll => "allow all",
+            Decision::AllowTool => "allow tool for session",
             Decision::Deny => "deny",
         }
     }
@@ -1045,6 +1061,9 @@ pub struct PendingApproval {
     /// The asking sub-agent's label, when a child asked (H3b).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Unix milliseconds of the auto-deny deadline, when one applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1485,6 +1504,7 @@ mod tests {
     fn shared_label_words_are_stable() {
         assert_eq!(Decision::AllowOnce.label(), "allow once");
         assert_eq!(Decision::AllowAll.label(), "allow all");
+        assert_eq!(Decision::AllowTool.label(), "allow tool for session");
         assert_eq!(Decision::Deny.label(), "deny");
         assert_eq!(ApprovalModeWire::Deny.label(), "deny");
         assert_eq!(ApprovalModeWire::Ask.label(), "ask");
@@ -2146,6 +2166,7 @@ mod tests {
                         arguments: serde_json::json!({"path": "a.rs"}),
                     },
                     agent: None,
+                    deadline_ms: None,
                 },
             ),
             Frame::event(
@@ -2869,6 +2890,7 @@ mod tests {
                 arguments: serde_json::json!({}),
             },
             agent: Some("delegate".into()),
+            deadline_ms: None,
         };
         let json = serde_json::to_value(&child).unwrap();
         assert_eq!(json["agent"], "delegate");

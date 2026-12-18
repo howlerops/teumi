@@ -462,6 +462,7 @@ fn start_server(session: Uuid, script: Script) -> (String, mpsc::Receiver<Payloa
                     arguments: serde_json::json!({ "command": "ls" }),
                 },
                 agent: None,
+                deadline_ms: None,
             });
             let live =
                 LiveState { running: script.running, pending_approval, ..LiveState::default() };
@@ -680,6 +681,7 @@ fn pending_view() -> PendingApprovalView {
             .iter()
             .map(|(decision, label)| DecisionOption { decision: *decision, label: (*label).into() })
             .collect(),
+        deadline_ms: None,
     }
 }
 

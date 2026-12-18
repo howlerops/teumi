@@ -52,15 +52,29 @@ use uuid::Uuid;
 // ---------------------------------------------------------------------------
 
 /// Decision labels for the approval sheet, in protocol order. The shared
-/// words (AGENTS.md invariant 1, `allow once / allow all / deny`), same
-/// as the desktop's `decision_label`; the TUI's strip adds key hints
-/// (`y = allow once · a = allow for this run · n/Esc = deny`) which are
-/// TUI presentation only — keys differ per the divergence table.
-pub const DECISION_LABELS: [(Decision, &str); 3] = [
+/// words (AGENTS.md invariant 1, `allow once / allow all / allow <tool> for
+/// session / deny`), same as the desktop's `decision_label`; the TUI's strip
+/// adds key hints (`y = allow once · a = allow for this run · s = allow the
+/// tool for the session · n/Esc = deny`) which are TUI presentation only —
+/// keys differ per the divergence table. The tool-specific label of
+/// `AllowTool` comes from [`allow_tool_label`].
+pub const DECISION_LABELS: [(Decision, &str); 4] = [
     (Decision::AllowOnce, Decision::AllowOnce.label()),
     (Decision::AllowAll, Decision::AllowAll.label()),
+    (Decision::AllowTool, Decision::AllowTool.label()),
     (Decision::Deny, Decision::Deny.label()),
 ];
+
+/// The hint under a pending approval's options: any other text typed in the
+/// composer denies the call and steers the model with it. Shared by both
+/// targets.
+pub const APPROVAL_STEER_HINT: &str = "type to deny and steer";
+
+/// The per-tool session allow's label on an approval for `tool`:
+/// `allow bash for session`.
+pub fn allow_tool_label(tool: &str) -> String {
+    format!("allow {tool} for session")
+}
 
 /// The plan decision labels for the plan decision block, in protocol
 /// order. Shared words for every client (the plan block is the approval
@@ -1563,8 +1577,20 @@ pub struct PendingApprovalView {
     /// The full call as sanitized compact JSON, for the sheet's expandable
     /// block (never truncated; bidi/control characters replaced).
     pub arguments_text: String,
-    /// The three decisions with their shared labels, protocol order.
+    /// The decisions with their shared labels, protocol order.
     pub options: Vec<DecisionOption>,
+    /// Unix milliseconds when the server auto-denies this request; `None`
+    /// when it never times out ([`approval_deadline_note`]).
+    #[serde(default)]
+    pub deadline_ms: Option<u64>,
+}
+
+/// The approval strip's time-left note, shown only in the last minute
+/// (`auto-denies in 42s`); `None` when no deadline applies or it is far off.
+/// Shared by both targets.
+pub fn approval_deadline_note(deadline_ms: Option<u64>, now_ms: u64) -> Option<String> {
+    let left_ms = deadline_ms?.saturating_sub(now_ms);
+    (left_ms <= 60_000).then(|| format!("auto-denies in {}s", left_ms.div_ceil(1000)))
 }
 
 /// One selectable decision on the approval sheet.
@@ -1602,9 +1628,14 @@ impl PendingApprovalView {
                 .iter()
                 .map(|(d, label)| DecisionOption {
                     decision: *d,
-                    label: (*label).to_string(),
+                    label: if *d == Decision::AllowTool {
+                        allow_tool_label(&call.name)
+                    } else {
+                        (*label).to_string()
+                    },
                 })
                 .collect(),
+            deadline_ms: None,
         }
     }
 }
@@ -2605,9 +2636,10 @@ pub(crate) fn fold_snapshot(
         request_id,
         call,
         agent,
+        deadline_ms,
     }) = &live.pending_approval
     {
-        enqueue_approval(vm, request_id.clone(), call, agent.as_deref());
+        enqueue_approval(vm, request_id.clone(), call, agent.as_deref(), *deadline_ms);
     }
     // Counters are re-derived from the log, not accumulated onto the old
     // values (a reattach would otherwise double-count).
@@ -2646,8 +2678,10 @@ pub(crate) fn enqueue_approval(
     request_id: String,
     call: &ToolCall,
     agent: Option<&str>,
+    deadline_ms: Option<u64>,
 ) {
-    let view = PendingApprovalView::for_agent(request_id, call, agent);
+    let mut view = PendingApprovalView::for_agent(request_id, call, agent);
+    view.deadline_ms = deadline_ms;
     match vm
         .pending_approvals
         .iter()
@@ -2867,10 +2901,51 @@ mod tests {
     }
 
     #[test]
+    fn deadline_note_appears_only_in_the_last_minute() {
+        assert_eq!(approval_deadline_note(None, 0), None);
+        assert_eq!(approval_deadline_note(Some(600_000), 0), None);
+        assert_eq!(
+            approval_deadline_note(Some(60_000), 0).as_deref(),
+            Some("auto-denies in 60s")
+        );
+        assert_eq!(
+            approval_deadline_note(Some(10_001), 10_000).as_deref(),
+            Some("auto-denies in 1s")
+        );
+        assert_eq!(
+            approval_deadline_note(Some(5_000), 9_000).as_deref(),
+            Some("auto-denies in 0s")
+        );
+    }
+
+    #[test]
+    fn the_session_allow_option_names_the_tool_and_deny_stays_last() {
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "edit".into(),
+            arguments: serde_json::json!({"path": "a.rs"}),
+        };
+        let view = PendingApprovalView::new("r1".into(), &call);
+        let labels: Vec<&str> = view.options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["allow once", "allow all", "allow edit for session", "deny"]
+        );
+        assert_eq!(
+            view.options.last().map(|o| o.decision),
+            Some(Decision::Deny)
+        );
+    }
+
+    #[test]
     fn decision_labels_match_the_shared_words() {
         assert_eq!(DECISION_LABELS[0], (Decision::AllowOnce, "allow once"));
         assert_eq!(DECISION_LABELS[1], (Decision::AllowAll, "allow all"));
-        assert_eq!(DECISION_LABELS[2], (Decision::Deny, "deny"));
+        assert_eq!(
+            DECISION_LABELS[2],
+            (Decision::AllowTool, "allow tool for session")
+        );
+        assert_eq!(DECISION_LABELS[3], (Decision::Deny, "deny"));
         for (i, decision) in Decision::ALL.into_iter().enumerate() {
             assert_eq!(DECISION_LABELS[i].0, decision);
             assert_eq!(DECISION_LABELS[i].1, decision.label());
