@@ -3240,11 +3240,10 @@ fn approval_hint(deadline_ms: Option<u64>, now_ms: u64) -> String {
 }
 
 /// Unix milliseconds now (the approval deadline's clock).
+/// Goes through `modron_view::now_epoch_ms`, because `SystemTime::now`
+/// panics on wasm32-unknown-unknown (the web viewer).
 fn unix_ms_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    modron_view::now_epoch_ms().unwrap_or(0)
 }
 
 /// The approval's diff rows, one line each (clipped, never wrapped, so the
