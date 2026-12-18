@@ -3,13 +3,13 @@
 //! Pro/Max plan instead of API keys.
 //!
 //! Flow (PKCE, RFC 7636): `modron auth login claude` prints the authorize
-//! URL and opens a localhost callback listener; the code exchanges at the
-//! documented token endpoint; tokens persist 0600 under `~/.modron/auth/`.
+//! URL and opens a localhost callback listener; the code exchanges at
+//! api.anthropic.com and refreshes at platform.claude.com (Claude Code /
+//! omp wire). Tokens persist 0600 under `~/.modron/auth/`.
 //!
-//! STATUS: unverified against the live endpoint (needs a subscription and a
-//! browser round-trip). ToS-gray: third-party use of subscription auth is
-//! not something Anthropic guarantees; API keys remain the first-class path
-//! (PLAN §3.6). The pure pieces (PKCE, parsing, storage) are unit-tested.
+//! Live Pro/Max verification still needs a subscription account. ToS-gray:
+//! third-party use of subscription auth is not something Anthropic
+//! guarantees; API keys remain the first-class path (PLAN §3.6).
 
 use crate::AuthAction;
 use anyhow::anyhow;
