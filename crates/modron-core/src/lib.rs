@@ -763,6 +763,22 @@ pub struct ApprovalPolicy {
 /// with a warning, never a made-up number.
 pub type PriceLookup = dyn Fn(&str) -> Option<(f64, f64)> + Send + Sync;
 
+/// Share of the input price charged for a cache-READ input token. Anthropic,
+/// OpenAI and DeepSeek all bill cache hits at about a tenth of the input
+/// rate; one shared factor keeps the spend meter close without a per-model
+/// cache column in the catalog.
+pub const CACHED_INPUT_PRICE_FRACTION: f64 = 0.1;
+
+/// USD for `usage` at `price` (input and output $ per 1M tokens). Cache
+/// reads are charged at [`CACHED_INPUT_PRICE_FRACTION`] of the input rate.
+pub fn usage_cost_usd(price: (f64, f64), usage: &Usage) -> f64 {
+    let (in_per_m, out_per_m) = price;
+    let cached = usage.cached_input_tokens.min(usage.input_tokens);
+    let fresh = usage.input_tokens - cached;
+    (fresh as f64 + cached as f64 * CACHED_INPUT_PRICE_FRACTION) / 1_000_000.0 * in_per_m
+        + usage.output_tokens as f64 / 1_000_000.0 * out_per_m
+}
+
 /// Model-to-provider lookup for the configured model roles (`roles`,
 /// `review_model`, `escalate_on_check_failure`): given a model id, return the
 /// provider id that serves it. The CLI wires the router catalog, so modron-core
@@ -1177,6 +1193,25 @@ pub fn estimate_tokens(s: &str) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cache_reads_cost_a_tenth_of_input() {
+        let usage = crate::Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            cached_input_tokens: 500_000,
+        };
+        // 500k fresh at $2 + 500k cached at $0.20 + 1M out at $10.
+        let usd = crate::usage_cost_usd((2.0, 10.0), &usage);
+        assert!((usd - 11.1).abs() < 1e-9, "{usd}");
+        // Corrupt counts never charge a negative fresh share.
+        let odd = crate::Usage {
+            input_tokens: 10,
+            output_tokens: 0,
+            cached_input_tokens: 99,
+        };
+        assert!(crate::usage_cost_usd((1.0, 1.0), &odd) >= 0.0);
+    }
+
     #[test]
     fn read_gate_is_per_session() {
         let gate = super::ReadGate::default();
