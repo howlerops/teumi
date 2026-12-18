@@ -9,10 +9,11 @@
 use modron_mobile_core::client::TASK_STATUS_REFRESH_BATCH;
 use modron_mobile_core::view::{
     auth_is_signed_in, auth_row_line, auth_state, delete_confirm_text, kill_confirm_text,
-    remove_confirm_text, sandbox_label, AgentRowView, AuthState, OAuthProgressView,
-    MODEL_ROLE_CHEAP, MODEL_ROLE_CURRENT, MODEL_ROLE_FALLBACK, MODEL_ROLE_STRONG,
-    PERSONA_CLEAR_LABEL, PICKER_NONE_LABEL, SETTING_AGENT_LABEL, SETTING_ALLOW_LABEL,
-    SETTING_AUTH_LABEL, SETTING_DENY_LABEL, SETTING_THEME_LABEL,
+    remove_confirm_text, sandbox_label, setup_step_line, AgentRowView, AuthState,
+    OAuthProgressView, MODEL_ROLE_CHEAP, MODEL_ROLE_CURRENT, MODEL_ROLE_FALLBACK,
+    MODEL_ROLE_STRONG, PERSONA_CLEAR_LABEL, PICKER_NONE_LABEL, SETTING_AGENT_LABEL,
+    SETTING_ALLOW_LABEL, SETTING_AUTH_LABEL, SETTING_DENY_LABEL, SETTING_THEME_LABEL,
+    SETUP_MODEL_HINT, SETUP_PROVIDER_HINT,
 };
 use modron_mobile_core::view::{
     automation_interval_error, automation_row, merge_confirm_text, AUTOMATION_FIELDS_NEEDED,
@@ -524,6 +525,10 @@ pub struct ShareView {
 /// What the view renders.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct NavView {
+    /// The first-run setup heading lines (step, the server's reason, the
+    /// keys), shown on the credentials and model screens; empty when setup
+    /// is not running.
+    pub setup_lines: Vec<String>,
     /// The Settings web push row (web host only; `None` hides it).
     pub push: Option<PushView>,
     /// Bumped by every transcript scroll step; the view scrolls once per step.
@@ -638,9 +643,34 @@ struct Pending {
     actions: Vec<UiAction>,
 }
 
+/// The most setup heading lines a screen shows (step, reason, keys).
+pub const SETUP_SLOTS: usize = 3;
+
+/// Which of the two first-run setup steps is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupStep {
+    /// Step 1: the credentials screen (a key, or a sign-in).
+    Provider,
+    /// Step 2: the model picker for the provider that became usable.
+    Model,
+}
+
+/// First-run setup in progress: the provider, then the default model.
+/// Everything else stays at its default and is reachable from Settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Setup {
+    pub step: SetupStep,
+    /// The server's one-line reason it has no provider (step 1 shows it).
+    pub reason: Option<String>,
+    /// The provider that became usable (step 2 lists its models).
+    pub provider: Option<String>,
+}
+
 /// The navigation state the host owns.
 #[derive(Debug, Default)]
 pub struct Nav {
+    /// First-run setup, while it runs (see [`Nav::first_run`]).
+    setup: Option<Setup>,
     /// Screens above Chat, oldest first. Empty means Chat.
     stack: Vec<Screen>,
     /// The snapshot's last error (see [`NavView::sessions_note`]).
@@ -965,10 +995,74 @@ impl Nav {
     /// The model rows that match the filter (the model name).
     fn visible_models(&self) -> Vec<&ModelRow> {
         let needle = self.filter.to_lowercase();
+        // Setup step 2 lists the models of the provider that just became
+        // usable (all of them while the catalog has none for it yet).
+        let only = self.setup_model_provider().filter(|provider| {
+            self.models.iter().any(|row| row.available && &row.provider == provider)
+        });
         self.models
             .iter()
+            .filter(|row| only.as_ref().is_none_or(|p| &row.provider == p))
             .filter(|row| needle.is_empty() || row.model.to_lowercase().contains(&needle))
             .collect()
+    }
+
+    /// The provider whose models setup step 2 lists, while it shows.
+    fn setup_model_provider(&self) -> Option<String> {
+        let setup = self.setup.as_ref()?;
+        (setup.step == SetupStep::Model && self.top() == Screen::Models)
+            .then(|| setup.provider.clone())
+            .flatten()
+    }
+
+    /// The setup heading lines for the screen on top (empty off setup).
+    fn setup_lines(&self) -> Vec<String> {
+        let Some(setup) = &self.setup else {
+            return Vec::new();
+        };
+        match (setup.step, self.top()) {
+            (SetupStep::Provider, Screen::Auth) => {
+                let mut lines = vec![setup_step_line(1, None)];
+                lines.extend(setup.reason.clone());
+                lines.push(SETUP_PROVIDER_HINT.to_string());
+                lines
+            }
+            (SetupStep::Model, Screen::Models) => {
+                vec![setup_step_line(2, setup.provider.as_deref()), SETUP_MODEL_HINT.to_string()]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The first-run setup in progress, if any.
+    pub fn setup(&self) -> Option<&Setup> {
+        self.setup.as_ref()
+    }
+
+    /// Setup moves from step 1 to step 2 once a provider is usable: the
+    /// server stopped reporting "no provider" and a row is signed in. The
+    /// credentials screen closes and the model picker opens on that
+    /// provider. Returns the actions to send.
+    fn advance_setup(&mut self, snapshot: &ViewModelSnapshot) -> Vec<UiAction> {
+        let Some(setup) = &self.setup else {
+            return Vec::new();
+        };
+        if setup.step != SetupStep::Provider || snapshot.provider_setup.is_some() {
+            return Vec::new();
+        }
+        let Some(row) = self.auth.iter().find(|r| r.signed_in()) else {
+            return Vec::new();
+        };
+        let provider = row.id.clone();
+        if let Some(setup) = self.setup.as_mut() {
+            setup.step = SetupStep::Model;
+            setup.provider = Some(provider);
+        }
+        // The credentials screen (and its key entry) closes; the picker
+        // opens on top of the chat.
+        self.stack.clear();
+        self.auth_key = None;
+        self.apply(NavStep::Open(Screen::Models))
     }
 
     /// The automation rows that match the filter (the row text).
@@ -1161,6 +1255,11 @@ impl Nav {
         if let Some(actions) = self.resolve_auth_target() {
             return actions;
         }
+        // Step 1 -> 2 of an open setup (a key saved, a sign-in finished).
+        let advanced = self.advance_setup(snapshot);
+        if !advanced.is_empty() {
+            return advanced;
+        }
         // The session's provider comes with its snapshot, which can arrive
         // after the provider rows: wait for it, or a mock session would be
         // judged as having no provider at all.
@@ -1168,7 +1267,10 @@ impl Nav {
             return Vec::new();
         }
         self.first_run_done = true;
-        let none = snapshot.providers.iter().all(|p| !auth_is_signed_in(&p.status));
+        // The server says it has no usable provider: setup opens whatever
+        // the rows read.
+        let server_none = snapshot.provider_setup.is_some();
+        let none = server_none || snapshot.providers.iter().all(|p| !auth_is_signed_in(&p.status));
         // The session's own provider decides too: a provider with no
         // credentials row (the mock, a local one) needs no sign-in, so the
         // screen must not cover a session that already runs on it.
@@ -1178,7 +1280,13 @@ impl Nav {
         // progress (a share link, a resumed session, a local provider that
         // needs no sign-in) must not be covered by the credentials screen.
         let blank = snapshot.history.is_empty() && !snapshot.running;
-        if none && blank && !active_needs_no_sign_in && self.top() == Screen::Chat {
+        if none && blank && (server_none || !active_needs_no_sign_in) && self.top() == Screen::Chat
+        {
+            self.setup = Some(Setup {
+                step: SetupStep::Provider,
+                reason: snapshot.provider_setup.as_ref().map(|s| s.reason.clone()),
+                provider: snapshot.provider_setup.as_ref().map(|s| s.provider.clone()),
+            });
             self.apply(NavStep::Open(Screen::Auth))
         } else {
             Vec::new()
@@ -1215,6 +1323,7 @@ impl Nav {
     }
 
     fn leave_to_chat(&mut self) {
+        self.setup = None;
         self.stack.clear();
         self.picker = None;
         self.filter.clear();
@@ -1300,7 +1409,8 @@ impl Nav {
                     Screen::Sessions => return vec![UiAction::ListSessions],
                     Screen::Models => {
                         // Preselect the current model (the first row when none).
-                        self.selected = self.models.iter().position(|r| r.current).unwrap_or(0);
+                        self.selected =
+                            self.visible_models().iter().position(|r| r.current).unwrap_or(0);
                         return vec![UiAction::ListModels];
                     }
                     Screen::Settings if self.share_active() => return vec![UiAction::ListInvites],
@@ -1347,6 +1457,11 @@ impl Nav {
                     self.picker = None;
                 }
                 self.stack.pop();
+                // Backing out of the last setup screen ends setup: the
+                // chat shows (and a submit says why there is no provider).
+                if self.stack.is_empty() {
+                    self.setup = None;
+                }
                 self.filter.clear();
                 self.selected = 0;
                 self.pending = None;
@@ -1494,8 +1609,23 @@ impl Nav {
                 return vec![UiAction::NewSession];
             }
             NavStep::PickModel(model) => {
+                // In setup the pick is also saved as the default for new
+                // sessions (the second step's whole point), on the model's
+                // own provider.
+                let save = self
+                    .setup
+                    .as_ref()
+                    .filter(|s| s.step == SetupStep::Model)
+                    .and_then(|_| self.models.iter().find(|r| r.model == model))
+                    .filter(|row| !row.provider.is_empty())
+                    .map(|row| UiAction::SaveDefaultModel {
+                        model: row.model.clone(),
+                        provider: row.provider.clone(),
+                    });
                 self.leave_to_chat();
-                return vec![UiAction::SelectModel(model)];
+                let mut actions = vec![UiAction::SelectModel(model)];
+                actions.extend(save);
+                return actions;
             }
             NavStep::AskDelete(index) if self.top() == Screen::Sessions => {
                 if let Some(row) = self.visible().get(index).map(|r| (*r).clone()) {
@@ -1729,6 +1859,7 @@ impl Nav {
                 note: self.share_note.clone(),
             }),
             push: self.push.clone(),
+            setup_lines: self.setup_lines(),
             auth: self.auth.clone(),
             auth_key: self.auth_key.clone(),
             auth_progress: self.auth_progress.clone(),
@@ -2460,6 +2591,186 @@ mod auth_tests {
         ]);
         assert!(nav.first_run(&signed).is_empty());
         assert_eq!(nav.top(), Screen::Chat);
+    }
+
+    // ---- first-run setup: the provider, then the default model ----
+
+    use modron_mobile_core::view::ModelRowView;
+    use modron_protocol::ProviderSetupWire;
+
+    /// The rows of a server with no usable provider, pinned to `anthropic`.
+    fn no_provider() -> ViewModelSnapshot {
+        let mut snap = snapshot(vec![
+            provider("anthropic", "Anthropic", "not configured", true),
+            provider("groq", "Groq", "not configured", false),
+        ]);
+        snap.provider = "anthropic".into();
+        snap.provider_setup = Some(ProviderSetupWire {
+            provider: "anthropic".into(),
+            reason: "anthropic: no API key \u{2014} add one below".into(),
+        });
+        snap
+    }
+
+    fn model(id: &str, provider: &str, available: bool) -> ModelRowView {
+        ModelRowView {
+            id: id.into(),
+            provider: provider.into(),
+            text: format!("{id} - {provider}"),
+            available,
+            current: false,
+        }
+    }
+
+    #[test]
+    fn a_server_without_a_provider_opens_step_one_with_the_reason_line() {
+        let mut nav = Nav::default();
+        let snap = no_provider();
+        nav.observe(&snap);
+        assert_eq!(nav.first_run(&snap), vec![UiAction::ListAuth]);
+        assert_eq!(nav.top(), Screen::Auth);
+        let lines = nav.view().setup_lines;
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0], "set up modron - step 1 of 2: choose a provider");
+        assert_eq!(lines[1], "anthropic: no API key \u{2014} add one below");
+        assert!(lines[2].contains("esc skips"), "{lines:?}");
+        // The same snapshot again does not reopen or restart anything.
+        assert!(nav.first_run(&snap).is_empty());
+    }
+
+    #[test]
+    fn a_pinned_provider_without_a_key_is_one_line_not_a_log_pointer() {
+        let mut nav = Nav::default();
+        let snap = no_provider();
+        nav.observe(&snap);
+        nav.first_run(&snap);
+        let text = nav.view().setup_lines.join("\n");
+        assert!(text.contains("anthropic: no API key"), "{text}");
+        assert!(!text.contains("log"), "no pointer to a log file: {text}");
+    }
+
+    #[test]
+    fn a_saved_key_moves_setup_to_the_model_step_for_that_provider() {
+        let mut nav = Nav::default();
+        let mut snap = no_provider();
+        nav.observe(&snap);
+        nav.first_run(&snap);
+        // The key entry is open on the groq row when the key lands.
+        nav.apply(NavStep::KeyRow(1));
+        assert_eq!(nav.view().auth_key.as_deref(), Some("groq"));
+        // The server's answer: groq is usable, the no-provider mark is gone.
+        snap.providers[1].status = "api key".into();
+        snap.provider_setup = None;
+        nav.observe(&snap);
+        assert_eq!(nav.first_run(&snap), vec![UiAction::ListModels]);
+        assert_eq!(nav.top(), Screen::Models);
+        assert_eq!(nav.view().auth_key, None, "the key field closed");
+        let lines = nav.view().setup_lines;
+        assert_eq!(lines[0], "set up modron - step 2 of 2: pick the default model for groq");
+        assert!(nav.setup().is_some_and(|s| s.step == SetupStep::Model));
+        // Once the second step shows, further snapshots do not restart it.
+        assert!(nav.first_run(&snap).is_empty());
+    }
+
+    #[test]
+    fn the_model_step_lists_only_the_new_providers_models_and_picking_saves_the_default() {
+        let mut nav = Nav::default();
+        let mut snap = no_provider();
+        nav.observe(&snap);
+        nav.first_run(&snap);
+        snap.providers[1].status = "api key".into();
+        snap.provider_setup = None;
+        snap.models = vec![
+            model("claude-opus-5-5", "anthropic", false),
+            model("llama-3.3-70b", "groq", true),
+            model("qwen-3-32b", "groq", true),
+        ];
+        nav.observe(&snap);
+        nav.first_run(&snap);
+        let rows = nav.view().models;
+        let names: Vec<&str> = rows.iter().map(|r| r.model.as_str()).collect();
+        assert_eq!(names, ["llama-3.3-70b", "qwen-3-32b"], "the groq models only");
+        assert_eq!(nav.selected_model().as_deref(), Some("llama-3.3-70b"));
+
+        nav.apply(NavStep::Move(1));
+        let actions = nav.apply(NavStep::PickModel("qwen-3-32b".into()));
+        assert_eq!(
+            actions,
+            vec![
+                UiAction::SelectModel("qwen-3-32b".into()),
+                UiAction::SaveDefaultModel { model: "qwen-3-32b".into(), provider: "groq".into() },
+            ],
+            "the pick pins this session and is saved as the default"
+        );
+        assert_eq!(nav.top(), Screen::Chat, "the user lands in the chat");
+        assert!(nav.setup().is_none(), "setup is over");
+        assert!(nav.view().setup_lines.is_empty());
+    }
+
+    #[test]
+    fn a_model_pick_outside_setup_does_not_save_a_default() {
+        let mut nav = Nav::default();
+        let mut snap = snapshot(vec![provider("groq", "Groq", "api key", false)]);
+        snap.models = vec![model("llama-3.3-70b", "groq", true)];
+        nav.observe(&snap);
+        nav.apply(NavStep::Open(Screen::Models));
+        assert_eq!(
+            nav.apply(NavStep::PickModel("llama-3.3-70b".into())),
+            vec![UiAction::SelectModel("llama-3.3-70b".into())]
+        );
+    }
+
+    #[test]
+    fn esc_ends_setup_at_either_step() {
+        let mut nav = Nav::default();
+        let mut snap = no_provider();
+        nav.observe(&snap);
+        nav.first_run(&snap);
+        nav.apply(NavStep::Back);
+        assert_eq!(nav.top(), Screen::Chat);
+        assert!(nav.setup().is_none(), "skipped at step 1");
+
+        let mut nav = Nav::default();
+        snap = no_provider();
+        nav.observe(&snap);
+        nav.first_run(&snap);
+        snap.providers[0].status = "api key".into();
+        snap.provider_setup = None;
+        nav.observe(&snap);
+        nav.first_run(&snap);
+        assert_eq!(nav.top(), Screen::Models);
+        nav.apply(NavStep::Back);
+        assert_eq!(nav.top(), Screen::Chat);
+        assert!(nav.setup().is_none(), "skipped at step 2");
+        assert!(nav.view().setup_lines.is_empty());
+    }
+
+    #[test]
+    fn a_browser_sign_in_that_finishes_also_moves_setup_on() {
+        let mut nav = Nav::default();
+        let mut snap = no_provider();
+        nav.observe(&snap);
+        nav.first_run(&snap);
+        // Enter on an OAuth-capable row starts the sign-in, not a key entry.
+        assert_eq!(nav.apply(NavStep::Activate), vec![UiAction::AuthStart("anthropic".into())]);
+        snap.providers[0].status = "subscription (oauth)".into();
+        snap.provider_setup = None;
+        nav.observe(&snap);
+        assert_eq!(nav.first_run(&snap), vec![UiAction::ListModels]);
+        assert_eq!(nav.setup().and_then(|s| s.provider.as_deref()), Some("anthropic"));
+    }
+
+    #[test]
+    fn setup_waits_while_the_server_still_reports_no_provider() {
+        let mut nav = Nav::default();
+        let mut snap = no_provider();
+        nav.observe(&snap);
+        nav.first_run(&snap);
+        // A row reads signed in but the server has not cleared its mark yet.
+        snap.providers[1].status = "api key".into();
+        nav.observe(&snap);
+        assert!(nav.first_run(&snap).is_empty());
+        assert_eq!(nav.top(), Screen::Auth);
     }
 }
 

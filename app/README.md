@@ -202,7 +202,21 @@ the server-side browser sign-in and shows its progress (stage, the URL, the
 device code). Enter on a key-only provider opens a masked input; Enter saves
 the key through `auth_set_key` and closes the entry, Esc closes it unsent.
 The keys are never logged (`SecretKey` prints redacted) or kept. On the first
-snapshot after connect, the screen opens once when no provider is signed in.
+snapshot after connect, the screen opens once when no provider is signed in,
+or when the server says it has none (`auth_providers.setup`, see
+docs/PROTOCOL_V2.md section 7d).
+
+First-run setup (both targets, `Nav`): two steps over the same screens. Step 1
+is the credentials screen headed `set up modron - step 1 of 2: choose a
+provider`, then the server's one-line reason (`anthropic: no API key - add one
+below`), then the keys (Esc skips setup). When a key is saved or a sign-in
+finishes, the server clears its no-provider mark and the app moves to step 2:
+the model picker headed `step 2 of 2: pick the default model for <provider>`,
+listing that provider's models only. Enter pins the model for the session
+(`select_model`) and saves it as the default (`persist_default_model`), then
+the chat shows. Esc at either step ends setup. `modron serve` starts without a
+provider, so the app no longer ends on "could not reach a server" for a missing
+key; a submit before any provider is usable fails with the same reason line.
 Sign-in needs a session on the server: with none attached, the call is refused.
 `d` (or the web `remove` control beside a signed-in row) asks `remove <label>
 credentials? y / n` and then sends `auth_remove`; a row that is not signed in

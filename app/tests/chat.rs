@@ -994,3 +994,99 @@ fn the_live_todo_list_sits_over_the_composer_with_its_progress() {
     assert!(rows[title + 2].contains("\u{25b8} fix the match arms"), "{screen}");
     assert!(rows[title + 3].contains("\u{25cb} run the tests"), "{screen}");
 }
+
+/// A server that started with no usable provider: the credentials rows and
+/// the server's one-line reason.
+fn no_provider_snapshot() -> ViewModelSnapshot {
+    ViewModelSnapshot {
+        connection: ConnectionState::Connected,
+        connection_label: "connected".into(),
+        server_version: "0.1.3".into(),
+        model: "claude-opus-5".into(),
+        provider: "anthropic".into(),
+        shown_provider: "anthropic".into(),
+        providers: vec![
+            modron_protocol::AuthProviderWire {
+                id: "anthropic".into(),
+                label: "Anthropic (Claude)".into(),
+                status: "not configured".into(),
+                oauth_capable: true,
+            },
+            modron_protocol::AuthProviderWire {
+                id: "groq".into(),
+                label: "Groq".into(),
+                status: "not configured".into(),
+                oauth_capable: false,
+            },
+        ],
+        provider_setup: Some(modron_protocol::ProviderSetupWire {
+            provider: "anthropic".into(),
+            reason: "anthropic: no API key \u{2014} add one below".into(),
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_server_with_no_provider_opens_the_setup_screen_with_the_one_line_reason() {
+    let mut h = Harness::new();
+    h.push(&no_provider_snapshot());
+    h.wait_for("setup screen", |s| s.contains("step 1 of 2"));
+    let screen = h.screen();
+    assert!(screen.contains("set up modron - step 1 of 2: choose a provider"), "{screen}");
+    assert!(screen.contains("anthropic: no API key \u{2014} add one below"), "{screen}");
+    assert!(screen.contains("Anthropic (Claude)"), "the provider list: {screen}");
+    assert!(screen.contains("Groq"), "{screen}");
+    assert!(!screen.contains("could not reach"), "{screen}");
+    assert!(!screen.contains("log"), "no pointer to a log file: {screen}");
+}
+
+#[test]
+fn a_saved_key_moves_setup_to_the_model_step_and_a_pick_lands_in_the_chat() {
+    let mut h = Harness::new();
+    let mut snapshot = no_provider_snapshot();
+    h.push(&snapshot);
+    h.wait_for("step 1", |s| s.contains("step 1 of 2"));
+    // The server saved a key and cleared its no-provider mark.
+    snapshot.providers[1].status = "api key".into();
+    snapshot.provider_setup = None;
+    snapshot.models = vec![
+        modron_mobile_core::view::ModelRowView {
+            id: "claude-opus-5".into(),
+            provider: "anthropic".into(),
+            text: "claude-opus-5 - anthropic".into(),
+            available: false,
+            current: false,
+        },
+        modron_mobile_core::view::ModelRowView {
+            id: "llama-3.3-70b".into(),
+            provider: "groq".into(),
+            text: "llama-3.3-70b - groq".into(),
+            available: true,
+            current: false,
+        },
+    ];
+    h.push(&snapshot);
+    h.wait_for("step 2", |s| s.contains("step 2 of 2"));
+    let screen = h.screen();
+    assert!(
+        screen.contains("set up modron - step 2 of 2: pick the default model for groq"),
+        "{screen}"
+    );
+    assert!(screen.contains("llama-3.3-70b - groq"), "{screen}");
+    assert!(!screen.contains("claude-opus-5 - anthropic"), "other providers hidden\n{screen}");
+
+    h.send(key("Enter"));
+    let mut actions = Vec::new();
+    while let Some(action) = h.action() {
+        actions.push(action);
+    }
+    assert!(
+        actions.contains(&UiAction::SaveDefaultModel {
+            model: "llama-3.3-70b".into(),
+            provider: "groq".into(),
+        }),
+        "the pick is saved as the default: {actions:?}"
+    );
+    h.wait_for("chat", |s| !s.contains("step 2 of 2"));
+}

@@ -76,21 +76,40 @@ cargo install --locked --git https://github.com/jbeck018/modron
 
 ## First run & auth
 
-With no provider configured, the first launch opens a setup screen instead of
-erroring. Before asking for a key it checks for sign-ins other agent CLIs
-already hold on this machine and offers one-press reuse:
+With no provider configured, `modron`, `modron tui` and `modron app` still open
+the app. The `modron serve` it starts runs with no provider (a "no provider"
+state, not an exit with status 1), and the app opens a two-step setup:
+
+1. **Provider.** The provider list with each one's auth kind. Enter on a
+   browser sign-in (Anthropic subscription, ChatGPT, Z.ai) starts the flow; Enter
+   or `k` on a key provider opens a masked key field that saves through
+   `auth_set_key`. A pinned `--provider anthropic` with no key says so in one
+   line at the top (`anthropic: no API key - add one below`), not by pointing at a
+   log.
+2. **Default model.** The models of the provider you just set up; Enter picks
+   one for this session and saves it as the default for new sessions.
+
+The server rebuilds its providers from the new credential, so there is no
+restart and you land in the chat. Esc skips a step (a submit with no provider
+says why); everything else (theme, approvals, effort) stays at its default and
+lives in `/settings`.
+
+Before the app opens, bare `modron` checks for sign-ins other agent CLIs
+already hold on this machine and offers one-press reuse, only when it finds one:
 
 - **Codex CLI**: ChatGPT tokens in `~/.codex/auth.json`
 - **Claude Code**: `~/.claude/.credentials.json`, else the macOS keychain
 
 Enter reuses the first detected sign-in; `s` falls through to the manual
 provider list. The source tool keeps its copy. If it refreshes its tokens
-first, re-run onboarding to re-import.
+first, re-import.
 
 `modron auth` manages credentials any time: `auth add` (interactive wizard),
 `auth login` (Claude subscription OAuth in the browser), `auth set <provider>
 [key]` (omit the key or pass `-` and it is read from stdin, so piped secrets
-never touch shell history or `ps`), `auth status` (masked), and `auth logout
+never touch shell history or `ps`; on a terminal the key is typed with echo off
+and confirmed masked, `saved sk-ant-...AbCd`; `auth add` and the first-run key
+prompts do the same), `auth status` (masked), and `auth logout
 [provider]`. Saved keys live in `~/.config/modron/env` (mode 0600), sourced on
 every launch. The `/auth` command opens the same manager mid-session.
 
