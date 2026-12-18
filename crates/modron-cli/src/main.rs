@@ -1623,6 +1623,7 @@ fn build_agent_with(
                 spawns: p.spawns.unwrap_or_default(),
                 max_turns: p.max_turns,
                 full_context: p.full_context,
+                persistent: p.persistent,
                 ..Default::default()
             },
         );
@@ -2268,6 +2269,8 @@ struct PairPlan {
     partner_budget_tokens: u64,
     /// The partner gets the lead's conversation with each task.
     full_context: bool,
+    /// The partner keeps its session across hand-offs.
+    persistent: bool,
 }
 
 /// Whether pair mode runs, and with which models. `--no-pair` and
@@ -2339,6 +2342,7 @@ fn resolve_pair(
                 .partner_budget_tokens
                 .unwrap_or(pair::DEFAULT_PARTNER_BUDGET_TOKENS),
             full_context: pcfg.handoff_context.as_deref() != Some("brief"),
+            persistent: pcfg.persistent.unwrap_or(true),
         }),
         _ => {
             if asked {
@@ -2373,6 +2377,7 @@ fn partner_agent(pair: &PairPlan) -> modron_core::PersonaSpec {
         budget_tokens: Some(pair.partner_budget_tokens),
         max_turns: Some(pair.partner_max_turns),
         full_context: Some(pair.full_context),
+        persistent: Some(pair.persistent),
         instructions: Some(PARTNER_INSTRUCTIONS.to_string()),
         source: Some("pair mode".to_string()),
         ..Default::default()
@@ -4330,6 +4335,8 @@ mod tests {
         let agent = partner_agent(&plan);
         assert_eq!(agent.model.as_deref(), Some("deepseek-flash"));
         assert_eq!(agent.max_turns, Some(40));
+        assert_eq!(agent.full_context, Some(true));
+        assert_eq!(agent.persistent, Some(true));
         assert!(lead_prompt(&plan).contains("deepseek-flash"));
     }
 
