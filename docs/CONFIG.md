@@ -128,6 +128,12 @@ Other tokens, such as `GITHUB_TOKEN`, are kept so that tools can work.
 |---|---|---|---|
 | `command` | string | required when the section is present | Shell command for the project's checks, for example `cargo test --quiet`. Registers the `verify` tool. After a run that changed files, the finish gate re-runs it and feeds failures back, for at most two rounds. |
 
+## [tools]
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `bash_interceptor` | bool | `true` | Refuse a model-issued `bash` command that is plainly file IO, with a short result that names the right tool: `cat`/`head`/`tail` of a workspace file (use `read`), `sed -i` and `perl -i` (use `edit`), and a heredoc or `echo`/`printf >` redirect into a workspace file (use `write`). Those tools show a diff in the approval strip. Pipelines, command lists (`&&`, `;`), `>>` appends from `echo`, and writes outside the working directory are never intercepted. Set `false` to let every such command run. |
+
 ## [compaction]
 
 Autocompaction summarises older history when the context grows. The CLI flags

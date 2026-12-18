@@ -70,6 +70,9 @@ pub struct Config {
     /// tool is registered and the agent is told to run it after edits.
     #[serde(default)]
     pub verify: Option<VerifyConfig>,
+    /// `[tools]`: switches for built-in tool behaviour.
+    #[serde(default)]
+    pub tools: Option<ToolsConfig>,
     /// Router tuning (Phase-3a R1): tier models, mode, per-action overrides.
     #[serde(default)]
     pub router: Option<RouterConfig>,
@@ -338,6 +341,15 @@ pub struct CompactionConfig {
     /// Kill-switch for the bitmap compaction attachment (default on): set
     /// `false` to keep summary text only.
     pub bitmap_compaction: Option<bool>,
+}
+
+/// `[tools]` section.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+pub struct ToolsConfig {
+    /// Refuse bash commands that are plainly file IO (`cat file`, `sed -i`,
+    /// heredoc writes) and point the model at `read`/`edit`/`write`.
+    /// Default true; `false` lets them run.
+    pub bash_interceptor: Option<bool>,
 }
 
 /// `[verify]` section (Phase-2a D3).
@@ -735,6 +747,19 @@ mod tests {
         let empty = dir.path().join("empty.toml");
         std::fs::write(&empty, "default_model = \"m\"\n").unwrap();
         assert!(load_from(&empty, no_env).hooks.is_none());
+    }
+
+    #[test]
+    fn tools_section_switches_the_bash_interceptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[tools]\nbash_interceptor = false\n").unwrap();
+        let tools = load_from(&path, no_env)
+            .tools
+            .expect("tools section parsed");
+        assert_eq!(tools.bash_interceptor, Some(false));
+        std::fs::write(&path, "default_model = \"m\"\n").unwrap();
+        assert!(load_from(&path, no_env).tools.is_none());
     }
 
     #[test]

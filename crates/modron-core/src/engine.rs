@@ -2288,6 +2288,26 @@ impl Engine {
         }
     }
 
+    /// The interceptor's verdict on a model-issued bash call: `Some` when
+    /// the command is plain file IO and the matching tool is registered
+    /// (a missing tool, such as `write` in the plan phase, leaves the
+    /// command alone).
+    fn bash_interception(
+        &self,
+        args: &serde_json::Value,
+    ) -> Option<crate::bash_intercept::Redirect> {
+        if !self.config.bash_interceptor {
+            return None;
+        }
+        let command = args.get("command")?.as_str()?;
+        let redirect =
+            crate::bash_intercept::bash_interception(command, Some(&self.config.working_dir))?;
+        self.tools
+            .get(redirect.tool())
+            .is_some()
+            .then_some(redirect)
+    }
+
     /// Execute one call through the approval gate and the pre-mutation
     /// checkpoint. The flag is `true` only when the tool itself ran (A5), so
     /// a refused, unknown or checkpoint-blocked call never arms the finish gate.
@@ -2314,6 +2334,14 @@ impl Engine {
                 false,
             );
         };
+
+        // Plain file IO through the shell is pointed at the file tools,
+        // before any approval prompt: their diffs are what the user reviews.
+        if !user_typed && call.name == "bash" {
+            if let Some(redirect) = self.bash_interception(&call.arguments) {
+                return (ToolOutcome::err(redirect.message()), false);
+            }
+        }
 
         // A user-typed command is never prompted: it passes only the
         // owner's hard limits (see `user_shell_refusal`).
@@ -5392,6 +5420,83 @@ mod tests {
             .await;
         assert!(!ran);
         outcome
+    }
+
+    /// What the model sees for a bash `command` with `interceptor` on or off
+    /// and the named file tools registered.
+    async fn bash_result(
+        command: &str,
+        interceptor: bool,
+        tools: &[&'static str],
+    ) -> (ToolOutcome, bool) {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut registered: Vec<Arc<dyn Tool>> = vec![Arc::new(CountingTool {
+            name: "bash",
+            runs: Arc::clone(&runs),
+        })];
+        for name in tools {
+            registered.push(Arc::new(CountingTool {
+                name,
+                runs: Arc::clone(&runs),
+            }));
+        }
+        let engine = engine_over(
+            Vec::new(),
+            EngineConfig {
+                bash_interceptor: interceptor,
+                ..approve_all_config()
+            },
+            registered,
+        );
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: json!({"command": command}),
+        };
+        let ctx = ToolCtx {
+            sandbox: engine.config.sandbox,
+            working_dir: engine.config.working_dir.clone(),
+            engine: None,
+            session_id: None,
+        };
+        engine
+            .execute_tool(SessionId::new_v4(), &call, &ctx, false)
+            .await
+    }
+
+    #[tokio::test]
+    async fn the_interceptor_points_plain_file_io_at_the_file_tools() {
+        let all = ["read", "edit", "write"];
+        let (out, ran) = bash_result("cat > src/duration.js <<'E'\nx\nE", true, &all).await;
+        assert!(out.is_error && !ran, "{out:?}");
+        assert!(out.content.contains("`write`"), "{}", out.content);
+        let (out, ran) = bash_result("sed -i 's/a/b/' src/a.js", true, &all).await;
+        assert!(!ran && out.content.contains("`edit`"), "{}", out.content);
+        let (out, ran) = bash_result("cat src/a.js", true, &all).await;
+        assert!(!ran && out.content.contains("`read`"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn the_interceptor_leaves_pipelines_and_other_commands_alone() {
+        let all = ["read", "edit", "write"];
+        for command in [
+            "node --test test/a.test.js | grep ok",
+            "cargo test",
+            "cat a | head",
+        ] {
+            let (_, ran) = bash_result(command, true, &all).await;
+            assert!(ran, "{command} must run");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_interceptor_can_be_switched_off_and_needs_the_target_tool() {
+        let all = ["read", "edit", "write"];
+        let (_, ran) = bash_result("cat src/a.js", false, &all).await;
+        assert!(ran, "bash_interceptor = false lets the command run");
+        // No `read` tool registered: refusing would leave no way to read.
+        let (_, ran) = bash_result("cat src/a.js", true, &["edit", "write"]).await;
+        assert!(ran);
     }
 
     #[tokio::test]

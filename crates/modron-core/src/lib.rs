@@ -13,6 +13,7 @@ use std::sync::Arc;
 pub mod agents;
 pub mod auth;
 pub mod b64;
+pub mod bash_intercept;
 pub mod bitmap_compact;
 pub mod budget;
 pub mod builtin_skills;
@@ -927,6 +928,10 @@ pub struct EngineConfig {
     pub resume_skip_ranges: Vec<(u64, u64)>,
     /// Force one self-check turn before ending when no verify tool exists.
     pub self_check_on_finish: bool,
+    /// Refuse bash commands that are plainly file IO (`cat file`, `sed -i`,
+    /// heredoc writes) with a pointer to `read`/`edit`/`write`
+    /// ([`bash_intercept`]). `[tools] bash_interceptor = false` turns it off.
+    pub bash_interceptor: bool,
     /// Verify-failure escalation (additive, `None` by default): when the
     /// finish gate exhausts its feedback rounds (`MAX_VERIFY_ROUNDS` in
     /// `engine.rs` — verification still failing), the run gets ONE extra
@@ -1072,6 +1077,7 @@ impl Default for EngineConfig {
             resume_skip_end: None,
             resume_skip_ranges: Vec::new(),
             self_check_on_finish: false,
+            bash_interceptor: true,
             escalate_on_check_failure: None,
             reviewer: None,
             review_diff_source: None,
