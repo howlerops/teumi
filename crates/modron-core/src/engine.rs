@@ -1980,14 +1980,15 @@ impl Engine {
             );
             return Ok((provider.clone(), self.config.default_model.clone()));
         }
+        // Reached from a `/model` (or persona) pick whose provider has no
+        // key or sign-in on this machine: say so in the user's terms and
+        // name the way out, not the engine's internals.
         Err(Error::Config(
+            format!("{} is not set up (no API key or sign-in)", choice.provider),
             format!(
-                "no provider registered under `{}` (or default `{}`)",
-                choice.provider, self.config.default_provider
+                "add one with /auth {}, or pick another model with /model",
+                choice.provider
             ),
-            "register providers in Engine.providers keyed by provider id \
-             (\"anthropic\", \"openai-compat\", \"mock\")"
-                .into(),
         ))
     }
 
@@ -7517,6 +7518,30 @@ mod model_role_tests {
             "other-plan",
             "the prefix is stripped on the wire"
         );
+    }
+
+    /// A pick whose provider has no credentials (and no usable default) is
+    /// worded for the user: which provider, and `/auth` as the way out, not
+    /// the engine's provider map.
+    #[test]
+    fn an_unconfigured_provider_is_named_with_the_way_out() {
+        let (engine, _mock, _other) = two_provider_engine(vec![], vec![], |c| {
+            c.default_provider = "nowhere".into();
+        });
+        let choice = ModelChoice {
+            model: "gpt-6-luna".into(),
+            provider: "chatgpt".into(),
+            reason: "test".into(),
+            confident: true,
+            context_window: None,
+        };
+        let err = match engine.resolve_provider(&choice) {
+            Ok(_) => panic!("chatgpt is not registered"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("chatgpt is not set up"), "{err}");
+        assert!(err.contains("/auth chatgpt"), "{err}");
+        assert!(!err.contains("Engine.providers"), "{err}");
     }
 
     #[tokio::test]
