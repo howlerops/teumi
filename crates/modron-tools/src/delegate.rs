@@ -136,6 +136,7 @@ fn prepare_job(
     engine: &modron_core::Engine,
     item: &serde_json::Value,
     shared_context: Option<&str>,
+    lead_context: Option<&str>,
 ) -> Result<Job, String> {
     let task = item
         .get("task")
@@ -211,6 +212,13 @@ fn prepare_job(
         Some(context) => format!("{context}\n\n## Your task\n{task}"),
         None => task.to_string(),
     };
+    // An agent with `full_context` (pair mode's partner) also gets the
+    // lead's conversation so far, ahead of everything else.
+    let task = match lead_context.filter(|_| persona.and_then(|p| p.full_context) == Some(true)) {
+        Some(conversation) if shared_context.is_some() => format!("{conversation}\n\n{task}"),
+        Some(conversation) => format!("{conversation}\n\n## Your task\n{task}"),
+        None => task,
+    };
     Ok(Job {
         label,
         task,
@@ -218,6 +226,39 @@ fn prepare_job(
         tool_filter,
         budget,
     })
+}
+
+/// The lead's conversation, when any child of this call goes to an agent
+/// with `full_context`; read once per call. `None` otherwise, or outside a
+/// session (unit tests).
+async fn lead_context_for(
+    engine: &modron_core::Engine,
+    ctx: &ToolCtx,
+    items: Option<&serde_json::Value>,
+    args: &serde_json::Value,
+) -> Option<String> {
+    let wants_full = |item: &serde_json::Value| {
+        item.get("agent")
+            .or_else(|| item.get("persona"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .and_then(|name| engine.config.personas.get(name))
+            .and_then(|p| p.full_context)
+            == Some(true)
+    };
+    let any = match items.and_then(|v| v.as_array()) {
+        Some(list) => list.iter().any(wants_full),
+        None => wants_full(args),
+    };
+    if !any {
+        return None;
+    }
+    modron_core::subagent::handoff_transcript(
+        engine,
+        ctx.session_id?,
+        modron_core::subagent::MAX_HANDOFF_CHARS,
+    )
+    .await
 }
 
 /// Runs a batch: every item is checked first (one bad item fails the call
@@ -229,6 +270,7 @@ async fn run_batch(
     ctx: &ToolCtx,
     items: &serde_json::Value,
     shared_context: Option<&str>,
+    lead_context: Option<&str>,
     schema: Option<&serde_json::Value>,
     args: &serde_json::Value,
 ) -> ToolOutcome {
@@ -266,7 +308,7 @@ async fn run_batch(
                 MAX_BYTES,
             );
         }
-        match prepare_job(engine, item, shared_context) {
+        match prepare_job(engine, item, shared_context, lead_context) {
             Ok(mut job) => {
                 if let Some(schema) = schema {
                     job.task.push_str(&subagent_output::schema_prompt(schema));
@@ -579,10 +621,21 @@ impl Tool for DelegateTool {
                     MAX_BYTES,
                 ));
             }
-            return Ok(run_batch(engine, ctx, items, shared_context, schema, &args).await);
+            let lead_context = lead_context_for(engine, ctx, Some(items), &args).await;
+            return Ok(run_batch(
+                engine,
+                ctx,
+                items,
+                shared_context,
+                lead_context.as_deref(),
+                schema,
+                &args,
+            )
+            .await);
         }
 
-        let mut job = match prepare_job(engine, &args, shared_context) {
+        let lead_context = lead_context_for(engine, ctx, None, &args).await;
+        let mut job = match prepare_job(engine, &args, shared_context, lead_context.as_deref()) {
             Ok(job) => job,
             Err(message) => return Ok(tool_err(NAME, message, MAX_BYTES)),
         };
@@ -1135,6 +1188,75 @@ mod phase5i_tests {
                 "delegate · Count the callers of foo".to_string(),
             ]
         );
+    }
+
+    /// An agent with `full_context` gets the lead's conversation ahead of
+    /// its task; other agents get only the task.
+    #[tokio::test]
+    async fn a_full_context_agent_gets_the_leads_conversation() {
+        use modron_core::SessionStore as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockProvider::new().then_text("report").then_text("report"));
+        let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), mock.clone());
+        let store = Arc::new(InMemoryStore::default());
+        let session = store.create_session("lead").await.unwrap().id;
+        store
+            .append(
+                session,
+                &modron_core::SessionEvent::Task {
+                    text: "Make the flaky parser test pass".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let mut config = modron_core::EngineConfig::default();
+        config.personas.insert(
+            "partner".into(),
+            modron_core::PersonaSpec {
+                full_context: Some(true),
+                ..Default::default()
+            },
+        );
+        config
+            .personas
+            .insert("helper".into(), modron_core::PersonaSpec::default());
+        let engine = Arc::new(modron_core::Engine {
+            selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+            providers,
+            tools: Arc::new(modron_core::ToolRegistry::new()),
+            store,
+            config,
+        });
+        let mut ctx = ctx_with(&engine, dir.path());
+        ctx.session_id = Some(session);
+        for agent in ["partner", "helper"] {
+            let out = DelegateTool
+                .execute(
+                    serde_json::json!({"task": "Fix parser.rs", "agent": agent}),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(!out.is_error, "{}", out.content);
+        }
+        let asked: Vec<String> = mock
+            .requests()
+            .iter()
+            .map(|r| r.messages[0].content.clone())
+            .collect();
+        assert!(
+            asked[0].starts_with("## The lead's conversation so far"),
+            "{}",
+            asked[0]
+        );
+        assert!(asked[0].contains("User: Make the flaky parser test pass"));
+        assert!(
+            asked[0].ends_with("## Your task\nFix parser.rs"),
+            "{}",
+            asked[0]
+        );
+        assert_eq!(asked[1], "Fix parser.rs");
     }
 
     /// A batch runs every item, hands each child the shared context, and

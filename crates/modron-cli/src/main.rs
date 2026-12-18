@@ -1622,6 +1622,7 @@ fn build_agent_with(
                 budget_tokens: p.budget_tokens,
                 spawns: p.spawns.unwrap_or_default(),
                 max_turns: p.max_turns,
+                full_context: p.full_context,
                 ..Default::default()
             },
         );
@@ -2265,6 +2266,8 @@ struct PairPlan {
     partner: (String, String),
     partner_max_turns: u32,
     partner_budget_tokens: u64,
+    /// The partner gets the lead's conversation with each task.
+    full_context: bool,
 }
 
 /// Whether pair mode runs, and with which models. `--no-pair` and
@@ -2294,6 +2297,13 @@ fn resolve_pair(
     };
     if !wanted {
         return None;
+    }
+    if let Some(other) = pcfg
+        .handoff_context
+        .as_deref()
+        .filter(|v| !matches!(*v, "full" | "brief"))
+    {
+        eprintln!("note: [pair] handoff_context `{other}` is not `full` or `brief`; using `full`");
     }
     let reachable = |model: &str| {
         modron_router::lookup(model)
@@ -2328,6 +2338,7 @@ fn resolve_pair(
             partner_budget_tokens: pcfg
                 .partner_budget_tokens
                 .unwrap_or(pair::DEFAULT_PARTNER_BUDGET_TOKENS),
+            full_context: pcfg.handoff_context.as_deref() != Some("brief"),
         }),
         _ => {
             if asked {
@@ -2361,6 +2372,7 @@ fn partner_agent(pair: &PairPlan) -> modron_core::PersonaSpec {
         provider: Some(pair.partner.1.clone()),
         budget_tokens: Some(pair.partner_budget_tokens),
         max_turns: Some(pair.partner_max_turns),
+        full_context: Some(pair.full_context),
         instructions: Some(PARTNER_INSTRUCTIONS.to_string()),
         source: Some("pair mode".to_string()),
         ..Default::default()

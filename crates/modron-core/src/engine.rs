@@ -3528,7 +3528,10 @@ fn events_to_messages<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
 /// step used ([`compact::split_older_tail`]), so items the orphan fold moved
 /// into the summary are not replayed — followed by every event after the
 /// compaction. Sessions without compaction replay exactly as before.
-fn reconstruct_transcript(events: &[SessionEvent], tail_messages: usize) -> Vec<Message> {
+pub(crate) fn reconstruct_transcript(
+    events: &[SessionEvent],
+    tail_messages: usize,
+) -> Vec<Message> {
     let last_compaction = events
         .iter()
         .enumerate()
