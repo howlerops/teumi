@@ -216,6 +216,39 @@ Setting either one turns that fallback chain off. The unset tier still uses its
 derived model. Without any authenticated provider, the built-in pair
 `claude-haiku-5-5` and `claude-sonnet-5-5` is used.
 
+## [pair]
+
+Pair mode: a strong lead model does the task and hands broad or long work
+(searches across the codebase, test-and-fix loops, batches of mechanical edits)
+to a cheaper partner model through `delegate` and the built-in `partner` agent.
+It replaces per-turn routing: every lead turn runs on the lead model.
+
+Pair mode is on by default when all of these hold:
+
+- `[router]`, `[judge]` and `[kev]` are not set, and the agent you run does not force a model;
+- the lead is a strong-tier model your keys or sign-ins reach;
+- a partner is available: a cheap-tier model you are signed in to, not a local
+  (Ollama) model, with a window of at least 100k tokens, and at most a third of
+  the lead's input price when the lead has a price. Preferred partners, in
+  order: `deepseek-flash`, `claude-haiku-5-5`, `gemini-3.8-flash`,
+  `gpt-6.1-terra`, `glm-5.3-flash`, `gemini-3.5-flash-lite`,
+  `mistral-small-latest`; then the cheapest other model that fits.
+
+Otherwise modron routes each turn as before. Startup prints the pair it picked.
+Turn it off for one run with `--no-pair`, or for good with `enabled = false`.
+`--pair` turns it on even when `[router]` is set.
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `enabled` | bool | unset (automatic) | `true` always tries pair mode, `false` never does. |
+| `lead` | string (model id) | the run's model if you chose one (`--model`, `default_model`, `--provider`), else the strongest model you are signed in to | Lead model. |
+| `partner` | string (model id) | picked as above | Partner model. Must be a model your providers reach. |
+| `partner_max_turns` | integer | 80 | Model turns the partner may take per hand-off (at most 200). |
+| `partner_budget_tokens` | integer | 200000 | Token budget per hand-off (at most 200000). |
+
+An agent named `partner` in your agent files or `[agents.partner]` replaces the
+built-in one.
+
 ## [judge]
 
 An optional LLM routing judge. It classifies task complexity before routing.
