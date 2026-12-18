@@ -79,10 +79,9 @@ fn read_key_arg(key: Option<String>) -> anyhow::Result<String> {
     match key {
         Some(k) if k != "-" => Ok(k),
         _ => {
-            use std::io::BufRead as _;
-            let mut line = String::new();
-            std::io::stdin().lock().read_line(&mut line)?;
-            let key = line.trim().to_string();
+            // On a terminal the key is typed with echo off; piped stdin
+            // stays a plain line read.
+            let key = crate::secret::read_secret("  key (input hidden): ")?;
             if key.is_empty() {
                 anyhow::bail!("no key provided — pass it on stdin or as the argument");
             }
@@ -138,15 +137,12 @@ async fn add_provider_wizard() -> anyhow::Result<()> {
 
     writeln!(stdout)?;
     writeln!(stdout, "  get a key at: {}", opt.key_url)?;
-    write!(stdout, "  paste {} : ", opt.env_var)?;
-    stdout.flush()?;
-    let mut key_line = String::new();
-    std::io::stdin().read_line(&mut key_line)?;
-    let key = key_line.trim();
+    // Hidden on a terminal (the prompt goes to stderr with the echo off).
+    let key = crate::secret::read_secret(&format!("  paste {} (input hidden): ", opt.env_var))?;
     if key.is_empty() {
         anyhow::bail!("no key provided");
     }
-    set_key(opt.provider_id, key)
+    set_key(opt.provider_id, &key)
 }
 
 /// Web search keys for the `web_search` tool, accepted by `auth set` next to
@@ -171,7 +167,8 @@ fn set_key(provider: &str, key: &str) -> anyhow::Result<()> {
         modron_core::auth::set_key_in_env_file(&path, env_var, key)?;
         std::env::set_var(env_var, key);
         println!(
-            "✓ {name} key saved to {} (0600); web_search uses it when no earlier key is set",
+            "✓ saved {} - {name} key stored in {} (0600); web_search uses it when no earlier key is set",
+            crate::secret::mask(key),
             path.display()
         );
         return Ok(());
@@ -184,7 +181,8 @@ fn set_key(provider: &str, key: &str) -> anyhow::Result<()> {
     // The current process picks it up too (matches onboarding behavior).
     std::env::set_var(opt.env_var, key);
     println!(
-        "✓ {} key saved to {} (0600) — provider `{}` is ready",
+        "✓ saved {} - {} key stored in {} (0600) — provider `{}` is ready",
+        crate::secret::mask(key),
         opt.name,
         path.display(),
         opt.provider_id

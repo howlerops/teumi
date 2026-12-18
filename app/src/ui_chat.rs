@@ -754,15 +754,15 @@ fn suggestions(
     })
 }
 
-/// The approval sheet: the tool and its summary, then the three decisions in
-/// a row (allow once, allow all, deny). The type-ahead guard applies, as to
+/// The approval sheet: the tool and its summary, then the four decisions in
+/// a row (allow once, allow all, allow the tool for the session, deny). The type-ahead guard applies, as to
 /// the keys: a press in the first 300 ms of a prompt decides nothing.
 fn approval_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
     let option = move |i: usize| {
         let actions = actions.clone();
         let variant = match i {
             0 => Variant::Default,
-            1 => Variant::Secondary,
+            1 | 2 => Variant::Secondary,
             _ => Variant::Destructive,
         };
         ui::button_text(
@@ -794,10 +794,20 @@ fn approval_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
                 model.with(|m| {
                     m.approval.as_ref().map(|a| a.args_summary.clone()).unwrap_or_default()
                 })
+            }))
+            .child(ui::card_description(move || {
+                model.with(|m| m.approval.as_ref().map(|a| a.hint.clone()).unwrap_or_default())
             })),
     )
     .child(ui::card_footer(
-        view().flex_row().gap(px(8.0)).w_full().child(option(0)).child(option(1)).child(option(2)),
+        view()
+            .flex_row()
+            .gap(px(8.0))
+            .w_full()
+            .child(option(0))
+            .child(option(1))
+            .child(option(2))
+            .child(option(3)),
     ))
 }
 

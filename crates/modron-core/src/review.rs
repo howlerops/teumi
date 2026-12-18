@@ -352,6 +352,132 @@ fn claims(tokens: &[String], phrases: &[Phrase]) -> bool {
     })
 }
 
+/// The shell segments of a command line, each as its words with leading
+/// environment assignments and wrappers (`time`, `sudo`, `env`) removed.
+/// Segments split on `&&`, `||`, `;`, `|` and newlines; quoting is not
+/// parsed, which is fine for the leading words this module inspects.
+fn command_segments(command: &str) -> Vec<Vec<&str>> {
+    command
+        .split(['\n', ';', '|', '&'])
+        .map(|segment| {
+            let mut words = segment.split_whitespace().peekable();
+            while let Some(word) = words.peek() {
+                let is_assignment = word.contains('=')
+                    && !word.starts_with('-')
+                    && word.split('=').next().is_some_and(|k| {
+                        !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    });
+                if is_assignment || matches!(*word, "time" | "sudo" | "env" | "exec") {
+                    words.next();
+                } else {
+                    break;
+                }
+            }
+            words.collect::<Vec<_>>()
+        })
+        .filter(|words| !words.is_empty())
+        .collect()
+}
+
+/// The program name of a word: `./node_modules/.bin/jest` -> `jest`.
+fn program(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+/// Whether one segment runs a test suite.
+fn segment_runs_tests(words: &[&str]) -> bool {
+    let Some(first) = words.first().map(|w| program(w)) else {
+        return false;
+    };
+    let rest = &words[1..];
+    let has = |name: &str| rest.contains(&name);
+    let second = rest.first().copied().unwrap_or("");
+    match first {
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            matches!(second, "test" | "t" | "tst")
+                || (matches!(second, "run" | "run-script" | "exec")
+                    && rest.get(1).is_some_and(|s| s.starts_with("test")))
+        }
+        "npx" | "bunx" | "pnpx" => {
+            matches!(second, "jest" | "vitest" | "mocha" | "ava" | "playwright")
+        }
+        "cargo" => {
+            matches!(second, "test" | "t" | "nextest" | "miri")
+                || (second.starts_with('+')
+                    && rest
+                        .get(1)
+                        .is_some_and(|s| matches!(*s, "test" | "nextest")))
+        }
+        "pytest" | "py.test" | "tox" | "nox" | "jest" | "vitest" | "mocha" | "ctest" | "rspec"
+        | "phpunit" => true,
+        "python" | "python3" => has("-m") && (has("pytest") || has("unittest") || has("nose2")),
+        "go" => second == "test",
+        "node" => rest
+            .iter()
+            .any(|w| *w == "--test" || w.starts_with("--test-")),
+        "deno" | "swift" | "dotnet" | "mix" | "zig" | "flutter" | "dart" => second == "test",
+        "make" | "gmake" | "just" | "task" => rest
+            .iter()
+            .any(|w| matches!(*w, "test" | "tests" | "check" | "ci")),
+        "mvn" | "mvnw" | "gradle" | "gradlew" => rest
+            .iter()
+            .any(|w| matches!(*w, "test" | "verify" | "check" | "integration-test")),
+        "bundle" => has("rspec") || (has("rake") && has("test")),
+        "rake" => second == "test" || second == "spec",
+        _ => false,
+    }
+}
+
+/// Whether one segment runs a build, typecheck or lint (a check short of
+/// tests).
+fn segment_runs_build(words: &[&str]) -> bool {
+    let Some(first) = words.first().map(|w| program(w)) else {
+        return false;
+    };
+    let rest = &words[1..];
+    let second = rest.first().copied().unwrap_or("");
+    match first {
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            let script = if matches!(second, "run" | "run-script") {
+                rest.get(1).copied().unwrap_or("")
+            } else {
+                second
+            };
+            matches!(
+                script,
+                "build" | "check" | "lint" | "typecheck" | "type-check" | "tsc"
+            )
+        }
+        "cargo" => matches!(second, "build" | "b" | "check" | "c" | "clippy" | "doc"),
+        "go" => matches!(second, "build" | "vet"),
+        "tsc" | "eslint" | "ruff" | "mypy" | "pyright" | "biome" | "flake8" | "pylint" => true,
+        "npx" => matches!(second, "tsc" | "eslint" | "biome"),
+        "make" | "gmake" => rest.iter().any(|w| matches!(*w, "build" | "lint" | "all")),
+        "node" => rest.iter().any(|w| *w == "--check" || *w == "-c"),
+        _ => false,
+    }
+}
+
+/// Whether a bash command line runs a test suite: npm/pnpm/yarn test, cargo
+/// test / nextest, pytest, go test, `node --test`, make test, jest, vitest
+/// and kin. Matches whole words of each shell segment, so `ls tests` and
+/// `echo "run cargo test"` do not count.
+pub fn is_test_command(command: &str) -> bool {
+    command_segments(command)
+        .iter()
+        .any(|words| segment_runs_tests(words))
+}
+
+/// Whether a bash command line is a verification-like command: a test run
+/// (see [`is_test_command`]) or a build, typecheck or lint. The engine's
+/// finish gate treats a passing one after the last file change as the
+/// model's own evidence.
+pub fn is_verification_command(command: &str) -> bool {
+    command_segments(command)
+        .iter()
+        .any(|words| segment_runs_tests(words) || segment_runs_build(words))
+}
+
 fn ran_command_with(commands: &[String], markers: &[&str]) -> bool {
     commands.iter().any(|command| {
         let lower = command.to_ascii_lowercase();
@@ -386,7 +512,11 @@ pub fn claim_findings(final_answer: &str, ran: &RunFacts) -> Vec<Finding> {
         )];
     }
     let mut out = Vec::new();
-    if claims_tests && !verify_ok && !ran_command_with(&ran.commands, &TEST_COMMAND_MARKERS) {
+    if claims_tests
+        && !verify_ok
+        && !ran_command_with(&ran.commands, &TEST_COMMAND_MARKERS)
+        && !ran.commands.iter().any(|c| is_test_command(c))
+    {
         out.push(finding(
             Severity::P2,
             "claims tests pass, but no test command ran in this run",
@@ -666,6 +796,80 @@ mod tests {
             assert_eq!(f[0].severity, Severity::P2);
             assert_eq!(f[0].path, None);
         }
+    }
+
+    #[test]
+    fn test_command_family_is_recognised() {
+        for command in [
+            "node --test test/duration.test.js",
+            "cd app && node --test",
+            "node --test | grep ok",
+            "npm test",
+            "npm run test:unit",
+            "pnpm test -- --watch=false",
+            "yarn test",
+            "bun test",
+            "cargo test -p modron-core",
+            "cargo +nightly test",
+            "cargo nextest run",
+            "RUST_LOG=debug cargo test",
+            "python -m pytest -x",
+            "python3 -m unittest discover",
+            "pytest tests/",
+            "go test ./...",
+            "make test",
+            "./node_modules/.bin/jest",
+            "npx vitest run",
+            "mvn test",
+            "dotnet test",
+            "time cargo test",
+        ] {
+            assert!(is_test_command(command), "should match: {command}");
+            assert!(is_verification_command(command), "should match: {command}");
+        }
+        for command in [
+            "ls tests",
+            "cat test/duration.test.js",
+            "echo run cargo test",
+            "node src/index.js",
+            "node --version",
+            "npm install",
+            "cargo build",
+            "grep -rn pytest .",
+            "git commit -m 'npm test'",
+            "",
+        ] {
+            assert!(!is_test_command(command), "should not match: {command}");
+        }
+    }
+
+    #[test]
+    fn verification_family_adds_builds_and_lint() {
+        for command in [
+            "cargo build --release",
+            "cargo clippy --all-targets",
+            "cargo check",
+            "npm run build",
+            "npm run check",
+            "pnpm lint",
+            "tsc --noEmit",
+            "go vet ./...",
+            "node --check src/a.js",
+        ] {
+            assert!(is_verification_command(command), "should match: {command}");
+            assert!(!is_test_command(command), "not a test run: {command}");
+        }
+        assert!(!is_verification_command("ls build"));
+        assert!(!is_verification_command("npm install"));
+    }
+
+    #[test]
+    fn node_test_run_silences_the_tests_claim() {
+        let f = claim_findings(
+            "All tests pass.",
+            &facts(&["node --test test/duration.test.js"], None),
+        );
+        assert!(f.is_empty(), "{f:?}");
     }
 
     #[test]

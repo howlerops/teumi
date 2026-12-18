@@ -239,7 +239,7 @@ async fn approver_denial_blocks_with_message() {
     );
     let summary = engine.run_task("touch it").await.unwrap();
     assert!(!dir.path().join("no.txt").exists());
-    // The denial path is the pre-approver block: actionable for the user.
+    // An interactive denial says so (not the non-interactive hint).
     let events = store.load(summary.session_id).await.unwrap();
     let blocked = events
         .iter()
@@ -248,10 +248,7 @@ async fn approver_denial_blocks_with_message() {
             _ => None,
         })
         .unwrap();
-    assert!(
-        blocked.contains("blocked by approval mode"),
-        "got: {blocked}"
-    );
+    assert_eq!(blocked, "denied by the user");
     // The transcript carried the block to the model (Role::Tool message).
     let _ = Role::Tool;
 }

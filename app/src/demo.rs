@@ -87,6 +87,7 @@ fn snap(
             .iter()
             .map(|(decision, label)| DecisionOption { decision: *decision, label: (*label).into() })
             .collect(),
+        deadline_ms: None,
     };
     let agents = demo_agents();
     let subagent_rows = agents.iter().map(|a| a.text.clone()).collect();

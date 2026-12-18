@@ -66,7 +66,8 @@ pub struct Config {
     /// Autocompaction tuning (Phase-2a D2); CLI flags override these.
     #[serde(default)]
     pub compaction: Option<CompactionConfig>,
-    /// Tool behaviour (`[tools]`): output trimming for `bash`.
+    /// Tool behaviour (`[tools]`): output trimming for `bash` and the bash
+    /// interceptor.
     #[serde(default)]
     pub tools: Option<ToolsConfig>,
     /// The project's verify command (Phase-2a D3): when set, the `verify`
@@ -382,6 +383,10 @@ pub struct CompactionConfig {
 /// `[tools]` section.
 #[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
 pub struct ToolsConfig {
+    /// Refuse bash commands that are plainly file IO (`cat file`, `sed -i`,
+    /// heredoc writes) and point the model at `read`/`edit`/`write`.
+    /// Default true; `false` lets them run.
+    pub bash_interceptor: Option<bool>,
     /// Trim the output of common commands (git, cargo, test runners,
     /// installers) before it reaches the model (default on). Set `false` to
     /// send command output as printed. `MODRON_COMPRESS_OUTPUT` overrides it.
@@ -783,6 +788,19 @@ mod tests {
         let empty = dir.path().join("empty.toml");
         std::fs::write(&empty, "default_model = \"m\"\n").unwrap();
         assert!(load_from(&empty, no_env).hooks.is_none());
+    }
+
+    #[test]
+    fn tools_section_switches_the_bash_interceptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[tools]\nbash_interceptor = false\n").unwrap();
+        let tools = load_from(&path, no_env)
+            .tools
+            .expect("tools section parsed");
+        assert_eq!(tools.bash_interceptor, Some(false));
+        std::fs::write(&path, "default_model = \"m\"\n").unwrap();
+        assert!(load_from(&path, no_env).tools.is_none());
     }
 
     #[test]

@@ -1003,7 +1003,7 @@ async function testEscClearsDraft(browser, base) {
   }
 }
 
-// A pending approval shows its three options as buttons; "allow once"
+// A pending approval shows its four options as buttons; "allow once"
 // sends the approve frame with the core's decision name.
 async function testApprovalTap(browser, base) {
   const ws = await startWsServer({ after: [APPROVAL] });
@@ -1011,7 +1011,7 @@ async function testApprovalTap(browser, base) {
     const { page, errors } = await openLive(browser, base, ws);
     await page.waitForFunction(() => document.body.innerText.includes('allow once'), null, { timeout: TIMEOUT });
     const text = await page.evaluate(() => document.body.innerText);
-    for (const label of ['allow all', 'deny']) {
+    for (const label of ['allow all', 'for session', 'type to deny and steer', 'deny']) {
       if (!text.includes(label)) throw new Error(`approval option missing: ${label}`);
     }
     await waitPastPromptGuard(page);

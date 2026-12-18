@@ -55,6 +55,31 @@ pub const NO_PLAN_PENDING: &str = "no plan is pending";
 /// only after every hub lock is released, from the completed run's task.
 pub type RunStarter = Arc<dyn Fn(SessionId, String) + Send + Sync>;
 
+/// How long an unanswered approval waits before it is auto-denied. A client
+/// is attached and a person is deciding, so this is generous; the engine
+/// words the result as a timeout, not a refusal.
+pub const DEFAULT_APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The approval wait for a new session: `MODRON_APPROVAL_TIMEOUT_SECS`
+/// (seconds; `0` = wait forever) or [`DEFAULT_APPROVAL_TIMEOUT`].
+fn default_approval_timeout() -> Option<std::time::Duration> {
+    match std::env::var("MODRON_APPROVAL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        Some(0) => None,
+        Some(secs) => Some(std::time::Duration::from_secs(secs)),
+        None => Some(DEFAULT_APPROVAL_TIMEOUT),
+    }
+}
+
+fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Lock a mutex, recovering from poisoning. The hub's data stays usable
 /// after a panic elsewhere — same convention as `modron_core::testing`.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -323,10 +348,13 @@ pub struct SessionHandle {
     /// adoption pin ([`rearm_adoption`](Self::rearm_adoption)).
     shared_store: Arc<dyn SessionStore>,
     /// Approval wait before an auto-deny (injectable for tests; prod = 30s).
-    approval_timeout: Mutex<std::time::Duration>,
+    approval_timeout: Mutex<Option<std::time::Duration>>,
     /// Sticky approve-rest (the TUI's `a` answer): every later mutating
     /// call in this session auto-approves.
     allow_rest: AtomicBool,
+    /// Tools the user allowed for the rest of the session (the `s`
+    /// answer): later calls of these tools auto-approve, in any run.
+    allow_tools: Mutex<std::collections::HashSet<String>>,
     /// Canonical grouped tool view for Snapshot `live`.
     tracker: Mutex<ActivityTracker>,
     /// In-flight streaming buffers (cleared on the `Done` delta).
@@ -369,6 +397,10 @@ pub struct SessionHandle {
     /// until a run or a `Compact` on this handle computes one. Written
     /// under the seq lock together with its `ContextChanged` frame.
     context: Mutex<Option<ContextGauge>>,
+    /// Changed paths in the working tree after the last run (`git status
+    /// --porcelain` lines); `None` until counted and for a non-git dir.
+    /// Written under the seq lock together with its `WorkspaceChanged`.
+    workspace_dirty: Mutex<Option<u32>>,
     /// The armed scheduled wake (H5a), if any. Written under the seq lock
     /// together with its `WakeChanged` frame (see `arm_wake`).
     wake: Mutex<Option<ArmedWake>>,
@@ -390,6 +422,18 @@ impl SessionHandle {
     /// Locked access to the session's engine.
     pub fn engine_cell(&self) -> MutexGuard<'_, Engine> {
         lock(&self.engine)
+    }
+
+    /// A provider reload (see [`SessionHub::apply_reload`]) for this session.
+    fn adopt_reload(&self, fresh: &Engine) {
+        let adopted = {
+            let mut slot = self.engine_cell();
+            adopt_reload(&mut slot, fresh)
+        };
+        if adopted {
+            *lock(&self.model) = fresh.config.default_model.clone();
+            *lock(&self.provider) = fresh.config.default_provider.clone();
+        }
     }
 
     /// Re-arm the adoption pin so the next engine `create_session` on this
@@ -553,6 +597,7 @@ impl SessionHandle {
                 used: gauge.used,
                 window: gauge.window,
             }),
+            workspace_dirty: *lock(&self.workspace_dirty),
             wake: self.wake_wire(),
         }
     }
@@ -650,15 +695,22 @@ impl SessionHandle {
     /// otherwise register the request, broadcast it to every attached
     /// client, and park the engine task on a sync channel until a client
     /// answers (or an interrupt drains the pending map with denials, or
-    /// the approval timeout elapses (30s in production) — an
-    /// unanswered request can never wedge the session).
+    /// the approval timeout elapses (10 minutes by default,
+    /// `MODRON_APPROVAL_TIMEOUT_SECS`, 0 = never) — an unanswered request
+    /// cannot wedge the session forever).
     /// Override the approval wait (tests: prove the timeout path without
     /// a 30s sleep).
     pub fn set_approval_timeout(&self, timeout: std::time::Duration) {
-        *lock(&self.approval_timeout) = timeout;
+        *lock(&self.approval_timeout) = Some(timeout);
     }
 
-    fn approval_timeout(&self) -> std::time::Duration {
+    /// Never auto-deny an unanswered approval (the default is
+    /// [`DEFAULT_APPROVAL_TIMEOUT`]).
+    pub fn clear_approval_timeout(&self) {
+        *lock(&self.approval_timeout) = None;
+    }
+
+    fn approval_timeout(&self) -> Option<std::time::Duration> {
         *lock(&self.approval_timeout)
     }
 
@@ -667,10 +719,15 @@ impl SessionHandle {
     /// outlives its parent run is refused, never parked. Top-level asks come
     /// from the run itself, so they skip that check.
     pub fn approve_gate(&self, call: &ToolCall, agent: Option<&str>) -> bool {
-        if agent.is_none() && self.allow_rest.load(Ordering::Relaxed) {
+        if agent.is_none()
+            && (self.allow_rest.load(Ordering::Relaxed)
+                || lock(&self.allow_tools).contains(&call.name))
+        {
             return true;
         }
         let approval_timeout = self.approval_timeout();
+        let deadline_ms =
+            approval_timeout.map(|t| unix_ms_now().saturating_add(t.as_millis() as u64));
         let request_id = format!("req-{}", Uuid::new_v4());
         let (respond, receive) = std::sync::mpsc::channel::<bool>();
         // The insert + publish pair is atomic against interrupt(): if the
@@ -689,9 +746,10 @@ impl SessionHandle {
             // no approver may outlive its run.
             return false;
         }
-        if self.allow_rest.load(Ordering::Relaxed) {
+        if self.allow_rest.load(Ordering::Relaxed) || lock(&self.allow_tools).contains(&call.name) {
             // Sticky allow-all of this run covers its children too: they
-            // all ask through this one gate.
+            // all ask through this one gate, and so does a tool the user
+            // allowed for the session.
             return true;
         }
         {
@@ -701,6 +759,7 @@ impl SessionHandle {
                 request_id: request_id.clone(),
                 call: call.clone(),
                 agent: agent.map(str::to_string),
+                deadline_ms,
             });
             self.publish_locked(
                 &mut seq,
@@ -708,6 +767,7 @@ impl SessionHandle {
                     request_id: request_id.clone(),
                     call: call.clone(),
                     agent: agent.map(str::to_string),
+                    deadline_ms,
                 },
             );
             self.publish_locked(
@@ -727,12 +787,23 @@ impl SessionHandle {
         // until the next abort (cycle-2 audit M2). An explicit resolve()
         // publishes its own echo - only the timeout path publishes here.
         use std::sync::mpsc::RecvTimeoutError;
-        let (allowed, timed_out) =
-            match tokio::task::block_in_place(|| receive.recv_timeout(approval_timeout)) {
+        let (allowed, timed_out) = tokio::task::block_in_place(|| match approval_timeout {
+            Some(limit) => match receive.recv_timeout(limit) {
                 Ok(allowed) => (allowed, false),
                 Err(RecvTimeoutError::Timeout) => (false, true),
                 Err(RecvTimeoutError::Disconnected) => (false, false),
-            };
+            },
+            None => (receive.recv().unwrap_or(false), false),
+        });
+        if !allowed {
+            // The engine words the tool result from this (it runs on this
+            // same thread): a timeout is not a denial by the user.
+            modron_core::note_approval_denial(if timed_out {
+                modron_core::ApprovalDenial::TimedOut
+            } else {
+                modron_core::ApprovalDenial::Denied
+            });
+        }
         {
             let mut seq = lock(&self.seq);
             let was_resolved = lock(&self.pending).remove(&request_id).is_none();
@@ -760,6 +831,15 @@ impl SessionHandle {
             .ok_or_else(|| format!("unknown or already-resolved request id {request_id}"))?;
         if decision == Decision::AllowAll {
             self.allow_rest.store(true, Ordering::Relaxed);
+        }
+        if decision == Decision::AllowTool {
+            if let Some(tool) = lock(&self.live_approval)
+                .iter()
+                .find(|p| p.request_id == request_id)
+                .map(|p| p.call.name.clone())
+            {
+                lock(&self.allow_tools).insert(tool);
+            }
         }
         lock(&self.live_approval).retain(|p| p.request_id != request_id);
         let _ = respond.send(decision != Decision::Deny);
@@ -1070,6 +1150,30 @@ impl SessionHandle {
         }
     }
 
+    /// Count the changed paths in the session's working directory and
+    /// publish `WorkspaceChanged` when the count moved. A directory that is
+    /// not a git repository (or no git) publishes nothing. Detached: a slow
+    /// `git status` never holds a run's end or an interrupt.
+    pub fn refresh_workspace_detached(self: &Arc<Self>) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let handle = Arc::clone(self);
+            runtime.spawn(async move { handle.refresh_workspace().await });
+        }
+    }
+
+    async fn refresh_workspace(&self) {
+        let dir = self.working_dir();
+        let counted = tokio::task::spawn_blocking(move || changed_paths(&dir)).await;
+        let Ok(Some(dirty)) = counted else {
+            return;
+        };
+        let mut seq = lock(&self.seq);
+        let moved = lock(&self.workspace_dirty).replace(dirty) != Some(dirty);
+        if moved {
+            self.publish_locked(&mut seq, Payload::WorkspaceChanged { dirty });
+        }
+    }
+
     /// [`Self::refresh_context`] without awaiting it, for paths that cannot
     /// await: interrupt aborts the run task, so the run's own refresh never
     /// runs. Does nothing outside a tokio runtime.
@@ -1078,6 +1182,7 @@ impl SessionHandle {
             let handle = Arc::clone(self);
             runtime.spawn(async move { handle.refresh_context().await });
         }
+        self.refresh_workspace_detached();
     }
 
     /// Whether a proposed plan awaits a decision (H2b).
@@ -1464,6 +1569,24 @@ pub(crate) fn parse_rule_set(rules: &[RuleWire]) -> Result<RuleSet, String> {
     Ok(RuleSet::new(parsed))
 }
 
+/// Register the rebuilt providers on `engine`. An engine that had none also
+/// takes the rebuilt selector, default model and provider, and tier
+/// fallbacks (returns true then): its own were derived from nothing.
+fn adopt_reload(engine: &mut Engine, fresh: &Engine) -> bool {
+    let was_empty = engine.providers.is_empty();
+    for (id, provider) in &fresh.providers {
+        engine.providers.insert(id.clone(), Arc::clone(provider));
+    }
+    engine.config.provider_lookup = fresh.config.provider_lookup.clone();
+    if was_empty {
+        engine.selector = Arc::clone(&fresh.selector);
+        engine.config.default_model = fresh.config.default_model.clone();
+        engine.config.default_provider = fresh.config.default_provider.clone();
+        engine.config.tier_fallbacks = fresh.config.tier_fallbacks.clone();
+    }
+    was_empty
+}
+
 /// Cheap-cloneable map of live sessions plus the engine template every
 /// per-session engine clones from.
 ///
@@ -1479,6 +1602,22 @@ struct HubInner {
     sessions: Mutex<HashMap<SessionId, Arc<SessionHandle>>>,
     template: Mutex<Option<Engine>>,
     run_starter: OnceLock<RunStarter>,
+    /// Set while the server has no usable provider (first-run setup).
+    provider_setup: Mutex<Option<modron_protocol::ProviderSetupWire>>,
+    /// Rebuilds the engine from the saved credentials (set by `modron serve`).
+    reloader: OnceLock<ProviderReloader>,
+}
+
+/// Rebuilds an engine from the credentials saved now (the key file, the
+/// process environment, saved sign-ins). `modron serve` installs one so a key
+/// saved in the first-run setup is picked up without a restart.
+#[derive(Clone)]
+pub struct ProviderReloader(pub Arc<dyn Fn() -> anyhow::Result<Engine> + Send + Sync>);
+
+impl std::fmt::Debug for ProviderReloader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProviderReloader")
+    }
 }
 
 impl Clone for SessionHub {
@@ -1498,8 +1637,61 @@ impl SessionHub {
                 sessions: Mutex::new(HashMap::new()),
                 template: Mutex::new(None),
                 run_starter: OnceLock::new(),
+                provider_setup: Mutex::new(None),
+                reloader: OnceLock::new(),
             }),
         }
+    }
+
+    /// Mark the server as having no usable provider (or clear the mark).
+    pub fn set_provider_setup(&self, setup: Option<modron_protocol::ProviderSetupWire>) {
+        *lock(&self.inner.provider_setup) = setup;
+    }
+
+    /// The no-provider state, `None` once a provider is usable.
+    pub fn provider_setup(&self) -> Option<modron_protocol::ProviderSetupWire> {
+        lock(&self.inner.provider_setup).clone()
+    }
+
+    /// Install the credential reloader (first one wins).
+    pub fn set_provider_reloader(&self, reloader: ProviderReloader) {
+        let _ = self.inner.reloader.set(reloader);
+    }
+
+    /// Rebuild the providers from the credentials saved now and register them
+    /// with the template and every live session. Returns whether a provider
+    /// is usable afterwards (the no-provider mark is cleared then). With no
+    /// reloader installed this is a no-op returning `false`.
+    pub fn reload_providers(&self) -> anyhow::Result<bool> {
+        let Some(reloader) = self.inner.reloader.get() else {
+            return Ok(false);
+        };
+        let fresh = (reloader.0)()?;
+        Ok(self.apply_reload(&fresh))
+    }
+
+    /// Fold a rebuilt engine in (see [`SessionHub::reload_providers`]).
+    /// Providers are added to the template and to each session; only an
+    /// engine that had NO provider also adopts the rebuilt selector, default
+    /// model and fallbacks. An engine that already worked keeps its own.
+    pub fn apply_reload(&self, fresh: &Engine) -> bool {
+        if fresh.providers.is_empty() {
+            return false;
+        }
+        // Clone first: the scrutinee's guard would otherwise live through
+        // `set_engine`, which locks the same mutex.
+        let template = lock(&self.inner.template).clone();
+        if let Some(mut template) = template {
+            adopt_reload(&mut template, fresh);
+            self.set_engine(template);
+        }
+        let handles: Vec<Arc<SessionHandle>> =
+            lock(&self.inner.sessions).values().cloned().collect();
+        for handle in handles {
+            handle.adopt_reload(fresh);
+        }
+        self.set_provider_setup(None);
+        true
     }
 
     /// Install the template engine. Its store must already be the hub's
@@ -1664,8 +1856,9 @@ impl SessionHub {
             busy: AtomicBool::new(false),
             deleting: AtomicBool::new(false),
             shared_store,
-            approval_timeout: Mutex::new(std::time::Duration::from_secs(30)),
+            approval_timeout: Mutex::new(default_approval_timeout()),
             allow_rest: AtomicBool::new(false),
+            allow_tools: Mutex::new(std::collections::HashSet::new()),
             tracker: Mutex::new(ActivityTracker::new()),
             text: Mutex::new(String::new()),
             reasoning: Mutex::new(String::new()),
@@ -1682,6 +1875,7 @@ impl SessionHub {
             plan: Mutex::new(Vec::new()),
             plan_pending: AtomicBool::new(false),
             context: Mutex::new(None),
+            workspace_dirty: Mutex::new(None),
             wake: Mutex::new(None),
         });
         sessions.insert(id, Arc::clone(&handle));
@@ -1749,6 +1943,7 @@ impl SessionHub {
             // (success or failure) before the terminal frame. An abort never
             // reaches this point; interrupt refreshes on its own path.
             owner.refresh_context().await;
+            owner.refresh_workspace_detached();
             // The done Notify names the session: the title is read here,
             // with no hub lock held, and only for a successful turn.
             let title = if matches!(end, RunEnd::Turn(Ok(_))) {
@@ -1892,6 +2087,28 @@ impl SessionHub {
     }
 }
 
+/// The number of changed paths in `dir`'s git working tree (the lines of
+/// `git status --porcelain`), or `None` when `dir` is not a repository or
+/// git cannot run.
+fn changed_paths(dir: &std::path::Path) -> Option<u32> {
+    let output = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let lines = output
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .count();
+    Some(u32::try_from(lines).unwrap_or(u32::MAX))
+}
+
 /// The terminal `TurnDone` summary of a user-issued shell run: no answer,
 /// no turns, one tool call when the command ran.
 fn shell_summary(id: SessionId, outcome: &UserShellOutcome) -> WireRunSummary {
@@ -1997,6 +2214,26 @@ mod tests {
     use modron_core::testing::{InMemoryStore, StaticSelector};
     use modron_core::{EngineConfig, ToolRegistry};
     use std::time::Duration;
+
+    #[test]
+    fn changed_paths_counts_porcelain_lines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !git(&["init", "-q"]) {
+            return; // no git on this machine: nothing to count
+        }
+        assert_eq!(changed_paths(dir.path()), Some(0));
+        std::fs::write(dir.path().join("a.txt"), "a").expect("write");
+        std::fs::write(dir.path().join("b.txt"), "b").expect("write");
+        assert_eq!(changed_paths(dir.path()), Some(2));
+    }
 
     fn test_hub() -> SessionHub {
         let hub = SessionHub::empty();
@@ -2619,6 +2856,93 @@ mod tests {
             })
             .unwrap();
         assert_eq!(handle.engine_cell().config.phase, Phase::Plan);
+    }
+
+    /// A rebuilt engine that has one usable provider and its own defaults.
+    fn rebuilt_engine() -> Engine {
+        let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
+        providers.insert(
+            "anthropic".into(),
+            Arc::new(modron_core::testing::rich_demo_provider()),
+        );
+        Engine {
+            selector: Arc::new(StaticSelector::new("claude-opus-5-5", "anthropic")),
+            providers,
+            tools: Arc::new(ToolRegistry::new()),
+            store: Arc::new(InMemoryStore::new()),
+            config: EngineConfig {
+                default_model: "claude-opus-5-5".into(),
+                default_provider: "anthropic".into(),
+                ..EngineConfig::default()
+            },
+        }
+    }
+
+    fn setup_mark() -> modron_protocol::ProviderSetupWire {
+        modron_protocol::ProviderSetupWire {
+            provider: "anthropic".into(),
+            reason: "anthropic: no API key - add one below".into(),
+        }
+    }
+
+    /// The server with no provider: the mark is set, a reload that finds no
+    /// provider keeps it, and one that finds a provider clears it and gives
+    /// the template and a live session the providers and the rebuilt
+    /// defaults (the session had none, so it takes them).
+    #[test]
+    fn a_reload_registers_providers_and_clears_the_no_provider_state() {
+        let hub = test_hub();
+        hub.set_provider_setup(Some(setup_mark()));
+        let id = SessionId::new_v4();
+        let handle = hub.ensure_session(id, None);
+        assert!(lock(&hub.inner.template)
+            .as_ref()
+            .unwrap()
+            .providers
+            .is_empty());
+
+        // A reloader that still finds nothing leaves the state alone.
+        assert!(!hub.apply_reload(&test_hub_engine()));
+        assert!(hub.provider_setup().is_some());
+
+        hub.set_provider_reloader(ProviderReloader(Arc::new(|| Ok(rebuilt_engine()))));
+        assert!(hub.reload_providers().unwrap());
+        assert_eq!(hub.provider_setup(), None, "usable now: the mark is gone");
+        let template = lock(&hub.inner.template).clone().unwrap();
+        assert!(template.providers.contains_key("anthropic"));
+        assert_eq!(template.config.default_provider, "anthropic");
+        let session = handle.engine_cell();
+        assert!(session.providers.contains_key("anthropic"));
+        assert_eq!(session.config.default_model, "claude-opus-5-5");
+        let choice = session.selector.select(&any_select_request());
+        assert_eq!(choice.provider, "anthropic");
+        drop(session);
+        assert_eq!(handle.live_state().provider, "anthropic");
+    }
+
+    /// An engine that already had a provider keeps its own selector and
+    /// defaults on a reload; it only gains the new providers.
+    #[test]
+    fn a_reload_keeps_the_defaults_of_an_engine_that_already_worked() {
+        let hub = test_hub();
+        {
+            let mut template = lock(&hub.inner.template).clone().unwrap();
+            template.providers.insert(
+                "mock".into(),
+                Arc::new(modron_core::testing::rich_demo_provider()),
+            );
+            hub.set_engine(template);
+        }
+        let handle = hub.ensure_session(SessionId::new_v4(), None);
+        assert!(hub.apply_reload(&rebuilt_engine()));
+        let session = handle.engine_cell();
+        assert!(session.providers.contains_key("mock"));
+        assert!(session.providers.contains_key("anthropic"));
+        assert_eq!(session.config.default_provider, "mock", "own default kept");
+    }
+
+    fn test_hub_engine() -> Engine {
+        lock(&test_hub().inner.template).clone().unwrap()
     }
 
     fn any_select_request() -> modron_core::SelectRequest {

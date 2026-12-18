@@ -63,6 +63,9 @@ pub enum UiAction {
     Dequeue(usize),
     /// Index into the pending approval's `options` (protocol order).
     Decide(usize),
+    /// "Type to deny and steer": deny the pending approval and send the
+    /// composer text to the model as a steer.
+    DenySteer(String),
     /// Answer the proposed plan; `note` is the revise text (None when empty).
     DecidePlan {
         approve: bool,
@@ -328,7 +331,7 @@ impl UiAction {
 
 /// Key hints for the approval options, in protocol order. Keys are TUI
 /// presentation (AGENTS.md divergence table); the labels are the core's.
-const DECISION_KEYS: [&str; 3] = ["y", "a", "n"];
+const DECISION_KEYS: [&str; 4] = ["y", "a", "s", "n"];
 
 /// Key hints for the plan options, in protocol order (approve, revise).
 const PLAN_KEYS: [&str; 2] = ["y", "r"];
@@ -751,7 +754,11 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
     // Type-ahead guard (old TUI lib.rs:962-973): a decision key that arrives
     // while the prompt is fresh was typed before it was read. It is consumed,
     // not passed to the composer, and the prompt stays.
-    if facts.guarded && facts.screen == Screen::Chat && !chord && is_decision_key(key, &facts) {
+    if facts.guarded
+        && facts.screen == Screen::Chat
+        && !chord
+        && is_decision_key(key, &facts, draft)
+    {
         return Routed::Ignored;
     }
     match key {
@@ -833,6 +840,11 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
     let Key::Char(c) = key else { return composer };
     let name = c.to_string();
     if let Some(count) = facts.approval_options {
+        // Text already in the composer is a steer being typed: its letters
+        // are the composer's, not decisions (Enter then denies and steers).
+        if !draft.is_empty() {
+            return composer;
+        }
         return match DECISION_KEYS.iter().position(|k| *k == name) {
             Some(index) if index < count => Routed::Action(UiAction::Decide(index)),
             _ => composer,
@@ -851,12 +863,14 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
 
 /// Whether a key decides the pending approval (y, a, n, Esc = deny) or the
 /// pending plan (y, r). Only the keys the router would act on.
-fn is_decision_key(key: Key, facts: &KeyFacts) -> bool {
+fn is_decision_key(key: Key, facts: &KeyFacts, draft: &str) -> bool {
     match key {
         Key::Escape => facts.approval_options.is_some(),
         Key::Char(c) => {
             let name = c.to_string();
-            (facts.approval_options.is_some() && DECISION_KEYS.contains(&name.as_str()))
+            (facts.approval_options.is_some()
+                && draft.is_empty()
+                && DECISION_KEYS.contains(&name.as_str()))
                 || (facts.plan_pending && PLAN_KEYS.contains(&name.as_str()))
         }
         _ => false,
@@ -1201,6 +1215,10 @@ pub enum Style {
     /// model narrating its work): dim and italic, so the final answer
     /// stands out.
     Narration,
+    /// A removed line of a committed file change (terminal tool block).
+    Removed,
+    /// An added line of a committed file change (terminal tool block).
+    Added,
     /// The web's welcome for a blank session: one row (the model's name),
     /// drawn as the empty state. The terminal keeps its banner lines.
     Welcome,
@@ -1236,6 +1254,10 @@ pub struct Approval {
     /// The change itself as diff rows (`- ` / `+ `), for file-changing
     /// tools; empty otherwise. The terminal shows up to [`PREVIEW_SLOTS`].
     pub preview: Vec<String>,
+    /// The line under the options: `type to deny and steer`, then
+    /// `auto-denies in 42s` in the last minute before the server's approval
+    /// deadline (`modron_mobile_core::view::approval_deadline_note`).
+    pub hint: String,
 }
 
 /// The proposed plan as the screen shows it: its checkbox lines and the
@@ -1358,6 +1380,7 @@ impl Model {
                     &p.arguments,
                     PREVIEW_SLOTS,
                 ),
+                hint: approval_hint(p.deadline_ms, unix_ms_now()),
             }),
             queued: s.queued.clone(),
             pending_steers: s.pending_steers.clone(),
@@ -1513,6 +1536,37 @@ pub const ASSISTANT_MARK: &str = "\u{25cf} ";
 /// apart. `lines` is `transcript_lines(history)`; the web draws its own
 /// cards and prose instead.
 pub fn terminal_turns(lines: Vec<Line>, history: &[RenderedRow]) -> Vec<Line> {
+    terminal_turns_at(lines, history, term_cols())
+}
+
+/// The terminal's width in columns, as the host last reported it (0 until it
+/// has): assistant text wraps to it, hanging under its mark.
+static TERM_COLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Records the terminal width; true when it changed (the host then
+/// republishes so the transcript wraps again).
+pub fn set_term_cols(cols: usize) -> bool {
+    TERM_COLS.swap(cols, Ordering::SeqCst) != cols
+}
+
+fn term_cols() -> usize {
+    TERM_COLS.load(Ordering::SeqCst)
+}
+
+/// Columns the transcript leaves to the text after the two-column lead
+/// (the `●` mark or its indent) and a one-column margin; `usize::MAX`
+/// while the width is unknown.
+fn text_width(cols: usize) -> usize {
+    if cols == 0 {
+        usize::MAX
+    } else {
+        cols.saturating_sub(ASSISTANT_MARK.chars().count() + 1).max(8)
+    }
+}
+
+/// [`terminal_turns`] for a terminal `cols` wide (0: unknown, no wrapping).
+pub fn terminal_turns_at(lines: Vec<Line>, history: &[RenderedRow], cols: usize) -> Vec<Line> {
+    let width = text_width(cols);
     let mut out = Vec::with_capacity(lines.len() + history.len());
     let mut source = lines.into_iter();
     let newest_tools =
@@ -1535,10 +1589,14 @@ pub fn terminal_turns(lines: Vec<Line>, history: &[RenderedRow]) -> Vec<Line> {
         let narration = assistant && tools_follow(&history[at + 1..]);
         for (index, line) in source.by_ref().take(row.lines.len()).enumerate() {
             if narration {
-                let lead = if index == 0 { ASSISTANT_MARK } else { "  " };
-                out.push(Line::new(Style::Narration, format!("{lead}{}", line.text)));
+                let plain = [crate::md::Span::new(crate::md::SpanKind::Plain, line.text.as_str())];
+                for (n, part) in crate::md::wrap_spans(&plain, width).into_iter().enumerate() {
+                    let lead = if index == 0 && n == 0 { ASSISTANT_MARK } else { "  " };
+                    let text: String = part.iter().map(|s| s.text.as_str()).collect();
+                    out.push(Line::new(Style::Narration, format!("{lead}{text}")));
+                }
             } else if assistant {
-                out.extend(markdown_lines(&line.text, index == 0));
+                out.extend(markdown_lines_width(&line.text, index == 0, width));
             } else if task {
                 out.push(Line::new(Style::Prompt, line.text));
             } else {
@@ -1580,6 +1638,15 @@ pub fn tool_blocks(summary: &[Line], events: &[modron_view::ToolEvent], newest: 
     for index in shown {
         let event = &events[index];
         out.push(Line::new(Style::Tool, modron_view::tool_block_title(event)));
+        // What an edit or write changed: a folded diff under its title.
+        for row in &event.changes {
+            let style = match row.get(..2) {
+                Some("- ") => Style::Removed,
+                Some("+ ") => Style::Added,
+                _ => Style::Dim,
+            };
+            out.push(Line::new(style, format!("    {row}")));
+        }
         let preview = (event.name == "bash" || failed(event))
             && (events.len() <= TOOL_BLOCKS_MAX || failed(event) || index == last);
         let total = event.output_lines as usize;
@@ -1594,10 +1661,10 @@ pub fn tool_blocks(summary: &[Line], events: &[modron_view::ToolEvent], newest: 
                 let key = if newest { " \u{b7} ctrl+t to open" } else { "" };
                 out.push(Line::new(Style::Dim, format!("    \u{2026} {hidden} more lines{key}")));
             }
-        } else if !preview && total == 1 {
+        } else if !preview && total == 1 && event.changes.is_empty() {
             let only = event.output.first().map(String::as_str).unwrap_or_default();
             out.push(Line::new(Style::Dim, format!("  \u{23bf} {only}")));
-        } else if !preview && total > 1 {
+        } else if !preview && total > 1 && event.changes.is_empty() {
             out.push(Line::new(Style::Dim, format!("  \u{23bf} {total} lines")));
         }
     }
@@ -1623,8 +1690,14 @@ fn tools_follow(rest: &[RenderedRow]) -> bool {
 /// opens with [`ASSISTANT_MARK`] when `marked`; every other line is indented
 /// under it.
 pub fn markdown_lines(text: &str, marked: bool) -> Vec<Line> {
+    markdown_lines_width(text, marked, usize::MAX)
+}
+
+/// [`markdown_lines`] with the text wrapped to `width` columns after the
+/// two-column lead (list items and quotes hang under their text).
+pub fn markdown_lines_width(text: &str, marked: bool, width: usize) -> Vec<Line> {
     use crate::md::{LineKind, Span, SpanKind};
-    let rendered = crate::md::render(text);
+    let rendered = crate::md::render_width(text, width);
     let rendered = if rendered.is_empty() {
         vec![crate::md::MdLine { kind: LineKind::Body, spans: Vec::new() }]
     } else {
@@ -1903,6 +1976,16 @@ impl Host {
     /// [`Host::tick`] on the app clock (the terminal loop and the web frame).
     pub fn tick_now(&mut self) -> bool {
         self.tick(Instant::now())
+    }
+
+    /// The terminal is `cols` wide: the transcript wraps to it. Republishes
+    /// when the width changed; true when it did.
+    pub fn resized(&mut self, cols: usize) -> bool {
+        let changed = set_term_cols(cols);
+        if changed {
+            self.republish();
+        }
+        changed
     }
 
     fn republish(&mut self) {
@@ -2502,6 +2585,8 @@ pub(crate) fn style_token(style: Style) -> &'static str {
         Style::Welcome => "muted-foreground",
         Style::Prompt => "primary",
         Style::Narration => "dim",
+        Style::Removed => "destructive",
+        Style::Added => "success",
     }
 }
 
@@ -2538,7 +2623,13 @@ fn styled_line(model: Signal<Model>, at: Position, style: Style) -> impl IntoEle
         Style::Warning => line.font_weight(FontWeight::BOLD),
         Style::Narration => line.italic(),
         Style::Prompt => line.font_weight(FontWeight::BOLD),
-        Style::Plain | Style::Tool | Style::Dim | Style::Code | Style::Welcome => line,
+        Style::Plain
+        | Style::Tool
+        | Style::Dim
+        | Style::Code
+        | Style::Welcome
+        | Style::Removed
+        | Style::Added => line,
     }
 }
 
@@ -2636,6 +2727,14 @@ fn transcript_row(model: Signal<Model>, at: Position) -> impl IntoElement {
         .child(when(
             move || is_style(model, at, Style::Narration),
             move || styled_line(model, at, Style::Narration),
+        ))
+        .child(when(
+            move || is_style(model, at, Style::Removed),
+            move || styled_line(model, at, Style::Removed),
+        ))
+        .child(when(
+            move || is_style(model, at, Style::Added),
+            move || styled_line(model, at, Style::Added),
         ))
 }
 
@@ -3089,10 +3188,10 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
                     .unwrap_or_default()
             })
         };
-        // Deny is the third option: the destructive token marks it.
+        // Deny is the last option: the destructive token marks it.
         let token = match i {
             0 => style_token(Style::Bold),
-            2 => "destructive",
+            3 => "destructive",
             _ => style_token(Style::Plain),
         };
         let actions = actions.clone();
@@ -3107,11 +3206,18 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
             model.with(|m| m.approval.as_ref().map(|a| a.args_summary.clone()).unwrap_or_default())
         }))
         .child(preview_rows(model))
+        .child(
+            text(move || {
+                model.with(|m| m.approval.as_ref().map(|a| a.hint.clone()).unwrap_or_default())
+            })
+            .text_color(move || token_ink(style_token(Style::Meta))),
+        )
         .child(if WEB_CONTROLS {
-            view().flex_row().child(option(0)).child(option(1)).child(option(2))
+            view().flex_row().child(option(0)).child(option(1)).child(option(2)).child(option(3))
         } else {
             // The terminal has no gap between flex children: a spacer keeps
-            // `y allow once`, `a allow all` and `n deny` apart.
+            // `y allow once`, `a allow all`, `s allow <tool> for session`
+            // and `n deny` apart.
             view()
                 .flex_row()
                 .child(option(0))
@@ -3119,7 +3225,25 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
                 .child(option(1))
                 .child(text(APPROVAL_OPTION_GAP))
                 .child(option(2))
+                .child(text(APPROVAL_OPTION_GAP))
+                .child(option(3))
         })
+}
+
+/// The hint row of an approval: the steer hint, then the time left when the
+/// deadline is near.
+fn approval_hint(deadline_ms: Option<u64>, now_ms: u64) -> String {
+    match modron_mobile_core::view::approval_deadline_note(deadline_ms, now_ms) {
+        Some(note) => format!("{} \u{b7} {note}", modron_mobile_core::view::APPROVAL_STEER_HINT),
+        None => modron_mobile_core::view::APPROVAL_STEER_HINT.to_string(),
+    }
+}
+
+/// Unix milliseconds now (the approval deadline's clock).
+/// Goes through `modron_view::now_epoch_ms`, because `SystemTime::now`
+/// panics on wasm32-unknown-unknown (the web viewer).
+fn unix_ms_now() -> u64 {
+    modron_view::now_epoch_ms().unwrap_or(0)
 }
 
 /// The approval's diff rows, one line each (clipped, never wrapped, so the
@@ -3309,7 +3433,17 @@ pub fn screen(
             if !task.is_empty() {
                 record_sent(&task);
             }
-            let action = submit_action(&task);
+            // A pending approval and plain text: deny the call and steer.
+            // Slash commands and `!` shell lines keep their own meaning.
+            let action = if model.with(|m| m.approval.is_some())
+                && !task.is_empty()
+                && !task.starts_with('/')
+                && parse_shell_input(&task).is_none()
+            {
+                UiAction::DenySteer(task.clone())
+            } else {
+                submit_action(&task)
+            };
             if !action_is_empty(&action) {
                 let _ = actions.send(action);
             }
@@ -3664,6 +3798,55 @@ mod tests {
     use crate::nav::Screen;
 
     #[test]
+    fn a_committed_edit_shows_its_diff_under_the_title() {
+        let event = modron_view::ToolEvent {
+            name: "edit".into(),
+            title: Some("src/cart.js".into()),
+            done: true,
+            output: vec!["edited".into()],
+            output_lines: 1,
+            changes: vec![
+                "- return a;".into(),
+                "+ return b;".into(),
+                "\u{2026} 5 more lines".into(),
+            ],
+            ..modron_view::ToolEvent::default()
+        };
+        let lines = tool_blocks(&[], &[event], true);
+        let shown: Vec<(Style, &str)> = lines.iter().map(|l| (l.style, l.text.as_str())).collect();
+        assert_eq!(shown[1], (Style::Removed, "    - return a;"));
+        assert_eq!(shown[2], (Style::Added, "    + return b;"));
+        assert_eq!(shown[3], (Style::Dim, "    \u{2026} 5 more lines"));
+        assert_eq!(shown.len(), 4, "the one-line result gives way to the diff: {shown:?}");
+    }
+
+    fn assistant_rows(text: &str) -> Vec<RenderedRow> {
+        vec![RenderedRow {
+            entry: TranscriptEntry::Assistant { text: text.into() },
+            lines: vec![text.into()],
+        }]
+    }
+
+    #[test]
+    fn assistant_text_wraps_to_the_terminal_and_hangs_under_the_mark() {
+        let text = "A paragraph that is long enough to wrap around the edge.\n\n\
+                    - a bullet that is long enough to wrap around the edge too\n\
+                    | A | B |\n|---|---|\n| one fairly long cell of text | another long cell of text |";
+        let history = assistant_rows(text);
+        for cols in [40usize, 70, 120] {
+            let lines = terminal_turns_at(transcript_lines(&history), &history, cols);
+            for line in &lines {
+                assert!(line.text.chars().count() < cols, "{cols}: {:?}", line.text);
+            }
+        }
+        let lines = terminal_turns_at(transcript_lines(&history), &history, 30);
+        assert!(lines[0].text.starts_with(ASSISTANT_MARK));
+        assert!(lines[1].text.starts_with("  ") && !lines[1].text.starts_with(ASSISTANT_MARK));
+        let bullet = lines.iter().position(|l| l.text.contains('\u{2022}')).expect("bullet");
+        assert!(lines[bullet + 1].text.starts_with("    "), "{:?}", lines[bullet + 1].text);
+    }
+
+    #[test]
     fn a_large_tool_group_keeps_its_summary_and_shows_failures_and_the_tail() {
         use modron_view::ToolEvent;
         let mut events: Vec<ToolEvent> = (0..12)
@@ -3837,10 +4020,10 @@ mod tests {
             Routed::Action(UiAction::Interrupt)
         );
         // A pending approval is denied first.
-        let pending = KeyFacts { approval_options: Some(3), ..scrolled.clone() };
+        let pending = KeyFacts { approval_options: Some(4), ..scrolled.clone() };
         assert_eq!(
             route_key(Key::Escape, false, false, pending, ""),
-            Routed::Action(UiAction::Decide(2))
+            Routed::Action(UiAction::Decide(3))
         );
         // Open suggestions close first.
         let suggesting = KeyFacts { slash_len: 4, ..scrolled };
@@ -3871,35 +4054,35 @@ mod tests {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         // Inside the window, y / a / n and Esc (deny) are consumed: Ignored,
         // never Composer and never an action.
-        for c in ['y', 'a', 'n'] {
+        for c in ['y', 'a', 's', 'n'] {
             assert_eq!(
-                route_key(Key::Char(c), false, false, guarded(approval(3)), ""),
+                route_key(Key::Char(c), false, false, guarded(approval(4)), ""),
                 Routed::Ignored,
                 "{c}"
             );
         }
-        assert_eq!(route_key(Key::Escape, false, false, guarded(approval(3)), ""), Routed::Ignored);
+        assert_eq!(route_key(Key::Escape, false, false, guarded(approval(4)), ""), Routed::Ignored);
         assert_eq!(route_key(Key::Char('r'), false, false, guarded(plan()), ""), Routed::Ignored);
         assert_eq!(route_key(Key::Char('y'), false, false, guarded(plan()), ""), Routed::Ignored);
         // Keys that are not decisions still reach the composer or their own use.
-        assert_eq!(route_key(Key::Char('x'), false, false, guarded(approval(3)), ""), composer());
-        assert_eq!(route_key(Key::Enter, false, false, guarded(approval(3)), "x"), composer());
-        assert_eq!(route_key(Key::Char('r'), false, false, guarded(approval(3)), ""), composer());
+        assert_eq!(route_key(Key::Char('x'), false, false, guarded(approval(4)), ""), composer());
+        assert_eq!(route_key(Key::Enter, false, false, guarded(approval(4)), "x"), composer());
+        assert_eq!(route_key(Key::Char('r'), false, false, guarded(approval(4)), ""), composer());
         assert_eq!(route_key(Key::Char('n'), false, false, guarded(plan()), ""), composer());
         // A chord is not a decision.
-        assert_eq!(route_key(Key::Char('a'), false, true, guarded(approval(3)), ""), composer());
+        assert_eq!(route_key(Key::Char('a'), false, true, guarded(approval(4)), ""), composer());
     }
 
     #[test]
     fn once_the_window_is_closed_the_same_keys_decide() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
-            route_key(Key::Char('y'), false, false, approval(3), ""),
+            route_key(Key::Char('y'), false, false, approval(4), ""),
             Routed::Action(UiAction::Decide(0))
         );
         assert_eq!(
-            route_key(Key::Escape, false, false, approval(3), ""),
-            Routed::Action(UiAction::Decide(2))
+            route_key(Key::Escape, false, false, approval(4), ""),
+            Routed::Action(UiAction::Decide(3))
         );
         assert_eq!(
             route_key(Key::Char('y'), false, false, plan(), ""),
@@ -3957,11 +4140,11 @@ mod tests {
     #[test]
     fn escape_with_an_approval_denies_it_before_anything_else() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        // Deny is the third decision ("n"), the last option in protocol order.
-        let deny = Routed::Action(UiAction::Decide(2));
-        assert_eq!(route_key(Key::Escape, false, false, approval(3), ""), deny);
+        // Deny is the fourth decision ("n"), the last option in protocol order.
+        let deny = Routed::Action(UiAction::Decide(3));
+        assert_eq!(route_key(Key::Escape, false, false, approval(4), ""), deny);
         assert_eq!(
-            route_key(Key::Escape, false, false, KeyFacts { running: true, ..approval(3) }, ""),
+            route_key(Key::Escape, false, false, KeyFacts { running: true, ..approval(4) }, ""),
             deny
         );
         let two = route_key(Key::Escape, false, false, approval(2), "");
@@ -4012,7 +4195,7 @@ mod tests {
     #[test]
     fn enter_reaches_the_composer_so_shift_enter_can_add_a_line() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(route_key(Key::Enter, false, false, approval(3), "x"), Routed::Composer);
+        assert_eq!(route_key(Key::Enter, false, false, approval(4), "x"), Routed::Composer);
         assert_eq!(route_key(Key::Enter, false, false, NONE, "a\nb"), Routed::Composer);
     }
 
@@ -4081,37 +4264,77 @@ mod tests {
     #[test]
     fn chords_pass_to_the_composer() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(route_key(Key::Char('a'), false, true, approval(3), ""), composer());
+        assert_eq!(route_key(Key::Char('a'), false, true, approval(4), ""), composer());
         assert_eq!(route_key(Key::Escape, false, true, NONE, ""), composer());
+    }
+
+    #[test]
+    fn the_approval_hint_says_how_to_steer_and_when_time_runs_out() {
+        assert_eq!(approval_hint(None, 0), "type to deny and steer");
+        assert_eq!(approval_hint(Some(600_000), 0), "type to deny and steer");
+        assert_eq!(
+            approval_hint(Some(20_000), 0),
+            "type to deny and steer \u{b7} auto-denies in 20s"
+        );
     }
 
     #[test]
     fn approval_keys_decide_their_options_in_order() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
-            route_key(Key::Char('y'), false, false, approval(3), ""),
+            route_key(Key::Char('y'), false, false, approval(4), ""),
             Routed::Action(UiAction::Decide(0))
         );
         assert_eq!(
-            route_key(Key::Char('a'), false, false, approval(3), ""),
+            route_key(Key::Char('a'), false, false, approval(4), ""),
             Routed::Action(UiAction::Decide(1))
         );
         assert_eq!(
-            route_key(Key::Char('n'), false, false, approval(3), ""),
+            route_key(Key::Char('s'), false, false, approval(4), ""),
             Routed::Action(UiAction::Decide(2))
+        );
+        assert_eq!(
+            route_key(Key::Char('n'), false, false, approval(4), ""),
+            Routed::Action(UiAction::Decide(3))
+        );
+    }
+
+    #[test]
+    fn typing_during_an_approval_is_a_steer_not_a_decision() {
+        let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // Once the composer holds text, y / a / s / n are letters.
+        for c in ['y', 'a', 's', 'n'] {
+            assert_eq!(
+                route_key(Key::Char(c), false, false, approval(4), "use"),
+                composer(),
+                "{c}"
+            );
+        }
+        // Even inside the type-ahead window a letter of a typed steer is the
+        // composer's, never swallowed.
+        assert_eq!(
+            route_key(Key::Char('a'), false, false, guarded(approval(4)), "use"),
+            composer()
+        );
+        // Enter reaches the composer, whose submit denies and steers.
+        assert_eq!(route_key(Key::Enter, false, false, approval(4), "use staging"), composer());
+        // Esc still denies, text or not.
+        assert_eq!(
+            route_key(Key::Escape, false, false, approval(4), "use staging"),
+            Routed::Action(UiAction::Decide(3))
         );
     }
 
     #[test]
     fn an_approval_key_beyond_the_option_count_is_the_composers() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(route_key(Key::Char('n'), false, false, approval(2), ""), composer());
+        assert_eq!(route_key(Key::Char('s'), false, false, approval(2), ""), composer());
     }
 
     #[test]
     fn an_approval_takes_precedence_over_a_plan() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let both = KeyFacts { approval_options: Some(3), plan_pending: true, ..NONE };
+        let both = KeyFacts { approval_options: Some(4), plan_pending: true, ..NONE };
         assert_eq!(
             route_key(Key::Char('y'), false, false, both.clone(), ""),
             Routed::Action(UiAction::Decide(0))
@@ -4331,7 +4554,7 @@ mod tests {
     #[test]
     fn backspace_dequeues_while_an_approval_waits() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let both = KeyFacts { approval_options: Some(3), queued: 2, ..NONE };
+        let both = KeyFacts { approval_options: Some(4), queued: 2, ..NONE };
         assert_eq!(
             route_key(Key::Backspace, false, false, both.clone(), ""),
             Routed::Action(UiAction::Dequeue(1))
@@ -4367,7 +4590,7 @@ mod tests {
     #[test]
     fn f2_opens_settings_and_ctrl_o_opens_sessions_from_any_screen() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        for facts in [NONE, sessions(false), settings(None), approval(3)] {
+        for facts in [NONE, sessions(false), settings(None), approval(4)] {
             assert_eq!(
                 route_key(Key::F2, false, false, facts.clone(), ""),
                 Routed::Nav(NavStep::Open(Screen::Settings))
@@ -4829,8 +5052,8 @@ mod esc_tests {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         // A pending approval is denied first, even with text in the composer.
         assert_eq!(
-            esc(KeyFacts { approval_options: Some(3), ..idle() }, "hi"),
-            Routed::Action(UiAction::Decide(2))
+            esc(KeyFacts { approval_options: Some(4), ..idle() }, "hi"),
+            Routed::Action(UiAction::Decide(3))
         );
         // A pending plan takes nothing.
         assert_eq!(esc(KeyFacts { plan_pending: true, ..idle() }, "hi"), Routed::Ignored);

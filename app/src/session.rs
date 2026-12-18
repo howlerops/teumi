@@ -700,6 +700,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
                 None => Ok(()),
             }
         }
+        UiAction::DenySteer(text) => client.deny_and_steer(text),
         UiAction::DecidePlan { approve, note } => {
             // PLAN_DECISION_LABELS is in protocol order: approve, then revise.
             let index = if approve { 0 } else { 1 };
