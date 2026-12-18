@@ -52,6 +52,32 @@ const MUTATING_TOOLS: [&str; 10] = [
 /// widening the approval gate must not change their behavior.
 const FILE_MUTATING_TOOLS: [&str; 5] = ["bash", "write", "edit", "edit_lines", "verify"];
 
+/// Whether an executed call changed (or may have changed) workspace files:
+/// the write tools always; `bash` only when its result carries a
+/// changed-files section, or it succeeded and its command may write
+/// (`review::bash_may_mutate`). `verify` counts only when it failed.
+fn call_mutates_files(call: &ToolCall, outcome: &ToolOutcome) -> bool {
+    match call.name.as_str() {
+        "write" | "edit" | "edit_lines" => true,
+        // A failing verify leaves the run owing a passing one; a passing
+        // verify (or none at all) changes nothing.
+        "verify" => outcome.is_error,
+        "bash" => {
+            // A command that failed and left no changed-files section did
+            // not get far enough to count (the model's own failing
+            // ad-hoc script must not cancel a passing check).
+            outcome.content.contains("files changed by this command:")
+                || (!outcome.is_error
+                    && call
+                        .arguments
+                        .get("command")
+                        .and_then(|c| c.as_str())
+                        .is_none_or(review::bash_may_mutate))
+        }
+        _ => false,
+    }
+}
+
 /// Accumulate provider-reported usage into a run total. Counts come from
 /// the provider (possibly hostile or buggy), so every field saturates
 /// instead of wrapping (release) or panicking (debug).
@@ -1642,30 +1668,35 @@ impl Engine {
         // A mutating call arms the finish gate only once it actually ran
         // (A5): a call refused by deny/approval, vetoed by a hook, or
         // stopped at the checkpoint never touched the workspace, so it
-        // must not make the run owe verification.
+        // must not make the run owe verification. A bash call mutates only
+        // when it may write (see `call_mutates_files`); reads and test runs
+        // never arm the gate.
         if tool_calls
             .iter()
             .zip(&dispatched)
-            .any(|(c, (_, ran))| *ran && FILE_MUTATING_TOOLS.contains(&c.name.as_str()))
+            .any(|(c, (o, ran))| *ran && call_mutates_files(c, o))
         {
             state.mutated_this_run = true;
             state.ran_file_mutation = true;
         }
         // Claim-check facts (H4b): bash commands that actually ran, and the
-        // outcome of each verify call that actually ran.
+        // outcome of each verify call that actually ran. The passing-check
+        // flag follows the call order: a mutation clears it, a passing
+        // check sets it, a failing check clears it; a failing ad-hoc
+        // command changes nothing.
         for (call, (outcome, ran)) in tool_calls.iter().zip(&dispatched) {
             if !*ran {
                 continue;
             }
-            if FILE_MUTATING_TOOLS.contains(&call.name.as_str()) {
+            if call_mutates_files(call, outcome) {
                 state.passing_check_since_mutation = false;
             }
             match call.name.as_str() {
                 "bash" => {
                     if let Some(command) = call.arguments.get("command").and_then(|c| c.as_str()) {
                         state.run_facts.commands.push(command.to_string());
-                        if !outcome.is_error && review::is_verification_command(command) {
-                            state.passing_check_since_mutation = true;
+                        if review::is_verification_command(command) {
+                            state.passing_check_since_mutation = !outcome.is_error;
                         }
                     }
                 }
@@ -5936,8 +5967,13 @@ mod tests {
                 parameters: json!({"type": "object"}),
             }
         }
-        async fn execute(&self, _args: serde_json::Value, _ctx: &ToolCtx) -> Result<ToolOutcome> {
-            Ok(if self.0 {
+        async fn execute(&self, args: serde_json::Value, _ctx: &ToolCtx) -> Result<ToolOutcome> {
+            // A command naming `FAILING` fails whatever the switch says.
+            let failing = args
+                .get("command")
+                .and_then(|c| c.as_str())
+                .is_some_and(|c| c.contains("FAILING"));
+            Ok(if self.0 && !failing {
                 ToolOutcome::ok("ok\nexit code: 0")
             } else {
                 ToolOutcome::err("boom\nexit code: 1")
@@ -6036,6 +6072,76 @@ mod tests {
         )
         .await;
         assert_eq!(unrelated, 4, "ls is not a check");
+    }
+
+    #[tokio::test]
+    async fn reads_and_test_runs_alone_never_arm_the_finish_gate() {
+        let requests = self_check_requests(
+            vec![
+                bash_call("b1", "cat main.go"),
+                bash_call("b2", "go test ./... 2>&1 | tail -20"),
+                text("cannot be done"),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(requests, 3, "no mutation: no self-check turn");
+    }
+
+    #[tokio::test]
+    async fn a_bash_that_may_write_still_arms_the_finish_gate() {
+        let requests = self_check_requests(
+            vec![bash_call("b1", "python gen.py"), text("done"), text("ok")],
+            true,
+        )
+        .await;
+        assert_eq!(requests, 3, "a script may have written files: self-check");
+    }
+
+    #[tokio::test]
+    async fn a_later_failing_adhoc_command_keeps_the_passing_check() {
+        let requests = self_check_requests(
+            vec![
+                call("write"),
+                bash_call("b1", "npm test"),
+                bash_call("b2", "python adhoc.py FAILING"),
+                text("done"),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(requests, 4, "write, test, failing script, answer: skip");
+    }
+
+    #[tokio::test]
+    async fn a_later_failing_non_check_reader_keeps_the_passing_check() {
+        let requests = self_check_requests(
+            vec![
+                call("write"),
+                bash_call("b1", "npm test"),
+                bash_call("b2", "grep FAILING log.txt"),
+                text("done"),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(requests, 4, "write, test, failing grep, answer: skip");
+    }
+
+    #[tokio::test]
+    async fn a_later_failing_check_cancels_the_passing_check() {
+        let requests = self_check_requests(
+            vec![
+                call("write"),
+                bash_call("b1", "npm test"),
+                bash_call("b2", "cargo test FAILING"),
+                text("done"),
+                text("ok"),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(requests, 5, "the last check failed: self-check runs");
     }
 
     #[tokio::test]

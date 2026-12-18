@@ -478,6 +478,118 @@ pub fn is_verification_command(command: &str) -> bool {
         .any(|words| segment_runs_tests(words) || segment_runs_build(words))
 }
 
+/// Whether a bash command line may change files. `false` only when every
+/// shell segment is a plain reader (`ls`, `cat`, `grep`, read-only `git`
+/// ...), a shell no-op (`cd`, `export`), or a test/build/lint run, and no
+/// redirect writes anywhere but `/dev/null`. The engine arms the finish
+/// gate on this (plus a changed-files section in the output), so a run
+/// that only read files and ran tests never owes a verification pass.
+pub fn bash_may_mutate(command: &str) -> bool {
+    const READERS: &[&str] = &[
+        "ls",
+        "cat",
+        "head",
+        "tail",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "wc",
+        "pwd",
+        "which",
+        "file",
+        "stat",
+        "du",
+        "df",
+        "tree",
+        "echo",
+        "printf",
+        "true",
+        "false",
+        "test",
+        "[",
+        "date",
+        "env",
+        "whoami",
+        "uname",
+        "sort",
+        "uniq",
+        "cut",
+        "diff",
+        "less",
+        "more",
+        "nl",
+        "basename",
+        "dirname",
+        "realpath",
+        "readlink",
+        "cd",
+        "export",
+        "set",
+        "type",
+        "id",
+        "hostname",
+        "sleep",
+        "ps",
+        "lsof",
+        "nproc",
+        "cmp",
+        "md5sum",
+        "sha256sum",
+        "shasum",
+    ];
+    const GIT_READERS: &[&str] = &[
+        "status",
+        "log",
+        "diff",
+        "show",
+        "rev-parse",
+        "ls-files",
+        "blame",
+        "grep",
+        "branch",
+        "remote",
+        "describe",
+        "shortlog",
+    ];
+    let stripped = command
+        .replace("2>&1", "")
+        .replace("2>/dev/null", "")
+        .replace("&>/dev/null", "")
+        .replace(">/dev/null", "")
+        .replace("> /dev/null", "")
+        .replace("1>&2", "")
+        .replace(">&2", "");
+    if stripped.contains('>') || stripped.contains("<<") || stripped.contains("tee ") {
+        return true;
+    }
+    let segments = command_segments(&stripped);
+    if segments.is_empty() {
+        return false;
+    }
+    !segments.iter().all(|words| {
+        let first = program(words[0]);
+        if segment_runs_tests(words) || segment_runs_build(words) {
+            return true;
+        }
+        if first == "git" {
+            let sub = words[1..].iter().find(|w| !w.starts_with('-')).copied();
+            return sub.is_some_and(|s| GIT_READERS.contains(&s));
+        }
+        if first == "find" {
+            return !words
+                .iter()
+                .any(|w| matches!(*w, "-delete" | "-exec" | "-execdir"));
+        }
+        if first == "sed" || first == "awk" {
+            return !words
+                .iter()
+                .any(|w| w.starts_with("-i") || *w == "--in-place");
+        }
+        READERS.contains(&first)
+    })
+}
+
 fn ran_command_with(commands: &[String], markers: &[&str]) -> bool {
     commands.iter().any(|command| {
         let lower = command.to_ascii_lowercase();
@@ -550,6 +662,45 @@ pub fn merge_claims(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bash_may_mutate_is_false_for_readers_and_checks() {
+        for command in [
+            "ls -la",
+            "cat a.go | head -20",
+            "cd sub && go test ./... 2>&1 | tail -30",
+            "go test ./... 2>&1",
+            "npm test",
+            "cargo clippy --all-targets -- -D warnings",
+            "grep -rn foo src; git status",
+            "git diff HEAD~1",
+            "find . -name '*.go'",
+            "FOO=1 pytest -x",
+            "cat a 2>/dev/null",
+        ] {
+            assert!(!bash_may_mutate(command), "should not mutate: {command}");
+        }
+    }
+
+    #[test]
+    fn bash_may_mutate_is_true_for_anything_else() {
+        for command in [
+            "echo hi > a.txt",
+            "cat a >> b",
+            "sed -i s/a/b/ f",
+            "rm -rf build",
+            "python gen.py",
+            "git checkout main",
+            "go test ./... && touch done",
+            "find . -name '*.o' -delete",
+            "cat <<EOF\nx\nEOF",
+            "ls | tee out.txt",
+            "npm install",
+            "mkdir out",
+        ] {
+            assert!(bash_may_mutate(command), "should mutate: {command}");
+        }
+    }
+
     use super::*;
 
     #[test]
