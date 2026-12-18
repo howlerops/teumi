@@ -1703,6 +1703,7 @@ fn fold_frame(shared: &Shared, frame: Frame) {
             vm.plan_pending = Some(PendingPlanView::new(&items));
         }
         Payload::PlanDecided { .. } => vm.plan_pending = None,
+        Payload::WorkspaceChanged { dirty } => vm.workspace_dirty = Some(dirty),
         Payload::ConfigChanged { patch } => apply_config(vm, &patch),
         Payload::Sessions { sessions } => vm.sessions = sessions,
         Payload::Automations { rows } => vm.automations = rows,
@@ -2438,6 +2439,26 @@ mod tests {
             set.last_note.as_deref(),
             Some("model: claude-sonnet-5-5 (pinned)")
         );
+    }
+
+    #[test]
+    fn workspace_changed_shows_the_dirty_count_in_the_status_line() {
+        let set = folded_all(vec![Frame::event(
+            None,
+            0,
+            Payload::WorkspaceChanged { dirty: 3 },
+        )]);
+        assert!(
+            set.status_line.ends_with(" \u{b7} *3"),
+            "{}",
+            set.status_line
+        );
+        let clean = folded_all(vec![Frame::event(
+            None,
+            0,
+            Payload::WorkspaceChanged { dirty: 0 },
+        )]);
+        assert!(!clean.status_line.contains('*'), "{}", clean.status_line);
     }
 
     #[test]

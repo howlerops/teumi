@@ -22,6 +22,11 @@ pub mod slash;
 
 pub use errors::{error_detail_rows, provider_error_line};
 
+/// The status line's changed-files count: `*3`.
+pub fn dirty_label(count: u32) -> String {
+    format!("*{count}")
+}
+
 /// The confirmation a `/model <name>` switch shows (both targets).
 pub fn model_pinned_note(model: &str) -> String {
     format!("model: {model} (pinned)")
@@ -89,6 +94,11 @@ pub struct ToolEvent {
     /// How long the call ran, measured live (absent in a replayed log).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ms: Option<u64>,
+    /// What an `edit`, `edit_lines` or `write` call changed, as `- ` / `+ `
+    /// rows with the rest folded into a `... N more lines` row. Filled by
+    /// the client from the call's arguments; empty for other tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<String>,
 }
 
 fn is_zero(n: &u32) -> bool {

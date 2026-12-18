@@ -370,6 +370,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Steered { .. }
         | Payload::QueueChanged { .. }
         | Payload::ContextChanged { .. }
+        | Payload::WorkspaceChanged { .. }
         | Payload::WakeChanged { .. }
         | Payload::Notify { .. }
         | Payload::AgentFinished { .. }
@@ -2344,6 +2345,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Compact { .. } => "compact",
         Payload::QueueChanged { .. } => "queue_changed",
         Payload::ContextChanged { .. } => "context_changed",
+        Payload::WorkspaceChanged { .. } => "workspace_changed",
         Payload::Wake { .. } => "wake",
         Payload::CancelWake { .. } => "cancel_wake",
         Payload::WakeChanged { .. } => "wake_changed",

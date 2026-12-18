@@ -1198,6 +1198,10 @@ pub enum Style {
     /// model narrating its work): dim and italic, so the final answer
     /// stands out.
     Narration,
+    /// A removed line of a committed file change (terminal tool block).
+    Removed,
+    /// An added line of a committed file change (terminal tool block).
+    Added,
     /// The web's welcome for a blank session: one row (the model's name),
     /// drawn as the empty state. The terminal keeps its banner lines.
     Welcome,
@@ -1612,6 +1616,15 @@ pub fn tool_blocks(summary: &[Line], events: &[modron_view::ToolEvent], newest: 
     for index in shown {
         let event = &events[index];
         out.push(Line::new(Style::Tool, modron_view::tool_block_title(event)));
+        // What an edit or write changed: a folded diff under its title.
+        for row in &event.changes {
+            let style = match row.get(..2) {
+                Some("- ") => Style::Removed,
+                Some("+ ") => Style::Added,
+                _ => Style::Dim,
+            };
+            out.push(Line::new(style, format!("    {row}")));
+        }
         let preview = (event.name == "bash" || failed(event))
             && (events.len() <= TOOL_BLOCKS_MAX || failed(event) || index == last);
         let total = event.output_lines as usize;
@@ -1626,10 +1639,10 @@ pub fn tool_blocks(summary: &[Line], events: &[modron_view::ToolEvent], newest: 
                 let key = if newest { " \u{b7} ctrl+t to open" } else { "" };
                 out.push(Line::new(Style::Dim, format!("    \u{2026} {hidden} more lines{key}")));
             }
-        } else if !preview && total == 1 {
+        } else if !preview && total == 1 && event.changes.is_empty() {
             let only = event.output.first().map(String::as_str).unwrap_or_default();
             out.push(Line::new(Style::Dim, format!("  \u{23bf} {only}")));
-        } else if !preview && total > 1 {
+        } else if !preview && total > 1 && event.changes.is_empty() {
             out.push(Line::new(Style::Dim, format!("  \u{23bf} {total} lines")));
         }
     }
@@ -2550,6 +2563,8 @@ pub(crate) fn style_token(style: Style) -> &'static str {
         Style::Welcome => "muted-foreground",
         Style::Prompt => "primary",
         Style::Narration => "dim",
+        Style::Removed => "destructive",
+        Style::Added => "success",
     }
 }
 
@@ -2586,7 +2601,13 @@ fn styled_line(model: Signal<Model>, at: Position, style: Style) -> impl IntoEle
         Style::Warning => line.font_weight(FontWeight::BOLD),
         Style::Narration => line.italic(),
         Style::Prompt => line.font_weight(FontWeight::BOLD),
-        Style::Plain | Style::Tool | Style::Dim | Style::Code | Style::Welcome => line,
+        Style::Plain
+        | Style::Tool
+        | Style::Dim
+        | Style::Code
+        | Style::Welcome
+        | Style::Removed
+        | Style::Added => line,
     }
 }
 
@@ -2684,6 +2705,14 @@ fn transcript_row(model: Signal<Model>, at: Position) -> impl IntoElement {
         .child(when(
             move || is_style(model, at, Style::Narration),
             move || styled_line(model, at, Style::Narration),
+        ))
+        .child(when(
+            move || is_style(model, at, Style::Removed),
+            move || styled_line(model, at, Style::Removed),
+        ))
+        .child(when(
+            move || is_style(model, at, Style::Added),
+            move || styled_line(model, at, Style::Added),
         ))
 }
 
@@ -3710,6 +3739,29 @@ fn action_is_empty(action: &UiAction) -> bool {
 mod tests {
     use super::*;
     use crate::nav::Screen;
+
+    #[test]
+    fn a_committed_edit_shows_its_diff_under_the_title() {
+        let event = modron_view::ToolEvent {
+            name: "edit".into(),
+            title: Some("src/cart.js".into()),
+            done: true,
+            output: vec!["edited".into()],
+            output_lines: 1,
+            changes: vec![
+                "- return a;".into(),
+                "+ return b;".into(),
+                "\u{2026} 5 more lines".into(),
+            ],
+            ..modron_view::ToolEvent::default()
+        };
+        let lines = tool_blocks(&[], &[event], true);
+        let shown: Vec<(Style, &str)> = lines.iter().map(|l| (l.style, l.text.as_str())).collect();
+        assert_eq!(shown[1], (Style::Removed, "    - return a;"));
+        assert_eq!(shown[2], (Style::Added, "    + return b;"));
+        assert_eq!(shown[3], (Style::Dim, "    \u{2026} 5 more lines"));
+        assert_eq!(shown.len(), 4, "the one-line result gives way to the diff: {shown:?}");
+    }
 
     fn assistant_rows(text: &str) -> Vec<RenderedRow> {
         vec![RenderedRow {
