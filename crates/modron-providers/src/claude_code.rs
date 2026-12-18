@@ -203,6 +203,48 @@ pub fn new_request_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+/// `x-claude-code-sandy-plover`: JSON list of wire tool names already
+/// called in this conversation (from assistant `tool_use` blocks in the
+/// outbound body). Caps match Claude Code.
+pub fn tools_used_header(body: &serde_json::Value) -> String {
+    const MAX_ENTRIES: usize = 64;
+    const MAX_NAME_BYTES: usize = 256;
+    const MAX_BYTES: usize = 7168;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut entries: Vec<String> = Vec::new();
+    let mut bytes = 2usize; // `[]`
+    let Some(messages) = body.get("messages").and_then(|v| v.as_array()) else {
+        return "[]".into();
+    };
+    for message in messages {
+        if message.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+            continue;
+        }
+        let Some(content) = message.get("content").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for block in content {
+            if block.get("type").and_then(|v| v.as_str()) != Some("tool_use") {
+                continue;
+            }
+            let Some(name) = block.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if name.len() > MAX_NAME_BYTES || !seen.insert(name.to_string()) {
+                continue;
+            }
+            let entry = serde_json::json!({ "name": name }).to_string();
+            let entry_bytes = entry.len() + usize::from(!entries.is_empty());
+            if entries.len() == MAX_ENTRIES || bytes + entry_bytes > MAX_BYTES {
+                break;
+            }
+            bytes += entry_bytes;
+            entries.push(entry);
+        }
+    }
+    format!("[{}]", entries.join(","))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +278,24 @@ mod tests {
         assert_eq!(value["session_id"], "sess-1");
         assert_eq!(value["account_uuid"], "acct-1");
         assert!(value["device_id"].as_str().unwrap().len() == 64);
+    }
+
+    #[test]
+    fn tools_used_header_lists_assistant_tool_use_names() {
+        let body = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "name": "_bash", "id": "1"},
+                    {"type": "tool_use", "name": "_bash", "id": "2"},
+                    {"type": "tool_use", "name": "_read", "id": "3"}
+                ]}
+            ]
+        });
+        assert_eq!(
+            tools_used_header(&body),
+            r#"[{"name":"_bash"},{"name":"_read"}]"#
+        );
+        assert_eq!(tools_used_header(&serde_json::json!({})), "[]");
     }
 }

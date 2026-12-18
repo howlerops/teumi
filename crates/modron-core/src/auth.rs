@@ -1769,11 +1769,16 @@ pub mod oauth {
     /// the body — learned live: form encoding or a missing state both
     /// answer "Invalid request format".
     pub async fn exchange_code(session: &LoginSession, code: &str) -> anyhow::Result<TokenSet> {
-        exchange_code_at(EXCHANGE_URL, session, code).await
+        let mut tokens = exchange_code_at(EXCHANGE_URL, session, code).await?;
+        // omp/Claude Code: fill account/org from bootstrap when the token
+        // response omits them (best-effort; failures leave tokens as-is).
+        let _ = fill_identity(&mut tokens, true).await;
+        Ok(tokens)
     }
 
     /// Endpoint-parameterized [`exchange_code`] (tests point it at a
-    /// mock and assert the wire format).
+    /// mock and assert the wire format). Does not call bootstrap — that
+    /// lives on [`exchange_code`] / [`refresh_tokens`] only.
     pub async fn exchange_code_at(
         token_url: &str,
         session: &LoginSession,
@@ -1809,6 +1814,65 @@ pub mod oauth {
         Ok(tokens)
     }
 
+    /// Claude Code CLI bootstrap endpoint — recovers account/org when the
+    /// token response left them unset (`anthropic-identity` after-exchange).
+    pub const BOOTSTRAP_URL: &str =
+        "https://api.anthropic.com/api/claude_cli/bootstrap?entrypoint=cli&model=claude-opus-4-8";
+
+    /// Fill missing account (and, on login, organization) identity from
+    /// `/api/claude_cli/bootstrap`. Org is never rewritten on refresh.
+    pub async fn fill_identity(tokens: &mut TokenSet, include_org: bool) -> anyhow::Result<()> {
+        fill_identity_at(BOOTSTRAP_URL, tokens, include_org).await
+    }
+
+    /// Endpoint-parameterized [`fill_identity`] (tests).
+    pub async fn fill_identity_at(
+        bootstrap_url: &str,
+        tokens: &mut TokenSet,
+        include_org: bool,
+    ) -> anyhow::Result<()> {
+        let org_ok = !include_org || tokens.org_id.is_some();
+        if tokens.account_id.is_some() && tokens.email.is_some() && org_ok {
+            return Ok(());
+        }
+        let version = std::env::var("MODRON_CLAUDE_CODE_VERSION")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "2.1.336".into());
+        let client = oauth_client()?;
+        let response = client
+            .get(bootstrap_url)
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Authorization", format!("Bearer {}", tokens.access_token))
+            .header("Content-Type", "application/json")
+            .header("User-Agent", format!("claude-code/{version}"))
+            .header("anthropic-beta", "oauth-2025-04-20")
+            .send()
+            .await?;
+        let (status, text) = read_token_response(response).await?;
+        if !status.is_success() {
+            return Err(anyhow!("HTTP {status}: bootstrap identity failed"));
+        }
+        let body: Value = serde_json::from_str(&text)
+            .map_err(|e| anyhow!("HTTP {status}: malformed bootstrap response: {e}"))?;
+        let account = body.get("oauth_account");
+        if tokens.account_id.is_none() {
+            tokens.account_id = nested_str(account, "account_uuid");
+        }
+        if tokens.email.is_none() {
+            tokens.email = nested_str(account, "account_email");
+        }
+        if include_org {
+            if tokens.org_id.is_none() {
+                tokens.org_id = nested_str(account, "organization_uuid");
+            }
+            if tokens.org_name.is_none() {
+                tokens.org_name = nested_str(account, "organization_name");
+            }
+        }
+        Ok(())
+    }
+
     /// The JSON body of the authorization_code exchange (mirrors Claude
     /// Code's reverse-engineered request — state included).
     pub fn token_exchange_body(code: &str, state: &str, verifier: &str, port: u16) -> Value {
@@ -1826,13 +1890,16 @@ pub mod oauth {
     /// Refresh tokens ROTATE — the response carries a NEW refresh_token
     /// and the old one dies, so callers must persist the returned pair.
     pub async fn refresh_tokens(refresh_token: &str) -> anyhow::Result<TokenSet> {
-        refresh_tokens_at(REFRESH_URL, refresh_token).await
+        let mut tokens = refresh_tokens_at(REFRESH_URL, refresh_token).await?;
+        let _ = fill_identity(&mut tokens, false).await;
+        Ok(tokens)
     }
 
     /// Endpoint-parameterized refresh (tests point it at a mock and
     /// assert the wire format). Matches Claude Code: JSON body with
     /// refresh scopes, axios Accept/User-Agent headers, and one retry
     /// without `scope` when the server answers `invalid_scope`.
+    /// Does not call bootstrap — that lives on [`refresh_tokens`] only.
     pub async fn refresh_tokens_at(
         token_url: &str,
         refresh_token: &str,
@@ -2287,6 +2354,29 @@ pub mod oauth {
                 "callback state missing or mismatched — possible CSRF; aborting"
             )),
         }
+    }
+
+    /// omp-style manual paste: a full redirect URL, or `code#state` (Claude
+    /// Code's clipboard form). Bare codes without state are refused (CSRF).
+    pub fn parse_manual_code(input: &str, expected_state: &str) -> anyhow::Result<String> {
+        let input = input.trim();
+        if input.is_empty() {
+            return Err(anyhow!("empty paste"));
+        }
+        if input.contains("://") || input.contains("/callback?") || input.contains('?') {
+            return parse_callback_url(input, expected_state);
+        }
+        if let Some((code, state)) = input.split_once('#') {
+            if state == expected_state && !code.is_empty() {
+                return Ok(code.to_string());
+            }
+            return Err(anyhow!(
+                "pasted state missing or mismatched — possible CSRF; aborting"
+            ));
+        }
+        Err(anyhow!(
+            "paste the redirect URL or authorization code#state from the browser"
+        ))
     }
 
     /// ── Z.ai (GLM Coding Plan) browser sign-in ────────────────────────
@@ -2964,6 +3054,62 @@ pub mod oauth {
                 "HTTP 400: invalid_grant: account_on_hold"
             ));
             assert!(!is_definitive_oauth_failure("HTTP 401: invalid_client"));
+        }
+
+        #[test]
+        fn manual_paste_accepts_redirect_url_and_code_hash_state() {
+            assert_eq!(
+                parse_manual_code(
+                    "http://localhost:54545/callback?code=the%2Bcode&state=s1",
+                    "s1"
+                )
+                .unwrap(),
+                "the+code"
+            );
+            assert_eq!(
+                parse_manual_code("auth-code#s1", "s1").unwrap(),
+                "auth-code"
+            );
+            assert!(parse_manual_code("auth-code#evil", "s1").is_err());
+            assert!(parse_manual_code("auth-code", "s1").is_err());
+        }
+
+        #[tokio::test]
+        async fn bootstrap_fills_missing_identity() {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("http://{addr}/bootstrap");
+            std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer access-token"),
+                    "{request}"
+                );
+                assert!(
+                    request.contains("claude-code/"),
+                    "bootstrap user-agent: {request}"
+                );
+                let body = r#"{"oauth_account":{"account_uuid":"bootstrap-account","account_email":"bootstrap@example.com","organization_uuid":"bootstrap-org","organization_name":"Bootstrap Org"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            });
+            let mut tokens = TokenSet::new("access-token");
+            tokens.refresh_token = Some("refresh-token".into());
+            fill_identity_at(&url, &mut tokens, true).await.unwrap();
+            assert_eq!(tokens.account_id.as_deref(), Some("bootstrap-account"));
+            assert_eq!(tokens.email.as_deref(), Some("bootstrap@example.com"));
+            assert_eq!(tokens.org_id.as_deref(), Some("bootstrap-org"));
+            assert_eq!(tokens.org_name.as_deref(), Some("Bootstrap Org"));
         }
 
         #[test]

@@ -195,6 +195,10 @@ impl AnthropicProvider {
                     .header("X-Claude-Code-Session-Id", &self.session_id)
                     .header("x-claude-code-request-class", "main")
                     .header("x-claude-1p-request-class", "main")
+                    .header(
+                        "x-claude-code-sandy-plover",
+                        crate::claude_code::tools_used_header(body),
+                    )
                     .header("x-client-request-id", crate::claude_code::new_request_id())
                     .header("Accept-Encoding", "gzip, deflate, br, zstd")
                     .header("Connection", "keep-alive");
@@ -274,20 +278,18 @@ impl AnthropicProvider {
                 return Ok(true);
             }
         }
-        let refreshed = oauth::refresh_tokens_at(oauth::REFRESH_URL, &refresh_token)
-            .await
-            .map_err(|e| {
-                let message = e.to_string();
-                let hint = if oauth::is_definitive_oauth_failure(&message) {
-                    " — run /auth and sign in again"
-                } else {
-                    ""
-                };
-                Error::Provider {
-                    provider: PROVIDER_ID.into(),
-                    message: format!("subscription token refresh failed: {message}{hint}"),
-                }
-            })?;
+        let refreshed = oauth::refresh_tokens(&refresh_token).await.map_err(|e| {
+            let message = e.to_string();
+            let hint = if oauth::is_definitive_oauth_failure(&message) {
+                " — run /auth and sign in again"
+            } else {
+                ""
+            };
+            Error::Provider {
+                provider: PROVIDER_ID.into(),
+                message: format!("subscription token refresh failed: {message}{hint}"),
+            }
+        })?;
         let stored = oauth::load_tokens().ok().flatten().unwrap_or_else(|| {
             let mut tokens = oauth::TokenSet::new(&stale_access);
             tokens.refresh_token = Some(refresh_token.clone());
@@ -415,7 +417,7 @@ impl AnthropicProvider {
         req: &TurnRequest,
         tx: UnboundedSender<StreamDelta>,
     ) -> Result<TurnResponse> {
-        let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
+        let url = self.messages_url();
         let mut body = self.request_body(req);
         body["stream"] = json!(true);
         tracing::debug!(
@@ -1167,7 +1169,7 @@ impl ModelProvider for AnthropicProvider {
     }
 
     async fn turn(&self, req: std::sync::Arc<TurnRequest>) -> Result<TurnResponse> {
-        let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
+        let url = self.messages_url();
         let body = self.request_body(&req);
         // Log shapes and sizes only — never the API key or full body.
         tracing::debug!(
@@ -1207,6 +1209,16 @@ impl AnthropicProvider {
             build_subscription_body(req, &self.session_id, account.as_deref())
         } else {
             build_body(req)
+        }
+    }
+
+    /// omp/Claude Code always hit `/v1/messages?beta=true` for OAuth.
+    fn messages_url(&self) -> String {
+        let base = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
+        if self.is_subscription() {
+            format!("{base}?beta=true")
+        } else {
+            base
         }
     }
 }
@@ -1360,6 +1372,11 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("session_id"));
+        assert!(
+            provider.messages_url().ends_with("/v1/messages?beta=true"),
+            "{}",
+            provider.messages_url()
+        );
 
         // API-key mode: no fingerprint, verbatim system and tool names.
         let key_provider = AnthropicProvider::new("sk").unwrap();
@@ -1372,6 +1389,11 @@ mod tests {
         );
         assert_eq!(body["tools"][0]["name"], "glob");
         assert!(body.get("metadata").is_none());
+        assert!(
+            !key_provider.messages_url().contains("beta=true"),
+            "{}",
+            key_provider.messages_url()
+        );
     }
 
     fn sample_request() -> TurnRequest {

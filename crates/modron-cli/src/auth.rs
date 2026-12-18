@@ -328,19 +328,47 @@ pub(crate) async fn chatgpt_login() -> anyhow::Result<()> {
 }
 
 async fn login() -> anyhow::Result<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
     let session = modron_core::auth::oauth::prepare_login()?;
 
-    println!("EXPERIMENTAL: Anthropic subscription auth (ToS-gray; API keys remain first-class).");
-    println!("1. Opening the approval page in your browser (or paste manually):");
+    println!("Anthropic subscription auth (Claude Code / omp wire; ToS-gray; API keys remain first-class).");
+    println!("1. Opening the approval page in your browser:");
     println!("{}", session.url);
-    println!("2. Waiting for the localhost:{} callback …", session.port);
+    println!(
+        "2. Waiting for the localhost:{} callback — if the browser cannot reach this machine,",
+        session.port
+    );
+    println!("   paste the final redirect URL or code#state and press Enter.");
 
-    let code = modron_core::auth::oauth::wait_for_callback(
-        session.port,
-        &session.state,
-        Some(&session.url),
-    )
-    .await?;
+    let code = {
+        let callback = modron_core::auth::oauth::wait_for_callback(
+            session.port,
+            &session.state,
+            Some(&session.url),
+        );
+        tokio::pin!(callback);
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        loop {
+            tokio::select! {
+                result = &mut callback => break result?,
+                line = lines.next_line() => {
+                    match line? {
+                        Some(pasted) => {
+                            match modron_core::auth::oauth::parse_manual_code(
+                                &pasted,
+                                &session.state,
+                            ) {
+                                Ok(code) => break code,
+                                Err(err) => eprintln!("paste rejected: {err}"),
+                            }
+                        }
+                        None => continue,
+                    }
+                }
+            }
+        }
+    };
     let tokens = modron_core::auth::oauth::exchange_code(&session, &code).await?;
     modron_core::auth::oauth::save_tokens(&tokens)?;
     println!(
