@@ -1043,7 +1043,7 @@ pub(crate) fn child_config(
             .unwrap_or_default(),
         default_model: String::new(),
         default_provider: String::new(),
-        max_turns: 24,
+        max_turns: crate::agents::subagent_max_turns(persona),
         max_input_tokens: parent.max_input_tokens,
         max_total_tokens: budget_tokens,
         approvals: crate::ApprovalPolicy {
@@ -1310,6 +1310,28 @@ mod tests {
         let grandchild = child_config(&child, Some(&lead), None, 1_000, None);
         assert_eq!(grandchild.subagent_depth, 2);
         assert!(grandchild.personas.is_empty());
+    }
+
+    #[test]
+    fn child_turn_cap_comes_from_the_agent() {
+        let parent = strict_parent_config();
+        assert_eq!(child_config(&parent, None, None, 1_000, None).max_turns, 24);
+        let long = crate::PersonaSpec {
+            max_turns: Some(80),
+            ..Default::default()
+        };
+        assert_eq!(
+            child_config(&parent, Some(&long), None, 1_000, None).max_turns,
+            80
+        );
+        let huge = crate::PersonaSpec {
+            max_turns: Some(10_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            child_config(&parent, Some(&huge), None, 1_000, None).max_turns,
+            crate::agents::MAX_SUBAGENT_MAX_TURNS
+        );
     }
 
     #[test]

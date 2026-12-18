@@ -241,6 +241,7 @@ persona name in its `persona` argument.
 | `deny` | list of tool names | `[]` | Added to the `--deny` list. Deny wins. |
 | `tools` | list of tool names | every tool | As a subagent, the only tools it may use. A `delegate` call can narrow this. |
 | `budget_tokens` | integer | 100000 | As a subagent, the token budget when the call names none. |
+| `max_turns` | integer | 24 | As a subagent, the model turns it may take per call (at most 200). |
 | `spawns` | list of agent names | `[]` | Agents this one may start in turn as a subagent. See Nesting below. |
 
 ## Agent files (`.modron/agents/*.md`)
@@ -268,6 +269,7 @@ You are a code reviewer. ...
 | `model` | model id, a family (`opus`, `sonnet`, `haiku`, `fable`) or `inherit` | routed as usual | Forces the agent's model. A family picks its newest catalog model. |
 | `provider` | string | the catalog provider of `model` | Provider for the model. |
 | `budget_tokens` | integer | 100000 | Token budget when the call names none (max 200000). |
+| `max_turns` | integer | 24 | Model turns per call (max 200). `maxTurns` also works. |
 | `spawns` | list | `[]` | Agents this one may start in turn. See Nesting below. |
 
 An agent file can only narrow what a subagent may do. It cannot auto-approve a

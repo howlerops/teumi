@@ -539,6 +539,11 @@ pub struct PersonaSpec {
     /// Agents this one may start in turn (nesting). Empty = none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spawns: Vec<String>,
+    /// Model turns the child may take per call. `None` =
+    /// [`agents::DEFAULT_SUBAGENT_MAX_TURNS`]; capped at
+    /// [`agents::MAX_SUBAGENT_MAX_TURNS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
 }
 
 /// Async decision-model seam (Phase-3b M0): consulted by the engine AFTER
