@@ -1334,6 +1334,34 @@ fn change_rows(
     rows
 }
 
+/// Rows of a file change a committed tool block shows (the rest folds).
+pub const TOOL_CHANGE_ROWS: usize = 8;
+
+/// What a committed edit, edit_lines or write call changed, as `- ` / `+ `
+/// rows capped at [`TOOL_CHANGE_ROWS`]. Empty for any other tool.
+pub fn tool_changes(tool: &str, args: &serde_json::Value) -> Vec<String> {
+    match tool {
+        "edit" | "edit_lines" | "write" => change_rows(tool, args, TOOL_CHANGE_ROWS, false),
+        _ => Vec::new(),
+    }
+}
+
+/// Fills each successful file-changing event's `changes` from its call's
+/// arguments.
+pub(crate) fn fill_changes(events: &mut [ToolEvent], calls: &BTreeMap<String, ToolCall>) {
+    for event in events
+        .iter_mut()
+        .filter(|e| e.changes.is_empty() && !e.is_error)
+    {
+        if let Some(call) = event.call_id.as_ref().and_then(|id| calls.get(id)) {
+            event.changes = tool_changes(&call.name, &call.arguments);
+        }
+    }
+}
+
+/// Columns of the raw error text in the detail panel.
+const ERROR_DETAIL_WIDTH: usize = 96;
+
 /// Rows of change shown under each tool in the detail panel.
 pub const TOOL_PREVIEW_ROWS: usize = 4;
 
@@ -1529,17 +1557,13 @@ pub fn entry_lines(entry: &TranscriptEntry) -> Vec<String> {
             Some(warning) => vec![warning],
             None => vec![format!("model: {model} ({})", plain_route_reason(reason))],
         },
-        TranscriptEntry::Usage { usage, .. } => {
-            // Same arithmetic and words as the TUI's per-turn usage note
-            // (`{total} tok · cache {pct}%`); the turn count lives in the
-            // status line on mobile instead. The cache percentage is the
-            // shared `cache_hit_pct` (the canonical arithmetic).
-            let cache = match modron_view::cache_hit_pct(usage) {
-                Some(pct) => format!("cache {pct:.0}%"),
-                None => "cache —".to_string(),
-            };
-            vec![format!("{} tok · {}", usage.total(), cache)]
-        }
+        // One footer per finished user turn (every model call summed).
+        TranscriptEntry::Usage {
+            usage,
+            elapsed_ms,
+            cost_usd,
+            ..
+        } => vec![modron_view::turn_footer(usage, *elapsed_ms, *cost_usd)],
         TranscriptEntry::Compaction {
             summary,
             summarized_events,
@@ -1746,8 +1770,9 @@ pub struct SessionViewModel {
     pub retry: Option<RetryNotice>,
     /// The model the router picked for the current run's latest model turn
     /// (its last `ModelSelected`); a new task clears it. The status line
-    /// shows it whenever set (live or idle after a routed turn), and the
-    /// configured model only when no turn has picked yet.
+    /// shows it while the run is live and has picked; idle (and before a
+    /// pick) it shows the configured model, which is what the next turn
+    /// starts from (a `/model` switch shows at once).
     #[serde(default)]
     pub turn_model: Option<String>,
     /// The current run's tool calls by call id (tool name and arguments),
@@ -1807,6 +1832,10 @@ pub struct SessionViewModel {
     /// The context occupancy (`ContextChanged`, snapshot); `None` hides
     /// the meter.
     pub context: Option<ContextGaugeWire>,
+    /// Changed paths in the working tree (`WorkspaceChanged`, snapshot);
+    /// `None` until counted, and for a directory that is not a git repo.
+    #[serde(default)]
+    pub workspace_dirty: Option<u32>,
     /// The per-turn context cap (`max_input_tokens`), the autocompaction
     /// switch and its trigger fraction (snapshot, `ConfigChanged`). `None`
     /// until the server reports them (an older server never does).
@@ -2115,7 +2144,7 @@ impl ViewModelSnapshot {
         let detail = tool_detail_events(vm);
         // The shared cache-hit arithmetic (None before any tokens).
         let session_cache_pct = modron_view::cache_hit_pct(&vm.cumulative_usage);
-        let routed = vm.turn_model.as_ref();
+        let routed = vm.turn_model.as_ref().filter(|_| vm.running);
         let mut parts = Vec::new();
         let mut part = |kind, text: String| parts.push(StatusPart { kind, text });
         part(
@@ -2170,6 +2199,10 @@ impl ViewModelSnapshot {
         if let Some(folder) = session_folder_name(vm) {
             part(StatusKind::Folder, format!("in {folder}"));
         }
+        // How many files the run left changed (`*3`), hidden at zero.
+        if let Some(dirty) = vm.workspace_dirty.filter(|n| *n > 0) {
+            part(StatusKind::Folder, modron_view::dirty_label(dirty));
+        }
         let status_line = parts
             .iter()
             .map(|p| p.text.as_str())
@@ -2208,7 +2241,25 @@ impl ViewModelSnapshot {
                 .map(|event| modron_view::tool_block_title(&titled(event, &vm.tool_calls)))
                 .collect(),
             turn_summary_line: vm.turn_summary_line(),
-            tool_detail: tool_detail_rows(detail, &vm.tool_calls),
+            // The raw provider error follows the tool rows, so the panel
+            // keeps what the one-line error left out.
+            tool_detail: {
+                let mut rows = tool_detail_rows(detail, &vm.tool_calls);
+                // The newest turn's model calls, one row each.
+                if let Some(TranscriptEntry::Usage { calls, .. }) = vm
+                    .history
+                    .iter()
+                    .rev()
+                    .map(|row| &row.entry)
+                    .find(|entry| matches!(entry, TranscriptEntry::Usage { .. }))
+                {
+                    rows.extend(modron_view::turn_call_rows(calls));
+                }
+                if let Some(raw) = &vm.last_error {
+                    rows.extend(modron_view::error_detail_rows(raw, ERROR_DETAIL_WIDTH));
+                }
+                rows
+            },
             tool_detail_title: if detail.is_empty() {
                 String::new()
             } else {
@@ -2301,7 +2352,10 @@ impl ViewModelSnapshot {
                 })
                 .collect(),
             last_seq: vm.last_seq,
-            last_error: vm.last_error.clone(),
+            last_error: vm
+                .last_error
+                .as_deref()
+                .map(modron_view::provider_error_line),
             last_note: vm.last_note.clone(),
             oauth: vm.oauth.clone(),
             // Rows are rendered at commit time (`commit`/`fold_snapshot`);
@@ -2348,6 +2402,13 @@ pub(crate) struct FoldState {
     /// Event/ToolResult path); guards the live-strip commit at turn end
     /// against servers that send both.
     pub committed_tools: bool,
+    /// When the current run's task landed (epoch ms), to time its footer.
+    turn_started_ms: Option<u64>,
+    /// The tool calls of the current and the closing run (name and
+    /// arguments by call id): a run's tool group commits when the NEXT task
+    /// lands, after the view's own map was cleared, and still needs them to
+    /// name what each edit changed.
+    calls: BTreeMap<String, ToolCall>,
 }
 
 impl FoldState {
@@ -2372,10 +2433,29 @@ impl FoldState {
         self.reset_to_prefix();
     }
 
+    /// Lands the turn footer of a run that ended without a terminal trace
+    /// (nothing when the trace already closed it).
+    pub fn finish_turn_footer(&mut self, vm: &mut SessionViewModel) {
+        let landed: Vec<TranscriptEntry> = self.folder.finish_turn().to_vec();
+        for entry in landed {
+            commit(vm, self.timed(entry));
+        }
+    }
+
     /// A committed tool summary with each call's live duration (the log
     /// carries no times; the live tracker measured them by call id).
     fn timed(&self, mut entry: TranscriptEntry) -> TranscriptEntry {
+        // The turn footer's time: the run's wall clock when it was seen live
+        // (a replay only knows the model time).
+        if let (TranscriptEntry::Usage { elapsed_ms, .. }, Some(started)) =
+            (&mut entry, self.turn_started_ms)
+        {
+            if let Some(now) = modron_view::now_epoch_ms() {
+                *elapsed_ms = Some(now.saturating_sub(started));
+            }
+        }
         if let TranscriptEntry::ToolSummary { events, .. } = &mut entry {
+            fill_changes(events, &self.calls);
             for event in events.iter_mut().filter(|e| e.ms.is_none()) {
                 event.ms = self
                     .tracker
@@ -2392,7 +2472,7 @@ impl FoldState {
     /// committed by now, so later events fold from the prefix forward
     /// (a fresh tool run, named by the prefix's `tool_calls`).
     fn reset_to_prefix(&mut self) {
-        self.folder.reset();
+        self.folder.reset_naming();
         for event in &self.prefix {
             // The prefix's own rows committed when it was folded live;
             // only the folder's naming state (call ids) matters here.
@@ -2403,6 +2483,7 @@ impl FoldState {
 
     /// Fold one live `SessionEvent` into committed rows.
     pub fn fold_event(&mut self, vm: &mut SessionViewModel, event: SessionEvent) {
+        let mut new_run = false;
         // A persisted task echo settles its pending steer (the server
         // injects a steer as a `Task` event, same text): the pending echo
         // gives way to the committed row below, in transcript order.
@@ -2414,6 +2495,8 @@ impl FoldState {
                 // picked a model or called a tool yet.
                 vm.turn_model = None;
                 vm.tool_calls.clear();
+                self.turn_started_ms = modron_view::now_epoch_ms();
+                new_run = true;
             }
         }
         if let SessionEvent::ModelSelected { model, .. } = &event {
@@ -2422,6 +2505,7 @@ impl FoldState {
         if let SessionEvent::Message { message, .. } = &event {
             for call in &message.tool_calls {
                 vm.tool_calls.insert(call.id.clone(), call.clone());
+                self.calls.insert(call.id.clone(), call.clone());
             }
         }
         // A persisted assistant message supersedes the streamed buffer
@@ -2443,6 +2527,10 @@ impl FoldState {
                 self.committed_tools = true;
             }
             commit(vm, self.timed(entry));
+        }
+        if new_run {
+            // The closing run's groups just committed with their changes.
+            self.calls.clear();
         }
         // Usage accounting: persisted Usage events are ground truth.
         if let SessionEvent::Usage { usage, .. } = event {
@@ -2507,7 +2595,10 @@ impl FoldState {
 /// shared strings ONCE here (a poll clones the finished rows; it never
 /// re-runs `entry_lines`). Both stores drop their oldest rows past
 /// [`HISTORY_CAP`].
-pub(crate) fn commit(vm: &mut SessionViewModel, entry: TranscriptEntry) {
+pub(crate) fn commit(vm: &mut SessionViewModel, mut entry: TranscriptEntry) {
+    if let TranscriptEntry::ToolSummary { events, .. } = &mut entry {
+        fill_changes(events, &vm.tool_calls);
+    }
     if let TranscriptEntry::ToolSummary { events, .. } = &entry {
         vm.last_tool_turn = events.clone();
     }
@@ -2534,7 +2625,25 @@ pub(crate) fn fold_snapshot(
     // Snapshot replay becomes the committed history: rendered once here,
     // never again per poll. (The `new_entries` batch carries the typed
     // entries for incremental shells.)
-    let entries = replay(events);
+    let mut entries = if live.running {
+        replay(events)
+    } else {
+        modron_view::replay_idle(events)
+    };
+    // Every call in the log (not only the latest run's) names its change.
+    let mut all_calls: BTreeMap<String, ToolCall> = BTreeMap::new();
+    for event in events {
+        if let SessionEvent::Message { message, .. } = event {
+            for call in &message.tool_calls {
+                all_calls.insert(call.id.clone(), call.clone());
+            }
+        }
+    }
+    for entry in &mut entries {
+        if let TranscriptEntry::ToolSummary { events, .. } = entry {
+            fill_changes(events, &all_calls);
+        }
+    }
     let rows: Vec<RenderedRow> = entries.iter().map(rendered_row).collect();
     // Same rule as `commit`: the newest replayed tool group, or none.
     vm.last_tool_turn = entries
@@ -2613,6 +2722,7 @@ pub(crate) fn fold_snapshot(
         .plan_pending
         .then(|| PendingPlanView::new(&[] as &[PlanItem]));
     vm.context = live.context;
+    vm.workspace_dirty = live.workspace_dirty;
     vm.context_limit = live.max_input_tokens;
     vm.auto_compact = live.auto_compact;
     vm.compact_threshold = live.compact_threshold;
@@ -2739,6 +2849,7 @@ pub(crate) fn fold_turn_done(
     if !lines.is_empty() {
         commit(vm, TranscriptEntry::Swarm { lines });
     }
+    fold.finish_turn_footer(vm);
     // The tracker is the source `fold_tool` re-syncs from: clear it with
     // the view, or the next turn's first tool event re-adds this turn's rows.
     fold.tracker.clear_turn();
@@ -2773,6 +2884,7 @@ pub(crate) fn fold_turn_unfinished(
         );
     }
     fold.committed_tools = false;
+    fold.finish_turn_footer(vm);
     vm.streaming_text.clear();
     vm.streaming_reasoning.clear();
     // The tracker is the source `fold_tool` re-syncs from: clear it with
@@ -3193,9 +3305,16 @@ mod tests {
         vm.running = false;
         assert_eq!(
             model_of(&vm),
-            "strong-model",
-            "idle keeps the last routed model"
+            "configured",
+            "idle shows the model the next turn starts from"
         );
+        vm.model = "pinned-model".into();
+        assert_eq!(
+            model_of(&vm),
+            "pinned-model",
+            "a /model switch shows at once"
+        );
+        vm.model = "configured".into();
         vm.running = true;
         fold.fold_event(
             &mut vm,
@@ -3204,6 +3323,128 @@ mod tests {
             },
         );
         assert_eq!(model_of(&vm), "configured", "a new run starts unpicked");
+    }
+
+    #[test]
+    fn a_provider_error_shows_as_one_line_and_keeps_its_raw_text_in_the_detail() {
+        let raw = "provider `anthropic` error: HTTP 429 Too Many Requests: \
+{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Error\"},\"request_id\":\"req_011CAAAAAAAA\"}";
+        let vm = SessionViewModel {
+            last_error: Some(raw.into()),
+            ..SessionViewModel::default()
+        };
+        let snap = ViewModelSnapshot::from_vm(&vm);
+        assert_eq!(
+            snap.last_error.as_deref(),
+            Some("anthropic: rate limited (429) \u{b7} req_011CAAAA\u{2026}")
+        );
+        assert_eq!(snap.tool_detail[0], "error (full text)");
+        let joined: String = snap.tool_detail[1..]
+            .iter()
+            .map(|r| r.trim_start())
+            .collect();
+        assert_eq!(joined, raw);
+        let plain = SessionViewModel {
+            last_error: Some("not sent: closed".into()),
+            ..SessionViewModel::default()
+        };
+        let snap = ViewModelSnapshot::from_vm(&plain);
+        assert_eq!(snap.last_error.as_deref(), Some("not sent: closed"));
+        assert!(snap.tool_detail.is_empty());
+    }
+
+    #[test]
+    fn the_detail_panel_lists_the_last_turns_model_calls() {
+        let mut vm = SessionViewModel::default();
+        let call = modron_view::TurnCall {
+            model: "m1".into(),
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 20,
+                cached_input_tokens: 50,
+            },
+            latency_ms: Some(1500),
+            cost_usd: None,
+        };
+        commit(
+            &mut vm,
+            TranscriptEntry::Usage {
+                model: "m1".into(),
+                usage: call.usage,
+                elapsed_ms: None,
+                cost_usd: None,
+                calls: vec![call.clone(), call],
+            },
+        );
+        let detail = ViewModelSnapshot::from_vm(&vm).tool_detail;
+        assert_eq!(detail[0], "2 model calls this turn");
+        assert_eq!(detail.len(), 3);
+        assert!(detail[1].contains("m1 \u{b7} 120 tok"), "{detail:?}");
+    }
+
+    #[test]
+    fn a_committed_edit_carries_its_change_rows_live_and_in_a_snapshot() {
+        let edit_call = ToolCall {
+            id: "e1".into(),
+            name: "edit".into(),
+            arguments: serde_json::json!({
+                "path": "a.rs",
+                "old_string": "let a = 1;",
+                "new_string": "let a = 2;\nlet b = 3;"
+            }),
+        };
+        let mut message = Message::assistant("editing");
+        message.tool_calls = vec![edit_call];
+        let events = vec![
+            SessionEvent::Task { text: "go".into() },
+            SessionEvent::Message {
+                parent_id: None,
+                message,
+            },
+            SessionEvent::ToolResult {
+                call_id: "e1".into(),
+                outcome: ToolOutcome::ok("edited a.rs"),
+            },
+            SessionEvent::Task {
+                text: "next".into(),
+            },
+        ];
+        let want: Vec<String> = ["- let a = 1;", "+ let a = 2;", "+ let b = 3;"]
+            .map(String::from)
+            .to_vec();
+        // Live: each event folds in turn.
+        let mut vm = SessionViewModel::default();
+        let mut fold = FoldState::default();
+        for event in events.clone() {
+            fold.fold_event(&mut vm, event);
+        }
+        let live = vm.history.iter().find_map(|row| match &row.entry {
+            TranscriptEntry::ToolSummary { events, .. } => Some(events[0].changes.clone()),
+            _ => None,
+        });
+        assert_eq!(live, Some(want.clone()));
+        // A failed edit shows no change.
+        let mut failed = vec![events[0].clone(), events[1].clone()];
+        failed.push(SessionEvent::ToolResult {
+            call_id: "e1".into(),
+            outcome: ToolOutcome::err("no match"),
+        });
+        failed.push(events[3].clone());
+        let mut vm = SessionViewModel::default();
+        let mut fold = FoldState::default();
+        for event in failed {
+            fold.fold_event(&mut vm, event);
+        }
+        assert!(vm.history.iter().all(|row| match &row.entry {
+            TranscriptEntry::ToolSummary { events, .. } => events[0].changes.is_empty(),
+            _ => true,
+        }));
+        // Long changes fold.
+        let big = serde_json::json!({"path": "a.rs", "content": "1\n2\n3\n4\n5\n6\n7\n8\n9\n10"});
+        let rows = tool_changes("write", &big);
+        assert_eq!(rows.len(), TOOL_CHANGE_ROWS);
+        assert_eq!(rows.last().unwrap(), "\u{2026} 3 more lines");
+        assert!(tool_changes("bash", &serde_json::json!({"command": "ls"})).is_empty());
     }
 
     #[test]
@@ -3242,8 +3483,11 @@ mod tests {
                 output_tokens: 25,
                 cached_input_tokens: 25,
             },
+            elapsed_ms: Some(7300),
+            cost_usd: Some(0.0812),
+            calls: Vec::new(),
         });
-        assert_eq!(rows, vec!["100 tok · cache 33%"]);
+        assert_eq!(rows, vec!["7.3s · 100 tok · cache 33% · $0.08 this turn"]);
     }
 
     #[test]

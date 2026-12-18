@@ -701,6 +701,9 @@ fn turn_end_usage_swarm_and_generative_rows_render_from_the_core_entries() {
     snapshot.history.push(row(TranscriptEntry::Usage {
         model: "claude-opus-5".into(),
         usage: Usage { input_tokens: 1200, output_tokens: 300, cached_input_tokens: 600 },
+        elapsed_ms: Some(7300),
+        cost_usd: Some(0.08),
+        calls: Vec::new(),
     }));
     snapshot.history.push(row(TranscriptEntry::Swarm {
         lines: vec!["[scout] done - 3 turns - last: read".into()],
@@ -713,7 +716,9 @@ fn turn_end_usage_swarm_and_generative_rows_render_from_the_core_entries() {
         },
     }));
     h.push(&snapshot);
-    h.wait_for("usage row", None, |s| s.contains("1500 tok"));
+    h.wait_for("usage row", None, |s| {
+        s.contains("7.3s \u{b7} 1.5k tok \u{b7} cache 50% \u{b7} $0.08 this turn")
+    });
     let screen = h.screen();
     assert!(screen.contains("cache 50%"), "{screen}");
     assert!(screen.contains("[scout] done - 3 turns"), "{screen}");

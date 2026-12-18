@@ -397,6 +397,10 @@ pub struct SessionHandle {
     /// until a run or a `Compact` on this handle computes one. Written
     /// under the seq lock together with its `ContextChanged` frame.
     context: Mutex<Option<ContextGauge>>,
+    /// Changed paths in the working tree after the last run (`git status
+    /// --porcelain` lines); `None` until counted and for a non-git dir.
+    /// Written under the seq lock together with its `WorkspaceChanged`.
+    workspace_dirty: Mutex<Option<u32>>,
     /// The armed scheduled wake (H5a), if any. Written under the seq lock
     /// together with its `WakeChanged` frame (see `arm_wake`).
     wake: Mutex<Option<ArmedWake>>,
@@ -592,6 +596,7 @@ impl SessionHandle {
                 used: gauge.used,
                 window: gauge.window,
             }),
+            workspace_dirty: *lock(&self.workspace_dirty),
             wake: self.wake_wire(),
         }
     }
@@ -1144,6 +1149,30 @@ impl SessionHandle {
         }
     }
 
+    /// Count the changed paths in the session's working directory and
+    /// publish `WorkspaceChanged` when the count moved. A directory that is
+    /// not a git repository (or no git) publishes nothing. Detached: a slow
+    /// `git status` never holds a run's end or an interrupt.
+    pub fn refresh_workspace_detached(self: &Arc<Self>) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let handle = Arc::clone(self);
+            runtime.spawn(async move { handle.refresh_workspace().await });
+        }
+    }
+
+    async fn refresh_workspace(&self) {
+        let dir = self.working_dir();
+        let counted = tokio::task::spawn_blocking(move || changed_paths(&dir)).await;
+        let Ok(Some(dirty)) = counted else {
+            return;
+        };
+        let mut seq = lock(&self.seq);
+        let moved = lock(&self.workspace_dirty).replace(dirty) != Some(dirty);
+        if moved {
+            self.publish_locked(&mut seq, Payload::WorkspaceChanged { dirty });
+        }
+    }
+
     /// [`Self::refresh_context`] without awaiting it, for paths that cannot
     /// await: interrupt aborts the run task, so the run's own refresh never
     /// runs. Does nothing outside a tokio runtime.
@@ -1152,6 +1181,7 @@ impl SessionHandle {
             let handle = Arc::clone(self);
             runtime.spawn(async move { handle.refresh_context().await });
         }
+        self.refresh_workspace_detached();
     }
 
     /// Whether a proposed plan awaits a decision (H2b).
@@ -1839,6 +1869,7 @@ impl SessionHub {
             plan: Mutex::new(Vec::new()),
             plan_pending: AtomicBool::new(false),
             context: Mutex::new(None),
+            workspace_dirty: Mutex::new(None),
             wake: Mutex::new(None),
         });
         sessions.insert(id, Arc::clone(&handle));
@@ -1906,6 +1937,7 @@ impl SessionHub {
             // (success or failure) before the terminal frame. An abort never
             // reaches this point; interrupt refreshes on its own path.
             owner.refresh_context().await;
+            owner.refresh_workspace_detached();
             // The done Notify names the session: the title is read here,
             // with no hub lock held, and only for a successful turn.
             let title = if matches!(end, RunEnd::Turn(Ok(_))) {
@@ -2049,6 +2081,28 @@ impl SessionHub {
     }
 }
 
+/// The number of changed paths in `dir`'s git working tree (the lines of
+/// `git status --porcelain`), or `None` when `dir` is not a repository or
+/// git cannot run.
+fn changed_paths(dir: &std::path::Path) -> Option<u32> {
+    let output = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let lines = output
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .count();
+    Some(u32::try_from(lines).unwrap_or(u32::MAX))
+}
+
 /// The terminal `TurnDone` summary of a user-issued shell run: no answer,
 /// no turns, one tool call when the command ran.
 fn shell_summary(id: SessionId, outcome: &UserShellOutcome) -> WireRunSummary {
@@ -2154,6 +2208,26 @@ mod tests {
     use modron_core::testing::{InMemoryStore, StaticSelector};
     use modron_core::{EngineConfig, ToolRegistry};
     use std::time::Duration;
+
+    #[test]
+    fn changed_paths_counts_porcelain_lines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !git(&["init", "-q"]) {
+            return; // no git on this machine: nothing to count
+        }
+        assert_eq!(changed_paths(dir.path()), Some(0));
+        std::fs::write(dir.path().join("a.txt"), "a").expect("write");
+        std::fs::write(dir.path().join("b.txt"), "b").expect("write");
+        assert_eq!(changed_paths(dir.path()), Some(2));
+    }
 
     fn test_hub() -> SessionHub {
         let hub = SessionHub::empty();

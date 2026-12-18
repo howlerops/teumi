@@ -432,6 +432,13 @@ pub enum Payload {
     /// This is the context figure; cumulative tokens are not context.
     /// Snapshot's `LiveState.context` shows the last value on attach.
     ContextChanged { used: u64, window: u64 },
+    /// The number of changed paths in the session's working tree
+    /// (`git status --porcelain` lines), recomputed after every run ends,
+    /// with `ContextChanged`. Not sent when the directory is not a git
+    /// repository. UI effect: SET the status surface's changed-files count
+    /// (`*3`); 0 hides it. Snapshot's `LiveState.workspace_dirty` shows the
+    /// last value on attach. Additive: older clients ignore the frame.
+    WorkspaceChanged { dirty: u32 },
     /// The session's armed wake changed: set, replaced, cancelled, fired (a
     /// one-shot clears, a recurring one re-arms with a new `next_at_unix`).
     /// UI effect: SET the status surface's wake line from `wake` ("wakes in
@@ -961,6 +968,10 @@ pub struct LiveState {
     /// and the client keeps its meter hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextGaugeWire>,
+    /// Changed paths in the working tree (see `WorkspaceChanged`); absent
+    /// until the server has counted them, and for a non-git directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_dirty: Option<u32>,
     /// The server's approval mode (see the struct docs: sets the label).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_mode: Option<ApprovalModeWire>,
@@ -1915,6 +1926,12 @@ mod tests {
         assert_eq!(json["type"], "context_changed");
         assert_eq!(json["used"], 41_000);
         assert_eq!(json["window"], 128_000);
+
+        let dirty = Frame::event(Some(session), 16, Payload::WorkspaceChanged { dirty: 3 });
+        assert_roundtrip(&dirty);
+        let json = serde_json::to_value(&dirty).unwrap();
+        assert_eq!(json["type"], "workspace_changed");
+        assert_eq!(json["dirty"], 3);
     }
 
     /// Wake / CancelWake (client) and WakeChanged / Notify (server) round-trip

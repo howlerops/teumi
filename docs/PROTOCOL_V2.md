@@ -460,3 +460,21 @@ trailing `handed_off` line is). Old logs have none and load unchanged. An
 older binary reads a log that has these lines by skipping each as a corrupt
 line (the store's warn-and-skip); an older client that receives the live
 `Event` frame cannot decode the variant, as with every additive event.
+
+## 11. Changed-files count (additive)
+
+Server frame `WorkspaceChanged { dirty: u32 }`, and `LiveState.workspace_dirty:
+Option<u32>` on attach:
+
+```
+{"type":"workspace_changed","dirty":3}
+```
+
+After every run ends (the moment `ContextChanged` is sent), the server counts
+the lines of `git status --porcelain` in the session's working directory and
+publishes the count when it moved. A directory that is not a git repository,
+or a machine without git, sends nothing.
+
+Effect: SET the status surface's changed-files count; the status line shows
+`*3` after the folder, and nothing at 0 or before the first count. No other
+state. An older client ignores the frame; an older server never sends it.

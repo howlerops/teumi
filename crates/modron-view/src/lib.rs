@@ -16,8 +16,21 @@
 //!   protocol snapshot).
 
 pub mod agents;
+pub mod errors;
 pub mod gen_ui;
 pub mod slash;
+
+pub use errors::{error_detail_rows, provider_error_line};
+
+/// The status line's changed-files count: `*3`.
+pub fn dirty_label(count: u32) -> String {
+    format!("*{count}")
+}
+
+/// The confirmation a `/model <name>` switch shows (both targets).
+pub fn model_pinned_note(model: &str) -> String {
+    format!("model: {model} (pinned)")
+}
 
 /// The checkbox rows for a standing plan (shared copy: the TUI backfill,
 /// the mobile shell, and the GUI render these verbatim).
@@ -81,6 +94,11 @@ pub struct ToolEvent {
     /// How long the call ran, measured live (absent in a replayed log).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ms: Option<u64>,
+    /// What an `edit`, `edit_lines` or `write` call changed, as `- ` / `+ `
+    /// rows with the rest folded into a `... N more lines` row. Filled by
+    /// the client from the call's arguments; empty for other tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -699,6 +717,90 @@ pub fn tool_summary_line(events: &[ToolEvent]) -> String {
     line
 }
 
+/// One model call inside a user turn, for the turn footer and the detail
+/// panel.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnCall {
+    pub model: String,
+    pub usage: Usage,
+    /// How long the provider call took (the trace's latency).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    /// The call's estimated cost; absent or zero when no price is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+}
+
+/// The per-turn footer under a finished user turn, e.g.
+/// `7.3s · 19k tok · cache 55% · $0.08 this turn`. The time and the cost
+/// are left out when unknown (an unpriced model reports $0).
+pub fn turn_footer(usage: &Usage, elapsed_ms: Option<u64>, cost_usd: Option<f64>) -> String {
+    let mut parts = Vec::new();
+    if let Some(ms) = elapsed_ms {
+        parts.push(tool_duration(ms));
+    }
+    parts.push(format!("{} tok", turn_tokens(usage.total())));
+    if let Some(pct) = cache_hit_pct(usage) {
+        parts.push(format!("cache {pct:.0}%"));
+    }
+    let mut line = parts.join(" \u{b7} ");
+    if let Some(cost) = cost_usd.filter(|c| *c > 0.0) {
+        line.push_str(&format!(" \u{b7} {}", cost_label(cost)));
+    }
+    line.push_str(" this turn");
+    line
+}
+
+/// A turn's token count: exact below a thousand, one decimal to ten
+/// thousand (`1.1k`), then whole thousands (`19k`).
+fn turn_tokens(n: u64) -> String {
+    if n < 1_000 {
+        n.to_string()
+    } else if n < 10_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        compact_tokens(n)
+    }
+}
+
+/// A dollar estimate: `$0.08`, and `<$0.01` below a cent.
+pub fn cost_label(cost: f64) -> String {
+    if cost < 0.005 {
+        "<$0.01".to_string()
+    } else if cost < 10.0 {
+        format!("${cost:.2}")
+    } else {
+        format!("${cost:.0}")
+    }
+}
+
+/// The detail panel's rows for a turn's model calls: a title, then one row
+/// per call (`model · tokens · cache · time · cost`).
+pub fn turn_call_rows(calls: &[TurnCall]) -> Vec<String> {
+    if calls.is_empty() {
+        return Vec::new();
+    }
+    let noun = if calls.len() == 1 { "call" } else { "calls" };
+    let mut rows = vec![format!("{} model {noun} this turn", calls.len())];
+    for call in calls {
+        let mut parts = vec![
+            call.model.clone(),
+            format!("{} tok", turn_tokens(call.usage.total())),
+        ];
+        if let Some(pct) = cache_hit_pct(&call.usage) {
+            parts.push(format!("cache {pct:.0}%"));
+        }
+        if let Some(ms) = call.latency_ms {
+            parts.push(tool_duration(ms));
+        }
+        if let Some(cost) = call.cost_usd.filter(|c| *c > 0.0) {
+            parts.push(cost_label(cost));
+        }
+        rows.push(format!("    {}", parts.join(" \u{b7} ")));
+    }
+    rows
+}
+
 /// One replayed transcript row (renderer-agnostic: plain text + semantics).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -728,8 +830,20 @@ pub enum TranscriptEntry {
     },
     /// Model-selection note.
     Model { model: String, reason: String },
-    /// Usage accounting for one turn.
-    Usage { model: String, usage: Usage },
+    /// One user turn's usage footer: every model call of the turn summed
+    /// (`usage`), the last model that ran, how long the turn took when the
+    /// client could tell, its estimated cost when the server priced it, and
+    /// each call's own figures (the detail panel lists them).
+    Usage {
+        model: String,
+        usage: Usage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        calls: Vec<TurnCall>,
+    },
     /// Compaction note.
     Compaction {
         summary: String,
@@ -825,6 +939,11 @@ pub struct ReplayFolder {
     // The previous message was the finish gate's self-check nudge: a
     // one-line assistant reply to it folds into a harness note.
     after_self_check: bool,
+    // The model of the last `Model` row, so a row lands only on a change.
+    shown_model: Option<String>,
+    // The open user turn's model calls, summed into one footer row when
+    // the turn ends (its terminal trace, or the next task).
+    calls: Vec<TurnCall>,
 }
 
 impl ReplayFolder {
@@ -839,6 +958,29 @@ impl ReplayFolder {
         self.call_titles.clear();
         self.turn_tools.clear();
         self.after_self_check = false;
+        self.shown_model = None;
+        self.calls.clear();
+    }
+
+    /// Forget the folded rows and the tool naming, but not the turn state
+    /// (the last shown model, the open turn's calls, a pending self-check
+    /// reply): a live client resets the naming at every tool boundary and
+    /// the turn goes on.
+    pub fn reset_naming(&mut self) {
+        self.entries.clear();
+        self.call_names.clear();
+        self.call_titles.clear();
+        self.turn_tools.clear();
+    }
+
+    /// Closes the open turn when its run ended without a terminal trace
+    /// (the live `TurnDone`, an interrupted run): the held tools and the
+    /// turn footer land. Returns what landed.
+    pub fn finish_turn(&mut self) -> &[TranscriptEntry] {
+        let start = self.entries.len();
+        self.flush_tools();
+        self.flush_turn();
+        &self.entries[start..]
     }
 
     /// Fold one event; returns the entries it produced (zero or more).
@@ -858,6 +1000,7 @@ impl ReplayFolder {
         match event {
             SessionEvent::Task { text } => {
                 self.flush_tools();
+                self.flush_turn();
                 self.entries
                     .push(TranscriptEntry::Task { text: text.clone() });
             }
@@ -958,16 +1101,23 @@ impl ReplayFolder {
             }
             SessionEvent::ModelSelected { model, reason, .. } => {
                 self.flush_tools();
-                self.entries.push(TranscriptEntry::Model {
-                    model: model.clone(),
-                    reason: reason.clone(),
-                });
+                // A row only when the model changed (or on a sign-in
+                // fallback, which always warns).
+                let changed = self.shown_model.as_deref() != Some(model.as_str());
+                if changed || reason.contains("tier fallback") {
+                    self.entries.push(TranscriptEntry::Model {
+                        model: model.clone(),
+                        reason: reason.clone(),
+                    });
+                }
+                self.shown_model = Some(model.clone());
             }
             SessionEvent::Usage { model, usage } => {
                 self.flush_tools();
-                self.entries.push(TranscriptEntry::Usage {
+                self.calls.push(TurnCall {
                     model: model.clone(),
                     usage: *usage,
+                    ..TurnCall::default()
                 });
             }
             SessionEvent::Compaction {
@@ -1004,8 +1154,56 @@ impl ReplayFolder {
                 self.entries
                     .push(TranscriptEntry::Note { text: text.clone() });
             }
+            // A per-call trace prices and times the call just counted; the
+            // run's terminal record closes the turn's footer.
+            SessionEvent::TurnTrace {
+                latency_ms,
+                cost_usd,
+                verifier: None,
+                failure_label,
+                ..
+            } => match failure_label {
+                None => {
+                    if let Some(call) = self.calls.last_mut() {
+                        call.latency_ms = *latency_ms;
+                        call.cost_usd = *cost_usd;
+                    }
+                }
+                Some(_) => {
+                    self.flush_tools();
+                    self.flush_turn();
+                }
+            },
             SessionEvent::TurnTrace { .. } | SessionEvent::Checkpoint { .. } => {}
         }
+    }
+
+    /// Lands the open turn's footer row: its calls summed. Nothing when the
+    /// turn made no model call.
+    fn flush_turn(&mut self) {
+        let calls = std::mem::take(&mut self.calls);
+        let Some(last) = calls.last() else {
+            return;
+        };
+        let mut usage = Usage::default();
+        let mut latency = 0u64;
+        let mut cost = 0.0f64;
+        for call in &calls {
+            usage.input_tokens += call.usage.input_tokens;
+            usage.output_tokens += call.usage.output_tokens;
+            usage.cached_input_tokens += call.usage.cached_input_tokens;
+            latency += call.latency_ms.unwrap_or(0);
+            cost += call.cost_usd.unwrap_or(0.0);
+        }
+        self.entries.push(TranscriptEntry::Usage {
+            model: last.model.clone(),
+            usage,
+            // Model time only: a replay has no clock. A live client
+            // replaces it with the turn's wall time.
+            elapsed_ms: (latency > 0).then_some(latency),
+            cost_usd: (cost > 0.0).then_some(cost),
+            calls: calls.clone(),
+        });
     }
 
     /// Flush accumulated tool events into one summary row when the event
@@ -1046,6 +1244,18 @@ pub fn replay(events: &[SessionEvent]) -> Vec<TranscriptEntry> {
     for event in events {
         folder.push(event);
     }
+    folder.into_entries()
+}
+
+/// [`replay`] of the log of a session that is NOT mid-run: a last turn that
+/// never wrote its terminal trace (an interrupted or failed run, an older
+/// log) still gets its footer.
+pub fn replay_idle(events: &[SessionEvent]) -> Vec<TranscriptEntry> {
+    let mut folder = ReplayFolder::new();
+    for event in events {
+        folder.push(event);
+    }
+    folder.finish_turn();
     folder.into_entries()
 }
 
@@ -1414,7 +1624,7 @@ mod tests {
 
     #[test]
     fn replay_builds_display_entries_from_a_log() {
-        let entries = replay(&fixture_events());
+        let entries = replay_idle(&fixture_events());
         let kinds: Vec<&str> = entries
             .iter()
             .map(|e| match e {
@@ -1661,6 +1871,205 @@ mod tests {
             entries.len(),
             4,
             "one row per Review event after the message"
+        );
+    }
+}
+
+#[cfg(test)]
+mod turn_meta_tests {
+    use super::*;
+    use modron_types::Usage;
+
+    fn selected(model: &str) -> SessionEvent {
+        SessionEvent::ModelSelected {
+            model: model.into(),
+            reason: "default".into(),
+            action: None,
+            context_tokens: None,
+        }
+    }
+
+    fn usage_of(model: &str, input: u64, output: u64, cached: u64) -> SessionEvent {
+        SessionEvent::Usage {
+            model: model.into(),
+            usage: Usage {
+                input_tokens: input,
+                output_tokens: output,
+                cached_input_tokens: cached,
+            },
+        }
+    }
+
+    fn trace(latency: u64, cost: f64) -> SessionEvent {
+        SessionEvent::TurnTrace {
+            turn: 1,
+            harness_version: "t".into(),
+            provider: "p".into(),
+            model: "m".into(),
+            prompt_hash: None,
+            latency_ms: Some(latency),
+            cost_usd: Some(cost),
+            usage: None,
+            verifier: None,
+            failure_label: None,
+        }
+    }
+
+    fn stop() -> SessionEvent {
+        SessionEvent::TurnTrace {
+            turn: 2,
+            harness_version: "t".into(),
+            provider: String::new(),
+            model: String::new(),
+            prompt_hash: None,
+            latency_ms: None,
+            cost_usd: None,
+            usage: None,
+            verifier: None,
+            failure_label: Some("end_turn".into()),
+        }
+    }
+
+    fn task(text: &str) -> SessionEvent {
+        SessionEvent::Task { text: text.into() }
+    }
+
+    #[test]
+    fn a_turn_with_many_calls_gets_one_footer_and_one_model_row() {
+        let events = vec![
+            task("a"),
+            selected("m1"),
+            usage_of("m1", 100, 20, 50),
+            trace(1000, 0.01),
+            selected("m1"),
+            usage_of("m1", 200, 30, 100),
+            trace(2500, 0.02),
+            stop(),
+            task("b"),
+            selected("m1"),
+            usage_of("m1", 10, 5, 0),
+            trace(500, 0.0),
+            stop(),
+        ];
+        let entries = replay(&events);
+        let kinds: Vec<&str> = entries
+            .iter()
+            .map(|e| match e {
+                TranscriptEntry::Task { .. } => "task",
+                TranscriptEntry::Model { .. } => "model",
+                TranscriptEntry::Usage { .. } => "usage",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["task", "model", "usage", "task", "usage"],
+            "{entries:?}"
+        );
+        let TranscriptEntry::Usage {
+            usage,
+            elapsed_ms,
+            cost_usd,
+            calls,
+            ..
+        } = &entries[2]
+        else {
+            panic!("usage row");
+        };
+        assert_eq!(usage.total(), 350);
+        assert_eq!(*elapsed_ms, Some(3500));
+        assert!((cost_usd.unwrap() - 0.03).abs() < 1e-9);
+        assert_eq!(calls.len(), 2);
+        // An unpriced turn carries no cost.
+        let TranscriptEntry::Usage { cost_usd, .. } = &entries[4] else {
+            panic!("usage row")
+        };
+        assert_eq!(*cost_usd, None);
+    }
+
+    #[test]
+    fn a_model_change_shows_a_row_and_a_live_fold_agrees_with_the_replay() {
+        let events = vec![
+            task("a"),
+            selected("m1"),
+            usage_of("m1", 1, 1, 0),
+            stop(),
+            task("b"),
+            selected("m2"),
+            usage_of("m2", 1, 1, 0),
+            stop(),
+        ];
+        let whole = replay(&events);
+        let models: Vec<&str> = whole
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::Model { model, .. } => Some(model.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(models, ["m1", "m2"]);
+        let mut folder = ReplayFolder::new();
+        let mut live = Vec::new();
+        for event in &events {
+            live.extend(folder.push(event).to_vec());
+        }
+        assert_eq!(live, whole);
+    }
+
+    #[test]
+    fn a_log_cut_mid_run_holds_its_footer_until_the_run_ends() {
+        let events = vec![task("a"), selected("m"), usage_of("m", 5, 5, 0)];
+        assert!(!replay(&events)
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::Usage { .. })));
+        assert!(replay_idle(&events)
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::Usage { .. })));
+    }
+
+    #[test]
+    fn an_unfinished_turn_closes_on_the_next_task_or_finish_turn() {
+        let mut folder = ReplayFolder::new();
+        for event in [task("a"), selected("m"), usage_of("m", 5, 5, 0)] {
+            folder.push(&event);
+        }
+        let landed = folder.finish_turn().to_vec();
+        assert!(matches!(landed.as_slice(), [TranscriptEntry::Usage { .. }]));
+        assert!(
+            folder.finish_turn().is_empty(),
+            "closing twice adds nothing"
+        );
+    }
+
+    #[test]
+    fn the_footer_and_the_call_rows_read_plainly() {
+        let usage = Usage {
+            input_tokens: 15_000,
+            output_tokens: 4_000,
+            cached_input_tokens: 8_250,
+        };
+        assert_eq!(
+            turn_footer(&usage, Some(7300), Some(0.0812)),
+            "7.3s \u{b7} 19k tok \u{b7} cache 55% \u{b7} $0.08 this turn"
+        );
+        assert_eq!(
+            turn_footer(&usage, None, Some(0.0)),
+            "19k tok \u{b7} cache 55% this turn"
+        );
+        assert_eq!(cost_label(0.001), "<$0.01");
+        assert_eq!(cost_label(12.4), "$12");
+        let calls = vec![TurnCall {
+            model: "m".into(),
+            usage,
+            latency_ms: Some(2100),
+            cost_usd: Some(0.05),
+        }];
+        assert_eq!(
+            turn_call_rows(&calls),
+            [
+                "1 model call this turn",
+                "    m \u{b7} 19k tok \u{b7} cache 55% \u{b7} 2.1s \u{b7} $0.05"
+            ]
         );
     }
 }
