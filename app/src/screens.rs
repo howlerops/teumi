@@ -33,6 +33,7 @@ use modron_mobile_core::view::{
 use crate::help::{HELP_TABS, HELP_VISIBLE};
 use crate::nav::{FormKind, NavStep, NavView, PickerRow, Screen};
 use modron_mobile_core::view::REMOVE_LABEL;
+use modron_mobile_core::view::{auth_reuse_hint, AUTH_ROW_REUSE_LABEL};
 use modron_mobile_core::view::{
     CLOUD_ACCOUNTS_EMPTY_LABEL, CLOUD_ACCOUNTS_LABEL, CLOUD_ACCOUNT_ADD_LABEL,
     CLOUD_ACCOUNT_PICK_LABEL, CLOUD_BRANCH_LABEL, CLOUD_LABEL, CLOUD_NO_ACCOUNT_LABEL,
@@ -611,10 +612,13 @@ fn auth_row(
         // The keys for the selected row (the web draws them as buttons).
         let hint = move || {
             nav.with(|n| {
-                n.auth
-                    .get(i)
-                    .filter(|_| n.selected == i)
-                    .map(|r| auth_row_hint(r.oauth_capable, r.state(n.auth_progress.as_ref())))
+                n.auth.get(i).filter(|_| n.selected == i).map(|r| {
+                    let keys = auth_row_hint(r.oauth_capable, r.state(n.auth_progress.as_ref()));
+                    match r.reuse.as_deref().filter(|_| !r.signed_in()) {
+                        Some(source) => format!("{} \u{00b7} {keys}", auth_reuse_hint(source)),
+                        None => keys,
+                    }
+                })
             })
             .unwrap_or_default()
         };
@@ -632,12 +636,33 @@ fn auth_row(
         let press = row.role(AccessibilityRole::Button).on_press(move || {
             let _ = actions.send(UiAction::Nav(NavStep::ActivateRow(i)));
         });
-        view().flex_row().child(press).child(when(
-            move || nav.with(|n| n.auth.get(i).is_some_and(|r| r.signed_in())),
-            move || {
-                tap(REMOVE_LABEL, remove_actions.clone(), UiAction::Nav(NavStep::AskAuthRemove(i)))
-            },
-        ))
+        // A row with a sign-in another tool holds offers to reuse it.
+        let reuse_actions = remove_actions.clone();
+        view()
+            .flex_row()
+            .child(press)
+            .child(when(
+                move || {
+                    nav.with(|n| n.auth.get(i).is_some_and(|r| r.reuse.is_some() && !r.signed_in()))
+                },
+                move || {
+                    tap(
+                        AUTH_ROW_REUSE_LABEL,
+                        reuse_actions.clone(),
+                        UiAction::Nav(NavStep::ReuseRow(i)),
+                    )
+                },
+            ))
+            .child(when(
+                move || nav.with(|n| n.auth.get(i).is_some_and(|r| r.signed_in())),
+                move || {
+                    tap(
+                        REMOVE_LABEL,
+                        remove_actions.clone(),
+                        UiAction::Nav(NavStep::AskAuthRemove(i)),
+                    )
+                },
+            ))
     } else {
         row
     }

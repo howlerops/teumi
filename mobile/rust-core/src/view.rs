@@ -589,6 +589,39 @@ pub fn setup_step_line(step: u8, provider: Option<&str>) -> String {
     };
     format!("set up modron - step {step} of {SETUP_STEPS}: {what}")
 }
+/// The terminal's key on a credentials row whose provider has a sign-in
+/// another tool holds (`ProviderSetupWire::reusable`): reuse it.
+pub const AUTH_REUSE_KEY: &str = "u";
+
+/// The reuse action on such a row: `u reuse the Claude Code sign-in` (the
+/// terminal's hint), and the web's button.
+pub fn auth_reuse_hint(source: &str) -> String {
+    format!("{AUTH_REUSE_KEY} reuse the {source} sign-in")
+}
+pub const AUTH_ROW_REUSE_LABEL: &str = "reuse sign-in";
+
+/// The setup line naming the sign-ins other tools hold, one per provider:
+/// `found your Claude Code sign-in (anthropic) - u on its row reuses it`.
+/// `None` when there are none.
+pub fn setup_reuse_line(reusable: &[modron_protocol::ReusableSigninWire]) -> Option<String> {
+    if reusable.is_empty() {
+        return None;
+    }
+    let found = reusable
+        .iter()
+        .map(|r| format!("your {} sign-in ({})", r.source, r.provider))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let rows = if reusable.len() == 1 {
+        "its row"
+    } else {
+        "a row"
+    };
+    Some(format!(
+        "found {found} - {AUTH_REUSE_KEY} on {rows} reuses it"
+    ))
+}
+
 /// Row hints: an OAuth-capable provider signs in through the browser on the
 /// server; a key-only provider takes a pasted key (old TUI AuthMethod labels).
 pub const AUTH_SIGN_IN_HINT: &str = "sign in (browser)";
@@ -4542,6 +4575,29 @@ mod auth_copy_tests {
             "enter replace the API key \u{00b7} d sign out"
         );
         assert_eq!(AUTH_KEY_KEY, "k");
+        let claude = modron_protocol::ReusableSigninWire {
+            provider: "anthropic".into(),
+            source: "Claude Code".into(),
+        };
+        let codex = modron_protocol::ReusableSigninWire {
+            provider: "chatgpt".into(),
+            source: "Codex CLI".into(),
+        };
+        assert_eq!(setup_reuse_line(&[]), None);
+        assert_eq!(
+            setup_reuse_line(std::slice::from_ref(&claude)).as_deref(),
+            Some("found your Claude Code sign-in (anthropic) - u on its row reuses it")
+        );
+        assert_eq!(
+            setup_reuse_line(&[claude, codex]).as_deref(),
+            Some(
+                "found your Claude Code sign-in (anthropic) and your Codex CLI sign-in (chatgpt) - u on a row reuses it"
+            )
+        );
+        assert_eq!(
+            auth_reuse_hint("Claude Code"),
+            "u reuse the Claude Code sign-in"
+        );
     }
 
     #[test]

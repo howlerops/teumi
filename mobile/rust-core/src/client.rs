@@ -1188,6 +1188,19 @@ impl RemoteClient {
         ))
     }
 
+    /// Reuse a sign-in another tool on the server's machine holds (listed in
+    /// the setup mark's `reusable`); the outcome arrives as a note and the
+    /// refreshed rows land in `state().providers`.
+    pub fn auth_reuse(&self, session_id: Uuid, provider: &str) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::AuthReuse {
+                session_id,
+                provider: provider.into(),
+            },
+        ))
+    }
+
     /// Remove a provider's saved credential (the env-file key and Modron's
     /// own sign-in tokens). The outcome arrives as a note and the refreshed
     /// rows land in `state().providers`.
@@ -2365,6 +2378,7 @@ mod tests {
                 setup: Some(modron_protocol::ProviderSetupWire {
                     provider: "anthropic".into(),
                     reason: "anthropic: no API key - add one below".into(),
+                    reusable: Vec::new(),
                 }),
             },
         );

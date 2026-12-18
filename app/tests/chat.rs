@@ -1113,6 +1113,7 @@ fn no_provider_snapshot() -> ViewModelSnapshot {
         provider_setup: Some(modron_protocol::ProviderSetupWire {
             provider: "anthropic".into(),
             reason: "anthropic: no API key \u{2014} add one below".into(),
+            reusable: Vec::new(),
         }),
         ..Default::default()
     }
