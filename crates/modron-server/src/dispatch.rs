@@ -1914,7 +1914,11 @@ async fn handle_auth_set_key(
             // going absent (uncorrelated, like auth_remove's refresh).
             send(
                 ctx,
-                reply(None, None, auth_providers_payload(state.hub.provider_setup())),
+                reply(
+                    None,
+                    None,
+                    auth_providers_payload(state.hub.provider_setup()),
+                ),
             );
         }
         Err(e) => send(ctx, error(request_id, format!("cannot save key: {e}"))),
@@ -1967,7 +1971,11 @@ fn handle_auth_remove(
             // note above. Clients fold this frame by its payload.
             send(
                 ctx,
-                reply(None, None, auth_providers_payload(_state.hub.provider_setup())),
+                reply(
+                    None,
+                    None,
+                    auth_providers_payload(_state.hub.provider_setup()),
+                ),
             );
         }
         Err(message) => send(ctx, error(request_id, message)),
@@ -2016,7 +2024,11 @@ fn handle_auth_import(
             );
             send(
                 ctx,
-                reply(None, None, auth_providers_payload(state.hub.provider_setup())),
+                reply(
+                    None,
+                    None,
+                    auth_providers_payload(state.hub.provider_setup()),
+                ),
             );
         }
         Err(e) => send(
@@ -2404,9 +2416,7 @@ fn importable_signins() -> Vec<modron_protocol::ImportableSignInWire> {
         .collect()
 }
 
-fn auth_providers_payload(
-    setup: Option<modron_protocol::ProviderSetupWire>,
-) -> Payload {
+fn auth_providers_payload(setup: Option<modron_protocol::ProviderSetupWire>) -> Payload {
     Payload::AuthProviders {
         rows: auth_provider_rows(),
         setup,
