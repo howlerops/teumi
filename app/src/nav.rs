@@ -1262,8 +1262,12 @@ impl Nav {
         }
         // The session's provider comes with its snapshot, which can arrive
         // after the provider rows: wait for it, or a mock session would be
-        // judged as having no provider at all.
-        if self.first_run_done || snapshot.providers.is_empty() || snapshot.provider.is_empty() {
+        // judged as having no provider at all. A server that reports its
+        // no-provider setup state has no session provider to wait for: its
+        // sessions start with none, so waiting would never open setup.
+        let waiting_for_provider =
+            snapshot.provider.is_empty() && snapshot.provider_setup.is_none();
+        if self.first_run_done || snapshot.providers.is_empty() || waiting_for_provider {
             return Vec::new();
         }
         self.first_run_done = true;
@@ -2636,6 +2640,32 @@ mod auth_tests {
         assert!(lines[2].contains("esc skips"), "{lines:?}");
         // The same snapshot again does not reopen or restart anything.
         assert!(nav.first_run(&snap).is_empty());
+    }
+
+    /// A live no-provider server starts its sessions with no provider at
+    /// all (the status bar shows none), so setup must not wait for one.
+    #[test]
+    fn a_no_provider_server_opens_setup_even_when_the_session_has_no_provider() {
+        let mut nav = Nav::default();
+        let mut snap = no_provider();
+        snap.provider = String::new();
+        nav.observe(&snap);
+        assert_eq!(nav.first_run(&snap), vec![UiAction::ListAuth]);
+        assert_eq!(nav.top(), Screen::Auth);
+        assert_eq!(nav.view().setup_lines[1], "anthropic: no API key \u{2014} add one below");
+    }
+
+    /// Without the server's setup mark, an empty session provider still
+    /// means "the snapshot has not arrived yet": nothing opens.
+    #[test]
+    fn an_empty_session_provider_without_the_setup_mark_still_waits() {
+        let mut nav = Nav::default();
+        let mut snap = no_provider();
+        snap.provider = String::new();
+        snap.provider_setup = None;
+        nav.observe(&snap);
+        assert!(nav.first_run(&snap).is_empty());
+        assert_eq!(nav.top(), Screen::Chat);
     }
 
     #[test]
