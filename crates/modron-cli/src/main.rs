@@ -1326,6 +1326,13 @@ fn build_agent_opt(
     // `[tools] compress_output` (MODRON_COMPRESS_OUTPUT wins): bash output
     // trimming is process-wide, set once here before any tool runs.
     modron_tools::compress::configure(cfg.tools.as_ref().and_then(|t| t.compress_output));
+    // `[cache] ttl`: prompt-cache lifetime, process-wide, body-only.
+    if let Some(value) = cfg.cache.as_ref().and_then(|c| c.ttl.as_deref()) {
+        match modron_providers::CacheTtl::parse(value) {
+            Some(ttl) => modron_providers::set_cache_ttl(ttl),
+            None => anyhow::bail!("[cache].ttl must be \"5m\" or \"1h\", got \"{value}\""),
+        }
+    }
     // Precedence: engine default < [compaction] in config.toml < CLI flags.
     let mut compaction = CompactionPolicy::default();
     if let Some(section) = &cfg.compaction {
@@ -1765,10 +1772,11 @@ fn build_agent_opt(
             None => match &pair {
                 // Pair mode replaces per-turn routing: every lead turn runs
                 // on the lead model; the partner runs as the `partner` agent.
-                Some(pair) => Arc::new(modron_core::subagent::ForcedSelector::pin(
+                Some(pair) => Arc::new(modron_core::subagent::ForcedSelector::pin_labeled(
                     router,
                     pair.lead.0.clone(),
                     pair.lead.1.clone(),
+                    "pair lead",
                 )),
                 None => router,
             },
@@ -1786,10 +1794,11 @@ fn build_agent_opt(
             // fallback must never silently swap it.
             tier_fallbacks = None;
             // A pin (H7c): roles yield to it, exactly like a persona model.
-            Arc::new(modron_core::subagent::ForcedSelector::pin(
+            Arc::new(modron_core::subagent::ForcedSelector::pin_labeled(
                 router,
                 engine_config.default_model.clone(),
                 choice.id(),
+                pin_reason_label(cli.model.is_some(), cfg.default_model.is_some()),
             )) as Arc<dyn modron_core::ModelSelector>
         }
         _ => router,
@@ -1807,6 +1816,18 @@ fn build_agent_opt(
         store,
         resume: cli.resume.flatten(),
     })
+}
+
+/// What the per-turn model row says about a `--provider` pin: the flag that
+/// chose the model, the config default, or only the provider.
+fn pin_reason_label(model_flag: bool, config_default: bool) -> &'static str {
+    if model_flag {
+        "pinned by --model"
+    } else if config_default {
+        "set in config"
+    } else {
+        "pinned by --provider"
+    }
 }
 
 /// Every factory-buildable provider id except "mock" (what a session can
@@ -4155,7 +4176,7 @@ fn print_usage_table(events: &[SessionEvent]) -> anyhow::Result<()> {
     println!();
     println!(
         "usage per model (provider-reported; cost is ESTIMATED from the catalog; \
-         cache hit = cached/(input+cached)):"
+         cache hit = cached/input):"
     );
     println!(
         "{:<24} {:>10} {:>10} {:>10} {:>10} {:>14}",
@@ -4220,10 +4241,11 @@ fn print_subagent_split(order: &[String], per_model: &HashMap<String, Usage>) {
 }
 
 /// Provider-reported cache-hit rate as a rounded percentage: cached input
-/// over all input (cached tokens ride outside `input_tokens` on some
-/// providers). `0%` when nothing was cached — never a blank or a guess.
+/// over all input (`cached_input_tokens` is the cache-read PORTION of
+/// `input_tokens`, see modron-types `Usage`). `0%` when nothing was
+/// cached - never a blank or a guess.
 fn cache_hit_column(usage: &Usage) -> String {
-    let all_input = usage.input_tokens + usage.cached_input_tokens;
+    let all_input = usage.input_tokens;
     if all_input == 0 {
         return "0%".to_string();
     }
@@ -4252,6 +4274,37 @@ fn print_usage_row(model: &str, usage: &Usage, cost: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_provider_pin_names_what_pinned_the_model() {
+        assert_eq!(pin_reason_label(true, true), "pinned by --model");
+        assert_eq!(pin_reason_label(false, true), "set in config");
+        assert_eq!(pin_reason_label(false, false), "pinned by --provider");
+    }
+
+    #[test]
+    fn a_labeled_pin_leads_the_reason_with_its_label() {
+        use modron_core::ModelSelector;
+        let inner: Arc<dyn ModelSelector> = Arc::new(modron_router::HeuristicSelector::default());
+        let pin = modron_core::subagent::ForcedSelector::pin_labeled(
+            inner,
+            "claude-sonnet-5-5",
+            "anthropic",
+            pin_reason_label(true, false),
+        );
+        let choice = pin.select(&modron_core::SelectRequest {
+            task: "rename a function".into(),
+            action: modron_core::ActionKind::Edit,
+            context_tokens: 100,
+            budget_remaining_usd: None,
+        });
+        assert_eq!(choice.model, "claude-sonnet-5-5");
+        assert!(
+            choice.reason.starts_with("pinned by --model: "),
+            "{}",
+            choice.reason
+        );
+        assert!(pin.pinned());
+    }
 
     #[test]
     fn only_bare_modron_and_modron_tui_start_the_app() {
@@ -4565,7 +4618,7 @@ mod tests {
     #[test]
     fn cache_hit_column_is_provider_reported_share() {
         let usage = Usage {
-            input_tokens: 750,
+            input_tokens: 1000,
             output_tokens: 10,
             cached_input_tokens: 250,
         };
