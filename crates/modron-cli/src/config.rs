@@ -73,6 +73,9 @@ pub struct Config {
     /// Router tuning (Phase-3a R1): tier models, mode, per-action overrides.
     #[serde(default)]
     pub router: Option<RouterConfig>,
+    /// Pair mode: a strong lead hands broad or long work to a cheap partner.
+    #[serde(default)]
+    pub pair: Option<PairConfig>,
     /// LLM routing judge (Phase-3b M3): any OpenAI-compatible provider as a
     /// pure routing agent (e.g. Ollama + a 0.5B model locally).
     #[serde(default)]
@@ -311,6 +314,24 @@ pub fn model_roles(cfg: &Config) -> modron_core::ModelRoles {
         critic: clean(roles.critic),
         summary: clean(roles.summary),
     }
+}
+
+/// `[pair]` section: lead/partner pair mode. Every field is optional; with
+/// none set, pair mode turns itself on when a partner is available (see
+/// `modron_router::pair`) and `[router]`, `[judge]` and `[kev]` are unset.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+pub struct PairConfig {
+    /// `true` = always try pair mode, `false` = never. Unset = automatic.
+    pub enabled: Option<bool>,
+    /// Lead model (default: the run's model when one is set, else the
+    /// strongest-tier model of your signed-in providers).
+    pub lead: Option<String>,
+    /// Partner model (default: picked from your signed-in providers).
+    pub partner: Option<String>,
+    /// Model turns the partner may take per hand-off (default 80).
+    pub partner_max_turns: Option<u32>,
+    /// Token budget per hand-off (default 200000, the delegate maximum).
+    pub partner_budget_tokens: Option<u64>,
 }
 
 /// `[router]` section (Phase-3a R1).

@@ -15,6 +15,7 @@
 pub mod auto_tiers;
 pub mod catalog;
 pub mod learned;
+pub mod pair;
 pub mod selector;
 
 pub use auto_tiers::{derive_tier_candidates, derive_tiers, TierCandidates};

@@ -495,6 +495,15 @@ struct Cli {
     /// Maximum agent turns (model calls) for this run.
     #[arg(long, global = true)]
     max_turns: Option<u32>,
+    /// Pair mode: a strong lead model hands broad or long work to a cheap
+    /// partner model. On by default when your signed-in providers offer a
+    /// partner; `--pair` asks for it even when [router] is configured.
+    #[arg(long, global = true, conflicts_with = "no_pair")]
+    pair: bool,
+    /// Turn pair mode off for this run (route each turn as before). Also
+    /// `[pair] enabled = false` in config.toml.
+    #[arg(long, global = true)]
+    no_pair: bool,
     /// Working directory the tools run in.
     #[arg(long, default_value = ".", global = true)]
     working_dir: PathBuf,
@@ -1621,6 +1630,35 @@ fn build_agent_with(
     for (name, spec) in personas.iter_mut() {
         resolve_agent_model(name, spec);
     }
+    // Pair mode (lead + cheap partner): resolved before the router so the
+    // router's startup note is skipped when pair mode replaces it.
+    let pair = {
+        let authed: Vec<String> = providers.keys().cloned().collect();
+        resolve_pair(
+            cli,
+            cfg,
+            persona.as_ref().and_then(|p| p.model.as_deref()),
+            (
+                &engine_config.default_model,
+                &engine_config.default_provider,
+            ),
+            model_explicit || cli.provider.is_some(),
+            &authed,
+        )
+    };
+    if let Some(pair) = &pair {
+        if !personas.contains_key(modron_router::pair::PARTNER_AGENT) {
+            personas.insert(
+                modron_router::pair::PARTNER_AGENT.to_string(),
+                partner_agent(pair),
+            );
+        }
+        engine_config.role_prompt = lead_prompt(pair);
+        eprintln!(
+            "note: pair mode — lead: {} ({}), partner: {} ({}). Off: --no-pair or [pair] enabled = false",
+            pair.lead.0, pair.lead.1, pair.partner.0, pair.partner.1
+        );
+    }
     engine_config.personas = personas;
     // Build the router FIRST even when pinning: its config errors (unknown
     // mode, bad overrides) must surface regardless of the provider choice.
@@ -1630,8 +1668,12 @@ fn build_agent_with(
     // provider, as `/model` does. Precedence in the engine: an explicit
     // `provider::model` in the config > this lookup > the turn's provider.
     engine_config.provider_lookup = Some(catalog_provider_lookup(&authed));
-    let (router, mut tier_fallbacks) =
-        build_selector(cfg, persona.as_ref().and_then(|p| p.model.clone()), &authed)?;
+    let (router, mut tier_fallbacks) = build_selector(
+        cfg,
+        persona.as_ref().and_then(|p| p.model.clone()),
+        &authed,
+        pair.is_none(),
+    )?;
     // A persona's forced model is a pin (H7c precedence: pin > role >
     // router): wrap the router so `ModelSelector::pinned` holds and the
     // `[roles]` table cannot override it.
@@ -1647,7 +1689,16 @@ fn build_agent_with(
                     router, model, provider,
                 ))
             }
-            None => router,
+            None => match &pair {
+                // Pair mode replaces per-turn routing: every lead turn runs
+                // on the lead model; the partner runs as the `partner` agent.
+                Some(pair) => Arc::new(modron_core::subagent::ForcedSelector::pin(
+                    router,
+                    pair.lead.0.clone(),
+                    pair.lead.1.clone(),
+                )),
+                None => router,
+            },
         };
     let selector = match &cli.provider {
         // An explicitly chosen provider PINS every turn there — the
@@ -2204,6 +2255,130 @@ const AGENT_MODEL_FAMILIES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
 /// alias (`sonnet`) into the newest catalog id. A model that cannot be
 /// resolved without an explicit provider is dropped with a warning, so the
 /// agent routes as usual instead of failing every call.
+/// Pair mode, resolved: `(model, provider)` for the lead and the partner.
+#[derive(Debug, Clone, PartialEq)]
+struct PairPlan {
+    lead: (String, String),
+    partner: (String, String),
+    partner_max_turns: u32,
+    partner_budget_tokens: u64,
+}
+
+/// Whether pair mode runs, and with which models. `--no-pair` and
+/// `[pair] enabled = false` turn it off; `--pair` and `enabled = true` ask
+/// for it; with neither it is on when nothing else claims routing (no
+/// `[router]`, `[judge]`, `[kev]` or agent-forced model) and a partner is
+/// available. The lead is `[pair] lead`, else the run's model when one was
+/// chosen (`--model`, `default_model`, `--provider`), else the strongest
+/// model of the signed-in providers. `None` = single-model routing.
+fn resolve_pair(
+    cli: &Cli,
+    cfg: &config::Config,
+    persona_model: Option<&str>,
+    run_model: (&str, &str),
+    run_model_chosen: bool,
+    authed: &[String],
+) -> Option<PairPlan> {
+    use modron_router::pair;
+    let pcfg = cfg.pair.clone().unwrap_or_default();
+    let asked = cli.pair || pcfg.enabled == Some(true);
+    let wanted = if cli.no_pair || pcfg.enabled == Some(false) {
+        false
+    } else if asked {
+        true
+    } else {
+        cfg.router.is_none() && cfg.judge.is_none() && cfg.kev.is_none() && persona_model.is_none()
+    };
+    if !wanted {
+        return None;
+    }
+    let reachable = |model: &str| {
+        modron_router::lookup(model)
+            .map(|info| info.provider.clone())
+            .filter(|provider| authed.contains(provider))
+    };
+    let lead_model = pcfg
+        .lead
+        .clone()
+        .or_else(|| run_model_chosen.then(|| run_model.0.to_string()))
+        .or_else(|| modron_router::derive_tiers(authed).map(|(_, strong)| strong));
+    let lead = lead_model.and_then(|model| {
+        let provider = reachable(&model).or_else(|| {
+            (model == run_model.0 && !run_model.1.is_empty()).then(|| run_model.1.to_string())
+        })?;
+        Some((model, provider))
+    });
+    let partner = lead
+        .as_ref()
+        .and_then(|(lead_model, _)| match &pcfg.partner {
+            Some(model) => reachable(model).map(|provider| (model.clone(), provider)),
+            None => pair::pick_partner(lead_model, authed)
+                .map(|info| (info.name.clone(), info.provider.clone())),
+        });
+    match (lead, partner) {
+        (Some(lead), Some(partner)) if lead.0 != partner.0 => Some(PairPlan {
+            lead,
+            partner,
+            partner_max_turns: pcfg
+                .partner_max_turns
+                .unwrap_or(pair::DEFAULT_PARTNER_MAX_TURNS),
+            partner_budget_tokens: pcfg
+                .partner_budget_tokens
+                .unwrap_or(pair::DEFAULT_PARTNER_BUDGET_TOKENS),
+        }),
+        _ => {
+            if asked {
+                eprintln!(
+                    "note: pair mode off — no strong lead with a cheaper partner among your signed-in providers (set [pair] lead and partner)"
+                );
+            }
+            None
+        }
+    }
+}
+
+/// Role instructions of the built-in partner agent.
+const PARTNER_INSTRUCTIONS: &str =
+    "You are the partner in a pair: a lead model hands you one piece of a larger task. \
+Work through it with your tools until it is done or you are truly stuck, and run the tests or \
+commands that prove it. Then reply with a short report in this shape:\n\
+Result: done, partly done, or blocked, in one line.\n\
+Changes: each file you changed and what changed.\n\
+Evidence: the commands you ran and what they showed.\n\
+Open issues: what is left, what you were unsure of, and what you would do next.";
+
+/// The built-in `partner` agent for a pair (a user agent of that name wins).
+fn partner_agent(pair: &PairPlan) -> modron_core::PersonaSpec {
+    modron_core::PersonaSpec {
+        description: Some(format!(
+            "Your partner in pair mode, a cheaper model ({}). Hand it broad searches, long test-and-fix loops and batches of mechanical edits.",
+            pair.partner.0
+        )),
+        model: Some(pair.partner.0.clone()),
+        provider: Some(pair.partner.1.clone()),
+        budget_tokens: Some(pair.partner_budget_tokens),
+        max_turns: Some(pair.partner_max_turns),
+        instructions: Some(PARTNER_INSTRUCTIONS.to_string()),
+        source: Some("pair mode".to_string()),
+        ..Default::default()
+    }
+}
+
+/// The lead's instructions in pair mode (the top-level role prompt).
+fn lead_prompt(pair: &PairPlan) -> String {
+    format!(
+        "You are the lead in a pair. Your partner is a cheaper model ({partner}) that you reach with \
+`delegate` and agent `{agent}`. Do the work yourself when it can be finished in two or three \
+turns. Hand the partner work that is broad or long: searching across the codebase, running a \
+test-and-fix loop until it passes, or a batch of mechanical edits. Write the brief for a capable \
+colleague who has not seen this conversation: the goal, what you already know, the files \
+involved, and what done looks like. Read its report before you build on it; you own the final \
+answer.",
+        partner = pair.partner.0,
+        agent = modron_router::pair::PARTNER_AGENT,
+    )
+}
+
 fn resolve_agent_model(name: &str, spec: &mut modron_core::PersonaSpec) {
     let Some(model) = spec.model.clone() else {
         return;
@@ -2252,6 +2427,7 @@ fn build_selector(
     cfg: &config::Config,
     persona_model: Option<String>,
     authed_providers: &[String],
+    announce: bool,
 ) -> anyhow::Result<SelectorWithFallbacks> {
     use modron_router::{learned::LearnedRouter, HeuristicSelector};
     let router_cfg = cfg.router.clone().unwrap_or_default();
@@ -2286,20 +2462,22 @@ fn build_selector(
                             .collect::<Vec<_>>()
                             .join(", ")
                     };
-                    eprintln!(
+                    if announce {
+                        eprintln!(
                         "note: auto-routing from your signed-in providers — cheap: {}, strong: {} (auth fallbacks — cheap: {}; strong: {}; override in [router])",
                         cheap[0].0,
                         strong[0].0,
                         alts(&cheap),
                         alts(&strong)
                     );
+                    }
                     tier_fallbacks = Some(Arc::new(modron_core::TierFallbacks { cheap, strong }));
                 }
             }
         }
         // One note per startup: the enriched line above when fallbacks
         // exist, the plain line otherwise.
-        if tier_fallbacks.is_none() {
+        if tier_fallbacks.is_none() && announce {
             if let Some((cheap, strong)) = &derived {
                 eprintln!(
                     "note: auto-routing from your signed-in providers — cheap: {cheap}, strong: {strong} (override in [router])"
@@ -3050,7 +3228,7 @@ fn run_router_eval(cfg: &config::Config) -> anyhow::Result<()> {
         .filter(|id| build_provider_shim(id).is_ok())
         .map(|id| id.to_string())
         .collect();
-    let (selector, _) = build_selector(cfg, None, &authed)?;
+    let (selector, _) = build_selector(cfg, None, &authed, true)?;
     let cases = run_eval(selector.as_ref());
     let router_cfg = cfg.router.clone().unwrap_or_default();
     let defaults = modron_router::derive_tiers(&authed)
@@ -4052,6 +4230,82 @@ mod tests {
         assert_eq!(read_rewind_cut(dir.path(), id), Some(4));
     }
     use super::*;
+
+    fn pair_for(args: &[&str], cfg: &config::Config, authed: &[&str]) -> Option<PairPlan> {
+        let mut line = vec!["modron"];
+        line.extend_from_slice(args);
+        let cli = Cli::try_parse_from(line).unwrap();
+        let authed: Vec<String> = authed.iter().map(|s| s.to_string()).collect();
+        resolve_pair(
+            &cli,
+            cfg,
+            None,
+            ("claude-sonnet-5-5", "anthropic"),
+            false,
+            &authed,
+        )
+    }
+
+    #[test]
+    fn pair_mode_is_on_by_default_with_a_partner() {
+        let plan = pair_for(&[], &config::Config::default(), &["anthropic"]).unwrap();
+        assert_eq!(plan.lead, ("claude-opus-5-5".into(), "anthropic".into()));
+        assert_eq!(
+            plan.partner,
+            ("claude-haiku-5-5".into(), "anthropic".into())
+        );
+        assert_eq!(plan.partner_max_turns, 80);
+    }
+
+    #[test]
+    fn pair_mode_turns_off_by_flag_config_or_router_settings() {
+        let none = config::Config::default();
+        assert!(pair_for(&["--no-pair"], &none, &["anthropic"]).is_none());
+        let off = config::Config {
+            pair: Some(config::PairConfig {
+                enabled: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(pair_for(&[], &off, &["anthropic"]).is_none());
+        // A configured router keeps routing unless --pair asks for pairs.
+        let routed = config::Config {
+            router: Some(Default::default()),
+            ..Default::default()
+        };
+        assert!(pair_for(&[], &routed, &["anthropic"]).is_none());
+        assert!(pair_for(&["--pair"], &routed, &["anthropic"]).is_some());
+    }
+
+    #[test]
+    fn pair_mode_stays_off_without_a_partner() {
+        assert!(pair_for(&[], &config::Config::default(), &["mock"]).is_none());
+        assert!(pair_for(&[], &config::Config::default(), &["ollama"]).is_none());
+    }
+
+    #[test]
+    fn pair_config_names_the_models() {
+        let cfg = config::Config {
+            pair: Some(config::PairConfig {
+                lead: Some("claude-opus-5-5".into()),
+                partner: Some("deepseek-flash".into()),
+                partner_max_turns: Some(40),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let plan = pair_for(&[], &cfg, &["anthropic", "deepseek"]).unwrap();
+        assert_eq!(plan.lead.0, "claude-opus-5-5");
+        assert_eq!(plan.partner, ("deepseek-flash".into(), "deepseek".into()));
+        assert_eq!(plan.partner_max_turns, 40);
+        // A partner the user is not signed in to cannot be used.
+        assert!(pair_for(&[], &cfg, &["anthropic"]).is_none());
+        let agent = partner_agent(&plan);
+        assert_eq!(agent.model.as_deref(), Some("deepseek-flash"));
+        assert_eq!(agent.max_turns, Some(40));
+        assert!(lead_prompt(&plan).contains("deepseek-flash"));
+    }
 
     #[test]
     fn provider_choice_ids_match_factory_names() {
