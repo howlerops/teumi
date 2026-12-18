@@ -39,7 +39,7 @@ impl Tool for BashTool {
             description:
                 "Run a shell command (`sh -c`) in the working dir. Captures stdout+stderr \
                           and the exit code; output capped at 10KB. Output of common commands \
-                          (git, cargo, test runners, installers) is trimmed to what matters, with \
+                          (git, cargo, test runners, installers, docker, make) is trimmed to what matters, with \
                           a pointer to the full text; raw: true skips the trimming. Optional \
                           timeout_ms (default 30000, max 120000); timeouts kill the process. \
                           Long-running services \

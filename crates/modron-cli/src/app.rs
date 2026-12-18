@@ -227,7 +227,7 @@ pub(crate) fn request_from_cli(cli: &crate::Cli, rust_log: Option<&OsStr>) -> Ap
     let working_dir = cli.working_dir.as_os_str();
     let working_dir_typed = working_dir != OsStr::new(".");
     if remote {
-        if cli.provider.is_some() || cli.model.is_some() {
+        if cli.provider.is_some() || cli.model.is_some() || cli.pair || cli.no_pair {
             notes.push(
                 "note: --provider and --model are not sent with --connect; the server keeps its own"
                     .into(),
@@ -242,7 +242,7 @@ pub(crate) fn request_from_cli(cli: &crate::Cli, rust_log: Option<&OsStr>) -> Ap
     } else {
         if cli.provider.is_some() || cli.model.is_some() {
             notes.push(
-                "note: --provider and --model apply when modron app starts the server; a running server keeps its own"
+                "note: --provider, --model and --pair apply when modron app starts the server; a running server keeps its own"
                     .into(),
             );
         }
@@ -253,6 +253,12 @@ pub(crate) fn request_from_cli(cli: &crate::Cli, rust_log: Option<&OsStr>) -> Ap
         if let Some(model) = &cli.model {
             args.push("--model".into());
             args.push(model.into());
+        }
+        if cli.pair {
+            args.push("--pair".into());
+        }
+        if cli.no_pair {
+            args.push("--no-pair".into());
         }
         if working_dir_typed {
             args.push("--working-dir".into());

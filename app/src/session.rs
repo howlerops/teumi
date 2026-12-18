@@ -733,6 +733,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::SetAutoCompact { on, percent } => {
             client.set_auto_compact(on, percent.map(|p| f64::from(p) / 100.0))
         }
+        UiAction::SetTrimOutput(on) => client.set_trim_output(on),
         UiAction::SetSandbox(policy) => {
             client.set_config(ConfigPatch { sandbox: Some(policy), ..Default::default() })
         }

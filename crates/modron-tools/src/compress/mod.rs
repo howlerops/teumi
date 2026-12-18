@@ -24,6 +24,7 @@
 
 mod cargo;
 mod git;
+mod infra;
 mod install;
 mod runners;
 
@@ -57,7 +58,26 @@ pub fn enabled() -> bool {
     }
 }
 
-/// Turns compression on or off for the process (config file, `/compress`).
+/// Applies the config file's `[tools] compress_output` at startup. The
+/// environment switch, when set, wins over the file (it is the quick way to
+/// turn trimming off for one run); with neither, trimming is on. Only the
+/// first call counts, so building another agent later in the same process
+/// (a new session on a server) does not undo a `/trim` change.
+pub fn configure(from_config: Option<bool>) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| set_enabled(startup_value(from_config)));
+}
+
+/// What [`configure`] sets: the environment switch if set, else the file,
+/// else on.
+fn startup_value(from_config: Option<bool>) -> bool {
+    match std::env::var(ENV_SWITCH) {
+        Ok(value) => !is_off_word(&value),
+        Err(_) => from_config.unwrap_or(true),
+    }
+}
+
+/// Turns compression on or off for the process (startup config, `/trim`).
 pub fn set_enabled(on: bool) {
     ENABLED.store(if on { 1 } else { 2 }, Ordering::Relaxed);
 }
@@ -145,6 +165,10 @@ enum Kind {
     GoTest,
     NodeInstall,
     PipInstall,
+    Uv,
+    Docker,
+    Make,
+    GoBuild,
     /// Anything else not piped or redirected: progress bars, `\r`
     /// overwrites and repeated lines only.
     Generic,
@@ -164,6 +188,10 @@ impl Kind {
             Kind::GoTest => "go test",
             Kind::NodeInstall => "package install",
             Kind::PipInstall => "pip install",
+            Kind::Uv => "uv",
+            Kind::Docker => "docker",
+            Kind::Make => "make",
+            Kind::GoBuild => "go build",
             Kind::Generic => "command",
         }
     }
@@ -183,6 +211,10 @@ fn run_filter(kind: Kind, output: &str, exit_code: Option<i32>) -> String {
         Kind::GoTest => runners::go_test(&lines, exit_code),
         Kind::NodeInstall => install::node(&lines),
         Kind::PipInstall => install::pip(&lines),
+        Kind::Uv => infra::uv(&lines),
+        Kind::Docker => infra::docker(&lines),
+        Kind::Make => infra::make(&lines),
+        Kind::GoBuild => infra::go_build(&lines),
         Kind::Generic => lines,
     };
     kept.join("\n")
@@ -336,7 +368,20 @@ fn classify_words(words: &[String]) -> Kind {
         }
         "pytest" | "py.test" => Kind::Pytest,
         "jest" | "vitest" => Kind::Jest,
-        "go" if w(1) == "test" => Kind::GoTest,
+        "go" => match w(1) {
+            "test" => Kind::GoTest,
+            "build" | "install" | "mod" | "get" | "vet" | "generate" => Kind::GoBuild,
+            _ => Kind::Generic,
+        },
+        "docker" | "podman" => match (w(1), w(2)) {
+            ("build" | "pull" | "push", _) => Kind::Docker,
+            ("buildx", "build") => Kind::Docker,
+            ("image", "build" | "pull" | "push") => Kind::Docker,
+            ("compose", "build" | "pull" | "push" | "up") => Kind::Docker,
+            _ => Kind::Generic,
+        },
+        "docker-compose" if matches!(w(1), "build" | "pull" | "push" | "up") => Kind::Docker,
+        "make" | "gmake" => Kind::Make,
         "npm" | "pnpm" | "yarn" | "bun" => match w(1) {
             "install" | "i" | "ci" | "add" | "update" | "up" | "upgrade" => Kind::NodeInstall,
             // `yarn` alone installs.
@@ -346,7 +391,11 @@ fn classify_words(words: &[String]) -> Kind {
             _ => Kind::Generic,
         },
         "pip" | "pip3" if w(1) == "install" => Kind::PipInstall,
-        "uv" if w(1) == "pip" && w(2) == "install" => Kind::PipInstall,
+        "uv" => match w(1) {
+            "pip" if w(2) == "install" => Kind::PipInstall,
+            "sync" | "add" | "remove" | "lock" => Kind::Uv,
+            _ => Kind::Generic,
+        },
         _ => Kind::Generic,
     }
 }
@@ -528,7 +577,14 @@ mod tests {
             Some(Kind::PipInstall)
         );
         assert_eq!(kind("./target/debug/cargo test"), Some(Kind::CargoTest));
-        assert_eq!(kind("make"), Some(Kind::Generic));
+        assert_eq!(kind("make"), Some(Kind::Make));
+        assert_eq!(kind("docker build -t app ."), Some(Kind::Docker));
+        assert_eq!(kind("docker buildx build ."), Some(Kind::Docker));
+        assert_eq!(kind("docker compose up -d"), Some(Kind::Docker));
+        assert_eq!(kind("docker ps"), Some(Kind::Generic));
+        assert_eq!(kind("go build ./..."), Some(Kind::GoBuild));
+        assert_eq!(kind("uv sync"), Some(Kind::Uv));
+        assert_eq!(kind("uv pip install x"), Some(Kind::PipInstall));
     }
 
     #[test]
@@ -598,6 +654,15 @@ mod tests {
         assert!(is_off_word("false"));
         assert!(!is_off_word("1"));
         assert!(!is_off_word("on"));
+    }
+
+    #[test]
+    fn startup_value_follows_the_config_file_without_the_env_switch() {
+        if std::env::var(ENV_SWITCH).is_err() {
+            assert!(startup_value(None), "on by default");
+            assert!(!startup_value(Some(false)));
+            assert!(startup_value(Some(true)));
+        }
     }
 
     #[test]

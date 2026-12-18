@@ -563,6 +563,7 @@ impl SessionHandle {
             max_input_tokens: Some(max_input_tokens),
             auto_compact: Some(auto_compact),
             compact_threshold: Some(compact_threshold),
+            trim_output: Some(modron_tools::compress::enabled()),
             plan_pending: self.plan_pending.load(Ordering::Relaxed),
             running: self.busy.load(Ordering::Relaxed),
             streaming_text: lock(&self.text).clone(),
@@ -1517,6 +1518,11 @@ impl SessionHandle {
             } else {
                 Some(persona)
             };
+        }
+        // `/trim`: bash output trimming is process-wide, so it lives in
+        // modron-tools rather than the engine config.
+        if let Some(on) = patch.trim_output {
+            modron_tools::compress::set_enabled(on);
         }
         Ok(())
     }
@@ -3272,6 +3278,37 @@ mod tests {
         assert_eq!(config.max_input_tokens, 500_000);
         assert!(!config.compaction.enabled);
         assert_eq!(config.compaction.threshold_frac, 0.9);
+    }
+
+    #[test]
+    fn trim_output_patch_flips_bash_trimming_and_live_state() {
+        let hub = test_hub();
+        let handle = hub.ensure_session(SessionId::new_v4(), None);
+        // A rejected patch changes nothing, trimming included.
+        let bad = ConfigPatch {
+            compact_threshold: Some(2.0),
+            trim_output: Some(false),
+            ..ConfigPatch::default()
+        };
+        assert!(handle.apply_config(&bad).is_err());
+        assert_eq!(
+            handle.live_state().trim_output,
+            Some(modron_tools::compress::enabled())
+        );
+        handle
+            .apply_config(&ConfigPatch {
+                trim_output: Some(false),
+                ..ConfigPatch::default()
+            })
+            .unwrap();
+        assert_eq!(handle.live_state().trim_output, Some(false));
+        handle
+            .apply_config(&ConfigPatch {
+                trim_output: Some(true),
+                ..ConfigPatch::default()
+            })
+            .unwrap();
+        assert_eq!(handle.live_state().trim_output, Some(true));
     }
 
     /// A successful plan-phase run with a recorded plan proposes it, sets

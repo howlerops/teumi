@@ -122,17 +122,25 @@ Hooks do not inherit provider credentials. Variables whose names end in
 from the child environment. `PATH`, `HOME`, `SHELL` and similar names are kept.
 Other tokens, such as `GITHUB_TOKEN`, are kept so that tools can work.
 
+## [tools]
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `compress_output` | bool | `true` | Trims the output of common commands before the model reads it: git status, log and push/pull, cargo build/test/nextest, pytest, jest/vitest, go test, npm/pnpm/yarn/bun, pip and uv installs, docker build/pull/push, make and go build, plus progress bars and repeated lines from any unpiped command. Error, warning and `file:line` lines are always kept, verbose flags (`-v`, `--nocapture` and the like) and piped commands are left alone, and the full output is saved to a private file named in a one-line footer. A `bash` call with `raw: true` skips trimming. Env: `MODRON_COMPRESS_OUTPUT=0` turns it off and wins over this key. |
+| `bash_interceptor` | bool | `true` | Refuse a model-issued `bash` command that is plainly file IO, with a short result that names the right tool: `cat`/`head`/`tail` of a workspace file (use `read`), `sed -i` and `perl -i` (use `edit`), and a heredoc or `echo`/`printf >` redirect into a workspace file (use `write`). Those tools show a diff in the approval strip. Pipelines, command lists (`&&`, `;`), `>>` appends from `echo`, and writes outside the working directory are never intercepted. A plain `cat FILE` inside such a list still counts as reading the file for the read-before-edit gate when it exits 0 with its full output. Set `false` to let every such command run. |
+
+In the app, `/trim off` and `/trim on` change it for the running modron process
+(every session a server hosts follows), and bare `/trim` shows it with the
+context meter. While it is off the status line says `output trim off`. Once
+trimming has saved anything, the status line shows an estimate such as
+`trimmed ~12k tok` (4 bytes a token), and `modron usage` adds a line with the
+total across sessions.
+
 ## [verify]
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
 | `command` | string | required when the section is present | Shell command for the project's checks, for example `cargo test --quiet`. Registers the `verify` tool. After a run that changed files, the finish gate re-runs it and feeds failures back, for at most two rounds. |
-
-## [tools]
-
-| Key | Type | Default | Effect |
-|---|---|---|---|
-| `bash_interceptor` | bool | `true` | Refuse a model-issued `bash` command that is plainly file IO, with a short result that names the right tool: `cat`/`head`/`tail` of a workspace file (use `read`), `sed -i` and `perl -i` (use `edit`), and a heredoc or `echo`/`printf >` redirect into a workspace file (use `write`). Those tools show a diff in the approval strip. Pipelines, command lists (`&&`, `;`), `>>` appends from `echo`, and writes outside the working directory are never intercepted. Set `false` to let every such command run. |
 
 ## [compaction]
 
@@ -209,6 +217,40 @@ Setting either one turns that fallback chain off. The unset tier still uses its
 derived model. Without any authenticated provider, the built-in pair
 `claude-haiku-5-5` and `claude-sonnet-5-5` is used.
 
+## [pair]
+
+Pair mode: a strong lead model does the task and hands broad or long work
+(searches across the codebase, test-and-fix loops, batches of mechanical edits)
+to a cheaper partner model through `delegate` and the built-in `partner` agent.
+It replaces per-turn routing: every lead turn runs on the lead model.
+
+Pair mode is on by default when all of these hold:
+
+- `[router]`, `[judge]` and `[kev]` are not set, and the agent you run does not force a model;
+- the lead is a strong-tier model your keys or sign-ins reach;
+- a partner is available: a cheap-tier model you are signed in to, not a local
+  (Ollama) model, with a window of at least 100k tokens, and at most a third of
+  the lead's input price when the lead has a price. Preferred partners, in
+  order: `deepseek-flash`, `claude-haiku-5-5`, `gemini-3.8-flash`,
+  `gpt-6.1-terra`, `glm-5.3-flash`, `gemini-3.5-flash-lite`,
+  `mistral-small-latest`; then the cheapest other model that fits.
+
+Otherwise modron routes each turn as before. Startup prints the pair it picked.
+Turn it off for one run with `--no-pair`, or for good with `enabled = false`.
+`--pair` turns it on even when `[router]` is set.
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `enabled` | bool | unset (automatic) | `true` always tries pair mode, `false` never does. |
+| `lead` | string (model id) | the run's model if you chose one (`--model`, `default_model`, `--provider`), else the strongest model you are signed in to | Lead model. |
+| `partner` | string (model id) | picked as above | Partner model. Must be a model your providers reach. |
+| `partner_max_turns` | integer | 80 | Model turns the partner may take per hand-off (at most 200). |
+| `partner_budget_tokens` | integer | 200000 | Token budget per hand-off (at most 200000). |
+| `handoff_context` | `full` or `brief` | `full` | `full` sends the lead's conversation so far with each task (a cheap partner does better with it); `brief` sends only the lead's written brief. |
+
+An agent named `partner` in your agent files or `[agents.partner]` replaces the
+built-in one.
+
 ## [judge]
 
 An optional LLM routing judge. It classifies task complexity before routing.
@@ -247,6 +289,8 @@ persona name in its `persona` argument.
 | `deny` | list of tool names | `[]` | Added to the `--deny` list. Deny wins. |
 | `tools` | list of tool names | every tool | As a subagent, the only tools it may use. A `delegate` call can narrow this. |
 | `budget_tokens` | integer | 100000 | As a subagent, the token budget when the call names none. |
+| `max_turns` | integer | 24 | As a subagent, the model turns it may take per call (at most 200). |
+| `full_context` | bool | `false` | As a subagent, it gets the lead's conversation so far ahead of each task, not only the task. |
 | `spawns` | list of agent names | `[]` | Agents this one may start in turn as a subagent. See Nesting below. |
 
 ## Agent files (`.modron/agents/*.md`)
@@ -274,6 +318,8 @@ You are a code reviewer. ...
 | `model` | model id, a family (`opus`, `sonnet`, `haiku`, `fable`) or `inherit` | routed as usual | Forces the agent's model. A family picks its newest catalog model. |
 | `provider` | string | the catalog provider of `model` | Provider for the model. |
 | `budget_tokens` | integer | 100000 | Token budget when the call names none (max 200000). |
+| `max_turns` | integer | 24 | Model turns per call (max 200). `maxTurns` also works. |
+| `full_context` | `true` or `false` | `false` | Send the lead's conversation so far with each task (newest 240k characters). |
 | `spawns` | list | `[]` | Agents this one may start in turn. See Nesting below. |
 
 An agent file can only narrow what a subagent may do. It cannot auto-approve a
@@ -438,6 +484,7 @@ here is not read by `modron`.
 | `MODRON_DEFAULT_PROVIDER` | Overrides `default_provider`. |
 | `MODRON_DEFAULT_MODEL` | Overrides `default_model`. |
 | `MODRON_MAX_INPUT_TOKENS` | Overrides `max_input_tokens`. |
+| `MODRON_COMPRESS_OUTPUT` | `0`, `false`, `off` or `no` turns off trimming of command output; any other value turns it on. Overrides `[tools] compress_output`. |
 | `MODRON_MAX_TOTAL_TOKENS` | Overrides `max_total_tokens`. |
 | `MODRON_APPROVAL_TIMEOUT_SECS` | `modron serve` and the terminal app: how long an unanswered approval waits before it is denied, in seconds. Default `600`. `0` waits forever. The tool result then says "approval request timed out (no answer from the user)". |
 | `MODRON_GOAL_MAX_ITERATIONS` | Iteration cap for `--goal` runs. Default `10`. A non-numeric value is ignored. |

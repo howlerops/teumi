@@ -66,16 +66,20 @@ pub struct Config {
     /// Autocompaction tuning (Phase-2a D2); CLI flags override these.
     #[serde(default)]
     pub compaction: Option<CompactionConfig>,
+    /// Tool behaviour (`[tools]`): output trimming for `bash` and the bash
+    /// interceptor.
+    #[serde(default)]
+    pub tools: Option<ToolsConfig>,
     /// The project's verify command (Phase-2a D3): when set, the `verify`
     /// tool is registered and the agent is told to run it after edits.
     #[serde(default)]
     pub verify: Option<VerifyConfig>,
-    /// `[tools]`: switches for built-in tool behaviour.
-    #[serde(default)]
-    pub tools: Option<ToolsConfig>,
     /// Router tuning (Phase-3a R1): tier models, mode, per-action overrides.
     #[serde(default)]
     pub router: Option<RouterConfig>,
+    /// Pair mode: a strong lead hands broad or long work to a cheap partner.
+    #[serde(default)]
+    pub pair: Option<PairConfig>,
     /// LLM routing judge (Phase-3b M3): any OpenAI-compatible provider as a
     /// pure routing agent (e.g. Ollama + a 0.5B model locally).
     #[serde(default)]
@@ -199,6 +203,10 @@ pub struct AgentPersona {
     pub budget_tokens: Option<u64>,
     /// Agents this one may start in turn as a subagent (two levels at most).
     pub spawns: Option<Vec<String>>,
+    /// Model turns per `delegate` call (default 24, at most 200).
+    pub max_turns: Option<u32>,
+    /// Send the lead's conversation with each task, not only the task.
+    pub full_context: Option<bool>,
 }
 
 /// `[mcp]` section (Phase 5a).
@@ -314,6 +322,27 @@ pub fn model_roles(cfg: &Config) -> modron_core::ModelRoles {
     }
 }
 
+/// `[pair]` section: lead/partner pair mode. Every field is optional; with
+/// none set, pair mode turns itself on when a partner is available (see
+/// `modron_router::pair`) and `[router]`, `[judge]` and `[kev]` are unset.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+pub struct PairConfig {
+    /// `true` = always try pair mode, `false` = never. Unset = automatic.
+    pub enabled: Option<bool>,
+    /// Lead model (default: the run's model when one is set, else the
+    /// strongest-tier model of your signed-in providers).
+    pub lead: Option<String>,
+    /// Partner model (default: picked from your signed-in providers).
+    pub partner: Option<String>,
+    /// Model turns the partner may take per hand-off (default 80).
+    pub partner_max_turns: Option<u32>,
+    /// Token budget per hand-off (default 200000, the delegate maximum).
+    pub partner_budget_tokens: Option<u64>,
+    /// What the partner gets with a task: `full` (default) sends the lead's
+    /// conversation so far; `brief` sends only the lead's written brief.
+    pub handoff_context: Option<String>,
+}
+
 /// `[router]` section (Phase-3a R1).
 #[derive(Deserialize, Default, Debug, Clone, PartialEq)]
 pub struct RouterConfig {
@@ -350,6 +379,10 @@ pub struct ToolsConfig {
     /// heredoc writes) and point the model at `read`/`edit`/`write`.
     /// Default true; `false` lets them run.
     pub bash_interceptor: Option<bool>,
+    /// Trim the output of common commands (git, cargo, test runners,
+    /// installers) before it reaches the model (default on). Set `false` to
+    /// send command output as printed. `MODRON_COMPRESS_OUTPUT` overrides it.
+    pub compress_output: Option<bool>,
 }
 
 /// `[verify]` section (Phase-2a D3).
@@ -796,6 +829,17 @@ mod tests {
             None,
             "unset bitmap_compaction stays None (engine default wins)"
         );
+    }
+
+    #[test]
+    fn tools_section_parses_and_defaults_to_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[tools]\ncompress_output = false\n").unwrap();
+        let config = load_from(&path, no_env);
+        assert_eq!(config.tools.unwrap().compress_output, Some(false));
+        std::fs::write(&path, "default_model = \"x\"\n").unwrap();
+        assert!(load_from(&path, no_env).tools.is_none());
     }
 
     #[test]

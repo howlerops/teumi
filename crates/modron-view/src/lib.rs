@@ -1273,6 +1273,82 @@ pub fn usage_totals(events: &[SessionEvent]) -> Usage {
     total
 }
 
+/// Bytes that output trimming kept out of model context for one tool
+/// result: the `bash` tool reports `meta.compression.raw_bytes` (what the
+/// model would have read) and `sent_bytes` (what it did read). 0 when the
+/// result was not trimmed or carries no such report.
+pub fn trimmed_bytes(outcome: &modron_types::ToolOutcome) -> u64 {
+    let Some(report) = outcome.meta.as_ref().and_then(|m| m.get("compression")) else {
+        return 0;
+    };
+    let field = |key: &str| report.get(key).and_then(serde_json::Value::as_u64);
+    match (field("raw_bytes"), field("sent_bytes")) {
+        (Some(raw), Some(sent)) => raw.saturating_sub(sent),
+        _ => 0,
+    }
+}
+
+/// [`trimmed_bytes`] summed over a log, and how many results it trimmed.
+pub fn trimmed_totals(events: &[SessionEvent]) -> (u64, u32) {
+    let mut bytes = 0u64;
+    let mut count = 0u32;
+    for event in events {
+        if let SessionEvent::ToolResult { outcome, .. } = event {
+            let saved = trimmed_bytes(outcome);
+            if saved > 0 {
+                bytes += saved;
+                count += 1;
+            }
+        }
+    }
+    (bytes, count)
+}
+
+/// Rough tokens for a byte count of command output (4 bytes a token), the
+/// same estimate the context meter uses before a provider reports usage.
+pub fn bytes_to_tokens(bytes: u64) -> u64 {
+    bytes.div_ceil(4)
+}
+
+/// The status-line part for trimming savings: `trimmed ~12k tok`, or
+/// `None` before anything was trimmed.
+pub fn trimmed_label(bytes: u64) -> Option<String> {
+    (bytes > 0).then(|| format!("trimmed ~{} tok", compact_tokens(bytes_to_tokens(bytes))))
+}
+
+#[cfg(test)]
+mod trim_stat_tests {
+    use super::*;
+    use modron_types::ToolOutcome;
+    use serde_json::json;
+
+    fn result(meta: Option<serde_json::Value>) -> SessionEvent {
+        let mut outcome = ToolOutcome::ok("x");
+        outcome.meta = meta;
+        SessionEvent::ToolResult {
+            call_id: "c".into(),
+            outcome,
+        }
+    }
+
+    #[test]
+    fn savings_come_from_the_compression_report_only() {
+        let events = vec![
+            result(Some(
+                json!({"compression": {"filter": "cargo test", "raw_bytes": 40_000, "sent_bytes": 2_000}}),
+            )),
+            result(Some(json!({"memory_hits": [1]}))),
+            result(None),
+            result(Some(
+                json!({"compression": {"raw_bytes": 100, "sent_bytes": 900}}),
+            )),
+        ];
+        assert_eq!(trimmed_totals(&events), (38_000, 1));
+        assert_eq!(trimmed_label(38_000).as_deref(), Some("trimmed ~10k tok"));
+        assert_eq!(trimmed_label(0), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

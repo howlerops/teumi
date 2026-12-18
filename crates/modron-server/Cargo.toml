@@ -13,6 +13,8 @@ modron-view = { path = "../modron-view", version = "0.1.0" }
 modron-store = { path = "../modron-store", version = "0.1.0" }
 # Catalog lookups so `SetConfig { model }` follows the provider like the TUI.
 modron-router = { path = "../modron-router", version = "0.1.0" }
+# `SetConfig { trim_output }` flips bash output trimming (process-wide).
+modron-tools = { path = "../modron-tools", version = "0.1.0" }
 async-trait.workspace = true
 anyhow.workspace = true
 dirs.workspace = true
