@@ -4135,7 +4135,7 @@ fn print_usage_table(events: &[SessionEvent]) -> anyhow::Result<()> {
     println!();
     println!(
         "usage per model (provider-reported; cost is ESTIMATED from the catalog; \
-         cache hit = cached/(input+cached)):"
+         cache hit = cached/input):"
     );
     println!(
         "{:<24} {:>10} {:>10} {:>10} {:>10} {:>14}",
@@ -4160,10 +4160,11 @@ fn print_usage_table(events: &[SessionEvent]) -> anyhow::Result<()> {
 }
 
 /// Provider-reported cache-hit rate as a rounded percentage: cached input
-/// over all input (cached tokens ride outside `input_tokens` on some
-/// providers). `0%` when nothing was cached — never a blank or a guess.
+/// over all input (`cached_input_tokens` is the cache-read PORTION of
+/// `input_tokens`, see modron-types `Usage`). `0%` when nothing was
+/// cached - never a blank or a guess.
 fn cache_hit_column(usage: &Usage) -> String {
-    let all_input = usage.input_tokens + usage.cached_input_tokens;
+    let all_input = usage.input_tokens;
     if all_input == 0 {
         return "0%".to_string();
     }
@@ -4477,7 +4478,7 @@ mod tests {
     #[test]
     fn cache_hit_column_is_provider_reported_share() {
         let usage = Usage {
-            input_tokens: 750,
+            input_tokens: 1000,
             output_tokens: 10,
             cached_input_tokens: 250,
         };
