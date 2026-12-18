@@ -118,6 +118,13 @@ impl Tool for BashTool {
         #[cfg(unix)]
         cmd.process_group(0);
 
+        // What the command changes on disk (see `file_changes`): taken
+        // before it runs, compared once it has exited.
+        let snapshot = {
+            let (command, dir) = (command.to_string(), ctx.working_dir.clone());
+            tokio::task::spawn_blocking(move || crate::file_changes::Snapshot::take(&command, &dir))
+        };
+        let snapshot = snapshot.await.ok();
         let mut child = cmd.spawn().map_err(|e| {
             if sandboxed {
                 internal_tool_error(
@@ -196,11 +203,19 @@ impl Tool for BashTool {
                         "sent_bytes": body.len(),
                     }})
                 });
-                let content = if body.is_empty() {
-                    code_line
-                } else {
-                    format!("{body}\n{code_line}")
+                let changes = match snapshot {
+                    Some(snapshot) => tokio::task::spawn_blocking(move || snapshot.changes())
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
                 };
+                let content = [Some(body), changes, Some(code_line)]
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 Ok(ToolOutcome {
                     content,
                     is_error: status.code().is_none_or(|c| c != 0),
