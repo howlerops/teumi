@@ -117,6 +117,69 @@ pub(crate) async fn within_idle<T>(
     }
 }
 
+/// How many leading response bytes an incomplete-stream diagnostic keeps.
+const STREAM_PEEK_BYTES: usize = 400;
+
+/// Status / content-type / first body bytes for a stream that ends without
+/// its terminal event. Built before the body is consumed; [`Self::wrap`]
+/// tees the first [`STREAM_PEEK_BYTES`] into the peek buffer.
+pub(crate) struct StreamPeek {
+    status: u16,
+    content_type: Option<String>,
+    content_encoding: Option<String>,
+    prefix: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl StreamPeek {
+    pub(crate) fn from_response(response: &reqwest::Response) -> Self {
+        let header = |name| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        Self {
+            status: response.status().as_u16(),
+            content_type: header(reqwest::header::CONTENT_TYPE),
+            content_encoding: header(reqwest::header::CONTENT_ENCODING),
+            prefix: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Tee the first body bytes while forwarding the stream unchanged.
+    pub(crate) fn wrap<S, B>(&self, stream: S) -> impl futures::Stream<Item = reqwest::Result<B>>
+    where
+        S: futures::Stream<Item = reqwest::Result<B>>,
+        B: AsRef<[u8]>,
+    {
+        let prefix = std::sync::Arc::clone(&self.prefix);
+        stream.inspect(move |item| {
+            if let Ok(bytes) = item {
+                let mut buf = prefix.lock().expect("stream peek lock");
+                if buf.len() < STREAM_PEEK_BYTES {
+                    let take = (STREAM_PEEK_BYTES - buf.len()).min(bytes.as_ref().len());
+                    buf.extend_from_slice(&bytes.as_ref()[..take]);
+                }
+            }
+        })
+    }
+
+    /// Log status, content-type, content-encoding, and a body prefix.
+    pub(crate) fn log_incomplete(&self, provider_id: &str, reason: &str) {
+        let raw = self.prefix.lock().expect("stream peek lock");
+        let body = String::from_utf8_lossy(&raw);
+        tracing::warn!(
+            provider = provider_id,
+            status = self.status,
+            content_type = self.content_type.as_deref().unwrap_or(""),
+            content_encoding = self.content_encoding.as_deref().unwrap_or(""),
+            body_prefix = %crate::snippet(&body, STREAM_PEEK_BYTES),
+            "{reason}"
+        );
+    }
+}
+
 /// Drive a streaming body to completion: every chunk read is bounded by
 /// `idle`, the SSE line buffer is capped at [`MAX_SSE_BUFFER`], and each
 /// complete `data:` payload goes to `on_payload`. The callback returns
@@ -232,13 +295,36 @@ pub(crate) async fn finish_json(
     response: reqwest::Response,
 ) -> Result<serde_json::Value> {
     let response = check_status(provider_id, response).await?;
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let content_encoding = response
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let status = response.status().as_u16();
     let text = response
         .text()
         .await
         .map_err(|err| crate::transport_error(provider_id, err))?;
-    serde_json::from_str(&text).map_err(|err| Error::Provider {
-        provider: provider_id.to_string(),
-        message: format!("malformed response: {err}"),
+    serde_json::from_str(&text).map_err(|err| {
+        tracing::warn!(
+            provider = provider_id,
+            status,
+            content_type = %content_type,
+            content_encoding = %content_encoding,
+            body_prefix = %crate::snippet(&text, 400),
+            "success response was not JSON"
+        );
+        Error::Provider {
+            provider: provider_id.to_string(),
+            message: format!("malformed response: {err}"),
+        }
     })
 }
 

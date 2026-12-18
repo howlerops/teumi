@@ -12,9 +12,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
-# S1 streaming: `bytes_stream()` requires reqwest's `stream` feature
-# (workspace pin otherwise unchanged).
-reqwest = { workspace = true, features = ["stream"] }
+# S1 streaming: `bytes_stream()` requires reqwest's `stream` feature.
+# gzip/brotli/deflate: subscription traffic is compressed; setting
+# Accept-Encoding ourselves disables reqwest's decoder, so enable these
+# and let the client own the header.
+reqwest = { workspace = true, features = ["stream", "gzip", "brotli", "deflate"] }
 # P4 retry backoff needs an async sleep in library code (tokio was dev-dep only).
 tokio.workspace = true
 # S1 streaming: `futures::StreamExt` drives the reqwest byte stream.

@@ -198,6 +198,10 @@ fn manual_provider_flow(
     writeln!(stdout)?;
     writeln!(
         stdout,
+        "   o  Claude subscription   sign in with Claude Code / Max (browser)"
+    )?;
+    writeln!(
+        stdout,
         "   c  ChatGPT sign-in        sign in with your ChatGPT plan (experimental)"
     )?;
     writeln!(stdout, "   m  Try mock mode          (no key needed)")?;
@@ -217,6 +221,9 @@ fn manual_provider_flow(
         writeln!(stdout, "\n  starting in mock mode — no key needed\n")?;
         return Ok("mock".to_string());
     }
+    if choice.eq_ignore_ascii_case("o") {
+        return claude_subscription_flow(stdout);
+    }
     if choice.eq_ignore_ascii_case("c") {
         // This entry point is synchronous and runs on the multi-thread
         // runtime `main` starts, so the async device flow blocks in place.
@@ -235,6 +242,35 @@ fn manual_provider_flow(
         .iter()
         .find(|o| o.number == num)
         .ok_or_else(|| anyhow::anyhow!("no provider {num}"))?;
+
+    // Anthropic's menu note promises subscription OR key; ask which,
+    // defaulting to the Claude Code / Max browser flow (omp parity).
+    if opt.provider_id == "anthropic" {
+        writeln!(stdout)?;
+        writeln!(stdout, "  ── {} ──", opt.name)?;
+        writeln!(stdout)?;
+        writeln!(stdout, "  How do you want to sign in?")?;
+        writeln!(
+            stdout,
+            "   o  Claude subscription   OAuth in the browser (Claude Code / Max)"
+        )?;
+        writeln!(
+            stdout,
+            "   k  API key               pay-per-token at console.anthropic.com"
+        )?;
+        writeln!(stdout)?;
+        write!(stdout, "  choice [o]: ")?;
+        stdout.flush()?;
+        let mut how = String::new();
+        stdin.read_line(&mut how)?;
+        let how = how.trim();
+        if how.is_empty() || how.eq_ignore_ascii_case("o") {
+            return claude_subscription_flow(stdout);
+        }
+        if !how.eq_ignore_ascii_case("k") {
+            anyhow::bail!("invalid choice: {how} (use o or k)");
+        }
+    }
 
     writeln!(stdout)?;
     writeln!(stdout, "  ── {} ──", opt.name)?;
@@ -263,6 +299,17 @@ fn manual_provider_flow(
     }
 
     save_and_confirm(opt, &key)
+}
+
+/// Claude subscription OAuth (same wire as `modron auth login` / omp).
+fn claude_subscription_flow(stdout: &mut std::io::Stdout) -> anyhow::Result<String> {
+    use std::io::Write as _;
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(crate::auth::claude_login())
+    })?;
+    save_default_provider("anthropic")?;
+    writeln!(stdout, "  ✓ default provider: anthropic")?;
+    Ok("anthropic".to_string())
 }
 
 fn save_and_confirm(opt: &ProviderOption, key: &str) -> anyhow::Result<String> {

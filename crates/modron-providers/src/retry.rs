@@ -337,7 +337,7 @@ impl ModelProvider for RetryingProvider {
 /// A transport-class provider error ("connection error:", "timeout:",
 /// "request failed:"): the request or stream died at the transport layer.
 /// Used for the nothing-emitted streaming replay — semantic failures
-/// (HTTP 4xx, malformed payloads) fail fast instead.
+/// (HTTP 4xx, malformed payloads, incomplete streams) fail fast instead.
 /// Why a retried attempt failed, in a few words for the status line:
 /// `anthropic rate limited (429)`, `zai server error (503)`, `openai
 /// timed out`. The full message stays in the log and, when the retries
@@ -411,8 +411,8 @@ mod tests {
     use modron_core::{Message, StopReason, StreamDelta, Usage};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A provider whose stream dies (emitting nothing) on the first call
-    /// and succeeds on the second — the empty-completion replay case.
+    /// A provider whose stream dies at the transport layer (emitting
+    /// nothing) on the first call and succeeds on the second.
     struct DeadThenAliveStreamProvider {
         calls: Arc<AtomicUsize>,
     }
@@ -434,8 +434,8 @@ mod tests {
         ) -> Result<TurnResponse> {
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
-                // Died before ANY delta: nothing reaches the sink.
-                return Err(provider_err("connection error: stream ended before [DONE]"));
+                // Real transport death before ANY delta.
+                return Err(provider_err("connection error: connection reset"));
             }
             let _ = tx.send(StreamDelta::Text("replayed".into()));
             Ok(TurnResponse {
@@ -496,6 +496,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incomplete_stream_before_output_is_not_replayed() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = RetryingProvider::new(Arc::new(ErrThenOkStream {
+            calls: Arc::clone(&calls),
+            first_error: "incomplete stream: ended before message_stop".into(),
+        }))
+        .with_delay_fn(noop_delay());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let err = provider
+            .turn_streaming(stream_request(), tx)
+            .await
+            .expect_err("incomplete streams fail fast");
+        assert!(err.to_string().contains("incomplete stream"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no replay budget spent");
+    }
+
+    #[tokio::test]
     async fn stream_death_after_output_is_not_replayed() {
         struct DiedMidStream;
         #[async_trait]
@@ -512,7 +529,7 @@ mod tests {
                 tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
             ) -> Result<TurnResponse> {
                 let _ = tx.send(StreamDelta::Text("partial ".into()));
-                Err(provider_err("connection error: stream ended before [DONE]"))
+                Err(provider_err("connection error: connection reset"))
             }
         }
         let provider = RetryingProvider::new(Arc::new(DiedMidStream)).with_delay_fn(noop_delay());
@@ -532,7 +549,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("stream ended"), "{err}");
+        assert!(err.to_string().contains("connection reset"), "{err}");
         let mut texts = Vec::new();
         while let Ok(delta) = rx.try_recv() {
             if let StreamDelta::Text(t) = delta {
