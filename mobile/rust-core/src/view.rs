@@ -1497,17 +1497,13 @@ pub fn entry_lines(entry: &TranscriptEntry) -> Vec<String> {
             Some(warning) => vec![warning],
             None => vec![format!("model: {model} ({})", plain_route_reason(reason))],
         },
-        TranscriptEntry::Usage { usage, .. } => {
-            // Same arithmetic and words as the TUI's per-turn usage note
-            // (`{total} tok · cache {pct}%`); the turn count lives in the
-            // status line on mobile instead. The cache percentage is the
-            // shared `cache_hit_pct` (the canonical arithmetic).
-            let cache = match modron_view::cache_hit_pct(usage) {
-                Some(pct) => format!("cache {pct:.0}%"),
-                None => "cache —".to_string(),
-            };
-            vec![format!("{} tok · {}", usage.total(), cache)]
-        }
+        // One footer per finished user turn (every model call summed).
+        TranscriptEntry::Usage {
+            usage,
+            elapsed_ms,
+            cost_usd,
+            ..
+        } => vec![modron_view::turn_footer(usage, *elapsed_ms, *cost_usd)],
         TranscriptEntry::Compaction {
             summary,
             summarized_events,
@@ -2157,6 +2153,16 @@ impl ViewModelSnapshot {
             // keeps what the one-line error left out.
             tool_detail: {
                 let mut rows = tool_detail_rows(detail, &vm.tool_calls);
+                // The newest turn's model calls, one row each.
+                if let Some(TranscriptEntry::Usage { calls, .. }) = vm
+                    .history
+                    .iter()
+                    .rev()
+                    .map(|row| &row.entry)
+                    .find(|entry| matches!(entry, TranscriptEntry::Usage { .. }))
+                {
+                    rows.extend(modron_view::turn_call_rows(calls));
+                }
                 if let Some(raw) = &vm.last_error {
                     rows.extend(modron_view::error_detail_rows(raw, ERROR_DETAIL_WIDTH));
                 }
@@ -2303,6 +2309,8 @@ pub(crate) struct FoldState {
     /// Event/ToolResult path); guards the live-strip commit at turn end
     /// against servers that send both.
     pub committed_tools: bool,
+    /// When the current run's task landed (epoch ms), to time its footer.
+    turn_started_ms: Option<u64>,
 }
 
 impl FoldState {
@@ -2327,9 +2335,27 @@ impl FoldState {
         self.reset_to_prefix();
     }
 
+    /// Lands the turn footer of a run that ended without a terminal trace
+    /// (nothing when the trace already closed it).
+    pub fn finish_turn_footer(&mut self, vm: &mut SessionViewModel) {
+        let landed: Vec<TranscriptEntry> = self.folder.finish_turn().to_vec();
+        for entry in landed {
+            commit(vm, self.timed(entry));
+        }
+    }
+
     /// A committed tool summary with each call's live duration (the log
     /// carries no times; the live tracker measured them by call id).
     fn timed(&self, mut entry: TranscriptEntry) -> TranscriptEntry {
+        // The turn footer's time: the run's wall clock when it was seen live
+        // (a replay only knows the model time).
+        if let (TranscriptEntry::Usage { elapsed_ms, .. }, Some(started)) =
+            (&mut entry, self.turn_started_ms)
+        {
+            if let Some(now) = modron_view::now_epoch_ms() {
+                *elapsed_ms = Some(now.saturating_sub(started));
+            }
+        }
         if let TranscriptEntry::ToolSummary { events, .. } = &mut entry {
             for event in events.iter_mut().filter(|e| e.ms.is_none()) {
                 event.ms = self
@@ -2347,7 +2373,7 @@ impl FoldState {
     /// committed by now, so later events fold from the prefix forward
     /// (a fresh tool run, named by the prefix's `tool_calls`).
     fn reset_to_prefix(&mut self) {
-        self.folder.reset();
+        self.folder.reset_naming();
         for event in &self.prefix {
             // The prefix's own rows committed when it was folded live;
             // only the folder's naming state (call ids) matters here.
@@ -2369,6 +2395,7 @@ impl FoldState {
                 // picked a model or called a tool yet.
                 vm.turn_model = None;
                 vm.tool_calls.clear();
+                self.turn_started_ms = modron_view::now_epoch_ms();
             }
         }
         if let SessionEvent::ModelSelected { model, .. } = &event {
@@ -2489,7 +2516,11 @@ pub(crate) fn fold_snapshot(
     // Snapshot replay becomes the committed history: rendered once here,
     // never again per poll. (The `new_entries` batch carries the typed
     // entries for incremental shells.)
-    let entries = replay(events);
+    let entries = if live.running {
+        replay(events)
+    } else {
+        modron_view::replay_idle(events)
+    };
     let rows: Vec<RenderedRow> = entries.iter().map(rendered_row).collect();
     // Same rule as `commit`: the newest replayed tool group, or none.
     vm.last_tool_turn = entries
@@ -2691,6 +2722,7 @@ pub(crate) fn fold_turn_done(
     if !lines.is_empty() {
         commit(vm, TranscriptEntry::Swarm { lines });
     }
+    fold.finish_turn_footer(vm);
     // The tracker is the source `fold_tool` re-syncs from: clear it with
     // the view, or the next turn's first tool event re-adds this turn's rows.
     fold.tracker.clear_turn();
@@ -2725,6 +2757,7 @@ pub(crate) fn fold_turn_unfinished(
         );
     }
     fold.committed_tools = false;
+    fold.finish_turn_footer(vm);
     vm.streaming_text.clear();
     vm.streaming_reasoning.clear();
     // The tracker is the source `fold_tool` re-syncs from: clear it with
@@ -3153,6 +3186,35 @@ mod tests {
     }
 
     #[test]
+    fn the_detail_panel_lists_the_last_turns_model_calls() {
+        let mut vm = SessionViewModel::default();
+        let call = modron_view::TurnCall {
+            model: "m1".into(),
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 20,
+                cached_input_tokens: 50,
+            },
+            latency_ms: Some(1500),
+            cost_usd: None,
+        };
+        commit(
+            &mut vm,
+            TranscriptEntry::Usage {
+                model: "m1".into(),
+                usage: call.usage,
+                elapsed_ms: None,
+                cost_usd: None,
+                calls: vec![call.clone(), call],
+            },
+        );
+        let detail = ViewModelSnapshot::from_vm(&vm).tool_detail;
+        assert_eq!(detail[0], "2 model calls this turn");
+        assert_eq!(detail.len(), 3);
+        assert!(detail[1].contains("m1 \u{b7} 120 tok"), "{detail:?}");
+    }
+
+    #[test]
     fn shell_entries_render_through_the_shared_rows() {
         let rows = entry_lines(&TranscriptEntry::Shell {
             command: "ls".into(),
@@ -3188,8 +3250,11 @@ mod tests {
                 output_tokens: 25,
                 cached_input_tokens: 25,
             },
+            elapsed_ms: Some(7300),
+            cost_usd: Some(0.0812),
+            calls: Vec::new(),
         });
-        assert_eq!(rows, vec!["100 tok · cache 33%"]);
+        assert_eq!(rows, vec!["7.3s · 100 tok · cache 33% · $0.08 this turn"]);
     }
 
     #[test]

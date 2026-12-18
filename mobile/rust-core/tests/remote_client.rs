@@ -430,16 +430,21 @@ async fn live_streaming_commits_on_turn_done() {
         client.take_new_entries();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    let texts: Vec<String> = entry_texts(&client);
+    let mut texts: Vec<String> = entry_texts(&client);
+    // The turn footer closes the turn; its time is the live wall clock.
+    let footer = texts.pop().expect("a footer row");
+    assert!(
+        footer.ends_with("100 tok \u{b7} cache 67% this turn"),
+        "one footer per user turn: {footer}"
+    );
     assert_eq!(
         texts,
         vec![
             "❯ count the files",
-            "100 tok · cache 67%",
             "⏺ 1 tool · glob",
             "There are 42 files.",
         ],
-        "task echo, usage note, grouped tool strip at turn end, committed answer"
+        "task echo, grouped tool strip at turn end, committed answer"
     );
     let done = client.state();
     assert_eq!(done.streaming_text, "", "buffer cleared at commit");
@@ -742,6 +747,9 @@ async fn disconnect_then_reconnect_resumes_from_last_seq() {
             other => panic!("expected attach, got {other:?}"),
         }
         let mut full_log = persisted;
+        full_log.push(modron_types::SessionEvent::Task {
+            text: "again".into(),
+        });
         full_log.push(modron_types::SessionEvent::Usage {
             model: "m".into(),
             usage: modron_types::Usage {
@@ -774,7 +782,11 @@ async fn disconnect_then_reconnect_resumes_from_last_seq() {
     client.attach(session, 0).expect("first attach");
     wait_attached(&client, session).await;
     assert_eq!(client.state().cumulative_tokens, 1100);
-    assert_eq!(client.take_new_entries().len(), 2, "task + usage rows");
+    assert_eq!(
+        client.take_new_entries().len(),
+        2,
+        "task + turn footer rows"
+    );
 
     client.disconnect();
     client.wait_closed().await;
@@ -788,10 +800,10 @@ async fn disconnect_then_reconnect_resumes_from_last_seq() {
     assert_eq!(client.state().connection_label, "connected");
     assert_eq!(client.state().cumulative_tokens, 1115, "no double count");
     let texts = entry_texts(&client);
-    assert_eq!(texts.len(), 3, "snapshot replay rebuilt the transcript");
-    assert_eq!(client.take_new_entries().len(), 3, "full replay batch");
+    assert_eq!(texts.len(), 4, "snapshot replay rebuilt the transcript");
+    assert_eq!(client.take_new_entries().len(), 4, "full replay batch");
     assert!(
-        texts[2].starts_with("15 tok"),
+        texts[3].starts_with("15 tok"),
         "missed usage note: {texts:?}"
     );
 
