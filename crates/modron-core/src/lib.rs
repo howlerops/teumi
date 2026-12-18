@@ -13,6 +13,7 @@ use std::sync::Arc;
 pub mod agents;
 pub mod auth;
 pub mod b64;
+pub mod bash_intercept;
 pub mod bitmap_compact;
 pub mod budget;
 pub mod builtin_skills;
@@ -652,6 +653,33 @@ pub struct ApprovalAsk<'a> {
     pub agent: Option<&'a str>,
 }
 
+/// Why an interactive approver said no. The approver's signature returns a
+/// bare `bool`, so the reason travels on the calling thread: the approver
+/// notes it just before returning, the engine takes it right after (both run
+/// synchronously on the same thread, so there is no cross-call race).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDenial {
+    /// The user (or an interrupt) answered deny.
+    Denied,
+    /// Nobody answered before the approval deadline.
+    TimedOut,
+}
+
+thread_local! {
+    static APPROVAL_DENIAL: std::cell::Cell<Option<ApprovalDenial>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Record why the approver on this thread is about to return `false`.
+pub fn note_approval_denial(reason: ApprovalDenial) {
+    APPROVAL_DENIAL.with(|cell| cell.set(Some(reason)));
+}
+
+/// Take (and clear) the reason noted by the approver that just returned.
+pub fn take_approval_denial() -> Option<ApprovalDenial> {
+    APPROVAL_DENIAL.with(std::cell::Cell::take)
+}
+
 /// Interactive approver for Ask-mode mutating tools (Phase-1c I2): given the
 /// pending ask, return `true` to execute it. The CLI wires a `/dev/tty`
 /// y/N/a prompt; `None` keeps the block-and-explain behavior.
@@ -913,6 +941,10 @@ pub struct EngineConfig {
     pub resume_skip_ranges: Vec<(u64, u64)>,
     /// Force one self-check turn before ending when no verify tool exists.
     pub self_check_on_finish: bool,
+    /// Refuse bash commands that are plainly file IO (`cat file`, `sed -i`,
+    /// heredoc writes) with a pointer to `read`/`edit`/`write`
+    /// ([`bash_intercept`]). `[tools] bash_interceptor = false` turns it off.
+    pub bash_interceptor: bool,
     /// Verify-failure escalation (additive, `None` by default): when the
     /// finish gate exhausts its feedback rounds (`MAX_VERIFY_ROUNDS` in
     /// `engine.rs` — verification still failing), the run gets ONE extra
@@ -1000,6 +1032,13 @@ pub struct EngineConfig {
     /// inherit it. Not sent on compaction, reviewer or router/judge requests.
     /// Changes the displayed thinking only, never billing.
     pub reasoning_summary: bool,
+    /// Cache keep-warm (pair mode; default `None` = off). While a turn's
+    /// tools run longer than this, the engine sends the turn's request
+    /// again with `max_tokens: 1` once per interval, so the provider's
+    /// prompt cache outlives a long hand-off. Anthropic only: other
+    /// providers keep no cache this would refresh. Sub-agents never
+    /// inherit it.
+    pub keep_warm: Option<std::time::Duration>,
 }
 
 /// Per-tier ordered fallback candidates for [`EngineConfig::tier_fallbacks`].
@@ -1058,6 +1097,7 @@ impl Default for EngineConfig {
             resume_skip_end: None,
             resume_skip_ranges: Vec::new(),
             self_check_on_finish: false,
+            bash_interceptor: true,
             escalate_on_check_failure: None,
             reviewer: None,
             review_diff_source: None,
@@ -1076,6 +1116,7 @@ impl Default for EngineConfig {
             effort: None,
             roles: ModelRoles::default(),
             reasoning_summary: false,
+            keep_warm: None,
         }
     }
 }

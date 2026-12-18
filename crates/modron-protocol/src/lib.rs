@@ -402,6 +402,11 @@ pub enum Payload {
         call: ToolCall,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<String>,
+        /// Unix milliseconds after which the server auto-denies the request
+        /// ("approval request timed out"); absent when the request never
+        /// times out. UI effect: a strip may show the time left.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_ms: Option<u64>,
     },
     /// The decision landed (echoed to every client).
     ApprovalResolved {
@@ -427,6 +432,13 @@ pub enum Payload {
     /// This is the context figure; cumulative tokens are not context.
     /// Snapshot's `LiveState.context` shows the last value on attach.
     ContextChanged { used: u64, window: u64 },
+    /// The number of changed paths in the session's working tree
+    /// (`git status --porcelain` lines), recomputed after every run ends,
+    /// with `ContextChanged`. Not sent when the directory is not a git
+    /// repository. UI effect: SET the status surface's changed-files count
+    /// (`*3`); 0 hides it. Snapshot's `LiveState.workspace_dirty` shows the
+    /// last value on attach. Additive: older clients ignore the frame.
+    WorkspaceChanged { dirty: u32 },
     /// The session's armed wake changed: set, replaced, cancelled, fired (a
     /// one-shot clears, a recurring one re-arms with a new `next_at_unix`).
     /// UI effect: SET the status surface's wake line from `wake` ("wakes in
@@ -501,13 +513,21 @@ pub enum Payload {
     Automations { rows: Vec<AutomationWire> },
     /// Answer to `publish_page`: the share URL of the rendered page.
     PagePublished { url: String },
-    /// Answer to `auth_providers`: one row per registry provider, plus any
-    /// external sign-ins the server can import (additive `importable`;
-    /// absent on older servers, empty when none).
-    /// UI effect: replace the credentials rows; show each `importable`
-    /// entry above the provider list as a reuse row (Enter imports it).
+    /// Answer to `auth_providers`: one row per registry provider.
+    /// `setup` (additive) is present only while the server runs with no
+    /// usable provider: the provider it wanted and the one-line reason.
+    /// Clients open first-run setup (credentials, then the default model)
+    /// on it. Absent once a credential made a provider usable, and from
+    /// older servers. `importable` (additive) lists external sign-ins the
+    /// server can copy into Modron's store; empty when none, absent on
+    /// older servers.
+    /// UI effect: replace the credentials rows; open first-run setup when
+    /// `setup` is present; show each `importable` entry above the provider
+    /// list as a reuse row (Enter imports it).
     AuthProviders {
         rows: Vec<AuthProviderWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setup: Option<ProviderSetupWire>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         importable: Vec<ImportableSignInWire>,
     },
@@ -616,6 +636,11 @@ pub enum Decision {
     /// Execute this call and every later mutating call this run (the
     /// TUI's sticky `a`).
     AllowAll,
+    /// Execute this call and auto-approve every later call of the SAME tool
+    /// for the rest of the session (additive). Distinct from `AllowAll`,
+    /// which covers every tool, for the rest of the run only. UI effect:
+    /// label `allow <tool> for session`, key `s` in the terminal.
+    AllowTool,
     Deny,
 }
 
@@ -631,13 +656,19 @@ pub enum PlanDecision {
 
 impl Decision {
     /// Every decision, in protocol order (approval sheet and strip rows).
-    pub const ALL: [Decision; 3] = [Decision::AllowOnce, Decision::AllowAll, Decision::Deny];
+    pub const ALL: [Decision; 4] = [
+        Decision::AllowOnce,
+        Decision::AllowAll,
+        Decision::AllowTool,
+        Decision::Deny,
+    ];
 
     /// The shared approval-decision words (AGENTS.md invariant 1).
     pub const fn label(self) -> &'static str {
         match self {
             Decision::AllowOnce => "allow once",
             Decision::AllowAll => "allow all",
+            Decision::AllowTool => "allow tool for session",
             Decision::Deny => "deny",
         }
     }
@@ -871,6 +902,17 @@ pub struct ModelWire {
     pub tier: Option<String>,
 }
 
+/// The server has no usable provider (see `Payload::AuthProviders`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSetupWire {
+    /// The provider the server tried to start (a pinned `--provider`, the
+    /// configured default, or the built-in default).
+    pub provider: String,
+    /// One line for the setup screen, e.g. `anthropic: no API key - add one
+    /// below`.
+    pub reason: String,
+}
+
 /// One provider row for the onboarding/settings surfaces.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthProviderWire {
@@ -956,6 +998,10 @@ pub struct LiveState {
     /// and the client keeps its meter hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextGaugeWire>,
+    /// Changed paths in the working tree (see `WorkspaceChanged`); absent
+    /// until the server has counted them, and for a non-git directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_dirty: Option<u32>,
     /// The server's approval mode (see the struct docs: sets the label).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_mode: Option<ApprovalModeWire>,
@@ -1061,6 +1107,9 @@ pub struct PendingApproval {
     /// The asking sub-agent's label, when a child asked (H3b).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Unix milliseconds of the auto-deny deadline, when one applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1501,6 +1550,7 @@ mod tests {
     fn shared_label_words_are_stable() {
         assert_eq!(Decision::AllowOnce.label(), "allow once");
         assert_eq!(Decision::AllowAll.label(), "allow all");
+        assert_eq!(Decision::AllowTool.label(), "allow tool for session");
         assert_eq!(Decision::Deny.label(), "deny");
         assert_eq!(ApprovalModeWire::Deny.label(), "deny");
         assert_eq!(ApprovalModeWire::Ask.label(), "ask");
@@ -1567,6 +1617,7 @@ mod tests {
                 status: "not configured".into(),
                 oauth_capable: true,
             }],
+            setup: None,
             importable: vec![ImportableSignInWire {
                 provider: "anthropic".into(),
                 source: "Claude Code (~/.claude/.credentials.json)".into(),
@@ -1582,8 +1633,13 @@ mod tests {
         }
         let legacy = r#"{"type":"auth_providers","rows":[]}"#;
         match serde_json::from_str::<Payload>(legacy).unwrap() {
-            Payload::AuthProviders { rows, importable } => {
+            Payload::AuthProviders {
+                rows,
+                setup,
+                importable,
+            } => {
                 assert!(rows.is_empty());
+                assert!(setup.is_none());
                 assert!(importable.is_empty());
             }
             _ => panic!("legacy auth_providers must parse"),
@@ -1968,6 +2024,12 @@ mod tests {
         assert_eq!(json["type"], "context_changed");
         assert_eq!(json["used"], 41_000);
         assert_eq!(json["window"], 128_000);
+
+        let dirty = Frame::event(Some(session), 16, Payload::WorkspaceChanged { dirty: 3 });
+        assert_roundtrip(&dirty);
+        let json = serde_json::to_value(&dirty).unwrap();
+        assert_eq!(json["type"], "workspace_changed");
+        assert_eq!(json["dirty"], 3);
     }
 
     /// Wake / CancelWake (client) and WakeChanged / Notify (server) round-trip
@@ -2219,6 +2281,7 @@ mod tests {
                         arguments: serde_json::json!({"path": "a.rs"}),
                     },
                     agent: None,
+                    deadline_ms: None,
                 },
             ),
             Frame::event(
@@ -2942,6 +3005,7 @@ mod tests {
                 arguments: serde_json::json!({}),
             },
             agent: Some("delegate".into()),
+            deadline_ms: None,
         };
         let json = serde_json::to_value(&child).unwrap();
         assert_eq!(json["agent"], "delegate");

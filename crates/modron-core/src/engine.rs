@@ -159,6 +159,18 @@ enum Admission {
     Refused(String),
 }
 
+/// The tool result for a call an interactive approver said no to. Unlike
+/// [`approval_block_hint`] (no approver at all: a non-interactive run), a
+/// person was asked here, so the message names what actually happened.
+fn approver_denial_message(reason: Option<crate::ApprovalDenial>) -> String {
+    match reason {
+        Some(crate::ApprovalDenial::TimedOut) => {
+            "approval request timed out (no answer from the user)".to_string()
+        }
+        _ => "denied by the user".to_string(),
+    }
+}
+
 /// The block message for an approval mode that will not run a gated call.
 fn approval_block_hint(mode: ApprovalMode) -> String {
     match mode {
@@ -167,6 +179,14 @@ fn approval_block_hint(mode: ApprovalMode) -> String {
               --approve-all to allow mutating tools)"
             .to_string(),
     }
+}
+
+/// Whether a reply to the finish gate's self-check is only an
+/// acknowledgement: empty, or one short line. Such a reply must not replace
+/// the run's real answer.
+fn is_short_ack(text: &str) -> bool {
+    let text = text.trim();
+    text.lines().count() <= 1 && text.chars().count() <= 200
 }
 
 /// Largest file whose prior bytes a checkpoint captures (D8).
@@ -574,6 +594,10 @@ struct RunLoopState {
     /// provider turn. Only that turn is non-fatal on a provider error (keep
     /// the answer); a provider error on any later turn propagates (A6).
     self_check_turn_pending: bool,
+    /// Set when the self-check message is injected; the next assistant turn
+    /// consumes it. A one-line reply to the check keeps the previous answer
+    /// as the run's answer (the check is not a second answer).
+    self_check_reply_open: bool,
     /// Tier fallback (remote-control hardening): once an auth failure
     /// promotes the run to a tier's fallback model, every later turn
     /// uses the fallback directly (the dead primary would 401 again
@@ -586,6 +610,10 @@ struct RunLoopState {
     /// `mutated_this_run` (the finish gate's pending-verification flag) it
     /// is never cleared: the reviewer pass keys off it.
     ran_file_mutation: bool,
+    /// Whether a passing test/check/build bash command ran after the last
+    /// file mutation this run. The self-check turn is skipped then: the
+    /// model already showed its evidence.
+    passing_check_since_mutation: bool,
     /// Facts for the cheap claim checks on the final answer (H4b): bash
     /// commands that ran and the outcome of the last verify run.
     run_facts: review::RunFacts,
@@ -598,6 +626,82 @@ struct RunLoopState {
     /// start and refreshed after any turn whose tools included `plan`. It
     /// feeds the transient per-turn tail message only, never the transcript.
     current_plan: Option<Vec<modron_types::PlanItem>>,
+    /// The provider and request of the latest model turn: what the cache
+    /// keep-warm replays while that turn's tools run.
+    warm_request: Option<(Arc<dyn ModelProvider>, Arc<TurnRequest>)>,
+}
+
+/// Who serves the prompt cache a keep-warm replay refreshes.
+const KEEP_WARM_PROVIDER: &str = "anthropic";
+
+/// Replays of a turn's request while its tools run (see
+/// [`EngineConfig::keep_warm`]). Dropping it stops the replays, so an
+/// early return or a cancelled run never leaves one behind.
+struct KeepWarm {
+    task: tokio::task::JoinHandle<()>,
+    spent: Arc<std::sync::Mutex<Vec<Usage>>>,
+    model: String,
+}
+
+impl KeepWarm {
+    /// Start replaying `request` every `every` on `provider`, from the
+    /// first `every` on.
+    fn start(
+        provider: Arc<dyn ModelProvider>,
+        request: &TurnRequest,
+        every: std::time::Duration,
+    ) -> Self {
+        let replay = Arc::new(TurnRequest {
+            max_tokens: 1,
+            ..request.clone()
+        });
+        let spent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&spent);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                match provider.turn(Arc::clone(&replay)).await {
+                    Ok(response) => {
+                        tracing::info!(
+                            model = %replay.model,
+                            cached = response.usage.cached_input_tokens,
+                            "cache keep-warm replay"
+                        );
+                        if let Ok(mut spent) = sink.lock() {
+                            spent.push(response.usage);
+                        }
+                    }
+                    // A failed replay only costs the cache; stop trying.
+                    Err(err) => {
+                        tracing::info!(error = %err, "cache keep-warm replay failed; stopping");
+                        return;
+                    }
+                }
+            }
+        });
+        Self {
+            task,
+            spent,
+            model: request.model.clone(),
+        }
+    }
+
+    /// Stop replaying and hand back what each finished replay used.
+    fn stop(self) -> (String, Vec<Usage>) {
+        self.task.abort();
+        let spent = self
+            .spent
+            .lock()
+            .map(|mut s| std::mem::take(&mut *s))
+            .unwrap_or_default();
+        (self.model.clone(), spent)
+    }
+}
+
+impl Drop for KeepWarm {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl RunLoopState {
@@ -617,13 +721,16 @@ impl RunLoopState {
             verify_rounds: 0,
             self_check_sent: false,
             self_check_turn_pending: false,
+            self_check_reply_open: false,
             run_tier_override: None,
             last_dispatch_ended_with_passing_verify: false,
             ran_file_mutation: false,
             run_facts: review::RunFacts::default(),
+            passing_check_since_mutation: false,
             review_feedback_rounds: 0,
             stop_label: "end_turn",
             current_plan: None,
+            warm_request: None,
         }
     }
 }
@@ -891,7 +998,12 @@ impl Engine {
                 )
                 .await?;
             state.transcript.push(assistant);
-            state.answer = turn.response.text.clone();
+            let check_reply = std::mem::take(&mut state.self_check_reply_open)
+                && turn.response.tool_calls.is_empty()
+                && is_short_ack(&turn.response.text);
+            if !(check_reply && !state.answer.trim().is_empty()) {
+                state.answer = turn.response.text.clone();
+            }
 
             // USD spend cap (A3): computed from provider-reported usage and
             // the injected price lookup — an honest estimate, checked after
@@ -994,7 +1106,9 @@ impl Engine {
             }
 
             // Dispatch the tool calls (gate arming, hook pipeline, result
-            // bookkeeping — see [`Self::dispatch_turn_tools`]).
+            // bookkeeping — see [`Self::dispatch_turn_tools`]). A long
+            // hand-off keeps this turn's prompt cache warm meanwhile.
+            let warm = self.start_keep_warm(&state);
             self.dispatch_turn_tools(
                 session_id,
                 &turn.response.tool_calls,
@@ -1003,6 +1117,9 @@ impl Engine {
                 &mut state,
             )
             .await?;
+            if let Some(warm) = warm {
+                self.charge_keep_warm(session_id, warm, &mut state).await?;
+            }
             self.run_turn_end_hook(
                 session_id,
                 state.turns,
@@ -1260,6 +1377,7 @@ impl Engine {
                 effort: self.config.effort,
                 reasoning_summary: self.config.reasoning_summary,
             });
+            state.warm_request = Some((Arc::clone(&provider), Arc::clone(&request)));
             tracing::info!(
                 turn = state.turns + 1,
                 provider = provider.id(),
@@ -1388,6 +1506,41 @@ impl Engine {
     /// (concurrently when all read-only), and bookkeep each result —
     /// delegated spend, `ToolResult` events, transcript tool messages,
     /// memory hits, verify evidence.
+    /// Start the cache keep-warm for the tools about to run, when it is on
+    /// and the turn's provider keeps a prompt cache.
+    fn start_keep_warm(&self, state: &RunLoopState) -> Option<KeepWarm> {
+        let every = self.config.keep_warm.filter(|d| !d.is_zero())?;
+        let (provider, request) = state.warm_request.as_ref()?;
+        (provider.id() == KEEP_WARM_PROVIDER)
+            .then(|| KeepWarm::start(Arc::clone(provider), request, every))
+    }
+
+    /// Stop the keep-warm and charge its replays to the run, at the
+    /// replayed model's price, like any other turn of that model.
+    async fn charge_keep_warm(
+        &self,
+        session_id: SessionId,
+        warm: KeepWarm,
+        state: &mut RunLoopState,
+    ) -> Result<()> {
+        let (model, spent) = warm.stop();
+        for usage in spent {
+            state.governor.feed_turn(usage);
+            add_usage(&mut state.total, &usage);
+            state.spend_usd += self.turn_cost_usd(&model, &usage);
+            self.store
+                .append(
+                    session_id,
+                    &SessionEvent::Usage {
+                        model: model.clone(),
+                        usage,
+                    },
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn dispatch_turn_tools(
         &self,
         session_id: SessionId,
@@ -1497,10 +1650,16 @@ impl Engine {
             if !*ran {
                 continue;
             }
+            if FILE_MUTATING_TOOLS.contains(&call.name.as_str()) {
+                state.passing_check_since_mutation = false;
+            }
             match call.name.as_str() {
                 "bash" => {
                     if let Some(command) = call.arguments.get("command").and_then(|c| c.as_str()) {
                         state.run_facts.commands.push(command.to_string());
+                        if !outcome.is_error && review::is_verification_command(command) {
+                            state.passing_check_since_mutation = true;
+                        }
                     }
                 }
                 "verify" => {
@@ -1939,14 +2098,15 @@ impl Engine {
             );
             return Ok((provider.clone(), self.config.default_model.clone()));
         }
+        // Reached from a `/model` (or persona) pick whose provider has no
+        // key or sign-in on this machine: say so in the user's terms and
+        // name the way out, not the engine's internals.
         Err(Error::Config(
+            format!("{} is not set up (no API key or sign-in)", choice.provider),
             format!(
-                "no provider registered under `{}` (or default `{}`)",
-                choice.provider, self.config.default_provider
+                "add one with /auth {}, or pick another model with /model",
+                choice.provider
             ),
-            "register providers in Engine.providers keyed by provider id \
-             (\"anthropic\", \"openai-compat\", \"mock\")"
-                .into(),
         ))
     }
 
@@ -2247,6 +2407,26 @@ impl Engine {
         }
     }
 
+    /// The interceptor's verdict on a model-issued bash call: `Some` when
+    /// the command is plain file IO and the matching tool is registered
+    /// (a missing tool, such as `write` in the plan phase, leaves the
+    /// command alone).
+    fn bash_interception(
+        &self,
+        args: &serde_json::Value,
+    ) -> Option<crate::bash_intercept::Redirect> {
+        if !self.config.bash_interceptor {
+            return None;
+        }
+        let command = args.get("command")?.as_str()?;
+        let redirect =
+            crate::bash_intercept::bash_interception(command, Some(&self.config.working_dir))?;
+        self.tools
+            .get(redirect.tool())
+            .is_some()
+            .then_some(redirect)
+    }
+
     /// Execute one call through the approval gate and the pre-mutation
     /// checkpoint. The flag is `true` only when the tool itself ran (A5), so
     /// a refused, unknown or checkpoint-blocked call never arms the finish gate.
@@ -2274,6 +2454,14 @@ impl Engine {
             );
         };
 
+        // Plain file IO through the shell is pointed at the file tools,
+        // before any approval prompt: their diffs are what the user reviews.
+        if !user_typed && call.name == "bash" {
+            if let Some(redirect) = self.bash_interception(&call.arguments) {
+                return (ToolOutcome::err(redirect.message()), false);
+            }
+        }
+
         // A user-typed command is never prompted: it passes only the
         // owner's hard limits (see `user_shell_refusal`).
         let admission = if user_typed {
@@ -2289,13 +2477,14 @@ impl Engine {
             Admission::Ask => {
                 // Ask mode with an interactive approver (Phase-1c I2): a
                 // denial falls through to the block.
+                let _ = crate::take_approval_denial();
                 let approved =
                     self.config.approver.as_ref().is_some_and(|approver| {
                         approver(&crate::ApprovalAsk { call, agent: None })
                     });
                 if !approved {
                     return (
-                        ToolOutcome::err(approval_block_hint(self.config.approvals.mode)),
+                        ToolOutcome::err(approver_denial_message(crate::take_approval_denial())),
                         false,
                     );
                 }
@@ -2467,16 +2656,23 @@ impl Engine {
             if !self.config.self_check_on_finish || state.self_check_sent {
                 return Ok(false);
             }
+            // A passing test/check/build command ran after the last
+            // mutation: the model already verified, so the forced
+            // checklist turn would only repeat the work.
+            if state.passing_check_since_mutation {
+                state.mutated_this_run = false;
+                return Ok(false);
+            }
             state.self_check_sent = true;
             state.self_check_turn_pending = true;
+            state.self_check_reply_open = true;
             state.mutated_this_run = false;
             let feedback = Message::user(
-                "Before finishing: re-read the ORIGINAL task instruction and list every \
-                 concrete requirement it names — file paths, exact names, passwords, \
-                 ports, config file locations and formats, expected content. Verify each \
-                 one against the actual environment with tools (read the configs you \
-                 wrote, check services are still running, confirm file contents). Fix \
-                 any mismatch you find, then finish.",
+                "Before finishing: silently re-check the ORIGINAL task instruction against \
+                 the work — file paths, exact names, passwords, ports, config locations \
+                 and formats, expected content. Use tools only if something is unverified. \
+                 If everything matches, reply with ONE short line (no table, no list, no \
+                 recap). Fix any mismatch you find, then say only what you fixed.",
             );
             self.store
                 .append(
@@ -4637,6 +4833,123 @@ mod tests {
         );
     }
 
+    /// A tool that takes a while, like a partner working on a hand-off.
+    struct SlowTool;
+    #[async_trait]
+    impl Tool for SlowTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "slow".into(),
+                description: "test slow tool".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        async fn execute(&self, _args: serde_json::Value, _ctx: &ToolCtx) -> Result<ToolOutcome> {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            Ok(ToolOutcome::ok("slow done"))
+        }
+    }
+
+    /// Answers like Anthropic: a tool call, then an answer; a one-token
+    /// request is a keep-warm replay and reads the cache.
+    struct CachingProvider {
+        id: &'static str,
+        calls: std::sync::Mutex<Vec<u32>>,
+    }
+    #[async_trait]
+    impl ModelProvider for CachingProvider {
+        fn id(&self) -> &str {
+            self.id
+        }
+        async fn turn(&self, req: Arc<TurnRequest>) -> Result<TurnResponse> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(req.max_tokens);
+            let main_turns = calls.iter().filter(|m| **m > 1).count();
+            if req.max_tokens == 1 {
+                return Ok(TurnResponse {
+                    text: String::new(),
+                    tool_calls: Vec::new(),
+                    usage: Usage {
+                        input_tokens: 1_000,
+                        output_tokens: 1,
+                        cached_input_tokens: 1_000,
+                    },
+                    stop_reason: StopReason::MaxTokens,
+                    provider_blocks: Vec::new(),
+                });
+            }
+            Ok(if main_turns == 1 {
+                call("slow")
+            } else {
+                TurnResponse {
+                    text: "all done".into(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    stop_reason: StopReason::EndTurn,
+                    provider_blocks: Vec::new(),
+                }
+            })
+        }
+    }
+
+    async fn run_with_keep_warm(id: &'static str) -> (Vec<u32>, Vec<SessionEvent>) {
+        use crate::SessionStore;
+        use std::collections::HashMap;
+        let store = Arc::new(crate::testing::InMemoryStore::default());
+        let provider = Arc::new(CachingProvider {
+            id,
+            calls: Default::default(),
+        });
+        let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
+        providers.insert(id.into(), provider.clone());
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(SlowTool));
+        let engine = Engine {
+            selector: Arc::new(crate::testing::StaticSelector::new("lead", id)),
+            providers,
+            tools: Arc::new(tools),
+            store: store.clone(),
+            config: EngineConfig {
+                keep_warm: Some(std::time::Duration::from_millis(40)),
+                approvals: crate::ApprovalPolicy {
+                    mode: ApprovalMode::ApproveAll,
+                    ..crate::ApprovalPolicy::default()
+                },
+                ..EngineConfig::default()
+            },
+        };
+        let summary = engine.run_task("lead hands off").await.unwrap();
+        assert_eq!(summary.answer, "all done");
+        let calls = provider.calls.lock().unwrap().clone();
+        (calls, store.load(summary.session_id).await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn keep_warm_replays_the_lead_request_while_a_tool_runs() {
+        let (calls, events) = run_with_keep_warm("anthropic").await;
+        let replays = calls.iter().filter(|m| **m == 1).count();
+        assert!(replays >= 1, "replays every 40ms for 150ms: {calls:?}");
+        assert_eq!(
+            calls.last(),
+            Some(&MAX_OUTPUT_TOKENS),
+            "no replay after the tool"
+        );
+        let charged = events
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::Usage { model, usage } if model == "lead" && usage.cached_input_tokens == 1_000))
+            .count();
+        assert_eq!(
+            charged, replays,
+            "every replay is charged to the lead model"
+        );
+    }
+
+    #[tokio::test]
+    async fn keep_warm_skips_providers_without_a_prompt_cache() {
+        let (calls, _) = run_with_keep_warm("openai-compat").await;
+        assert!(calls.iter().all(|m| *m > 1), "{calls:?}");
+    }
+
     #[tokio::test]
     async fn spend_cap_stop_logs_the_billed_tool_call_turn() {
         // The capped turn is billed, so its assistant message (with the tool
@@ -5314,6 +5627,160 @@ mod tests {
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    /// What the model sees when `approver` answers a gated `write`.
+    async fn write_result_with(approver: Option<Arc<crate::Approver>>) -> ToolOutcome {
+        let config = EngineConfig {
+            approvals: crate::ApprovalPolicy {
+                mode: ApprovalMode::Ask,
+                ..crate::ApprovalPolicy::default()
+            },
+            approver,
+            ..EngineConfig::default()
+        };
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let write = Arc::new(CountingTool {
+            name: "write",
+            runs: Arc::clone(&runs),
+        });
+        let engine = engine_over(Vec::new(), config, vec![write as Arc<dyn Tool>]);
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "write".into(),
+            arguments: json!({"path": "src/a.rs"}),
+        };
+        let ctx = ToolCtx {
+            sandbox: engine.config.sandbox,
+            working_dir: engine.config.working_dir.clone(),
+            engine: None,
+            session_id: None,
+        };
+        let (outcome, ran) = engine
+            .execute_tool(SessionId::new_v4(), &call, &ctx, false)
+            .await;
+        assert!(!ran);
+        outcome
+    }
+
+    /// What the model sees for a bash `command` with `interceptor` on or off
+    /// and the named file tools registered.
+    async fn bash_result(
+        command: &str,
+        interceptor: bool,
+        tools: &[&'static str],
+    ) -> (ToolOutcome, bool) {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut registered: Vec<Arc<dyn Tool>> = vec![Arc::new(CountingTool {
+            name: "bash",
+            runs: Arc::clone(&runs),
+        })];
+        for name in tools {
+            registered.push(Arc::new(CountingTool {
+                name,
+                runs: Arc::clone(&runs),
+            }));
+        }
+        let engine = engine_over(
+            Vec::new(),
+            EngineConfig {
+                bash_interceptor: interceptor,
+                ..approve_all_config()
+            },
+            registered,
+        );
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: json!({"command": command}),
+        };
+        let ctx = ToolCtx {
+            sandbox: engine.config.sandbox,
+            working_dir: engine.config.working_dir.clone(),
+            engine: None,
+            session_id: None,
+        };
+        engine
+            .execute_tool(SessionId::new_v4(), &call, &ctx, false)
+            .await
+    }
+
+    #[tokio::test]
+    async fn the_interceptor_points_plain_file_io_at_the_file_tools() {
+        let all = ["read", "edit", "write"];
+        let (out, ran) = bash_result("cat > src/duration.js <<'E'\nx\nE", true, &all).await;
+        assert!(out.is_error && !ran, "{out:?}");
+        assert!(out.content.contains("`write`"), "{}", out.content);
+        let (out, ran) = bash_result("sed -i 's/a/b/' src/a.js", true, &all).await;
+        assert!(!ran && out.content.contains("`edit`"), "{}", out.content);
+        let (out, ran) = bash_result("cat src/a.js", true, &all).await;
+        assert!(!ran && out.content.contains("`read`"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn the_interceptor_leaves_pipelines_and_other_commands_alone() {
+        let all = ["read", "edit", "write"];
+        for command in [
+            "node --test test/a.test.js | grep ok",
+            "cargo test",
+            "cat a | head",
+        ] {
+            let (_, ran) = bash_result(command, true, &all).await;
+            assert!(ran, "{command} must run");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_interceptor_can_be_switched_off_and_needs_the_target_tool() {
+        let all = ["read", "edit", "write"];
+        let (_, ran) = bash_result("cat src/a.js", false, &all).await;
+        assert!(ran, "bash_interceptor = false lets the command run");
+        // No `read` tool registered: refusing would leave no way to read.
+        let (_, ran) = bash_result("cat src/a.js", true, &["edit", "write"]).await;
+        assert!(ran);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_deny_says_denied_by_the_user() {
+        let approver: Arc<crate::Approver> = Arc::new(|_ask: &crate::ApprovalAsk<'_>| {
+            crate::note_approval_denial(crate::ApprovalDenial::Denied);
+            false
+        });
+        let outcome = write_result_with(Some(approver)).await;
+        assert!(outcome.is_error);
+        assert_eq!(outcome.content, "denied by the user");
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_approval_says_timed_out() {
+        let approver: Arc<crate::Approver> = Arc::new(|_ask: &crate::ApprovalAsk<'_>| {
+            crate::note_approval_denial(crate::ApprovalDenial::TimedOut);
+            false
+        });
+        let outcome = write_result_with(Some(approver)).await;
+        assert_eq!(
+            outcome.content,
+            "approval request timed out (no answer from the user)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_timeout_note_does_not_leak_into_a_later_denial() {
+        crate::note_approval_denial(crate::ApprovalDenial::TimedOut);
+        let (approver, _asked) = counting_approver(false);
+        let outcome = write_result_with(Some(approver)).await;
+        assert_eq!(outcome.content, "denied by the user");
+    }
+
+    #[tokio::test]
+    async fn no_approver_keeps_the_non_interactive_hint() {
+        let outcome = write_result_with(None).await;
+        assert!(
+            outcome.content.contains("non-interactive run")
+                && outcome.content.contains("--approve-all"),
+            "{}",
+            outcome.content
+        );
+    }
+
     #[test]
     fn rule_allow_keeps_deny_mode_blocking() {
         use crate::permissions::RuleEffect::Allow;
@@ -5408,13 +5875,155 @@ mod tests {
             false,
         );
         let summary = engine.run_task("ship it").await.unwrap();
-        assert_eq!(summary.answer, "attempt 2");
+        // The one-line reply to the check is an acknowledgement, not a
+        // second answer: the real answer stays.
+        assert_eq!(summary.answer, "attempt 1");
         assert_eq!(
             mock.requests().len(),
             3,
             "edit, first answer, exactly one self-check reply"
         );
         assert!(mock.requests().iter().all(|r| r.model == "m"));
+    }
+
+    #[test]
+    fn short_ack_is_one_short_line_or_empty() {
+        assert!(is_short_ack(""));
+        assert!(is_short_ack("All requirements verified.\n"));
+        assert!(!is_short_ack("| a | b |\n| - | - |"));
+        assert!(!is_short_ack(&"x".repeat(201)));
+    }
+
+    #[tokio::test]
+    async fn a_multi_line_self_check_reply_replaces_the_answer() {
+        let config = EngineConfig {
+            self_check_on_finish: true,
+            ..approve_all_config()
+        };
+        let (engine, _verify, _mock) = finish_engine(
+            vec![
+                call("write"),
+                text("attempt 1"),
+                text("fixed the port\nand the name"),
+            ],
+            config,
+            false,
+        );
+        let summary = engine.run_task("ship it").await.unwrap();
+        assert_eq!(summary.answer, "fixed the port\nand the name");
+    }
+
+    /// A bash stand-in that succeeds or fails on demand.
+    struct GateBashTool(bool);
+    #[async_trait]
+    impl Tool for GateBashTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "bash".into(),
+                description: "test bash".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        async fn execute(&self, _args: serde_json::Value, _ctx: &ToolCtx) -> Result<ToolOutcome> {
+            Ok(if self.0 {
+                ToolOutcome::ok("ok\nexit code: 0")
+            } else {
+                ToolOutcome::err("boom\nexit code: 1")
+            })
+        }
+    }
+
+    fn bash_call(id: &str, command: &str) -> TurnResponse {
+        TurnResponse {
+            tool_calls: vec![ToolCall {
+                id: id.into(),
+                name: "bash".into(),
+                arguments: json!({"command": command}),
+            }],
+            ..call("bash")
+        }
+    }
+
+    /// Requests the mock saw after running `script` with bash outcome `ok`.
+    async fn self_check_requests(script: Vec<TurnResponse>, bash_ok: bool) -> usize {
+        let mut registry = ToolRegistry::new();
+        registry.register(std::sync::Arc::new(GateWriteTool));
+        registry.register(std::sync::Arc::new(GateBashTool(bash_ok)));
+        let mock = std::sync::Arc::new(crate::testing::MockProvider::with_script(script));
+        let mut providers: std::collections::HashMap<String, std::sync::Arc<dyn ModelProvider>> =
+            std::collections::HashMap::new();
+        providers.insert(
+            "mock".into(),
+            std::sync::Arc::clone(&mock) as std::sync::Arc<dyn ModelProvider>,
+        );
+        let engine = Engine {
+            selector: std::sync::Arc::new(crate::testing::StaticSelector::new("m", "mock")),
+            providers,
+            tools: std::sync::Arc::new(registry),
+            store: std::sync::Arc::new(crate::testing::InMemoryStore::default()),
+            config: EngineConfig {
+                self_check_on_finish: true,
+                ..approve_all_config()
+            },
+        };
+        engine.run_task("ship it").await.unwrap();
+        mock.requests().len()
+    }
+
+    #[tokio::test]
+    async fn passing_test_after_the_last_edit_skips_the_self_check() {
+        let requests = self_check_requests(
+            vec![
+                call("write"),
+                bash_call("b1", "node --test test/duration.test.js"),
+                text("done"),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(requests, 3, "write, test, answer: no self-check turn");
+    }
+
+    #[tokio::test]
+    async fn an_edit_after_the_passing_test_still_gets_the_self_check() {
+        let requests = self_check_requests(
+            vec![
+                call("write"),
+                bash_call("b1", "npm test"),
+                call("write"),
+                text("done"),
+                text("ok"),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(requests, 5, "the later edit is unverified: self-check runs");
+    }
+
+    #[tokio::test]
+    async fn failing_or_unrelated_bash_still_gets_the_self_check() {
+        let failing = self_check_requests(
+            vec![
+                call("write"),
+                bash_call("b1", "npm test"),
+                text("done"),
+                text("ok"),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(failing, 4, "a failing test is not evidence");
+        let unrelated = self_check_requests(
+            vec![
+                call("write"),
+                bash_call("b1", "ls -la"),
+                text("done"),
+                text("ok"),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(unrelated, 4, "ls is not a check");
     }
 
     #[tokio::test]
@@ -7147,6 +7756,30 @@ mod model_role_tests {
             "other-plan",
             "the prefix is stripped on the wire"
         );
+    }
+
+    /// A pick whose provider has no credentials (and no usable default) is
+    /// worded for the user: which provider, and `/auth` as the way out, not
+    /// the engine's provider map.
+    #[test]
+    fn an_unconfigured_provider_is_named_with_the_way_out() {
+        let (engine, _mock, _other) = two_provider_engine(vec![], vec![], |c| {
+            c.default_provider = "nowhere".into();
+        });
+        let choice = ModelChoice {
+            model: "gpt-6-luna".into(),
+            provider: "chatgpt".into(),
+            reason: "test".into(),
+            confident: true,
+            context_window: None,
+        };
+        let err = match engine.resolve_provider(&choice) {
+            Ok(_) => panic!("chatgpt is not registered"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("chatgpt is not set up"), "{err}");
+        assert!(err.contains("/auth chatgpt"), "{err}");
+        assert!(!err.contains("Engine.providers"), "{err}");
     }
 
     #[tokio::test]

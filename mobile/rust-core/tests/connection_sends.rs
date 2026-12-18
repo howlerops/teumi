@@ -131,6 +131,7 @@ fn run_frames(session: Uuid) -> Vec<Frame> {
                     arguments: serde_json::json!({"command": "ls"}),
                 },
                 agent: None,
+                deadline_ms: None,
             },
         ),
         Frame::event(

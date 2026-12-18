@@ -104,6 +104,25 @@ flips the phase to `build` and starts a run with the plan as the task.
 UI effect: `PlanProposed` blocks on a decision exactly like an approval
 (strip, buttons or sheet per target).
 
+## 3b. Approval deadline, per-tool allow, deny and steer (additive)
+
+- `ApprovalRequested` and the snapshot's `PendingApproval` gain
+  `deadline_ms: Option<u64>`: unix milliseconds after which the server
+  denies the request unanswered (default 10 minutes, `MODRON_APPROVAL_TIMEOUT_SECS`,
+  `0` = never; then the field is absent). UI effect: a strip may show the
+  time left. A timeout publishes `ApprovalResolved { decision: deny }`, and
+  the model's tool result reads "approval request timed out (no answer from
+  the user)"; an explicit deny reads "denied by the user".
+
+- `Decision` gains `allow_tool`: execute this call and auto-approve every
+  later call of the SAME tool for the rest of the session (distinct from
+  `allow_all`, which covers every tool for the rest of the run). The
+  `ApprovalResolved` echo carries it. UI effect: label `allow <tool> for
+  session`, key `s` in the terminal. An older client that cannot decode the
+  variant fails on that frame, as with every additive enum value.
+- "Type to deny and steer" adds no frame: the client sends `Approve { deny }`
+  and then `Steer { text }` (the composer text).
+
 ## 4. Sub-agents (H3)
 
 - `ApprovalRequested` gains `agent: Option<String>` (the sub-agent label).
@@ -311,7 +330,7 @@ with `turn_done` and no `notify`.
 ```
 client -> server  { "type": "auth_remove", "session_id": <uuid>, "provider": "<id>" }
 server -> client  note (correlated to the request)
-server -> client  auth_providers { rows, importable? }  (uncorrelated, to the same connection)
+server -> client  auth_providers { rows, setup?, importable? }  (uncorrelated, to the same connection)
 ```
 
 - `provider` must be an auth-registry id (`anthropic`, `openai-compat`,
@@ -337,13 +356,42 @@ server -> client  auth_providers { rows, importable? }  (uncorrelated, to the sa
 - Local connections only. A relayed tunnel refuses `auth_remove` for every
   role (owner, approver, viewer), as it does for `auth_set_key`.
 
-## 7d. Reusing an external sign-in (AUTH-IMPORT, additive)
+## 7d. First-run setup (no usable provider)
+
+`modron serve` starts even when no provider can be built (no key, no
+sign-in). It then runs in a "no provider" state:
 
 ```
-server -> client  auth_providers { rows, importable?: [{ provider, source }] }
+server -> client  auth_providers { rows, setup: { provider, reason }, importable? }
+```
+
+- `setup` is additive and present only while no provider is usable.
+  `provider` is the provider the server tried to start (a pinned
+  `--provider`, the configured default, or the built-in default); `reason`
+  is one line for the setup screen, e.g. `anthropic: no API key - add one
+  below`.
+- UI effect (every client): open first-run setup. Step 1 lists the
+  providers (the `rows`) and any `importable` reuse rows, takes a key
+  (`auth_set_key`), starts a sign-in (`auth_start`), or imports an
+  external sign-in (`auth_import`). Step 2 picks the default model for the
+  provider that became usable (`persist_default_model`). Then the chat.
+- After `auth_set_key` succeeds, an `auth_start` sign-in finishes, or
+  `auth_import` copies tokens in, the server rebuilds its providers from
+  the saved credentials, registers them with the engine template and every
+  live session, and sends `auth_providers` without `setup`. No restart is
+  needed. A session that was started with no provider adopts the rebuilt
+  default model, tiers and fallbacks; a later `set_config` model pin still
+  wins.
+- A submit while no provider is usable fails the turn with the same reason
+  line.
+
+## 7e. Reusing an external sign-in (AUTH-IMPORT, additive)
+
+```
+server -> client  auth_providers { rows, setup?, importable?: [{ provider, source }] }
 client -> server  { "type": "auth_import", "session_id": <uuid>, "provider": "<id>" }
 server -> client  note (correlated to the request)
-server -> client  auth_providers { rows, importable? }  (uncorrelated)
+server -> client  auth_providers { rows, setup?, importable? }  (uncorrelated)
 ```
 
 - `auth_providers.importable` lists sign-ins another tool already holds
@@ -358,7 +406,8 @@ server -> client  auth_providers { rows, importable? }  (uncorrelated)
   entry above the provider list as a reuse row (for example "Use your
   Claude Code sign-in"); Enter / tap imports it. After `auth_import`, show
   the note and replace the rows (that entry leaves `importable`; the
-  matching registry row shows subscription).
+  matching registry row shows subscription; `setup` clears when a
+  provider became usable).
 - Local connections only. A relayed tunnel refuses `auth_import` for every
   role, as it does for `auth_set_key` and `auth_remove`.
 
@@ -439,3 +488,21 @@ trailing `handed_off` line is). Old logs have none and load unchanged. An
 older binary reads a log that has these lines by skipping each as a corrupt
 line (the store's warn-and-skip); an older client that receives the live
 `Event` frame cannot decode the variant, as with every additive event.
+
+## 11. Changed-files count (additive)
+
+Server frame `WorkspaceChanged { dirty: u32 }`, and `LiveState.workspace_dirty:
+Option<u32>` on attach:
+
+```
+{"type":"workspace_changed","dirty":3}
+```
+
+After every run ends (the moment `ContextChanged` is sent), the server counts
+the lines of `git status --porcelain` in the session's working directory and
+publishes the count when it moved. A directory that is not a git repository,
+or a machine without git, sends nothing.
+
+Effect: SET the status surface's changed-files count; the status line shows
+`*3` after the folder, and nothing at 0 or before the first count. No other
+state. An older client ignores the frame; an older server never sends it.

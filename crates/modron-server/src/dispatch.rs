@@ -371,6 +371,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Steered { .. }
         | Payload::QueueChanged { .. }
         | Payload::ContextChanged { .. }
+        | Payload::WorkspaceChanged { .. }
         | Payload::WakeChanged { .. }
         | Payload::Notify { .. }
         | Payload::AgentFinished { .. }
@@ -789,7 +790,14 @@ async fn dispatch_frame(
         Payload::AuthProvidersReq {} | Payload::AuthProviders { .. } => {
             // AuthProvidersReq is the documented request shape; the
             // reply-shaped frame still works for older clients.
-            send(ctx, reply(request_id, None, auth_providers_payload()));
+            send(
+                ctx,
+                reply(
+                    request_id,
+                    None,
+                    auth_providers_payload(state.hub.provider_setup()),
+                ),
+            );
         }
         Payload::PersistDefaultModel { model, provider } => {
             handle_persist_default_model(state, ctx, request_id, model, provider);
@@ -896,6 +904,12 @@ async fn dispatch_frame(
             task,
             attachments,
         } => {
+            // No usable provider (first-run setup): the turn cannot run.
+            // Say why in the setup line instead of a provider-lookup error.
+            if let Some(setup) = state.hub.provider_setup() {
+                send(ctx, error(request_id, setup.reason));
+                return Flow::Continue;
+            }
             submit(state, ctx, request_id, session_id, task, attachments).await;
         }
         Payload::Interrupt { session_id } => {
@@ -1717,6 +1731,7 @@ async fn handle_auth_start(
         return;
     };
     let publish = move |payload: Payload| handle.publish(payload);
+    let hub = state.hub.clone();
     let provider_kind = provider.clone();
     // One name per provider: the registry's (the settings row's label).
     let provider_name = provider_display_name(&provider);
@@ -1804,6 +1819,9 @@ async fn handle_auth_start(
         .await;
         match result {
             Ok(text) => {
+                // The new sign-in or key is usable now: register it with the
+                // engine (no restart), then tell the clients below.
+                reload_after_credential(&hub);
                 progress("done", &text, None, None);
                 publish(Payload::Note {
                     text: format!("{provider_name}: {text}"),
@@ -1818,7 +1836,7 @@ async fn handle_auth_start(
         }
         // The provider rows changed: push them so the settings page shows
         // the new state without another round trip.
-        publish(auth_providers_payload());
+        publish(auth_providers_payload(hub.provider_setup()));
     });
     send(
         ctx,
@@ -1835,8 +1853,18 @@ async fn handle_auth_start(
     );
 }
 
+/// Rebuild the providers after a credential was saved (a key or a finished
+/// sign-in): the engine picks it up without a restart. A failure is logged;
+/// the credential itself is saved either way.
+fn reload_after_credential(hub: &SessionHub) {
+    match hub.reload_providers() {
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "provider reload after saving a credential failed"),
+    }
+}
+
 async fn handle_auth_set_key(
-    _state: &Arc<ServerState>,
+    state: &Arc<ServerState>,
     ctx: &mut ConnCtx,
     request_id: Option<u64>,
     session_id: SessionId,
@@ -1871,6 +1899,7 @@ async fn handle_auth_set_key(
         Ok(()) => {
             std::env::set_var(info.env_var, &key);
             let _ = session_id;
+            reload_after_credential(&state.hub);
             send(
                 ctx,
                 reply(
@@ -1880,6 +1909,12 @@ async fn handle_auth_set_key(
                         text: format!("{}: api key saved", info.name),
                     },
                 ),
+            );
+            // The row now reads "api key"; leaving setup follows `setup`
+            // going absent (uncorrelated, like auth_remove's refresh).
+            send(
+                ctx,
+                reply(None, None, auth_providers_payload(state.hub.provider_setup())),
             );
         }
         Err(e) => send(ctx, error(request_id, format!("cannot save key: {e}"))),
@@ -1930,7 +1965,10 @@ fn handle_auth_remove(
             send(ctx, reply(request_id, None, Payload::Note { text }));
             // Uncorrelated on purpose: the request id was answered by the
             // note above. Clients fold this frame by its payload.
-            send(ctx, reply(None, None, auth_providers_payload()));
+            send(
+                ctx,
+                reply(None, None, auth_providers_payload(_state.hub.provider_setup())),
+            );
         }
         Err(message) => send(ctx, error(request_id, message)),
     }
@@ -1940,7 +1978,7 @@ fn handle_auth_remove(
 /// into Modron's own token store, then answer with a correlated `note` and
 /// a fresh `auth_providers` frame (that entry leaves `importable`).
 fn handle_auth_import(
-    _state: &Arc<ServerState>,
+    state: &Arc<ServerState>,
     ctx: &mut ConnCtx,
     request_id: Option<u64>,
     _session_id: SessionId,
@@ -1960,6 +1998,7 @@ fn handle_auth_import(
     };
     match modron_core::auth::discovery::import_signin(signin) {
         Ok(()) => {
+            reload_after_credential(&state.hub);
             send(
                 ctx,
                 reply(
@@ -1975,7 +2014,10 @@ fn handle_auth_import(
                     },
                 ),
             );
-            send(ctx, reply(None, None, auth_providers_payload()));
+            send(
+                ctx,
+                reply(None, None, auth_providers_payload(state.hub.provider_setup())),
+            );
         }
         Err(e) => send(
             ctx,
@@ -2362,9 +2404,12 @@ fn importable_signins() -> Vec<modron_protocol::ImportableSignInWire> {
         .collect()
 }
 
-fn auth_providers_payload() -> Payload {
+fn auth_providers_payload(
+    setup: Option<modron_protocol::ProviderSetupWire>,
+) -> Payload {
     Payload::AuthProviders {
         rows: auth_provider_rows(),
+        setup,
         importable: importable_signins(),
     }
 }
@@ -2405,6 +2450,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Compact { .. } => "compact",
         Payload::QueueChanged { .. } => "queue_changed",
         Payload::ContextChanged { .. } => "context_changed",
+        Payload::WorkspaceChanged { .. } => "workspace_changed",
         Payload::Wake { .. } => "wake",
         Payload::CancelWake { .. } => "cancel_wake",
         Payload::WakeChanged { .. } => "wake_changed",
@@ -3438,6 +3484,80 @@ mod tests {
 
     /// Local AuthRemove: the key line goes, the note carries no secret, and
     /// the refreshed `auth_providers` rows show "not configured". Unknown
+    /// A server with no usable provider says so in the provider rows, with
+    /// the one-line reason; a submit is refused with the same line; once a
+    /// reload finds a provider the mark is gone.
+    #[tokio::test]
+    async fn a_server_with_no_provider_reports_its_setup_and_refuses_a_submit() {
+        let (state, _dir) = test_state();
+        let reason = modron_core::auth::no_provider_reason("anthropic");
+        assert_eq!(reason, "anthropic: no API key \u{2014} add one below");
+        state
+            .hub
+            .set_provider_setup(Some(modron_protocol::ProviderSetupWire {
+                provider: "anthropic".into(),
+                reason: reason.clone(),
+            }));
+        let (mut ctx, mut rx) = authed_ctx();
+        handle_frame(
+            &state,
+            &mut ctx,
+            true,
+            Frame::request(1, Payload::AuthProvidersReq {}),
+        )
+        .await;
+        match next_outbound(&mut rx).await {
+            Outbound::Reply(frame) => match frame.payload {
+                Payload::AuthProviders { rows, setup, .. } => {
+                    assert!(!rows.is_empty(), "the provider list is still sent");
+                    let setup = setup.expect("the no-provider state is reported");
+                    assert_eq!(setup.provider, "anthropic");
+                    assert_eq!(setup.reason, reason);
+                }
+                other => panic!("expected auth_providers, got {other:?}"),
+            },
+            other => panic!("expected a reply, got {other:?}"),
+        }
+
+        handle_frame(
+            &state,
+            &mut ctx,
+            true,
+            Frame::request(
+                2,
+                Payload::Submit {
+                    session_id: Some(SessionId::new_v4()),
+                    task: "hello".into(),
+                    attachments: Vec::new(),
+                },
+            ),
+        )
+        .await;
+        match next_outbound(&mut rx).await {
+            Outbound::Reply(frame) => match frame.payload {
+                Payload::Error { message, .. } => assert_eq!(message, reason),
+                other => panic!("expected the reason as an error, got {other:?}"),
+            },
+            other => panic!("expected a reply, got {other:?}"),
+        }
+
+        state.hub.set_provider_setup(None);
+        handle_frame(
+            &state,
+            &mut ctx,
+            true,
+            Frame::request(3, Payload::AuthProvidersReq {}),
+        )
+        .await;
+        match next_outbound(&mut rx).await {
+            Outbound::Reply(frame) => match frame.payload {
+                Payload::AuthProviders { setup, .. } => assert_eq!(setup, None),
+                other => panic!("expected auth_providers, got {other:?}"),
+            },
+            other => panic!("expected a reply, got {other:?}"),
+        }
+    }
+
     /// providers get a NotFound error.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // serialises env mutation; single-threaded runtime

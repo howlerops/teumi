@@ -101,6 +101,13 @@ pub fn provider_info(provider_id: &str) -> Option<ProviderInfo> {
         .find(|p| p.provider_id == provider_id)
 }
 
+/// The one-line setup-screen reason when a provider cannot start for lack of
+/// a credential: `anthropic: no API key — add one below`. Names the
+/// provider by its id, the word the user typed in `--provider`.
+pub fn no_provider_reason(provider_id: &str) -> String {
+    format!("{provider_id}: no API key \u{2014} add one below")
+}
+
 /// Whether a provider offers the in-app browser sign-in (OAuth) in
 /// addition to API keys.
 pub fn oauth_capable(provider_id: &str) -> bool {

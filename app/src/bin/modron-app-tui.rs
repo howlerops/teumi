@@ -403,6 +403,9 @@ mod terminal {
 
         let mut live = live;
         enter_terminal()?;
+        if let Ok((cols, _)) = crossterm::terminal::size() {
+            modron_app::chat::set_term_cols(usize::from(cols));
+        }
         let (start, mut demo) = (Instant::now(), Player::default());
         let mut last_ctrl_c: Option<Instant> = None;
         let result = (|| -> io::Result<()> {
@@ -457,7 +460,10 @@ mod terminal {
                             host.filter(key_input(k)).map_or(RunEvent::Redraw, RunEvent::Input)
                         }
                         Event::Paste(text) => RunEvent::Input(Input::Paste(text)),
-                        Event::Resize(..) => RunEvent::Redraw,
+                        Event::Resize(cols, _) => {
+                            host.resized(usize::from(cols));
+                            RunEvent::Redraw
+                        }
                         _ => RunEvent::Idle,
                     });
                 }

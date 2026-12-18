@@ -127,6 +127,7 @@ Other tokens, such as `GITHUB_TOKEN`, are kept so that tools can work.
 | Key | Type | Default | Effect |
 |---|---|---|---|
 | `compress_output` | bool | `true` | Trims the output of common commands before the model reads it: git status, log and push/pull, cargo build/test/nextest, pytest, jest/vitest, go test, npm/pnpm/yarn/bun, pip and uv installs, docker build/pull/push, make and go build, plus progress bars and repeated lines from any unpiped command. Error, warning and `file:line` lines are always kept, verbose flags (`-v`, `--nocapture` and the like) and piped commands are left alone, and the full output is saved to a private file named in a one-line footer. A `bash` call with `raw: true` skips trimming. Env: `MODRON_COMPRESS_OUTPUT=0` turns it off and wins over this key. |
+| `bash_interceptor` | bool | `true` | Refuse a model-issued `bash` command that is plainly file IO, with a short result that names the right tool: `cat`/`head`/`tail` of a workspace file (use `read`), `sed -i` and `perl -i` (use `edit`), and a heredoc or `echo`/`printf >` redirect into a workspace file (use `write`). Those tools show a diff in the approval strip. Pipelines, command lists (`&&`, `;`), `>>` appends from `echo`, and writes outside the working directory are never intercepted. A plain `cat FILE` inside such a list still counts as reading the file for the read-before-edit gate when it exits 0 with its full output. Set `false` to let every such command run. |
 
 In the app, `/trim off` and `/trim on` change it for the running modron process
 (every session a server hosts follows), and bare `/trim` shows it with the
@@ -246,6 +247,7 @@ Turn it off for one run with `--no-pair`, or for good with `enabled = false`.
 | `partner_max_turns` | integer | 80 | Model turns the partner may take per hand-off (at most 200). |
 | `partner_budget_tokens` | integer | 200000 | Token budget per hand-off (at most 200000). |
 | `persistent` | bool | `true` | The partner keeps its session across hand-offs, so it remembers its own earlier work and gets only the lead's new messages. |
+| `keep_warm` | bool | `true` | When the lead is on Anthropic and a hand-off runs past 4 minutes, send the lead's last request again with `max_tokens: 1` every 4 minutes, so its prompt cache (5-minute lifetime) is still there when the partner reports. Each replay costs about a tenth of the conversation's input price, charged to the lead. |
 | `handoff_context` | `full` or `brief` | `full` | `full` sends the lead's conversation so far with each task (a cheap partner does better with it); `brief` sends only the lead's written brief. |
 
 An agent named `partner` in your agent files or `[agents.partner]` replaces the
@@ -488,6 +490,7 @@ here is not read by `modron`.
 | `MODRON_MAX_INPUT_TOKENS` | Overrides `max_input_tokens`. |
 | `MODRON_COMPRESS_OUTPUT` | `0`, `false`, `off` or `no` turns off trimming of command output; any other value turns it on. Overrides `[tools] compress_output`. |
 | `MODRON_MAX_TOTAL_TOKENS` | Overrides `max_total_tokens`. |
+| `MODRON_APPROVAL_TIMEOUT_SECS` | `modron serve` and the terminal app: how long an unanswered approval waits before it is denied, in seconds. Default `600`. `0` waits forever. The tool result then says "approval request timed out (no answer from the user)". |
 | `MODRON_GOAL_MAX_ITERATIONS` | Iteration cap for `--goal` runs. Default `10`. A non-numeric value is ignored. |
 | `RUST_LOG` | Tracing filter. Replaces the default `info`, or `debug` with `--verbose`. |
 | `MODRON_HANDOFF_ON_EXIT` | `modron serve`: `1` or `true` turns on `--handoff-on-exit`. |

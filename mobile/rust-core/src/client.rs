@@ -703,9 +703,10 @@ impl RemoteClient {
         ))
     }
 
-    /// Answer a pending approval: the three shared decisions
-    /// (`allow once` / `allow all` / `deny`); allow-all is
-    /// sticky for the rest of the run, resolved server-side.
+    /// Answer a pending approval: the shared decisions (`allow once` /
+    /// `allow all` / `allow <tool> for session` / `deny`); allow-all is
+    /// sticky for the rest of the run, allow-tool for the session,
+    /// both resolved server-side.
     pub fn approve(
         &self,
         request_id: impl Into<String>,
@@ -724,6 +725,24 @@ impl RemoteClient {
         let mut st = self.shared.state.lock().unwrap();
         crate::view::resolve_approval(&mut st.vm, &request_id);
         Ok(())
+    }
+
+    /// "Type to deny and steer": deny the front pending approval and send
+    /// `text` to the model as a steer. The model sees the denial in its tool
+    /// result and the steer text at the next safe boundary. With no pending
+    /// approval this is a plain [`send_message`](Self::send_message).
+    pub fn deny_and_steer(&self, text: impl Into<String>) -> Result<(), ClientError> {
+        let front = {
+            let st = self.shared.state.lock().unwrap();
+            st.vm
+                .pending_approvals
+                .front()
+                .map(|p| p.request_id.clone())
+        };
+        if let Some(request_id) = front {
+            self.approve(request_id, Decision::Deny)?;
+        }
+        self.send_message(text)
     }
 
     /// The attached session, the target of every session-scoped command
@@ -1708,8 +1727,9 @@ fn fold_frame(shared: &Shared, frame: Frame) {
             request_id,
             call,
             agent,
+            deadline_ms,
         } => {
-            crate::view::enqueue_approval(vm, request_id, &call, agent.as_deref());
+            crate::view::enqueue_approval(vm, request_id, &call, agent.as_deref(), deadline_ms);
         }
         Payload::ApprovalResolved { request_id, .. } => {
             crate::view::resolve_approval(vm, &request_id);
@@ -1725,11 +1745,17 @@ fn fold_frame(shared: &Shared, frame: Frame) {
             vm.plan_pending = Some(PendingPlanView::new(&items));
         }
         Payload::PlanDecided { .. } => vm.plan_pending = None,
+        Payload::WorkspaceChanged { dirty } => vm.workspace_dirty = Some(dirty),
         Payload::ConfigChanged { patch } => apply_config(vm, &patch),
         Payload::Sessions { sessions } => vm.sessions = sessions,
         Payload::Automations { rows } => vm.automations = rows,
-        Payload::AuthProviders { rows, importable } => {
+        Payload::AuthProviders {
+            rows,
+            setup,
+            importable,
+        } => {
             vm.providers = rows;
+            vm.provider_setup = setup;
             vm.importable = importable;
         }
         Payload::RouterDefaults {
@@ -1838,6 +1864,9 @@ fn fold_frame(shared: &Shared, frame: Frame) {
 /// future turns only.
 fn apply_config(vm: &mut SessionViewModel, patch: &ConfigPatch) {
     if let Some(model) = &patch.model {
+        if !model.is_empty() {
+            vm.last_note = Some(modron_view::model_pinned_note(model));
+        }
         vm.model = model.clone();
     }
     if let Some(provider) = &patch.provider {
@@ -2342,6 +2371,39 @@ mod tests {
         ViewModelSnapshot::from_vm(&st.vm)
     }
 
+    /// First-run setup: `auth_providers.setup` marks the no-provider state
+    /// and the next frame without it clears it.
+    #[test]
+    fn auth_providers_folds_the_no_provider_setup_mark_and_its_absence_clears_it() {
+        let marked = Frame::event(
+            None,
+            1,
+            Payload::AuthProviders {
+                rows: Vec::new(),
+                setup: Some(modron_protocol::ProviderSetupWire {
+                    provider: "anthropic".into(),
+                    reason: "anthropic: no API key - add one below".into(),
+                }),
+                importable: Vec::new(),
+            },
+        );
+        let cleared = Frame::event(
+            None,
+            2,
+            Payload::AuthProviders {
+                rows: Vec::new(),
+                setup: None,
+                importable: Vec::new(),
+            },
+        );
+        let snap = folded_all(vec![marked.clone()]);
+        assert_eq!(
+            snap.provider_setup.map(|s| s.reason).as_deref(),
+            Some("anthropic: no API key - add one below")
+        );
+        assert_eq!(folded_all(vec![marked, cleared]).provider_setup, None);
+    }
+
     #[test]
     fn steer_queue_and_context_frames_fold_into_the_view() {
         let session = Uuid::new_v4();
@@ -2440,6 +2502,49 @@ mod tests {
         );
         assert_eq!(vm.context_limit, Some(400_000));
         assert_eq!(vm.auto_compact, Some(false));
+    }
+
+    #[test]
+    fn config_changed_model_updates_the_status_line_and_confirms_with_a_note() {
+        let set = folded_all(vec![Frame::event(
+            None,
+            0,
+            Payload::ConfigChanged {
+                patch: ConfigPatch {
+                    model: Some("claude-sonnet-5-5".into()),
+                    ..ConfigPatch::default()
+                },
+            },
+        )]);
+        assert!(
+            set.status_line.starts_with("claude-sonnet-5-5"),
+            "{}",
+            set.status_line
+        );
+        assert_eq!(
+            set.last_note.as_deref(),
+            Some("model: claude-sonnet-5-5 (pinned)")
+        );
+    }
+
+    #[test]
+    fn workspace_changed_shows_the_dirty_count_in_the_status_line() {
+        let set = folded_all(vec![Frame::event(
+            None,
+            0,
+            Payload::WorkspaceChanged { dirty: 3 },
+        )]);
+        assert!(
+            set.status_line.ends_with(" \u{b7} *3"),
+            "{}",
+            set.status_line
+        );
+        let clean = folded_all(vec![Frame::event(
+            None,
+            0,
+            Payload::WorkspaceChanged { dirty: 0 },
+        )]);
+        assert!(!clean.status_line.contains('*'), "{}", clean.status_line);
     }
 
     #[test]

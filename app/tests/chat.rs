@@ -185,8 +185,16 @@ fn pending(snapshot: &mut ViewModelSnapshot) {
         arguments_text: "{}".into(),
         options: DECISION_LABELS
             .iter()
-            .map(|(decision, label)| DecisionOption { decision: *decision, label: (*label).into() })
+            .map(|(decision, label)| DecisionOption {
+                decision: *decision,
+                label: if *decision == modron_protocol::Decision::AllowTool {
+                    modron_mobile_core::view::allow_tool_label("edit")
+                } else {
+                    (*label).into()
+                },
+            })
             .collect(),
+        deadline_ms: None,
     });
 }
 
@@ -321,7 +329,41 @@ fn approval_options_are_spaced_apart() {
     h.wait_for("approval labels", |s| s.contains("allow once"));
     let screen = h.screen();
     assert!(!screen.contains("oncea "), "approval options ran together\n{screen}");
-    assert!(screen.contains("allow once   a allow all   n deny"), "{screen}");
+    assert!(
+        screen.contains("allow once   a allow all   s allow edit for session   n deny"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn an_approval_near_its_deadline_says_when_it_auto_denies() {
+    let now =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64;
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    pending(&mut snapshot);
+    if let Some(p) = snapshot.pending_approval.as_mut() {
+        p.deadline_ms = Some(now + 30_000);
+    }
+    h.push(&snapshot);
+    h.wait_for("deadline note", |s| s.contains("auto-denies in"));
+}
+
+#[test]
+fn an_approval_far_from_its_deadline_stays_quiet() {
+    let now =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64;
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    pending(&mut snapshot);
+    if let Some(p) = snapshot.pending_approval.as_mut() {
+        p.deadline_ms = Some(now + 600_000);
+    }
+    h.push(&snapshot);
+    h.wait_for("approval", |s| s.contains("allow once"));
+    assert!(!h.screen().contains("auto-denies"), "{}", h.screen());
 }
 
 #[test]
@@ -382,8 +424,57 @@ fn a_during_pending_approval_decides_option_one() {
     assert_eq!(h.action(), Some(UiAction::Decide(1)));
     h.send(key("y"));
     assert_eq!(h.action(), Some(UiAction::Decide(0)));
-    h.send(key("n"));
+    h.send(key("s"));
     assert_eq!(h.action(), Some(UiAction::Decide(2)));
+    h.send(key("n"));
+    assert_eq!(h.action(), Some(UiAction::Decide(3)));
+}
+
+#[test]
+fn the_session_allow_option_names_the_tool() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    pending(&mut snapshot);
+    h.push(&snapshot);
+    h.wait_for("session option", |s| s.contains("s allow edit for session"));
+    assert!(h.screen().contains("n deny"), "{}", h.screen());
+}
+
+#[test]
+fn typing_text_during_an_approval_and_enter_denies_and_steers() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    pending(&mut snapshot);
+    h.push(&snapshot);
+    h.wait_for("approval", |s| s.contains("type to deny and steer"));
+    // `a`, `s` and `n` are letters of the steer once it has started.
+    // One key at a time, as a person types: the router reads the composer
+    // text the engine has applied, so each letter waits for the one before.
+    let mut typed = String::new();
+    for c in "use a sandbox".chars() {
+        h.send(key(&c.to_string()));
+        typed.push(c);
+        h.wait_for("the letter applied", |_| modron_app::chat::composer_text() == typed);
+    }
+    h.send(key("Enter"));
+    assert_eq!(h.action(), Some(UiAction::DenySteer("use a sandbox".into())));
+}
+
+#[test]
+fn a_slash_command_during_an_approval_is_still_a_command() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    pending(&mut snapshot);
+    h.push(&snapshot);
+    h.wait_for("approval", |s| s.contains("allow all"));
+    let mut typed = String::new();
+    for c in "/help".chars() {
+        h.send(key(&c.to_string()));
+        typed.push(c);
+        h.wait_for("the letter applied", |_| modron_app::chat::composer_text() == typed);
+    }
+    h.send(key("Enter"));
+    assert!(!matches!(h.action(), Some(UiAction::DenySteer(_))));
 }
 
 #[test]
@@ -604,7 +695,7 @@ fn esc_denies_a_pending_approval_instead_of_interrupting() {
     h.push(&snapshot);
     h.wait_for("approval", |s| s.contains("allow all"));
     h.send(key("Escape"));
-    assert_eq!(h.action(), Some(UiAction::Decide(2)));
+    assert_eq!(h.action(), Some(UiAction::Decide(3)));
 }
 
 #[test]
@@ -675,7 +766,7 @@ fn a_new_prompt_restarts_the_window_even_when_the_last_one_was_old() {
     h.host.push_at(&approval_named("req-1"), first);
     h.wait_for("first approval", |s| s.contains("allow all"));
     assert!(!h.send_at(key("n"), first + Duration::from_secs(5)));
-    assert_eq!(h.action(), Some(UiAction::Decide(2)));
+    assert_eq!(h.action(), Some(UiAction::Decide(3)));
     // A later prompt with a fresh id, shown at 10 s: a key at 10.1 s is ignored.
     let later = first + Duration::from_secs(10);
     h.host.push_at(&approval_named("req-3"), later);
@@ -993,4 +1084,100 @@ fn the_live_todo_list_sits_over_the_composer_with_its_progress() {
     assert!(title < prompt, "todo list not over the composer\n{screen}");
     assert!(rows[title + 2].contains("\u{25b8} fix the match arms"), "{screen}");
     assert!(rows[title + 3].contains("\u{25cb} run the tests"), "{screen}");
+}
+
+/// A server that started with no usable provider: the credentials rows and
+/// the server's one-line reason.
+fn no_provider_snapshot() -> ViewModelSnapshot {
+    ViewModelSnapshot {
+        connection: ConnectionState::Connected,
+        connection_label: "connected".into(),
+        server_version: "0.1.3".into(),
+        model: "claude-opus-5".into(),
+        provider: "anthropic".into(),
+        shown_provider: "anthropic".into(),
+        providers: vec![
+            modron_protocol::AuthProviderWire {
+                id: "anthropic".into(),
+                label: "Anthropic (Claude)".into(),
+                status: "not configured".into(),
+                oauth_capable: true,
+            },
+            modron_protocol::AuthProviderWire {
+                id: "groq".into(),
+                label: "Groq".into(),
+                status: "not configured".into(),
+                oauth_capable: false,
+            },
+        ],
+        provider_setup: Some(modron_protocol::ProviderSetupWire {
+            provider: "anthropic".into(),
+            reason: "anthropic: no API key \u{2014} add one below".into(),
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_server_with_no_provider_opens_the_setup_screen_with_the_one_line_reason() {
+    let mut h = Harness::new();
+    h.push(&no_provider_snapshot());
+    h.wait_for("setup screen", |s| s.contains("step 1 of 2"));
+    let screen = h.screen();
+    assert!(screen.contains("set up modron - step 1 of 2: choose a provider"), "{screen}");
+    assert!(screen.contains("anthropic: no API key \u{2014} add one below"), "{screen}");
+    assert!(screen.contains("Anthropic (Claude)"), "the provider list: {screen}");
+    assert!(screen.contains("Groq"), "{screen}");
+    assert!(!screen.contains("could not reach"), "{screen}");
+    assert!(!screen.contains("log"), "no pointer to a log file: {screen}");
+}
+
+#[test]
+fn a_saved_key_moves_setup_to_the_model_step_and_a_pick_lands_in_the_chat() {
+    let mut h = Harness::new();
+    let mut snapshot = no_provider_snapshot();
+    h.push(&snapshot);
+    h.wait_for("step 1", |s| s.contains("step 1 of 2"));
+    // The server saved a key and cleared its no-provider mark.
+    snapshot.providers[1].status = "api key".into();
+    snapshot.provider_setup = None;
+    snapshot.models = vec![
+        modron_mobile_core::view::ModelRowView {
+            id: "claude-opus-5".into(),
+            provider: "anthropic".into(),
+            text: "claude-opus-5 - anthropic".into(),
+            available: false,
+            current: false,
+        },
+        modron_mobile_core::view::ModelRowView {
+            id: "llama-3.3-70b".into(),
+            provider: "groq".into(),
+            text: "llama-3.3-70b - groq".into(),
+            available: true,
+            current: false,
+        },
+    ];
+    h.push(&snapshot);
+    h.wait_for("step 2", |s| s.contains("step 2 of 2"));
+    let screen = h.screen();
+    assert!(
+        screen.contains("set up modron - step 2 of 2: pick the default model for groq"),
+        "{screen}"
+    );
+    assert!(screen.contains("llama-3.3-70b - groq"), "{screen}");
+    assert!(!screen.contains("claude-opus-5 - anthropic"), "other providers hidden\n{screen}");
+
+    h.send(key("Enter"));
+    let mut actions = Vec::new();
+    while let Some(action) = h.action() {
+        actions.push(action);
+    }
+    assert!(
+        actions.contains(&UiAction::SaveDefaultModel {
+            model: "llama-3.3-70b".into(),
+            provider: "groq".into(),
+        }),
+        "the pick is saved as the default: {actions:?}"
+    );
+    h.wait_for("chat", |s| !s.contains("step 2 of 2"));
 }

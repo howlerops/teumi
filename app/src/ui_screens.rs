@@ -243,6 +243,21 @@ fn invite_row(
     ui::static_row(view().flex_1().child(ui::caption(line)), Some(ui::trailing(revoke, true)))
 }
 
+/// The first-run setup heading (step, the server's reason, the keys) above
+/// the credentials and model screens; nothing outside setup.
+fn setup_heading(nav: Signal<NavView>) -> impl IntoElement {
+    let mut column = view().flex_col().gap(px(4.0));
+    for i in 0..crate::nav::SETUP_SLOTS {
+        column = column.child(when(
+            move || nav.with(|n| n.setup_lines.len() > i),
+            move || {
+                ui::caption(move || nav.with(|n| n.setup_lines.get(i).cloned().unwrap_or_default()))
+            },
+        ));
+    }
+    column
+}
+
 /// The credentials screen: the provider rows as one card, the browser sign-in
 /// progress, the vault notes, the masked key entry, and the removal confirmation.
 pub(crate) fn credentials(
@@ -254,6 +269,7 @@ pub(crate) fn credentials(
     view()
         .flex_col()
         .gap(px(24.0))
+        .child(setup_heading(nav))
         .child(when(
             move || nav.with(|n| n.auth.is_empty()),
             move || ui::caption(AUTH_NO_PROVIDERS_LABEL),
@@ -453,6 +469,7 @@ pub(crate) fn models(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -
     view()
         .flex_col()
         .gap(px(16.0))
+        .child(setup_heading(nav))
         .child(ui::search_field(move || nav.with(|n| n.filter.clone()), FILTER_LABEL))
         .child(when(
             move || nav.with(|n| n.save_default.is_some()),

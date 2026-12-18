@@ -184,6 +184,8 @@ async fn seatbelt_sandbox_blocks_network_allows_workspace_writes() {
             ..Default::default()
         };
         cfg.sandbox = modron_core::SandboxPolicy::Seatbelt;
+        // The probe writes with a shell redirect on purpose.
+        cfg.bash_interceptor = false;
     });
 
     let summary = engine.run_task("probe the sandbox").await.unwrap();

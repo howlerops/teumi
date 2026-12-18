@@ -166,8 +166,15 @@ asks for the kitty keyboard flags and falls back silently). A pasted block
 arrives as one input and never submits. Alt+Enter queues. Esc takes the first
 of: deny a pending approval, keep a pending plan, close suggestions, interrupt
 a running turn, clear a non-empty draft, return a scrolled transcript to the
-live tail ("esc live"). y/a/n decide approvals and y/r a plan; the approval
-type-ahead guard (below) ignores them for 300 ms after the prompt first shows.
+live tail ("esc live"). y/a/s/n decide approvals (`y` allow once, `a` allow all
+for the run, `s` allow that tool for the session, `n` or Esc deny) and y/r a
+plan. With an approval pending, text typed in the composer is a steer: Enter
+denies the call and sends the text to the model (a slash command or `!` line
+keeps its own meaning, and y/a/s/n are plain letters once the composer has
+text). The approval type-ahead guard (below) ignores the decision keys for
+300 ms after the prompt first shows. The strip names the time left
+("auto-denies in 42s") in the last minute of an approval's wait (10 minutes by
+default, `MODRON_APPROVAL_TIMEOUT_SECS`).
 Up/Down
 recall sent inputs (last 200) on an empty or recalled one-line composer.
 PageUp/PageDown page the transcript; Home/End jump when the composer is
@@ -176,7 +183,7 @@ flips the approval mode. Ctrl+C interrupts a running turn; a second press
 within two seconds, or Ctrl+C when idle, quits. On exit the app prints the
 session id and the `modron-app-tui --session` command to resume it. The
 approval type-ahead guard (`chat::route_key`, `APPROVAL_KEY_GUARD`, the old
-terminal's lib.rs:962-973) ignores a decision key (y, a, n, Esc on an
+terminal's lib.rs:962-973) ignores a decision key (y, a, s, n, Esc on an
 approval; y, r on a plan) that arrives within 300 ms of a prompt first showing,
 measured on the app clock. The key is consumed, not sent to the composer, and
 the prompt stays. A new request id starts a new window; the web's option
@@ -202,7 +209,21 @@ the server-side browser sign-in and shows its progress (stage, the URL, the
 device code). Enter on a key-only provider opens a masked input; Enter saves
 the key through `auth_set_key` and closes the entry, Esc closes it unsent.
 The keys are never logged (`SecretKey` prints redacted) or kept. On the first
-snapshot after connect, the screen opens once when no provider is signed in.
+snapshot after connect, the screen opens once when no provider is signed in,
+or when the server says it has none (`auth_providers.setup`, see
+docs/PROTOCOL_V2.md section 7d).
+
+First-run setup (both targets, `Nav`): two steps over the same screens. Step 1
+is the credentials screen headed `set up modron - step 1 of 2: choose a
+provider`, then the server's one-line reason (`anthropic: no API key - add one
+below`), then the keys (Esc skips setup). When a key is saved or a sign-in
+finishes, the server clears its no-provider mark and the app moves to step 2:
+the model picker headed `step 2 of 2: pick the default model for <provider>`,
+listing that provider's models only. Enter pins the model for the session
+(`select_model`) and saves it as the default (`persist_default_model`), then
+the chat shows. Esc at either step ends setup. `modron serve` starts without a
+provider, so the app no longer ends on "could not reach a server" for a missing
+key; a submit before any provider is usable fails with the same reason line.
 Sign-in needs a session on the server: with none attached, the call is refused.
 `d` (or the web `remove` control beside a signed-in row) asks `remove <label>
 credentials? y / n` and then sends `auth_remove`; a row that is not signed in

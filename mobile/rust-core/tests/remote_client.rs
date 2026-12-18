@@ -430,16 +430,21 @@ async fn live_streaming_commits_on_turn_done() {
         client.take_new_entries();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    let texts: Vec<String> = entry_texts(&client);
+    let mut texts: Vec<String> = entry_texts(&client);
+    // The turn footer closes the turn; its time is the live wall clock.
+    let footer = texts.pop().expect("a footer row");
+    assert!(
+        footer.ends_with("100 tok \u{b7} cache 67% this turn"),
+        "one footer per user turn: {footer}"
+    );
     assert_eq!(
         texts,
         vec![
             "❯ count the files",
-            "100 tok · cache 67%",
             "⏺ 1 tool · glob",
             "There are 42 files.",
         ],
-        "task echo, usage note, grouped tool strip at turn end, committed answer"
+        "task echo, grouped tool strip at turn end, committed answer"
     );
     let done = client.state();
     assert_eq!(done.streaming_text, "", "buffer cleared at commit");
@@ -481,6 +486,7 @@ async fn approval_pending_then_resolved() {
                         arguments: serde_json::json!({"path": "a.rs", "change": "fix"}),
                     },
                     agent: None,
+                    deadline_ms: None,
                 },
             ),
         )
@@ -528,7 +534,10 @@ async fn approval_pending_then_resolved() {
     assert_eq!(approval.tool, "edit");
     assert!(approval.args_summary.contains("a.rs"));
     let labels: Vec<String> = approval.options.iter().map(|o| o.label.clone()).collect();
-    assert_eq!(labels, vec!["allow once", "allow all", "deny"]);
+    assert_eq!(
+        labels,
+        vec!["allow once", "allow all", "allow edit for session", "deny"]
+    );
 
     let taken = client.take_pending_approval().expect("take drains");
     assert_eq!(taken.request_id, "req-9");
@@ -582,6 +591,7 @@ async fn approval_wait_without_a_delta_still_steers() {
                         arguments: serde_json::json!({"command": "ls"}),
                     },
                     agent: None,
+                    deadline_ms: None,
                 },
             ),
         )
@@ -615,6 +625,82 @@ async fn approval_wait_without_a_delta_still_steers() {
     tokio::time::timeout(std::time::Duration::from_secs(5), server)
         .await
         .expect("the server saw the frame")
+        .expect("server task");
+}
+
+/// "Type to deny and steer": the pending approval is denied, then the text
+/// goes to the model as a steer, in that order.
+#[tokio::test]
+async fn deny_and_steer_denies_the_pending_approval_then_steers() {
+    let listener = bind_server().await;
+    let url = url_of(&listener).await;
+    let session = session_id();
+
+    let server = tokio::spawn(async move {
+        let mut ws = accept_ws(&listener).await;
+        greet(&mut ws).await;
+        let _attach = read_frame(&mut ws).await;
+        send_frame(
+            &mut ws,
+            &snapshot_frame(session, 0, vec![], LiveState::default()),
+        )
+        .await;
+        send_frame(
+            &mut ws,
+            &Frame::event(
+                Some(session),
+                1,
+                Payload::ApprovalRequested {
+                    request_id: "req-5".into(),
+                    call: modron_types::ToolCall {
+                        id: "c5".into(),
+                        name: "bash".into(),
+                        arguments: serde_json::json!({"command": "rm -rf build"}),
+                    },
+                    agent: None,
+                    deadline_ms: None,
+                },
+            ),
+        )
+        .await;
+        match read_frame(&mut ws).await.payload {
+            Payload::Approve {
+                request_id,
+                decision,
+            } => {
+                assert_eq!(request_id, "req-5");
+                assert_eq!(decision, Decision::Deny);
+            }
+            other => panic!("expected the deny first, got {other:?}"),
+        }
+        match read_frame(&mut ws).await.payload {
+            Payload::Steer { session_id, text } => {
+                assert_eq!(session_id, session);
+                assert_eq!(text, "keep build/, clean dist/ instead");
+            }
+            other => panic!("expected the steer second, got {other:?}"),
+        }
+    });
+
+    let client = connect_client(&url).await;
+    client.attach(session, 0).expect("attach");
+    wait_attached(&client, session).await;
+    loop {
+        if client.state().pending_approval.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    client
+        .deny_and_steer("keep build/, clean dist/ instead")
+        .expect("deny and steer");
+    assert!(
+        client.state().pending_approval.is_none(),
+        "the denial clears the strip at once"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("the server saw both frames")
         .expect("server task");
 }
 
@@ -742,6 +828,9 @@ async fn disconnect_then_reconnect_resumes_from_last_seq() {
             other => panic!("expected attach, got {other:?}"),
         }
         let mut full_log = persisted;
+        full_log.push(modron_types::SessionEvent::Task {
+            text: "again".into(),
+        });
         full_log.push(modron_types::SessionEvent::Usage {
             model: "m".into(),
             usage: modron_types::Usage {
@@ -774,7 +863,11 @@ async fn disconnect_then_reconnect_resumes_from_last_seq() {
     client.attach(session, 0).expect("first attach");
     wait_attached(&client, session).await;
     assert_eq!(client.state().cumulative_tokens, 1100);
-    assert_eq!(client.take_new_entries().len(), 2, "task + usage rows");
+    assert_eq!(
+        client.take_new_entries().len(),
+        2,
+        "task + turn footer rows"
+    );
 
     client.disconnect();
     client.wait_closed().await;
@@ -788,10 +881,10 @@ async fn disconnect_then_reconnect_resumes_from_last_seq() {
     assert_eq!(client.state().connection_label, "connected");
     assert_eq!(client.state().cumulative_tokens, 1115, "no double count");
     let texts = entry_texts(&client);
-    assert_eq!(texts.len(), 3, "snapshot replay rebuilt the transcript");
-    assert_eq!(client.take_new_entries().len(), 3, "full replay batch");
+    assert_eq!(texts.len(), 4, "snapshot replay rebuilt the transcript");
+    assert_eq!(client.take_new_entries().len(), 4, "full replay batch");
     assert!(
-        texts[2].starts_with("15 tok"),
+        texts[3].starts_with("15 tok"),
         "missed usage note: {texts:?}"
     );
 
@@ -1122,6 +1215,7 @@ async fn auth_remove_sends_the_provider_and_folds_the_refreshed_rows() {
                         status: "not configured".into(),
                         oauth_capable: true,
                     }],
+                    setup: None,
                     importable: Vec::new(),
                 },
             },
@@ -1700,6 +1794,7 @@ async fn approvals_queue_fifo_and_resolve_by_id() {
                         request_id: id.into(),
                         call: lj_call(id, "edit", "a.rs"),
                         agent: None,
+                        deadline_ms: None,
                     },
                 ),
             )
@@ -1795,6 +1890,7 @@ async fn snapshot_replaces_the_approval_queue_and_disconnect_clears_it() {
                         request_id: id.into(),
                         call: lj_call(id, "bash", "x"),
                         agent: None,
+                        deadline_ms: None,
                     },
                 ),
             )
@@ -1807,6 +1903,7 @@ async fn snapshot_replaces_the_approval_queue_and_disconnect_clears_it() {
                 request_id: "from-snapshot".into(),
                 call: lj_call("s", "edit", "b.rs"),
                 agent: None,
+                deadline_ms: None,
             }),
             ..LiveState::default()
         };

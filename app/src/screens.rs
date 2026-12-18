@@ -525,12 +525,30 @@ fn form_field(nav: Signal<NavView>, i: usize) -> impl IntoElement {
     .text_color(move || token_ink(style_token(Style::Plain)))
 }
 
+/// The first-run setup heading (step, the server's reason, the keys) above
+/// the credentials and model screens; nothing outside setup.
+fn setup_heading(mut column: View, nav: Signal<NavView>) -> View {
+    for i in 0..crate::nav::SETUP_SLOTS {
+        column = column.child(when(
+            move || nav.with(|n| n.setup_lines.len() > i),
+            move || {
+                text(move || nav.with(|n| n.setup_lines.get(i).cloned().unwrap_or_default()))
+                    .text_color(move || {
+                        token_ink(style_token(if i == 0 { Style::Bold } else { Style::Plain }))
+                    })
+            },
+        ));
+    }
+    column
+}
+
 /// The credentials screen (parity D2): the core's provider rows (label and
 /// status verbatim), the browser sign-in progress, and the masked key
 /// entry for a key-only provider. Enter (terminal) or a tap (web) starts
 /// the sign-in or opens the entry.
 fn auth_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
     let mut column = view().flex_col();
+    column = setup_heading(column, nav);
     column = column.child(when(
         move || nav.with(|n| n.auth.is_empty()),
         move || text(AUTH_NO_PROVIDERS_LABEL).text_color(muted()),
@@ -1286,6 +1304,7 @@ fn setting_row(
 /// empty state. Enter (terminal) or a tap (web) switches the model.
 fn models_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
     let mut column = view().flex_col();
+    column = setup_heading(column, nav);
     column = column.child(text(move || nav.with(|n| filter_line(&n.filter))).text_color(muted()));
     // The terminal's key is named; the web shows the control instead.
     if !WEB_CONTROLS {
