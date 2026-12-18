@@ -548,6 +548,10 @@ pub struct PersonaSpec {
     /// agent (pair mode's partner), not only the task text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_context: Option<bool>,
+    /// One session per lead session: each hand-off continues the agent's
+    /// earlier work instead of starting fresh (pair mode's partner).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent: Option<bool>,
 }
 
 /// Async decision-model seam (Phase-3b M0): consulted by the engine AFTER

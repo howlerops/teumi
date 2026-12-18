@@ -236,7 +236,8 @@ async fn lead_context_for(
     ctx: &ToolCtx,
     items: Option<&serde_json::Value>,
     args: &serde_json::Value,
-) -> Option<String> {
+    seen: usize,
+) -> Option<(String, usize)> {
     let wants_full = |item: &serde_json::Value| {
         item.get("agent")
             .or_else(|| item.get("persona"))
@@ -257,8 +258,18 @@ async fn lead_context_for(
         engine,
         ctx.session_id?,
         modron_core::subagent::MAX_HANDOFF_CHARS,
+        seen,
     )
     .await
+}
+
+/// The agent a call names (`agent`, or the older `persona`).
+fn named_agent(item: &serde_json::Value) -> Option<&str> {
+    item.get("agent")
+        .or_else(|| item.get("persona"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
 }
 
 /// Runs a batch: every item is checked first (one bad item fails the call
@@ -621,21 +632,62 @@ impl Tool for DelegateTool {
                     MAX_BYTES,
                 ));
             }
-            let lead_context = lead_context_for(engine, ctx, Some(items), &args).await;
+            // A batch runs its children side by side, so a persistent agent
+            // starts fresh here; its kept session is for single hand-offs.
+            let lead_context = lead_context_for(engine, ctx, Some(items), &args, 0).await;
             return Ok(run_batch(
                 engine,
                 ctx,
                 items,
                 shared_context,
-                lead_context.as_deref(),
+                lead_context.as_ref().map(|(text, _)| text.as_str()),
                 schema,
                 &args,
             )
             .await);
         }
 
-        let lead_context = lead_context_for(engine, ctx, None, &args).await;
-        let mut job = match prepare_job(engine, &args, shared_context, lead_context.as_deref()) {
+        // A persistent agent (pair mode's partner) continues its session
+        // from the last hand-off of this lead session, in the foreground
+        // and in the lead's own working tree only.
+        let keep = named_agent(&args)
+            .filter(|name| {
+                engine.config.personas.get(*name).and_then(|p| p.persistent) == Some(true)
+            })
+            .filter(|_| {
+                !args
+                    .get("background")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    && !args
+                        .get("isolate")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+            })
+            .zip(ctx.session_id)
+            .map(|(name, lead)| (name.to_string(), lead));
+        let earlier = keep
+            .as_ref()
+            .and_then(|(name, lead)| modron_core::subagent::persistent_session(*lead, name));
+        let lead_context = lead_context_for(
+            engine,
+            ctx,
+            None,
+            &args,
+            earlier.map_or(0, |(_, seen)| seen),
+        )
+        .await;
+        let lead_seen = lead_context
+            .as_ref()
+            .map(|(_, count)| *count)
+            .or(earlier.map(|(_, seen)| seen))
+            .unwrap_or(0);
+        let mut job = match prepare_job(
+            engine,
+            &args,
+            shared_context,
+            lead_context.as_ref().map(|(text, _)| text.as_str()),
+        ) {
             Ok(job) => job,
             Err(message) => return Ok(tool_err(NAME, message, MAX_BYTES)),
         };
@@ -698,7 +750,8 @@ impl Tool for DelegateTool {
         // token now, during the call, so a background child started here can
         // ask only while this run lasts (never during a later run). H3d: the
         // owner also names the session the child is steerable/killable under.
-        let owner = modron_core::subagent::ChildOwner::for_session(ctx.session_id);
+        let owner = modron_core::subagent::ChildOwner::for_session(ctx.session_id)
+            .resuming(earlier.map(|(child, _)| child));
 
         if background {
             let bg = engine.config.background_subagents.clone();
@@ -785,6 +838,10 @@ impl Tool for DelegateTool {
         .await
         {
             Ok(mut report) => {
+                if let Some((name, lead)) = &keep {
+                    let entry = report.session.map(|child| (child, lead_seen));
+                    modron_core::subagent::remember_persistent_session(*lead, name, entry);
+                }
                 // H3d: a user stop is a failed call; its spend still counts.
                 let killed = report.killed;
                 let mut mismatch = false;
@@ -827,7 +884,14 @@ impl Tool for DelegateTool {
                     meta: Some(meta),
                 })
             }
-            Err(e) => Err(internal_tool_error(NAME, e.to_string())),
+            Err(e) => {
+                // A kept session that cannot continue is dropped, so the
+                // next hand-off starts fresh.
+                if let Some((name, lead)) = &keep {
+                    modron_core::subagent::remember_persistent_session(*lead, name, None);
+                }
+                Err(internal_tool_error(NAME, e.to_string()))
+            }
         }
     }
 }
@@ -1257,6 +1321,77 @@ mod phase5i_tests {
             asked[0]
         );
         assert_eq!(asked[1], "Fix parser.rs");
+    }
+
+    /// A persistent agent's second hand-off continues its first session and
+    /// gets only the lead's messages since the first.
+    #[tokio::test]
+    async fn a_persistent_agent_continues_its_session() {
+        use modron_core::SessionStore as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_text("first report")
+                .then_text("second report"),
+        );
+        let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), mock.clone());
+        let store = Arc::new(InMemoryStore::default());
+        let lead = store.create_session("lead").await.unwrap().id;
+        let task = |text: &str| modron_core::SessionEvent::Task { text: text.into() };
+        store
+            .append(lead, &task("Make the flaky parser test pass"))
+            .await
+            .unwrap();
+        let mut config = modron_core::EngineConfig::default();
+        config.personas.insert(
+            "partner".into(),
+            modron_core::PersonaSpec {
+                full_context: Some(true),
+                persistent: Some(true),
+                ..Default::default()
+            },
+        );
+        let engine = Arc::new(modron_core::Engine {
+            selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+            providers,
+            tools: Arc::new(modron_core::ToolRegistry::new()),
+            store: store.clone(),
+            config,
+        });
+        let mut ctx = ctx_with(&engine, dir.path());
+        ctx.session_id = Some(lead);
+        let call = |text: &str| serde_json::json!({"task": text, "agent": "partner"});
+        let out = DelegateTool
+            .execute(call("Fix parser.rs"), &ctx)
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        store
+            .append(lead, &task("Also handle empty input"))
+            .await
+            .unwrap();
+        let out = DelegateTool
+            .execute(call("Handle empty input"), &ctx)
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        let requests = mock.requests();
+        let second = &requests[1].messages;
+        assert!(
+            second.iter().any(|m| m.content.contains("first report")),
+            "the second hand-off continues the first session: {second:?}"
+        );
+        let newest = &second.last().unwrap().content;
+        assert!(
+            newest.starts_with("## The lead's conversation since your last task"),
+            "{newest}"
+        );
+        assert!(newest.contains("Also handle empty input"), "{newest}");
+        assert!(
+            !newest.contains("Make the flaky parser test pass"),
+            "{newest}"
+        );
     }
 
     /// A batch runs every item, hands each child the shared context, and

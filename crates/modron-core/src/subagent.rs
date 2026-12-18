@@ -51,6 +51,11 @@ impl ChildMeter {
     }
 
     /// The child's own session id, once its run created one.
+    fn session_id(&self) -> Option<SessionId> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).session
+    }
+
+    /// The child's own session id, once its run created one.
     fn session(&self) -> Option<String> {
         self.state
             .lock()
@@ -321,6 +326,9 @@ pub struct ExploreReport {
     pub spend_usd: f64,
     /// The model that took most of the child's tokens ("" when unknown).
     pub model: String,
+    /// The child's own session, when it got that far (a persistent agent's
+    /// next hand-off continues it).
+    pub session: Option<SessionId>,
 }
 
 /// The model inside a delegated usage label (`subagent (delegate:
@@ -330,6 +338,54 @@ pub fn delegated_model(label: &str) -> Option<&str> {
     let (_, model) = inner.split_once(": ")?;
     let model = model.trim();
     (!model.is_empty()).then_some(model)
+}
+
+/// Sessions of persistent agents: (lead session, agent) -> (the agent's
+/// session, lead messages already sent to it). Process-wide like the live
+/// child registry; lead session ids are unique, so entries never collide.
+type PersistentSessions = std::collections::BTreeMap<(SessionId, String), (SessionId, usize)>;
+
+/// Entries kept before the map is cleared (a bound, not a cache policy:
+/// a cleared entry only means the next hand-off starts fresh).
+const MAX_PERSISTENT_SESSIONS: usize = 1_024;
+
+fn persistent_sessions() -> std::sync::MutexGuard<'static, PersistentSessions> {
+    static SESSIONS: std::sync::OnceLock<std::sync::Mutex<PersistentSessions>> =
+        std::sync::OnceLock::new();
+    SESSIONS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+/// A persistent agent's session under `lead`, with the number of the lead's
+/// messages it has already seen.
+pub fn persistent_session(lead: SessionId, agent: &str) -> Option<(SessionId, usize)> {
+    persistent_sessions()
+        .get(&(lead, agent.to_string()))
+        .copied()
+}
+
+/// Records (or, with `child` = `None`, forgets) a persistent agent's
+/// session under `lead`.
+pub fn remember_persistent_session(
+    lead: SessionId,
+    agent: &str,
+    child: Option<(SessionId, usize)>,
+) {
+    let mut map = persistent_sessions();
+    let key = (lead, agent.to_string());
+    match child {
+        Some(entry) => {
+            if map.len() >= MAX_PERSISTENT_SESSIONS && !map.contains_key(&key) {
+                map.clear();
+            }
+            map.insert(key, entry);
+        }
+        None => {
+            map.remove(&key);
+        }
+    }
 }
 
 /// Most characters of the lead's conversation a full-context hand-off
@@ -342,17 +398,32 @@ const HANDOFF_ARGS_CHARS: usize = 300;
 
 /// The lead's conversation in `session` as plain text, for a child whose
 /// agent sets `full_context` (pair mode's partner): a cheap model does
-/// better with the whole conversation than with a short brief. `None` when
-/// the session cannot be read or holds no messages.
+/// better with the whole conversation than with a short brief. `seen`
+/// messages the child already has are skipped (a persistent agent); when
+/// compaction has since shortened the conversation, all of it is sent.
+/// Returns the text and the conversation's message count, or `None` when
+/// the session cannot be read or nothing new is there.
 pub async fn handoff_transcript(
     engine: &Engine,
     session: crate::SessionId,
     max_chars: usize,
-) -> Option<String> {
+    seen: usize,
+) -> Option<(String, usize)> {
     let events = engine.store.load(session).await.ok()?;
     let messages =
         crate::engine::reconstruct_transcript(&events, engine.config.compaction.tail_messages);
-    render_handoff(&messages, max_chars)
+    let seen = if seen > messages.len() { 0 } else { seen };
+    let text = render_handoff(&messages[seen..], max_chars)?;
+    let text = if seen > 0 {
+        text.replacen(
+            "## The lead's conversation so far",
+            "## The lead's conversation since your last task",
+            1,
+        )
+    } else {
+        text
+    };
+    Some((text, messages.len()))
 }
 
 /// Renders `messages` for a hand-off, keeping the newest within `max_chars`.
@@ -536,6 +607,9 @@ pub struct ChildOwner {
     pub session: Option<SessionId>,
     pub token: Option<crate::RunToken>,
     pub background: bool,
+    /// Continue this earlier child session instead of starting a new one
+    /// (a persistent agent's next hand-off).
+    pub resume: Option<SessionId>,
 }
 
 impl ChildOwner {
@@ -547,7 +621,13 @@ impl ChildOwner {
             session,
             token: session.and_then(|s| crate::run_scope().token(s)),
             background: false,
+            resume: None,
         }
+    }
+
+    /// The same child, continuing the child session `resume`.
+    pub fn resuming(self, resume: Option<SessionId>) -> Self {
+        Self { resume, ..self }
     }
 
     /// The same child, detached (see [`ChildOwner::background`]).
@@ -890,6 +970,13 @@ async fn run_child(
         price: parent.config.price_lookup.clone(),
         ..ChildMeter::default()
     });
+    if let Some(earlier) = owner.resume {
+        meter
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session = Some(earlier);
+    }
     let progress_id = subagent_id.clone();
     let progress_label = label.clone();
     let progress_meter = Arc::clone(&meter);
@@ -945,7 +1032,12 @@ async fn run_child(
         .session
         .map(|session| ChildGuard::register(subagent_id.clone(), session, steer, kill_tx));
     let ended = tokio::select! {
-        result = child.run_task(task) => Ended::Finished(result),
+        result = async {
+            match owner.resume {
+                Some(earlier) => child.run_task_resuming(earlier, task).await,
+                None => child.run_task(task).await,
+            }
+        } => Ended::Finished(result),
         _ = &mut kill_rx, if guard.is_some() => Ended::Killed,
     };
     let run = match ended {
@@ -977,6 +1069,7 @@ async fn run_child(
                 killed: true,
                 spend_usd: meter.spend_usd(),
                 model: meter.main_model(),
+                session: owner.resume.or_else(|| meter.session_id()),
             });
         }
     };
@@ -995,6 +1088,7 @@ async fn run_child(
         });
     }
     let RunSummary {
+        session_id,
         answer,
         usage,
         turns,
@@ -1007,6 +1101,7 @@ async fn run_child(
         killed: false,
         spend_usd: meter.spend_usd(),
         model: meter.main_model(),
+        session: Some(session_id),
     })
 }
 

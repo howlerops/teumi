@@ -206,6 +206,8 @@ pub struct AgentPersona {
     pub max_turns: Option<u32>,
     /// Send the lead's conversation with each task, not only the task.
     pub full_context: Option<bool>,
+    /// Keep one session per lead session across hand-offs.
+    pub persistent: Option<bool>,
 }
 
 /// `[mcp]` section (Phase 5a).
@@ -340,6 +342,9 @@ pub struct PairConfig {
     /// What the partner gets with a task: `full` (default) sends the lead's
     /// conversation so far; `brief` sends only the lead's written brief.
     pub handoff_context: Option<String>,
+    /// Keep the partner's session across hand-offs, so it remembers its own
+    /// earlier work (default `true`).
+    pub persistent: Option<bool>,
 }
 
 /// `[router]` section (Phase-3a R1).

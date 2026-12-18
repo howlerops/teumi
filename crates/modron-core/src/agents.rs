@@ -303,12 +303,16 @@ pub fn parse_agent_file(
         ),
         None => None,
     };
-    let full_context = match scalar(&map, "full_context").as_deref() {
-        Some("true") => Some(true),
-        Some("false") => Some(false),
-        Some(raw) => return Err(format!("full_context `{raw}` must be true or false")),
-        None => None,
+    let flag = |key: &str| -> Result<Option<bool>, String> {
+        match scalar(&map, key).as_deref() {
+            Some("true") => Ok(Some(true)),
+            Some("false") => Ok(Some(false)),
+            Some(raw) => Err(format!("{key} `{raw}` must be true or false")),
+            None => Ok(None),
+        }
     };
+    let full_context = flag("full_context")?;
+    let persistent = flag("persistent")?;
     let spawns = list(&map, "spawns").unwrap_or_default();
     Ok((
         name,
@@ -326,6 +330,7 @@ pub fn parse_agent_file(
             spawns,
             max_turns,
             full_context,
+            persistent,
         },
     ))
 }
@@ -417,6 +422,10 @@ mod tests {
         let (_, full) =
             parse_agent_file("---\nfull_context: true\n---\nGo.\n", "f", SOURCE_USER).unwrap();
         assert_eq!(full.full_context, Some(true));
+        assert_eq!(full.persistent, None);
+        let (_, kept) =
+            parse_agent_file("---\npersistent: true\n---\nGo.\n", "f", SOURCE_USER).unwrap();
+        assert_eq!(kept.persistent, Some(true));
         assert!(parse_agent_file("---\nfull_context: yes\n---\n", "f", SOURCE_USER).is_err());
         assert_eq!(spec.model.as_deref(), Some("claude-sonnet-5-5"));
         assert_eq!(spec.instructions.as_deref(), Some("You review."));
