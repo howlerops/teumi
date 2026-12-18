@@ -1010,6 +1010,7 @@ dependencies = [
  "modron-store",
  "modron-tools",
  "modron-types",
+ "modron-view",
  "reqwest",
  "serde",
  "serde_json",

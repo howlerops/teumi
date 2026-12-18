@@ -1784,6 +1784,10 @@ pub struct SessionViewModel {
     /// it reports it (an older server never does).
     #[serde(default)]
     pub trim_output: Option<bool>,
+    /// Bytes of command output that trimming kept out of model context this
+    /// session (from each `ToolResult`'s compression report).
+    #[serde(default)]
+    pub trimmed_bytes: u64,
     /// Permission rules in evaluation order (`ConfigPatch.rules`,
     /// snapshot).
     pub rules: Vec<RuleWire>,
@@ -2098,6 +2102,10 @@ impl ViewModelSnapshot {
         if let Some(pct) = session_cache_pct {
             part(StatusKind::Usage, format!("cache {pct:.0}%"));
         }
+        // What output trimming saved, once it has saved anything.
+        if let Some(label) = modron_view::trimmed_label(vm.trimmed_bytes) {
+            part(StatusKind::Usage, label);
+        }
         part(
             StatusKind::Setting,
             approval_mode_label(vm.approval_mode).to_string(),
@@ -2411,6 +2419,9 @@ impl FoldState {
             }
             commit(vm, self.timed(entry));
         }
+        if let SessionEvent::ToolResult { outcome, .. } = &event {
+            vm.trimmed_bytes += modron_view::trimmed_bytes(outcome);
+        }
         // Usage accounting: persisted Usage events are ground truth.
         if let SessionEvent::Usage { usage, .. } = event {
             vm.cumulative_usage.input_tokens += usage.input_tokens;
@@ -2613,6 +2624,7 @@ pub(crate) fn fold_snapshot(
     let (turns, tool_calls) = count_log(events);
     vm.turns_completed = turns;
     vm.tool_calls_total = tool_calls;
+    vm.trimmed_bytes = modron_view::trimmed_totals(events).0;
     fold.seed_from_live(vm, live);
 }
 
@@ -3690,6 +3702,28 @@ mod tests {
             off.compaction_note
         );
         assert_eq!(with_trim_note("x".into(), None), "x");
+    }
+
+    #[test]
+    fn status_line_shows_trimming_savings_once_there_are_any() {
+        let mut vm = SessionViewModel::default();
+        let none = ViewModelSnapshot::from_vm(&vm).status_line;
+        assert!(!none.contains("trimmed"), "{none}");
+        let mut outcome = modron_types::ToolOutcome::ok("short");
+        outcome.meta = Some(serde_json::json!({
+            "compression": {"filter": "cargo build", "raw_bytes": 42_000, "sent_bytes": 2_000}
+        }));
+        let mut fold = FoldState::default();
+        fold.fold_event(
+            &mut vm,
+            SessionEvent::ToolResult {
+                call_id: "c1".into(),
+                outcome,
+            },
+        );
+        assert_eq!(vm.trimmed_bytes, 40_000);
+        let line = ViewModelSnapshot::from_vm(&vm).status_line;
+        assert!(line.contains("trimmed ~10k tok"), "{line}");
     }
 
     #[test]

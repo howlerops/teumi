@@ -130,7 +130,10 @@ Other tokens, such as `GITHUB_TOKEN`, are kept so that tools can work.
 
 In the app, `/trim off` and `/trim on` change it for the running modron process
 (every session a server hosts follows), and bare `/trim` shows it with the
-context meter. While it is off the status line says `output trim off`.
+context meter. While it is off the status line says `output trim off`. Once
+trimming has saved anything, the status line shows an estimate such as
+`trimmed ~12k tok` (4 bytes a token), and `modron usage` adds a line with the
+total across sessions.
 
 ## [verify]
 
