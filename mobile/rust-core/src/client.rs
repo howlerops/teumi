@@ -1813,6 +1813,9 @@ fn fold_frame(shared: &Shared, frame: Frame) {
 /// future turns only.
 fn apply_config(vm: &mut SessionViewModel, patch: &ConfigPatch) {
     if let Some(model) = &patch.model {
+        if !model.is_empty() {
+            vm.last_note = Some(modron_view::model_pinned_note(model));
+        }
         vm.model = model.clone();
     }
     if let Some(provider) = &patch.provider {
@@ -2412,6 +2415,29 @@ mod tests {
         );
         assert_eq!(vm.context_limit, Some(400_000));
         assert_eq!(vm.auto_compact, Some(false));
+    }
+
+    #[test]
+    fn config_changed_model_updates_the_status_line_and_confirms_with_a_note() {
+        let set = folded_all(vec![Frame::event(
+            None,
+            0,
+            Payload::ConfigChanged {
+                patch: ConfigPatch {
+                    model: Some("claude-sonnet-5-5".into()),
+                    ..ConfigPatch::default()
+                },
+            },
+        )]);
+        assert!(
+            set.status_line.starts_with("claude-sonnet-5-5"),
+            "{}",
+            set.status_line
+        );
+        assert_eq!(
+            set.last_note.as_deref(),
+            Some("model: claude-sonnet-5-5 (pinned)")
+        );
     }
 
     #[test]

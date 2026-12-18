@@ -1694,8 +1694,9 @@ pub struct SessionViewModel {
     pub retry: Option<RetryNotice>,
     /// The model the router picked for the current run's latest model turn
     /// (its last `ModelSelected`); a new task clears it. The status line
-    /// shows it whenever set (live or idle after a routed turn), and the
-    /// configured model only when no turn has picked yet.
+    /// shows it while the run is live and has picked; idle (and before a
+    /// pick) it shows the configured model, which is what the next turn
+    /// starts from (a `/model` switch shows at once).
     #[serde(default)]
     pub turn_model: Option<String>,
     /// The current run's tool calls by call id (tool name and arguments),
@@ -2056,7 +2057,7 @@ impl ViewModelSnapshot {
         let detail = tool_detail_events(vm);
         // The shared cache-hit arithmetic (None before any tokens).
         let session_cache_pct = modron_view::cache_hit_pct(&vm.cumulative_usage);
-        let routed = vm.turn_model.as_ref();
+        let routed = vm.turn_model.as_ref().filter(|_| vm.running);
         let mut parts = Vec::new();
         let mut part = |kind, text: String| parts.push(StatusPart { kind, text });
         part(
@@ -3089,9 +3090,16 @@ mod tests {
         vm.running = false;
         assert_eq!(
             model_of(&vm),
-            "strong-model",
-            "idle keeps the last routed model"
+            "configured",
+            "idle shows the model the next turn starts from"
         );
+        vm.model = "pinned-model".into();
+        assert_eq!(
+            model_of(&vm),
+            "pinned-model",
+            "a /model switch shows at once"
+        );
+        vm.model = "configured".into();
         vm.running = true;
         fold.fold_event(
             &mut vm,

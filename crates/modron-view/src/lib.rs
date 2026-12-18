@@ -19,6 +19,11 @@ pub mod agents;
 pub mod gen_ui;
 pub mod slash;
 
+/// The confirmation a `/model <name>` switch shows (both targets).
+pub fn model_pinned_note(model: &str) -> String {
+    format!("model: {model} (pinned)")
+}
+
 /// The checkbox rows for a standing plan (shared copy: the TUI backfill,
 /// the mobile shell, and the GUI render these verbatim).
 pub fn plan_lines(items: &[modron_types::PlanItem]) -> Vec<String> {
