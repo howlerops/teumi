@@ -419,6 +419,12 @@ pub struct ToolsConfig {
     /// redirect into a missing directory is refused with a one-line reason.
     /// Default `false`.
     pub preflight: Option<bool>,
+    /// Byte cap for the output of a bash command that only prints workspace
+    /// files (`cat a b c`, `sed -n 1,80p f`, `head`, `tail`, `nl`). Such
+    /// output is never trimmed; past this cap it is cut at a file boundary
+    /// and the omitted files and line ranges are named. Default 49152
+    /// (48 KiB); values under 1024 are ignored.
+    pub file_output_cap: Option<usize>,
 }
 
 /// `[review]` section: the end-of-run review. `review_model` (top level) and
@@ -1195,6 +1201,12 @@ mod review_config_tests {
 #[cfg(test)]
 mod preflight_config_tests {
     use super::*;
+
+    #[test]
+    fn tools_file_output_cap_parses() {
+        let cfg = parse_config("[tools]\nfile_output_cap = 65536\n").unwrap();
+        assert_eq!(cfg.tools.unwrap().file_output_cap, Some(65536));
+    }
 
     #[test]
     fn tools_preflight_parses_and_defaults_unset() {

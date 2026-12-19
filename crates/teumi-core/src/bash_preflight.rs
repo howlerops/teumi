@@ -37,11 +37,90 @@ pub fn preflight_with(
     if command.trim().is_empty() {
         return None;
     }
-    if let Some(reason) = syntax_error(command) {
-        return Some(reason);
+    let tokens = lex(command);
+    // `sh -n` costs a process spawn. A flat list of words, `;` `&&` `||` `|`
+    // `&` and simple redirects, with every operator between operands, cannot
+    // be a syntax error, so the shell is asked only about anything else (a
+    // compound command, a heredoc, a subshell, a stray operator, or text the
+    // lexer would not judge).
+    let flat = tokens.as_deref().is_some_and(is_flat_and_wellformed);
+    if !flat {
+        if let Some(reason) = syntax_error(command) {
+            return Some(reason);
+        }
     }
-    let tokens = lex(command)?;
-    analyze(&tokens, cwd, program_exists)
+    analyze(&tokens?, cwd, program_exists)
+}
+
+/// Words that open or close a compound command; a command holding one is not
+/// judged here.
+const COMPOUND_WORDS: &[&str] = &[
+    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac",
+    "select", "function", "{", "}", "!", "[[", "]]", "coproc", "in",
+];
+
+/// True for a command made only of words and the plain operators, where
+/// every `;` `&&` `||` `|` comes between two commands and every redirect has
+/// its target: nothing `sh -n` could reject.
+fn is_flat_and_wellformed(tokens: &[Tok]) -> bool {
+    #[derive(PartialEq)]
+    enum Last {
+        Start,
+        Word,
+        /// `&&` `||` `|`: needs a command after it (newlines may intervene).
+        Joiner,
+        /// `;` `&` newline: a command may follow, or the list may end.
+        Ender,
+        /// A redirect operator: needs its target word.
+        Redirect,
+    }
+    let mut last = Last::Start;
+    for tok in tokens {
+        match tok {
+            Tok::Word { text, quoted, .. } => {
+                // A keyword only matters where a command starts (`echo done`
+                // is a plain word).
+                let at_command = matches!(last, Last::Start | Last::Joiner | Last::Ender);
+                if at_command && !quoted && COMPOUND_WORDS.contains(&text.as_str()) {
+                    return false;
+                }
+                last = Last::Word;
+            }
+            Tok::Op(op) => match op.as_str() {
+                "&&" | "||" | "|" => {
+                    if last != Last::Word {
+                        return false;
+                    }
+                    last = Last::Joiner;
+                }
+                ";" | "&" => {
+                    if last != Last::Word {
+                        return false;
+                    }
+                    last = Last::Ender;
+                }
+                "\n" | "\n\n" => {
+                    // A bare newline ends a command or continues after a joiner.
+                    if matches!(last, Last::Redirect) {
+                        return false;
+                    }
+                    if last == Last::Word {
+                        last = Last::Ender;
+                    }
+                }
+                ">" | ">>" | "<" | "2>" | "2>>" | "1>" | "1>>" | ">&" | "2>&" | "1>&" | "&>"
+                | ">|" => {
+                    if last == Last::Redirect {
+                        return false;
+                    }
+                    last = Last::Redirect;
+                }
+                _ => return false,
+            },
+        }
+    }
+    // A joiner or a redirect left open is an incomplete command.
+    matches!(last, Last::Start | Last::Word | Last::Ender)
 }
 
 /// Whether `name` is an executable file in a `PATH` directory.
@@ -977,6 +1056,50 @@ mod tests {
     fn the_real_path_lookup_finds_sh_and_not_nonsense() {
         assert!(on_path("sh"));
         assert!(!on_path("definitely-not-a-program-xyz"));
+    }
+
+    #[test]
+    fn flat_commands_skip_the_shell_and_others_do_not() {
+        let flat = |c: &str| lex(c).is_some_and(|t| is_flat_and_wellformed(&t));
+        for ok in [
+            "cargo test --quiet 2>&1 | tail -20",
+            "cd src && ls -la; echo done",
+            "make build &",
+            "cat a.txt > out.txt",
+            "echo 'if then fi' && true",
+            "echo done fi esac",
+            "a &&\n b",
+            "git status\ngit diff\n",
+            "ls",
+        ] {
+            assert!(flat(ok), "{ok:?} should be judged flat");
+        }
+        for not in [
+            "if true; then echo a; fi",
+            "for f in *; do echo $f; done",
+            "echo hi &&",
+            "&& echo hi",
+            "a | | b",
+            "echo >",
+            "echo hi ;; true",
+            "cat <<EOF\nx\nEOF",
+            "(cd x && ls)",
+            "echo hi | ",
+            "; ls",
+            "{ ls; }",
+        ] {
+            assert!(!flat(not), "{not:?} should go to the shell");
+        }
+    }
+
+    #[test]
+    fn dangling_operators_are_still_refused_by_the_shell() {
+        for command in ["echo hi &&", "echo >", "a | | b", "; ls"] {
+            assert!(
+                check(command, Path::new(".")).is_some_and(|r| r.contains("syntax error")),
+                "{command:?}"
+            );
+        }
     }
 
     #[test]

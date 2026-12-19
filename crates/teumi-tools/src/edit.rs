@@ -23,7 +23,9 @@ impl Tool for EditTool {
             name: "edit".into(),
             description: "Exact string replacement in a UTF-8 text file. old_string must match \
                           exactly once unless replace_all is true; zero or multiple matches are \
-                          errors naming the count."
+                          errors naming the count. Edits to different files in one turn run in \
+                          parallel: after a failing test list, read all implicated files, fix them \
+                          all in one turn, then re-run the tests once. Keep each call small."
                 .into(),
             parameters: json!({
                 "type": "object",

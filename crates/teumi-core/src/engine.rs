@@ -11,6 +11,7 @@ use crate::budget::BudgetGovernor;
 use crate::compact;
 use crate::context;
 use crate::hooks;
+use crate::parallel::{self, CallClass};
 use crate::permissions::{RuleEffect, RuleSet, Verdict};
 use crate::review;
 use crate::speculative;
@@ -34,13 +35,14 @@ const MAX_OUTPUT_TOKENS: u32 = 8192;
 ///
 /// Every new tool needs an explicit gated/ungated decision here: a tool that
 /// is not added to this list runs without approval.
-const MUTATING_TOOLS: [&str; 10] = [
+const MUTATING_TOOLS: [&str; 11] = [
     "webfetch",
     "web_search",
     "bash",
     "write",
     "edit",
     "edit_lines",
+    "replace",
     "verify",
     "diagnostics",
     "interact",
@@ -50,7 +52,7 @@ const MUTATING_TOOLS: [&str; 10] = [
 /// The file-mutating subset of the approval-gated class. Finish-gate arming
 /// and pre-mutation checkpoints key off this list, not [`MUTATING_TOOLS`]:
 /// widening the approval gate must not change their behavior.
-const FILE_MUTATING_TOOLS: [&str; 5] = ["bash", "write", "edit", "edit_lines", "verify"];
+const FILE_MUTATING_TOOLS: [&str; 6] = ["bash", "write", "edit", "edit_lines", "replace", "verify"];
 
 /// Whether an executed call changed (or may have changed) workspace files:
 /// the write tools always; `bash` only when its result carries a
@@ -59,6 +61,12 @@ const FILE_MUTATING_TOOLS: [&str; 5] = ["bash", "write", "edit", "edit_lines", "
 fn call_mutates_files(call: &ToolCall, outcome: &ToolOutcome) -> bool {
     match call.name.as_str() {
         "write" | "edit" | "edit_lines" => true,
+        // A sweep that only previewed, or was refused (count guard, no
+        // match), wrote nothing.
+        "replace" => {
+            call.arguments.get("dry_run").and_then(|v| v.as_bool()) != Some(true)
+                && (!outcome.is_error || outcome.content.starts_with("replaced"))
+        }
         // A failing verify leaves the run owing a passing one; a passing
         // verify (or none at all) changes nothing.
         "verify" => outcome.is_error,
@@ -76,6 +84,70 @@ fn call_mutates_files(call: &ToolCall, outcome: &ToolOutcome) -> bool {
         }
         _ => false,
     }
+}
+
+/// The `timing` object the engine stamps into a tool outcome's `meta`
+/// (G7): microseconds the harness spent on the call, without approval
+/// waits, and microseconds the tool reported waiting on a child or IO.
+fn stamp_timing(outcome: &mut ToolOutcome, wall: std::time::Duration) {
+    let wall_us = u64::try_from(wall.as_micros()).unwrap_or(u64::MAX);
+    let mut meta = match outcome.meta.take() {
+        Some(serde_json::Value::Object(map)) => map,
+        Some(other) => {
+            let mut map = serde_json::Map::new();
+            map.insert("tool_meta".into(), other);
+            map
+        }
+        None => serde_json::Map::new(),
+    };
+    let wait_us = meta
+        .get("wait_us")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+        .min(wall_us);
+    meta.insert(
+        "timing".into(),
+        serde_json::json!({"wall_us": wall_us, "wait_us": wait_us}),
+    );
+    outcome.meta = Some(serde_json::Value::Object(meta));
+}
+
+/// Adds harness time (hooks) to a stamped timing.
+fn add_wall(outcome: &mut ToolOutcome, extra: std::time::Duration) {
+    let extra_us = u64::try_from(extra.as_micros()).unwrap_or(u64::MAX);
+    if extra_us == 0 {
+        return;
+    }
+    if let Some(timing) = outcome
+        .meta
+        .as_mut()
+        .and_then(|m| m.get_mut("timing"))
+        .and_then(|t| t.as_object_mut())
+    {
+        let wall = timing
+            .get("wall_us")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        timing.insert("wall_us".into(), (wall.saturating_add(extra_us)).into());
+    }
+}
+
+/// Reads the stamped timing back as a trace row.
+fn tool_timing_of(
+    turn: u32,
+    call: &ToolCall,
+    outcome: &ToolOutcome,
+) -> Option<teumi_types::ToolTiming> {
+    let timing = outcome.meta.as_ref()?.get("timing")?;
+    let wall_us = timing.get("wall_us")?.as_u64()?;
+    let wait_us = timing.get("wait_us")?.as_u64()?;
+    Some(teumi_types::ToolTiming {
+        turn,
+        tool: call.name.clone(),
+        wall_us,
+        wait_us,
+        overhead_us: wall_us.saturating_sub(wait_us),
+    })
 }
 
 /// What became of an intercepted bash command.
@@ -707,6 +779,9 @@ struct RunLoopState {
     /// Why the loop ended (`end_turn` / `max_turns` / `spend_cap` /
     /// `budget_exhausted`) — the terminal TurnTrace's failure label.
     stop_label: &'static str,
+    /// Harness overhead of each tool call this run made, for the terminal
+    /// trace record (G7).
+    tool_timings: Vec<teumi_types::ToolTiming>,
     /// The run's current plan (H2a): the latest `Plan` event, loaded at run
     /// start and refreshed after any turn whose tools included `plan`. It
     /// feeds the transient per-turn tail message only, never the transcript.
@@ -816,6 +891,7 @@ impl RunLoopState {
             passing_check_since_mutation: false,
             review_feedback_rounds: 0,
             stop_label: "end_turn",
+            tool_timings: Vec::new(),
             current_plan: None,
             warm_request: None,
         }
@@ -1059,6 +1135,7 @@ impl Engine {
                         usage: Some(turn.response.usage),
                         verifier: None,
                         failure_label: None,
+                        tool_timings: Vec::new(),
                     },
                 )
                 .await?;
@@ -1635,6 +1712,42 @@ impl Engine {
         Ok(())
     }
 
+    /// How a call may overlap with its neighbours (see [`parallel`]).
+    /// Read-only calls overlap freely; `write`/`edit`/`edit_lines`, and a
+    /// `replace` aimed at one file, overlap with calls on OTHER files.
+    /// Prompting calls, `bash`, `verify`, a directory-wide `replace` and any
+    /// mutation while a `pre_tool`/`post_tool` hook is configured (a hook
+    /// may assume one call at a time) run alone.
+    fn parallel_class(&self, call: &ToolCall, prompts: bool) -> CallClass {
+        if prompts {
+            return CallClass::Barrier;
+        }
+        let name = call.name.as_str();
+        if !FILE_MUTATING_TOOLS.contains(&name) {
+            return match (name, call.arguments.get("path").and_then(|v| v.as_str())) {
+                ("read", Some(path)) => resolve_inside(&self.config.working_dir, path)
+                    .map_or(CallClass::ReadOpaque, CallClass::ReadFile),
+                _ => CallClass::ReadOpaque,
+            };
+        }
+        let hooked = self.config.hooks.pre_tool.is_some() || self.config.hooks.post_tool.is_some();
+        if hooked || !matches!(name, "write" | "edit" | "edit_lines" | "replace") {
+            return CallClass::Barrier;
+        }
+        let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) else {
+            return CallClass::Barrier;
+        };
+        let Some(resolved) = resolve_inside(&self.config.working_dir, path) else {
+            return CallClass::Barrier;
+        };
+        // A sweep is one-file only when it names a file; a directory (or no
+        // path) searches an unknown set.
+        if name == "replace" && !resolved.is_file() {
+            return CallClass::Barrier;
+        }
+        CallClass::WriteFile(resolved)
+    }
+
     async fn dispatch_turn_tools(
         &self,
         session_id: SessionId,
@@ -1693,9 +1806,6 @@ impl Engine {
                 && self.config.approvals.mode != ApprovalMode::ApproveAll
                 && !self.config.approvals.allow.iter().any(|a| a == &call.name)
         };
-        let all_read_only = tool_calls
-            .iter()
-            .all(|c| !FILE_MUTATING_TOOLS.contains(&c.name.as_str()) && !prompts(c));
         // A speculative result was computed mid-stream, before this turn's
         // calls ran. It is only valid for a call when no file-mutating call
         // precedes it in this turn; otherwise `[edit X, read X]` would reuse
@@ -1711,21 +1821,36 @@ impl Engine {
                 ok
             })
             .collect();
-        let dispatched: Vec<(ToolOutcome, bool)> = if all_read_only && tool_calls.len() > 1 {
-            let futures = tool_calls.iter().zip(&speculation_ok).map(|(call, ok)| {
-                self.dispatch_tool_call(session_id, call, &ctx, speculative, *ok)
-            });
-            futures::future::join_all(futures).await
-        } else {
-            let mut dispatched = Vec::with_capacity(tool_calls.len());
-            for (call, ok) in tool_calls.iter().zip(&speculation_ok) {
+        // Waves (see `parallel`): neighbours that cannot affect each other
+        // run concurrently, everything else runs in order. Results stay in
+        // call order either way.
+        let classes: Vec<CallClass> = tool_calls
+            .iter()
+            .map(|call| self.parallel_class(call, prompts(call)))
+            .collect();
+        let mut dispatched: Vec<(ToolOutcome, bool)> = Vec::with_capacity(tool_calls.len());
+        for (start, end) in parallel::plan_waves(&classes) {
+            if end - start == 1 {
                 let result = self
-                    .dispatch_tool_call(session_id, call, &ctx, speculative, *ok)
+                    .dispatch_tool_call(
+                        session_id,
+                        &tool_calls[start],
+                        &ctx,
+                        speculative,
+                        speculation_ok[start],
+                    )
                     .await;
                 dispatched.push(result);
+            } else {
+                let futures = tool_calls[start..end]
+                    .iter()
+                    .zip(&speculation_ok[start..end])
+                    .map(|(call, ok)| {
+                        self.dispatch_tool_call(session_id, call, &ctx, speculative, *ok)
+                    });
+                dispatched.extend(futures::future::join_all(futures).await);
             }
-            dispatched
-        };
+        }
         // A mutating call arms the finish gate only once it actually ran
         // (A5): a call refused by deny/approval, vetoed by a hook, or
         // stopped at the checkpoint never touched the workspace, so it
@@ -1784,6 +1909,9 @@ impl Engine {
             && outcomes.last().map(|o| !o.is_error).unwrap_or(false);
 
         for (call, outcome) in tool_calls.iter().zip(&outcomes) {
+            if let Some(timing) = tool_timing_of(state.turns, call, outcome) {
+                state.tool_timings.push(timing);
+            }
             tracing::info!(
                 tool = %call.name,
                 error = outcome.is_error,
@@ -1943,6 +2071,7 @@ impl Engine {
                     usage: None,
                     verifier: None,
                     failure_label: Some(state.stop_label.to_string()),
+                    tool_timings: std::mem::take(&mut state.tool_timings),
                 },
             )
             .await;
@@ -2292,6 +2421,16 @@ impl Engine {
         let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) else {
             return Ok(None);
         };
+        self.checkpoint_event(session_id, path).await
+    }
+
+    /// The pre-mutation snapshot of one path, or `None` when it resolves
+    /// outside the working dir.
+    async fn checkpoint_event(
+        &self,
+        session_id: SessionId,
+        path: &str,
+    ) -> Result<Option<SessionEvent>> {
         // Only paths that resolve inside the working dir are checkpointed
         // (A3): anything else records nothing.
         let Some(resolved) = resolve_inside(&self.config.working_dir, path) else {
@@ -2317,12 +2456,54 @@ impl Engine {
 
     /// Record the pre-mutation checkpoint for an allowed call (A3). Called
     /// from `execute_tool` only after the deny and approval gates pass, so a
-    /// refused call records nothing.
-    async fn record_checkpoint(&self, session_id: SessionId, call: &ToolCall) -> Result<()> {
+    /// refused call records nothing. A tool that finds its own file set
+    /// (`replace`) gets one checkpoint per file it will rewrite.
+    ///
+    /// Serialized process-wide: the checkpoint's `event_index` is the log
+    /// length plus one, so two calls running in parallel (different files in
+    /// one turn) must not read the length before the other has appended.
+    async fn record_checkpoint(
+        &self,
+        session_id: SessionId,
+        call: &ToolCall,
+        ctx: &ToolCtx,
+    ) -> Result<()> {
+        static CHECKPOINT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = CHECKPOINT_LOCK.lock().await;
+        if call.name == "replace" {
+            let paths = match self.tools.get("replace") {
+                Some(tool) => tool.checkpoint_paths(&call.arguments, ctx).await,
+                None => None,
+            };
+            for path in paths.unwrap_or_default() {
+                if let Some(checkpoint) = self.checkpoint_event(session_id, &path).await? {
+                    self.store.append(session_id, &checkpoint).await?;
+                }
+            }
+            return Ok(());
+        }
         if let Some(checkpoint) = self.checkpoint_for(session_id, call).await? {
             self.store.append(session_id, &checkpoint).await?;
         }
         Ok(())
+    }
+
+    /// Benchmark hook for `teumi bench tools`: records the checkpoint an
+    /// `edit` of `path` would, through the same code path.
+    #[doc(hidden)]
+    pub async fn bench_checkpoint(&self, session_id: SessionId, path: &str) -> Result<()> {
+        let call = ToolCall {
+            id: "bench".into(),
+            name: "edit".into(),
+            arguments: serde_json::json!({ "path": path }),
+        };
+        let ctx = ToolCtx {
+            sandbox: self.config.sandbox,
+            working_dir: self.config.working_dir.clone(),
+            engine: None,
+            session_id: Some(session_id),
+        };
+        self.record_checkpoint(session_id, &call, &ctx).await
     }
 
     /// Observe-only `session_start` hook, run once per run before the first
@@ -2397,8 +2578,11 @@ impl Engine {
             envs
         };
 
+        let mut hook_time = std::time::Duration::ZERO;
         if let Some(pre) = self.config.hooks.pre_tool.clone() {
+            let hook_started = std::time::Instant::now();
             let outcome = hooks::run_hook(&pre, &hook_envs(None), hooks::HOOK_TIMEOUT).await?;
+            hook_time += hook_started.elapsed();
             if outcome.blocked {
                 return Ok((
                     ToolOutcome::err(format!("blocked by pre_tool hook: {}", outcome.message)),
@@ -2416,7 +2600,9 @@ impl Engine {
                 call_id: call_id.clone(),
             });
         }
-        let (executed, ran) = self.execute_tool(session_id, call, ctx, user_typed).await;
+        let (mut executed, ran) = self.execute_tool(session_id, call, ctx, user_typed).await;
+        // Hook time is harness time too (it already ran or will run below).
+        add_wall(&mut executed, hook_time);
         if let Some(sink) = self.config.on_tool_event.as_ref() {
             sink(ToolActivity::Done {
                 name: call.name.clone(),
@@ -2428,11 +2614,13 @@ impl Engine {
 
         if let Some(post) = self.config.hooks.post_tool.clone() {
             let code = u8::from(executed.is_error);
+            let hook_started = std::time::Instant::now();
             if let Err(err) =
                 hooks::run_hook(&post, &hook_envs(Some(code)), hooks::HOOK_TIMEOUT).await
             {
                 tracing::warn!(tool = %call.name, error = %err, "post_tool hook failed (non-blocking)");
             }
+            add_wall(&mut executed, hook_started.elapsed());
         }
         Ok((executed, ran))
     }
@@ -2475,8 +2663,9 @@ impl Engine {
         // entry for `edit` covers both, so an existing `--deny edit` is
         // not bypassed by the anchored variant.
         let listed = |list: &[String]| {
-            list.iter()
-                .any(|entry| entry == name || (name == "edit_lines" && entry == "edit"))
+            list.iter().any(|entry| {
+                entry == name || (matches!(name, "edit_lines" | "replace") && entry == "edit")
+            })
         };
         if listed(&self.config.approvals.deny) {
             return Admission::Refused(format!("tool `{name}` denied by configuration (--deny)"));
@@ -2598,6 +2787,8 @@ impl Engine {
         ctx: &ToolCtx,
         user_typed: bool,
     ) -> (ToolOutcome, bool) {
+        let started = std::time::Instant::now();
+        let mut approval_wait = std::time::Duration::ZERO;
         let Some(tool) = self.tools.get(&call.name).cloned() else {
             let available = self
                 .tools
@@ -2662,10 +2853,12 @@ impl Engine {
                 // Ask mode with an interactive approver (Phase-1c I2): a
                 // denial falls through to the block.
                 let _ = crate::take_approval_denial();
+                let asked = std::time::Instant::now();
                 let approved =
                     self.config.approver.as_ref().is_some_and(|approver| {
                         approver(&crate::ApprovalAsk { call, agent: None })
                     });
+                approval_wait += asked.elapsed();
                 if !approved {
                     return (
                         ToolOutcome::err(approver_denial_message(crate::take_approval_denial())),
@@ -2679,7 +2872,7 @@ impl Engine {
         // Pre-mutation checkpoint (D8, A3): taken only now, after the gates
         // allowed the call, in every approval mode. If it cannot be recorded
         // the call fails closed: a write rewind cannot undo must not run.
-        if let Err(err) = self.record_checkpoint(session_id, call).await {
+        if let Err(err) = self.record_checkpoint(session_id, call, ctx).await {
             return (
                 ToolOutcome::err(format!(
                     "checkpoint not recorded; `{}` did not run: {err}",
@@ -2698,6 +2891,10 @@ impl Engine {
         if let Some(line) = hint {
             outcome.content = format!("{line}\n{}", outcome.content);
         }
+        stamp_timing(
+            &mut outcome,
+            started.elapsed().saturating_sub(approval_wait),
+        );
         (outcome, true)
     }
 
@@ -3309,6 +3506,7 @@ impl Engine {
                     usage: Some(response.usage),
                     verifier: None,
                     failure_label: None,
+                    tool_timings: Vec::new(),
                 },
             )
             .await?;
@@ -3667,6 +3865,7 @@ impl Engine {
                     usage: Some(response.usage),
                     verifier: None,
                     failure_label: None,
+                    tool_timings: Vec::new(),
                 },
             )
             .await?;

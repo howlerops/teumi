@@ -541,6 +541,212 @@ pub fn write_payload(command: &str, working_dir: Option<&Path>) -> Option<(Strin
     Some((target?.to_string(), content))
 }
 
+/// What one file-printing command segment prints, so its output can be
+/// accounted for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrintKind {
+    /// `cat FILE`: the whole file, unchanged.
+    Whole,
+    /// `head -n N FILE`.
+    Head(u64),
+    /// `tail -n N FILE`.
+    Tail(u64),
+    /// `sed -n 'A,Bp' FILE`; `end: None` is `$`.
+    Lines { start: u64, end: Option<u64> },
+    /// File text whose exact output length cannot be derived (`cat -n`,
+    /// `nl`, `awk`, several files through one `head`, a glob).
+    Unknown,
+    /// Literal text from `echo` (separator lines between files).
+    Text(String),
+}
+
+/// One file (or glob) a file-printing command shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePrint {
+    /// The path as written, joined to a leading `cd` target. Empty for
+    /// [`PrintKind::Text`].
+    pub file: String,
+    pub kind: PrintKind,
+}
+
+/// A path argument that names workspace file content to print: no flags,
+/// special paths, `..`, expansions other than globs, or absolute paths
+/// outside `working_dir`. Globs (`src/*.ts`) are accepted.
+fn is_printable_path(arg: &str, working_dir: Option<&Path>) -> bool {
+    if arg.is_empty()
+        || arg.starts_with('-')
+        || is_special_path(arg)
+        || arg.contains(['$', '`', '~', '{'])
+    {
+        return false;
+    }
+    let path = Path::new(arg);
+    if path.is_absolute() {
+        return working_dir.is_some_and(|dir| path.starts_with(dir));
+    }
+    !path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// `A,Bp` / `Ap` / `A,$p` from a `sed -n` script.
+fn parse_sed_range(script: &str) -> Option<(u64, Option<u64>)> {
+    let body = script.strip_suffix('p')?;
+    match body.split_once(',') {
+        Some((a, "$")) => Some((a.parse().ok()?, None)),
+        Some((a, b)) => Some((a.parse().ok()?, Some(b.parse().ok()?))),
+        None => {
+            let n: u64 = body.parse().ok()?;
+            Some((n, Some(n)))
+        }
+    }
+}
+
+/// Judges a command made only of segments that print workspace file content:
+/// `cat`, `head`, `tail`, `nl`, `sed -n 'A,Bp'`, `awk '... print ...'` (any
+/// number of files, globs allowed), joined by `;` `&&` `||` or newlines, with
+/// harmless `cd` and literal `echo` separators. Returns what each prints, in
+/// order, or `None` when any segment is something else (a pipe, a redirect to
+/// a file, `less`/`more`, a test run, an unparsable line).
+///
+/// The `bash` tool uses it to send such output through untrimmed: file
+/// content is what the model asked to see, and an elided middle costs a turn.
+pub fn file_prints(command: &str, working_dir: Option<&Path>) -> Option<Vec<FilePrint>> {
+    let mut prints: Vec<FilePrint> = Vec::new();
+    let mut base = String::new();
+    let mut rest = command.trim();
+    let mut any_file = false;
+    while !rest.is_empty() {
+        let (toks, next) = lex_first_line(rest)?;
+        rest = next.trim_start();
+        let mut segment: Vec<&str> = Vec::new();
+        let mut segments: Vec<Vec<&str>> = Vec::new();
+        let mut skip_target = false;
+        for tok in &toks {
+            match tok {
+                Tok::Word(_) if skip_target => skip_target = false,
+                Tok::Word(word) => segment.push(word),
+                Tok::Op(op) if matches!(op.as_str(), ";" | "&&" | "||") => {
+                    segments.push(std::mem::take(&mut segment));
+                }
+                // `2>/dev/null` and `2>&1` shape nothing.
+                Tok::Op(op) if op == "2>" => skip_target = true,
+                Tok::Op(op) if op == "2>&" => skip_target = true,
+                Tok::Op(_) => return None,
+            }
+        }
+        segments.push(segment);
+        for words in segments.into_iter().filter(|w| !w.is_empty()) {
+            let (&program, args) = words.split_first()?;
+            match program {
+                "cd" => {
+                    let [dir] = args else { return None };
+                    if !is_printable_path(dir, working_dir) || dir.contains(['*', '?', '[']) {
+                        return None;
+                    }
+                    base = (*dir).trim_end_matches('/').to_string();
+                }
+                "echo"
+                    if args
+                        .iter()
+                        .all(|a| !matches!(*a, "-n" | "-e" | "-E") && !a.contains(['$', '`'])) =>
+                {
+                    prints.push(FilePrint {
+                        file: String::new(),
+                        kind: PrintKind::Text(format!("{}\n", args.join(" "))),
+                    });
+                }
+                "cat" | "nl" | "head" | "tail" | "sed" | "awk" => {
+                    let mut files: Vec<&str> = Vec::new();
+                    let mut kind = PrintKind::Whole;
+                    let mut iter = args.iter().copied().peekable();
+                    // sed/awk take their script first.
+                    match program {
+                        "sed" => {
+                            if iter.next() != Some("-n") {
+                                return None;
+                            }
+                            let script = iter.next()?;
+                            let (start, end) = parse_sed_range(script)?;
+                            kind = PrintKind::Lines { start, end };
+                        }
+                        "awk" => {
+                            let script = iter.next()?;
+                            if !(script.contains("print") || script.starts_with("NR")) {
+                                return None;
+                            }
+                            kind = PrintKind::Unknown;
+                        }
+                        "nl" => kind = PrintKind::Unknown,
+                        _ => {}
+                    }
+                    while let Some(arg) = iter.next() {
+                        match (program, arg) {
+                            ("cat", "-n") => kind = PrintKind::Unknown,
+                            ("head" | "tail", "-n") => {
+                                let n: u64 = iter.next()?.parse().ok()?;
+                                kind = if program == "head" {
+                                    PrintKind::Head(n)
+                                } else {
+                                    PrintKind::Tail(n)
+                                };
+                            }
+                            ("head" | "tail", flag)
+                                if flag.len() > 1
+                                    && flag.starts_with('-')
+                                    && flag[1..].chars().all(|c| c.is_ascii_digit()) =>
+                            {
+                                let n: u64 = flag[1..].parse().ok()?;
+                                kind = if program == "head" {
+                                    PrintKind::Head(n)
+                                } else {
+                                    PrintKind::Tail(n)
+                                };
+                            }
+                            ("nl", flag) if flag.starts_with('-') && flag.len() <= 3 => {}
+                            (_, flag) if flag.starts_with('-') && flag != "-" => return None,
+                            (_, file) => files.push(file),
+                        }
+                    }
+                    if files.is_empty() || !files.iter().all(|f| is_printable_path(f, working_dir))
+                    {
+                        return None;
+                    }
+                    // A stream through several files (head/tail print
+                    // headers, sed numbers across them) has no per-file text.
+                    let several =
+                        files.len() > 1 || files.iter().any(|f| f.contains(['*', '?', '[']));
+                    if several && !matches!(kind, PrintKind::Whole) {
+                        kind = PrintKind::Unknown;
+                    }
+                    if several && matches!(program, "head" | "tail") {
+                        kind = PrintKind::Unknown;
+                    }
+                    for file in files {
+                        let file = if base.is_empty() || Path::new(file).is_absolute() {
+                            file.to_string()
+                        } else {
+                            format!("{base}/{file}")
+                        };
+                        let glob = file.contains(['*', '?', '[']);
+                        prints.push(FilePrint {
+                            file,
+                            kind: if glob {
+                                PrintKind::Unknown
+                            } else {
+                                kind.clone()
+                            },
+                        });
+                        any_file = true;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    any_file.then_some(prints)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,5 +1035,68 @@ mod tests {
     #[test]
     fn a_multi_line_command_is_not_judged_for_reads() {
         assert!(shell_read_files("cat a.js\ncat b.js", None).is_empty());
+    }
+
+    fn fp(command: &str) -> Option<Vec<FilePrint>> {
+        file_prints(command, Some(Path::new("/work/proj")))
+    }
+
+    #[test]
+    fn file_printing_commands_are_recognised() {
+        let names = |c: &str| -> Vec<String> {
+            fp(c)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.file)
+                .collect()
+        };
+        assert_eq!(names("cat a.ts b.ts c.ts"), ["a.ts", "b.ts", "c.ts"]);
+        assert_eq!(
+            names("cd src && cat a.ts; head -n 5 b.ts"),
+            ["src/a.ts", "src/b.ts"]
+        );
+        assert_eq!(names("sed -n '28,60p' dates.ts"), ["dates.ts"]);
+        assert_eq!(
+            names("cat a.ts; echo ---; cat b.ts 2>&1"),
+            ["a.ts", "", "b.ts"]
+        );
+        assert_eq!(names("nl -ba a.ts\ncat b.ts"), ["a.ts", "b.ts"]);
+        assert_eq!(names("awk 'NR>=3 && NR<=9' a.ts"), ["a.ts"]);
+        assert_eq!(names("cat src/*.ts"), ["src/*.ts"]);
+        assert_eq!(
+            fp("sed -n '5,$p' a.ts").unwrap()[0].kind,
+            PrintKind::Lines {
+                start: 5,
+                end: None
+            }
+        );
+        assert_eq!(fp("head -20 a.ts").unwrap()[0].kind, PrintKind::Head(20));
+        assert_eq!(fp("tail -n 3 a.ts").unwrap()[0].kind, PrintKind::Tail(3));
+        assert_eq!(fp("cat -n a.ts").unwrap()[0].kind, PrintKind::Unknown);
+    }
+
+    #[test]
+    fn anything_that_is_not_a_file_print_is_not() {
+        for command in [
+            "cargo test",
+            "cat a.ts | head",
+            "cat a.ts > b.ts",
+            "cat a.ts && cargo test",
+            "less a.ts",
+            "more a.ts",
+            "cat ../secret",
+            "cat /etc/passwd",
+            "cat $HOME/x",
+            "sed -i 's/a/b/' a.ts",
+            "sed -n 's/a/b/p' a.ts",
+            "awk '{x+=1}' a.ts",
+            "echo hi",
+            "cd src",
+            "cat $(ls)",
+            "grep foo a.ts",
+            "",
+        ] {
+            assert_eq!(fp(command), None, "{command}");
+        }
     }
 }

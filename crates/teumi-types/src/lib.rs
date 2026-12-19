@@ -402,6 +402,10 @@ pub enum SessionEvent {
         /// "max_turns", "spend_cap", "budget_exhausted", "end_turn".
         #[serde(default)]
         failure_label: Option<String>,
+        /// Harness overhead of every tool call the run made (additive,
+        /// G7): carried on the terminal record, empty elsewhere.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tool_timings: Vec<ToolTiming>,
     },
     /// The standing plan (2026-11-11, the measurable-subtask primitive):
     /// the model decomposes a goal into subtasks with measurable done
@@ -507,6 +511,21 @@ pub struct Finding {
     #[serde(default)]
     pub line: Option<u32>,
     pub text: String,
+}
+
+/// What one tool call cost the harness (G7). `wall_us` is the time the
+/// harness spent on the call (intercept, preflight, hooks, checkpoint, the
+/// tool itself) without any wait for the user's approval; `wait_us` is the
+/// part the call spent waiting on a child process or other IO the tool
+/// reports; `overhead_us` is the difference, the harness's own cost.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolTiming {
+    /// The model turn that issued the call.
+    pub turn: u32,
+    pub tool: String,
+    pub wall_us: u64,
+    pub wait_us: u64,
+    pub overhead_us: u64,
 }
 
 /// One measurable subtask of the standing plan.

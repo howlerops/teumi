@@ -28,6 +28,7 @@ pub mod handoff;
 pub mod hooks;
 pub mod judge;
 pub mod memory;
+pub mod parallel;
 pub mod permissions;
 pub mod review;
 pub mod rewind;
@@ -73,7 +74,7 @@ pub use teumi_types::brand;
 pub use teumi_types::{
     replayable_blocks, AgentState, Attachment, Effort, ForkOrigin, Message, ModelRoles, PlanItem,
     ProviderBlock, Role, RunSummary, SandboxPolicy, SessionEvent, SessionId, SessionMeta,
-    StopReason, StreamDelta, ToolActivity, ToolCall, ToolOutcome, ToolSpec, Usage,
+    StopReason, StreamDelta, ToolActivity, ToolCall, ToolOutcome, ToolSpec, ToolTiming, Usage,
 };
 
 /// Context handed to a tool execution.
@@ -109,6 +110,18 @@ pub trait Tool: Send + Sync {
     /// Execute the tool. Errors mean "the tool could not run" (bug/misuse);
     /// expected failures (e.g. grep no matches) are `ToolOutcome::err`.
     async fn execute(&self, args: serde_json::Value, ctx: &ToolCtx) -> Result<ToolOutcome>;
+    /// Files (relative to the working dir) this call will rewrite, for tools
+    /// whose file set is only known by searching (`replace`). The engine
+    /// records a pre-mutation checkpoint for each before the call runs.
+    /// `None` (the default) means the engine derives the checkpoint from the
+    /// call's `path` argument, as for `write` and `edit`.
+    async fn checkpoint_paths(
+        &self,
+        _args: &serde_json::Value,
+        _ctx: &ToolCtx,
+    ) -> Option<Vec<String>> {
+        None
+    }
 }
 
 /// Files read this session (canonicalized paths), backing the hard
