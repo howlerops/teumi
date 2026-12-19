@@ -283,6 +283,7 @@ export class Local {
     this.frames = [];
     this.auto = false;
     this.pending = new Map(); // request_id -> frame, unresolved approvals
+    this.answered = new Set(); // request_ids already approved or resolved
     this.nextId = 100;
   }
 
@@ -300,11 +301,26 @@ export class Local {
 
   onFrame(f) {
     this.frames.push(f);
-    if (f.type === 'approval_requested') {
-      this.pending.set(f.request_id, f);
-      if (this.auto) this.approve(f.request_id);
+    // An approval can also arrive inside a snapshot: an attach that lands
+    // between a session's frames (the harness attaches ~250 ms after submit,
+    // while the mock's turns run in a few ms) detaches the live feed, and the
+    // approval_requested published in that gap is covered by the snapshot's
+    // watermark and reported as live.pending_approval, never as a live frame.
+    // Ignoring it left the run waiting forever for an answer nobody asked for.
+    let ask = null;
+    if (f.type === 'approval_requested') ask = f;
+    else if (f.type === 'snapshot' && f.live && f.live.pending_approval) {
+      const pa = f.live.pending_approval;
+      ask = { type: 'approval_requested', session: f.session_id, request_id: pa.request_id, call: pa.call, agent: pa.agent, deadline_ms: pa.deadline_ms };
     }
-    if (f.type === 'approval_resolved') this.pending.delete(f.request_id);
+    if (ask && !this.answered.has(ask.request_id)) {
+      this.pending.set(ask.request_id, ask);
+      if (this.auto) this.approve(ask.request_id);
+    }
+    if (f.type === 'approval_resolved') {
+      this.pending.delete(f.request_id);
+      this.answered.add(f.request_id);
+    }
   }
 
   setAuto(on) {
@@ -313,6 +329,7 @@ export class Local {
   }
 
   approve(requestId) {
+    this.answered.add(requestId);
     this.send({ type: 'approve', request_id: requestId, decision: 'allow_once' });
   }
 
