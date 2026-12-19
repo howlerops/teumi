@@ -86,6 +86,70 @@ fn call_mutates_files(call: &ToolCall, outcome: &ToolOutcome) -> bool {
     }
 }
 
+/// The `timing` object the engine stamps into a tool outcome's `meta`
+/// (G7): microseconds the harness spent on the call, without approval
+/// waits, and microseconds the tool reported waiting on a child or IO.
+fn stamp_timing(outcome: &mut ToolOutcome, wall: std::time::Duration) {
+    let wall_us = u64::try_from(wall.as_micros()).unwrap_or(u64::MAX);
+    let mut meta = match outcome.meta.take() {
+        Some(serde_json::Value::Object(map)) => map,
+        Some(other) => {
+            let mut map = serde_json::Map::new();
+            map.insert("tool_meta".into(), other);
+            map
+        }
+        None => serde_json::Map::new(),
+    };
+    let wait_us = meta
+        .get("wait_us")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+        .min(wall_us);
+    meta.insert(
+        "timing".into(),
+        serde_json::json!({"wall_us": wall_us, "wait_us": wait_us}),
+    );
+    outcome.meta = Some(serde_json::Value::Object(meta));
+}
+
+/// Adds harness time (hooks) to a stamped timing.
+fn add_wall(outcome: &mut ToolOutcome, extra: std::time::Duration) {
+    let extra_us = u64::try_from(extra.as_micros()).unwrap_or(u64::MAX);
+    if extra_us == 0 {
+        return;
+    }
+    if let Some(timing) = outcome
+        .meta
+        .as_mut()
+        .and_then(|m| m.get_mut("timing"))
+        .and_then(|t| t.as_object_mut())
+    {
+        let wall = timing
+            .get("wall_us")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        timing.insert("wall_us".into(), (wall.saturating_add(extra_us)).into());
+    }
+}
+
+/// Reads the stamped timing back as a trace row.
+fn tool_timing_of(
+    turn: u32,
+    call: &ToolCall,
+    outcome: &ToolOutcome,
+) -> Option<teumi_types::ToolTiming> {
+    let timing = outcome.meta.as_ref()?.get("timing")?;
+    let wall_us = timing.get("wall_us")?.as_u64()?;
+    let wait_us = timing.get("wait_us")?.as_u64()?;
+    Some(teumi_types::ToolTiming {
+        turn,
+        tool: call.name.clone(),
+        wall_us,
+        wait_us,
+        overhead_us: wall_us.saturating_sub(wait_us),
+    })
+}
+
 /// What became of an intercepted bash command.
 enum Served {
     /// The file tool ran in its place; this is the bash call's result.
@@ -715,6 +779,9 @@ struct RunLoopState {
     /// Why the loop ended (`end_turn` / `max_turns` / `spend_cap` /
     /// `budget_exhausted`) — the terminal TurnTrace's failure label.
     stop_label: &'static str,
+    /// Harness overhead of each tool call this run made, for the terminal
+    /// trace record (G7).
+    tool_timings: Vec<teumi_types::ToolTiming>,
     /// The run's current plan (H2a): the latest `Plan` event, loaded at run
     /// start and refreshed after any turn whose tools included `plan`. It
     /// feeds the transient per-turn tail message only, never the transcript.
@@ -824,6 +891,7 @@ impl RunLoopState {
             passing_check_since_mutation: false,
             review_feedback_rounds: 0,
             stop_label: "end_turn",
+            tool_timings: Vec::new(),
             current_plan: None,
             warm_request: None,
         }
@@ -1067,6 +1135,7 @@ impl Engine {
                         usage: Some(turn.response.usage),
                         verifier: None,
                         failure_label: None,
+                        tool_timings: Vec::new(),
                     },
                 )
                 .await?;
@@ -1840,6 +1909,9 @@ impl Engine {
             && outcomes.last().map(|o| !o.is_error).unwrap_or(false);
 
         for (call, outcome) in tool_calls.iter().zip(&outcomes) {
+            if let Some(timing) = tool_timing_of(state.turns, call, outcome) {
+                state.tool_timings.push(timing);
+            }
             tracing::info!(
                 tool = %call.name,
                 error = outcome.is_error,
@@ -1999,6 +2071,7 @@ impl Engine {
                     usage: None,
                     verifier: None,
                     failure_label: Some(state.stop_label.to_string()),
+                    tool_timings: std::mem::take(&mut state.tool_timings),
                 },
             )
             .await;
@@ -2487,8 +2560,11 @@ impl Engine {
             envs
         };
 
+        let mut hook_time = std::time::Duration::ZERO;
         if let Some(pre) = self.config.hooks.pre_tool.clone() {
+            let hook_started = std::time::Instant::now();
             let outcome = hooks::run_hook(&pre, &hook_envs(None), hooks::HOOK_TIMEOUT).await?;
+            hook_time += hook_started.elapsed();
             if outcome.blocked {
                 return Ok((
                     ToolOutcome::err(format!("blocked by pre_tool hook: {}", outcome.message)),
@@ -2506,7 +2582,9 @@ impl Engine {
                 call_id: call_id.clone(),
             });
         }
-        let (executed, ran) = self.execute_tool(session_id, call, ctx, user_typed).await;
+        let (mut executed, ran) = self.execute_tool(session_id, call, ctx, user_typed).await;
+        // Hook time is harness time too (it already ran or will run below).
+        add_wall(&mut executed, hook_time);
         if let Some(sink) = self.config.on_tool_event.as_ref() {
             sink(ToolActivity::Done {
                 name: call.name.clone(),
@@ -2518,11 +2596,13 @@ impl Engine {
 
         if let Some(post) = self.config.hooks.post_tool.clone() {
             let code = u8::from(executed.is_error);
+            let hook_started = std::time::Instant::now();
             if let Err(err) =
                 hooks::run_hook(&post, &hook_envs(Some(code)), hooks::HOOK_TIMEOUT).await
             {
                 tracing::warn!(tool = %call.name, error = %err, "post_tool hook failed (non-blocking)");
             }
+            add_wall(&mut executed, hook_started.elapsed());
         }
         Ok((executed, ran))
     }
@@ -2689,6 +2769,8 @@ impl Engine {
         ctx: &ToolCtx,
         user_typed: bool,
     ) -> (ToolOutcome, bool) {
+        let started = std::time::Instant::now();
+        let mut approval_wait = std::time::Duration::ZERO;
         let Some(tool) = self.tools.get(&call.name).cloned() else {
             let available = self
                 .tools
@@ -2753,10 +2835,12 @@ impl Engine {
                 // Ask mode with an interactive approver (Phase-1c I2): a
                 // denial falls through to the block.
                 let _ = crate::take_approval_denial();
+                let asked = std::time::Instant::now();
                 let approved =
                     self.config.approver.as_ref().is_some_and(|approver| {
                         approver(&crate::ApprovalAsk { call, agent: None })
                     });
+                approval_wait += asked.elapsed();
                 if !approved {
                     return (
                         ToolOutcome::err(approver_denial_message(crate::take_approval_denial())),
@@ -2789,6 +2873,10 @@ impl Engine {
         if let Some(line) = hint {
             outcome.content = format!("{line}\n{}", outcome.content);
         }
+        stamp_timing(
+            &mut outcome,
+            started.elapsed().saturating_sub(approval_wait),
+        );
         (outcome, true)
     }
 
@@ -3400,6 +3488,7 @@ impl Engine {
                     usage: Some(response.usage),
                     verifier: None,
                     failure_label: None,
+                    tool_timings: Vec::new(),
                 },
             )
             .await?;
@@ -3758,6 +3847,7 @@ impl Engine {
                     usage: Some(response.usage),
                     verifier: None,
                     failure_label: None,
+                    tool_timings: Vec::new(),
                 },
             )
             .await?;

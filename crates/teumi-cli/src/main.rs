@@ -3063,7 +3063,38 @@ async fn run_traces(sessions_dir: &std::path::Path, session: &str) -> anyhow::Re
         }
     }
     println!("{} turn(s) · total cost ${:.4}", rows.len(), total_cost);
+    print_tool_overhead(&events);
     Ok(())
+}
+
+/// Per-tool harness overhead from the terminal trace record (G7): calls,
+/// and the median and worst overhead (the call's time minus what it spent
+/// waiting on a child process or IO).
+fn print_tool_overhead(events: &[teumi_core::SessionEvent]) {
+    let mut by_tool: std::collections::BTreeMap<&str, Vec<u64>> = std::collections::BTreeMap::new();
+    for event in events {
+        if let teumi_core::SessionEvent::TurnTrace { tool_timings, .. } = event {
+            for t in tool_timings {
+                by_tool.entry(&t.tool).or_default().push(t.overhead_us);
+            }
+        }
+    }
+    if by_tool.is_empty() {
+        return;
+    }
+    println!("tool harness overhead (call time minus child/IO wait):");
+    for (tool, mut us) in by_tool {
+        us.sort_unstable();
+        let p50 = us[us.len() / 2];
+        let max = us[us.len() - 1];
+        println!(
+            "  {:<14} {:>4} call(s)  p50 {:>8.2}ms  max {:>8.2}ms",
+            tool,
+            us.len(),
+            p50 as f64 / 1000.0,
+            max as f64 / 1000.0
+        );
+    }
 }
 
 fn truncate(s: &str, max: usize) -> String {

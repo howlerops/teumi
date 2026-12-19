@@ -74,7 +74,7 @@ pub use teumi_types::brand;
 pub use teumi_types::{
     replayable_blocks, AgentState, Attachment, Effort, ForkOrigin, Message, ModelRoles, PlanItem,
     ProviderBlock, Role, RunSummary, SandboxPolicy, SessionEvent, SessionId, SessionMeta,
-    StopReason, StreamDelta, ToolActivity, ToolCall, ToolOutcome, ToolSpec, Usage,
+    StopReason, StreamDelta, ToolActivity, ToolCall, ToolOutcome, ToolSpec, ToolTiming, Usage,
 };
 
 /// Context handed to a tool execution.

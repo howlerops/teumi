@@ -129,6 +129,7 @@ impl Tool for BashTool {
             tokio::task::spawn_blocking(move || crate::file_changes::Snapshot::take(&command, &dir))
         };
         let snapshot = snapshot.await.ok();
+        let child_started = std::time::Instant::now();
         let mut child = cmd.spawn().map_err(|e| {
             if sandboxed {
                 internal_tool_error(
@@ -161,6 +162,10 @@ impl Tool for BashTool {
             Ok(Ok(status)) => {
                 group.disarm();
                 let (out, err) = settle_readers(out_reader, err_reader).await;
+                // The time the call spent on the child (spawn to the pipes
+                // closing): not harness overhead (G7).
+                let wait_us =
+                    u64::try_from(child_started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 let truncated = out.truncated || err.truncated;
                 let text = merged_output(&out, &err);
                 let code_line = match status.code() {
@@ -231,13 +236,15 @@ impl Tool for BashTool {
                         truncated,
                     ),
                 };
-                let meta = trimmed.map(|(_, filter)| {
-                    json!({"compression": {
+                let mut meta = json!({"wait_us": wait_us});
+                if let Some((_, filter)) = trimmed {
+                    meta["compression"] = json!({
                         "filter": filter,
                         "raw_bytes": untrimmed_view_len(&text, truncated),
                         "sent_bytes": body.len(),
-                    }})
-                });
+                    });
+                }
+                let meta = Some(meta);
                 let changes = match snapshot {
                     Some(snapshot) => tokio::task::spawn_blocking(move || snapshot.changes())
                         .await
@@ -1242,6 +1249,9 @@ mod tests {
         let out = run(json!({"command": "./cargo build", "raw": true}), dir.path()).await;
         assert!(out.content.contains("   Compiling dep-0 v1.0.0"));
         assert!(!out.content.contains("[teumi trimmed"));
-        assert!(out.meta.is_none());
+        assert!(out
+            .meta
+            .as_ref()
+            .is_none_or(|m| m.get("compression").is_none()));
     }
 }

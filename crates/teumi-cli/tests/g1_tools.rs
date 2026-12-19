@@ -412,3 +412,46 @@ async fn bash_is_a_barrier() {
     assert_eq!(run.max, 1, "{:?}", run.log);
     assert_eq!(run.results, vec!["edit a", "bash x", "edit b"]);
 }
+
+#[tokio::test]
+async fn the_terminal_trace_records_tool_overhead_without_the_child_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(JsonlSessionStore::new(sessions.path().join("s")));
+    let provider = MockProvider::new()
+        .then_response(calls_response(vec![
+            ("c1", "bash", json!({"command": "sleep 0.3"})),
+            ("c2", "read", json!({"path": "a.txt"})),
+        ]))
+        .then_response(text_response("done"));
+    let summary = engine(
+        provider,
+        Arc::clone(&store),
+        dir.path(),
+        ApprovalMode::ApproveAll,
+    )
+    .run_task("go")
+    .await
+    .unwrap();
+    let events = store.load(summary.session_id).await.unwrap();
+    let timings: Vec<teumi_core::ToolTiming> = events
+        .iter()
+        .flat_map(|e| match e {
+            SessionEvent::TurnTrace { tool_timings, .. } => tool_timings.clone(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(timings.len(), 2, "{timings:?}");
+    let bash = timings.iter().find(|t| t.tool == "bash").unwrap();
+    assert_eq!(bash.turn, 1);
+    assert!(bash.wait_us >= 250_000, "child wait recorded: {bash:?}");
+    assert!(bash.wall_us >= bash.wait_us);
+    assert!(
+        bash.overhead_us < 100_000,
+        "overhead excludes the 300ms the child ran: {bash:?}"
+    );
+    let read = timings.iter().find(|t| t.tool == "read").unwrap();
+    assert_eq!(read.wait_us, 0);
+    assert_eq!(read.overhead_us, read.wall_us);
+}

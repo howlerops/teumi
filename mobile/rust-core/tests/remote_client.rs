@@ -1618,6 +1618,7 @@ async fn snapshot_resets_turn_and_tool_counters_from_the_log() {
             usage: None,
             verifier: verifier.map(Into::into),
             failure_label: failure_label.map(Into::into),
+            tool_timings: Vec::new(),
         }
     };
     let tool_result = |id: &str| teumi_types::SessionEvent::ToolResult {

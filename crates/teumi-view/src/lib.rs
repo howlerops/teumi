@@ -1743,6 +1743,7 @@ mod tests {
                 usage: None,
                 verifier: None,
                 failure_label: None,
+                tool_timings: Vec::new(),
             },
         ]
     }
@@ -2048,6 +2049,7 @@ mod turn_meta_tests {
             usage: None,
             verifier: None,
             failure_label: None,
+            tool_timings: Vec::new(),
         }
     }
 
@@ -2063,6 +2065,7 @@ mod turn_meta_tests {
             usage: None,
             verifier: None,
             failure_label: Some("end_turn".into()),
+            tool_timings: Vec::new(),
         }
     }
 
