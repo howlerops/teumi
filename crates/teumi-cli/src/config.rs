@@ -431,21 +431,35 @@ pub struct ReviewConfig {
     /// model. Its findings go back to the lead as one message. The
     /// same-context self-check is skipped when it runs. Default `false`.
     ///
-    /// `"delegated"` runs that review only when the run delegated and a
+    /// `"spec"` runs it only when the task text or a changed file's doc
+    /// comment cites a spec or contract; `"auto"` when spec, or delegated, or
+    /// the diff touches more than `min_files` files. `"delegated"` runs that review only when the run delegated and a
     /// delegate call (pair partner or any sub-agent) changed files: scoped to
     /// those files and their contract docs, with a smaller budget.
     pub independent: Option<IndependentReview>,
+    /// Model for the review: a model id, or `"partner"` = the pair partner's
+    /// (cheaper) model in pair mode, else the lead model. Overrides the
+    /// top-level `review_model`.
+    pub model: Option<String>,
+    /// With `independent = "auto"`: a diff touching more files than this opens
+    /// the review (default 4).
+    pub min_files: Option<usize>,
+    /// In a gated mode, a change of at most this many lines is not reviewed
+    /// once a verification command passed after it (default 3).
+    pub skip_max_lines: Option<usize>,
     /// Feedback rounds a review may ask for (default 1). Overrides
     /// `review_max_rounds`.
     pub max_rounds: Option<u32>,
 }
 
-/// `[review] independent`: `true`, `false` or `"delegated"`.
+/// `[review] independent`: `true`, `false`, `"delegated"`, `"spec"` or `"auto"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndependentReview {
     Off,
     On,
     Delegated,
+    Spec,
+    Auto,
 }
 
 impl<'de> Deserialize<'de> for IndependentReview {
@@ -459,10 +473,14 @@ impl<'de> Deserialize<'de> for IndependentReview {
         match Raw::deserialize(d)? {
             Raw::Flag(true) => Ok(Self::On),
             Raw::Flag(false) => Ok(Self::Off),
-            Raw::Mode(mode) if mode.eq_ignore_ascii_case("delegated") => Ok(Self::Delegated),
-            Raw::Mode(other) => Err(serde::de::Error::custom(format!(
-                "`independent` must be true, false or \"delegated\", not \"{other}\""
-            ))),
+            Raw::Mode(mode) => match mode.to_ascii_lowercase().as_str() {
+                "delegated" => Ok(Self::Delegated),
+                "spec" => Ok(Self::Spec),
+                "auto" => Ok(Self::Auto),
+                _ => Err(serde::de::Error::custom(format!(
+                    "`independent` must be true, false, \"delegated\", \"spec\" or \"auto\", not \"{mode}\""
+                ))),
+            },
         }
     }
 }
@@ -1226,6 +1244,20 @@ mod review_config_tests {
             off.review.unwrap().independent,
             Some(IndependentReview::Off)
         );
+        for (text, mode) in [
+            ("spec", IndependentReview::Spec),
+            ("auto", IndependentReview::Auto),
+        ] {
+            let cfg = parse_config(&format!("[review]\nindependent = \"{text}\"\n")).unwrap();
+            assert_eq!(cfg.review.unwrap().independent, Some(mode));
+        }
+        let knobs =
+            parse_config("[review]\nmodel = \"partner\"\nmin_files = 6\nskip_max_lines = 5\n")
+                .unwrap()
+                .review
+                .unwrap();
+        assert_eq!(knobs.model.as_deref(), Some("partner"));
+        assert_eq!((knobs.min_files, knobs.skip_max_lines), (Some(6), Some(5)));
         let bad = parse_config("[review]\nindependent = \"sometimes\"\n");
         assert!(bad.is_none(), "an unknown mode does not parse");
         assert!(parse_config("default_model = 'm'\n")

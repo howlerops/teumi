@@ -988,13 +988,18 @@ pub struct EngineConfig {
     /// reviewer model when one is set, else the lead model. It replaces the
     /// same-context self-check. Default `false`.
     pub review_independent: bool,
-    /// `[review] independent = "delegated"`: the independent review (above)
-    /// runs only when the run delegated and a delegate call changed files,
-    /// scoped to those files (diff limited to them, their contract docs, a
-    /// smaller token and turn budget). A run that did not delegate keeps the
-    /// ordinary end-of-run behaviour. Ignored when `review_independent` is
-    /// set. Default `false`.
-    pub review_independent_delegated: bool,
+    /// `[review] independent = "delegated" | "spec" | "auto"`: the independent
+    /// review (above) runs only when the gate opens (see [`ReviewGate`]), and
+    /// not at all for a tiny, already verified change. Ignored when
+    /// `review_independent` is set. Default `None`.
+    pub review_gate: Option<ReviewGate>,
+    /// `[review] min_files`: with `auto`, a diff touching more files than this
+    /// opens the gate. Default 4.
+    pub review_min_files: usize,
+    /// `[review] skip_max_lines`: in a gated mode, a change of at most this
+    /// many changed lines is not reviewed once a verification command passed
+    /// after it. Default 3.
+    pub review_skip_max_lines: usize,
     /// `[pair] policy = "auto"` (pair mode only): after a turn whose tool
     /// output shows at least this many independent units (failing test files,
     /// search-hit files), send the lead ONE steer suggesting a parallel
@@ -1119,11 +1124,25 @@ pub enum BackgroundStatus {
     },
 }
 
+/// When a gated independent review runs (`[review] independent`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewGate {
+    /// A delegate call (pair partner or sub-agent) changed files; the review
+    /// is scoped to those files.
+    Delegated,
+    /// The task text, or a changed file's doc comment, cites a spec or
+    /// contract.
+    Spec,
+    /// Spec, or delegated, or the diff touches more than `review_min_files`
+    /// files.
+    Auto,
+}
+
 impl EngineConfig {
-    /// `independent = "delegated"` is the active review setting (the full
+    /// A gated independent review is configured (the full
     /// `independent = true` review takes precedence).
-    pub fn review_delegated_scoped(&self) -> bool {
-        self.review_independent_delegated && !self.review_independent
+    pub fn review_gate_active(&self) -> Option<ReviewGate> {
+        self.review_gate.filter(|_| !self.review_independent)
     }
 }
 
@@ -1153,7 +1172,9 @@ impl Default for EngineConfig {
             escalate_on_check_failure: None,
             reviewer: None,
             review_independent: false,
-            review_independent_delegated: false,
+            review_gate: None,
+            review_min_files: 4,
+            review_skip_max_lines: 3,
             delegation_policy: None,
             review_max_rounds: None,
             review_diff_source: None,

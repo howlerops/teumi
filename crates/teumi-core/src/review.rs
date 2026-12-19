@@ -162,6 +162,39 @@ pub fn restrict_diff(diff: &str, paths: &[String]) -> String {
         .collect()
 }
 
+/// Added plus removed lines of a unified diff (file headers not counted).
+pub fn changed_line_count(diff: &str) -> usize {
+    diff.lines()
+        .filter(|l| {
+            (l.starts_with('+') && !l.starts_with("+++ "))
+                || (l.starts_with('-') && !l.starts_with("--- "))
+        })
+        .count()
+}
+
+/// Whether the task text cites a spec or contract: it names a doc file
+/// (`SPEC.md`, `docs/MIGRATION.md`) or uses the words spec, specification,
+/// contract or invariant.
+pub fn task_cites_spec(task: &str) -> bool {
+    if !referenced_spec_paths(task, "").is_empty() {
+        return true;
+    }
+    task.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| {
+            matches!(
+                w,
+                "spec"
+                    | "specs"
+                    | "specification"
+                    | "contract"
+                    | "contracts"
+                    | "invariant"
+                    | "invariants"
+            )
+        })
+}
+
 /// The leading doc comment of a source file (`//!`, `///`, `//`, `#`, a
 /// `/** */` block or a triple-quoted docstring), at most `max` bytes. Empty
 /// when the file does not open with one.
@@ -1898,5 +1931,26 @@ mod scoped_diff_tests {
         let prompt = build_delegated_prompt("task", B, "", &["src/b.rs".to_string()]);
         assert!(prompt.starts_with("SCOPE:") && prompt.contains("src/b.rs"));
         assert!(prompt.contains("TASK:\ntask") && prompt.contains("+y"));
+    }
+}
+
+#[cfg(test)]
+mod gate_helper_tests {
+    use super::*;
+
+    #[test]
+    fn changed_lines_skip_file_headers() {
+        let diff = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,2 +1,2 @@\n-old\n+new\n same\n";
+        assert_eq!(changed_line_count(diff), 2);
+        assert_eq!(changed_line_count(""), 0);
+    }
+
+    #[test]
+    fn a_task_cites_a_spec_by_file_or_word() {
+        assert!(task_cites_spec("implement the parser per SPEC.md"));
+        assert!(task_cites_spec("Follow the contract in the module docs"));
+        assert!(task_cites_spec("keep the invariants"));
+        assert!(!task_cites_spec("rename foo to bar and fix the typo"));
+        assert!(!task_cites_spec("respect the specific case"));
     }
 }
