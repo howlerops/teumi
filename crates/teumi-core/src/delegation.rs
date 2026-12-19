@@ -11,6 +11,12 @@
 //! - distinct files a search hit (the `grep` tool, or grep/rg in bash).
 //!
 //! The larger of the two is the number of independent units.
+//!
+//! Spec-aware routing (Partial Routing, arXiv 2611.33402): a file whose top
+//! doc comment states rules (must, never, ties, order, invariant, contract)
+//! or names a spec file is "contract-heavy". The steer tells the lead to keep
+//! such items or to put the contract text in the partner's brief, and the
+//! batch result reminds the lead which items touched such files.
 
 use crate::review::is_verification_command;
 
@@ -41,7 +47,7 @@ impl Signals {
     }
 
     /// The list of units behind [`Signals::units`].
-    fn dominant(&self) -> (&'static str, &[String]) {
+    pub(crate) fn dominant(&self) -> (&'static str, &[String]) {
         if self.failing_units.len() >= self.search_files.len() {
             ("failing test files or modules", &self.failing_units)
         } else {
@@ -212,9 +218,182 @@ pub fn search_hit_files(output: &str) -> Vec<String> {
     out
 }
 
+// ---- Contract-heavy files (spec-aware routing) -----------------------------
+
+/// A file whose contract the partner's visible tests may not fully cover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractFlag {
+    pub path: String,
+    /// Short why: `rules: ties, order` or `names SPEC.md`.
+    pub why: String,
+}
+
+/// Words in a doc comment that mark a stated rule.
+const CONTRACT_WORDS: [&str; 14] = [
+    "must",
+    "never",
+    "always",
+    "tie",
+    "ties",
+    "order",
+    "ordering",
+    "invariant",
+    "invariants",
+    "contract",
+    "stable",
+    "fifo",
+    "exactly",
+    "guarantee",
+];
+
+/// A doc comment this long counts as a contract with a single rule word.
+const LONG_DOC_BYTES: usize = 300;
+/// Files read per scan, and bytes read of each.
+const SCAN_MAX_FILES: usize = 16;
+const SCAN_READ_BYTES: usize = 8_000;
+
+/// Whether `path` names a spec-like document (`SPEC.md`, `docs/MIGRATION.md`).
+fn is_spec_name(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    (name.ends_with(".md") || name.ends_with(".rst"))
+        && ["spec", "migration", "contract", "protocol", "design"]
+            .iter()
+            .any(|word| name.contains(word))
+}
+
+/// Flags `path` (with its text `content`) when it is contract-heavy: a spec
+/// document, or a source file whose top doc comment holds at least two
+/// distinct rule words, one rule word and over 300 bytes, or the name of a
+/// spec file. `None` otherwise. Pure.
+pub fn contract_heavy(path: &str, content: &str) -> Option<ContractFlag> {
+    if is_spec_name(path) {
+        return Some(ContractFlag {
+            path: path.to_string(),
+            why: "spec document".to_string(),
+        });
+    }
+    let head = crate::review::top_doc_comment(content, 3_000);
+    if head.is_empty() {
+        return None;
+    }
+    let lower = head.to_ascii_lowercase();
+    let mut hits: Vec<&str> = Vec::new();
+    for word in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if let Some(found) = CONTRACT_WORDS.iter().find(|w| **w == word) {
+            if !hits.contains(found) {
+                hits.push(found);
+            }
+        }
+    }
+    if hits.len() >= 2 || (hits.len() == 1 && head.len() >= LONG_DOC_BYTES) {
+        let shown: Vec<&str> = hits.iter().take(3).copied().collect();
+        return Some(ContractFlag {
+            path: path.to_string(),
+            why: format!("rules: {}", shown.join(", ")),
+        });
+    }
+    let spec = crate::review::referenced_spec_paths("", &head)
+        .into_iter()
+        .find(|p| is_spec_name(p))?;
+    Some(ContractFlag {
+        path: path.to_string(),
+        why: format!("names {spec}"),
+    })
+}
+
+/// File-like tokens in free text (`src/a.rs`, `pqueue.py:12`): a dot with a
+/// short non-numeric extension, no URL scheme, no parent step. First mention
+/// first, deduplicated.
+pub fn path_tokens(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.split(|c: char| c.is_whitespace() || "\"'`()[]{},;:<>=|".contains(c)) {
+        let token = raw.trim_end_matches(['.', '/']);
+        let token = token
+            .strip_prefix("a/")
+            .or_else(|| token.strip_prefix("b/"))
+            .or_else(|| token.strip_prefix("./"))
+            .unwrap_or(token);
+        let Some((stem, ext)) = token.rsplit_once('.') else {
+            continue;
+        };
+        if stem.is_empty()
+            || token.len() > 200
+            || ext.is_empty()
+            || ext.len() > 6
+            || !ext.chars().all(|c| c.is_ascii_alphanumeric())
+            || ext.chars().all(|c| c.is_ascii_digit())
+            || token.contains("://")
+            || token.starts_with(['/', '~', '-'])
+            || token.split('/').any(|part| part == "..")
+            || token.contains('*')
+        {
+            continue;
+        }
+        if !out.iter().any(|seen| seen == token) {
+            out.push(token.to_string());
+        }
+    }
+    out
+}
+
+/// The contract-heavy files among `paths` (relative to `dir`): each is read
+/// (confined to `dir`, symlinks not followed, a missing file skipped) and
+/// judged by [`contract_heavy`]. At most 16 files are read.
+pub fn scan_contract_files(dir: &std::path::Path, paths: &[String]) -> Vec<ContractFlag> {
+    paths
+        .iter()
+        .take(SCAN_MAX_FILES)
+        .filter_map(|path| {
+            let text = crate::engine::read_confined_text(dir, path, SCAN_READ_BYTES)?;
+            contract_heavy(path, &text)
+        })
+        .collect()
+}
+
+/// The contract-heavy files that free `text` names, found under `dir`.
+pub fn contract_files_in_text(dir: &std::path::Path, text: &str) -> Vec<ContractFlag> {
+    let mut tokens = path_tokens(text);
+    tokens.truncate(3 * SCAN_MAX_FILES);
+    scan_contract_files(dir, &tokens)
+}
+
+/// The batch-result reminder for pair mode: which items named or reported
+/// on contract-heavy files. `items` holds `(item number, flags)`; items
+/// without flags are left out by the caller. `None` when nothing is flagged.
+pub fn contract_reminder(items: &[(usize, Vec<ContractFlag>)]) -> Option<String> {
+    let rows: Vec<String> = items
+        .iter()
+        .filter(|(_, flags)| !flags.is_empty())
+        .take(6)
+        .map(|(n, flags)| {
+            let files: Vec<String> = flags
+                .iter()
+                .take(3)
+                .map(|f| format!("{} ({})", f.path, f.why))
+                .collect();
+            format!("item {n}: {}", files.join(", "))
+        })
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Contract check: {}. The partner ran only the visible tests. Before you finish, read \
+         each file's contract and check the change against it, including rules no visible test \
+         covers (ordering, ties, limits).",
+        rows.join("; ")
+    ))
+}
+
 /// The steer for `signals`, or `None` when fewer than `min_units` units exist.
 /// Short on purpose: it is sent once. `agent` is the partner agent's name.
-pub fn steer_message(signals: &Signals, min_units: usize, agent: &str) -> Option<String> {
+pub fn steer_message(
+    signals: &Signals,
+    min_units: usize,
+    agent: &str,
+    contracts: &[ContractFlag],
+) -> Option<String> {
     let units = signals.units();
     if units == 0 || units < min_units {
         return None;
@@ -226,13 +405,25 @@ pub fn steer_message(signals: &Signals, min_units: usize, agent: &str) -> Option
     } else {
         String::new()
     };
+    let heavy = if contracts.is_empty() {
+        String::new()
+    } else {
+        let rows: Vec<String> = contracts
+            .iter()
+            .take(4)
+            .map(|c| format!("{} ({})", c.path, c.why))
+            .collect();
+        format!(" Contract-heavy here: {}.", rows.join(", "))
+    };
     Some(format!(
         "Delegation hint (sent once): {units} {what} look independent ({}{more}). If they do not \
          depend on each other, send them in ONE `delegate` call with a `tasks` batch for agent \
          `{agent}`: one task per unit or small group of units, each brief naming its own files \
-         and its own check. You stay the owner: when the reports return, review the partner's \
-         diffs against the spec or contracts before you finish. If the units are coupled, ignore \
-         this and carry on.",
+         and its own check. Keep an item whose files carry explicit contracts (doc-comment \
+         rules, SPEC.md) for yourself, or paste that contract text into its brief; send \
+         mechanical items to the partner.{heavy} You stay the owner: review the partner's diffs \
+         against those contracts before you finish. If the units are coupled, ignore this and \
+         carry on.",
         shown.join(", ")
     ))
 }
@@ -329,18 +520,20 @@ mod tests {
             failing_units: vec!["a".into(); 5],
             search_files: vec![],
         };
-        assert_eq!(steer_message(&few, 6, "partner"), None);
-        assert_eq!(steer_message(&Signals::default(), 0, "partner"), None);
+        assert_eq!(steer_message(&few, 6, "partner", &[]), None);
+        assert_eq!(steer_message(&Signals::default(), 0, "partner", &[]), None);
         let many = Signals {
             failing_units: (0..7).map(|i| format!("m{i}")).collect(),
             search_files: vec![],
         };
-        let text = steer_message(&many, 6, "partner").unwrap();
+        let text = steer_message(&many, 6, "partner", &[]).unwrap();
         assert!(text.contains("7 failing test files or modules"), "{text}");
         assert!(text.contains("m0, m1, m2, m3, and 3 more"), "{text}");
         assert!(text.contains("`tasks` batch") && text.contains("`partner`"));
-        assert!(text.contains("review the partner's diffs against the spec or contracts"));
-        assert!(text.len() < 900);
+        assert!(text.contains("review the partner's diffs against those contracts"));
+        assert!(text.contains("mechanical items to the partner"));
+        assert!(!text.contains("Contract-heavy here"));
+        assert!(text.len() < 1_000, "{} chars", text.len());
     }
 
     #[test]
@@ -349,7 +542,125 @@ mod tests {
             failing_units: vec!["a".into()],
             search_files: (0..8).map(|i| format!("f{i}.rs")).collect(),
         };
-        let text = steer_message(&s, 6, "partner").unwrap();
+        let text = steer_message(&s, 6, "partner", &[]).unwrap();
         assert!(text.contains("8 files that match your search"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    const PQUEUE: &str = "//! A priority queue.\n//!\n//! Contract: `pop` returns the smallest priority first; items with equal\n//! priority come out in insertion order (FIFO ties). It must never panic.\n\npub struct Pq;\n";
+
+    #[test]
+    fn a_doc_comment_with_rules_is_contract_heavy() {
+        let flag = contract_heavy("src/pqueue.rs", PQUEUE).unwrap();
+        assert_eq!(flag.path, "src/pqueue.rs");
+        assert!(flag.why.starts_with("rules: "), "{}", flag.why);
+        assert!(flag.why.contains("contract"), "{}", flag.why);
+    }
+
+    #[test]
+    fn mechanical_files_are_not_flagged() {
+        assert_eq!(
+            contract_heavy("src/a.rs", "//! Helpers.\n\nfn f() {}\n"),
+            None
+        );
+        assert_eq!(contract_heavy("src/b.rs", "fn f() {}\n"), None);
+        // One rule word in a short comment is not enough.
+        assert_eq!(
+            contract_heavy("src/c.rs", "//! Items are ordered.\n\nfn f() {}\n"),
+            None
+        );
+        assert_eq!(contract_heavy("README.md", "# Title\n"), None);
+    }
+
+    #[test]
+    fn one_rule_word_in_a_long_comment_or_a_spec_name_counts() {
+        let long = format!(
+            "//! {}\n//! It must hold.\n\nfn f() {{}}\n",
+            "x ".repeat(160)
+        );
+        assert!(contract_heavy("src/d.rs", &long).is_some());
+        let named = "//! Parser. Grammar in docs/SPEC.md.\n\nfn f() {}\n";
+        let flag = contract_heavy("src/p.rs", named).unwrap();
+        assert_eq!(flag.why, "names docs/SPEC.md");
+        let py = "\"\"\"Queue.\n\nMust be stable: ties keep insertion order.\n\"\"\"\nx = 1\n";
+        assert!(contract_heavy("q.py", py).is_some());
+    }
+
+    #[test]
+    fn spec_documents_are_heavy_by_name() {
+        assert_eq!(
+            contract_heavy("docs/MIGRATION.md", "x").unwrap().why,
+            "spec document"
+        );
+        assert!(contract_heavy("SPEC.md", "").is_some());
+        assert!(contract_heavy("notes.md", "").is_none());
+    }
+
+    #[test]
+    fn path_tokens_pick_files_out_of_prose() {
+        let text = "Fix src/pqueue.rs:12 and `tests/test_q.py`, see ./SPEC.md. Version 1.2.3 at https://x.io/a.html (a/lib.rs)";
+        assert_eq!(
+            path_tokens(text),
+            vec!["src/pqueue.rs", "tests/test_q.py", "SPEC.md", "lib.rs"]
+        );
+    }
+
+    #[test]
+    fn scanning_reads_only_files_inside_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/pq.rs"), PQUEUE).unwrap();
+        std::fs::write(dir.path().join("src/plain.rs"), "fn f() {}\n").unwrap();
+        let flags = contract_files_in_text(
+            dir.path(),
+            "edit src/pq.rs, src/plain.rs, src/missing.rs and ../outside.rs",
+        );
+        assert_eq!(flags.len(), 1);
+        assert_eq!(flags[0].path, "src/pq.rs");
+    }
+
+    #[test]
+    fn the_steer_names_contract_heavy_files() {
+        let s = Signals {
+            failing_units: vec![],
+            search_files: (0..8).map(|i| format!("f{i}.rs")).collect(),
+        };
+        let flag = ContractFlag {
+            path: "f1.rs".into(),
+            why: "rules: ties, order".into(),
+        };
+        let text = steer_message(&s, 6, "partner", &[flag]).unwrap();
+        assert!(
+            text.contains("Contract-heavy here: f1.rs (rules: ties, order)."),
+            "{text}"
+        );
+        assert!(text.contains("Keep an item whose files carry explicit contracts"));
+    }
+
+    #[test]
+    fn the_batch_reminder_lists_flagged_items_only() {
+        let flag = |p: &str| ContractFlag {
+            path: p.into(),
+            why: "rules: ties".into(),
+        };
+        assert_eq!(contract_reminder(&[(1, vec![]), (2, vec![])]), None);
+        let text = contract_reminder(&[
+            (1, vec![]),
+            (2, vec![flag("src/pq.rs")]),
+            (3, vec![flag("a.py")]),
+        ])
+        .unwrap();
+        assert!(
+            text.starts_with(
+                "Contract check: item 2: src/pq.rs (rules: ties); item 3: a.py (rules: ties)."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("item 1"));
+        assert!(text.contains("visible tests"));
     }
 }

@@ -434,7 +434,7 @@ const INDEPENDENT_REVIEW_DOC_FILES: usize = 12;
 
 /// Read up to `max` bytes of a regular file under `dir`. Never follows a
 /// symlink and refuses any path that leaves `dir`.
-fn read_confined_text(dir: &std::path::Path, rel: &str, max: usize) -> Option<String> {
+pub(crate) fn read_confined_text(dir: &std::path::Path, rel: &str, max: usize) -> Option<String> {
     use std::io::Read as _;
     if rel.is_empty() || rel.starts_with('/') || rel.split('/').any(|p| p == "..") {
         return None;
@@ -1908,8 +1908,16 @@ impl Engine {
             })
             .collect();
         let signals = crate::delegation::extract_signals(&observations);
+        // Spec-aware routing: which of the candidate files carry contracts.
+        let contracts = if signals.units() > 0 && signals.units() >= policy.min_units {
+            let (_, list) = signals.dominant();
+            let tokens = crate::delegation::path_tokens(&list.join("\n"));
+            crate::delegation::scan_contract_files(&self.config.working_dir, &tokens)
+        } else {
+            Vec::new()
+        };
         let Some(text) =
-            crate::delegation::steer_message(&signals, policy.min_units, &policy.agent)
+            crate::delegation::steer_message(&signals, policy.min_units, &policy.agent, &contracts)
         else {
             return Ok(());
         };
@@ -8349,6 +8357,70 @@ mod delegation_policy_tests {
             .unwrap();
         assert!(text.content.contains("7 failing test files or modules"));
         assert!(text.content.contains("review the partner's diffs"));
+    }
+
+    #[tokio::test]
+    async fn the_steer_flags_search_hit_files_that_carry_contracts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pq.rs"),
+            "//! Queue. Equal priorities must come out in insertion order (FIFO ties).\n\nfn f() {}\n",
+        )
+        .unwrap();
+        let hits: String = (0..7)
+            .map(|i| {
+                format!(
+                    "{}:1: old()\n",
+                    if i == 0 {
+                        "pq.rs".into()
+                    } else {
+                        format!("m{i}.rs")
+                    }
+                )
+            })
+            .collect();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Fixed {
+            name: "grep",
+            output: hits,
+        }));
+        registry.register(Arc::new(Fixed {
+            name: "delegate",
+            output: "x".into(),
+        }));
+        let mock = Arc::new(MockProvider::with_script(vec![
+            call("grep", serde_json::json!({"pattern": "old"})),
+            done(),
+        ]));
+        let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), Arc::clone(&mock) as Arc<dyn ModelProvider>);
+        let engine = Engine {
+            selector: Arc::new(StaticSelector::new("m", "mock")),
+            providers,
+            tools: Arc::new(registry),
+            store: Arc::new(InMemoryStore::default()) as Arc<dyn SessionStore>,
+            config: EngineConfig {
+                working_dir: dir.path().to_path_buf(),
+                approvals: ApprovalPolicy {
+                    mode: ApprovalMode::ApproveAll,
+                    ..ApprovalPolicy::default()
+                },
+                delegation_policy: policy(6),
+                ..EngineConfig::default()
+            },
+        };
+        engine.run_task("rename old").await.unwrap();
+        let requests = mock.requests();
+        let steer = requests[1]
+            .messages
+            .iter()
+            .find(|m| m.content.contains("Delegation hint"))
+            .expect("steer");
+        assert!(
+            steer.content.contains("Contract-heavy here: pq.rs (rules:"),
+            "{}",
+            steer.content
+        );
     }
 
     #[tokio::test]

@@ -589,6 +589,8 @@ impl Tool for DelegateTool {
                      name another `agent` (see Subagents in the system prompt) for work that needs your own model. \
                      Independent parts go in ONE `tasks` call, one item per part (they run in parallel, up to {par} at once), \
                      each with a self-contained brief; use a single `task` only for work that is sequential. \
+                     Keep items whose files carry explicit contracts (doc-comment rules, SPEC.md) yourself, \
+                     or put the contract text in the brief; send mechanical items to the partner. \
                      The parent context only sees the result.",
                     agent = p.agent,
                     model = p.model,
@@ -2478,7 +2480,19 @@ mod phase5i_tests {
         assert!(pair
             .description
             .contains("only for work that is sequential"));
-        assert!(pair.description.len() < 900, "keep it short");
+        // Spec-aware routing: contract-heavy items stay with the lead.
+        assert!(
+            pair.description
+                .contains("Keep items whose files carry explicit contracts"),
+            "{}",
+            pair.description
+        );
+        assert!(pair.description.contains("mechanical items to the partner"));
+        assert!(
+            pair.description.len() < 1_100,
+            "keep it short: {}",
+            pair.description.len()
+        );
         assert!(DelegateTool::default()
             .spec()
             .description
