@@ -73,6 +73,9 @@ pub struct Config {
     /// interceptor.
     #[serde(default)]
     pub tools: Option<ToolsConfig>,
+    /// `[review]` section: how the end-of-run review runs.
+    #[serde(default)]
+    pub review: Option<ReviewConfig>,
     /// The project's verify command (Phase-2a D3): when set, the `verify`
     /// tool is registered and the agent is told to run it after edits.
     #[serde(default)]
@@ -403,6 +406,21 @@ pub struct ToolsConfig {
     /// installers) before it reaches the model (default on). Set `false` to
     /// send command output as printed. `MODRON_COMPRESS_OUTPUT` overrides it.
     pub compress_output: Option<bool>,
+}
+
+/// `[review]` section: the end-of-run review. `review_model` (top level) and
+/// `[roles] critic` still choose the reviewer model.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+pub struct ReviewConfig {
+    /// `true` = a run that changed files ends with ONE fresh-context review
+    /// by an independent agent (task, full diff and spec files in; read-only
+    /// tools plus a test-only bash), on `review_model` or else the lead
+    /// model. Its findings go back to the lead as one message. The
+    /// same-context self-check is skipped when it runs. Default `false`.
+    pub independent: Option<bool>,
+    /// Feedback rounds a review may ask for (default 1). Overrides
+    /// `review_max_rounds`.
+    pub max_rounds: Option<u32>,
 }
 
 /// `[verify]` section (Phase-2a D3).
@@ -1121,5 +1139,22 @@ mod overlay_tests {
         std::fs::write(&over, "[tools]\ncompress_output = false\n").unwrap();
         let cfg = load_layered(&base, &[over], |_| None);
         assert_eq!(cfg.tools.and_then(|t| t.compress_output), Some(false));
+    }
+}
+
+#[cfg(test)]
+mod review_config_tests {
+    use super::*;
+
+    #[test]
+    fn review_section_parses_and_defaults_off() {
+        let cfg = parse_config("[review]\nindependent = true\nmax_rounds = 2\n").unwrap();
+        let review = cfg.review.expect("review");
+        assert_eq!(review.independent, Some(true));
+        assert_eq!(review.max_rounds, Some(2));
+        assert!(parse_config("default_model = 'm'\n")
+            .unwrap()
+            .review
+            .is_none());
     }
 }

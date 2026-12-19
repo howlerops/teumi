@@ -1559,6 +1559,12 @@ fn build_agent_opt(
                 model,
                 max_rounds: cfg.review_max_rounds.unwrap_or(1),
             }),
+        review_independent: cfg
+            .review
+            .as_ref()
+            .and_then(|r| r.independent)
+            .unwrap_or(false),
+        review_max_rounds: cfg.review.as_ref().and_then(|r| r.max_rounds),
         review_diff_source: None,
         on_delta: sinks.on_delta,
         on_tool_event: sinks.on_tool_event,

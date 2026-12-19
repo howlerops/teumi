@@ -145,6 +145,19 @@ trimming has saved anything, the status line shows an estimate such as
 `trimmed ~12k tok` (4 bytes a token), and `modron usage` adds a line with the
 total across sessions.
 
+## [review]
+
+The end-of-run review. `review_model` and `[roles] critic` (see above) pick the
+reviewer model; this section picks what kind of review runs. Off by default.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `independent` | boolean | `false` | A run that changed files ends with ONE fresh-context review by a separate agent. It gets the original task, the full diff of the run (including a pair-mode partner's edits to the working tree) and the text of the spec files the task or diff names (`SPEC.md`, `MIGRATION.md`, ...; 6 KB each, 16 KB in all) plus the doc comment at the top of each changed file. Its tools are `read`, `grep`, `glob` and a `bash` that runs only test, build and read-only commands, so it can run the tests but not change files. It runs on `review_model` (or `[roles] critic`) when set, else on the lead model. Its findings go back to the lead as one message, the lead fixes them and the run continues. While it is on, the same-context self-check at finish is skipped. The review is skipped when the run changed no files or the diff is empty, and it respects the token budget (it needs at least 8k tokens left), the turn cap and the cost cap. Its cost shows in the usage table as `review (model)`. |
+| `max_rounds` | integer | `1` | How many times findings may go back to the lead. Overrides `review_max_rounds`. |
+
+Without `independent`, `review_model` keeps its older meaning: one tool-less
+call on the diff.
+
 ## [verify]
 
 | Key | Type | Default | Effect |
