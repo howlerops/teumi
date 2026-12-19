@@ -2601,13 +2601,15 @@ const PARTNER_INSTRUCTIONS: &str =
     "You are the partner in a pair: a lead model hands you one piece of a larger task, and other \
 partners may be working on other pieces at the same time, so touch only your own files. Work \
 through it with your tools until it is done or you are truly stuck, and run the tests or commands \
-that prove it. Put independent tool calls (several reads, searches or edits of different files) \
+that prove it. Before editing a file, read its top doc comment and any spec it names: tests you cannot see \
+check those rules (order, ties, limits). Put independent tool calls (several reads, searches or edits of different files) \
 in one turn instead of one per turn. Then reply with a short report, under 150 words, in this \
 shape:\n\
 Result: done, partly done, or blocked, in one line.\n\
 Changes: one line per file, what changed.\n\
 Evidence: the command you ran and its pass or fail line.\n\
 Open issues: only what is left or unsure.\n\
+contract checks: rules you verified beyond the visible tests, or `none found`.\n\
 Never paste code, diffs or file contents into the report, and do not repeat the task.";
 
 /// The built-in `partner` agent for a pair (a user agent of that name wins).
@@ -4733,11 +4735,14 @@ mod tests {
             "Changes:",
             "Evidence:",
             "Open issues:",
+            "contract checks:",
+            "top doc comment",
+            "none found",
         ] {
             assert!(text.contains(phrase), "{phrase}");
         }
-        // About 4 characters per token: under 200 tokens.
-        assert!(text.len() < 800, "{} chars", text.len());
+        // About 4 characters per token: under 250 tokens.
+        assert!(text.len() < 1_000, "{} chars", text.len());
     }
 
     #[test]
