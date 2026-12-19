@@ -2262,7 +2262,7 @@ mod phase5i_tests {
             use std::sync::atomic::Ordering::SeqCst;
             let now = self.inflight.fetch_add(1, SeqCst) + 1;
             self.peak.fetch_max(now, SeqCst);
-            let met = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let met = tokio::time::timeout(std::time::Duration::from_secs(1), async {
                 while self.peak.load(SeqCst) < self.want {
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
