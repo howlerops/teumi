@@ -385,9 +385,11 @@ async fn run_batch(
     let mut spend_usd = 0.0;
     let mut model_tokens: std::collections::BTreeMap<String, u64> = Default::default();
     let mut ok = 0usize;
+    let mut not_done: Vec<usize> = Vec::new();
     let mut sections = Vec::with_capacity(labels.len());
     for (index, (label, report)) in labels.iter().zip(reports).enumerate() {
         let n = index + 1;
+        let done_before = ok;
         let section = match report {
             Some((Ok(report), typed)) => {
                 add_usage(&mut usage, &report.usage);
@@ -429,6 +431,9 @@ async fn run_batch(
             }
             None => format!("### {n}. {label} (failed)\nthe subagent ended without a result"),
         };
+        if ok == done_before {
+            not_done.push(n);
+        }
         sections.push(section);
     }
     let total = labels.len();
@@ -436,7 +441,12 @@ async fn run_batch(
     let head = if failed == 0 {
         format!("{total} subagents finished.")
     } else {
-        format!("{total} subagents finished: {ok} done, {failed} did not.")
+        let numbers: Vec<String> = not_done.iter().map(|n| n.to_string()).collect();
+        format!(
+            "{total} subagents finished: {ok} done, {failed} did not. \
+             Not done: item {}. Rerun only those in a new `tasks` call.",
+            numbers.join(", ")
+        )
     };
     ToolOutcome {
         content: reduce_output(
@@ -577,7 +587,7 @@ impl Tool for DelegateTool {
                      (its own budget and session; results come back as a summary). \
                      With no `agent`, the subagent is `{agent}`, your cheaper partner ({model}); \
                      name another `agent` (see Subagents in the system prompt) for work that needs your own model. \
-                     Independent parts go in ONE `tasks` call (they run in parallel, up to {par} at once), \
+                     Independent parts go in ONE `tasks` call, one item per part (they run in parallel, up to {par} at once), \
                      each with a self-contained brief; use a single `task` only for work that is sequential. \
                      The parent context only sees the result.",
                     agent = p.agent,
@@ -1535,6 +1545,51 @@ mod phase5i_tests {
 
     /// One bad item fails the whole call before any child starts, and the
     /// batch refuses the single-task options.
+    /// One failed item is named in the header, so the lead can rerun just
+    /// that item; the finished items keep their short reports.
+    #[tokio::test]
+    async fn a_batch_names_the_items_that_did_not_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        // Three items; the script has two replies, so one child fails.
+        let mock = Arc::new(MockProvider::new().then_text("ok one").then_text("ok two"));
+        let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), mock);
+        let engine = Arc::new(modron_core::Engine {
+            selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+            providers,
+            tools: Arc::new(modron_core::ToolRegistry::new()),
+            store: Arc::new(InMemoryStore::default()),
+            config: modron_core::EngineConfig::default(),
+        });
+        let ctx = ctx_with(&engine, dir.path());
+        let out = DelegateTool::default()
+            .with_max_parallel(1)
+            .execute(
+                serde_json::json!({"tasks": [
+                    {"task": "a", "description": "A"},
+                    {"task": "b", "description": "B"},
+                    {"task": "c", "description": "C"}
+                ]}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        let head = out.content.lines().next().unwrap();
+        assert!(
+            head.starts_with("3 subagents finished: 2 done, 1 did not. Not done: item 3."),
+            "{head}"
+        );
+        assert!(head.contains("Rerun only those"), "{head}");
+        assert!(out.content.contains("### 3. "), "{}", out.content);
+        assert!(out.content.contains("(failed)"), "{}", out.content);
+        assert!(
+            out.content.contains("### 1. delegate \u{b7} A (done"),
+            "{}",
+            out.content
+        );
+    }
+
     #[tokio::test]
     async fn a_batch_checks_every_item_before_starting() {
         let dir = tempfile::tempdir().unwrap();
