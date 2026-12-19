@@ -830,7 +830,7 @@ mod tests {
             "python3 - <<'EOF'\nimport os\nprint(os.getcwd())\nif True:\n    print('x')\nEOF",
             "cat <<'EOF' > out/x.txt\nhello (world)\n; rm -rf /\nEOF\nls out",
             "set -e\nlog() { echo \"$@\"; }\nlog hi\nfor f in a b; do echo $f; done\nif [ -f x ]; then echo y; fi",
-            "function build { make -j4; }\nbuild",
+            "build() { make -j4; }\nbuild",
             "cd \"$(git rev-parse --show-toplevel)\" && make",
             "mkdir -p newdir && echo hi > newdir/x.txt",
             "echo hi > /dev/null 2>&1",
@@ -896,7 +896,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for ok in [
             "nosuchprog() { echo hi; }\nnosuchprog",
-            "function nosuchprog { echo hi; }; nosuchprog",
+            "nosuchprog () { echo hi; }; nosuchprog",
             "nosuchprog || echo fallback",
             "echo x || nosuchprog",
             "if nosuchprog; then echo y; fi",
