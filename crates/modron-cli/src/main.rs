@@ -1649,7 +1649,7 @@ fn build_agent_opt(
     // tier so the model sees it in the schema and auto-delegates
     // (oh-my-pi pattern): background subagents via `delegate_status`,
     // isolated worktrees via `merge_worktree`.
-    registry.register(Arc::new(modron_tools::DelegateTool));
+    registry.register(Arc::new(modron_tools::DelegateTool::default()));
     // The standing plan (2026-11-11): measurable subtasks + statuses,
     // re-injected every turn so long goals stay on track.
     registry.register(Arc::new(modron_tools::PlanTool));
@@ -1730,6 +1730,13 @@ fn build_agent_opt(
                 partner_agent(pair),
             );
         }
+        // A `delegate` that names no agent goes to the partner (cheap
+        // model), not to a general child on the lead's model. The tool
+        // description tells the lead so; it is not in the system prompt.
+        registry.register(Arc::new(modron_tools::DelegateTool::with_default_agent(
+            modron_router::pair::PARTNER_AGENT,
+            pair.partner.0.clone(),
+        )));
         engine_config.role_prompt = lead_prompt(pair);
         if pair.keep_warm {
             engine_config.keep_warm = Some(PAIR_KEEP_WARM_EVERY);
