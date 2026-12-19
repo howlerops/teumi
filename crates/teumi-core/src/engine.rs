@@ -1918,8 +1918,7 @@ impl Engine {
         let signals = crate::delegation::extract_signals(&observations);
         // Spec-aware routing: which of the candidate files carry contracts.
         let contracts = if signals.units() > 0 && signals.units() >= policy.min_units {
-            let (_, list) = signals.dominant();
-            let tokens = crate::delegation::path_tokens(&list.join("\n"));
+            let tokens = crate::delegation::path_tokens(&signals.failing_units.join("\n"));
             crate::delegation::scan_contract_files(&self.config.working_dir, &tokens)
         } else {
             Vec::new()
@@ -8592,7 +8591,7 @@ mod delegation_policy_tests {
     }
 
     #[tokio::test]
-    async fn the_steer_flags_search_hit_files_that_carry_contracts() {
+    async fn the_steer_flags_failing_files_that_carry_contracts() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("pq.rs"),
@@ -8602,7 +8601,7 @@ mod delegation_policy_tests {
         let hits: String = (0..7)
             .map(|i| {
                 format!(
-                    "{}:1: old()\n",
+                    "FAILED {}::t\n",
                     if i == 0 {
                         "pq.rs".into()
                     } else {
@@ -8613,17 +8612,14 @@ mod delegation_policy_tests {
             .collect();
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(Fixed {
-            name: "grep",
+            name: "bash",
             output: hits,
         }));
         registry.register(Arc::new(Fixed {
             name: "delegate",
             output: "x".into(),
         }));
-        let mock = Arc::new(MockProvider::with_script(vec![
-            call("grep", serde_json::json!({"pattern": "old"})),
-            done(),
-        ]));
+        let mock = Arc::new(MockProvider::with_script(vec![test_run(), done()]));
         let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
         providers.insert("mock".into(), Arc::clone(&mock) as Arc<dyn ModelProvider>);
         let engine = Engine {
@@ -8653,6 +8649,53 @@ mod delegation_policy_tests {
             "{}",
             steer.content
         );
+    }
+
+    #[tokio::test]
+    async fn search_spread_alone_never_steers_toward_delegation() {
+        // 40 files hit by one grep: no `Delegation hint`, but ONE
+        // do-it-in-one-pass hint.
+        let hits: String = (0..40).map(|i| format!("src/f{i}.rs:1: old()\n")).collect();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Fixed {
+            name: "grep",
+            output: hits,
+        }));
+        registry.register(Arc::new(Fixed {
+            name: "delegate",
+            output: "x".into(),
+        }));
+        let mock = Arc::new(MockProvider::with_script(vec![
+            call("grep", serde_json::json!({"pattern": "old"})),
+            call("grep", serde_json::json!({"pattern": "old"})),
+            done(),
+        ]));
+        let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), Arc::clone(&mock) as Arc<dyn ModelProvider>);
+        let engine = Engine {
+            selector: Arc::new(StaticSelector::new("m", "mock")),
+            providers,
+            tools: Arc::new(registry),
+            store: Arc::new(InMemoryStore::default()) as Arc<dyn SessionStore>,
+            config: EngineConfig {
+                approvals: ApprovalPolicy {
+                    mode: ApprovalMode::ApproveAll,
+                    ..ApprovalPolicy::default()
+                },
+                delegation_policy: policy(6),
+                ..EngineConfig::default()
+            },
+        };
+        engine.run_task("port old() to new()").await.unwrap();
+        let requests = mock.requests();
+        let last = requests.last().unwrap();
+        assert_eq!(hints(last), 0, "no delegation steer");
+        let one_pass = last
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::User && m.content.contains("do it in one pass"))
+            .count();
+        assert_eq!(one_pass, 1, "one one-pass hint, sent once");
     }
 
     #[tokio::test]

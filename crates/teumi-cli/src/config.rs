@@ -358,10 +358,10 @@ pub struct PairConfig {
     /// While the partner works, replay an Anthropic lead's last request
     /// every 4 minutes so its prompt cache stays warm (default `true`).
     pub keep_warm: Option<bool>,
-    /// Delegation policy: `off` (default; the lead decides alone) or `auto`
-    /// (after a turn whose tool output shows at least `auto_min_units`
-    /// independent units, the lead gets one steer suggesting a parallel
-    /// `tasks` batch for the partner).
+    /// Delegation policy: `auto` (default in pair mode: after a turn whose
+    /// test output shows at least `auto_min_units` separately failing test
+    /// files or modules, the lead gets one steer suggesting a parallel
+    /// `tasks` batch for the partner) or `off` (the lead decides alone).
     pub policy: Option<String>,
     /// Independent units at which `policy = "auto"` steers (default 6).
     pub auto_min_units: Option<usize>,

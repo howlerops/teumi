@@ -10,7 +10,13 @@
 //!   and files with compile errors, in the output of a test or build command;
 //! - distinct files a search hit (the `grep` tool, or grep/rg in bash).
 //!
-//! The larger of the two is the number of independent units.
+//! Only the first counts as independent units. Evidence (evals, 2026-12): a
+//! batch paid off when the units were separately failing test files (a
+//! 12-module bug farm) and did not when the units were many hits of one
+//! mechanical pattern (a 95-site port, where one script does it in a turn and
+//! delegating cost 4x). So failing units alone can trigger the delegation
+//! steer; wide search spread alone never does. A wide, failure-free search
+//! gets a one-time steer to do the edit in one pass instead.
 //!
 //! Spec-aware routing (Partial Routing, arXiv 2611.33402): a file whose top
 //! doc comment states rules (must, never, ties, order, invariant, contract)
@@ -41,17 +47,19 @@ pub struct Signals {
 }
 
 impl Signals {
-    /// Independent units: the larger of the two counts.
+    /// Independent units for delegation: the failing test files or modules.
+    /// Search spread does not count.
     pub fn units(&self) -> usize {
-        self.failing_units.len().max(self.search_files.len())
+        self.failing_units.len()
     }
 
-    /// The list of units behind [`Signals::units`].
-    pub(crate) fn dominant(&self) -> (&'static str, &[String]) {
-        if self.failing_units.len() >= self.search_files.len() {
-            ("failing test files or modules", &self.failing_units)
+    /// Files a search hit, when that is wide enough to matter and no failing
+    /// test units make delegation the better move.
+    pub fn wide_search(&self, min_units: usize) -> usize {
+        if self.failing_units.len() >= min_units {
+            0
         } else {
-            ("files that match your search", &self.search_files)
+            self.search_files.len()
         }
     }
 }
@@ -386,8 +394,15 @@ pub fn contract_reminder(items: &[(usize, Vec<ContractFlag>)]) -> Option<String>
     ))
 }
 
-/// The steer for `signals`, or `None` when fewer than `min_units` units exist.
-/// Short on purpose: it is sent once. `agent` is the partner agent's name.
+/// The steer for `signals`, or `None`. Short on purpose: it is sent once.
+/// `agent` is the partner agent's name.
+///
+/// - At least `min_units` failing test files or modules: suggest a `tasks`
+///   batch for the partner.
+/// - Otherwise, a search hitting at least `min_units` files: suggest doing a
+///   uniform edit in one pass (a script, `sed`, or a bulk replace tool if one
+///   exists) rather than delegating it.
+/// - Otherwise nothing: search spread alone never suggests delegation.
 pub fn steer_message(
     signals: &Signals,
     min_units: usize,
@@ -395,10 +410,20 @@ pub fn steer_message(
     contracts: &[ContractFlag],
 ) -> Option<String> {
     let units = signals.units();
-    if units == 0 || units < min_units {
+    let wide = signals.wide_search(min_units);
+    if units < min_units || units == 0 {
+        if wide >= min_units && wide > 0 {
+            return Some(format!(
+                "Hint (sent once): your search hit {wide} files. If the same mechanical edit applies \
+                 at every site, do it in one pass (a short script, `sed`, or a bulk replace tool if \
+                 you have one) and run the check once; delegating a uniform edit costs more than \
+                 doing it. If the sites differ in what they need, ignore this."
+            ));
+        }
         return None;
     }
-    let (what, list) = signals.dominant();
+    let what = "failing test files or modules";
+    let list = &signals.failing_units;
     let shown: Vec<&str> = list.iter().take(4).map(String::as_str).collect();
     let more = if list.len() > shown.len() {
         format!(", and {} more", list.len() - shown.len())
@@ -511,7 +536,13 @@ mod tests {
         let s = extract_signals(&obs);
         assert_eq!(s.search_files, vec!["a.rs", "b.rs", "c.rs"]);
         assert_eq!(s.failing_units, vec!["t/a.py", "t/b.py"]);
-        assert_eq!(s.units(), 3);
+        assert_eq!(s.units(), 2, "only failing units count toward delegation");
+        assert_eq!(s.wide_search(3), 3);
+        assert_eq!(
+            s.wide_search(2),
+            0,
+            "failing units already make it a delegation case"
+        );
     }
 
     #[test]
@@ -537,13 +568,36 @@ mod tests {
     }
 
     #[test]
-    fn search_files_win_when_they_outnumber_failures() {
+    fn search_spread_alone_never_suggests_delegation() {
         let s = Signals {
             failing_units: vec!["a".into()],
             search_files: (0..8).map(|i| format!("f{i}.rs")).collect(),
         };
         let text = steer_message(&s, 6, "partner", &[]).unwrap();
-        assert!(text.contains("8 files that match your search"), "{text}");
+        assert!(
+            !text.contains("`delegate`") && !text.contains("tasks"),
+            "{text}"
+        );
+        assert!(text.contains("your search hit 8 files"), "{text}");
+        assert!(text.contains("one pass"), "{text}");
+        // Below the threshold there is nothing to say.
+        let few = Signals {
+            failing_units: vec![],
+            search_files: (0..5).map(|i| format!("f{i}.rs")).collect(),
+        };
+        assert_eq!(steer_message(&few, 6, "partner", &[]), None);
+    }
+
+    #[test]
+    fn failing_units_win_over_a_wider_search() {
+        let s = Signals {
+            failing_units: (0..7).map(|i| format!("m{i}")).collect(),
+            search_files: (0..40).map(|i| format!("f{i}.rs")).collect(),
+        };
+        let text = steer_message(&s, 6, "partner", &[]).unwrap();
+        assert!(text.contains("7 failing test files or modules"), "{text}");
+        assert!(text.contains("`tasks` batch"), "{text}");
+        assert!(!text.contains("one pass"), "{text}");
     }
 }
 
@@ -626,8 +680,8 @@ mod contract_tests {
     #[test]
     fn the_steer_names_contract_heavy_files() {
         let s = Signals {
-            failing_units: vec![],
-            search_files: (0..8).map(|i| format!("f{i}.rs")).collect(),
+            failing_units: (0..8).map(|i| format!("f{i}.rs")).collect(),
+            search_files: vec![],
         };
         let flag = ContractFlag {
             path: "f1.rs".into(),

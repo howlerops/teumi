@@ -2613,12 +2613,12 @@ fn review_model_choice(cfg: &config::Config, pair: Option<&PairPlan>) -> Option<
     Some(model)
 }
 
-/// `[pair] policy`: `Some(units)` for `auto`, `None` for `off` or unset. An
-/// unknown value is reported and treated as off.
+/// `[pair] policy`: `Some(units)` for `auto` (the default in pair mode) or
+/// unset, `None` for `off`. An unknown value is reported and treated as off.
 fn delegation_policy_units(pcfg: &config::PairConfig) -> Option<usize> {
     match pcfg.policy.as_deref().map(str::trim) {
-        None | Some("") | Some("off") => None,
-        Some("auto") => Some(pcfg.auto_min_units.unwrap_or(6).max(1)),
+        Some("off") => None,
+        None | Some("") | Some("auto") => Some(pcfg.auto_min_units.unwrap_or(6).max(1)),
         Some(other) => {
             eprintln!("note: [pair] policy `{other}` is not `off` or `auto`; using `off`");
             None
@@ -4701,9 +4701,13 @@ mod tests {
     }
 
     #[test]
-    fn pair_policy_is_off_by_default_and_auto_is_opt_in() {
-        let off = pair_for(&[], &config::Config::default(), &["anthropic"]).unwrap();
-        assert_eq!(off.policy_min_units, None);
+    fn pair_policy_is_auto_by_default_and_off_is_opt_out() {
+        let default = pair_for(&[], &config::Config::default(), &["anthropic"]).unwrap();
+        assert_eq!(default.policy_min_units, Some(6));
+        assert!(
+            pair_for(&[], &config::Config::default(), &["mock"]).is_none(),
+            "no pair mode, no policy"
+        );
         let with = |policy: Option<&str>, units: Option<usize>| config::Config {
             pair: Some(config::PairConfig {
                 policy: policy.map(String::from),
@@ -4718,6 +4722,7 @@ mod tests {
         assert_eq!(units(&with(Some("auto"), Some(3))), Some(3));
         assert_eq!(units(&with(Some("off"), Some(3))), None);
         assert_eq!(units(&with(Some("bogus"), None)), None);
+        assert_eq!(units(&with(None, Some(4))), Some(4));
     }
 
     #[test]
