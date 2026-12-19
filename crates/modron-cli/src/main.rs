@@ -489,6 +489,10 @@ struct Cli {
     task: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
+    /// Per-run config overlay: a TOML file merged over
+    /// ~/.config/modron/config.toml (overlay keys win).
+    #[arg(long = "config", value_name = "PATH", global = true)]
+    config_overlay: Option<PathBuf>,
     /// Provider to use (default: config `default_provider`, else "anthropic").
     #[arg(long, value_enum, global = true)]
     provider: Option<ProviderChoice>,
@@ -608,6 +612,13 @@ async fn main() {
              flags before it are modron's, not the app's"
         );
         std::process::exit(2);
+    }
+    if let Some(overlay) = &cli.config_overlay {
+        if !overlay.is_file() {
+            eprintln!("error: --config {}: no such file", overlay.display());
+            std::process::exit(2);
+        }
+        config::set_cli_overlay(overlay.clone());
     }
     init_tracing(cli.verbose, tui_session(&cli));
     let verbose = cli.verbose;

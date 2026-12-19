@@ -17,6 +17,15 @@ Sources of truth in the code:
 - `MODRON_CONFIG` overrides the location. A value that ends in `.toml` or names
   an existing file is used as the file. Any other value is a directory that
   holds `config.toml`.
+- Per-run overlay: `modron --config <file.toml> ...` loads a TOML file and
+  merges it over the default config (`~/.config/modron/config.toml`). Tables
+  merge key by key, overlay keys win, arrays are replaced whole. A
+  `MODRON_CONFIG` that names a `.toml` file is the same kind of overlay (it
+  no longer replaces the default config); `--config` is applied after it. A
+  missing `--config` file is a usage error (exit 2); an unparsable overlay is
+  skipped with a warning. Use it to run ablations from config alone, for
+  example `--config ablate.toml` containing `[tools]` `compress_output =
+  false`. The overlay applies to the CLI and headless runs.
 - Precedence, per key: command-line flag, then environment variable, then
   `config.toml`, then built-in default. Four keys also have environment
   overrides: `default_provider`, `default_model`, `max_input_tokens` and
