@@ -91,10 +91,12 @@ impl Tool for GrepTool {
 
         // Display paths relative to the working dir, not the search root.
         let display_root = ctx.working_dir.clone();
-        let (matches, skipped) =
-            tokio::task::spawn_blocking(move || collect_matches(root, display_root, re))
-                .await
-                .map_err(|e| internal_tool_error(NAME, format!("walk failed: {e}")))?;
+        let pattern_owned = pattern.to_string();
+        let (matches, skipped) = tokio::task::spawn_blocking(move || {
+            collect_matches(root, display_root, re, &pattern_owned)
+        })
+        .await
+        .map_err(|e| internal_tool_error(NAME, format!("walk failed: {e}")))?;
         let skipped_note = format!("{skipped} files skipped (too large or not regular)");
 
         if matches.is_empty() {
@@ -121,60 +123,141 @@ impl Tool for GrepTool {
     }
 }
 
-/// Walks `root` and returns the matching lines plus the number of files that
-/// were skipped because they were not regular files, were over
-/// [`MAX_INPUT_BYTES`], or could not be read. Devices and FIFOs are never
-/// opened, so a stray `/dev/zero` in the tree cannot stall the search.
-fn collect_matches(root: PathBuf, display_root: PathBuf, re: Regex) -> (Vec<String>, usize) {
+/// Matches kept before the walk stops: well past [`MAX_MATCHES`], so the 50
+/// shown (the first in path order among those found) are stable, but a
+/// pattern that matches everywhere does not read the whole tree.
+const STOP_AFTER: usize = MAX_MATCHES * 4;
+
+/// A regex that matches wherever the line regex does, run once over a whole
+/// file to rule it out without scanning line by line. `None` when the
+/// pattern holds an anchor (`\A`, `\z`) or an inline flag change that the
+/// whole-file view would read differently.
+fn file_prefilter(pattern: &str) -> Option<Regex> {
+    if pattern.contains("\\A") || pattern.contains("\\z") || pattern.contains("(?-") {
+        return None;
+    }
+    RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .multi_line(true)
+        .crlf(true)
+        .size_limit(1 << 20)
+        .build()
+        .ok()
+}
+
+/// One file's result.
+enum FileResult {
+    Skipped,
+    Matches(Vec<(usize, String)>),
+}
+
+/// Reads `path` (a regular file within the size cap, not binary) and returns
+/// its matching lines, at most [`STOP_AFTER`] of them.
+fn search_file(path: &std::path::Path, re: &Regex, prefilter: Option<&Regex>) -> FileResult {
     use std::io::Read;
-    let mut out = Vec::new();
-    let mut skipped = 0usize;
-    'outer: for entry in walk_builder(&root).build() {
-        let Ok(entry) = entry else { continue };
-        if entry.file_type().is_none_or(|ft| ft.is_dir()) {
-            continue;
-        }
-        let path = entry.path().to_path_buf();
-        // metadata follows symlinks: a link to a device or a FIFO is not regular.
-        let is_small_regular =
-            std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_INPUT_BYTES);
-        if !is_small_regular {
-            skipped += 1;
-            continue;
-        }
-        let read = crate::common::open_regular_file(&path).and_then(|file| {
-            let mut bytes = Vec::new();
-            file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes)?;
-            Ok(bytes)
-        });
-        let Ok(bytes) = read else {
-            skipped += 1;
-            continue;
-        };
-        if bytes.len() as u64 > MAX_INPUT_BYTES {
-            skipped += 1; // grew past the cap between stat and read
-            continue;
-        }
-        if bytes.contains(&0) {
-            continue; // binary — skip entirely
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        let rel = path
-            .strip_prefix(&display_root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .into_owned();
-        for (idx, line) in text.lines().enumerate() {
-            if re.is_match(line) {
-                out.push(format!("{}:{}: {}", rel, idx + 1, truncate_line(line)));
-                // One past the cap is enough to know truncation happened.
-                if out.len() > MAX_MATCHES {
-                    break 'outer;
-                }
+    // metadata follows symlinks: a link to a device or a FIFO is not regular.
+    let is_small_regular =
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_INPUT_BYTES);
+    if !is_small_regular {
+        return FileResult::Skipped;
+    }
+    let read = crate::common::open_regular_file(path).and_then(|file| {
+        let mut bytes = Vec::new();
+        file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    let Ok(bytes) = read else {
+        return FileResult::Skipped;
+    };
+    if bytes.len() as u64 > MAX_INPUT_BYTES {
+        return FileResult::Skipped; // grew past the cap between stat and read
+    }
+    if bytes.contains(&0) {
+        return FileResult::Matches(Vec::new()); // binary: skip entirely
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    if prefilter.is_some_and(|p| !p.is_match(&text)) {
+        return FileResult::Matches(Vec::new());
+    }
+    let mut found = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        if re.is_match(line) {
+            found.push((idx + 1, truncate_line(line)));
+            if found.len() >= STOP_AFTER {
+                break;
             }
         }
     }
-    (out, skipped)
+    FileResult::Matches(found)
+}
+
+/// Walks `root` (in parallel, honouring `.gitignore`) and returns the
+/// matching lines as `path:line: text`, sorted by path then line, plus the
+/// number of files skipped because they were not regular files, were over
+/// [`MAX_INPUT_BYTES`], or could not be read. Devices and FIFOs are never
+/// opened, so a stray `/dev/zero` in the tree cannot stall the search. The
+/// walk stops early once [`STOP_AFTER`] matches are in hand.
+fn collect_matches(
+    root: PathBuf,
+    display_root: PathBuf,
+    re: Regex,
+    pattern: &str,
+) -> (Vec<String>, usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let prefilter = file_prefilter(pattern);
+    let rel_of = |path: &std::path::Path| {
+        path.strip_prefix(&display_root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let hits: Mutex<Vec<(String, usize, String)>> = Mutex::new(Vec::new());
+    let skipped = AtomicUsize::new(0);
+    let found = AtomicUsize::new(0);
+    let visit = |path: &std::path::Path| match search_file(path, &re, prefilter.as_ref()) {
+        FileResult::Skipped => {
+            skipped.fetch_add(1, Ordering::Relaxed);
+        }
+        FileResult::Matches(lines) if lines.is_empty() => {}
+        FileResult::Matches(lines) => {
+            found.fetch_add(lines.len(), Ordering::Relaxed);
+            let rel = rel_of(path);
+            let mut hits = hits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hits.extend(lines.into_iter().map(|(n, text)| (rel.clone(), n, text)));
+        }
+    };
+    if root.is_file() {
+        visit(&root);
+    } else {
+        let mut builder = walk_builder(&root);
+        builder.threads(crate::common::walk_threads());
+        builder.build_parallel().run(|| {
+            Box::new(|entry| {
+                if found.load(Ordering::Relaxed) >= STOP_AFTER {
+                    return ignore::WalkState::Quit;
+                }
+                let Ok(entry) = entry else {
+                    return ignore::WalkState::Continue;
+                };
+                if !entry.file_type().is_none_or(|ft| ft.is_dir()) {
+                    visit(entry.path());
+                }
+                ignore::WalkState::Continue
+            })
+        });
+    }
+    let mut hits = hits
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    hits.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    let out = hits
+        .into_iter()
+        .map(|(rel, n, text)| format!("{rel}:{n}: {text}"))
+        .collect();
+    (out, skipped.load(Ordering::Relaxed))
 }
 
 fn truncate_line(line: &str) -> String {
@@ -320,6 +403,52 @@ mod tests {
                 .contains("1 files skipped (too large or not regular)"),
             "{out:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn line_anchors_and_crlf_endings_survive_the_whole_file_prefilter() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "skip\nstart here\nend\n").unwrap();
+        std::fs::write(dir.path().join("crlf.txt"), "alpha\r\nneedle\r\nomega\r\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "no match\n").unwrap();
+        let out = run("^start", None, &dir).await;
+        assert!(out.content.contains("a.txt:2: start here"), "{out:?}");
+        let out = run("needle$", None, &dir).await;
+        assert!(out.content.contains("crlf.txt:2: needle"), "{out:?}");
+        let out = run("\\Aneedle", None, &dir).await;
+        assert!(
+            out.content.contains("crlf.txt:2: needle"),
+            "\\A anchors the line (no whole-file prefilter): {out:?}"
+        );
+        let out = run("^needle", None, &dir).await;
+        assert!(out.content.contains("crlf.txt:2:"), "{out:?}");
+        assert!(!out.content.contains("b.txt"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn results_are_sorted_by_path_then_line() {
+        let dir = tempdir().unwrap();
+        for name in ["c.txt", "a.txt", "b.txt"] {
+            std::fs::write(dir.path().join(name), "needle one\nx\nneedle two\n").unwrap();
+        }
+        let out = run("needle", None, &dir).await;
+        let lines: Vec<&str> = out.content.lines().collect();
+        assert_eq!(
+            lines.iter().map(|l| &l[..7]).collect::<Vec<_>>(),
+            ["a.txt:1", "a.txt:3", "b.txt:1", "b.txt:3", "c.txt:1", "c.txt:3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pattern_that_matches_everywhere_stops_the_walk_early_and_still_caps() {
+        let dir = tempdir().unwrap();
+        for i in 0..400 {
+            std::fs::write(dir.path().join(format!("f{i:03}.txt")), "needle\n").unwrap();
+        }
+        let out = run("needle", None, &dir).await;
+        assert!(!out.is_error, "{out:?}");
+        assert_eq!(out.content.lines().count(), 51, "{out:?}");
+        assert!(out.content.contains("more matches elided"));
     }
 
     #[cfg(unix)]
