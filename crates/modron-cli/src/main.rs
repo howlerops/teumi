@@ -2519,13 +2519,17 @@ fn resolve_pair(
 
 /// Role instructions of the built-in partner agent.
 const PARTNER_INSTRUCTIONS: &str =
-    "You are the partner in a pair: a lead model hands you one piece of a larger task. \
-Work through it with your tools until it is done or you are truly stuck, and run the tests or \
-commands that prove it. Then reply with a short report in this shape:\n\
+    "You are the partner in a pair: a lead model hands you one piece of a larger task, and other \
+partners may be working on other pieces at the same time, so touch only your own files. Work \
+through it with your tools until it is done or you are truly stuck, and run the tests or commands \
+that prove it. Put independent tool calls (several reads, searches or edits of different files) \
+in one turn instead of one per turn. Then reply with a short report, under 150 words, in this \
+shape:\n\
 Result: done, partly done, or blocked, in one line.\n\
-Changes: each file you changed and what changed.\n\
-Evidence: the commands you ran and what they showed.\n\
-Open issues: what is left, what you were unsure of, and what you would do next.";
+Changes: one line per file, what changed.\n\
+Evidence: the command you ran and its pass or fail line.\n\
+Open issues: only what is left or unsure.\n\
+Never paste code, diffs or file contents into the report, and do not repeat the task.";
 
 /// The built-in `partner` agent for a pair (a user agent of that name wins).
 fn partner_agent(pair: &PairPlan) -> modron_core::PersonaSpec {
@@ -4601,6 +4605,27 @@ mod tests {
         assert_eq!(agent.full_context, Some(true));
         assert_eq!(agent.persistent, Some(true));
         assert!(lead_prompt(&plan).contains("deepseek-flash"));
+    }
+
+    /// The partner's role text is paid on every hand-off: keep it small, and
+    /// keep the report short (what changed, the test result, what is open).
+    #[test]
+    fn partner_instructions_ask_for_a_short_report_and_batched_calls() {
+        let text = PARTNER_INSTRUCTIONS;
+        for phrase in [
+            "under 150 words",
+            "Never paste code, diffs or file contents",
+            "one turn instead of one per turn",
+            "touch only your own files",
+            "Result:",
+            "Changes:",
+            "Evidence:",
+            "Open issues:",
+        ] {
+            assert!(text.contains(phrase), "{phrase}");
+        }
+        // About 4 characters per token: under 200 tokens.
+        assert!(text.len() < 800, "{} chars", text.len());
     }
 
     #[test]
