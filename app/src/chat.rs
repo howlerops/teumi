@@ -1226,6 +1226,9 @@ pub enum Style {
     /// The web's welcome for a blank session: one row (the model's name),
     /// drawn as the empty state. The terminal keeps its banner lines.
     Welcome,
+    /// A terminal welcome row with the mascot ([`crate::mascot`]) to its
+    /// left: row `i` of the transcript draws icon row `i`, then its text.
+    Mascot,
 }
 
 /// One visual line of the transcript.
@@ -1366,6 +1369,11 @@ impl Model {
                     // The web draws the welcome as one empty state (its model
                     // name is the row's text); the terminal's banner lines stay.
                     vec![Line::new(Style::Welcome, s.model.clone())]
+                } else if mascot_fits(&welcome[0].lines, term_cols()) {
+                    crate::mascot::welcome_rows(&welcome[0].lines)
+                        .into_iter()
+                        .map(|text| Line::new(Style::Mascot, text))
+                        .collect()
                 } else {
                     transcript_lines(&welcome)
                 }
@@ -1433,6 +1441,14 @@ fn welcome_banner(s: &ViewModelSnapshot, first_run: bool) -> Vec<String> {
         lines.insert(at, format!("  {}", modron_mobile_core::view::WELCOME_FIRST_RUN));
     }
     lines
+}
+
+/// Whether the terminal welcome draws the mascot: the terminal takes its
+/// colors (no `NO_COLOR`) and is wide enough for the icon beside the
+/// banner's widest row (an unknown width, 0, is too narrow).
+fn mascot_fits(banner: &[String], cols: usize) -> bool {
+    let widest = banner.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    crate::mascot::enabled() && cols >= crate::mascot::ICON_LEAD + widest
 }
 
 /// The git branch checked out in `dir` (or the nearest folder above it with
@@ -2642,6 +2658,7 @@ pub(crate) fn style_token(style: Style) -> &'static str {
         Style::Code => "info",
         Style::Warning => "warning",
         Style::Welcome => "muted-foreground",
+        Style::Mascot => "muted-foreground",
         Style::Prompt => "primary",
         Style::Narration => "dim",
         Style::Removed => "destructive",
@@ -2687,6 +2704,7 @@ fn styled_line(model: Signal<Model>, at: Position, style: Style) -> impl IntoEle
         | Style::Dim
         | Style::Code
         | Style::Welcome
+        | Style::Mascot
         | Style::Removed
         | Style::Added => line,
     }
@@ -2746,6 +2764,49 @@ fn span_line(model: Signal<Model>, at: Position) -> impl IntoElement {
     line
 }
 
+/// A welcome row with its mascot row on the left ([`Style::Mascot`]): the
+/// native sprite view, one Cell of gap, then the banner text. Welcome rows
+/// are the whole transcript, so the row's position is its sprite row.
+fn mascot_line(model: Signal<Model>, at: Position) -> impl IntoElement {
+    let sprite = crate::mascot::Sprite::Icon;
+    view()
+        .flex_row()
+        .child(
+            native(crate::mascot::COMPONENT)
+                .prop("sprite", nsh_core::JsonValue::from("icon"))
+                .prop("row", move || nsh_core::JsonValue::from(at.index()))
+                .w(px(sprite.cols() as f32 * MASCOT_CELL_W))
+                .h(px(MASCOT_CELL_H))
+                .flex_shrink_0(),
+        )
+        .child(text(" "))
+        .child(styled_line(model, at, Style::Mascot))
+}
+
+/// One terminal Cell's size in points (NSH's default grid).
+pub(crate) const MASCOT_CELL_W: f32 = 8.0;
+pub(crate) const MASCOT_CELL_H: f32 = 16.0;
+
+/// Teumi's badge at the start of the openers row under the status bar,
+/// one row tall, with a Cell of gap after it; nothing under `NO_COLOR`.
+pub(crate) fn mascot_badge() -> impl IntoElement {
+    let sprite = crate::mascot::Sprite::Badge;
+    when(crate::mascot::enabled, move || {
+        view()
+            .flex_row()
+            .flex_shrink_0()
+            .child(
+                native(crate::mascot::COMPONENT)
+                    .prop("sprite", nsh_core::JsonValue::from("badge"))
+                    .prop("row", nsh_core::JsonValue::from(0))
+                    .w(px(sprite.cols() as f32 * MASCOT_CELL_W))
+                    .h(px(MASCOT_CELL_H))
+                    .flex_shrink_0(),
+            )
+            .child(text(" "))
+    })
+}
+
 /// One transcript cell. Cells are recycled, so each region reads the row
 /// position reactively and shows only while its style matches.
 fn transcript_row(model: Signal<Model>, at: Position) -> impl IntoElement {
@@ -2795,6 +2856,7 @@ fn transcript_row(model: Signal<Model>, at: Position) -> impl IntoElement {
             move || is_style(model, at, Style::Added),
             move || styled_line(model, at, Style::Added),
         ))
+        .child(when(move || is_style(model, at, Style::Mascot), move || mascot_line(model, at)))
 }
 
 /// The separator between the parts of one status bar group.

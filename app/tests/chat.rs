@@ -51,6 +51,12 @@ impl Harness {
         }));
         options.cache = CacheOptions::off();
         let mut view = AppView::new(options);
+        // As the real host does: the mascot is a native component.
+        view.register_component(
+            modron_app::mascot::COMPONENT,
+            modron_app::mascot::MascotView::factory(),
+        )
+        .expect("register the mascot");
         view.load(Root::of::<App>()).expect("load root");
         view.set_focused(true);
         let term = Terminal::new(TestBackend::new(COLS, ROWS)).expect("terminal");
@@ -537,6 +543,39 @@ fn a_standing_goal_shows_in_the_header() {
     snapshot.goal = String::new();
     h.push(&snapshot);
     h.wait_for("goal cleared", |s| !s.contains("[goal:"));
+}
+
+/// On a wide terminal a blank session shows Teumi left of the welcome
+/// banner, as half blocks in the sprite's own colors, and the badge leads
+/// the openers row; an unknown width keeps the plain banner.
+#[test]
+fn a_blank_wide_session_shows_teumi_beside_the_welcome() {
+    if !modron_app::mascot::enabled() {
+        return; // NO_COLOR: no mascot to look for.
+    }
+    let mut h = Harness::new();
+    modron_app::chat::set_term_cols(usize::from(COLS));
+    let blank = ViewModelSnapshot {
+        connection: ConnectionState::Connected,
+        connection_label: "connected".into(),
+        model: "m1".into(),
+        ..Default::default()
+    };
+    h.push(&blank);
+    let half = |l: &str| l.contains('\u{2580}') || l.contains('\u{2584}');
+    h.wait_for("teumi beside the welcome", |s| {
+        s.lines().any(|l| half(l) && l.contains("modron v"))
+            && s.lines().any(|l| half(l) && l.contains("ctrl+o sessions"))
+    });
+    // The diadem's gold, in true color or as its xterm-256 entry.
+    let gold = [ratatui::style::Color::Rgb(217, 165, 32), ratatui::style::Color::Indexed(178)];
+    let buf = h.term.backend().buffer();
+    assert!(buf.content.iter().any(|c| gold.contains(&c.fg)), "no gold cell\n{}", h.screen());
+    modron_app::chat::set_term_cols(0);
+    h.push(&ViewModelSnapshot { model: "m2".into(), ..blank });
+    h.wait_for("plain banner", |s| {
+        s.contains("modron v") && !s.lines().any(|l| half(l) && l.contains("modron v"))
+    });
 }
 
 #[test]

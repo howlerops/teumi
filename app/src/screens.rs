@@ -284,7 +284,13 @@ fn status_dock(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> AnyE
     if WEB_CONTROLS {
         return view().into_element();
     }
-    view().flex_col().child(chat::status_bar_line(model)).child(nav_bar(actions)).into_element()
+    view()
+        .flex_col()
+        .child(chat::status_bar_line(model))
+        // Teumi's badge leads the openers row, which has room to spare; the
+        // status bar above keeps the whole width.
+        .child(view().flex_row().child(chat::mascot_badge()).child(nav_bar(actions)))
+        .into_element()
 }
 
 /// The automations screen (`/automations`): the filter, the rows (the core's

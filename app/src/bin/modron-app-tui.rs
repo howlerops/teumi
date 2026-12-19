@@ -398,6 +398,12 @@ mod terminal {
         }));
         options.cache = CacheOptions::off();
         let mut view = AppView::new(options);
+        // Teumi, drawn by the app in true color (NSH maps app colors to the
+        // terminal's theme colors, which would flatten a sprite).
+        let _ = view.register_component(
+            modron_app::mascot::COMPONENT,
+            modron_app::mascot::MascotView::factory(),
+        );
         view.load(Root::of::<App>())?;
         view.set_focused(true);
 
