@@ -114,7 +114,8 @@ fn narrow_tools(asked: Option<Vec<String>>, allowed: Option<Vec<String>>) -> Opt
 
 /// Most children one batch call may name.
 const MAX_BATCH_TASKS: usize = 8;
-/// Children of one batch that run at the same time; the rest wait.
+/// Children of one batch that run at the same time; the rest wait
+/// (`[pair] max_parallel` raises or lowers it for pair mode's tool).
 const MAX_PARALLEL_CHILDREN: usize = 4;
 /// Room for a batch's combined result (each brief gets an equal share).
 const MAX_BATCH_BYTES: usize = 24 * 1024;
@@ -270,8 +271,8 @@ fn named_agent(item: &serde_json::Value) -> Option<&str> {
 }
 
 /// Runs a batch: every item is checked first (one bad item fails the call
-/// before any child starts), then up to [`MAX_PARALLEL_CHILDREN`] run at
-/// once. The result lists each child in order, with its own outcome; the
+/// before any child starts), then up to `parallel` run at
+/// once ([`MAX_PARALLEL_CHILDREN`] unless pair mode sets `max_parallel`). The result lists each child in order, with its own outcome; the
 /// call is an error only when every child failed.
 #[allow(clippy::too_many_arguments)]
 async fn run_batch(
@@ -283,6 +284,7 @@ async fn run_batch(
     schema: Option<&serde_json::Value>,
     args: &serde_json::Value,
     default_agent: Option<&str>,
+    parallel: usize,
 ) -> ToolOutcome {
     let Some(items) = items.as_array() else {
         return tool_err(NAME, "`tasks` must be an array of objects", MAX_BYTES);
@@ -332,7 +334,7 @@ async fn run_batch(
     }
 
     let owner = modron_core::subagent::ChildOwner::for_session(ctx.session_id);
-    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_CHILDREN));
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(parallel));
     // A JoinSet aborts its children when dropped, so a cancelled turn stops
     // the whole batch.
     let mut set = tokio::task::JoinSet::new();
@@ -509,6 +511,8 @@ pub struct DelegateTool {
     /// behind it. `None` outside pair mode (the `general` agent or the plain
     /// child stays the default).
     partner: Option<PartnerRoute>,
+    /// Children of one batch that run at once; `None` = the default (4).
+    max_parallel: Option<usize>,
 }
 
 /// The default agent of a pair-mode `delegate` and the model it runs on.
@@ -528,7 +532,19 @@ impl DelegateTool {
                 agent: agent.into(),
                 model: model.into(),
             }),
+            max_parallel: None,
         }
+    }
+
+    /// Sets how many children of one batch run at once (1 to 8; the rest
+    /// wait their turn). Without it the cap is 4.
+    pub fn with_max_parallel(mut self, n: usize) -> Self {
+        self.max_parallel = Some(n.clamp(1, MAX_BATCH_TASKS));
+        self
+    }
+
+    fn parallel(&self) -> usize {
+        self.max_parallel.unwrap_or(MAX_PARALLEL_CHILDREN)
     }
 
     /// The default agent for this call: the partner, at the session's own
@@ -561,10 +577,12 @@ impl Tool for DelegateTool {
                      (its own budget and session; results come back as a summary). \
                      With no `agent`, the subagent is `{agent}`, your cheaper partner ({model}); \
                      name another `agent` (see Subagents in the system prompt) for work that needs your own model. \
-                     For several independent subtasks, pass `tasks` (with shared `context`) to run them in parallel. \
-                     Use for self-contained subtasks; the parent context only sees the result.",
+                     Independent parts go in ONE `tasks` call (they run in parallel, up to {par} at once), \
+                     each with a self-contained brief; use a single `task` only for work that is sequential. \
+                     The parent context only sees the result.",
                     agent = p.agent,
-                    model = p.model
+                    model = p.model,
+                    par = self.parallel()
                 ),
                 None => "Spawn a subagent in an isolated context to run a subtask end-to-end \
                          (its own budget and session; results come back as a summary). \
@@ -586,7 +604,7 @@ impl Tool for DelegateTool {
                     "context": {"type": "string", "description": "Background every subagent of this call gets before its task (files, decisions, constraints)."},
                     "tasks": {
                         "type": "array",
-                        "description": "Run several subagents at once (up to 8, 4 at a time) and get one combined result. Each item takes task, description, agent, tools and budget_tokens.",
+                        "description": format!("Run several subagents at once (up to {MAX_BATCH_TASKS}, {} at a time) and get one combined result. Each item takes task, description, agent, tools and budget_tokens.", self.parallel()),
                         "items": {
                             "type": "object",
                             "properties": {
@@ -697,6 +715,7 @@ impl Tool for DelegateTool {
                 schema,
                 &args,
                 default_agent,
+                self.parallel(),
             )
             .await);
         }
@@ -2265,6 +2284,29 @@ mod phase5i_tests {
             pair.description
         );
         assert!(pair.description.contains("name another `agent`"));
+        // Fan-out steering lives here, not in the system prompt.
+        assert!(
+            pair.description
+                .contains("Independent parts go in ONE `tasks` call"),
+            "{}",
+            pair.description
+        );
+        assert!(pair.description.contains("up to 4 at once"));
+        assert!(pair.description.contains("self-contained brief"));
+        assert!(pair
+            .description
+            .contains("only for work that is sequential"));
+        assert!(pair.description.len() < 900, "keep it short");
+        assert!(DelegateTool::default()
+            .spec()
+            .description
+            .contains("run them in parallel"));
+        let wide = pair_tool().with_max_parallel(6).spec();
+        assert!(wide.description.contains("up to 6 at once"));
+        assert!(wide.parameters["properties"]["tasks"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("6 at a time"));
         let agent_help = |spec: &ToolSpec| {
             spec.parameters["properties"]["agent"]["description"]
                 .as_str()
