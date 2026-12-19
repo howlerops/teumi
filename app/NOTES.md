@@ -2,7 +2,7 @@
 
 ## Result
 
-- Build: `nsh package --target web -o dist` succeeds and writes `dist/Modron/`
+- Build: `nsh package --target web -o dist` succeeds and writes `dist/Teumi/`
   (the app name, not `dist/`). 98 files, 12,529,967 bytes in total.
   - `nsh.c30214878b.wasm` 5,556,766 bytes; `.gz` 2,054,116; `.br` 1,512,669.
   - `nsh-syntaxes.ea0da56d04.bin` 921,717 bytes (loaded on first code block).
@@ -144,7 +144,7 @@ Literal copy still in app/src, not from the core or teumi-view:
   both kinds; the view and the router call the same function, so the list and
   the keys cannot drift.
 - Unix socket: the default socket is probed with `UnixStream::connect`, and
-  only when `MODRON_URL` is unset (an explicit URL keeps its own probe).
+  only when `TEUMI_URL` is unset (an explicit URL keeps its own probe).
 - Startup config is sent as `SetConfig` frames after attach, in the flag
   order (approval, sandbox, effort, goal, persona, tool lists). With no
   session yet, the app creates one first; that is a change from `--new`'s
@@ -244,7 +244,7 @@ the screen only when the host's actions are pumped (`Harness::action`), since
   follows the denial), T3 (one Ctrl+C interrupts, app stays, second quits),
   T4 (Ctrl+J draft, stored by the serve as one two-line task), T4b (trailing
   backslash, same check). T4 and T4b read the serve's session store
-  (`<home>/.modron/sessions/*.jsonl`): the local client's `attach` did not
+  (`<home>/.teumi/sessions/*.jsonl`): the local client's `attach` did not
   return the TUI's session.
 
 ## Open

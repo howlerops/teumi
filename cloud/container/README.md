@@ -1,9 +1,9 @@
-# modron cloud container
+# teumi cloud container
 
-Runs `modron serve` in a Cloudflare Container for one cloud run (PLAN 10.10).
+Runs `teumi serve` in a Cloudflare Container for one cloud run (PLAN 10.10).
 The owner starts a run from the portal: the bridge (`cloud/bridge`) calls this
 Worker's `POST /wake` with the run's environment, and the container clones the
-repo, starts `modron serve --remote-control --run-id <id>`, and registers its
+repo, starts `teumi serve --remote-control --run-id <id>`, and registers its
 session with the bridge. The container sleeps after 10 minutes without
 requests. `POST /stop` destroys it. `POST /status` (`{ run_id }`, same bearer)
 answers `{ running }`: the bridge polls it on each run list, so a container the
@@ -21,7 +21,7 @@ Those values arrive per run, in the wake body from the bridge:
 
 | Field (wake body) | Container variable | Use |
 |---|---|---|
-| `run_id` | `MODRON_RUN_ID` | The run; also `--run-id` on `modron serve`. |
+| `run_id` | `MODRON_RUN_ID` | The run; also `--run-id` on `teumi serve`. |
 | `bridge_url` | `MODRON_BRIDGE_URL` | The bridge's `wss://` origin for the tunnel. |
 | `host_token` | `MODRON_HOST_TOKEN` | Portal registration (equals the bridge's `HOST_TOKEN`). |
 | `repo` | `MODRON_REPO` | `owner/name` to clone. |
@@ -49,30 +49,30 @@ those repository secrets can be deleted.
 
 Provider keys are not container secrets. The owner stores them in the bridge
 vault (`cloud/bridge/README.md`, "Provider keys (vault)"); the entrypoint sets
-`MODRON_PORTAL_CREDENTIALS=1`, so `modron serve` fetches them from the bridge
+`MODRON_PORTAL_CREDENTIALS=1`, so `teumi serve` fetches them from the bridge
 at start and after each reconnect.
 
 ## Entrypoint
 
 `entrypoint.sh` clones with the git token through `GIT_CONFIG_*` inside a
 subshell: the header is set for that one `git` and is never on a command line,
-never in `.git/config`, and never in `modron serve`'s environment. It checks out
+never in `.git/config`, and never in `teumi serve`'s environment. It checks out
 `MODRON_BRANCH` when given and imports `MODRON_HANDOFF_REF` when given. Then it
 execs:
 
-    modron serve --listen 127.0.0.1:7699 --bridge <bridge_url> \
+    teumi serve --listen 127.0.0.1:7699 --bridge <bridge_url> \
       --remote-control <bridge_url> --run-id <run_id> \
       --portal-credentials --handoff-on-exit
 
 `MODRON_GIT_TOKEN` stays in serve's environment for one use: the handoff push
-on exit. `modron serve` passes it to that push only, as a `GIT_CONFIG_*` header
+on exit. `teumi serve` passes it to that push only, as a `GIT_CONFIG_*` header
 (`crates/teumi-cli/src/handoff.rs`). Every tool, hook, MCP and LSP child
 process has it removed from its environment (`crates/teumi-core/src/hooks.rs`,
 `scrub_tokio_command`), so the agent cannot read it.
 
 ## Handoff on exit
 
-`modron serve --handoff-on-exit` exports the run's session when it receives
+`teumi serve --handoff-on-exit` exports the run's session when it receives
 SIGTERM or ctrl+c, and pushes it to `origin` with the git token (see above).
 This depends on the platform delivering SIGTERM and waiting for the process
 before it sleeps the container. That is unverified on a live container. The
@@ -123,5 +123,5 @@ with the Worker.
 - **Image build context.** The image is built from `cloud/container/` and
   copies a prebuilt binary; build it on Ubuntu 24.04 (same glibc as the base
   image). The image build was verified locally; the Cloudflare deploy was not.
-- **Workspace coupling.** The image builds `teumi-cli` and runs `modron serve`.
-  It does not build the terminal app (`modron-app-tui`), which it does not need.
+- **Workspace coupling.** The image builds `teumi-cli` and runs `teumi serve`.
+  It does not build the terminal app (`teumi-app-tui`), which it does not need.

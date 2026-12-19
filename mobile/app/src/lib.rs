@@ -1,6 +1,6 @@
-//! The app's Rust code: what `App.tsx` imports from `modron-remote/native`.
+//! The app's Rust code: what `App.tsx` imports from `teumi-remote/native`.
 //! TypeScript declarations are generated from these types into
-//! `.nsh/types/modron-remote/native.d.ts`.
+//! `.nsh/types/teumi-remote/native.d.ts`.
 //!
 //! This module is the bridge to `teumi-mobile-core` (the shared remote
 //! client core): one `RemoteClient`, the folded `ViewModelSnapshot`
@@ -22,7 +22,7 @@ use nsh_core::prelude::*;
 use std::sync::Mutex;
 
 /// The crate's UI set (`nsh.json` `"rust"`).
-#[native_module("modron-remote/native")]
+#[native_module("teumi-remote/native")]
 fn native(registry: &mut Registry) {
     registry.module::<Remote>();
 }

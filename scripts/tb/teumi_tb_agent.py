@@ -35,7 +35,7 @@ from terminal_bench.terminal.tmux_session import TmuxSession
 DEFAULT_BINARY = (
     "target-linux-musl/x86_64-unknown-linux-musl/release/teumi"
 )
-BINARY_IN_CONTAINER = "/usr/local/bin/modron"
+BINARY_IN_CONTAINER = "/usr/local/bin/teumi"
 POLL_SEC = 5
 MAX_RUN_SEC = 120 * 60  # marathons: 36-54-turn runs need >30 min; tb enforces its own task timeout upstream
 
@@ -105,16 +105,16 @@ class TeumiTbAgent(BaseAgent):
         # 1b. Claude escalation support: ship teumi's auth store so a
         #     follow-up run with --provider anthropic can authenticate
         #     (tokens imported from the host Claude Code sign-in).
-        auth_file = Path.home() / ".modron" / "auth" / "anthropic.json"
+        auth_file = Path.home() / ".teumi" / "auth" / "anthropic.json"
         if auth_file.is_file():
             try:
                 session.copy_to_container(
                     [auth_file],
-                    container_dir=f"{home}/.modron/auth",
+                    container_dir=f"{home}/.teumi/auth",
                     container_filename="anthropic.json",
                 )
                 session.send_keys(
-                    f"chmod 600 {home}/.modron/auth/anthropic.json\n",
+                    f"chmod 600 {home}/.teumi/auth/anthropic.json\n",
                     block=False,
                 )
             except Exception:
@@ -124,7 +124,7 @@ class TeumiTbAgent(BaseAgent):
         tmp = Path(tempfile.mkstemp(suffix=".txt")[1])
         tmp.write_text(instruction)
         session.copy_to_container(
-            [tmp], container_dir="/tmp", container_filename="modron-instruction.txt"
+            [tmp], container_dir="/tmp", container_filename="teumi-instruction.txt"
         )
 
         # 3. One-shot headless run, detached with an exit marker; fresh
@@ -133,7 +133,7 @@ class TeumiTbAgent(BaseAgent):
         #    ONE literal send ending in a newline: non-blocking sends go
         #    through verbatim (the blocking path strips and injects its
         #    own Enter machinery — two separate sends raced and merged).
-        home = "/tmp/modron-home"
+        home = "/tmp/teumi-home"
         cmd = (
             f"chmod +x {BINARY_IN_CONTAINER}; "
             # NO HOME override: task images legitimately ship dotfiles in
@@ -142,17 +142,17 @@ class TeumiTbAgent(BaseAgent):
             # Sessions still go to an explicit dir.
             f"export TEUMI_SESSIONS_DIR={home}/sessions "
             f"ZAI_API_KEY='{api_key}' ZAI_BASE_URL='{base_url}'; "
-            f"mkdir -p {home}/sessions; rm -f /tmp/modron-exit; "
+            f"mkdir -p {home}/sessions; rm -f /tmp/teumi-exit; "
             f"{BINARY_IN_CONTAINER} --provider {self._provider} "
             f"--model {self._model_name} --yolo "
             f"--sessions-dir {home}/sessions --max-turns 150 "
-            f'"$(cat /tmp/modron-instruction.txt)" > /tmp/modron-run.log 2>&1; '
-            "cp -f /tmp/modron-run.log /logs/modron-run.log 2>/dev/null; "
-            "cp -f $(ls -t /tmp/modron-home/sessions/*.jsonl 2>/dev/null "
-            "| head -1) /logs/modron-session.jsonl 2>/dev/null; "
+            f'"$(cat /tmp/teumi-instruction.txt)" > /tmp/teumi-run.log 2>&1; '
+            "cp -f /tmp/teumi-run.log /logs/teumi-run.log 2>/dev/null; "
+            "cp -f $(ls -t /tmp/teumi-home/sessions/*.jsonl 2>/dev/null "
+            "| head -1) /logs/teumi-session.jsonl 2>/dev/null; "
             # Marker LAST: the poller breaks on it — copying before the
             # marker prevents the usage parse racing an empty /logs.
-            "echo $? > /tmp/modron-exit\n"
+            "echo $? > /tmp/teumi-exit\n"
         )
         session.send_keys(cmd, block=False, min_timeout_sec=1.0)
 
@@ -161,7 +161,7 @@ class TeumiTbAgent(BaseAgent):
         deadline = time.monotonic() + MAX_RUN_SEC
         while time.monotonic() < deadline:
             result = session.container.exec_run(
-                ["cat", "/tmp/modron-exit"], user="root"
+                ["cat", "/tmp/teumi-exit"], user="root"
             )
             if result.exit_code == 0 and (result.output or b"").strip():
                 break
@@ -175,12 +175,12 @@ class TeumiTbAgent(BaseAgent):
         if logging_dir is None:
             # tb's custom-agent path passes None: fall back to a host-side
             # scrape dir so failures stay dissectable.
-            logging_dir = Path("/tmp/modron-trial-logs") / time.strftime("%H%M%S")
+            logging_dir = Path("/tmp/teumi-trial-logs") / time.strftime("%H%M%S")
         try:
             if logging_dir is not None:
                 _copy_back(session, logging_dir, [
-                    "/tmp/modron-run.log",
-                    "/tmp/modron-exit",
+                    "/tmp/teumi-run.log",
+                    "/tmp/teumi-exit",
                 ])
                 newest_out = session.container.exec_run(
                     ["sh", "-c",
@@ -202,7 +202,7 @@ class TeumiTbAgent(BaseAgent):
         # full 211KB jsonl intact on disk); usage lines are ~100 bytes.
         out = session.container.exec_run(
             ["sh", "-c",
-             "grep -h '\"type\":\"usage\"' /logs/modron-session.jsonl "
+             "grep -h '\"type\":\"usage\"' /logs/teumi-session.jsonl "
              f"{home}/sessions/*.jsonl 2>/dev/null"],
             user="root",
         )
@@ -220,15 +220,15 @@ class TeumiTbAgent(BaseAgent):
                 f"{BINARY_IN_CONTAINER} --provider {esc_provider} "
                 f"--model {escalate} --yolo "
                 f"--sessions-dir {home}/sessions --max-turns 150 "
-                f'"$(cat /tmp/modron-instruction.txt)" >> /tmp/modron-run.log 2>&1; '
-                "echo $? > /tmp/modron-exit\n"
+                f'"$(cat /tmp/teumi-instruction.txt)" >> /tmp/teumi-run.log 2>&1; '
+                "echo $? > /tmp/teumi-exit\n"
             )
             try:
                 session.send_keys(second, block=False, min_timeout_sec=1.0)
                 deadline2 = time.monotonic() + MAX_RUN_SEC
                 while time.monotonic() < deadline2:
                     result = session.container.exec_run(
-                        ["cat", "/tmp/modron-exit"], user="root"
+                        ["cat", "/tmp/teumi-exit"], user="root"
                     )
                     if result.exit_code == 0 and (result.output or b"").strip():
                         break

@@ -68,7 +68,7 @@ history. Keeping it does no harm, for the ordering reasons above.
   `submit(None, ...)` and asks the server to start a NEW session. The tunnel is
   scoped to its one session (rc.rs `ConnCtx::scoped`), so that submit is
   expected to be refused. This is inferred from rc.rs, not run end to end: the
-  local test has no real `modron serve` agent.
+  local test has no real `teumi serve` agent.
 - Resolved by the server snapshot after hello (see "Late viewers" above): a
   viewer no longer depends on the replay for history, so a frame above 96 KB,
   which the replay never stores, still reaches it live.

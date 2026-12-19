@@ -33,7 +33,7 @@ unaffected.
 
 ## Scaffold layout
 
-`nsh init app --template mixed --name "Modron Remote"` produced:
+`nsh init app --template mixed --name "Teumi Remote"` produced:
 
 ```
 mobile/app/
@@ -41,7 +41,7 @@ mobile/app/
   App.test.tsx       # headless tests (nsh/test)
   nsh.json           # app metadata; "rust": "." links the crate
   Cargo.toml         # its own workspace root (empty [workspace] table)
-  src/lib.rs         # #[native_module("modron-remote/native")] -> Remote module
+  src/lib.rs         # #[native_module("teumi-remote/native")] -> Remote module
   .nsh/              # generated: tsconfig, .d.ts for the crate's exports, runners (gitignored)
   target/            # cargo (gitignored)
 ```
@@ -57,7 +57,7 @@ mobile/app/
 - The `#[module]` macro rewrites exported fn bodies (it mangles `?` and
   Result plumbing): keep exported fns as one-line calls into plain helper
   functions outside the `#[module] impl` block. Generated TS declarations
-  land in `.nsh/types/modron-remote/native.d.ts` with camelCase names
+  land in `.nsh/types/teumi-remote/native.d.ts` with camelCase names
   (`snapshotJson()`), doc comments included; errors become thrown/rejected
   promises.
 
@@ -98,7 +98,7 @@ Evidence (all captured on this machine, 2026-11-09):
 
 ## Bundle size (the M5a gate)
 
-- `nsh package . --target macos` -> `Modron Remote.app`, ad hoc signed:
+- `nsh package . --target macos` -> `Teumi Remote.app`, ad hoc signed:
   55 MB total. That is the full release runner (AppKit host + QuickJS +
   our Rust core statically linked); the app-specific payload inside is
   the ~10 KB bytecode bundle. nsh's packaging model ships the runtime
@@ -136,7 +136,7 @@ Evidence (all captured on this machine, 2026-11-09):
      `nsh-platform-macos-0.4.0/` package (cargo does not re-verify
      extracted packages, so the link persists across builds). Verified end
      to end: `nsh package . --target ios-simulator` -> runner built in
-     1m1s -> `Modron Remote.app` (54MB) packaged -> installed and launched
+     1m1s -> `Teumi Remote.app` (54MB) packaged -> installed and launched
      on the iPhone 17 Pro simulator (iOS 26.5), process stayed alive
      (pid confirmed via launchctl).
 2. The `#[module]` macro rewrites exported fn bodies - `?` and

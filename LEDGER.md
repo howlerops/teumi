@@ -1,4 +1,10 @@
-# Modron Work Ledger
+# Teumi Work Ledger
+
+> **Rename note (2026-12):** Modron is now Teumi. Entries below keep "modron"
+> (crates `modron-*`, binary `modron`, `MODRON_*`, `~/.modron`) where they
+> describe history; the code, docs and installers say Teumi, and the old names
+> still work as aliases (README, "Renamed from Modron"; PROTOCOL_V2.md
+> section 12).
 
 > **Rename note (2026-10-31):** this project was called "Kestrel" through
 > Phases 0–2a; entries below keep that name as history. The product, crates

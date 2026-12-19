@@ -138,7 +138,7 @@ status line, strips and composer row). Words, roles, placeholders, keys and
 order are the shared ones. Layout, phone first:
 
 - Bar, 52 pt, border under it, inside the top safe area. Left: `sessions`
-  (compact ghost). Middle: `modron` over a status row (dot and connection
+  (compact ghost). Middle: `teumi` over a status row (dot and connection
   word). Right: `settings` and `help` (compact ghosts). The middle block is one
   44 pt press target: a tap opens a details row under the bar with the
   connection address and `session <id>`.

@@ -1,5 +1,10 @@
 # Handoff between hosts
 
+> The ref and workspace names below keep the pre-rename `modron` spelling on
+> purpose: the importing host (possibly an older release) parses them. Import
+> accepts `teumi/handoff/<id>` and `teumi-<id>` as well. See PROTOCOL_V2.md,
+> section 12.
+
 A handoff moves one session from one host to another: its working tree,
 its session log and the right to run it. One host owns a session at a time.
 
@@ -55,15 +60,15 @@ other files are copied over the checkout, and tracked files the handoff no
 longer has are removed. The checkout's own HEAD and branch are not changed.
 Import needs a git checkout in the working directory.
 
-Furrow is found on PATH, or via `MODRON_FURROW_BIN`. A missing binary, an
+Furrow is found on PATH, or via `TEUMI_FURROW_BIN`. A missing binary, an
 unset `furrow_store` or `FURROW_RECOVERY_KEY`, or a non-zero furrow exit is an
 error that names the step; furrow's stderr is passed through with the secret
 values removed.
 
 ## Exit hand-off (serve)
 
-`modron serve --remote-control <bridge> --handoff-on-exit` (or
-`MODRON_HANDOFF_ON_EXIT=1`) exports the session that remote control serves when
+`teumi serve --remote-control <bridge> --handoff-on-exit` (or
+`TEUMI_HANDOFF_ON_EXIT=1`) exports the session that remote control serves when
 serve stops on ctrl+c or SIGTERM. Serve first interrupts that session's run,
 then runs the configured export on its own thread and waits at most 30 seconds.
 A failure or a timeout is printed and serve exits anyway. The git export pushes
@@ -71,8 +76,8 @@ to `origin`, so the exiting host needs push access to it.
 
 ## Commands
 
-    modron handoff export [--session ID] [--remote origin] [--no-push]
-    modron handoff import <ref-or-session-id> [--remote origin] [--force]
+    teumi handoff export [--session ID] [--remote origin] [--no-push]
+    teumi handoff import <ref-or-session-id> [--remote origin] [--force]
 
 Export pushes both refs (forced, so each handoff replaces the previous one)
 and only then appends `HandedOff` to the local log. Without a remote it
@@ -81,7 +86,7 @@ fails unless `--no-push` is given.
 Import fetches from `--remote` when that remote exists, checks the tree out
 into the working directory with `read-tree` and `checkout-index` (the branch
 is not switched), removes files the handoff deleted, and restores the log.
-It prints `modron --resume=<id>` when the session is runnable here.
+It prints `teumi --resume=<id>` when the session is runnable here.
 
 ## Ownership
 
@@ -108,7 +113,7 @@ It prints `modron --resume=<id>` when the session is runnable here.
 ## Limits
 
 - Live handoff during a run is not supported: export a session that is idle.
-  Export does not detect a running `modron serve`; the engine refusal is the
+  Export does not detect a running `teumi serve`; the engine refusal is the
   guard, because a running host reads the HandedOff line before its next run.
 - Diverged trees are not merged. Two hosts editing the same session in
   parallel are out of scope.

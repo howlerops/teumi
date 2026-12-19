@@ -79,7 +79,7 @@ D2. **Subagents inherit, never widen.** A child engine copies the parent's
 D3. **TCP is never implicitly trusted for browsers.** The WebSocket upgrade
     rejects any request that carries an `Origin` header unless it is in an
     explicit allowlist (empty by default). A new `--require-token` flag on
-    `modron serve` forces `trusted = false` even on loopback. The Unix
+    `teumi serve` forces `trusted = false` even on loopback. The Unix
     socket stays trusted. Docs for tailscale-serve and cloudflared use
     `--require-token`.
 
@@ -113,8 +113,8 @@ D9. **Children never inherit model-provider secrets.** Every spawned tool
     process (bash, verify, diagnostics, interact, hooks, lsp) has these env
     vars removed, via `teumi_core::hooks::is_secret_env`: names ending in
     `_API_KEY`, names starting with `ANTHROPIC_`, `OPENAI_`, `ZAI_`, and
-    Modron's own `GITHUB_MODELS_TOKEN`, `MODRON_GITHUB_TOKEN`,
-    `MODRON_DEVICE_TOKEN`, `MODRON_PUBLISH_TOKEN`. Generic `_TOKEN`,
+    Teumi's own `GITHUB_MODELS_TOKEN`, `TEUMI_GITHUB_TOKEN`,
+    `TEUMI_DEVICE_TOKEN`, `TEUMI_PUBLISH_TOKEN`. Generic `_TOKEN`,
     `_SECRET`, `_PASSWORD` names are deliberately KEPT (leader decision at
     D3 review): the agent's shell needs `GITHUB_TOKEN` and similar to run
     gh, git push, cargo publish and tests. MCP servers are exempt (they
@@ -126,7 +126,7 @@ D9. **Children never inherit model-provider secrets.** Every spawned tool
 ## 3. Worker prompt template
 
 ```
-You are a worker on the Modron repo (Rust workspace). Do exactly one packet.
+You are a worker on the Teumi repo (Rust workspace). Do exactly one packet.
 
 1. Read /AGENTS.md (engineering gates + parity contract).
 2. Read packet <ID> in docs/SECURITY_PLAN.md, plus section 2 (decisions).
@@ -306,12 +306,12 @@ Serial: B1 -> B2 -> B3 -> B4 -> B5 -> B6 -> B7. B8 (docs) after B1.
   connection is dropped after the timeout (use tokio time pause).
 
 **B5 | H | medium - Automations: registry out of the repo, sane intervals**
-- Problem: registry is `<working_dir>/.modron/automations.json`, so a
+- Problem: registry is `<working_dir>/.teumi/automations.json`, so a
   cloned repo can ship prompts that auto-fire; `interval_minutes: 0` is
   accepted; no overlap bound.
 - Files: `crates/teumi-server/src/automations.rs` (+ tests).
 - Change: registry path moves to the user data dir keyed by a hash of the
-  canonical working dir (`~/.modron/automations/<sha256-prefix>.json`); do
+  canonical working dir (`~/.teumi/automations/<sha256-prefix>.json`); do
   NOT read the in-repo file. Reject interval < 5 minutes. Skip a fire while
   the previous run of the same automation is active.
 - Acceptance: tests - in-repo file is ignored; interval 0 rejected; overlap
@@ -346,7 +346,7 @@ Serial: B1 -> B2 -> B3 -> B4 -> B5 -> B6 -> B7. B8 (docs) after B1.
 - Depends on B1.
 - Files: `docs/remote-control.md`.
 - Change: tailscale-serve and cloudflared recipes use
-  `modron serve --listen 127.0.0.1:7699 --require-token` plus `modron pair`;
+  `teumi serve --listen 127.0.0.1:7699 --require-token` plus `teumi pair`;
   delete the claim that the token gate applies to a plain loopback bind
   behind a proxy; add a short "why" paragraph (a proxy makes every peer
   look like loopback). State that the share key grants submit/approve on
@@ -432,7 +432,7 @@ Serial: C1 -> C2 -> C3 -> C4 -> C5 -> C6.
   `.workspace = true`), `crates/modron-tui/src/remote.rs`,
   `crates/modron-desktop/src/wire.rs`, `mobile/app/App.tsx` (token field
   on the connect form), `Cargo.lock`.
-- Change: token source = `MODRON_DEVICE_TOKEN` env or
+- Change: token source = `TEUMI_DEVICE_TOKEN` env or
   `?token=` stripped from the URL before logging (TUI/desktop); a field on
   the mobile connect form. Mobile refuses `ws://` to non-loopback hosts
   unless an explicit "allow insecure" toggle is on.
@@ -642,7 +642,7 @@ Serial: F1 -> F2 -> F3 -> F4 -> F5.
 **F5 | H | low - Publish client sends the bridge PUBLISH_TOKEN**
 - Depends on B6. Files: the publish call site in `teumi-cli` /
   `teumi-server` (worker locates via `"/pages/"`). Token from
-  `MODRON_PUBLISH_TOKEN`.
+  `TEUMI_PUBLISH_TOKEN`.
 
 ### Lane G - infra (no Rust; fully parallel with everything)
 
@@ -667,7 +667,7 @@ G1..G5 touch disjoint files and may run concurrently.
 **G3 | H | medium - install.sh verifies checksums**
 - Change: download `<archive>.sha256` and verify with `shasum -a 256 -c` /
   `sha256sum -c`; a mismatch is fatal (no source fallback). Source fallback
-  only on 404, prints why, checks out the release tag when `MODRON_VERSION`
+  only on 404, prints why, checks out the release tag when `TEUMI_VERSION`
   is set, and builds with `cargo build --release --locked -p teumi-cli`.
   Do not hide curl/tar stderr.
 - Acceptance: `bash -n`; manual test notes in the report.
@@ -834,4 +834,4 @@ Needs a macOS / mobile / CI pass (nothing here could build them):
 `mobile/app/App.tsx` and `mobile/app/src/lib.rs`, the wasm build of
 `mobile/rust-core`, the Seatbelt profile, `cargo deny check`, the GitHub
 workflows, the container image, and a deployed bridge (the two-key change
-requires deploying the bridge and upgrading modron together).
+requires deploying the bridge and upgrading teumi together).

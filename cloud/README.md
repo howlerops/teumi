@@ -1,8 +1,8 @@
-# modron in the cloud
+# teumi in the cloud
 
 Phase 1 of the cloud story is the **remote-control bridge**: a tiny
 Cloudflare Worker (one Durable Object per share key) that relays the
-modron protocol between `modron serve` (any machine) and any browser.
+teumi protocol between `teumi serve` (any machine) and any browser.
 
 ## Deploy the bridge (one command)
 
@@ -14,7 +14,7 @@ npx wrangler deploy   # prints https://modron-bridge.<you>.workers.dev
 
 ## Open a session from anywhere
 
-On the machine running `modron serve` (TUI or `modron chat`):
+On the machine running `teumi serve` (TUI or `teumi chat`):
 
 ```
 /remote-control wss://modron-bridge.<you>.workers.dev
@@ -49,14 +49,14 @@ npx wrangler secret put HOST_TOKEN    # hosts register sessions and dial /agent
 
 Setting `OWNER_TOKEN` turns off bare share-key viewer sockets (they need an
 invite or a sign-in), so check existing share links before you set it. Setting
-`HOST_TOKEN` needs an upgraded `modron serve` that sends the bearer. The routes,
+`HOST_TOKEN` needs an upgraded `teumi serve` that sends the bearer. The routes,
 the host registration contract and the compatibility rules are in
 cloud/bridge/README.md ("Portal"). Nothing here deploys anything: `npx wrangler
 deploy` from your own login is still the only way to publish it.
 
 ## Roadmap
 
-- Phase 2: a Cloudflare Sandbox/Containers runtime so `modron serve`
+- Phase 2: a Cloudflare Sandbox/Containers runtime so `teumi serve`
   itself runs in the cloud against a cloned repo (the sprite-machine
   Workspace DO pattern) - same relay in front.
 - Phase 3: the web viewer moves to the nsh web target sharing
@@ -65,7 +65,7 @@ deploy` from your own login is still the only way to publish it.
 
 ## Cloud containers (phase 2, scaffold)
 
-`cloud/container/` holds the image and the Worker that wakes one `modron serve`
+`cloud/container/` holds the image and the Worker that wakes one `teumi serve`
 per cloud run. It is deployed by hand-triggered GitHub Actions only: see
 `cloud/container/README.md` for the repository secrets, the trigger and the
 known gaps (the serve tunnel is not started by the container yet).

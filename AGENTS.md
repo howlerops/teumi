@@ -1,7 +1,7 @@
-# AGENTS.md — operating rules for coding agents working on Modron
+# AGENTS.md — operating rules for coding agents working on Teumi
 
-Modron is a terminal-first Rust coding agent (8+ crate workspace, single
-`modron` binary). Architecture and phase history live in PLAN.md and
+Teumi is a terminal-first Rust coding agent (8+ crate workspace, single
+`teumi` binary). Architecture and phase history live in PLAN.md and
 LEDGER.md; frozen cross-crate contracts live in crates/teumi-core/src/lib.rs.
 
 ## Engineering gates (every increment, no exceptions)
@@ -17,13 +17,21 @@ LEDGER.md; frozen cross-crate contracts live in crates/teumi-core/src/lib.rs.
    (`teumi-core = { path = "../teumi-core", version = "0.1.0" }`) —
    cargo-deny's wildcard ban rejects version-less path deps.
 7. Docs and commit messages in plain ASCII.
+8. Names (Modron was renamed Teumi, 2026-12). Read environment variables
+   through `teumi_types::brand` (`env_var`, `env_var_os`, `env_with`), always
+   with the `TEUMI_*` name: the helper falls back to `MODRON_*`. Resolve the
+   per-user directories through `brand::data_dir`, `config_dir` and `xdg_dir`
+   (they migrate the old directory on first use) and project files through
+   `brand::project_dirs` (`.teumi/` first, then `.modron/`). Do not retype
+   either spelling. Wire identifiers the other side parses keep their old
+   value (docs/PROTOCOL_V2.md section 12); do not rename one without reading it.
 
 ## UI/UX parity contract (terminal target <-> web target)
 
 Status 2026-11-16 (Program U, PLAN.md section 10): the old terminal UI
 (crates/modron-tui) is deleted. There is ONE interactive client, the NSH app
-under `app/`, with two targets: a terminal binary (`modron-app-tui`, started
-by `modron tui`, by bare `modron` on a terminal, or by `modron app`) and a web
+under `app/`, with two targets: a terminal binary (`teumi-app-tui`, started
+by `teumi tui`, by bare `teumi` on a terminal, or by `teumi app`) and a web
 bundle (`app/src/web.rs`). Shared logic lives in crates/teumi-view (grouped
 tool activity, transcript replay, microcopy), crates/teumi-protocol (wire
 vocabulary) and mobile/rust-core (client core: state, connection, attach).
@@ -63,7 +71,7 @@ rule, not by memory.
 
 ### Normative divergence table (terminal target vs web target)
 
-| Concern | Terminal target (`modron-app-tui`) | Web target (`app/src/web.rs`) |
+| Concern | Terminal target (`teumi-app-tui`) | Web target (`app/src/web.rs`) |
 |---|---|---|
 | Input | Terminal keys (Esc, Ctrl+T, Shift+Tab, Ctrl+J newline, Ctrl+V image paste, `!` and `!!` shell passthrough) | Mouse and native shortcuts; a stop control instead of Esc; an attach control for images |
 | Scrollback and selection | Alt screen; PgUp/PgDn/Home/End scroll; terminal selection; wraps at terminal width | Wheel and native scrolling; reflows with the window (content model stays width-independent) |

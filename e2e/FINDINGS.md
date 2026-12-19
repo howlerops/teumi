@@ -1,6 +1,6 @@
 # End-to-end findings
 
-`node e2e/run.mjs` drives a real `modron serve` (mock provider) through the
+`node e2e/run.mjs` drives a real `teumi serve` (mock provider) through the
 real bridge Worker (local wrangler dev) to the real web app in headless
 Chromium, plus the terminal app under a pty (T1). How to run: README.md.
 Status is as of 2026-11-15 (packet E2E-DIAG). Finding ids are unique; a
@@ -144,7 +144,7 @@ approval, a run, and two queued messages. It passes.
 
 ### F14. Terminal app stays on "connecting" under a pty (T1). CLOSED: the test read raw bytes, not the screen
 - Reported: 1 in 3 runs reached "connected"; the stall retry did not help.
-- Not an app defect. Driver trace (MODRON_APP_TRACE, app/src/session.rs
+- Not an app defect. Driver trace (TEUMI_APP_TRACE, app/src/session.rs
   `trace`): every run goes Connecting -> Connected about 20 ms after start, and
   the snapshot reaches the host (`pump snapshot label="connected ..."`).
 - Root cause (e2e/tui_pty.py): "connected" was searched in the raw byte stream.
@@ -157,7 +157,7 @@ approval, a run, and two queued messages. It passes.
   E2E_PYTE_DIR). A missing pyte fails the step with a clear message.
 - The stall retry (app/src/session.rs CONNECT_STALL) is kept. It never fired
   in these runs.
-- Hook kept: `MODRON_APP_TRACE=<path>` writes the plan, the driver start, each
+- Hook kept: `TEUMI_APP_TRACE=<path>` writes the plan, the driver start, each
   connection-state change, each snapshot pumped, and reconnects.
 - Not done: a headless app test for the screen state. The regression guard is
   the T1 screen check.
@@ -184,7 +184,7 @@ has six levels (mobile/rust-core/src/view.rs: low, medium, high, xhigh, max).
 ### H1. Harness left processes behind. FIXED in this packet
 - Each child is in its own process group (lib.mjs `spawnLogged`).
 - Playwright's Chromium is not tracked, so it survived a signal. Now every
-  Chromium carries `--modron-e2e-run-<pid>` (lib.mjs `RUN_TAG`) and is killed
+  Chromium carries `--teumi-e2e-run-<pid>` (lib.mjs `RUN_TAG`) and is killed
   by that tag (`killTagged`).
 - `killEverything` runs from the exit handler, from SIGINT, SIGTERM and SIGHUP,
   from uncaught errors and rejections, and in a `finally` around the wrap-up
@@ -226,7 +226,7 @@ and 3 passed L1-L6 (6/6 each); run 1 failed L1 on a harness call-signature bug,
 since fixed, and passed L2-L6. Cleanup each run: invites revoked, host
 registrations removed, 0 chromium and 0 tracked processes left.
 
-F-LIVE-1 (test-environment limit). `modron serve` cannot dial a deployed bridge
+F-LIVE-1 (test-environment limit). `teumi serve` cannot dial a deployed bridge
 from a container whose HTTPS is re-signed by an egress proxy: tokio-tungstenite
 and reqwest use webpki roots only, and HTTPS_PROXY is not read. The serve log
 shows `WARN teumi_server::rc: remote-control tunnel ended ... error=connecting
