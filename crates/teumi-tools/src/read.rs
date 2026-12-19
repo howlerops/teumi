@@ -42,7 +42,8 @@ impl Tool for ReadTool {
             name: "read".into(),
             description: "Read a UTF-8 text file as cat -n style numbered lines. Args: path; \
                           optional 1-based offset and limit (default 2000, max 2000). Output \
-                          capped at 48KB."
+                          capped at 48KB; prefer narrow ranges. Several reads in one turn run in \
+                          parallel: read every file you need together."
                 .into(),
             parameters: json!({
                 "type": "object",

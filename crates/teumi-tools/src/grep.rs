@@ -30,7 +30,7 @@ impl Tool for GrepTool {
             name: "grep".into(),
             description: "Case-insensitive regex search over text files under path (default \
                           `.`). Respects .gitignore, skips binary files. Output \
-                          `path:lineno: line`, capped at 50 matches."
+                          `path:lineno: line`, capped at 50 matches; prefer targeted patterns."
                 .into(),
             parameters: json!({
                 "type": "object",

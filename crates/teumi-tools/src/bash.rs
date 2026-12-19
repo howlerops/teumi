@@ -43,7 +43,10 @@ impl Tool for BashTool {
                           (git, cargo, test runners, installers, docker, make) is trimmed to what matters, with \
                           a pointer to the full text; raw: true skips the trimming. Optional \
                           timeout_ms (default 30000, max 120000); timeouts kill the process. \
-                          Long-running services \
+                          Not for file IO: read/edit/write/replace \
+                          do that with diffs (cat, sed -i and heredocs are redirected). After a failing \
+                          test list, read every implicated file in one turn and fix them all before \
+                          re-running the tests. Long-running services \
                           (servers, daemons) MUST be started fully detached so they survive the \
                           call: `setsid nohup CMD >log 2>&1 </dev/null &` — attached children are \
                           killed with the process group when the call times out."

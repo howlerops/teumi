@@ -36,7 +36,8 @@ impl Tool for PlanTool {
                           `set` first for any multi-step goal (one call replaces the whole \
                           plan), then `update` as work completes. Statuses: pending / active \
                           / done / blocked. The plan is re-shown to you every turn and is \
-                          rendered to the user; done criteria must be objectively checkable."
+                          rendered to the user; done criteria must be objectively checkable. Keep it \
+                          truthful."
                 .to_string(),
             parameters: serde_json::json!({
                 "type": "object",
