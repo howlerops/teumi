@@ -413,6 +413,12 @@ pub struct ToolsConfig {
     /// installers) before it reaches the model (default on). Set `false` to
     /// send command output as printed. `MODRON_COMPRESS_OUTPUT` overrides it.
     pub compress_output: Option<bool>,
+    /// Check a model-issued `bash` command before running it: a shell syntax
+    /// error, a first word that is not a builtin, a function defined in the
+    /// command or a program on PATH, a `cd` into a missing directory, or a
+    /// redirect into a missing directory is refused with a one-line reason.
+    /// Default `false`.
+    pub preflight: Option<bool>,
 }
 
 /// `[review]` section: the end-of-run review. `review_model` (top level) and
@@ -1162,6 +1168,23 @@ mod review_config_tests {
         assert!(parse_config("default_model = 'm'\n")
             .unwrap()
             .review
+            .is_none());
+    }
+}
+
+#[cfg(test)]
+mod preflight_config_tests {
+    use super::*;
+
+    #[test]
+    fn tools_preflight_parses_and_defaults_unset() {
+        let cfg = parse_config("[tools]\npreflight = true\n").unwrap();
+        assert_eq!(cfg.tools.unwrap().preflight, Some(true));
+        assert!(parse_config("[tools]\ncompress_output = false\n")
+            .unwrap()
+            .tools
+            .unwrap()
+            .preflight
             .is_none());
     }
 }

@@ -2631,6 +2631,21 @@ impl Engine {
             }
         }
 
+        // Pre-action shell checks (`[tools] preflight`): a command that
+        // cannot work is refused before any approval prompt, with one line.
+        if !user_typed && call.name == "bash" && self.config.shell_preflight {
+            if let Some(command) = call.arguments.get("command").and_then(|c| c.as_str()) {
+                if let Some(reason) =
+                    crate::bash_preflight::preflight(command, &self.config.working_dir)
+                {
+                    return (
+                        ToolOutcome::err(format!("refused before running (preflight): {reason}")),
+                        false,
+                    );
+                }
+            }
+        }
+
         // A user-typed command is never prompted: it passes only the
         // owner's hard limits (see `user_shell_refusal`).
         let admission = if user_typed {
@@ -6301,6 +6316,36 @@ mod tests {
             let (_, ran) = bash_result(command, true, &all).await;
             assert!(ran, "{command} must run");
         }
+    }
+
+    #[tokio::test]
+    async fn preflight_refuses_a_command_that_cannot_work_and_runs_the_rest() {
+        let on = || EngineConfig {
+            shell_preflight: true,
+            ..approve_all_config()
+        };
+        // A syntax error: refused with one line, the tool never runs.
+        let (out, ran, log) = bash_served("if true; then echo x", on(), &[]).await;
+        assert!(out.is_error && !ran, "{out:?}");
+        assert!(out
+            .content
+            .starts_with("refused before running (preflight): shell syntax error"));
+        assert_eq!(out.content.lines().count(), 1, "{}", out.content);
+        assert!(log.lock().unwrap().is_empty());
+        // A program that is nowhere.
+        let (out, ran, _) = bash_served("zzz-no-such-program-qq --x", on(), &[]).await;
+        assert!(out.is_error && !ran);
+        assert!(out
+            .content
+            .contains("command not found: zzz-no-such-program-qq"));
+        // A usual command runs.
+        let (out, ran, log) = bash_served("echo hi && ls | head -1", on(), &[]).await;
+        assert!(ran && !out.is_error, "{out:?}");
+        assert_eq!(log.lock().unwrap().len(), 1);
+        // Off (the default): even the broken command reaches the tool.
+        let (_, ran, log) = bash_served("zzz-no-such-program-qq", approve_all_config(), &[]).await;
+        assert!(ran);
+        assert_eq!(log.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

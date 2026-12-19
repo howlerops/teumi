@@ -14,6 +14,7 @@ pub mod agents;
 pub mod auth;
 pub mod b64;
 pub mod bash_intercept;
+pub mod bash_preflight;
 pub mod bitmap_compact;
 pub mod budget;
 pub mod builtin_skills;
@@ -961,6 +962,10 @@ pub struct EngineConfig {
     /// heredoc writes) with a pointer to `read`/`edit`/`write`
     /// ([`bash_intercept`]). `[tools] bash_interceptor = false` turns it off.
     pub bash_interceptor: bool,
+    /// `[tools] preflight = true`: static checks before a model-issued bash
+    /// command runs ([`bash_preflight`]); a command that cannot work is
+    /// refused with a one-line reason. Default `false`.
+    pub shell_preflight: bool,
     /// Verify-failure escalation (additive, `None` by default): when the
     /// finish gate exhausts its feedback rounds (`MAX_VERIFY_ROUNDS` in
     /// `engine.rs` — verification still failing), the run gets ONE extra
@@ -1128,6 +1133,7 @@ impl Default for EngineConfig {
             resume_skip_ranges: Vec::new(),
             self_check_on_finish: false,
             bash_interceptor: true,
+            shell_preflight: false,
             escalate_on_check_failure: None,
             reviewer: None,
             review_independent: false,
