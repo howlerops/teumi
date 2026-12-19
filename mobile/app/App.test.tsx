@@ -18,7 +18,7 @@ type TestApp = Awaited<ReturnType<typeof open>>;
 test("demo sessions screen renders", async () => {
   const app = await open("./App.tsx");
   const texts = app.texts();
-  expect(texts).toContain("modron");
+  expect(texts).toContain("teumi");
   expect(texts).toContain("demo on");
   expect(texts).toContain("migrate the router to the new hub");
 });

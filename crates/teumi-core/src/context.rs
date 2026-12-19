@@ -18,7 +18,7 @@ const TOOL_DESC_MAX_CHARS: usize = 120;
 /// The stable, budgeted base prompt. No timestamps or volatile content: this
 /// prefix is cache-friendly (PLAN.md §4.6).
 const PROMPT_PREAMBLE: &str = "\
-You are Modron, a terminal coding agent working in the user's repository.
+You are Teumi, a terminal coding agent working in the user's repository.
 
 Rules:
 - Prefer deterministic tools (read, glob, grep) over guessing; never invent file contents.
@@ -548,7 +548,7 @@ mod tests {
     #[test]
     fn system_prompt_lists_tools_and_includes_memory() {
         let prompt = build_system_prompt(&plausible_tools(), "Always answer in French.");
-        assert!(prompt.contains("Modron"), "identity missing");
+        assert!(prompt.contains("Teumi"), "identity missing");
         assert!(prompt.contains("- grep:"), "tool list missing");
         assert!(
             prompt.contains("Always answer in French."),

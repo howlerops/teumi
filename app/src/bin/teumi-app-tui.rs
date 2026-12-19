@@ -2,7 +2,7 @@
 //! ratatui frames out.
 //!
 //! With no flags it connects to the local server (`MODRON_URL`, else
-//! `ws://127.0.0.1:7699`). When nothing answers there it starts `modron serve`
+//! `ws://127.0.0.1:7699`). When nothing answers there it starts `teumi serve`
 //! as its own child and stops it on exit (`--keep-server` leaves it running).
 //! `--url <ws url>` connects to that server, `--demo` plays the built-in
 //! script. See `teumi_app::startup` for the order and the flags.
@@ -129,7 +129,7 @@ mod terminal {
     }
 
     fn resume_hint(id: Uuid) -> String {
-        format!("session: {id} - resume with modron-app-tui --session {id}")
+        format!("session: {id} - resume with teumi-app-tui --session {id}")
     }
 
     /// One terminal mode change. Setup and restore are both built from these
@@ -264,8 +264,8 @@ mod terminal {
             reason.to_string(),
             String::new(),
             "Ways out:".into(),
-            "  modron-app-tui --demo     run the built-in demo".into(),
-            "  modron serve              start a server yourself, then run modron-app-tui".into(),
+            "  teumi-app-tui --demo     run the built-in demo".into(),
+            "  teumi serve              start a server yourself, then run teumi-app-tui".into(),
             String::new(),
             format!("Server log: {}", log.display()),
             String::new(),
@@ -277,7 +277,7 @@ mod terminal {
         let args = match startup::parse_args(std::env::args().skip(1)) {
             Ok(args) => args,
             Err(message) => {
-                eprintln!("modron-app-tui: {message}\n{}", startup::USAGE);
+                eprintln!("teumi-app-tui: {message}\n{}", startup::USAGE);
                 return ExitCode::from(2);
             }
         };
@@ -348,7 +348,7 @@ mod terminal {
             Ok(None) => ExitCode::SUCCESS,
             Ok(Some(reason)) => fatal(&reason, &log),
             Err(e) => {
-                eprintln!("modron-app-tui: {e}");
+                eprintln!("teumi-app-tui: {e}");
                 ExitCode::FAILURE
             }
         }
@@ -357,7 +357,7 @@ mod terminal {
     /// Shows `reason` on a full screen, waits for a key, and fails.
     fn fatal(reason: &str, log: &Path) -> ExitCode {
         if let Err(e) = message_screen(&fatal_lines(reason, log)) {
-            eprintln!("modron-app-tui: {reason} ({e})");
+            eprintln!("teumi-app-tui: {reason} ({e})");
         }
         ExitCode::FAILURE
     }
@@ -604,7 +604,7 @@ mod terminal {
             let id = Uuid::from_u128(0xabc);
             assert_eq!(
                 resume_hint(id),
-                format!("session: {id} - resume with modron-app-tui --session {id}")
+                format!("session: {id} - resume with teumi-app-tui --session {id}")
             );
         }
     }

@@ -1104,7 +1104,7 @@ mod tests {
         let footer = out
             .content
             .lines()
-            .find(|l| l.starts_with("[modron trimmed 60 of 61 lines of cargo build output"))
+            .find(|l| l.starts_with("[teumi trimmed 60 of 61 lines of cargo build output"))
             .unwrap_or_else(|| panic!("footer missing: {}", out.content));
         let path = footer
             .split("full output: ")
@@ -1127,7 +1127,7 @@ mod tests {
         fake_cargo(dir.path());
         let out = run(json!({"command": "./cargo build", "raw": true}), dir.path()).await;
         assert!(out.content.contains("   Compiling dep-0 v1.0.0"));
-        assert!(!out.content.contains("[modron trimmed"));
+        assert!(!out.content.contains("[teumi trimmed"));
         assert!(out.meta.is_none());
     }
 }

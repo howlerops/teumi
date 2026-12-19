@@ -345,7 +345,7 @@ fn do_take_new_entries_json() -> String {
 // Exported module (thin bodies only)
 // ---------------------------------------------------------------------------
 
-/// The remote-control bridge: connect/attach to a modron server and poll
+/// The remote-control bridge: connect/attach to a teumi server and poll
 /// the folded view state as JSON.
 #[module]
 pub struct Remote;

@@ -1,4 +1,4 @@
-// Modron Remote - the mobile shell over the shared remote-client core
+// Teumi Remote - the mobile shell over the shared remote-client core
 // (`src/lib.rs` bridges to `mobile/rust-core`). The screen renders the
 // snapshot's pre-rendered strings verbatim (AGENTS.md parity contract):
 // status_line, tool lines, transcript rows, decision labels are the same
@@ -337,7 +337,7 @@ function slashSuggestions(): SlashCommand[] {
 function publishTranscript(): void {
   const title =
     snap().sessions.find((s) => s.id === snap().session_id)?.title ??
-    "modron transcript";
+    "teumi transcript";
   const content = snap().history
     .map((row) => row.lines.join("\n"))
     .join("\n\n");
@@ -787,7 +787,7 @@ function StatusHeader() {
   return (
     <View class="px-4 pt-[env(safe-area-inset-top)] pb-2 border-b border-border bg-background gap-1">
       <View class="flex-row items-center gap-2">
-        <Text class="text-foreground font-semibold text-lg">modron</Text>
+        <Text class="text-foreground font-semibold text-lg">teumi</Text>
         <Text class="text-muted-foreground text-sm">
           {snap().connection_label}
         </Text>
@@ -1045,7 +1045,7 @@ function SessionsScreen() {
     <View class="flex-1 bg-background">
       <View class="px-4 pt-[env(safe-area-inset-top)] pb-3 gap-2 border-b border-border">
         <View class="flex-row items-center gap-2">
-          <Text class="text-foreground font-semibold text-xl">modron</Text>
+          <Text class="text-foreground font-semibold text-xl">teumi</Text>
           <View class="flex-1" />
           <View
             role="button"
@@ -1646,9 +1646,9 @@ function SettingsScreen() {
         {/* About. */}
         <View class="rounded-xl border border-border bg-card p-3 gap-1">
           <Text class="text-muted-foreground text-xs">about</Text>
-          <Text class="text-foreground font-semibold text-lg">modron</Text>
+          <Text class="text-foreground font-semibold text-lg">teumi</Text>
           <Text class="text-muted-foreground text-xs">
-            one shared shell over the modron server - web, iOS, desktop, TUI
+            one shared shell over the teumi server - web, iOS, desktop, TUI
           </Text>
           <Text class="text-muted-foreground text-xs">
             server {snap().server_version}

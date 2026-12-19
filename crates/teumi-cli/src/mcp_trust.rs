@@ -7,7 +7,7 @@
 //! workspace. Trust is stored in `mcp-trust.json` next to `config.toml` and
 //! keyed by the canonical workspace path, the server name and a hash of the
 //! server definition, so a changed definition needs trust again. Servers in
-//! Modron's own `[mcp.servers]` win on a name clash and never need trust.
+//! Teumi's own `[mcp.servers]` win on a name clash and never need trust.
 
 use std::path::{Path, PathBuf};
 
@@ -21,7 +21,7 @@ use crate::config::{self, McpServerConfig};
 /// clash between the two, the first file wins).
 pub const DISCOVERY_FILES: [&str; 2] = [".mcp.json", ".cursor/mcp.json"];
 
-/// Trust store file name, placed in the Modron config directory.
+/// Trust store file name, placed in the Teumi config directory.
 const TRUST_FILE: &str = "mcp-trust.json";
 
 /// One server as a project file declares it.
@@ -44,13 +44,13 @@ pub enum State {
     Untrusted,
     /// The declaration does not parse or fails validation.
     Invalid(String),
-    /// Modron's own `[mcp.servers]` already defines this name.
+    /// Teumi's own `[mcp.servers]` already defines this name.
     ShadowedByConfig,
     /// An earlier project file already defines this name.
     ShadowedBy(&'static str),
 }
 
-/// One row of `modron mcp list`.
+/// One row of `teumi mcp list`.
 #[derive(Debug, Clone)]
 pub struct Status {
     pub name: String,
@@ -114,7 +114,7 @@ fn declared_servers(workspace: &Path) -> (Vec<Declared>, Vec<String>) {
 }
 
 /// Every project MCP server in `workspace` with its state under `store`.
-/// `configured` lists the names Modron's own `[mcp.servers]` defines.
+/// `configured` lists the names Teumi's own `[mcp.servers]` defines.
 /// Returns the rows plus file-level errors.
 pub fn statuses(
     workspace: &Path,
@@ -191,7 +191,7 @@ pub fn trusted_with(
         .collect()
 }
 
-/// Names defined by Modron's own `[mcp.servers]`.
+/// Names defined by Teumi's own `[mcp.servers]`.
 pub fn configured_names(cfg: &config::Config) -> Vec<String> {
     cfg.mcp
         .as_ref()
@@ -199,7 +199,7 @@ pub fn configured_names(cfg: &config::Config) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Config for `modron mcp info|read <name>`: when Modron's own config does not
+/// Config for `teumi mcp info|read <name>`: when Teumi's own config does not
 /// define `name` but a project file does, add that server to a copy of the
 /// config, but only if it is trusted. An untrusted or invalid project server
 /// is an error here, so it is never started. Unknown names pass through and
@@ -233,7 +233,7 @@ pub fn with_project_server(
         }
         (State::Untrusted, _) => bail!(
             "MCP server `{name}` is declared in {} and is not trusted for this workspace; \
-             run `modron mcp trust {name}` to allow it",
+             run `teumi mcp trust {name}` to allow it",
             row.source
         ),
         (State::Invalid(why), _) => {
@@ -247,7 +247,7 @@ pub fn with_project_server(
     }
 }
 
-/// The Modron config directory's trust file, next to `config.toml`.
+/// The Teumi config directory's trust file, next to `config.toml`.
 pub fn trust_store_path() -> Option<PathBuf> {
     config::config_path()?
         .parent()
@@ -359,7 +359,7 @@ fn open_store() -> anyhow::Result<TrustStore> {
     TrustStore::open(trust_store_path()).map_err(|err| anyhow!("{err}"))
 }
 
-/// `modron mcp trust [name | --all]`: trust one declared server, or every
+/// `teumi mcp trust [name | --all]`: trust one declared server, or every
 /// valid undeclared-by-config server, for the current workspace.
 pub fn run_trust(
     cfg: &config::Config,
@@ -368,7 +368,7 @@ pub fn run_trust(
     all: bool,
 ) -> anyhow::Result<()> {
     if name.is_some() == all {
-        bail!("name one server (`modron mcp trust <name>`) or trust all of them (`--all`)");
+        bail!("name one server (`teumi mcp trust <name>`) or trust all of them (`--all`)");
     }
     let key = workspace_key(workspace);
     let mut store = open_store()?;
@@ -382,7 +382,7 @@ pub fn run_trust(
                 .into_iter()
                 .find(|row| row.name == name)
                 .ok_or_else(|| {
-                    anyhow!("no project MCP server named `{name}` (see `modron mcp list`)")
+                    anyhow!("no project MCP server named `{name}` (see `teumi mcp list`)")
                 })?;
             match &row.state {
                 State::Invalid(why) => bail!("MCP server `{name}` is invalid: {why}"),
@@ -410,11 +410,11 @@ pub fn run_trust(
         println!("trusted `{}` ({}) for {key}", row.name, row.source);
     }
     store.save()?;
-    println!("a changed definition needs trust again; `modron mcp untrust` revokes");
+    println!("a changed definition needs trust again; `teumi mcp untrust` revokes");
     Ok(())
 }
 
-/// `modron mcp untrust [name]`: revoke trust for the current workspace.
+/// `teumi mcp untrust [name]`: revoke trust for the current workspace.
 pub fn run_untrust(workspace: &Path, name: Option<&str>) -> anyhow::Result<()> {
     let key = workspace_key(workspace);
     let mut store = open_store()?;
@@ -424,7 +424,7 @@ pub fn run_untrust(workspace: &Path, name: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `modron mcp list`: every project MCP server with its trust state and the
+/// `teumi mcp list`: every project MCP server with its trust state and the
 /// file that declares it.
 pub fn run_list(cfg: &config::Config, workspace: &Path) -> anyhow::Result<()> {
     let store = open_store()?;
@@ -462,7 +462,7 @@ fn state_label(state: &State) -> String {
     }
 }
 
-/// Lines for `modron doctor`: rule files, project commands and project MCP
+/// Lines for `teumi doctor`: rule files, project commands and project MCP
 /// servers found in the current workspace, with trust state.
 pub fn doctor_lines(cfg: &config::Config, workspace: &Path) -> Vec<String> {
     let mut lines = Vec::new();
@@ -504,7 +504,7 @@ pub fn doctor_lines(cfg: &config::Config, workspace: &Path) -> Vec<String> {
             _ => "✗",
         };
         let hint = if row.state == State::Untrusted {
-            format!(" — `modron mcp trust {}`", row.name)
+            format!(" — `teumi mcp trust {}`", row.name)
         } else {
             String::new()
         };

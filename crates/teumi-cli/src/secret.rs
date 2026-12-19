@@ -1,4 +1,4 @@
-//! Hidden entry of a secret on the terminal (`modron auth set`, `auth add`).
+//! Hidden entry of a secret on the terminal (`teumi auth set`, `auth add`).
 //!
 //! On a terminal the key is read with the tty's echo off, so it never lands
 //! in the scrollback. Piped stdin keeps the plain line read (a secret piped

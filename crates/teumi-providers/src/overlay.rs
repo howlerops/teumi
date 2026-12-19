@@ -1,6 +1,6 @@
 //! Per-turn provider keys from the portal overlay (PLAN 10.9, item 2).
 //!
-//! `modron serve --portal-credentials` keeps the owner's vault keys in
+//! `teumi serve --portal-credentials` keeps the owner's vault keys in
 //! `teumi_core::credential_overlay`. An [`OverlayProvider`] wraps one
 //! env-backed provider and resolves its key on every turn: the process
 //! environment first (a local key wins), then the overlay. The inner

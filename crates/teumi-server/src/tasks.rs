@@ -3,7 +3,7 @@
 //! back review-first (a conflicted merge aborts cleanly and the base
 //! stays untouched).
 //!
-//! Everything runs through `modron serve` on the machine that owns the
+//! Everything runs through `teumi serve` on the machine that owns the
 //! repo — the same server local, LAN, and remote clients attach to — so
 //! the whole workflow works from any of our clients.
 
@@ -172,10 +172,10 @@ async fn git(cwd: &Path, args: &[&str]) -> Result<String> {
         // fall back to a deterministic identity unless the environment
         // already provides one (the user's config wins in practice).
         .envs([
-            ("GIT_AUTHOR_NAME", "modron"),
-            ("GIT_AUTHOR_EMAIL", "modron@localhost"),
-            ("GIT_COMMITTER_NAME", "modron"),
-            ("GIT_COMMITTER_EMAIL", "modron@localhost"),
+            ("GIT_AUTHOR_NAME", "teumi"),
+            ("GIT_AUTHOR_EMAIL", "teumi@localhost"),
+            ("GIT_COMMITTER_NAME", "teumi"),
+            ("GIT_COMMITTER_EMAIL", "teumi@localhost"),
         ])
         .output()
         .await
@@ -272,7 +272,7 @@ pub async fn create_task(
     let slug = slugify(title);
     let session_id = Uuid::new_v4();
     let short = &session_id.simple().to_string()[..6];
-    let branch = format!("modron/{slug}-{short}");
+    let branch = format!("teumi/{slug}-{short}");
     let worktree = cwd
         .join(".modron")
         .join("worktrees")
@@ -479,7 +479,7 @@ fn config_toml_path() -> Result<PathBuf> {
         Ok(v) => PathBuf::from(v),
         Err(_) => dirs::config_dir()
             .ok_or_else(|| anyhow!("cannot resolve the config directory"))?
-            .join("modron"),
+            .join("teumi"),
     };
     if !dir.ends_with("config.toml") {
         dir = dir.join("config.toml");
@@ -546,7 +546,7 @@ mod tests {
         TaskRecord {
             session_id: Uuid::new_v4(),
             worktree,
-            branch: "modron/fix-abc123".into(),
+            branch: "teumi/fix-abc123".into(),
             base: "main".into(),
             title: "fix".into(),
         }

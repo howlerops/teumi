@@ -37,14 +37,14 @@ pub const MINI_SWE_TOML: &str = include_str!("../../../evals/mini_swe.toml");
 
 /// The edit-focused suite (twelve tasks, each checked by a shell verifier
 /// that compares the resulting file byte for byte). Selected by
-/// `modron eval --suite edit`; the mini-SWE suite stays the default.
+/// `teumi eval --suite edit`; the mini-SWE suite stays the default.
 pub const EDIT_SUITE_TOML: &str = include_str!("edit_suite.toml");
 
 /// Longer tasks across many files, where a lead can hand broad work to a
-/// partner (`modron eval --suite long`).
+/// partner (`teumi eval --suite long`).
 pub const LONG_SUITE_TOML: &str = include_str!("../../../evals/long_suite.toml");
 
-/// `--suite` choices for `modron eval`.
+/// `--suite` choices for `teumi eval`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum EvalSuite {
     /// The committed mini-SWE tasks (default).
@@ -66,7 +66,7 @@ impl EvalSuite {
     }
 }
 
-/// `--edit-tool` choices for `modron eval`. `Edit` is the production default
+/// `--edit-tool` choices for `teumi eval`. `Edit` is the production default
 /// (the `edit` string-replace tool); `EditLines` offers `edit_lines` plus
 /// `read` line hashes instead, via `teumi_tools::prefer_edit_lines`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -86,7 +86,7 @@ impl EditArm {
     }
 }
 
-/// `--arms` choices for `modron eval`: how each task's run picks models.
+/// `--arms` choices for `teumi eval`: how each task's run picks models.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum EvalArm {
     /// As configured, with no override (the default).
@@ -497,7 +497,7 @@ pub async fn run_eval_task(
     })
 }
 
-/// What `modron eval` runs: which tasks, models, arms and how often.
+/// What `teumi eval` runs: which tasks, models, arms and how often.
 pub(crate) struct EvalPlan<'a> {
     pub models: Option<&'a str>,
     pub filter: Option<&'a str>,
@@ -508,7 +508,7 @@ pub(crate) struct EvalPlan<'a> {
     pub repeats: u32,
 }
 
-/// `modron eval` (Phase 6c): run the suite (or a filter) across a model
+/// `teumi eval` (Phase 6c): run the suite (or a filter) across a model
 /// list and arms, print the SWE-bench-style scorecard with cost per task,
 /// persist to `~/.modron/evals/<ts>.jsonl`.
 pub(crate) async fn run_evals(

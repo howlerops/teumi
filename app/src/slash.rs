@@ -283,7 +283,7 @@ pub fn run_with(line: &str, commands: &[String]) -> UiAction {
             // old terminal's `<provider> <key>` form pre-fills nothing here).
             rest => {
                 let provider = rest.split_whitespace().next().unwrap_or_default();
-                // `modron auth login --provider chatgpt` names the row the
+                // `teumi auth login --provider chatgpt` names the row the
                 // server lists as `openai-compat` ("OpenAI / ChatGPT").
                 let id = if provider == "chatgpt" { "openai-compat" } else { provider };
                 UiAction::Nav(NavStep::AuthFor(id.to_string()))

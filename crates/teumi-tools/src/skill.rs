@@ -361,10 +361,10 @@ mod gallery_compat_tests {
         )
         .unwrap();
         // .modron location parity + nested YAML in frontmatter.
-        let modron = dir.path().join(".modron").join("skills").join("deploy");
-        std::fs::create_dir_all(&modron).unwrap();
+        let teumi = dir.path().join(".modron").join("skills").join("deploy");
+        std::fs::create_dir_all(&teumi).unwrap();
         std::fs::write(
-            modron.join("SKILL.md"),
+            teumi.join("SKILL.md"),
             "---\nname: deploy\ndescription: Ship safely.\nmetadata:\n  owner: platform\n  tier: 1\n---\nRun the checklist...\n",
         )
         .unwrap();

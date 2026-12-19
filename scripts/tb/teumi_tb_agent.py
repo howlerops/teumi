@@ -1,8 +1,8 @@
-"""Modron Terminal-Bench agent adapter (tb CLI).
+"""Teumi Terminal-Bench agent adapter (tb CLI).
 
 terminal-bench harness interface: ``perform_task(instruction, session,
 logging_dir) -> AgentResult``, driving the task container's tmux session.
-The modron Linux binary is uploaded into the container and run ONCE per
+The teumi Linux binary is uploaded into the container and run ONCE per
 trial, headless, with an isolated HOME/sessions dir (fairness rules kept
 from the jcode pipeline: fresh state per trial, tokens reported from the
 session transcript's Usage events).
@@ -11,11 +11,11 @@ Run (pilot):
 
     source ~/.zshrc   # ZAI_API_KEY (coding-plan key)
     export ZAI_BASE_URL=https://api.z.ai/api/coding/paas/v4
-    export MODRON_TB_BINARY=$PWD/target-linux-musl/x86_64-unknown-linux-musl/release/modron
+    export MODRON_TB_BINARY=$PWD/target-linux-musl/x86_64-unknown-linux-musl/release/teumi
     PYTHONPATH=scripts/tb tb run \\
         --dataset-path /path/to/terminal-bench \\
         --task-id hello-world \\
-        --agent-import-path modron_tb_agent:ModronTbAgent \\
+        --agent-import-path teumi_tb_agent:TeumiTbAgent \\
         --agent-kwarg model_name=glm-5.3 \\
         --n-attempts 1 --n-concurrent 1
 """
@@ -33,7 +33,7 @@ from terminal_bench.terminal.tmux_session import TmuxSession
 
 # musl static build runs on any task image regardless of glibc age.
 DEFAULT_BINARY = (
-    "target-linux-musl/x86_64-unknown-linux-musl/release/modron"
+    "target-linux-musl/x86_64-unknown-linux-musl/release/teumi"
 )
 BINARY_IN_CONTAINER = "/usr/local/bin/modron"
 POLL_SEC = 5
@@ -49,7 +49,7 @@ def _provider_for(model: str) -> str:
     return "zai"
 
 
-class ModronTbAgent(BaseAgent):
+class TeumiTbAgent(BaseAgent):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._model_name = kwargs.get("model_name", "glm-5.3")
@@ -62,7 +62,7 @@ class ModronTbAgent(BaseAgent):
 
     @staticmethod
     def name() -> str:
-        return "modron"
+        return "teumi"
 
     @property
     def version(self) -> str | None:
@@ -79,7 +79,7 @@ class ModronTbAgent(BaseAgent):
         ).resolve()
         if not binary.is_file():
             raise FileNotFoundError(
-                f"modron Linux binary not found at {binary} — build it with: "
+                f"teumi Linux binary not found at {binary} — build it with: "
                 "docker run --platform linux/amd64 -v \"$PWD\":/repo -w /repo "
                 "rust:1.99 sh -c 'apt-get update -qq && apt-get install -y "
                 "musl-tools && rustup target add x86_64-unknown-linux-musl && "
@@ -99,10 +99,10 @@ class ModronTbAgent(BaseAgent):
 
         # 1. Binary into the container (copy does not preserve the exec bit).
         session.copy_to_container(
-            [binary], container_dir="/usr/local/bin", container_filename="modron"
+            [binary], container_dir="/usr/local/bin", container_filename="teumi"
         )
 
-        # 1b. Claude escalation support: ship modron's auth store so a
+        # 1b. Claude escalation support: ship teumi's auth store so a
         #     follow-up run with --provider anthropic can authenticate
         #     (tokens imported from the host Claude Code sign-in).
         auth_file = Path.home() / ".modron" / "auth" / "anthropic.json"
@@ -169,7 +169,7 @@ class ModronTbAgent(BaseAgent):
         else:
             return AgentResult(failure_mode=FailureMode.AGENT_TIMEOUT)
 
-        # 5. Diagnostics into the trial's logging_dir: modron's stdout log
+        # 5. Diagnostics into the trial's logging_dir: teumi's stdout log
         #    and its session transcript — without these a failed trial is
         #    undissectable (the container is destroyed after the run).
         if logging_dir is None:

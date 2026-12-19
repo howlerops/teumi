@@ -8,7 +8,7 @@ description: Use when starting feature work that needs isolation, or before exec
 Isolated workspace before implementation - never build on main without
 your partner's explicit consent.
 
-## In modron
+## In teumi
 
 - Dispatching an implementing worker: `delegate {"isolate": true, ...}`
   creates `.modron/worktrees/<id>` automatically.
@@ -24,7 +24,7 @@ your partner's explicit consent.
 - One plan per worktree; the ledger lives with the plan (see
   `executing-plans`).
 - Non-git directory: say so and work in place with checkpoints
-  (`modron rewind` is the safety net), noting the limitation.
+  (`teumi rewind` is the safety net), noting the limitation.
 - When done: `finishing-a-development-branch`.
 
 Adapted from Jesse Vincent's superpowers (MIT): github.com/obra/superpowers

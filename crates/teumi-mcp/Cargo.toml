@@ -15,7 +15,7 @@ tracing.workspace = true
 anyhow.workspace = true
 
 [[bin]]
-name = "modron-mcp-echo"
+name = "teumi-mcp-echo"
 path = "src/bin/echo_server.rs"
 
 [lib]

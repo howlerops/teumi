@@ -19,9 +19,9 @@ export const BRIDGE_DIR = join(REPO, 'cloud/bridge');
 export const WRANGLER = join(BRIDGE_DIR, 'node_modules/.bin/wrangler');
 const STAGE = process.env.E2E_SCRATCH || '/tmp/claude-0/e2e';
 mkdirSync(STAGE, { recursive: true });
-export const MODRON = process.env.E2E_MODRON || join(STAGE, 'modron');
+export const MODRON = process.env.E2E_MODRON || join(STAGE, 'teumi');
 export const APP_SRC = process.env.E2E_APP_SRC || join(STAGE, 'app');
-// Short scratch root: the modron Unix socket path must stay under 108 bytes.
+// Short scratch root: the teumi Unix socket path must stay under 108 bytes.
 export const SCRATCH = mkdtempSync(join(STAGE, 'run-'));
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -164,7 +164,7 @@ export function copyApp() {
   cpSync(APP_SRC, dst, { recursive: true });
 }
 
-// ---- modron serve ----------------------------------------------------------
+// ---- teumi serve ----------------------------------------------------------
 
 // remoteControl: a bridge ws(s) URL; the serve opens its tunnel at start
 // (--remote-control) and writes the share URL to shareUrlFile (returned).
@@ -178,8 +178,8 @@ export async function startServe(name, { bridgeWs, hostToken, config, remoteCont
   mkdirSync(join(work, '.modron'), { recursive: true }); // remote-control needs a project marker
   if (config) {
     // The serve reads ~/.config/modron/config.toml under this run's own HOME.
-    mkdirSync(join(home, '.config', 'modron'), { recursive: true });
-    writeFileSync(join(home, '.config', 'modron', 'config.toml'), config);
+    mkdirSync(join(home, '.config', 'teumi'), { recursive: true });
+    writeFileSync(join(home, '.config', 'teumi', 'config.toml'), config);
   }
   const port = await freePort();
   const env = { ...process.env, HOME: home };

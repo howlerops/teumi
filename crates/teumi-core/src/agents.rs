@@ -222,8 +222,8 @@ fn list(map: &BTreeMap<String, Value>, key: &str) -> Option<Vec<String>> {
     }
 }
 
-/// Claude Code tool names to modron's (`Read` -> `read`). Names with no
-/// modron counterpart are dropped; an MCP name passes through unchanged.
+/// Claude Code tool names to teumi's (`Read` -> `read`). Names with no
+/// teumi counterpart are dropped; an MCP name passes through unchanged.
 fn map_tool_name(name: &str) -> Option<String> {
     let name = name.trim();
     if name.starts_with("mcp__") {

@@ -3,9 +3,9 @@
 //! 1. [`memory_persists_across_runs_and_is_inspectable`] — a scripted
 //!    `MockProvider` drives the REAL engine with the REAL `remember` tool
 //!    (memory root injected, PLAN.md §4.9 user tier): the entry file exists,
-//!    `modron memory list` (real binary) shows it, a SECOND engine run's
+//!    `teumi memory list` (real binary) shows it, a SECOND engine run's
 //!    recorded request carries the memory in its system prompt, and
-//!    `modron memory forget` removes it.
+//!    `teumi memory forget` removes it.
 //!
 //! 2. [`cli_compacts_under_pressure_and_reports_it`] — the REAL binary with
 //!    `--provider openai-compat` pointed at a local scripted HTTP server
@@ -53,8 +53,8 @@ fn mock_engine(
 }
 
 /// V6(a): memory end-to-end — remember via a mock engine run → file exists →
-/// `modron memory list` shows it → a second engine run's request carries the
-/// memory → `modron memory forget` removes it.
+/// `teumi memory list` shows it → a second engine run's request carries the
+/// memory → `teumi memory forget` removes it.
 #[tokio::test]
 async fn memory_persists_across_runs_and_is_inspectable() {
     let dir = tempfile::tempdir().unwrap();
@@ -97,7 +97,7 @@ async fn memory_persists_across_runs_and_is_inspectable() {
         "fresh workspace must not grow a memory section"
     );
 
-    let bin = env!("CARGO_BIN_EXE_modron");
+    let bin = env!("CARGO_BIN_EXE_teumi");
     let memory_args = [
         "--sessions-dir",
         sessions_dir.to_str().unwrap(),
@@ -105,7 +105,7 @@ async fn memory_persists_across_runs_and_is_inspectable() {
         work.to_str().unwrap(),
     ];
 
-    // `modron memory list` (real binary) shows the entry.
+    // `teumi memory list` (real binary) shows the entry.
     let list = Command::new(bin)
         .arg("memory")
         .arg("list")
@@ -136,7 +136,7 @@ async fn memory_persists_across_runs_and_is_inspectable() {
         "second run prompt:\n{system}"
     );
 
-    // `modron memory show <title>` prints the body; unknown titles fail.
+    // `teumi memory show <title>` prints the body; unknown titles fail.
     let show = Command::new(bin)
         .arg("memory")
         .arg("show")
@@ -151,7 +151,7 @@ async fn memory_persists_across_runs_and_is_inspectable() {
     );
     assert!(String::from_utf8_lossy(&show.stdout).contains(MEMORY_BODY));
 
-    // `modron memory forget <title>` removes index line + file; list is
+    // `teumi memory forget <title>` removes index line + file; list is
     // empty afterwards; a second forget is an honest failure, not silence.
     let forget = Command::new(bin)
         .arg("memory")
@@ -319,7 +319,7 @@ fn long_text() -> String {
 /// autocompaction fires, the stderr progress line appears, the run completes.
 #[test]
 fn cli_compacts_under_pressure_and_reports_it() {
-    let bin = env!("CARGO_BIN_EXE_modron");
+    let bin = env!("CARGO_BIN_EXE_teumi");
     let dir = tempfile::tempdir().unwrap();
     let sessions_dir = dir.path().join("sessions");
     let work = dir.path().join("work");

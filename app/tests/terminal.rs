@@ -1,5 +1,5 @@
 //! Terminal host startup and lifetime. The server tests run the real
-//! `modron serve` binary when it is present at [`BIN`] and skip otherwise;
+//! `teumi serve` binary when it is present at [`BIN`] and skip otherwise;
 //! the reconnect test uses an in-process scripted server.
 
 use std::{

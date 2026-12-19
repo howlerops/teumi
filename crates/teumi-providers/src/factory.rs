@@ -63,7 +63,7 @@ pub fn provider_from_env_with(
                 return Ok(Arc::new(provider.following_stored_sign_in()));
             }
             // No sign-in yet: the API key, still following the token file
-            // so a sign-in made while modron runs takes over.
+            // so a sign-in made while teumi runs takes over.
             Ok(None) => {
                 return Ok(Arc::new(
                     anthropic_from_config(&env)?.following_stored_sign_in(),

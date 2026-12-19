@@ -1,4 +1,4 @@
-//! Device pairing (Phase 3): `modron pair` mints a bearer token per
+//! Device pairing (Phase 3): `teumi pair` mints a bearer token per
 //! device, stored under `~/.modron/clients/<name>.token` (mode 0600) as a
 //! small JSON record. Remote (non-loopback) WebSocket connections must
 //! present a token that matches a stored record in their `hello` frame;
@@ -23,7 +23,7 @@ pub fn default_clients_dir() -> anyhow::Result<PathBuf> {
     Ok(home.join(".modron").join("clients"))
 }
 
-/// The `modron serve` socket + pid live here too.
+/// The `teumi serve` socket + pid live here too.
 pub fn default_modron_dir() -> anyhow::Result<PathBuf> {
     let home = dirs::home_dir().ok_or_else(|| anyhow!("no home directory"))?;
     Ok(home.join(".modron"))
@@ -251,9 +251,9 @@ pub fn check_token(trusted: bool, provided: Option<&str>, dir: &Path) -> Result<
     }
     match provided {
         Some(token) if verify(dir, token) => Ok(()),
-        Some(_) => Err("unknown device token — pair with `modron pair <name>` first".to_string()),
+        Some(_) => Err("unknown device token — pair with `teumi pair <name>` first".to_string()),
         None => Err(
-            "this endpoint requires a device token — pair with `modron pair <name>` \
+            "this endpoint requires a device token — pair with `teumi pair <name>` \
              and send it in the hello frame"
                 .to_string(),
         ),

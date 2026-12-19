@@ -1,7 +1,7 @@
 //! teumi-app: the unified client app. NSH renders the chat screen over the
 //! shared client core (`teumi-mobile-core`); the host feeds snapshots in and
 //! takes actions out through [`chat::link`]. Two hosts drive the screen: the
-//! terminal host (`session`, `demo`, the `modron-app-tui` binary) and the web
+//! terminal host (`session`, `demo`, the `teumi-app-tui` binary) and the web
 //! host ([`web`], wasm32 only).
 
 pub mod chat;

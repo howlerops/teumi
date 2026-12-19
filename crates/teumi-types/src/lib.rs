@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod brand;
 mod timestamp;
 pub use timestamp::{whole_days, Timestamp};
 
@@ -440,7 +441,7 @@ pub enum SessionEvent {
         model: String,
     },
     /// Ownership fact (C6c, additive): this host handed the session to another
-    /// host with `modron handoff export`. Appended as the LAST line of the
+    /// host with `teumi handoff export`. Appended as the LAST line of the
     /// exporting host's log only; the bundle never carries it. While it is
     /// the last event the host refuses runs, compaction and `!` commands on
     /// the session (see `teumi_core::handoff`). An import of a longer log

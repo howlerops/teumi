@@ -1,10 +1,10 @@
-//! automations.rs - scheduled prompts on `modron serve` (the paradev
+//! automations.rs - scheduled prompts on `teumi serve` (the paradev
 //! automations grammar, interval-based): a named prompt runs every N
 //! minutes into a FRESH chat session, results land in the normal session
 //! store (visible on every client).
 //!
 //! The registry persists in the USER data dir, never in the repository:
-//! `<modron home>/automations/<first 16 hex of sha256(canonical working dir)>.json`
+//! `<teumi home>/automations/<first 16 hex of sha256(canonical working dir)>.json`
 //! (mode 0600, written via temp file + rename). A cloned repository that
 //! ships `.modron/automations.json` is NOT read, migrated or written; the
 //! server logs a warning naming that file and ignores it (B5).
@@ -45,7 +45,7 @@ pub struct Automation {
     pub next_due_epoch: Option<u64>,
 }
 
-/// The registry file for this server's working dir. The modron home is the
+/// The registry file for this server's working dir. The teumi home is the
 /// parent of the device-token directory (`~/.modron` by default), so the
 /// registry lives under the user data dir and tests can point it at a temp
 /// dir through the existing `clients_dir` option.
@@ -392,7 +392,7 @@ mod tests {
         assert!(!path.exists(), "no registry file must be created");
     }
 
-    /// A server state whose modron home is `root/home` (via the device-token
+    /// A server state whose teumi home is `root/home` (via the device-token
     /// dir) and whose working dir is `root/work`.
     fn test_state(root: &Path) -> Arc<ServerState> {
         let work = root.join("work");

@@ -4,7 +4,7 @@
 Config (JSON file path in argv[1]): bin, serve_bin, url, home, cwd, out,
 mode (t1 default, t2, t3, t4) and marks (a directory for progress markers the
 Node side waits on in t4).
-Starts `modron-app-tui --provider mock` with MODRON_BIN and MODRON_URL set and
+Starts `teumi-app-tui --provider mock` with MODRON_BIN and MODRON_URL set and
 HOME private, then: waits for "connected", types a task, waits for the
 approval prompt, presses Esc, presses Ctrl+C twice, and records what it saw.
 Writes a JSON result to cfg["out"]. Kills anything it left running.

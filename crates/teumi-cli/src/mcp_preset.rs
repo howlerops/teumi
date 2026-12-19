@@ -1,4 +1,4 @@
-//! `modron mcp add <preset>`: writes a built-in MCP server entry into the user
+//! `teumi mcp add <preset>`: writes a built-in MCP server entry into the user
 //! config (`config.toml`, see `config::config_path`).
 //!
 //! A new entry is appended as a text block, so the user's comments and layout
@@ -21,7 +21,7 @@ pub struct Preset {
     pub about: &'static str,
 }
 
-/// Every preset `modron mcp add` knows.
+/// Every preset `teumi mcp add` knows.
 pub const PRESETS: &[Preset] = &[Preset {
     name: "playwright",
     command: "npx",
@@ -175,7 +175,7 @@ pub fn add_preset(path: &Path, name: &str, force: bool) -> anyhow::Result<String
     if written == Written::Replaced {
         out.push_str("  comments in config.toml were not kept\n");
     }
-    out.push_str("restart modron to load it");
+    out.push_str("restart teumi to load it");
     Ok(out)
 }
 

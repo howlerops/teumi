@@ -131,13 +131,13 @@ pub fn footer(c: &Compressed, full: Option<&std::path::Path>) -> String {
     let removed = c.raw_lines.saturating_sub(c.kept_lines);
     match full {
         Some(path) => format!(
-            "[modron trimmed {removed} of {} lines of {} output; full output: {} (or rerun with raw: true)]",
+            "[teumi trimmed {removed} of {} lines of {} output; full output: {} (or rerun with raw: true)]",
             c.raw_lines,
             c.filter,
             path.display()
         ),
         None => format!(
-            "[modron trimmed {removed} of {} lines of {} output; rerun with raw: true for all of it]",
+            "[teumi trimmed {removed} of {} lines of {} output; rerun with raw: true for all of it]",
             c.raw_lines, c.filter
         ),
     }
@@ -676,7 +676,7 @@ mod tests {
         let with_path = footer(&c, Some(std::path::Path::new("/tmp/r/out.txt")));
         assert_eq!(
             with_path,
-            "[modron trimmed 188 of 200 lines of cargo test output; full output: /tmp/r/out.txt (or rerun with raw: true)]"
+            "[teumi trimmed 188 of 200 lines of cargo test output; full output: /tmp/r/out.txt (or rerun with raw: true)]"
         );
         assert!(footer(&c, None).contains("rerun with raw: true"));
     }

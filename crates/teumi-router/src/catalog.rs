@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 /// Approximate pricing/context data, reviewed quarterly (last: 2026-12).
 /// Deliberately a plain string: zero runtime I/O, works offline.
 const CATALOG_TOML: &str = r#"
-# Modron model catalog — APPROXIMATE pricing, reviewed quarterly (last: 2026-12).
+# Teumi model catalog — APPROXIMATE pricing, reviewed quarterly (last: 2026-12).
 # Fields: name, provider, context_window (tokens), input_per_m / output_per_m
 # (USD per 1M tokens; 0 for local models), tier ("cheap" | "strong").
 #
@@ -294,7 +294,7 @@ tier = "cheap"   # free tier
 # host's own docs (2026-12-15). Groq shut down its Llama 3.x models for
 # free and developer accounts on 2026-08-16; Cerebras retired qwen-3-32b on
 # 2026-02-16; GitHub Models was retired by GitHub on 2026-07-30 and is no
-# longer a modron provider. Groq: 10 req/min, 100 req/day on the free plan.
+# longer a teumi provider. Groq: 10 req/min, 100 req/day on the free plan.
 [[models]]
 name = "openai/gpt-oss-20b"
 provider = "groq"

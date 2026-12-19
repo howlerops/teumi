@@ -265,7 +265,7 @@ impl Tool for WebSearchTool {
 }
 
 const NO_KEY_MESSAGE: &str = "web_search needs a search API key: set BRAVE_API_KEY, \
-     TAVILY_API_KEY or EXA_API_KEY (for example `modron auth set brave <key>`)";
+     TAVILY_API_KEY or EXA_API_KEY (for example `teumi auth set brave <key>`)";
 
 /// Parses a `string` array argument into normalized domains. Absent means
 /// empty; a non-string or blank entry is an error.

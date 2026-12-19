@@ -1,4 +1,4 @@
-//! teumi-core — frozen contracts for the Modron agent harness.
+//! teumi-core — frozen contracts for the Teumi agent harness.
 //!
 //! This file is the single source of truth for cross-crate types and traits.
 //! Worker agents implement *against* these contracts; they do not rewrite them.
@@ -69,6 +69,7 @@ pub enum Error {
 // keeps working.
 // ---------------------------------------------------------------------------
 
+pub use teumi_types::brand;
 pub use teumi_types::{
     replayable_blocks, AgentState, Attachment, Effort, ForkOrigin, Message, ModelRoles, PlanItem,
     ProviderBlock, Role, RunSummary, SandboxPolicy, SessionEvent, SessionId, SessionMeta,
@@ -372,7 +373,7 @@ pub trait SessionStore: Send + Sync {
         Ok(())
     }
     /// Load events while HOLDING the store's per-session append lock,
-    /// returning the guard. `modron serve`'s attach needs "no append can
+    /// returning the guard. `teumi serve`'s attach needs "no append can
     /// interleave between reading the disk and reading the seq
     /// watermark" - under this guard the watermark read is exact.
     /// Default: plain `load` under an unlocked guard (stores whose loads
@@ -942,7 +943,7 @@ pub struct EngineConfig {
     /// `None` commands = no hooks, no behavior change.
     pub hooks: hooks::HookConfig,
     /// Resume transcript reconstruction from this event index onward
-    /// (Phase-1b C2, additive): used by `modron rewind` — events before it
+    /// (Phase-1b C2, additive): used by `teumi rewind` — events before it
     /// are history, events after it stay in the append-only log but never
     /// re-enter context. `None` = full-log resume.
     pub resume_from_event: Option<u64>,

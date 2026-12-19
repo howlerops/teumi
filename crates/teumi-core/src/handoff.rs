@@ -1,6 +1,6 @@
 //! Ownership rule for sessions handed between hosts (PLAN.md 10.8, C6c).
 //!
-//! `modron handoff export` appends a [`SessionEvent::HandedOff`] as the last
+//! `teumi handoff export` appends a [`SessionEvent::HandedOff`] as the last
 //! line of the exporting host's log. While that event is the last event, this
 //! host must not change the session: runs, compaction and `!` commands are
 //! refused with [`run_refusal`]. An import of a longer log that continues
@@ -22,7 +22,7 @@ pub fn handed_off_ref(events: &[SessionEvent]) -> Option<&str> {
 pub fn refusal(session_id: SessionId, carrier_ref: &str) -> String {
     format!(
         "session {session_id} was handed off to another host (ref {carrier_ref}); \
-         run `modron handoff import {carrier_ref}` on this host to take it back"
+         run `teumi handoff import {carrier_ref}` on this host to take it back"
     )
 }
 
@@ -60,6 +60,6 @@ mod tests {
     #[test]
     fn refusal_names_the_import_command() {
         let msg = refusal(SessionId::nil(), "refs/heads/modron/handoff/x");
-        assert!(msg.contains("modron handoff import refs/heads/modron/handoff/x"));
+        assert!(msg.contains("teumi handoff import refs/heads/modron/handoff/x"));
     }
 }

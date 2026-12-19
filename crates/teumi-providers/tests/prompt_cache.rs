@@ -11,7 +11,7 @@
 //!   at or up to 20 blocks before one of its own breakpoints.
 //!
 //! Tokens are estimated at 4 bytes each. The run is shaped like the coding
-//! tasks of the Dec 18 modron vs oh-my-pi comparison: a ~6k-token prompt
+//! tasks of the Dec 18 teumi vs oh-my-pi comparison: a ~6k-token prompt
 //! and tools, one task, then six tool turns. No network, no model.
 //!
 //! `cargo test -p teumi-providers --test prompt_cache -- --nocapture`

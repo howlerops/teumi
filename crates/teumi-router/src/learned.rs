@@ -88,7 +88,7 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 /// The bundled labeled corpus: `[cheap]` examples are mechanical work
 /// (search/list/read/summarize), `[strong]` examples are judgment work
 /// (implement/refactor/fix/plan/design). `eval_*` sections are held out from
-/// centroid fitting — they are what `modron router eval` scores.
+/// centroid fitting — they are what `teumi router eval` scores.
 const CORPUS_TOML: &str = include_str!("corpus.toml");
 
 #[derive(serde::Deserialize, Debug, Clone)]
@@ -220,7 +220,7 @@ pub fn eval_set() -> Vec<(String, Tier)> {
     out
 }
 
-/// Outcome of one eval example (R4 / `modron router eval`).
+/// Outcome of one eval example (R4 / `teumi router eval`).
 #[derive(Debug)]
 pub struct EvalCase {
     pub text: String,

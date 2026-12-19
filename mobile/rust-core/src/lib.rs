@@ -1,7 +1,7 @@
 //! teumi-mobile-core — the shared remote-client core for the mobile
 //! shell (Phase 5, mobile track).
 //!
-//! A [`RemoteClient`] holds one WebSocket to the modron server, folds
+//! A [`RemoteClient`] holds one WebSocket to the teumi server, folds
 //! every inbound [`teumi_protocol::Frame`] into a serde-friendly
 //! [`view::SessionViewModel`] behind a mutex, and exposes a polling API
 //! for UI shells: [`RemoteClient::state`],

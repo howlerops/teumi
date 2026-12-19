@@ -1,4 +1,4 @@
-//! X1 — ACP end-to-end: the real `modron acp` binary driven as a fake Zed
+//! X1 — ACP end-to-end: the real `teumi acp` binary driven as a fake Zed
 //! client over stdio JSON-RPC: initialize → session/new → session/prompt
 //! (streamed updates) → end_turn; then a second prompt resuming the session.
 
@@ -15,7 +15,7 @@ struct AcpClient {
 
 impl AcpClient {
     fn spawn(sessions_dir: &std::path::Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_modron"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_teumi"))
             .args([
                 "acp",
                 "--provider",
@@ -28,7 +28,7 @@ impl AcpClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .expect("spawn modron acp");
+            .expect("spawn teumi acp");
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         Self {
@@ -165,7 +165,7 @@ fn acp_initialize_session_prompt_and_streaming() {
         "demo-output.txt must land in the session cwd"
     );
 
-    // Second prompt: same ACP session resumes the same Modron session.
+    // Second prompt: same ACP session resumes the same Teumi session.
     let id = client.request(
         "session/prompt",
         json!({"sessionId": acp_session, "prompt": [{"type": "text", "text": "again"}]}),

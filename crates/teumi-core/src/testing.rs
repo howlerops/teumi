@@ -116,7 +116,7 @@ impl MockProvider {
 /// CLI still reports them honestly as provider-reported.
 /// A rich demo that exercises EVERY TUI view: tool calls (start/done),
 /// streaming text, a delegate subagent, an error, and a final answer.
-/// This is what `modron --provider mock` shows — the review-everything script.
+/// This is what `teumi --provider mock` shows — the review-everything script.
 pub fn rich_demo_script() -> Vec<TurnResponse> {
     use StopReason::*;
     vec![
@@ -138,7 +138,7 @@ pub fn rich_demo_script() -> Vec<TurnResponse> {
                 ToolCall {
                     id: "c3".into(),
                     name: "grep".into(),
-                    arguments: serde_json::json!({"pattern": "modron"}),
+                    arguments: serde_json::json!({"pattern": "teumi"}),
                 },
             ],
             usage: Usage { input_tokens: 800, output_tokens: 120, cached_input_tokens: 400 },
@@ -153,7 +153,7 @@ pub fn rich_demo_script() -> Vec<TurnResponse> {
                 name: "write".into(),
                 arguments: serde_json::json!({
                     "path": "demo-output.txt",
-                    "content": "demo write from modron"
+                    "content": "demo write from teumi"
                 }),
             }],
             usage: Usage { input_tokens: 900, output_tokens: 80, cached_input_tokens: 600 },

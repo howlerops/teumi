@@ -176,20 +176,20 @@ mod tests {
     #[test]
     fn malformed_lines_are_rejected_table_driven() {
         let cases: &[(&str, &str)] = &[
-            ("short hex", "2cf24dba  modron.tar.gz"),
-            ("63 hex chars", &format!("{}  modron.tar.gz", &HEX_A[..63])),
-            ("65 hex chars", &format!("{HEX_A}a  modron.tar.gz")),
+            ("short hex", "2cf24dba  teumi.tar.gz"),
+            ("63 hex chars", &format!("{}  teumi.tar.gz", &HEX_A[..63])),
+            ("65 hex chars", &format!("{HEX_A}a  teumi.tar.gz")),
             (
                 "uppercase hex",
-                &format!("{}  modron.tar.gz", HEX_A.to_uppercase()),
+                &format!("{}  teumi.tar.gz", HEX_A.to_uppercase()),
             ),
-            ("non-hex char", &format!("{}g  modron.tar.gz", &HEX_A[..63])),
-            ("single space", &format!("{HEX_A} modron.tar.gz")),
+            ("non-hex char", &format!("{}g  teumi.tar.gz", &HEX_A[..63])),
+            ("single space", &format!("{HEX_A} teumi.tar.gz")),
             ("tab separator", &format!("{HEX_A}\tmodron.tar.gz")),
-            ("three spaces", &format!("{HEX_A}   modron.tar.gz")),
+            ("three spaces", &format!("{HEX_A}   teumi.tar.gz")),
             ("no name", &format!("{HEX_A}  ")),
             ("name with slash", &format!("{HEX_A}  dir/modron.tar.gz")),
-            ("CRLF ending", &format!("{HEX_A}  modron.tar.gz\r")),
+            ("CRLF ending", &format!("{HEX_A}  teumi.tar.gz\r")),
             ("bare hash", HEX_A),
         ];
         for (label, line) in cases {

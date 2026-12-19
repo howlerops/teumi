@@ -1,5 +1,5 @@
 //! `RemoteClient` — the mobile remote-control client: one WebSocket to
-//! the modron server, one background task folding every inbound [`Frame`]
+//! the teumi server, one background task folding every inbound [`Frame`]
 //! into a [`SessionViewModel`] behind a std mutex, and a polling API for
 //! UI shells (`state()` / `take_new_entries()` / `take_pending_approval()`
 //! plus one method per client command). No callbacks: a shell ticks the
@@ -1222,7 +1222,7 @@ impl RemoteClient {
         ))
     }
 
-    /// Remove a provider's saved credential (the env-file key and Modron's
+    /// Remove a provider's saved credential (the env-file key and Teumi's
     /// own sign-in tokens). The outcome arrives as a note and the refreshed
     /// rows land in `state().providers`.
     pub fn auth_remove(&self, session_id: Uuid, provider: &str) -> Result<(), ClientError> {

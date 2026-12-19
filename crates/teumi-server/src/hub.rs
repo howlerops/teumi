@@ -1604,12 +1604,12 @@ struct HubInner {
     run_starter: OnceLock<RunStarter>,
     /// Set while the server has no usable provider (first-run setup).
     provider_setup: Mutex<Option<teumi_protocol::ProviderSetupWire>>,
-    /// Rebuilds the engine from the saved credentials (set by `modron serve`).
+    /// Rebuilds the engine from the saved credentials (set by `teumi serve`).
     reloader: OnceLock<ProviderReloader>,
 }
 
 /// Rebuilds an engine from the credentials saved now (the key file, the
-/// process environment, saved sign-ins). `modron serve` installs one so a key
+/// process environment, saved sign-ins). `teumi serve` installs one so a key
 /// saved in the first-run setup is picked up without a restart.
 #[derive(Clone)]
 pub struct ProviderReloader(pub Arc<dyn Fn() -> anyhow::Result<Engine> + Send + Sync>);

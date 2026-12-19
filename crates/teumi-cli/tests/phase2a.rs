@@ -15,10 +15,10 @@ use teumi_store::JsonlSessionStore;
 use teumi_tools::{default_registry, VerifyTool};
 
 fn modron_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_modron")
+    env!("CARGO_BIN_EXE_teumi")
 }
 
-/// D1: after a real demo run, `modron usage` aggregates the persisted
+/// D1: after a real demo run, `teumi usage` aggregates the persisted
 /// usage events into per-model rows with totals and a cost figure.
 #[test]
 fn usage_dashboard_aggregates_sessions() {

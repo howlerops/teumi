@@ -11,7 +11,7 @@
 //!    ToolResult/Usage events, `RunSummary.usage` is the sum of the script
 //!    usages, and `run_task_resuming` reconstructs the transcript.
 //!
-//! 2. [`cli_binary_mock_run_and_resume`] — runs the actual `modron` binary
+//! 2. [`cli_binary_mock_run_and_resume`] — runs the actual `teumi` binary
 //!    (`--provider mock`) as a subprocess: answer + usage table on stdout,
 //!    exit code 0, session file on disk, then `--resume` continues it.
 
@@ -274,12 +274,12 @@ async fn mock_drives_real_tools_and_store_end_to_end() {
 /// stdout, the `.jsonl` on disk, and that `--resume` continues the session.
 #[test]
 fn cli_binary_mock_run_and_resume() {
-    let bin = env!("CARGO_BIN_EXE_modron");
+    let bin = env!("CARGO_BIN_EXE_teumi");
     let dir = tempfile::tempdir().unwrap();
     let sessions_dir = dir.path().join("sessions");
 
     let output = Command::new(bin)
-        .arg("run the modron demo")
+        .arg("run the teumi demo")
         .args(["--provider", "mock"])
         .arg("--sessions-dir")
         .arg(&sessions_dir)

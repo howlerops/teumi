@@ -3,9 +3,9 @@
 //! that snapshot. Everything else (the HandedOff event, ownership, refusals,
 //! the bundle allow-list) is shared with the git carrier in `handoff.rs`.
 //!
-//! Modron shells out to the `furrow` CLI, found on PATH or named by
+//! Teumi shells out to the `furrow` CLI, found on PATH or named by
 //! `MODRON_FURROW_BIN`. Furrow 0.3.7 reads its own settings from the
-//! environment; modron never reads them from config and never prints them:
+//! environment; teumi never reads them from config and never prints them:
 //!
 //! - `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` (or
 //!   `AWS_DEFAULT_REGION`): S3 credentials and region.
@@ -24,7 +24,7 @@
 //!   `FURROW_RECOVERY_KEY` (`Command::Clone`, `#[arg(env = ...)]`).
 //!
 //! The recovery key reaches `remote add` on argv because furrow offers no
-//! environment variable for it there. It is never echoed or logged by modron.
+//! environment variable for it there. It is never echoed or logged by teumi.
 
 use crate::handoff::{self, Cleanup, ImportReport, LogDecision};
 use anyhow::{bail, Context, Result};
@@ -298,7 +298,7 @@ pub fn export(
             &repo_arg,
             "snap",
             "-m",
-            &format!("modron handoff of session {id}"),
+            &format!("teumi handoff of session {id}"),
         ],
         false,
     )?;
@@ -355,7 +355,7 @@ pub async fn import(
         .join(format!("{id}.handoff.tar"));
     anyhow::ensure!(
         tar.is_file(),
-        "the furrow snapshot at {url} holds no session bundle for {id}; it was not exported by modron"
+        "the furrow snapshot at {url} holds no session bundle for {id}; it was not exported by teumi"
     );
     let extract = scratch.0.join("bundle");
     let bundle = handoff::unpack_bundle(&tar, id, &extract)?;

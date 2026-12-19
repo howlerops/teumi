@@ -60,7 +60,7 @@ fn assert_same_turn(streaming: &TurnResponse, non_streaming: &TurnResponse) {
 fn simple_request(model: &str) -> TurnRequest {
     TurnRequest {
         model: model.into(),
-        system: "You are Modron.".into(),
+        system: "You are Teumi.".into(),
         messages: vec![Message::user("list the rust files")],
         tools: vec![ToolSpec {
             name: "glob".into(),

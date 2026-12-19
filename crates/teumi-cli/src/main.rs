@@ -1,9 +1,9 @@
-//! teumi-cli — one-shot terminal front end for the Modron agent.
+//! teumi-cli — one-shot terminal front end for the Teumi agent.
 //!
 //! LEDGER items: L1 (clap CLI wiring — this file, owned by the lead
 //! architect), L2 (config — `config.rs`, wired in here), L3 (root README),
 //! X3 (compaction flags + progress line), K3 (cache-hit column), M4
-//! (`modron memory` subcommand — Phase 1a).
+//! (`teumi memory` subcommand — Phase 1a).
 //!
 //! Flow: load config → pick provider/model (flag > config > engine default)
 //! → build provider (mock = scripted demo, live providers wrapped in retry)
@@ -87,7 +87,7 @@ enum SandboxChoice {
 }
 
 impl SandboxChoice {
-    /// The word `modron-app-tui --sandbox` takes for this choice.
+    /// The word `teumi-app-tui --sandbox` takes for this choice.
     fn app_word(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -129,8 +129,8 @@ enum Command {
     /// Interactive multi-turn session: type tasks, stream answers, one
     /// shared session (`/exit` to quit, Ctrl-D also works).
     Chat,
-    /// Start the terminal app (`modron-app-tui`), the same as bare `modron`
-    /// on a terminal. Old flags are mapped to the app's (see `modron app`).
+    /// Start the terminal app (`teumi-app-tui`), the same as bare `teumi`
+    /// on a terminal. Old flags are mapped to the app's (see `teumi app`).
     Tui,
     /// Router tooling (offline): score the selector against the held-out
     /// eval set and report accuracy + estimated cost delta vs. always-strong.
@@ -170,8 +170,8 @@ enum Command {
     },
     /// Upgrade the binary from the latest GitHub release.
     Upgrade,
-    /// Start the NSH terminal app (`modron-app-tui`), a client of
-    /// `modron serve`. Every argument after `app` goes to the app unchanged.
+    /// Start the NSH terminal app (`teumi-app-tui`), a client of
+    /// `teumi serve`. Every argument after `app` goes to the app unchanged.
     App {
         #[arg(
             trailing_var_arg = true,
@@ -193,7 +193,7 @@ enum Command {
     Serve {
         /// WebSocket listen address, or "disabled" for Unix-socket only.
         /// Loopback binds trust local clients; anything else requires a
-        /// paired device token (`modron pair`).
+        /// paired device token (`teumi pair`).
         #[arg(long, default_value = "127.0.0.1:7699")]
         listen: String,
         /// Remote-control bridge base (wss://host) used by /publish.
@@ -243,7 +243,7 @@ enum Command {
     /// Manage paired remote devices (Phase 3): mint, list, revoke the
     /// bearer tokens remote clients send in their hello frame.
     Pair {
-        /// Device name for `modron pair <name>` (mint + print a token).
+        /// Device name for `teumi pair <name>` (mint + print a token).
         /// Omit when using a subcommand.
         name: Option<String>,
         #[command(subcommand)]
@@ -310,7 +310,7 @@ enum Command {
     /// prompt hash, verifier verdict, stop label) - the TurnTrace reader
     /// (the events were persisted since the AHE pass; nothing read them).
     Traces {
-        /// The session id (`modron sessions list` prints them).
+        /// The session id (`teumi sessions list` prints them).
         session: String,
     },
     /// Aggregate token/cost dashboard across sessions (provider-reported
@@ -327,7 +327,7 @@ enum HandoffAction {
     /// Export a session (default: the most recently updated one) and mark it
     /// handed off here. Refused when the session is already handed off.
     Export {
-        /// The session id (`modron sessions list` prints them).
+        /// The session id (`teumi sessions list` prints them).
         #[arg(long)]
         session: Option<SessionId>,
         /// Remote to push the two handoff refs to.
@@ -388,7 +388,7 @@ enum SessionsAction {
 enum McpAction {
     /// Add a built-in server preset to the user config, e.g. `mcp add playwright`.
     Add {
-        /// Preset name (see `modron mcp add --help` for the list).
+        /// Preset name (see `teumi mcp add --help` for the list).
         preset: String,
         /// Replace an existing entry with the same name.
         #[arg(long)]
@@ -399,7 +399,7 @@ enum McpAction {
     /// Read one resource from a configured server (the `read_resource`
     /// capability was unreachable before the 2026-11-12 audit).
     Read {
-        /// The configured server name (`modron mcp info <name>` lists URIs).
+        /// The configured server name (`teumi mcp info <name>` lists URIs).
         name: String,
         /// The resource URI to read.
         uri: String,
@@ -408,7 +408,7 @@ enum McpAction {
     /// current workspace, or every one with `--all`. Undeclared servers never
     /// start; a changed definition needs trust again.
     Trust {
-        /// Server name, as `modron mcp list` shows it.
+        /// Server name, as `teumi mcp list` shows it.
         name: Option<String>,
         /// Trust every project server in this workspace.
         #[arg(long)]
@@ -474,18 +474,18 @@ enum MemoryAction {
 
 #[derive(Parser, Clone)]
 #[command(
-    name = "modron",
+    name = "teumi",
     version,
-    about = "Modron — a token-efficient Rust AI coding agent (approvals, sandbox, memory, compaction, TUI)",
+    about = "Teumi — a token-efficient Rust AI coding agent (approvals, sandbox, memory, compaction, TUI)",
     after_help = "Config file: ~/.config/modron/config.toml — Sessions: ~/.modron/sessions/ — Memory: ~/.modron/memory/"
 )]
 struct Cli {
-    /// `modron --upgrade` / `--update` — alias for the `upgrade` subcommand.
+    /// `teumi --upgrade` / `--update` — alias for the `upgrade` subcommand.
     #[arg(long, alias = "update", hide = true)]
     upgrade: bool,
     /// Task text; the agent runs it to completion and prints the answer.
     /// Omit when using a subcommand. If the task itself starts with a
-    /// subcommand name, pass `--` first: `modron -- memory leaks in parser`.
+    /// subcommand name, pass `--` first: `teumi -- memory leaks in parser`.
     task: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
@@ -538,7 +538,7 @@ struct Cli {
     /// --resume=<id> for a specific one. (Claude Code / Codex convention.)
     #[arg(long, global = true, num_args = 0..=1, require_equals = true)]
     resume: Option<Option<SessionId>>,
-    /// Drive a running `modron serve` instead of an in-process engine:
+    /// Drive a running `teumi serve` instead of an in-process engine:
     /// "unix" (the default socket), "unix:<path>", or "ws://host:port".
     /// Sessions live on the server and survive this TUI closing; combine
     /// with --resume to reattach.
@@ -592,8 +592,8 @@ struct Cli {
 
 #[tokio::main]
 async fn main() {
-    // `modron app ...` is intercepted before clap: every later argument,
-    // including `--` and flags modron also defines, reaches the app as typed.
+    // `teumi app ...` is intercepted before clap: every later argument,
+    // including `--` and flags teumi also defines, reaches the app as typed.
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(rest) = app::passthrough_args(&argv) {
         std::process::exit(app::launch(rest));
@@ -608,8 +608,8 @@ async fn main() {
     }
     if let Some(Command::App { .. }) = &cli.command {
         eprintln!(
-            "modron app: `app` must be the first argument (`modron app --model x`); \
-             flags before it are modron's, not the app's"
+            "teumi app: `app` must be the first argument (`teumi app --model x`); \
+             flags before it are teumi's, not the app's"
         );
         std::process::exit(2);
     }
@@ -628,7 +628,7 @@ async fn main() {
     }
 }
 
-/// Does this invocation start the terminal app? `modron tui`, or bare `modron`
+/// Does this invocation start the terminal app? `teumi tui`, or bare `teumi`
 /// (no task and no other subcommand).
 fn app_entry(cli: &Cli) -> bool {
     cli.task.is_none() && matches!(cli.command, None | Some(Command::Tui))
@@ -642,7 +642,7 @@ fn exec_app(cli: &Cli) -> ! {
     std::process::exit(app::launch_request(&request))
 }
 
-/// Will this invocation run the interactive TUI (bare `modron`, `modron
+/// Will this invocation run the interactive TUI (bare `teumi`, `teumi
 /// tui`, or post-onboarding on a TTY)? Decided before tracing initializes
 /// so logs can be routed away from stderr before the viewport takes over.
 fn tui_session(cli: &Cli) -> bool {
@@ -671,7 +671,7 @@ fn init_tracing(verbose: bool, tui: bool) {
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(dir.join("modron.log"))
+                .open(dir.join("teumi.log"))
                 .ok()
         });
         if let Some(file) = file {
@@ -681,7 +681,7 @@ fn init_tracing(verbose: bool, tui: bool) {
                 .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
                 .init();
             tracing::info!(
-                "modron TUI session — logs routed to file (stderr corrupts the viewport)"
+                "teumi TUI session — logs routed to file (stderr corrupts the viewport)"
             );
             return;
         }
@@ -702,14 +702,14 @@ fn init_tracing(verbose: bool, tui: bool) {
 }
 
 async fn run(mut cli: Cli) -> anyhow::Result<()> {
-    // `modron --upgrade` — flag alias for the upgrade subcommand.
+    // `teumi --upgrade` — flag alias for the upgrade subcommand.
     if cli.upgrade {
         return crate::upgrade::run_upgrade().await;
     }
     // Source saved API keys from onboarding (Phase 12).
     crate::onboarding::source_env_file();
-    // The interactive entry points start the terminal app (`modron-app-tui`,
-    // see `modron app`): `modron tui`, and bare `modron` with no task.
+    // The interactive entry points start the terminal app (`teumi-app-tui`,
+    // see `teumi app`): `teumi tui`, and bare `teumi` with no task.
     if app_entry(&cli) {
         use std::io::IsTerminal as _;
         if matches!(cli.command, Some(Command::Tui)) || std::io::stdout().is_terminal() {
@@ -720,7 +720,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             // row), so no line-mode wizard sits in front of the app.
             exec_app(&cli);
         }
-        // Bare `modron` with piped stdout: help, as before.
+        // Bare `teumi` with piped stdout: help, as before.
         Cli::command().print_help()?;
         return Ok(());
     }
@@ -732,21 +732,21 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         .unwrap_or_else(default_sessions_dir);
     let working_dir = cli.working_dir.clone();
 
-    // `modron memory …` — inspect/forget user memory; no provider, no run.
+    // `teumi memory …` — inspect/forget user memory; no provider, no run.
     if let Some(Command::Memory { action }) = cli.command {
         return run_memory(action, &sessions_dir, &working_dir);
     }
-    // `modron pair …` — device tokens for the remote-control server; no
+    // `teumi pair …` — device tokens for the remote-control server; no
     // provider, no run.
     if let Some(Command::Pair { name, action }) = &cli.command {
         return run_pair(name.clone(), action.clone());
     }
-    // `modron rewind` — restore the last checkpointed file + set the
+    // `teumi rewind` — restore the last checkpointed file + set the
     // truncation point the next --resume of that session will honor.
     if let Some(Command::Rewind { session }) = cli.command {
         return run_rewind(session, &sessions_dir, &working_dir).await;
     }
-    // `modron sessions` — the store is inspectable (no silent state).
+    // `teumi sessions` — the store is inspectable (no silent state).
     if let Some(Command::Handoff { action }) = &cli.command {
         return run_handoff(action.clone(), &sessions_dir, &working_dir, &cfg).await;
     }
@@ -769,12 +769,12 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     if let Some(Command::Traces { session }) = &cli.command {
         return run_traces(&sessions_dir, session).await;
     }
-    // `modron usage` — the aggregate dashboard (Phase-2a D1).
+    // `teumi usage` — the aggregate dashboard (Phase-2a D1).
     if let Some(Command::Usage { last }) = cli.command {
         return run_usage(&sessions_dir, last).await;
     }
 
-    // `modron router eval` — offline routing report (Phase-3a R4).
+    // `teumi router eval` — offline routing report (Phase-3a R4).
     if let Some(Command::Router {
         action: RouterAction::Eval,
     }) = cli.command
@@ -782,12 +782,12 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         return run_router_eval(&cfg);
     }
 
-    // `modron acp` — editor integration (Phase 5d X1).
+    // `teumi acp` — editor integration (Phase 5d X1).
     if let Some(Command::Acp) = cli.command {
         return crate::acp::run_acp(&cli, &cfg).await;
     }
 
-    // `modron eval` — mini-SWE scoring (Phase 6c).
+    // `teumi eval` — mini-SWE scoring (Phase 6c).
     if let Some(Command::Eval {
         models,
         filter,
@@ -814,7 +814,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         .await;
     }
 
-    // `modron upgrade` — self-update from the latest release (Phase 6e).
+    // `teumi upgrade` — self-update from the latest release (Phase 6e).
     if let Some(Command::Upgrade) = cli.command {
         return crate::upgrade::run_upgrade().await;
     }
@@ -835,17 +835,17 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         upgrade_rewind_marker(&store, &sessions_dir, id).await?;
     }
 
-    // `modron doctor` — setup diagnostics (Phase 8).
+    // `teumi doctor` — setup diagnostics (Phase 8).
     if let Some(Command::Doctor) = cli.command {
         return run_doctor(&cfg, &working_dir);
     }
 
-    // `modron daemon …` — background engine management (Phase 9).
+    // `teumi daemon …` — background engine management (Phase 9).
     if let Some(Command::Daemon { action }) = &cli.command {
         return run_daemon(action.clone(), &cli, &cfg).await;
     }
 
-    // `modron serve` — the remote-control session server (Phase 2). Built
+    // `teumi serve` — the remote-control session server (Phase 2). Built
     // exactly like `daemon start`: same agent path, long-lived process.
     if let Some(Command::Serve {
         listen,
@@ -895,7 +895,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                         Some("origin"),
                     ))?;
                     Ok(format!(
-                        "handed off session {} on exit; on the next host, run: modron handoff import {}",
+                        "handed off session {} on exit; on the next host, run: teumi handoff import {}",
                         report.session, report.tree_ref
                     ))
                 },
@@ -965,12 +965,12 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         .await;
     }
 
-    // `modron auth …` — subscription token management (Phase 5d X3).
+    // `teumi auth …` — subscription token management (Phase 5d X3).
     if let Some(Command::Auth { action }) = cli.command {
         return crate::auth::run_auth(action, cli.provider.map(|p| p.id())).await;
     }
 
-    // `modron mcp add <preset>` — writes a preset server entry to config.toml.
+    // `teumi mcp add <preset>` — writes a preset server entry to config.toml.
     if let Some(Command::Mcp {
         action: McpAction::Add { preset, force },
     }) = &cli.command
@@ -981,7 +981,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // `modron mcp info …` — server inspection (Phase 5e).
+    // `teumi mcp info …` — server inspection (Phase 5e).
     if let Some(Command::Mcp {
         action: McpAction::Read { name, uri },
     }) = &cli.command
@@ -1013,7 +1013,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         return mcp_trust::run_list(&cfg, &working_dir);
     }
 
-    // `modron bench` — multi-model measurement (Phase 5f).
+    // `teumi bench` — multi-model measurement (Phase 5f).
     if let Some(Command::Bench {
         models,
         list,
@@ -1042,11 +1042,11 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         }
     }
 
-    // `modron chat` — interactive multi-turn REPL (Phase-1c I3).
+    // `teumi chat` — interactive multi-turn REPL (Phase-1c I3).
     if let Some(Command::Chat) = cli.command {
         return run_chat(&cli, &cfg).await;
     }
-    // `modron team`: team mode (V3), one summary, the same engine path as
+    // `teumi team`: team mode (V3), one summary, the same engine path as
     // `/team` in the app.
     if let Some(Command::Team {
         workers,
@@ -1299,7 +1299,7 @@ fn build_agent_with(
 }
 
 /// [`build_agent_with`] that can build an engine with NO provider
-/// (`allow_no_provider`): `modron serve` uses it so the app can open its
+/// (`allow_no_provider`): `teumi serve` uses it so the app can open its
 /// first-run setup instead of the server exiting 1. The engine then names
 /// the provider it wanted in `config.default_provider` and has an empty
 /// `providers` map; a credential saved later is picked up by the server's
@@ -1502,7 +1502,7 @@ fn build_agent_opt(
         })),
         // Set below, once the providers that built are known (see `authed`).
         provider_lookup: None,
-        // Honors a prior `modron rewind` of this session (C2): the
+        // Honors a prior `teumi rewind` of this session (C2): the
         // abandoned range `[cut, end)` stays in the log but never re-enters
         // context; events appended after the rewind (index >= end) do.
         resume_from_event: rewind_marker.map(|m| m.cut),
@@ -2011,7 +2011,7 @@ fn stdout_delta_sink() -> Arc<teumi_core::DeltaSink> {
                 format!(": {reason}")
             };
             eprintln!(
-                "modron: retrying ({retry}), waiting {}s{why}",
+                "teumi: retrying ({retry}), waiting {}s{why}",
                 wait_ms.div_ceil(1000).max(1)
             );
         }
@@ -2140,13 +2140,13 @@ pub(crate) fn load_attachment(path: &Path) -> anyhow::Result<teumi_core::Attachm
     })
 }
 
-/// `modron doctor` (Phase 8): diagnose the setup — API keys, config,
+/// `teumi doctor` (Phase 8): diagnose the setup — API keys, config,
 /// git, PDF support, and the terminal. Every check prints ✓/✗ with an
 /// actionable fix; the exit code reflects overall health.
 fn run_doctor(cfg: &config::Config, working_dir: &Path) -> anyhow::Result<()> {
     let mut healthy = true;
 
-    println!("modron {} — environment check", env!("CARGO_PKG_VERSION"));
+    println!("teumi {} — environment check", env!("CARGO_PKG_VERSION"));
     println!();
 
     // API keys (by provider).
@@ -2261,15 +2261,15 @@ fn run_doctor(cfg: &config::Config, working_dir: &Path) -> anyhow::Result<()> {
 
     println!();
     if healthy {
-        println!("all critical checks passed — run: modron \"your task\"");
+        println!("all critical checks passed — run: teumi \"your task\"");
     } else {
         println!("some checks failed — see the ✗ lines above");
     }
     Ok(())
 }
 
-/// `modron pair [<name>|list|revoke <name>]` (Phase 3): mint, list, and
-/// revoke the device tokens remote clients present on `modron serve`'s
+/// `teumi pair [<name>|list|revoke <name>]` (Phase 3): mint, list, and
+/// revoke the device tokens remote clients present on `teumi serve`'s
 /// non-loopback WebSocket endpoint.
 fn run_pair(name: Option<String>, action: Option<PairAction>) -> anyhow::Result<()> {
     let dir = teumi_server::default_clients_dir()?;
@@ -2277,7 +2277,7 @@ fn run_pair(name: Option<String>, action: Option<PairAction>) -> anyhow::Result<
         Some(PairAction::List) => {
             let devices = teumi_server::list(&dir)?;
             if devices.is_empty() {
-                println!("no paired devices — mint one with `modron pair <name>`");
+                println!("no paired devices — mint one with `teumi pair <name>`");
                 return Ok(());
             }
             for device in devices {
@@ -2292,7 +2292,7 @@ fn run_pair(name: Option<String>, action: Option<PairAction>) -> anyhow::Result<
             }
         }
         None => {
-            // Bare `modron pair [name]`: mint + print. The token is shown
+            // Bare `teumi pair [name]`: mint + print. The token is shown
             // exactly once; the file stores it for verification.
             let device = teumi_server::grant(&dir, name.as_deref().unwrap_or("default"))?;
             let path = dir.join(format!("{}.token", device.name));
@@ -2308,7 +2308,7 @@ fn run_pair(name: Option<String>, action: Option<PairAction>) -> anyhow::Result<
     Ok(())
 }
 
-/// `modron daemon start|status|stop` (Phase 9): the persistent engine.
+/// `teumi daemon start|status|stop` (Phase 9): the persistent engine.
 async fn run_daemon(action: DaemonAction, cli: &Cli, cfg: &config::Config) -> anyhow::Result<()> {
     match action {
         DaemonAction::Status => {
@@ -2322,7 +2322,7 @@ async fn run_daemon(action: DaemonAction, cli: &Cli, cfg: &config::Config) -> an
                     modron_daemon::socket_path()?.display()
                 );
             } else {
-                println!("daemon not running — start with `modron daemon start`");
+                println!("daemon not running — start with `teumi daemon start`");
             }
             Ok(())
         }
@@ -2350,7 +2350,7 @@ async fn run_daemon(action: DaemonAction, cli: &Cli, cfg: &config::Config) -> an
         }
         DaemonAction::Start => {
             if modron_daemon::is_running() {
-                println!("daemon already running — `modron daemon status` for details");
+                println!("daemon already running — `teumi daemon status` for details");
                 return Ok(());
             }
             // Build the engine with the current config.
@@ -2384,7 +2384,7 @@ async fn spawn_mcp_servers(
     cfg: &config::Config,
     working_dir: &Path,
 ) -> anyhow::Result<Vec<McpRegistration>> {
-    // Modron's own [mcp.servers] first, then project servers the user trusted
+    // Teumi's own [mcp.servers] first, then project servers the user trusted
     // for this workspace (V1). A name clash keeps the config entry. The
     // workspace is the effective working dir (`--working-dir`), never the
     // process cwd.
@@ -2780,7 +2780,7 @@ fn build_selector(
     }
 }
 
-/// `modron sessions vacuum --older-than-days N` (Phase 6a): delete sessions
+/// `teumi sessions vacuum --older-than-days N` (Phase 6a): delete sessions
 /// whose last update is older than N days. `--dry-run` lists what would go.
 /// The `.rewind` markers die with their sessions.
 async fn run_sessions_vacuum(
@@ -2825,7 +2825,7 @@ async fn run_sessions_vacuum(
     Ok(())
 }
 
-/// `modron sessions restart <id>` (Phase 6a): same session id, fresh
+/// `teumi sessions restart <id>` (Phase 6a): same session id, fresh
 /// context. The history stays on disk (append-only log) but the resume
 /// marker moves to the log's end, so the next `--resume` starts clean.
 /// Test hook (the fn is buried in the bin crate; phase1b pins the marker
@@ -2861,7 +2861,7 @@ async fn run_sessions_restart(sessions_dir: &Path, id: SessionId) -> anyhow::Res
     Ok(())
 }
 
-/// `modron mcp info <name>` (Phase 5e): spawn one configured server and
+/// `teumi mcp info <name>` (Phase 5e): spawn one configured server and
 /// print its tools (with schema costs), resources, and prompts.
 async fn run_mcp_info(
     cfg: &config::Config,
@@ -2919,7 +2919,7 @@ async fn run_mcp_info(
     Ok(())
 }
 
-/// `modron mcp read <server> <uri>`: read one resource's contents
+/// `teumi mcp read <server> <uri>`: read one resource's contents
 /// (2026-11-12 audit: `read_resource` existed and was tested, but no
 /// surface could reach it).
 async fn run_mcp_read(
@@ -2963,12 +2963,12 @@ async fn mcp_handle(
     Ok(handle)
 }
 
-/// `modron traces <session>`: tabulate the session's TurnTrace rows
+/// `teumi traces <session>`: tabulate the session's TurnTrace rows
 /// (2026-11-12 audit: the harness-observability records were persisted
 /// every turn with no reader anywhere).
 async fn run_traces(sessions_dir: &std::path::Path, session: &str) -> anyhow::Result<()> {
     let id = uuid::Uuid::parse_str(session.trim())
-        .map_err(|_| anyhow::anyhow!("session must be a uuid (see `modron sessions list`)"))?;
+        .map_err(|_| anyhow::anyhow!("session must be a uuid (see `teumi sessions list`)"))?;
     let store = teumi_store::JsonlSessionStore::new(sessions_dir);
     let events = store.load(id).await?;
     let mut rows = Vec::new();
@@ -3133,7 +3133,7 @@ struct BenchRecord {
     duration_ms: u128,
 }
 
-/// One row of the `modron bench` comparison table (and, with `--json`, of
+/// One row of the `teumi bench` comparison table (and, with `--json`, of
 /// the machine-readable output). `completed` is the raw count; the fraction
 /// is derived against the suite size at write time.
 #[derive(serde::Serialize)]
@@ -3147,7 +3147,7 @@ struct BenchComparisonRow {
     cache_pct: Option<f64>,
 }
 
-/// `modron bench` (Phase 5f): run the suite across a model list, print the
+/// `teumi bench` (Phase 5f): run the suite across a model list, print the
 /// per-model comparison, and persist every task record to
 /// `~/.modron/bench/<timestamp>.jsonl` — the accumulating baseline file
 /// PLAN's cost tracking reads from. `--json <path>` additionally writes the
@@ -3457,7 +3457,7 @@ async fn run_bench(
     Ok(())
 }
 
-/// `modron router eval` (Phase-3a R4): score the active selector against the\n/// `modron router eval` (Phase-3a R4): score the active selector against the
+/// `teumi router eval` (Phase-3a R4): score the active selector against the\n/// `teumi router eval` (Phase-3a R4): score the active selector against the
 /// held-out eval set; report accuracy and the catalog-priced cost delta vs.
 /// an always-strong baseline (synthetic 10k-in/1k-out task per example).
 fn run_router_eval(cfg: &config::Config) -> anyhow::Result<()> {
@@ -3528,10 +3528,10 @@ fn run_router_eval(cfg: &config::Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `modron chat` (Phase-1c I3): one session, many turns. Each line is a
+/// `teumi chat` (Phase-1c I3): one session, many turns. Each line is a
 /// task; the transcript (with compaction + memory) carries context across
 /// lines. Errors don't kill the session.
-/// `modron team`: build the agent as a one-shot run does, then run team mode
+/// `teumi team`: build the agent as a one-shot run does, then run team mode
 /// and print its summary.
 async fn run_team_cli(
     cli: &Cli,
@@ -3574,9 +3574,9 @@ async fn run_chat(cli: &Cli, cfg: &config::Config) -> anyhow::Result<()> {
         AgentSinks::for_mode(RunMode::INTERACTIVE_STREAM),
         &mcp,
     )?;
-    println!("modron chat — one session, streaming answers. /exit or Ctrl-D to quit.");
+    println!("teumi chat — one session, streaming answers. /exit or Ctrl-D to quit.");
     if let Some(tag) = crate::upgrade::startup_update_notice() {
-        println!("⬆ modron {tag} is available — run `modron upgrade`");
+        println!("⬆ teumi {tag} is available — run `teumi upgrade`");
     }
     // `--resume <id>` seeds the chat instead of silently starting fresh;
     // bare `--resume` picks up the most recent session.
@@ -3681,7 +3681,7 @@ fn default_sessions_dir() -> PathBuf {
 
 /// The workspace user-memory root for a sessions dir: `<parent>/memory`
 /// (default layout `~/.modron/sessions` → `~/.modron/memory`). Deriving it
-/// from `--sessions-dir` keeps runs and `modron memory` inspectable in tests.
+/// from `--sessions-dir` keeps runs and `teumi memory` inspectable in tests.
 fn memory_root_for(sessions_dir: &Path) -> PathBuf {
     match sessions_dir.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join("memory"),
@@ -3689,7 +3689,7 @@ fn memory_root_for(sessions_dir: &Path) -> PathBuf {
     }
 }
 
-/// `modron memory list|show|forget` (M4): user memory must be inspectable
+/// `teumi memory list|show|forget` (M4): user memory must be inspectable
 /// and forgettable — no silent state. All three operate on the same
 /// `<sessions-parent>/memory` root the run path reads and writes.
 fn run_memory(action: MemoryAction, sessions_dir: &Path, working_dir: &Path) -> anyhow::Result<()> {
@@ -3710,13 +3710,13 @@ fn run_memory(action: MemoryAction, sessions_dir: &Path, working_dir: &Path) -> 
         }
         MemoryAction::Show { title } => match store.read_entry(&title)? {
             Some(body) => println!("{}", body.trim_end()),
-            None => anyhow::bail!("no memory entry titled '{title}' — see `modron memory list`"),
+            None => anyhow::bail!("no memory entry titled '{title}' — see `teumi memory list`"),
         },
         MemoryAction::Forget { title } => {
             if store.forget(&title)? {
                 println!("forgot: {title}");
             } else {
-                anyhow::bail!("no memory entry titled '{title}' — see `modron memory list`");
+                anyhow::bail!("no memory entry titled '{title}' — see `teumi memory list`");
             }
         }
         MemoryAction::Stats => {
@@ -3781,11 +3781,11 @@ fn entry_title_cli(label: &str) -> &str {
     label.get(11..).unwrap_or(label)
 }
 
-/// `modron rewind` (C2): restore the last checkpointed file and print the
+/// `teumi rewind` (C2): restore the last checkpointed file and print the
 /// truncation point. The truncation itself takes effect on the NEXT
 /// `--resume` of that session (the engine skips abandoned events); the
 /// append-only log is never rewritten.
-/// `modron handoff export|import` (C6c): the carrier comes from `[handoff]`.
+/// `teumi handoff export|import` (C6c): the carrier comes from `[handoff]`.
 async fn run_handoff(
     action: HandoffAction,
     sessions_dir: &Path,
@@ -3823,7 +3823,7 @@ async fn run_handoff(
                 }
             }
             println!(
-                "on the next host, run: modron handoff import {}",
+                "on the next host, run: teumi handoff import {}",
                 report.tree_ref
             );
         }
@@ -3850,7 +3850,7 @@ async fn run_handoff(
                     "the session is still handed off from another host; it stays read-only here"
                 );
             } else {
-                println!("resume with: modron --resume={}", report.session);
+                println!("resume with: teumi --resume={}", report.session);
             }
         }
     }
@@ -4040,7 +4040,7 @@ async fn latest_session(
     Ok(sessions.into_iter().next())
 }
 
-/// `modron sessions` (DX1): newest first.
+/// `teumi sessions` (DX1): newest first.
 async fn run_sessions_list(sessions_dir: &Path) -> anyhow::Result<()> {
     const SHOW: usize = 20;
     let store = JsonlSessionStore::new(sessions_dir);
@@ -4104,7 +4104,7 @@ async fn run_sessions_list(sessions_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `modron usage` (Phase-2a D1): aggregate every session's provider-reported
+/// `teumi usage` (Phase-2a D1): aggregate every session's provider-reported
 /// usage events into one per-model table with cache-hit rates and
 /// catalog-estimated costs. Honest zeros when nothing was cached; unknown
 /// models get no invented price.
@@ -4379,15 +4379,15 @@ mod tests {
     #[test]
     fn only_bare_modron_and_modron_tui_start_the_app() {
         let entry = |line: &[&str]| app_entry(&Cli::try_parse_from(line).unwrap());
-        assert!(entry(&["modron"]));
-        assert!(entry(&["modron", "--connect", "unix"]));
-        assert!(entry(&["modron", "tui"]));
-        assert!(!entry(&["modron", "hello there"]), "print mode");
-        assert!(!entry(&["modron", "chat"]));
-        assert!(!entry(&["modron", "acp"]));
-        assert!(!entry(&["modron", "serve"]));
-        assert!(!entry(&["modron", "doctor"]));
-        assert!(!entry(&["modron", "upgrade"]));
+        assert!(entry(&["teumi"]));
+        assert!(entry(&["teumi", "--connect", "unix"]));
+        assert!(entry(&["teumi", "tui"]));
+        assert!(!entry(&["teumi", "hello there"]), "print mode");
+        assert!(!entry(&["teumi", "chat"]));
+        assert!(!entry(&["teumi", "acp"]));
+        assert!(!entry(&["teumi", "serve"]));
+        assert!(!entry(&["teumi", "doctor"]));
+        assert!(!entry(&["teumi", "upgrade"]));
     }
 
     #[tokio::test]
@@ -4581,7 +4581,7 @@ mod tests {
     }
 
     fn pair_for(args: &[&str], cfg: &config::Config, authed: &[&str]) -> Option<PairPlan> {
-        let mut line = vec!["modron"];
+        let mut line = vec!["teumi"];
         line.extend_from_slice(args);
         let cli = Cli::try_parse_from(line).unwrap();
         let authed: Vec<String> = authed.iter().map(|s| s.to_string()).collect();
@@ -4852,7 +4852,7 @@ mod tests {
         let work = dir.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
         let cli = Cli::try_parse_from([
-            "modron",
+            "teumi",
             "--provider",
             "mock",
             "--working-dir",

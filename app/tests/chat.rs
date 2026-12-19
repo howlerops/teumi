@@ -564,7 +564,7 @@ fn a_blank_wide_session_shows_teumi_beside_the_welcome() {
     h.push(&blank);
     let half = |l: &str| l.contains('\u{2580}') || l.contains('\u{2584}');
     h.wait_for("teumi beside the welcome", |s| {
-        s.lines().any(|l| half(l) && l.contains("modron v"))
+        s.lines().any(|l| half(l) && l.contains("teumi v"))
             && s.lines().any(|l| half(l) && l.contains("ctrl+o sessions"))
     });
     // The diadem's gold, in true color or as its xterm-256 entry.
@@ -574,7 +574,7 @@ fn a_blank_wide_session_shows_teumi_beside_the_welcome() {
     teumi_app::chat::set_term_cols(0);
     h.push(&ViewModelSnapshot { model: "m2".into(), ..blank });
     h.wait_for("plain banner", |s| {
-        s.contains("modron v") && !s.lines().any(|l| half(l) && l.contains("modron v"))
+        s.contains("teumi v") && !s.lines().any(|l| half(l) && l.contains("teumi v"))
     });
 }
 
@@ -1163,7 +1163,7 @@ fn a_server_with_no_provider_opens_the_setup_screen_with_the_one_line_reason() {
     h.push(&no_provider_snapshot());
     h.wait_for("setup screen", |s| s.contains("step 1 of 2"));
     let screen = h.screen();
-    assert!(screen.contains("set up modron - step 1 of 2: choose a provider"), "{screen}");
+    assert!(screen.contains("set up teumi - step 1 of 2: choose a provider"), "{screen}");
     assert!(screen.contains("anthropic: no API key \u{2014} add one below"), "{screen}");
     assert!(screen.contains("Anthropic (Claude)"), "the provider list: {screen}");
     assert!(screen.contains("Groq"), "{screen}");
@@ -1200,7 +1200,7 @@ fn a_saved_key_moves_setup_to_the_model_step_and_a_pick_lands_in_the_chat() {
     h.wait_for("step 2", |s| s.contains("step 2 of 2"));
     let screen = h.screen();
     assert!(
-        screen.contains("set up modron - step 2 of 2: pick the default model for groq"),
+        screen.contains("set up teumi - step 2 of 2: pick the default model for groq"),
         "{screen}"
     );
     assert!(screen.contains("llama-3.3-70b - groq"), "{screen}");

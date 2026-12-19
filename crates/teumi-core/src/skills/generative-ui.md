@@ -7,7 +7,7 @@ description: Use when the answer contains a table, chart, or a set of choices th
 
 # generative-ui
 
-Emit rich UI (tables, charts, forms) that modron's clients render
+Emit rich UI (tables, charts, forms) that teumi's clients render
 natively instead of prose.
 
 ## When to use
@@ -63,4 +63,4 @@ Charts:
 - If the user asks for "a table/chart/form of ...", prefer this over
   markdown approximations.
 
-Ported as a modron built-in from the superpowers methodology (MIT, github.com/obra/superpowers).
+Ported as a teumi built-in from the superpowers methodology (MIT, github.com/obra/superpowers).

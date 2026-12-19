@@ -385,7 +385,7 @@ pub fn short(s: &str, max_chars: usize) -> String {
 /// decode (a newer server speaking to an older client). Shared so every
 /// client says the same words.
 pub const UNDECODABLE_FRAME_NOTICE: &str =
-    "received a frame this client version cannot read - some updates may be missing; upgrade modron";
+    "received a frame this client version cannot read - some updates may be missing; upgrade teumi";
 
 /// Character cap for the one-line approval summary. Every client calls
 /// [`approval_summary`] with this value so the prompt reads the same.

@@ -1,4 +1,4 @@
-//! teumi-providers — `ModelProvider` implementations for Modron.
+//! teumi-providers — `ModelProvider` implementations for Teumi.
 //!
 //! LEDGER items: P1 (Anthropic Messages), P2 (OpenAI-compatible chat
 //! completions), P3 (factory from env/config), P4 (retry/backoff with an

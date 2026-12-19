@@ -887,7 +887,7 @@ fn connect_options(options: &LiveOptions) -> ConnectOptions {
 }
 
 /// The title of a shared transcript page (`/share`).
-const SHARE_TITLE: &str = "modron session";
+const SHARE_TITLE: &str = "teumi session";
 
 /// Runs a call that needs the attached session. With none, the shared
 /// no-session word is the snapshot's error (the call is refused locally).

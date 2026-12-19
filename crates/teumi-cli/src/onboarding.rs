@@ -39,7 +39,7 @@ pub fn option_for_provider(provider_id: &str) -> Option<teumi_core::auth::Provid
 
 /// The env file where onboarding saves keys: `~/.config/modron/env`
 /// (or `<MODRON_CONFIG>/env` when that override is set) — shared with
-/// `modron auth` and the TUI `/auth` command via `teumi_core::auth`.
+/// `teumi auth` and the TUI `/auth` command via `teumi_core::auth`.
 pub fn env_file() -> anyhow::Result<PathBuf> {
     teumi_core::auth::env_file().map_err(|e| anyhow::anyhow!("cannot resolve env file: {e}"))
 }
@@ -91,12 +91,12 @@ pub fn run_onboarding() -> anyhow::Result<String> {
 
     writeln!(stdout)?;
     writeln!(stdout, "  ╭─────────────────────────────────────────────╮")?;
-    writeln!(stdout, "  │   ✦ modron — first-run setup                │")?;
+    writeln!(stdout, "  │   ✦ teumi — first-run setup                │")?;
     writeln!(stdout, "  ╰─────────────────────────────────────────────╯")?;
     writeln!(stdout)?;
 
     // Reuse-first (jcode onboarding pattern): other agent CLIs on this
-    // machine may already hold sign-ins Modron speaks natively — offer
+    // machine may already hold sign-ins Teumi speaks natively — offer
     // them before the manual provider list.
     let detected = teumi_core::auth::discovery::find_existing_signins();
     if !detected.is_empty() {
@@ -299,7 +299,7 @@ fn manual_provider_flow(
     save_and_confirm(opt, &key)
 }
 
-/// Claude subscription OAuth (same wire as `modron auth login` / omp).
+/// Claude subscription OAuth (same wire as `teumi auth login` / omp).
 fn claude_subscription_flow(stdout: &mut std::io::Stdout) -> anyhow::Result<String> {
     use std::io::Write as _;
     tokio::task::block_in_place(|| {
@@ -384,7 +384,7 @@ mod tests {
     #[test]
     fn env_file_is_under_config_dir() {
         let path = env_file().unwrap();
-        assert!(path.to_string_lossy().contains("modron"));
+        assert!(path.to_string_lossy().contains("teumi"));
         assert!(path.to_string_lossy().contains("env"));
     }
 }

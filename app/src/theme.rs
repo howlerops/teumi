@@ -124,7 +124,7 @@ impl FileStore {
             .or_else(|| {
                 std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
             })?;
-        Some(base.join("modron").join("app.toml"))
+        Some(base.join("teumi").join("app.toml"))
     }
 }
 
@@ -157,13 +157,13 @@ impl Store for FileStore {
     }
 }
 
-/// The web's store: the page's localStorage (`modron.theme`). Every access
+/// The web's store: the page's localStorage (`teumi.theme`). Every access
 /// may fail (private windows, blocked storage): a failure reads as no value.
 #[cfg(target_arch = "wasm32")]
 pub struct LocalStore;
 
 #[cfg(target_arch = "wasm32")]
-const LOCAL_KEY: &str = "modron.theme";
+const LOCAL_KEY: &str = "teumi.theme";
 
 #[cfg(target_arch = "wasm32")]
 impl Store for LocalStore {

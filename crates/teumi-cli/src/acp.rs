@@ -1,13 +1,13 @@
-//! modron-acp — Agent Client Protocol server (Phase 5d X1): Modron inside
+//! modron-acp — Agent Client Protocol server (Phase 5d X1): Teumi inside
 //! editors that speak ACP (Zed first). JSON-RPC 2.0 over stdio, mirroring
 //! the MCP client's transport discipline.
 //!
 //! Implemented surface (the subset an editor needs for a working agent):
 //! - `initialize` → protocol version + capabilities
 //! - `session/new` → creates an agent session bound to a working directory
-//! - `session/load` → binds an ACP session to an existing Modron session
+//! - `session/load` → binds an ACP session to an existing Teumi session
 //! - `session/prompt` → runs the engine (first prompt: `run_task`;
-//!   subsequent: `run_task_resuming` — ACP sessions map to Modron sessions).
+//!   subsequent: `run_task_resuming` — ACP sessions map to Teumi sessions).
 //!   An unknown `sessionId` is a JSON-RPC error (-32602).
 //! - `session/cancel` (notification) → aborts the running prompt; the
 //!   prompt answers `{stopReason: "cancelled"}`
@@ -20,7 +20,7 @@
 //! goes through one queue and is written as it arrives, in the order the
 //! engine produced it.
 //!
-//! Deliberately not yet: fs proxies (Modron tools run locally in the session
+//! Deliberately not yet: fs proxies (Teumi tools run locally in the session
 //! cwd), MCP-over-ACP passthrough.
 
 use crate::{build_agent_with, config, spawn_mcp_servers, AgentSinks, Cli};
@@ -185,14 +185,14 @@ pub fn route_initialize(params: &Value) -> Value {
     initialize_result()
 }
 
-/// `session/load`: the editor passes a Modron session id (from a previous
-/// run's footer or `modron sessions`); we hand back a fresh ACP session id
-/// whose first prompt will resume that Modron session.
+/// `session/load`: the editor passes a Teumi session id (from a previous
+/// run's footer or `teumi sessions`); we hand back a fresh ACP session id
+/// whose first prompt will resume that Teumi session.
 pub fn load_session_result(session_id: &str) -> Value {
     json!({"sessionId": session_id})
 }
 
-/// Validate a session/load request: returns the Modron session id to bind.
+/// Validate a session/load request: returns the Teumi session id to bind.
 pub fn session_load_id(params: &Value) -> Option<String> {
     params
         .get("sessionId")
@@ -491,7 +491,7 @@ impl AcpHub {
     }
 }
 
-/// An ACP session: the Modron resume id plus a per-session Engine clone whose
+/// An ACP session: the Teumi resume id plus a per-session Engine clone whose
 /// working_dir follows the editor-supplied cwd.
 struct AcSession {
     resume: Option<teumi_core::SessionId>,
@@ -567,7 +567,7 @@ impl Server {
                     Err(_) => self.reply_err(
                         id,
                         -32602,
-                        "invalid sessionId (expected a Modron session uuid)",
+                        "invalid sessionId (expected a Teumi session uuid)",
                     ),
                 },
             },
@@ -708,9 +708,9 @@ impl Server {
 }
 
 /// Run the ACP server over `input`/`output` (Phase 5d X1). Production passes
-/// stdin/stdout; tests pass in-memory pipes. ACP sessions map onto Modron
+/// stdin/stdout; tests pass in-memory pipes. ACP sessions map onto Teumi
 /// sessions lazily: `session/new` returns an opaque id; the first
-/// `session/prompt` creates the Modron session, later prompts resume it.
+/// `session/prompt` creates the Teumi session, later prompts resume it.
 ///
 /// Approvals: mutating tools in Ask mode raise `session/request_permission`
 /// against the editor (allow/deny once) — the safety gate survives the
@@ -774,7 +774,7 @@ where
     Ok(())
 }
 
-/// `modron acp`: the agent is built from the same CLI config as every other
+/// `teumi acp`: the agent is built from the same CLI config as every other
 /// front end, with the editor as the approver.
 pub(crate) async fn run_acp(cli: &Cli, cfg: &config::Config) -> anyhow::Result<()> {
     let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await?;

@@ -1,6 +1,6 @@
 //! Terminal startup: which server the app talks to, and whether it starts
 //! one. The decision is pure ([`decide`]): the websocket probe, the unix
-//! socket probe and the `modron` binary lookup are injected, so every branch
+//! socket probe and the `teumi` binary lookup are injected, so every branch
 //! is testable. The I/O helpers ([`probe_ws`], [`probe_unix`], [`find_bin`],
 //! [`ServerChild`]) are small and only the terminal binary uses them. Native
 //! only (the web build never starts a process).
@@ -29,7 +29,7 @@ const KILL_GRACE: Duration = Duration::from_secs(2);
 
 /// The usage text printed by `--help` and after a bad argument.
 pub const USAGE: &str =
-    "usage: modron-app-tui [--demo | --url <ws url> | --socket <path>] [--token <t>]
+    "usage: teumi-app-tui [--demo | --url <ws url> | --socket <path>] [--token <t>]
                  [--session <uuid> | --new | --continue] [--provider <p>] [--model <m>]
                  [--keep-server] [--insecure-lan]
                  [--yolo] [--effort <low|medium|high|xhigh|max>] [--goal <text>]
@@ -38,17 +38,17 @@ pub const USAGE: &str =
                  [--working-dir <dir>] [--sessions-dir <dir>]
   no flags: the unix socket (~/.modron/serve.sock) when it answers, else the
             server at MODRON_URL or ws://127.0.0.1:7699; if nothing answers
-            there, start `modron serve` on that port
+            there, start `teumi serve` on that port
   --resume <id> is --session; --approve-all is --yolo
   --yolo, --effort, --goal, --agent, --sandbox, --allow and --deny set the
             attached session's config (future turns only)
   --provider, --model, --working-dir and --sessions-dir go to a server the
             app starts; they are refused when attaching to a running one
   --insecure-lan allows plain ws:// to a non-loopback host (trusted LAN only)
-  env: MODRON_URL (server url), MODRON_BIN (the modron binary),
+  env: MODRON_URL (server url), MODRON_BIN (the teumi binary),
        MODRON_DEVICE_TOKEN (device token, when --token is not given)
-  log of a server the app starts: $XDG_STATE_HOME/modron/app-serve.log
-               (or ~/.local/state/modron/app-serve.log)";
+  log of a server the app starts: $XDG_STATE_HOME/teumi/app-serve.log
+               (or ~/.local/state/teumi/app-serve.log)";
 
 /// The parsed command line.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -246,7 +246,7 @@ pub enum Plan {
     /// Connect to a server that is (or may be) already running. `url` is a
     /// ws(s) address with any `?token=` removed, or `unix:<path>`.
     Connect { url: String, source: Source },
-    /// Start `modron serve --listen <listen>` as our child, then connect.
+    /// Start `teumi serve --listen <listen>` as our child, then connect.
     Spawn { url: String, listen: String, bin: PathBuf },
     /// Nothing to connect to and no way to start it. `reason` is shown.
     Fail { reason: String },
@@ -302,7 +302,7 @@ pub fn decide(
         Some(bin) => Plan::Spawn { listen: endpoint.listen_addr(), url, bin },
         None => Plan::Fail {
             reason: format!(
-                "nothing answers at {url}, and no modron binary was found \
+                "nothing answers at {url}, and no teumi binary was found \
                  (looked at MODRON_BIN, next to this app, and on PATH)"
             ),
         },
@@ -334,8 +334,9 @@ fn connect_plan(args: &Args, url: String, source: Source) -> Plan {
 }
 
 /// The binary lookup: `MODRON_BIN` when set (and it must be a file: no
-/// silent fallback), else `modron` next to the app's executable, else
-/// `modron` on `PATH`.
+/// silent fallback), else `teumi` next to the app's executable, else
+/// `teumi` on `PATH`. The pre-rename `modron` is the last resort in each
+/// place (an old install whose server binary was never replaced).
 pub fn find_bin(
     env_bin: Option<&str>,
     exe_dir: Option<&Path>,
@@ -346,18 +347,30 @@ pub fn find_bin(
         let bin = PathBuf::from(bin);
         return is_file(&bin).then_some(bin);
     }
-    if let Some(dir) = exe_dir {
-        let candidate = dir.join("modron");
-        if is_file(&candidate) {
-            return Some(candidate);
+    for name in ["teumi", LEGACY_BIN] {
+        if let Some(dir) = exe_dir {
+            let candidate = dir.join(name);
+            if is_file(&candidate) {
+                return Some(candidate);
+            }
         }
     }
-    path_var?
-        .split(':')
-        .filter(|dir| !dir.is_empty())
-        .map(|dir| Path::new(dir).join("modron"))
-        .find(|candidate| is_file(candidate))
+    for name in ["teumi", LEGACY_BIN] {
+        let found = path_var
+            .into_iter()
+            .flat_map(|p| p.split(':'))
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| Path::new(dir).join(name))
+            .find(|candidate| is_file(candidate));
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
 }
+
+/// The server binary's name before the rename (old installs).
+const LEGACY_BIN: &str = "modron";
 
 /// The `ws://host:port/path` parts of a server address.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -446,12 +459,12 @@ pub fn probe_ws(url: &str) -> bool {
 }
 
 /// Where the log of a server the app starts goes:
-/// `$XDG_STATE_HOME/modron/app-serve.log`, else `~/.local/state/modron/`.
+/// `$XDG_STATE_HOME/teumi/app-serve.log`, else `~/.local/state/teumi/`.
 pub fn log_path(xdg_state_home: Option<&str>, home: Option<&str>) -> PathBuf {
     let dir = match (xdg_state_home.filter(|s| !s.is_empty()), home.filter(|s| !s.is_empty())) {
-        (Some(xdg), _) => PathBuf::from(xdg).join("modron"),
-        (None, Some(home)) => PathBuf::from(home).join(".local/state/modron"),
-        (None, None) => std::env::temp_dir().join("modron"),
+        (Some(xdg), _) => PathBuf::from(xdg).join("teumi"),
+        (None, Some(home)) => PathBuf::from(home).join(".local/state/teumi"),
+        (None, None) => std::env::temp_dir().join("teumi"),
     };
     dir.join("app-serve.log")
 }
@@ -473,7 +486,7 @@ pub struct ServerSpec {
     pub sessions_dir: Option<String>,
 }
 
-/// A `modron serve` the app started. It is the app's child: dropping it
+/// A `teumi serve` the app started. It is the app's child: dropping it
 /// stops the server (SIGTERM, then SIGKILL after two seconds) unless
 /// [`ServerChild::detach`] was called (`--keep-server`).
 pub struct ServerChild {
@@ -525,14 +538,14 @@ impl ServerChild {
         let deadline = Instant::now() + timeout;
         loop {
             if let Ok(Some(status)) = server.child.try_wait() {
-                return Err(format!("modron serve exited ({status}); see {}", spec.log.display()));
+                return Err(format!("teumi serve exited ({status}); see {}", spec.log.display()));
             }
             if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
                 return Ok(server);
             }
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "modron serve did not listen on {} within {}s; see {}",
+                    "teumi serve did not listen on {} within {}s; see {}",
                     spec.listen,
                     timeout.as_secs(),
                     spec.log.display()
@@ -704,7 +717,7 @@ mod tests {
 
     #[test]
     fn nothing_answering_and_a_binary_spawns_on_the_port() {
-        let bin = PathBuf::from("/opt/modron");
+        let bin = PathBuf::from("/opt/teumi");
         let plan = decide(
             &args(),
             &env(Some("ws://localhost:7124")),
@@ -721,7 +734,7 @@ mod tests {
     #[test]
     fn nothing_answering_and_no_binary_fails_with_a_reason() {
         match decide(&args(), &env(None), |_| false, |_| false, || None) {
-            Plan::Fail { reason } => assert!(reason.contains("no modron binary"), "{reason}"),
+            Plan::Fail { reason } => assert!(reason.contains("no teumi binary"), "{reason}"),
             other => panic!("expected a failure, got {other:?}"),
         }
     }
@@ -765,31 +778,56 @@ mod tests {
             &env(Some("ws://127.0.0.1:7126")),
             |_| false,
             |_| false,
-            || Some(PathBuf::from("/opt/modron")),
+            || Some(PathBuf::from("/opt/teumi")),
         );
         assert!(matches!(plan, Plan::Spawn { .. }), "{plan:?}");
     }
 
     #[test]
     fn env_bin_is_used_only_when_it_is_a_file() {
-        let is_file = |p: &Path| p == Path::new("/x/modron");
-        assert_eq!(find_bin(Some("/x/modron"), None, None, is_file), Some("/x/modron".into()));
+        let is_file = |p: &Path| p == Path::new("/x/teumi");
+        assert_eq!(find_bin(Some("/x/teumi"), None, None, is_file), Some("/x/teumi".into()));
         // Set but missing: no fallback to PATH.
-        assert_eq!(find_bin(Some("/y/modron"), None, Some("/x"), is_file), None);
+        assert_eq!(find_bin(Some("/y/teumi"), None, Some("/x"), is_file), None);
     }
 
     #[test]
     fn exe_dir_beats_path_and_path_is_searched_in_order() {
-        let is_file = |p: &Path| p == Path::new("/app/modron") || p == Path::new("/b/modron");
+        let is_file = |p: &Path| p == Path::new("/app/teumi") || p == Path::new("/b/teumi");
         assert_eq!(
             find_bin(None, Some(Path::new("/app")), Some("/a:/b"), is_file),
-            Some("/app/modron".into())
+            Some("/app/teumi".into())
         );
         assert_eq!(
             find_bin(None, Some(Path::new("/z")), Some("/a::/b"), is_file),
-            Some("/b/modron".into())
+            Some("/b/teumi".into())
         );
         assert_eq!(find_bin(None, None, None, is_file), None);
+    }
+
+    #[test]
+    fn an_old_modron_server_binary_is_the_last_resort() {
+        let only_old = |p: &Path| p == Path::new("/app/modron") || p == Path::new("/b/modron");
+        assert_eq!(
+            find_bin(None, Some(Path::new("/app")), Some("/a:/b"), only_old),
+            Some("/app/modron".into())
+        );
+        assert_eq!(
+            find_bin(None, Some(Path::new("/z")), Some("/a:/b"), only_old),
+            Some("/b/modron".into())
+        );
+        // The new name wins over the old one in the same directory and
+        // across PATH.
+        let both = |p: &Path| {
+            p == Path::new("/app/modron")
+                || p == Path::new("/app/teumi")
+                || p == Path::new("/b/teumi")
+        };
+        assert_eq!(find_bin(None, Some(Path::new("/app")), None, both), Some("/app/teumi".into()));
+        assert_eq!(
+            find_bin(None, Some(Path::new("/z")), Some("/a:/b"), both),
+            Some("/b/teumi".into())
+        );
     }
 
     #[test]
@@ -912,10 +950,10 @@ mod tests {
 
     #[test]
     fn log_path_prefers_xdg_then_home() {
-        assert_eq!(log_path(Some("/s"), Some("/h")), PathBuf::from("/s/modron/app-serve.log"));
+        assert_eq!(log_path(Some("/s"), Some("/h")), PathBuf::from("/s/teumi/app-serve.log"));
         assert_eq!(
             log_path(Some(""), Some("/h")),
-            PathBuf::from("/h/.local/state/modron/app-serve.log")
+            PathBuf::from("/h/.local/state/teumi/app-serve.log")
         );
     }
 
@@ -965,7 +1003,7 @@ mod stale_socket_tests {
             &env,
             |_| false,
             probe_unix,
-            || Some(PathBuf::from("modron")),
+            || Some(PathBuf::from("teumi")),
         );
         assert!(
             matches!(plan, Plan::Spawn { .. }),

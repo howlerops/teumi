@@ -43,7 +43,7 @@ pub struct AnthropicProvider {
     refresh_lock: tokio::sync::Mutex<()>,
     /// Where a newer subscription sign-in is read from before each request
     /// (the stored token file for a client built from the environment).
-    /// A sign-in made while modron runs then takes effect on the next
+    /// A sign-in made while teumi runs then takes effect on the next
     /// turn, with no restart; `None` keeps the tokens it was built with.
     sign_in_source: Option<SignInSource>,
     /// API key to restore when a followed subscription sign-in is removed
@@ -286,7 +286,7 @@ impl AnthropicProvider {
             return Ok(true); // another task in this process refreshed
         }
         // Cross-process (E8): hold the file lock, then re-read the token
-        // file. Another Modron process may have rotated the tokens while we
+        // file. Another Teumi process may have rotated the tokens while we
         // waited; adopt them instead of replaying a dead refresh token.
         let _file_lock = match oauth::auth_file() {
             Ok(path) => Some(teumi_core::auth::RefreshFileLock::acquire(&path).await),
@@ -1400,7 +1400,7 @@ struct AnthropicUsage {
     cache_creation_input_tokens: Option<u64>,
 }
 
-/// Modron's `Usage.input_tokens` meaning (E3): every prompt token billed for
+/// Teumi's `Usage.input_tokens` meaning (E3): every prompt token billed for
 /// the request. Anthropic reports `input_tokens` EXCLUDING cache reads and
 /// writes, so the three counts are summed here (saturating).
 fn billed_input_tokens(input: u64, cache_read: u64, cache_creation: u64) -> u64 {
@@ -1685,7 +1685,7 @@ mod tests {
             system[1]["text"].as_str().unwrap(),
             "You are Claude Code, Anthropic's official CLI for Claude."
         );
-        assert_eq!(system[2]["text"].as_str().unwrap(), "You are Modron.");
+        assert_eq!(system[2]["text"].as_str().unwrap(), "You are Teumi.");
         assert_eq!(body["tools"][0]["name"], "_glob");
         assert!(body["metadata"]["user_id"]
             .as_str()
@@ -1704,7 +1704,7 @@ mod tests {
         let body = key_provider.request_body(&sample_request());
         assert_eq!(
             body["system"][0]["text"].as_str().unwrap(),
-            "You are Modron."
+            "You are Teumi."
         );
         assert_eq!(body["tools"][0]["name"], "glob");
         assert!(body.get("metadata").is_none());
@@ -1757,7 +1757,7 @@ mod tests {
     fn sample_request() -> TurnRequest {
         TurnRequest {
             model: "claude-sonnet-4-5".into(),
-            system: "You are Modron.".into(),
+            system: "You are Teumi.".into(),
             messages: vec![
                 Message::user("list the rust files"),
                 {
@@ -1990,7 +1990,7 @@ mod tests {
         let system = body["system"].as_array().unwrap();
         assert_eq!(system.len(), 1);
         assert_eq!(system[0]["type"], "text");
-        assert_eq!(system[0]["text"], "You are Modron.");
+        assert_eq!(system[0]["text"], "You are Teumi.");
         assert_eq!(system[0]["cache_control"]["type"], "ephemeral");
 
         let messages = body["messages"].as_array().unwrap();
@@ -2085,7 +2085,7 @@ mod tests {
     fn system_without_tools_has_single_breakpoint() {
         let req = TurnRequest {
             model: "claude-sonnet-4-5".into(),
-            system: "You are Modron.".into(),
+            system: "You are Teumi.".into(),
             messages: vec![Message::user("hi")],
             tools: vec![],
             max_tokens: 16,
@@ -2098,7 +2098,7 @@ mod tests {
         let system = body["system"].as_array().unwrap();
         assert_eq!(system.len(), 1);
         assert_eq!(system[0]["type"], "text");
-        assert_eq!(system[0]["text"], "You are Modron.");
+        assert_eq!(system[0]["text"], "You are Teumi.");
         assert_eq!(system[0]["cache_control"]["type"], "ephemeral");
         assert_eq!(prefix_markers(&body), 1);
     }

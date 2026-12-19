@@ -6,7 +6,7 @@ use teumi_mcp::{McpServerHandle, McpTool};
 
 #[tokio::test]
 async fn echo_server_round_trips() {
-    let bin = env!("CARGO_BIN_EXE_modron-mcp-echo");
+    let bin = env!("CARGO_BIN_EXE_teumi-mcp-echo");
     let (handle, tools) = McpServerHandle::spawn("echo", bin, &[], &[]).await.unwrap();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name, "echo");
@@ -17,16 +17,16 @@ async fn echo_server_round_trips() {
 
     let mut handle = handle.lock().await;
     let result = handle
-        .call_tool("echo", json!({"message": "hello modron"}))
+        .call_tool("echo", json!({"message": "hello teumi"}))
         .await
         .unwrap();
     assert!(!result.is_error);
-    assert_eq!(result.content, "hello modron");
+    assert_eq!(result.content, "hello teumi");
 }
 
 #[tokio::test]
 async fn mcp_tool_bridge_maps_names_and_errors() {
-    let bin = env!("CARGO_BIN_EXE_modron-mcp-echo");
+    let bin = env!("CARGO_BIN_EXE_teumi-mcp-echo");
     let (handle, tools) = McpServerHandle::spawn("srv", bin, &[], &[]).await.unwrap();
     let tool = McpTool::new(handle.clone(), "srv", tools.into_iter().next().unwrap());
     assert_eq!(tool.qualified_name(), "mcp__srv__echo");
@@ -61,7 +61,7 @@ async fn failing_command_is_an_actionable_error() {
 
 #[tokio::test]
 async fn resources_and_prompts_round_trip() {
-    let bin = env!("CARGO_BIN_EXE_modron-mcp-echo");
+    let bin = env!("CARGO_BIN_EXE_teumi-mcp-echo");
     let (handle, _tools) = McpServerHandle::spawn("echo", bin, &[], &[]).await.unwrap();
     let mut handle = handle.lock().await;
 
@@ -83,7 +83,7 @@ async fn resources_and_prompts_round_trip() {
 /// boundary into the wide characters.
 #[tokio::test]
 async fn multibyte_output_survives_buffer_boundaries() {
-    let bin = env!("CARGO_BIN_EXE_modron-mcp-echo");
+    let bin = env!("CARGO_BIN_EXE_teumi-mcp-echo");
     let (handle, _) = McpServerHandle::spawn("echo", bin, &[], &[]).await.unwrap();
     let mut handle = handle.lock().await;
     // The echo tool repeats the message: 8190 ASCII chars (lands the

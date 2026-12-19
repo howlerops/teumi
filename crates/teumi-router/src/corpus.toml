@@ -1,6 +1,6 @@
-# Modron routing corpus (Phase-3a R3) — labeled task examples per tier.
+# Teumi routing corpus (Phase-3a R3) — labeled task examples per tier.
 # `[cheap]`/`[strong]` seed the centroids; `[eval_cheap]`/`[eval_strong]` are
-# HELD OUT from fitting — they are what `modron router eval` scores. Edit
+# HELD OUT from fitting — they are what `teumi router eval` scores. Edit
 # examples here to retune routing; the centroids are recomputed at startup.
 
 [[cheap]]

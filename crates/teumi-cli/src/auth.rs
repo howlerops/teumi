@@ -2,7 +2,7 @@
 //! Claude-subscription holders, so `--provider anthropic` can run on a
 //! Pro/Max plan instead of API keys.
 //!
-//! Flow (PKCE, RFC 7636): `modron auth login claude` prints the authorize
+//! Flow (PKCE, RFC 7636): `teumi auth login claude` prints the authorize
 //! URL and opens a localhost callback listener; the code exchanges at
 //! api.anthropic.com and refreshes at platform.claude.com (Claude Code /
 //! omp wire). Tokens persist 0600 under `~/.modron/auth/`.
@@ -19,7 +19,7 @@ use anyhow::anyhow;
 
 // ── Commands ──────────────────────────────────────────────────────────────
 
-/// `modron auth` family: token/OAuth management for every provider.
+/// `teumi auth` family: token/OAuth management for every provider.
 pub(super) async fn run_auth(action: AuthAction, provider: Option<&str>) -> anyhow::Result<()> {
     match action {
         AuthAction::Login => match login_route(provider)? {
@@ -39,7 +39,7 @@ pub(super) async fn run_auth(action: AuthAction, provider: Option<&str>) -> anyh
     }
 }
 
-/// The sign-in `modron auth login` runs. The global `--provider` flag picks
+/// The sign-in `teumi auth login` runs. The global `--provider` flag picks
 /// it; omitted keeps the Claude subscription login it has always run.
 #[derive(Debug, PartialEq, Eq)]
 enum LoginRoute {
@@ -53,7 +53,7 @@ fn login_route(provider: Option<&str>) -> anyhow::Result<LoginRoute> {
         Some("chatgpt") => Ok(LoginRoute::ChatGpt),
         Some(other) => Err(anyhow!(
             "`auth login` signs in to anthropic or chatgpt, not `{other}` \
-             (API keys: `modron auth set {other}`)"
+             (API keys: `teumi auth set {other}`)"
         )),
     }
 }
@@ -64,8 +64,8 @@ fn chatgpt_status(
 ) -> String {
     match stored {
         Ok(Some(auth)) => format!("{} (OAuth)", teumi_core::auth::mask_key(&auth.access_token)),
-        Ok(None) => "— (run `modron auth login --provider chatgpt`)".to_string(),
-        Err(e) => format!("unreadable ({e}) — run `modron auth login --provider chatgpt`"),
+        Ok(None) => "— (run `teumi auth login --provider chatgpt`)".to_string(),
+        Err(e) => format!("unreadable ({e}) — run `teumi auth login --provider chatgpt`"),
     }
 }
 
@@ -154,7 +154,7 @@ fn search_key_env(id: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// Non-interactive: `modron auth set <provider> <key>`.
+/// Non-interactive: `teumi auth set <provider> <key>`.
 fn set_key(provider: &str, key: &str) -> anyhow::Result<()> {
     if key.trim().is_empty() {
         anyhow::bail!("empty key");
@@ -171,7 +171,7 @@ fn set_key(provider: &str, key: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     let opt = crate::onboarding::option_for_provider(provider).ok_or_else(|| {
-        anyhow!("unknown provider `{provider}` — run `modron auth add` to pick one")
+        anyhow!("unknown provider `{provider}` — run `teumi auth add` to pick one")
     })?;
     let path = crate::onboarding::env_file()?;
     teumi_core::auth::set_key_in_env_file(&path, opt.env_var, key)?;
@@ -208,7 +208,7 @@ fn print_status() -> anyhow::Result<()> {
             "Claude subscription ",
             teumi_core::auth::mask_key(&tokens.access_token)
         ),
-        None => println!("{:<17} — (run `modron auth login`)", "Claude subscription "),
+        None => println!("{:<17} — (run `teumi auth login`)", "Claude subscription "),
     }
     println!(
         "{:<17} {}",
@@ -248,7 +248,7 @@ fn logout(provider: Option<&str>) -> anyhow::Result<()> {
         }
         Some(provider) => {
             let opt = crate::onboarding::option_for_provider(provider).ok_or_else(|| {
-                anyhow!("unknown provider `{provider}` — run `modron auth add` to pick one")
+                anyhow!("unknown provider `{provider}` — run `teumi auth add` to pick one")
             })?;
             let path = crate::onboarding::env_file()?;
             if teumi_core::auth::remove_key_from_env_file(&path, opt.env_var)? {
@@ -391,7 +391,7 @@ mod tests {
         assert_eq!(login_route(Some("chatgpt")).unwrap(), LoginRoute::ChatGpt);
         let err = login_route(Some("zai")).unwrap_err().to_string();
         assert!(err.contains("not `zai`"), "{err}");
-        assert!(err.contains("modron auth set zai"), "{err}");
+        assert!(err.contains("teumi auth set zai"), "{err}");
     }
 
     #[test]
@@ -408,7 +408,7 @@ mod tests {
 
         let absent = chatgpt_status(Ok(None));
         assert!(
-            absent.contains("modron auth login --provider chatgpt"),
+            absent.contains("teumi auth login --provider chatgpt"),
             "{absent}"
         );
 

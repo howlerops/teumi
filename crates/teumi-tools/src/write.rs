@@ -300,11 +300,11 @@ mod protection_tests {
     async fn protected_names_match_case_insensitively() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".GIT/hooks")).unwrap();
-        std::fs::create_dir_all(dir.path().join(".Modron")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".Teumi")).unwrap();
         for path in [
             ".GIT/hooks/x",
             "agents.md",
-            ".Modron/config.toml",
+            ".Teumi/config.toml",
             "claude.md",
         ] {
             let outcome = WriteTool

@@ -1301,7 +1301,7 @@ body second
         // sanitized, stable, hash-suffixed treatment.
         let root = tempdir().unwrap();
         let work = tempdir().unwrap();
-        let nested = work.path().join("docs").join("projects").join("modron");
+        let nested = work.path().join("docs").join("projects").join("teumi");
         std::fs::create_dir_all(&nested).unwrap();
         let store = store_for(root.path(), &nested);
         let slug = store.slug();

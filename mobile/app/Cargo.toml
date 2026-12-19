@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# Its own workspace root: the nsh app builds outside the modron workspace
+# Its own workspace root: the nsh app builds outside the teumi workspace
 # (mobile/rust-core joins it as a path dependency instead).
 [workspace]
 

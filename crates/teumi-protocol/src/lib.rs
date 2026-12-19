@@ -554,8 +554,8 @@ pub enum Payload {
         provider: String,
         key: String,
     },
-    /// Remove a provider's saved credential: the API key line in Modron's
-    /// env file and Modron's own stored sign-in tokens. Never another
+    /// Remove a provider's saved credential: the API key line in Teumi's
+    /// env file and Teumi's own stored sign-in tokens. Never another
     /// tool's files; a credential that only another tool holds is refused.
     /// Answered by a correlated `note` (what was removed, or the refusal)
     /// and followed by a fresh `auth_providers` frame to the requester.
@@ -566,7 +566,7 @@ pub enum Payload {
     AuthRemove { session_id: Uuid, provider: String },
     /// Reuse a sign-in another tool on the SERVER's machine already holds
     /// (Claude Code, Codex CLI), as listed in
-    /// [`ProviderSetupWire::reusable`]: the server copies it into Modron's
+    /// [`ProviderSetupWire::reusable`]: the server copies it into Teumi's
     /// own store and reloads its providers. Answered by a correlated `note`
     /// and followed by a fresh `auth_providers` frame, like `auth_set_key`.
     AuthReuse { session_id: Uuid, provider: String },
@@ -904,7 +904,7 @@ pub struct ProviderSetupWire {
     /// One line for the setup screen, e.g. `anthropic: no API key - add one
     /// below`.
     pub reason: String,
-    /// Sign-ins another tool on the server's machine holds that Modron can
+    /// Sign-ins another tool on the server's machine holds that Teumi can
     /// reuse (`auth_reuse`) instead of a new sign-in. Empty when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reusable: Vec<ReusableSigninWire>,

@@ -46,7 +46,7 @@ pub struct ServerState {
     /// Session -> share key (minted by /remote-control; used to auth
     /// page publishes).
     pub rc_keys: std::sync::Mutex<HashMap<SessionId, String>>,
-    /// Set when `modron serve` starts its exit (see `BoundServer::begin_exit`).
+    /// Set when `teumi serve` starts its exit (see `BoundServer::begin_exit`).
     /// A registration stopped after this keeps its portal entry, so the
     /// portal lists the session offline instead of racing a DELETE against
     /// the process exit.
@@ -1931,7 +1931,7 @@ async fn handle_auth_set_key(
 
 /// AuthReuse (local connections only, like auth_set_key): copy a sign-in
 /// another tool on this machine holds (Claude Code, Codex CLI) into
-/// Modron's own store, reload the providers, then answer with a correlated
+/// Teumi's own store, reload the providers, then answer with a correlated
 /// `note` and a fresh `auth_providers` frame. The other tool keeps its copy.
 fn handle_auth_reuse(
     state: &Arc<ServerState>,
@@ -2020,7 +2020,7 @@ pub fn reusable_signins() -> Vec<teumi_protocol::ReusableSigninWire> {
 }
 
 /// AuthRemove (local connections only, like auth_set_key): delete what
-/// Modron stored for a provider (the env-file key line and Modron's own
+/// Teumi stored for a provider (the env-file key line and Teumi's own
 /// OAuth tokens), then answer with a correlated `note` and a fresh
 /// `auth_providers` frame so the rows update.
 ///
@@ -2054,7 +2054,7 @@ fn handle_auth_remove(
             let mut text = format!("{}: {}", info.name, removed.describe());
             if std::env::var(info.env_var).is_ok() {
                 text.push_str(
-                    "; a key is still set in this server's environment (unset it where modron serve starts)",
+                    "; a key is still set in this server's environment (unset it where teumi serve starts)",
                 );
             }
             if !removed.nothing_stored() {
@@ -3590,7 +3590,7 @@ mod tests {
 
     /// providers get a NotFound error.
     /// AuthReuse copies a sign-in another tool holds (here a Codex CLI file
-    /// in a fake home) into Modron's own store; the note names the tool and
+    /// in a fake home) into Teumi's own store; the note names the tool and
     /// never the token. A provider with nothing to reuse is refused.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // serialises env mutation; single-threaded runtime
@@ -3686,7 +3686,7 @@ mod tests {
             },
             other => panic!("expected a reply, got {other:?}"),
         }
-        assert!(stored, "the sign-in is in Modron's own store");
+        assert!(stored, "the sign-in is in Teumi's own store");
         match refused {
             Outbound::Reply(frame) => match frame.payload {
                 Payload::Error { kind, .. } => {

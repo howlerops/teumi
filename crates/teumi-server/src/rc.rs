@@ -133,7 +133,7 @@ pub fn share_key() -> String {
 pub const HOST_TOKEN_ENV: &str = "MODRON_HOST_TOKEN";
 
 /// Environment variable that turns the portal credentials overlay on:
-/// `modron serve --portal-credentials` sets it, and so does the cloud
+/// `teumi serve --portal-credentials` sets it, and so does the cloud
 /// container. The tunnel refetches the keys after each reconnect only when
 /// it is set (see `dial_once`).
 pub const PORTAL_CREDENTIALS_ENV: &str = "MODRON_PORTAL_CREDENTIALS";
@@ -252,7 +252,7 @@ pub async fn refresh_portal_credentials_logged(bridge_base: &str, host_token: &s
 pub const HOST_KIND_ENV: &str = "MODRON_HOST_KIND";
 
 /// The cloud run this process serves (PLAN 10.10), set once at start by
-/// `modron serve --run-id`. One serve process is one run, so a process-wide
+/// `teumi serve --run-id`. One serve process is one run, so a process-wide
 /// value is the right scope: every portal registration it makes carries it.
 static SERVE_RUN_ID: OnceLock<String> = OnceLock::new();
 
@@ -375,14 +375,14 @@ fn clean_text(text: &str, max_chars: usize) -> String {
 }
 
 /// The machine name for the portal directory: `HOSTNAME`, else
-/// `/etc/hostname`, else `modron`.
+/// `/etc/hostname`, else `teumi`.
 fn host_label(lookup: &dyn Fn(&str) -> Option<String>) -> String {
     let raw = env_value(lookup, "HOSTNAME")
         .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
         .unwrap_or_default();
     let label = clean_text(&raw, 100);
     if label.is_empty() {
-        "modron".to_string()
+        "teumi".to_string()
     } else {
         label
     }
@@ -1169,10 +1169,10 @@ fn redact(text: &str, secrets: &[&str]) -> String {
 }
 
 /// Environment variable naming a bridge to open remote control against at
-/// `modron serve` start (the `--remote-control` flag wins over it).
+/// `teumi serve` start (the `--remote-control` flag wins over it).
 pub const REMOTE_CONTROL_ENV: &str = "MODRON_REMOTE_CONTROL";
 
-/// The bridge URL `modron serve` opens at start: the flag when given,
+/// The bridge URL `teumi serve` opens at start: the flag when given,
 /// else the environment variable. Empty counts as unset (for both).
 pub fn resolve_remote_control(flag: Option<&str>, env: Option<&str>) -> Option<String> {
     [flag, env]
@@ -1245,7 +1245,7 @@ fn write_private_file(path: &Path, contents: &str) -> Result<()> {
         .with_context(|| format!("writing the share url file {}", path.display()))
 }
 
-/// `modron serve --remote-control`: at start, open remote control for one
+/// `teumi serve --remote-control`: at start, open remote control for one
 /// session without any client. The session is the most recent non-task
 /// session in the store, or a new one when there is none. The tunnel
 /// starts through [`start_remote_control`], the same path the

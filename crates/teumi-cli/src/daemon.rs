@@ -1,8 +1,8 @@
 //! modron-daemon — the persistent engine server (Phase 9).
 //!
-//! `modron daemon start` runs the agent engine as a background process
+//! `teumi daemon start` runs the agent engine as a background process
 //! listening on a Unix domain socket (`~/.modron/daemon.sock`). Sessions
-//! survive terminal close; `modron chat` and `modron tui` auto-connect as
+//! survive terminal close; `teumi chat` and `teumi tui` auto-connect as
 //! clients when the daemon is running (falling back to in-process when not).
 //!
 //! Protocol: newline-delimited JSON over the socket. Requests carry a
@@ -101,7 +101,7 @@ impl Daemon {
         let listener = bind_private_socket(&sock)?;
         std::fs::write(pid_file()?, std::process::id().to_string())?;
         println!(
-            "modron daemon listening on {} (pid {})",
+            "teumi daemon listening on {} (pid {})",
             sock.display(),
             std::process::id()
         );

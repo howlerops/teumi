@@ -926,7 +926,7 @@ impl Engine {
         if events.is_empty() {
             return Err(Error::Session(format!(
                 "session {session_id} has no events — nothing to resume; \
-                 check the id against `modron --resume <id>` of a completed run"
+                 check the id against `teumi --resume <id>` of a completed run"
             )));
         }
         if let Some(refusal) = crate::handoff::run_refusal(session_id, &events) {

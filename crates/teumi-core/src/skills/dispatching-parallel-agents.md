@@ -6,7 +6,7 @@ description: Use when facing 2+ independent tasks with no shared state or sequen
 # Dispatching Parallel Agents
 
 Independent tasks run CONCURRENTLY - one delegate each, dispatched in
-the same turn (modron runs same-turn non-mutating calls in parallel;
+the same turn (teumi runs same-turn non-mutating calls in parallel;
 mutating work gets `isolate` worktrees).
 
 ## When parallel is right

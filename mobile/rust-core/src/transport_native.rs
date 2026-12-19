@@ -139,7 +139,7 @@ async fn unix_handshake(
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let stream = tokio::net::UnixStream::connect(path).await.map_err(|e| {
         ClientError::Connect(format!(
-            "no server at {} ({e}); start one with: modron serve",
+            "no server at {} ({e}); start one with: teumi serve",
             path.display()
         ))
     })?;

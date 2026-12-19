@@ -1,6 +1,6 @@
 //! In-memory provider-key overlay (PLAN 10.9, item 2).
 //!
-//! A host running `modron serve --portal-credentials` fetches the owner's
+//! A host running `teumi serve --portal-credentials` fetches the owner's
 //! provider keys from the bridge vault and keeps them here, in process memory
 //! only. Providers consult the overlay AFTER the process environment (which
 //! includes the env file once sourced), so a locally configured key always
@@ -69,7 +69,7 @@ pub fn shared() -> Arc<CredentialOverlay> {
         .clone()
 }
 
-/// Turns the overlay on for this process (`modron serve --portal-credentials`).
+/// Turns the overlay on for this process (`teumi serve --portal-credentials`).
 /// Until then provider construction is exactly as before.
 pub fn enable() {
     ENABLED.store(true, Ordering::Relaxed);

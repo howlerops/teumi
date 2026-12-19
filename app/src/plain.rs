@@ -3,7 +3,7 @@
 //! NSH 0.6 marks every text field: the field the keys go to is reversed in
 //! the accent and underlined (the look of a terminal whose colors the host
 //! does not report), or a tinted band (with them), and a field without the
-//! keys is underlined along its last row. modron's composer is already set
+//! keys is underlined along its last row. teumi's composer is already set
 //! apart by its rules and its prompt mark, and the terminal's cursor shows
 //! where the keys go, as in Claude Code and oh-my-pi. So the terminal host
 //! clears those marks from the composer's rows after each frame

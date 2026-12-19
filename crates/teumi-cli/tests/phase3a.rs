@@ -4,10 +4,10 @@
 use std::process::Command;
 
 fn modron_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_modron")
+    env!("CARGO_BIN_EXE_teumi")
 }
 
-/// R4: `modron router eval` runs offline and reports accuracy + savings.
+/// R4: `teumi router eval` runs offline and reports accuracy + savings.
 #[test]
 fn router_eval_reports_accuracy_and_savings() {
     let out = Command::new(modron_bin())

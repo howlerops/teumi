@@ -42,7 +42,7 @@ async fn send_frame(ws: &mut Ws, frame: &Frame) {
     ws.send(WsMessage::Text(json.into())).await.expect("server: send");
 }
 
-/// A server that answers like modron serve for the frames under test: a
+/// A server that answers like teumi serve for the frames under test: a
 /// new session is answered with a correlated note naming it (no
 /// subscription), an attach with a snapshot. Every request other than the
 /// connect's own (auth_providers_req, list_sessions) is reported.

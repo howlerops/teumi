@@ -924,7 +924,7 @@ pub fn start() -> Client {
             Feed::Probing
         }
         Err(message) => {
-            web_sys::console::error_1(&JsValue::from_str(&format!("modron: {message}")));
+            web_sys::console::error_1(&JsValue::from_str(&format!("teumi: {message}")));
             Feed::Demo { player: Player::default(), started: now() }
         }
     };

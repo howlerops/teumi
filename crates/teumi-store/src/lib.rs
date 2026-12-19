@@ -227,7 +227,7 @@ impl Inner {
         // Mirror the append into the meta file (updated_at + message count),
         // via the in-memory mirror instead of re-parsing anything big.
         // The mirror is merged with the on-disk meta first: another
-        // process (`modron --resume` in a second terminal) may have
+        // process (`teumi --resume` in a second terminal) may have
         // appended since our cache was written - writing the cache back
         // verbatim would REGRESS its message_count (cycle-2 audit M5).
         let mut meta = self.meta_for(id)?;
@@ -507,7 +507,7 @@ impl JsonlSessionStore {
     }
 
     /// Replaces the session's transcript with `text` (complete JSONL lines),
-    /// for `modron handoff import`. The caller has already decided the
+    /// for `teumi handoff import`. The caller has already decided the
     /// replacement is allowed (prefix rule, C6c). Written to a temp file and
     /// renamed, under the session lock; the meta mirror and the caches are
     /// rebuilt from the new content. `title` keeps the local title when `None`

@@ -1,4 +1,4 @@
-//! `modron serve` — the remote-control server lifecycle (Phase 2/3).
+//! `teumi serve` — the remote-control server lifecycle (Phase 2/3).
 //!
 //! [`bind_server`] is the public entry point (also what the integration
 //! tests drive): wraps the engine's store in a [`BroadcastingStore`],
@@ -53,7 +53,7 @@ pub struct ServeOptions {
     /// How long the on-exit hook may take before shutdown goes on without it.
     /// `None` = [`DEFAULT_HANDOFF_TIMEOUT`].
     pub handoff_timeout: Option<Duration>,
-    /// The cloud run this process serves (`modron serve --run-id`, PLAN 10.10).
+    /// The cloud run this process serves (`teumi serve --run-id`, PLAN 10.10).
     /// Stored for the portal registration; `None` = not a cloud run.
     pub run_id: Option<String>,
     /// Set when the server starts with no usable provider: first-run setup
@@ -64,7 +64,7 @@ pub struct ServeOptions {
     pub provider_reloader: Option<crate::hub::ProviderReloader>,
 }
 
-/// Time the on-exit hand-off may take before `modron serve` exits without it.
+/// Time the on-exit hand-off may take before `teumi serve` exits without it.
 pub const DEFAULT_HANDOFF_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The hand-off run at shutdown: given the session, returns a one-line report
@@ -113,7 +113,7 @@ pub fn run_handoff_on_exit(
 fn handoff_at_exit(server: &BoundServer, hook: &HandoffOnExit, timeout: Duration) {
     let Some(session) = server.serve_session else {
         eprintln!(
-            "modron serve: --handoff-on-exit has no remote-control session; nothing handed off"
+            "teumi serve: --handoff-on-exit has no remote-control session; nothing handed off"
         );
         return;
     };
@@ -124,9 +124,9 @@ fn handoff_at_exit(server: &BoundServer, hook: &HandoffOnExit, timeout: Duration
     }
     match run_handoff_on_exit(hook, session, timeout) {
         HandoffExit::Done(line) => println!("{line}"),
-        HandoffExit::Failed(error) => eprintln!("modron serve: handoff on exit failed: {error}"),
+        HandoffExit::Failed(error) => eprintln!("teumi serve: handoff on exit failed: {error}"),
         HandoffExit::TimedOut => eprintln!(
-            "modron serve: handoff on exit did not finish within {}s; exiting without it",
+            "teumi serve: handoff on exit did not finish within {}s; exiting without it",
             timeout.as_secs()
         ),
     }
@@ -333,7 +333,7 @@ pub async fn bind_server(engine: Engine, options: &ServeOptions) -> anyhow::Resu
     })
 }
 
-/// `modron serve`: bind, print, run until ctrl+c, clean up.
+/// `teumi serve`: bind, print, run until ctrl+c, clean up.
 pub async fn run_serve(engine: Engine, options: &ServeOptions) -> anyhow::Result<()> {
     let modron_dir = pairing::default_modron_dir()?;
     pairing::create_private_dir(&modron_dir)?;
@@ -358,7 +358,7 @@ pub async fn run_serve(engine: Engine, options: &ServeOptions) -> anyhow::Result
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "unix disabled".to_string());
     println!(
-        "modron serve listening on {ws_part} and {unix_part} (pid {}) — ctrl+c to stop",
+        "teumi serve listening on {ws_part} and {unix_part} (pid {}) — ctrl+c to stop",
         std::process::id()
     );
 
@@ -375,7 +375,7 @@ pub async fn run_serve(engine: Engine, options: &ServeOptions) -> anyhow::Result
         let _ = std::fs::remove_file(path);
     }
     let _ = std::fs::remove_file(&pid_path);
-    println!("modron serve stopped");
+    println!("teumi serve stopped");
     Ok(())
 }
 

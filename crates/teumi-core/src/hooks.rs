@@ -96,7 +96,7 @@ const SCRUB_EXEMPT: &[&str] = &[
     "SSH_AUTH_SOCK",
 ];
 
-/// Prefix of the Modron hook/tool contract variables; never treated as
+/// Prefix of the Teumi hook/tool contract variables; never treated as
 /// secrets, whatever follows the prefix.
 const TOOL_CONTRACT_PREFIX: &str = "MODRON_TOOL_";
 
@@ -107,13 +107,13 @@ const TOOL_CONTRACT_PREFIX: &str = "MODRON_TOOL_";
 /// `CARGO_REGISTRY_TOKEN`, database passwords for tests) to do its job.
 const SECRET_SUFFIXES: &[&str] = &["_API_KEY"];
 
-/// Modron's own non-`_API_KEY` credentials, by exact name.
+/// Teumi's own non-`_API_KEY` credentials, by exact name.
 const SECRET_EXACT: &[&str] = &[
     "GITHUB_MODELS_TOKEN",
     "MODRON_GITHUB_TOKEN",
     "MODRON_DEVICE_TOKEN",
     "MODRON_PUBLISH_TOKEN",
-    // The cloud container's git token (handed to `modron serve` for the
+    // The cloud container's git token (handed to `teumi serve` for the
     // handoff push only) and the portal host token (PLAN 10.10).
     "MODRON_GIT_TOKEN",
     "MODRON_HOST_TOKEN",
@@ -124,7 +124,7 @@ const SECRET_EXACT: &[&str] = &[
 const SECRET_PREFIXES: &[&str] = &["ANTHROPIC_", "OPENAI_", "ZAI_"];
 
 /// Decides whether the environment variable `name` must not be inherited by
-/// a child process that Modron spawns for a tool or hook (decision D9).
+/// a child process that Teumi spawns for a tool or hook (decision D9).
 /// Matching is case-insensitive.
 pub fn is_secret_env(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();

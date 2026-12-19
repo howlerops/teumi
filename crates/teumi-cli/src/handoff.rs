@@ -1,4 +1,4 @@
-//! `modron handoff export|import` (PLAN.md 10.8, C6c): move the working tree,
+//! `teumi handoff export|import` (PLAN.md 10.8, C6c): move the working tree,
 //! the session log and the ownership of one session to another host.
 //!
 //! Carriers: git (the default) and furrow (`handoff_furrow.rs`). The git export commits the working tree (tracked changes
@@ -68,8 +68,7 @@ pub fn parse_reference(arg: &str) -> Result<SessionId> {
         let url = rest.split('@').next().unwrap_or(rest);
         let last = url.rsplit('/').next().unwrap_or(url);
         let id = last.strip_prefix("modron-").unwrap_or(last);
-        return SessionId::parse_str(id)
-            .with_context(|| format!("`{arg}` names no modron session"));
+        return SessionId::parse_str(id).with_context(|| format!("`{arg}` names no teumi session"));
     }
     let s = arg.trim();
     let s = s.strip_prefix("refs/heads/").unwrap_or(s);
@@ -235,16 +234,16 @@ pub async fn export(
     let files = git(&top, &["ls-tree", "-r", "--name-only", &tree])?
         .lines()
         .count();
-    let message = format!("modron handoff: working tree of session {id}");
+    let message = format!("teumi handoff: working tree of session {id}");
     let mut commit_args = vec!["commit-tree", tree.as_str(), "-m", message.as_str()];
     if let Some(head) = head.as_deref() {
         commit_args.extend(["-p", head]);
     }
     let author = [
-        ("GIT_AUTHOR_NAME", "modron"),
-        ("GIT_AUTHOR_EMAIL", "handoff@modron.invalid"),
-        ("GIT_COMMITTER_NAME", "modron"),
-        ("GIT_COMMITTER_EMAIL", "handoff@modron.invalid"),
+        ("GIT_AUTHOR_NAME", "teumi"),
+        ("GIT_AUTHOR_EMAIL", "handoff@teumi.invalid"),
+        ("GIT_COMMITTER_NAME", "teumi"),
+        ("GIT_COMMITTER_EMAIL", "handoff@teumi.invalid"),
     ];
     let tree_commit = String::from_utf8_lossy(&git_env(&top, &commit_args, &author)?)
         .trim()
@@ -270,7 +269,7 @@ pub async fn export(
         .trim()
         .to_string();
     drop(bundle_index);
-    let bundle_message = format!("modron handoff: session bundle {id}");
+    let bundle_message = format!("teumi handoff: session bundle {id}");
     let bundle_commit = String::from_utf8_lossy(&git_env(
         &top,
         &[
@@ -619,7 +618,7 @@ fn incoming_title(extract: &Path, id: SessionId) -> Option<String> {
     value.get("title")?.as_str().map(str::to_string)
 }
 
-/// The environment variable `modron serve` reads its git token from when it
+/// The environment variable `teumi serve` reads its git token from when it
 /// runs as a cloud run (cloud/container/entrypoint.sh). It is scrubbed from
 /// every tool child (crates/teumi-core hooks.rs); only this module's git
 /// calls use it.

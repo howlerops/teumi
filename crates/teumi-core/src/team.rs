@@ -1,4 +1,4 @@
-//! Team mode (V3): `/team [N] <task>` and `modron team`. One planning call
+//! Team mode (V3): `/team [N] <task>` and `teumi team`. One planning call
 //! splits the task into up to N independent work items with file scopes. Each
 //! item runs as a `delegate` child ([`crate::subagent::delegate_owned`], the
 //! same path as every other subagent) in its own git worktree under
@@ -40,9 +40,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use teumi_types::ReviewVerdict;
 
-/// Workers when `/team` or `modron team` names no size.
+/// Workers when `/team` or `teumi team` names no size.
 pub const DEFAULT_WORKERS: u32 = 3;
-/// The largest team (`/team` and `modron team` refuse more).
+/// The largest team (`/team` and `teumi team` refuse more).
 pub const MAX_WORKERS: u32 = 5;
 /// Fix rounds after the first round, by default.
 pub const DEFAULT_MAX_ROUNDS: u32 = 2;
@@ -453,7 +453,7 @@ struct Team<'a> {
 }
 
 impl Engine {
-    /// Team mode (V3) in a fresh session: `modron team` and `/team`.
+    /// Team mode (V3) in a fresh session: `teumi team` and `/team`.
     pub async fn run_team(&self, task: &str, opts: TeamOptions) -> Result<RunSummary> {
         self.run_team_in(None, task, opts).await
     }

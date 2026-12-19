@@ -144,7 +144,7 @@ pub fn tier_default_tools(registry: &mut ToolRegistry) {
     }
 }
 
-/// Benchmark arm (`modron eval --edit-tool edit_lines`): a copy of `registry`
+/// Benchmark arm (`teumi eval --edit-tool edit_lines`): a copy of `registry`
 /// where `edit_lines` replaces `edit`. `edit` is removed, and `edit_lines` is
 /// offered in the prompt schema (not on-demand) so the model sees it without
 /// a `tool_search` round trip. Every other tool, its tier and the shared read

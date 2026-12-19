@@ -1,4 +1,4 @@
-# Edit-focused eval suite (modron eval --suite edit). Each task is verified by
+# Edit-focused eval suite (teumi eval --suite edit). Each task is verified by
 # a shell check that compares the whole resulting file byte for byte, so no
 # model judgement is involved. Prompts do not name an edit tool: the arm
 # decides which one the model is offered.

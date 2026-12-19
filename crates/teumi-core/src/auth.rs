@@ -1,9 +1,9 @@
-//! Provider credential store — shared by the CLI (`modron auth`) and the
+//! Provider credential store — shared by the CLI (`teumi auth`) and the
 //! TUI (`/auth`), so both read and write the same truth.
 //!
 //! Keys live as `export <VAR>="<key>"` lines in `~/.config/modron/env`
 //! (0600; or `<MODRON_CONFIG>/env` when that override is set, matching the
-//! theme-dir convention). First-run onboarding, `modron auth set`, and the
+//! theme-dir convention). First-run onboarding, `teumi auth set`, and the
 //! TUI `/auth <provider> <key>` command all write here; every launch path
 //! (TUI, one-shot, daemon) sources the file into the process environment,
 //! where shell exports still win.
@@ -23,7 +23,7 @@ pub struct ProviderInfo {
 }
 
 /// The known-provider registry. Shared by first-run onboarding, the
-/// `modron auth` wizard, and the TUI `/auth` manager. Subscription
+/// `teumi auth` wizard, and the TUI `/auth` manager. Subscription
 /// providers (Anthropic, OpenAI/ChatGPT) lead: they offer browser
 /// sign-in, everything below them is key-only.
 pub fn provider_registry() -> Vec<ProviderInfo> {
@@ -174,7 +174,7 @@ pub fn env_file() -> std::io::Result<std::path::PathBuf> {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     Ok(std::path::PathBuf::from(home)
         .join(".config")
-        .join("modron")
+        .join("teumi")
         .join("env"))
 }
 
@@ -281,12 +281,12 @@ pub struct RemovedCredential {
     pub env_var: &'static str,
     /// A saved API key line was removed from the env file.
     pub key_removed: bool,
-    /// Modron's own stored sign-in tokens were deleted.
+    /// Teumi's own stored sign-in tokens were deleted.
     pub oauth_removed: bool,
 }
 
 impl RemovedCredential {
-    /// True when Modron had nothing saved for the provider (not an error).
+    /// True when Teumi had nothing saved for the provider (not an error).
     pub fn nothing_stored(&self) -> bool {
         !self.key_removed && !self.oauth_removed
     }
@@ -302,7 +302,7 @@ impl RemovedCredential {
     }
 }
 
-/// Modron's own OAuth token files, injectable so tests stay hermetic.
+/// Teumi's own OAuth token files, injectable so tests stay hermetic.
 struct TokenFiles {
     anthropic: std::path::PathBuf,
     openai: std::path::PathBuf,
@@ -310,7 +310,7 @@ struct TokenFiles {
 
 /// Remove what MODRON stored for one provider: its key line in the env
 /// file and its own OAuth tokens. Never touches another tool's credential
-/// files. When nothing is stored Modron holds but another tool's sign-in
+/// files. When nothing is stored Teumi holds but another tool's sign-in
 /// is discovered, the call is refused and nothing is changed.
 pub fn remove_credential(provider_id: &str) -> Result<RemovedCredential, String> {
     let env = env_file().map_err(|e| format!("cannot resolve env file: {e}"))?;
@@ -356,9 +356,9 @@ fn remove_credential_at(
     };
 
     if !key_removed && !oauth_removed {
-        // Modron holds nothing for this provider. If another tool's sign-in
+        // Teumi holds nothing for this provider. If another tool's sign-in
         // exists, say so instead of reporting "nothing to remove": that
-        // credential is not Modron's to delete.
+        // credential is not Teumi's to delete.
         let discovered_id = if info.provider_id == "openai-compat" {
             "chatgpt"
         } else {
@@ -408,7 +408,7 @@ fn remove_env_key_checked(path: &std::path::Path, env_var: &str) -> Result<bool,
             Some(name) if name == env_var => removed += 1,
             None if line.contains(env_var) => {
                 return Err(format!(
-                    "{} has a line naming {env_var} that Modron cannot parse; \
+                    "{} has a line naming {env_var} that Teumi cannot parse; \
                      edit it by hand (nothing was changed)",
                     path.display()
                 ))
@@ -441,7 +441,7 @@ fn remove_env_key_checked(path: &std::path::Path, env_var: &str) -> Result<bool,
 }
 
 /// Cross-process lock around an OAuth token refresh (E8). Refresh tokens
-/// are single-use: two Modron processes (a TUI and a daemon, two terminals)
+/// are single-use: two Teumi processes (a TUI and a daemon, two terminals)
 /// that both hit a 401 must not both spend the same refresh token, or the
 /// loser is signed out and, with reuse detection, so is the winner.
 ///
@@ -640,7 +640,7 @@ pub fn key_source(env_var: &str) -> (KeySource, String) {
 /// ── Existing sign-in discovery ───────────────────────────────────
 ///
 /// Other agent CLIs on this machine already hold subscription sign-ins
-/// that Modron speaks natively (Codex CLI's ChatGPT tokens; Claude
+/// that Teumi speaks natively (Codex CLI's ChatGPT tokens; Claude
 /// Code's Anthropic tokens). Onboarding scans these stores and offers
 /// one-key reuse instead of a fresh browser round-trip.
 pub mod discovery {
@@ -648,10 +648,10 @@ pub mod discovery {
     use serde_json::Value;
     use std::path::Path;
 
-    /// A sign-in stored by another tool that Modron can import.
+    /// A sign-in stored by another tool that Teumi can import.
     #[derive(Clone, Debug)]
     pub struct DetectedSignin {
-        /// Modron provider id the imported tokens unlock
+        /// Teumi provider id the imported tokens unlock
         /// ("chatgpt" | "anthropic").
         pub provider_id: &'static str,
         /// Human label of the source store (e.g. "Codex CLI
@@ -661,7 +661,7 @@ pub mod discovery {
     }
 
     /// The tokens to persist on import — the two subscription flows
-    /// Modron implements end to end.
+    /// Teumi implements end to end.
     #[derive(Clone, PartialEq, Eq)]
     pub enum DetectedCredentials {
         ChatGpt {
@@ -717,7 +717,7 @@ pub mod discovery {
     }
 
     /// Scan the well-known credential stores under `home` (tests inject a
-    /// tempdir). Sign-ins Modron already stores itself are skipped — a
+    /// tempdir). Sign-ins Teumi already stores itself are skipped — a
     /// stored sign-in is "signed in", not "importable".
     pub fn find_existing_signins_in(home: &Path) -> Vec<DetectedSignin> {
         find_existing_signins_with(home, claude_code_keychain)
@@ -777,7 +777,7 @@ pub mod discovery {
         found
     }
 
-    /// Import: persist the tokens into Modron's own 0600 token store.
+    /// Import: persist the tokens into Teumi's own 0600 token store.
     /// The source tool's copy is untouched.
     pub fn import_signin(signin: &DetectedSignin) -> anyhow::Result<()> {
         match &signin.credentials {
@@ -1111,7 +1111,7 @@ pub mod discovery {
                 codex_fixture(Some("acc-9")),
             )
             .unwrap();
-            // Modron already has a ChatGPT sign-in: the codex store is not
+            // Teumi already has a ChatGPT sign-in: the codex store is not
             // importable, and nothing else is present.
             std::fs::create_dir_all(home.path().join(".modron").join("auth")).unwrap();
             std::fs::write(
@@ -1323,7 +1323,7 @@ mod remove_credential_tests {
 
     fn files(home: &std::path::Path) -> (std::path::PathBuf, TokenFiles) {
         (
-            home.join(".config").join("modron").join("env"),
+            home.join(".config").join("teumi").join("env"),
             TokenFiles {
                 anthropic: home.join(".modron").join("auth").join("anthropic.json"),
                 openai: home.join(".modron").join("auth").join("openai.json"),
@@ -1342,7 +1342,7 @@ mod remove_credential_tests {
         let (env, tokens) = files(&home);
         write(
             &env,
-            "# saved by modron\nexport GROQ_API_KEY=\"gsk_fixture_one\"\nexport ZAI_API_KEY=\"zai_fixture\"\n",
+            "# saved by teumi\nexport GROQ_API_KEY=\"gsk_fixture_one\"\nexport ZAI_API_KEY=\"zai_fixture\"\n",
         );
         let removed = remove_credential_at("groq", &env, &tokens, &home).expect("removed");
         assert!(removed.key_removed, "groq key line removed");
@@ -1350,7 +1350,7 @@ mod remove_credential_tests {
         assert_eq!(removed.describe(), "API key removed");
         let after = std::fs::read_to_string(&env).expect("env");
         assert!(!after.contains("GROQ_API_KEY"), "groq line gone");
-        assert!(after.contains("# saved by modron"), "comment kept");
+        assert!(after.contains("# saved by teumi"), "comment kept");
         assert!(
             after.contains("export ZAI_API_KEY=\"zai_fixture\""),
             "other provider line kept verbatim"
@@ -1534,7 +1534,7 @@ pub mod oauth {
 
     /// Prepare a login: PKCE pair + state + the authorize URL, bound to a
     /// callback port PROBED for availability (54545..=54555). Concurrent
-    /// modron sessions must not break each other's sign-in: a fixed port
+    /// teumi sessions must not break each other's sign-in: a fixed port
     /// made a second session's login fail with address-in-use while the
     /// first was still waiting on its listener.
     pub fn prepare_login() -> anyhow::Result<LoginSession> {
@@ -1643,7 +1643,7 @@ pub mod oauth {
     const SUCCESS_PAGE: &str = r#"<!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Modron · signed in</title>
+<title>Teumi · signed in</title>
 <style>
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
 font-family:ui-sans-serif,system-ui,sans-serif;background:#0c0c0e;color:#f2f2f3}
@@ -1659,7 +1659,7 @@ body{background:#f7f7f8;color:#121214}
 button{background:#121214;color:#f7f7f8}
 }
 </style></head><body><div class="card">
-<p class="mark">Modron</p>
+<p class="mark">Teumi</p>
 <h1>Signed in</h1>
 <p>You can close this window and return to the terminal.</p>
 <button type="button" onclick="window.close()">Close</button>
@@ -1669,7 +1669,7 @@ button{background:#121214;color:#f7f7f8}
     const FAILURE_PAGE: &str = r#"<!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Modron · sign-in not completed</title>
+<title>Teumi · sign-in not completed</title>
 <style>
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
 font-family:ui-sans-serif,system-ui,sans-serif;background:#0c0c0e;color:#f2f2f3}
@@ -1685,7 +1685,7 @@ body{background:#f7f7f8;color:#121214}
 button{background:#121214;color:#f7f7f8}
 }
 </style></head><body><div class="card">
-<p class="mark">Modron</p>
+<p class="mark">Teumi</p>
 <h1>Sign-in not completed</h1>
 <p>Return to the terminal and try again.</p>
 <button type="button" onclick="window.close()">Close</button>
@@ -3503,7 +3503,7 @@ button{background:#121214;color:#f7f7f8}
                 let _ = tx.send(r);
                 let r = respond(
                     "HTTP/1.1 200 OK",
-                    r#"{"code":200,"data":{"apiKey":"id123","name":"modron"}}"#.into(),
+                    r#"{"code":200,"data":{"apiKey":"id123","name":"teumi"}}"#.into(),
                 );
                 let _ = tx.send(r);
                 let r = respond(

@@ -1685,7 +1685,7 @@ async fn snapshot_resets_turn_and_tool_counters_from_the_log() {
 }
 
 const LJ_UNDECODABLE_NOTE: &str =
-    "received a frame this client version cannot read - some updates may be missing; upgrade modron";
+    "received a frame this client version cannot read - some updates may be missing; upgrade teumi";
 
 #[tokio::test]
 async fn undecodable_frames_surface_one_note_per_connection() {

@@ -427,7 +427,7 @@ pub struct AuthRow {
     pub label: String,
     pub status: String,
     pub oauth_capable: bool,
-    /// The tool holding a sign-in Modron can reuse for this provider (the
+    /// The tool holding a sign-in Teumi can reuse for this provider (the
     /// server's setup mark lists it), e.g. `Claude Code`.
     pub reuse: Option<String>,
 }
@@ -2665,7 +2665,7 @@ mod auth_tests {
         assert_eq!(nav.top(), Screen::Auth);
         let lines = nav.view().setup_lines;
         assert_eq!(lines.len(), 3, "{lines:?}");
-        assert_eq!(lines[0], "set up modron - step 1 of 2: choose a provider");
+        assert_eq!(lines[0], "set up teumi - step 1 of 2: choose a provider");
         assert_eq!(lines[1], "anthropic: no API key \u{2014} add one below");
         assert!(lines[2].contains("esc skips"), "{lines:?}");
         // The same snapshot again does not reopen or restart anything.
@@ -2750,7 +2750,7 @@ mod auth_tests {
         assert_eq!(nav.top(), Screen::Models);
         assert_eq!(nav.view().auth_key, None, "the key field closed");
         let lines = nav.view().setup_lines;
-        assert_eq!(lines[0], "set up modron - step 2 of 2: pick the default model for groq");
+        assert_eq!(lines[0], "set up teumi - step 2 of 2: pick the default model for groq");
         assert!(nav.setup().is_some_and(|s| s.step == SetupStep::Model));
         // Once the second step shows, further snapshots do not restart it.
         assert!(nav.first_run(&snap).is_empty());

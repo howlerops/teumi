@@ -45,7 +45,7 @@ impl Tool for MemorySearchTool {
             description: "Search remembered facts, global preferences, and trace breadcrumbs \
                           from earlier sessions. Args: query (space-separated keywords), \
                           optional limit (default 5). Use before re-deriving project facts \
-                          or preferences the user may already have taught modron."
+                          or preferences the user may already have taught teumi."
                 .into(),
             parameters: json!({
                 "type": "object",

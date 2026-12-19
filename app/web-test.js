@@ -29,7 +29,7 @@ const net = require('net');
 const path = require('path');
 const assert = require('assert');
 
-const DIST = path.join(__dirname, 'dist', 'Modron');
+const DIST = path.join(__dirname, 'dist', 'Teumi');
 const SESSION = '5b1e8f4a-2c3d-4e5f-8a9b-0c1d2e3f4a5b';
 const COOKIE = 'owner-cookie-for-tests';
 const TOKEN = 'correct-horse-token';
@@ -239,7 +239,7 @@ function textFrame(text) {
   return Buffer.concat([head, body]);
 }
 
-// Starts the scripted modron server. `submitted` resolves with the first
+// Starts the scripted teumi server. `submitted` resolves with the first
 // submit frame the client sends. `opts.live` is the attach snapshot's live
 // state (e.g. { running: true }); `opts.after` are frames sent after the
 // attach snapshot (e.g. an approval request). `opts.shareLink` sends the
@@ -1358,7 +1358,7 @@ async function testThemePicker(browser, base) {
   if (!painted.backgrounds.includes('rgb(0, 0, 0)')) throw new Error('dark theme paints ' + JSON.stringify(painted));
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => document.body.innerText.includes('fix the router crate'), null, { timeout: TIMEOUT });
-  const saved = await page.evaluate(() => localStorage.getItem('modron.theme'));
+  const saved = await page.evaluate(() => localStorage.getItem('teumi.theme'));
   if (saved !== 'oculus dark') throw new Error('saved theme is ' + saved);
   await page.waitForFunction(
     () => [...document.querySelectorAll('*')].some((e) => getComputedStyle(e).backgroundColor === 'rgb(0, 0, 0)'),

@@ -1,29 +1,29 @@
-//! Team mode wiring (V3): the `modron team` flags, and a team size outside
+//! Team mode wiring (V3): the `teumi team` flags, and a team size outside
 //! 1 to 5 refused before any provider or MCP server is set up. The team
 //! behaviour itself is tested in teumi-core (`team.rs`) on the mock provider.
 
 use std::process::Command;
 
-fn modron() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_modron"))
+fn teumi() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_teumi"))
 }
 
 #[test]
 fn team_help_lists_the_flags() {
-    let out = modron().args(["team", "--help"]).output().unwrap();
+    let out = teumi().args(["team", "--help"]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8_lossy(&out.stdout);
     for flag in ["--workers", "--until-verified", "--max-rounds"] {
         assert!(
             text.contains(flag),
-            "{flag} missing from `modron team --help`:\n{text}"
+            "{flag} missing from `teumi team --help`:\n{text}"
         );
     }
 }
 
 #[test]
 fn team_refuses_more_than_five_workers_before_setup() {
-    let out = modron()
+    let out = teumi()
         .args(["team", "-n", "9", "split this task"])
         .output()
         .unwrap();

@@ -101,7 +101,7 @@ async fn task_create_status_merge_roundtrip() {
     let record = tasks::create_task(&state, &state.hub, &repo, "Fix the Login Bug", None)
         .await
         .unwrap();
-    assert!(record.branch.starts_with("modron/fix-the-login-bug-"));
+    assert!(record.branch.starts_with("teumi/fix-the-login-bug-"));
     assert!(record.worktree.is_dir(), "worktree created");
     // The session runs inside the worktree.
     let handle = state

@@ -189,7 +189,7 @@ pub fn display_folder(path: &str, home: Option<&str>) -> String {
     }
 }
 
-/// The last part of the current session's folder (`modron` for
+/// The last part of the current session's folder (`teumi` for
 /// `/home/me/src/modron`), from its row in the session list; `None` before
 /// the list arrives or for a session the server reports no folder for.
 pub fn session_folder_name(vm: &SessionViewModel) -> Option<String> {
@@ -208,7 +208,7 @@ pub fn session_folder_name(vm: &SessionViewModel) -> Option<String> {
 /// The welcome's title (the app name and version), shared by the terminal's
 /// banner and the web's welcome state.
 pub fn welcome_title(version: &str) -> String {
-    format!("\u{2726} modron v{version}")
+    format!("\u{2726} teumi v{version}")
 }
 
 /// The welcome's model line (the model's name, the shared word `model`).
@@ -409,14 +409,14 @@ pub const SESSIONS_NO_MATCH_LABEL: &str = "no sessions match";
 pub const FILTER_LABEL: &str = "filter";
 /// The chat bar's title (the app's name), the send control's word and the
 /// session id's word in the bar's details row (web, UX-2).
-pub const CHAT_TITLE_LABEL: &str = "modron";
+pub const CHAT_TITLE_LABEL: &str = "teumi";
 pub const SEND_LABEL: &str = "send";
 pub const SESSION_DETAIL_LABEL: &str = "session";
 /// The running/idle words, for a session row and the status surface.
 pub const RUNNING_LABEL: &str = "running";
 pub const IDLE_LABEL: &str = "idle";
 /// Lineage words on a forked session's row (Program V4): "forked from
-/// <short id> at turn <n>". Shared by the app targets and `modron sessions`.
+/// <short id> at turn <n>". Shared by the app targets and `teumi sessions`.
 pub const FORKED_FROM_LABEL: &str = "forked from";
 pub const FORK_AT_TURN_LABEL: &str = "at turn";
 /// Settings row labels, in screen order.
@@ -579,7 +579,7 @@ pub const SETUP_PROVIDER_HINT: &str =
 pub const SETUP_MODEL_HINT: &str =
     "enter picks it and starts the chat - esc keeps the recommended model";
 
-/// The heading of a setup step: `set up modron - step 1 of 2: choose a
+/// The heading of a setup step: `set up teumi - step 1 of 2: choose a
 /// provider`.
 pub fn setup_step_line(step: u8, provider: Option<&str>) -> String {
     let what = match (step, provider) {
@@ -587,7 +587,7 @@ pub fn setup_step_line(step: u8, provider: Option<&str>) -> String {
         (_, Some(provider)) => format!("pick the default model for {provider}"),
         (_, None) => "pick the default model".to_string(),
     };
-    format!("set up modron - step {step} of {SETUP_STEPS}: {what}")
+    format!("set up teumi - step {step} of {SETUP_STEPS}: {what}")
 }
 /// The terminal's key on a credentials row whose provider has a sign-in
 /// another tool holds (`ProviderSetupWire::reusable`): reuse it.
@@ -1045,7 +1045,7 @@ pub fn connection_address_label(state: &str, address: &str, note: &str) -> Strin
 
 /// The start-up failure when `--continue` finds no session on the server.
 pub fn no_session_to_continue(address: &str) -> String {
-    format!("no session to continue on {address}: start one with modron-app-tui --new")
+    format!("no session to continue on {address}: start one with teumi-app-tui --new")
 }
 
 /// An ISO 8601 timestamp as `YYYY-MM-DD HH:MM` (UTC as the server sent it);
@@ -2227,7 +2227,7 @@ impl ViewModelSnapshot {
             StatusKind::Model,
             match routed {
                 Some(model) => model.clone(),
-                None if vm.model.is_empty() => "modron".to_string(),
+                None if vm.model.is_empty() => "teumi".to_string(),
                 None => vm.model.clone(),
             },
         );
@@ -3729,7 +3729,7 @@ mod tests {
         vm.sessions = vec![row];
         assert_eq!(
             ViewModelSnapshot::from_vm(&vm).status_line,
-            "m · 0 tok · ask · in modron"
+            "m · 0 tok · ask · in teumi"
         );
     }
 
@@ -3971,7 +3971,7 @@ mod tests {
     #[test]
     fn the_welcome_banner_names_the_app_the_model_and_the_keys() {
         let lines = welcome_lines("claude-opus-5", "0.2.0");
-        assert_eq!(lines[1], "\u{2726} modron v0.2.0");
+        assert_eq!(lines[1], "\u{2726} teumi v0.2.0");
         assert_eq!(lines[2], "  a token-efficient Rust coding agent");
         assert!(
             lines[4].starts_with("  model claude-opus-5  "),
@@ -4420,7 +4420,7 @@ mod portal_copy_tests {
     fn no_session_message_names_the_address_and_the_fix() {
         assert_eq!(
             no_session_to_continue("ws://x"),
-            "no session to continue on ws://x: start one with modron-app-tui --new"
+            "no session to continue on ws://x: start one with teumi-app-tui --new"
         );
     }
 
@@ -5029,15 +5029,15 @@ mod setup_copy_tests {
     fn the_setup_step_lines_name_the_step_and_the_provider() {
         assert_eq!(
             setup_step_line(1, None),
-            "set up modron - step 1 of 2: choose a provider"
+            "set up teumi - step 1 of 2: choose a provider"
         );
         assert_eq!(
             setup_step_line(2, Some("groq")),
-            "set up modron - step 2 of 2: pick the default model for groq"
+            "set up teumi - step 2 of 2: pick the default model for groq"
         );
         assert_eq!(
             setup_step_line(2, None),
-            "set up modron - step 2 of 2: pick the default model"
+            "set up teumi - step 2 of 2: pick the default model"
         );
     }
 }

@@ -12,7 +12,7 @@
 //! one JSON document per WebSocket message remotely ([`ws`]) and NDJSON
 //! lines on a Unix socket locally ([`unix`]). Loopback and Unix-socket
 //! peers are trusted; remote peers authenticate with a device token
-//! minted by `modron pair` ([`pairing`]).
+//! minted by `teumi pair` ([`pairing`]).
 //!
 //! Layer map:
 //! - [`hub`]: `SessionHub` / `SessionHandle` / `BroadcastingStore` —
@@ -20,7 +20,7 @@
 //! - [`dispatch`]: the shared per-frame handler (hello/auth, attach
 //!   snapshot ordering, submit/interrupt/approve/set-config/fork);
 //! - [`ws`] / [`unix`]: transport framing;
-//! - [`serve`]: `bind_server` (public, test-entry) + the `modron serve`
+//! - [`serve`]: `bind_server` (public, test-entry) + the `teumi serve`
 //!   foreground lifecycle;
 //! - [`pairing`]: device tokens and the auth gate.
 

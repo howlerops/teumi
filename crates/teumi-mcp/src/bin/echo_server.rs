@@ -1,4 +1,4 @@
-//! `modron-mcp-echo` — a minimal MCP server for testing and as a copy-paste
+//! `teumi-mcp-echo` — a minimal MCP server for testing and as a copy-paste
 //! example of the stdio transport: newline-delimited JSON-RPC, initialize →
 //! tools/list → tools/call. Exposes one `echo` tool.
 
@@ -11,7 +11,7 @@ fn main() {
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
-            eprintln!("modron-mcp-echo: non-JSON line ignored");
+            eprintln!("teumi-mcp-echo: non-JSON line ignored");
             continue;
         };
         let Some(method) = message.get("method").and_then(|m| m.as_str()) else {
@@ -25,7 +25,7 @@ fn main() {
                     "result": {
                         "protocolVersion": "2024-11-05",
                         "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
-                        "serverInfo": {"name": "modron-mcp-echo", "version": "0.1.0"}
+                        "serverInfo": {"name": "teumi-mcp-echo", "version": "0.1.0"}
                     }
                 })
             }

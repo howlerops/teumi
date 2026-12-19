@@ -427,7 +427,7 @@ try {
   check("portal routes answer 503 without OWNER_TOKEN", offStatus.every((s) => s === 503), offStatus.join(","));
   const rootB = await fetch(b + "/", { redirect: "manual" });
   check("GET / without OWNER_TOKEN keeps the plain text answer",
-    rootB.status === 200 && (await rootB.text()).startsWith("modron remote-control bridge"));
+    rootB.status === 200 && (await rootB.text()).startsWith("teumi remote-control bridge"));
   const legacyAgentHttp = await fetch(`${b}/agent/${agentKey}`);
   check("agent tunnel without HOST_TOKEN is not gated", legacyAgentHttp.status !== 401, "status " + legacyAgentHttp.status);
   const share = await fetch(`${b}/s/${viewerKey}`, { redirect: "manual" });

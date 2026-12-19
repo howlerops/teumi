@@ -722,7 +722,7 @@ mod tests {
     fn sample_request() -> TurnRequest {
         TurnRequest {
             model: "gpt-5-mini".into(),
-            system: "You are Modron.".into(),
+            system: "You are Teumi.".into(),
             messages: vec![
                 Message::user("list the rust files"),
                 {
@@ -832,7 +832,7 @@ mod tests {
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[0]["role"], "system");
-        assert_eq!(messages[0]["content"], "You are Modron.");
+        assert_eq!(messages[0]["content"], "You are Teumi.");
         assert_eq!(messages[1]["role"], "user");
         assert_eq!(messages[1]["content"], "list the rust files");
 

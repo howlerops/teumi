@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "modron"
+name = "teumi"
 path = "src/main.rs"
 
 [dependencies]
@@ -16,7 +16,7 @@ teumi-store = { path = "../teumi-store", version = "0.1.0" }
 teumi-router = { path = "../teumi-router", version = "0.1.0" }
 teumi-mcp = { path = "../teumi-mcp", version = "0.1.0" }
 teumi-server = { path = "../teumi-server", version = "0.1.0" }
-# `modron usage`: output-trimming savings (trimmed_totals), shared with the app.
+# `teumi usage`: output-trimming savings (trimmed_totals), shared with the app.
 teumi-view = { path = "../teumi-view", version = "0.1.0" }
 # The lineage words of a forked session's row, shared with the app targets.
 teumi-mobile-core = { path = "../../mobile/rust-core", version = "0.1.7" }

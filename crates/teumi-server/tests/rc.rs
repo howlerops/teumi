@@ -1126,7 +1126,7 @@ async fn a_forgotten_session_key_ends_the_tunnel_without_a_redial() {
     assert_eq!(bridge.ws_auth().len(), 1, "no redial for a deleted session");
 }
 
-/// `modron serve` exit: the tunnel is aborted after `begin_exit`, the path
+/// `teumi serve` exit: the tunnel is aborted after `begin_exit`, the path
 /// `run_serve` takes. The entry must stay (the portal lists the session
 /// offline); a DELETE raced the exit and removed the row in some runs.
 #[tokio::test]
@@ -1279,7 +1279,7 @@ fn serve_engine(dir: &std::path::Path) -> Engine {
     }
 }
 
-/// `modron serve` options that touch nothing outside `dir`: WebSocket off,
+/// `teumi serve` options that touch nothing outside `dir`: WebSocket off,
 /// the Unix socket and the clients directory under `dir`.
 fn serve_options(dir: &std::path::Path) -> teumi_server::ServeOptions {
     teumi_server::ServeOptions {

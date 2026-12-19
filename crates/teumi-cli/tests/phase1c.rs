@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::Duration;
 
 fn modron_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_modron")
+    env!("CARGO_BIN_EXE_teumi")
 }
 
 /// I3: the chat REPL drives multiple exchanges through ONE session; answers
@@ -30,7 +30,7 @@ fn chat_repl_runs_multi_turn_through_one_session() {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
         .spawn()
-        .expect("spawn modron chat");
+        .expect("spawn teumi chat");
 
     // Two exchanges + exit. Give the child a moment between lines.
     use std::io::Write as _;
@@ -48,7 +48,7 @@ fn chat_repl_runs_multi_turn_through_one_session() {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "exit: {:?}", output.status);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("modron chat"), "banner: {stdout}");
+    assert!(stdout.contains("teumi chat"), "banner: {stdout}");
     assert!(
         stdout.matches("modules").count() >= 1 || stdout.matches("Demo").count() >= 1,
         "two answers: {stdout}"
@@ -64,7 +64,7 @@ fn chat_repl_runs_multi_turn_through_one_session() {
     );
 }
 
-/// I5: `modron sessions` reports per-session tokens and estimated cost
+/// I5: `teumi sessions` reports per-session tokens and estimated cost
 /// (provider-reported usage events, catalog-priced).
 #[test]
 fn sessions_list_shows_tokens_and_cost() {

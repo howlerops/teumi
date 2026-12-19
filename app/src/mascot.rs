@@ -1,4 +1,4 @@
-//! Teumi, the modron mascot: a Teumessian fox kit eating the code hydra
+//! Teumi, the teumi mascot: a Teumessian fox kit eating the code hydra
 //! (its heads are bugs). Pixel sprites drawn in the terminal with half
 //! blocks: one Cell holds two pixels, `▀` with the top pixel as its
 //! foreground and the bottom one as its background (`▄` when only the
@@ -10,10 +10,10 @@
 //! [`COMPONENT`]) that writes its Cells into the frame itself: true color
 //! where the terminal says it has it (`COLORTERM`), else the nearest xterm
 //! 256-color entry. `NO_COLOR` turns the mascot off. The web keeps its own
-//! welcome and draws no mascot. Source art: modron mascot canvas (Dec 2026).
+//! welcome and draws no mascot. Source art: teumi mascot canvas (Dec 2026).
 
 /// The native component's registered name.
-pub const COMPONENT: &str = "modron/mascot";
+pub const COMPONENT: &str = "teumi/mascot";
 
 /// Pixel colors by sprite letter; `.` is transparent.
 pub const PALETTE: &[(char, (u8, u8, u8))] = &[

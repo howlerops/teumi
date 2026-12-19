@@ -150,7 +150,7 @@ impl OpenAiResponsesProvider {
             }),
             Ok(None) => Err(Error::Config(
                 "no ChatGPT sign-in".into(),
-                "run `/auth add` in the TUI (or `modron auth add`) and pick the ChatGPT \
+                "run `/auth add` in the TUI (or `teumi auth add`) and pick the ChatGPT \
                  sign-in row — it opens a browser device flow"
                     .into(),
             )),
@@ -276,7 +276,7 @@ impl OpenAiResponsesProvider {
             return Ok(true); // another task in this process refreshed
         }
         // Cross-process (E8): file lock, then re-read the token file and
-        // adopt tokens another Modron process already rotated.
+        // adopt tokens another Teumi process already rotated.
         let _file_lock = match chatgpt::token_file() {
             Ok(path) => Some(teumi_core::auth::RefreshFileLock::acquire(&path).await),
             Err(_) => None,

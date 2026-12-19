@@ -1639,7 +1639,7 @@ fn sign_in_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> imp
         .child(ui::card(ui::card_content(form)).w_full())
 }
 
-/// The Modron wordmark for the sign-in card: a gold dot and the name.
+/// The Teumi wordmark for the sign-in card: a gold dot and the name.
 fn wordmark() -> impl IntoElement {
     view()
         .flex_row()
@@ -1648,7 +1648,7 @@ fn wordmark() -> impl IntoElement {
         .gap(px(8.0))
         .child(view().w(px(10.0)).h(px(10.0)).rounded_full().bg(tok("primary")))
         .child(
-            text("Modron")
+            text("Teumi")
                 .text_size(px(20.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(tok("foreground")),

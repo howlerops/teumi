@@ -1,4 +1,4 @@
-//! L2 — Modron configuration: optional TOML file + environment overrides.
+//! L2 — Teumi configuration: optional TOML file + environment overrides.
 //!
 //! Precedence: env > file > none. Config problems are never fatal: a missing
 //! file is normal, a malformed file warns and falls back to defaults, and a
@@ -181,7 +181,7 @@ pub struct HandoffConfig {
 
 /// `[sessions]` section (Phase 6a). `ttl_days` enables auto-vacuum at
 /// startup: sessions not updated within N days are deleted. Unset = never
-/// delete automatically (explicit `modron sessions vacuum` still works).
+/// delete automatically (explicit `teumi sessions vacuum` still works).
 #[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
 pub struct SessionsConfig {
     pub ttl_days: Option<u64>,
@@ -475,7 +475,7 @@ pub fn config_path() -> Option<PathBuf> {
             return Some(file);
         }
     }
-    dirs::home_dir().map(|home| home.join(".config").join("modron").join("config.toml"))
+    dirs::home_dir().map(|home| home.join(".config").join("teumi").join("config.toml"))
 }
 
 /// Per-run overlay set by the global `--config <path>` flag.
@@ -505,7 +505,7 @@ pub fn load() -> Config {
     overlays.extend(env_overlay_file());
     overlays.extend(CLI_OVERLAY.get().cloned());
     let base = if env_overlay_file().is_some() {
-        dirs::home_dir().map(|h| h.join(".config").join("modron").join("config.toml"))
+        dirs::home_dir().map(|h| h.join(".config").join("teumi").join("config.toml"))
     } else {
         config_path()
     };

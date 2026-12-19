@@ -14,7 +14,7 @@
 //! publishes `Notify { kind: Wake }`.
 //!
 //! Persistence: every armed wake of this server goes into ONE JSON file next
-//! to the automations registry (`<modron home>/automations/wakes-<key>.json`,
+//! to the automations registry (`<teumi home>/automations/wakes-<key>.json`,
 //! owner-only, written via temp file + rename). [`rearm_all`] reads it at
 //! server start: a one-shot whose time passed while the server was down
 //! fires once, at once; a recurring wake that missed its time re-arms for

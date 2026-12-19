@@ -1,4 +1,4 @@
-// Packet E2E: real `modron serve` (mock provider) -> real bridge Worker
+// Packet E2E: real `teumi serve` (mock provider) -> real bridge Worker
 // (wrangler dev --local) -> real web app in headless Chromium.
 // Run:  node /home/user/modron/e2e/run.mjs      (see e2e/README.md)
 import { createDecipheriv, createECDH, createVerify, generateKeyPairSync, hkdfSync, randomBytes } from 'node:crypto';
@@ -924,13 +924,13 @@ await scenario('W7', 'agent picker: a persona is set from the picker and "no per
 });
 
 // ---- T1: terminal app under a pty (only with a fresh binary) -----------------
-const TUI_BIN = join(REPO, 'app/target/debug/modron-app-tui');
+const TUI_BIN = join(REPO, 'app/target/debug/teumi-app-tui');
 const tuiFresh = existsSync(TUI_BIN) && newestMtime(join(REPO, 'app/src')) < statSync(TUI_BIN).mtimeMs;
 if (!want('T1')) {
   // not selected: nothing to report
 } else if (!tuiFresh) {
   skipScenario('T1', 'terminal app under a pty',
-    existsSync(TUI_BIN) ? 'modron-app-tui is older than app/src (not built here; build is not allowed)' : 'modron-app-tui not built');
+    existsSync(TUI_BIN) ? 'teumi-app-tui is older than app/src (not built here; build is not allowed)' : 'teumi-app-tui not built');
 } else {
   await scenario('T1', 'terminal app under a pty: starts the server, approval, Esc denies, Ctrl+C twice exits', async (s) => {
     const port = await freePort();
@@ -1025,7 +1025,7 @@ if (!want('T2') && !want('T3') && !want('T4')) {
   // not selected
 } else if (!tuiFresh) {
   for (const id of ['T2', 'T3', 'T4']) {
-    skipScenario(id, 'terminal app under a pty', existsSync(TUI_BIN) ? 'modron-app-tui is older than app/src' : 'modron-app-tui not built');
+    skipScenario(id, 'terminal app under a pty', existsSync(TUI_BIN) ? 'teumi-app-tui is older than app/src' : 'teumi-app-tui not built');
   }
 } else {
   await scenario('T2', 'terminal app: Esc inside the approval window is ignored; past it, Esc denies', async (s) => {
@@ -1075,7 +1075,7 @@ if (!want('T2') && !want('T3') && !want('T4')) {
 // P6 -------------------------------------------------------------------------
 // Cloud run (PLAN 10.10). The owner links a GitHub account, starts a run; the
 // fake container records the wake body. This script then plays the container
-// entrypoint with the wake body's values: a real `modron serve --remote-control
+// entrypoint with the wake body's values: a real `teumi serve --remote-control
 // --run-id <id>` registers with the bridge, the run list shows it running with
 // a session_url, and that URL opens the session in the browser.
 await scenario('P6', 'cloud run: account, run start, a real serve registers the run, its session_url opens', async (s) => {
