@@ -28,6 +28,7 @@ pub mod handoff;
 pub mod hooks;
 pub mod judge;
 pub mod memory;
+pub mod parallel;
 pub mod permissions;
 pub mod review;
 pub mod rewind;

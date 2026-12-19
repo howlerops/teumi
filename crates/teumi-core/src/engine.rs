@@ -11,6 +11,7 @@ use crate::budget::BudgetGovernor;
 use crate::compact;
 use crate::context;
 use crate::hooks;
+use crate::parallel::{self, CallClass};
 use crate::permissions::{RuleEffect, RuleSet, Verdict};
 use crate::review;
 use crate::speculative;
@@ -1642,6 +1643,42 @@ impl Engine {
         Ok(())
     }
 
+    /// How a call may overlap with its neighbours (see [`parallel`]).
+    /// Read-only calls overlap freely; `write`/`edit`/`edit_lines`, and a
+    /// `replace` aimed at one file, overlap with calls on OTHER files.
+    /// Prompting calls, `bash`, `verify`, a directory-wide `replace` and any
+    /// mutation while a `pre_tool`/`post_tool` hook is configured (a hook
+    /// may assume one call at a time) run alone.
+    fn parallel_class(&self, call: &ToolCall, prompts: bool) -> CallClass {
+        if prompts {
+            return CallClass::Barrier;
+        }
+        let name = call.name.as_str();
+        if !FILE_MUTATING_TOOLS.contains(&name) {
+            return match (name, call.arguments.get("path").and_then(|v| v.as_str())) {
+                ("read", Some(path)) => resolve_inside(&self.config.working_dir, path)
+                    .map_or(CallClass::ReadOpaque, CallClass::ReadFile),
+                _ => CallClass::ReadOpaque,
+            };
+        }
+        let hooked = self.config.hooks.pre_tool.is_some() || self.config.hooks.post_tool.is_some();
+        if hooked || !matches!(name, "write" | "edit" | "edit_lines" | "replace") {
+            return CallClass::Barrier;
+        }
+        let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) else {
+            return CallClass::Barrier;
+        };
+        let Some(resolved) = resolve_inside(&self.config.working_dir, path) else {
+            return CallClass::Barrier;
+        };
+        // A sweep is one-file only when it names a file; a directory (or no
+        // path) searches an unknown set.
+        if name == "replace" && !resolved.is_file() {
+            return CallClass::Barrier;
+        }
+        CallClass::WriteFile(resolved)
+    }
+
     async fn dispatch_turn_tools(
         &self,
         session_id: SessionId,
@@ -1700,9 +1737,6 @@ impl Engine {
                 && self.config.approvals.mode != ApprovalMode::ApproveAll
                 && !self.config.approvals.allow.iter().any(|a| a == &call.name)
         };
-        let all_read_only = tool_calls
-            .iter()
-            .all(|c| !FILE_MUTATING_TOOLS.contains(&c.name.as_str()) && !prompts(c));
         // A speculative result was computed mid-stream, before this turn's
         // calls ran. It is only valid for a call when no file-mutating call
         // precedes it in this turn; otherwise `[edit X, read X]` would reuse
@@ -1718,21 +1752,36 @@ impl Engine {
                 ok
             })
             .collect();
-        let dispatched: Vec<(ToolOutcome, bool)> = if all_read_only && tool_calls.len() > 1 {
-            let futures = tool_calls.iter().zip(&speculation_ok).map(|(call, ok)| {
-                self.dispatch_tool_call(session_id, call, &ctx, speculative, *ok)
-            });
-            futures::future::join_all(futures).await
-        } else {
-            let mut dispatched = Vec::with_capacity(tool_calls.len());
-            for (call, ok) in tool_calls.iter().zip(&speculation_ok) {
+        // Waves (see `parallel`): neighbours that cannot affect each other
+        // run concurrently, everything else runs in order. Results stay in
+        // call order either way.
+        let classes: Vec<CallClass> = tool_calls
+            .iter()
+            .map(|call| self.parallel_class(call, prompts(call)))
+            .collect();
+        let mut dispatched: Vec<(ToolOutcome, bool)> = Vec::with_capacity(tool_calls.len());
+        for (start, end) in parallel::plan_waves(&classes) {
+            if end - start == 1 {
                 let result = self
-                    .dispatch_tool_call(session_id, call, &ctx, speculative, *ok)
+                    .dispatch_tool_call(
+                        session_id,
+                        &tool_calls[start],
+                        &ctx,
+                        speculative,
+                        speculation_ok[start],
+                    )
                     .await;
                 dispatched.push(result);
+            } else {
+                let futures = tool_calls[start..end]
+                    .iter()
+                    .zip(&speculation_ok[start..end])
+                    .map(|(call, ok)| {
+                        self.dispatch_tool_call(session_id, call, &ctx, speculative, *ok)
+                    });
+                dispatched.extend(futures::future::join_all(futures).await);
             }
-            dispatched
-        };
+        }
         // A mutating call arms the finish gate only once it actually ran
         // (A5): a call refused by deny/approval, vetoed by a hook, or
         // stopped at the checkpoint never touched the workspace, so it

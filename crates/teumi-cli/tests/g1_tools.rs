@@ -220,3 +220,195 @@ async fn a_dry_run_or_refused_replace_records_no_checkpoint_effect_on_files() {
         results[1].0
     );
 }
+
+// ---- parallel dispatch ----------------------------------------------------
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use teumi_core::{Tool, ToolCtx, ToolOutcome, ToolRegistry, ToolSpec};
+
+/// A tool that sleeps and records how many calls overlapped.
+struct Probe {
+    name: &'static str,
+    active: Arc<AtomicUsize>,
+    max: Arc<AtomicUsize>,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl Tool for Probe {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.into(),
+            description: "probe".into(),
+            parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        }
+    }
+
+    async fn execute(
+        &self,
+        args: serde_json::Value,
+        _ctx: &ToolCtx,
+    ) -> teumi_core::Result<ToolOutcome> {
+        let path = args["path"].as_str().unwrap_or("?").to_string();
+        let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max.fetch_max(now, Ordering::SeqCst);
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("start {} {path}", self.name));
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("end {} {path}", self.name));
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        Ok(ToolOutcome::ok(format!("{} {path}", self.name)))
+    }
+}
+
+struct ProbeRun {
+    max: usize,
+    log: Vec<String>,
+    results: Vec<String>,
+}
+
+async fn run_probe(calls: Vec<(&'static str, serde_json::Value)>) -> ProbeRun {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    for name in ["a", "b", "c"] {
+        std::fs::write(dir.path().join(name), "x").unwrap();
+    }
+    let (active, max, log) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let mut registry = ToolRegistry::new();
+    for name in ["read", "edit", "write", "bash"] {
+        registry.register(Arc::new(Probe {
+            name,
+            active: Arc::clone(&active),
+            max: Arc::clone(&max),
+            log: Arc::clone(&log),
+        }));
+    }
+    let store: Arc<dyn SessionStore> = Arc::new(JsonlSessionStore::new(sessions.path().join("s")));
+    let numbered: Vec<(String, &'static str, serde_json::Value)> = calls
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, args))| (format!("c{i}"), name, args))
+        .collect();
+    let response = TurnResponse {
+        text: String::new(),
+        tool_calls: numbered
+            .iter()
+            .map(|(id, name, arguments)| ToolCall {
+                id: id.clone(),
+                name: (*name).into(),
+                arguments: arguments.clone(),
+            })
+            .collect(),
+        usage: Usage {
+            input_tokens: 10,
+            output_tokens: 1,
+            cached_input_tokens: 0,
+        },
+        stop_reason: StopReason::ToolUse,
+        provider_blocks: Vec::new(),
+    };
+    let mut engine = engine(
+        MockProvider::new()
+            .then_response(response)
+            .then_response(text_response("done")),
+        Arc::clone(&store),
+        dir.path(),
+        ApprovalMode::ApproveAll,
+    );
+    engine.tools = Arc::new(registry);
+    let summary = engine.run_task("go").await.unwrap();
+    let events = store.load(summary.session_id).await.unwrap();
+    let results = tool_results(&events).into_iter().map(|(c, _)| c).collect();
+    let log = log.lock().unwrap().clone();
+    ProbeRun {
+        max: max.load(Ordering::SeqCst),
+        log,
+        results,
+    }
+}
+
+#[tokio::test]
+async fn edits_to_different_files_run_in_parallel_and_report_in_call_order() {
+    let run = run_probe(vec![
+        ("edit", json!({"path": "a"})),
+        ("edit", json!({"path": "b"})),
+        ("write", json!({"path": "c"})),
+    ])
+    .await;
+    assert_eq!(run.max, 3, "three independent files overlap: {:?}", run.log);
+    assert_eq!(run.results, vec!["edit a", "edit b", "write c"]);
+}
+
+#[tokio::test]
+async fn edits_to_the_same_file_stay_ordered() {
+    let run = run_probe(vec![
+        ("edit", json!({"path": "a"})),
+        ("edit", json!({"path": "a"})),
+        ("edit", json!({"path": "b"})),
+    ])
+    .await;
+    // a#1 and (nothing else conflicting with it) run first; a#2 waits for a#1.
+    let end_first_a = run.log.iter().position(|l| l == "end edit a").unwrap();
+    let starts_a: Vec<usize> = run
+        .log
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| *l == "start edit a")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(starts_a.len(), 2);
+    assert!(
+        starts_a[1] > end_first_a,
+        "second edit of a starts after the first ends: {:?}",
+        run.log
+    );
+    assert!(run.max <= 2, "{:?}", run.log);
+}
+
+#[tokio::test]
+async fn independent_reads_overlap_and_a_read_waits_for_an_edit_of_its_file() {
+    let run = run_probe(vec![
+        ("read", json!({"path": "a"})),
+        ("read", json!({"path": "b"})),
+        ("read", json!({"path": "c"})),
+    ])
+    .await;
+    assert_eq!(run.max, 3, "{:?}", run.log);
+
+    let run = run_probe(vec![
+        ("edit", json!({"path": "a"})),
+        ("read", json!({"path": "a"})),
+    ])
+    .await;
+    assert_eq!(
+        run.max, 1,
+        "read of an edited file is ordered after it: {:?}",
+        run.log
+    );
+    assert_eq!(
+        run.log,
+        vec!["start edit a", "end edit a", "start read a", "end read a"]
+    );
+}
+
+#[tokio::test]
+async fn bash_is_a_barrier() {
+    let run = run_probe(vec![
+        ("edit", json!({"path": "a"})),
+        ("bash", json!({"path": "x"})),
+        ("edit", json!({"path": "b"})),
+    ])
+    .await;
+    assert_eq!(run.max, 1, "{:?}", run.log);
+    assert_eq!(run.results, vec!["edit a", "bash x", "edit b"]);
+}
