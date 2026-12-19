@@ -1360,6 +1360,8 @@ fn build_agent_opt(
     // `[tools] compress_output` (TEUMI_COMPRESS_OUTPUT wins): bash output
     // trimming is process-wide, set once here before any tool runs.
     teumi_tools::compress::configure(compress_setting(cfg));
+    // `[tools] file_output_cap`: the larger cap for output that only prints files.
+    teumi_tools::file_output::configure(cfg.tools.as_ref().and_then(|t| t.file_output_cap));
     // `[cache] ttl`: prompt-cache lifetime, process-wide, body-only.
     if let Some(value) = cfg.cache.as_ref().and_then(|c| c.ttl.as_deref()) {
         match teumi_providers::CacheTtl::parse(value) {

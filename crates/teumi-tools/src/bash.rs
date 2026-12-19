@@ -38,7 +38,8 @@ impl Tool for BashTool {
             name: "bash".into(),
             description:
                 "Run a shell command (`sh -c`) in the working dir. Captures stdout+stderr \
-                          and the exit code; output capped at 10KB. Output of common commands \
+                          and the exit code; output capped at 10KB (48KB and never trimmed when the command only \
+                          prints files: cat/head/tail/sed -n). Output of common commands \
                           (git, cargo, test runners, installers, docker, make) is trimmed to what matters, with \
                           a pointer to the full text; raw: true skips the trimming. Optional \
                           timeout_ms (default 30000, max 120000); timeouts kill the process. \
@@ -163,9 +164,31 @@ impl Tool for BashTool {
                     Some(code) => format!("exit code: {code}"),
                     None => "exit code: terminated by signal".to_string(),
                 };
+                // A command that only prints workspace files: the content is
+                // what the model asked for, so no trimming and no relay
+                // summary, only the larger file cap (see `file_output`).
+                let file_prints =
+                    teumi_core::bash_intercept::file_prints(command, Some(&ctx.working_dir));
+                let capped_files = match &file_prints {
+                    Some(prints) => {
+                        let (prints, wd, text) =
+                            (prints.clone(), ctx.working_dir.clone(), text.clone());
+                        tokio::task::spawn_blocking(move || {
+                            crate::file_output::cap_file_output(
+                                &text,
+                                &prints,
+                                crate::file_output::cap(),
+                                &|file| read_workspace_text(&wd, file),
+                            )
+                        })
+                        .await
+                        .ok()
+                    }
+                    None => None,
+                };
                 // Command-aware trimming (on by default; `raw: true` or the
                 // process switch turns it off). The raw text is kept on disk.
-                let trimmed = if raw || !compress::enabled() {
+                let trimmed = if raw || !compress::enabled() || capped_files.is_some() {
                     None
                 } else {
                     trim_output(command, &text, status.code())
@@ -179,7 +202,11 @@ impl Tool for BashTool {
                 // file for edit/write like the `read` tool does. Only when
                 // the full output reached the model: exit 0, not truncated,
                 // not trimmed.
-                if status.code() == Some(0) && !truncated && trimmed.is_none() {
+                if status.code() == Some(0)
+                    && !truncated
+                    && trimmed.is_none()
+                    && !capped_files.as_ref().is_some_and(|c| c.was_cut())
+                {
                     if let Some(engine) = &ctx.engine {
                         for file in teumi_core::bash_intercept::shell_read_files(
                             command,
@@ -192,10 +219,15 @@ impl Tool for BashTool {
                         }
                     }
                 }
-                let body = with_truncation_marker(
-                    reduce_output(relay_oversized(shown), body_budget(truncated)),
-                    truncated,
-                );
+                let body = match &capped_files {
+                    // File content is passed through exactly (no ANSI or
+                    // blank-line reduction): an exact-match edit may copy it.
+                    Some(capped) => with_truncation_marker(capped.render(), truncated),
+                    None => with_truncation_marker(
+                        reduce_output(relay_oversized(shown), body_budget(truncated)),
+                        truncated,
+                    ),
+                };
                 let meta = trimmed.map(|(_, filter)| {
                     json!({"compression": {
                         "filter": filter,
@@ -250,6 +282,17 @@ impl Tool for BashTool {
             }
         }
     }
+}
+
+/// Text of a workspace file for the file-output cap's boundary math: UTF-8
+/// files up to 4 MiB, relative to `dir`.
+fn read_workspace_text(dir: &Path, file: &str) -> Option<String> {
+    let path = crate::common::resolve_path(dir, file);
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
 }
 
 /// Kills the child's process group when dropped, unless disarmed. The group
@@ -659,6 +702,74 @@ mod tests {
         assert!(!out.is_error, "{out:?}");
         assert!(out.content.contains("hello"), "{out:?}");
         assert!(out.content.ends_with("exit code: 0"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn printed_files_are_never_elided_below_the_file_cap() {
+        let dir = tempdir().unwrap();
+        // Six 3KB files: 18KB in all, past the 10KB cap and the 8KB relay.
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            let text: String = (1..=100)
+                .map(|i| format!("{name} line {i:03} padding padding\n"))
+                .collect();
+            std::fs::write(dir.path().join(format!("{name}.ts")), text).unwrap();
+        }
+        let out = run(
+            json!({"command": "cd . && cat a.ts b.ts c.ts d.ts e.ts f.ts"}),
+            dir.path(),
+        )
+        .await;
+        assert!(!out.is_error, "{out:?}");
+        assert!(
+            !out.content.contains('\u{2026}'),
+            "no elision: {}",
+            out.content
+        );
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            assert!(out.content.contains(&format!("{name} line 050 ")), "{name}");
+            assert!(out.content.contains(&format!("{name} line 100 ")), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn printed_files_past_the_cap_are_cut_at_a_file_and_named() {
+        let dir = tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            let text: String = (1..=2000)
+                .map(|i| format!("{name} line {i:05} padding padding padding\n"))
+                .collect();
+            std::fs::write(dir.path().join(format!("{name}.ts")), text).unwrap();
+        }
+        // Each file is ~86KB: the first alone is over 48KB.
+        let out = run(json!({"command": "cd . && cat a.ts b.ts c.ts"}), dir.path()).await;
+        assert!(
+            out.content.contains("file output capped"),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("a.ts (lines "), "{}", out.content);
+        assert!(
+            out.content.contains("b.ts (lines 1-2000)"),
+            "{}",
+            out.content
+        );
+        assert!(
+            out.content.contains("c.ts (lines 1-2000)"),
+            "{}",
+            out.content
+        );
+        assert!(out.content.ends_with("exit code: 0"));
+    }
+
+    #[tokio::test]
+    async fn other_output_keeps_its_trimming_and_cap() {
+        let dir = tempdir().unwrap();
+        let out = run(
+            json!({"command": "for i in $(seq 1 3000); do echo \"test output line $i\"; done"}),
+            dir.path(),
+        )
+        .await;
+        assert!(out.content.len() < 11 * 1024, "{}", out.content.len());
     }
 
     #[tokio::test]
