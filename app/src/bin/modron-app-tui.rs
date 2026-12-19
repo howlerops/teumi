@@ -5,14 +5,14 @@
 //! `ws://127.0.0.1:7699`). When nothing answers there it starts `modron serve`
 //! as its own child and stops it on exit (`--keep-server` leaves it running).
 //! `--url <ws url>` connects to that server, `--demo` plays the built-in
-//! script. See `modron_app::startup` for the order and the flags.
+//! script. See `teumi_app::startup` for the order and the flags.
 //! Ctrl+C interrupts a running turn; a second Ctrl+C within two seconds, or
 //! Ctrl+C when idle, exits. Esc also exits while the connection is being
 //! retried. Bracketed paste is on, so a pasted block arrives as one input.
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
-    // The web build is the `modron_app` library, mounted by the page.
+    // The web build is the `teumi_app` library, mounted by the page.
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -39,16 +39,16 @@ mod terminal {
         execute,
         terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
     };
-    use modron_app::{
+    use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root, RunEvent};
+    use ratatui::{backend::CrosstermBackend, widgets::Paragraph, Terminal};
+    use teumi_app::{
         chat::link,
         demo::Player,
         session::{self, Live, LiveOptions, Status},
         startup::{self, Args, Plan, ServerChild, ServerSpec},
         App,
     };
-    use modron_mobile_core::{default_socket_path, device_token_from_env};
-    use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root, RunEvent};
-    use ratatui::{backend::CrosstermBackend, widgets::Paragraph, Terminal};
+    use teumi_mobile_core::{default_socket_path, device_token_from_env};
     use uuid::Uuid;
 
     /// Ctrl+J (a raw line feed) and Ctrl+Enter are the newline keys: they
@@ -109,7 +109,7 @@ mod terminal {
     }
 
     const CTRL_C_WINDOW: Duration = Duration::from_secs(2);
-    use modron_mobile_core::view::CTRL_C_QUIT_HINT as CTRL_C_HINT;
+    use teumi_mobile_core::view::CTRL_C_QUIT_HINT as CTRL_C_HINT;
 
     fn ctrl_c(running: bool, last: Option<Instant>, now: Instant) -> CtrlC {
         let again = last.is_some_and(|t| now.saturating_duration_since(t) <= CTRL_C_WINDOW);
@@ -259,7 +259,7 @@ mod terminal {
 
     fn fatal_lines(reason: &str, log: &Path) -> Vec<String> {
         vec![
-            "modron-app could not reach a server.".into(),
+            "teumi-app could not reach a server.".into(),
             String::new(),
             reason.to_string(),
             String::new(),
@@ -326,7 +326,7 @@ mod terminal {
             Plan::Fail { reason } => return fatal(&reason, &log),
         };
         if let (Some(live), Some(_)) = (live.as_ref(), server.as_ref()) {
-            live.status.set_note(modron_mobile_core::view::OWN_SERVER_NOTE);
+            live.status.set_note(teumi_mobile_core::view::OWN_SERVER_NOTE);
         }
         let outcome = run(live);
         if args.keep_server {
@@ -384,13 +384,13 @@ mod terminal {
         let (mut host, client) = link();
         // The saved theme (the config file) shows at startup. It is saved again
         // only when the user picks one, so the file appears then.
-        if let Some(path) = modron_app::theme::FileStore::default_path() {
-            modron_app::theme::install_store(std::sync::Arc::new(modron_app::theme::FileStore {
+        if let Some(path) = teumi_app::theme::FileStore::default_path() {
+            teumi_app::theme::install_store(std::sync::Arc::new(teumi_app::theme::FileStore {
                 path,
             }));
         }
-        host.restore_theme(modron_app::theme::saved_installed());
-        *modron_app::CLIENT.lock().expect("client slot") = Some(client);
+        host.restore_theme(teumi_app::theme::saved_installed());
+        *teumi_app::CLIENT.lock().expect("client slot") = Some(client);
         let (wake_tx, wake_rx) = mpsc::channel::<()>();
         let mut options = AppOptions::default();
         options.wake = Some(Arc::new(move || {
@@ -401,8 +401,8 @@ mod terminal {
         // Teumi, drawn by the app in true color (NSH maps app colors to the
         // terminal's theme colors, which would flatten a sprite).
         let _ = view.register_component(
-            modron_app::mascot::COMPONENT,
-            modron_app::mascot::MascotView::factory(),
+            teumi_app::mascot::COMPONENT,
+            teumi_app::mascot::MascotView::factory(),
         );
         view.load(Root::of::<App>())?;
         view.set_focused(true);
@@ -410,14 +410,14 @@ mod terminal {
         let mut live = live;
         enter_terminal()?;
         if let Ok((cols, _)) = crossterm::terminal::size() {
-            modron_app::chat::set_term_cols(usize::from(cols));
+            teumi_app::chat::set_term_cols(usize::from(cols));
         }
         let (start, mut demo) = (Instant::now(), Player::default());
         let mut last_ctrl_c: Option<Instant> = None;
         let result = (|| -> io::Result<()> {
             let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-            modron_app::plain::run_app(&mut term, &mut view, |wait| {
-                if status.fatal().is_some() || modron_app::chat::quit_requested() {
+            teumi_app::plain::run_app(&mut term, &mut view, |wait| {
+                if status.fatal().is_some() || teumi_app::chat::quit_requested() {
                     return Ok(RunEvent::Exit);
                 }
                 let mut redraw = wake_rx.try_iter().count() > 0;
@@ -430,11 +430,11 @@ mod terminal {
                 }
                 // A running turn wakes at the animation period, so the spinner moves
                 // during silent waits; an idle app waits for input (no deadline).
-                let wait =
-                    match modron_app::chat::tick_deadline(host.running() || host.tasks_open()) {
-                        Some(tick) => wait.min(tick),
-                        None => wait,
-                    };
+                let wait = match teumi_app::chat::tick_deadline(host.running() || host.tasks_open())
+                {
+                    Some(tick) => wait.min(tick),
+                    None => wait,
+                };
                 if !redraw && event::poll(wait)? {
                     return Ok(match event::read()? {
                         Event::Key(k)

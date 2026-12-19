@@ -1,16 +1,16 @@
 //! The idle composer reads plain in the terminal, with and without the
 //! terminal's colors: no filled band, no reverse, no underline on its row,
-//! and its placeholder dim (`modron_app::plain`).
+//! and its placeholder dim (`teumi_app::plain`).
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use modron_app::plain::plain_composer;
-use modron_app::{chat::link, App, CLIENT};
 use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Root};
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
 use ratatui::{backend::TestBackend, Terminal};
+use teumi_app::plain::plain_composer;
+use teumi_app::{chat::link, App, CLIENT};
 
 const W: u16 = 80;
 const H: u16 = 20;

@@ -6,10 +6,10 @@ covers command-line flags.
 
 Sources of truth in the code:
 
-- `crates/modron-cli/src/config.rs`: config keys and their types.
-- `crates/modron-cli/src/main.rs`: precedence, defaults and flag wiring.
-- `crates/modron-core/src/permissions.rs`: permission rule syntax.
-- `crates/modron-core/src/hooks.rs`: hook commands and their environment.
+- `crates/teumi-cli/src/config.rs`: config keys and their types.
+- `crates/teumi-cli/src/main.rs`: precedence, defaults and flag wiring.
+- `crates/teumi-core/src/permissions.rs`: permission rule syntax.
+- `crates/teumi-core/src/hooks.rs`: hook commands and their environment.
 
 ## File location and precedence
 

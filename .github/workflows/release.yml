@@ -98,7 +98,7 @@ jobs:
       - name: Build release binary
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo build --release --locked --target "$TARGET" -p modron-cli
+        run: cargo build --release --locked --target "$TARGET" -p teumi-cli
       # The terminal app is its own workspace (app/). Same pinned toolchain,
       # separate cache. A failure here fails the job before any archive.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2

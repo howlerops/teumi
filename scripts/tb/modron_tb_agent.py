@@ -84,7 +84,7 @@ class ModronTbAgent(BaseAgent):
                 "rust:1.99 sh -c 'apt-get update -qq && apt-get install -y "
                 "musl-tools && rustup target add x86_64-unknown-linux-musl && "
                 "CARGO_TARGET_DIR=/repo/target-linux-musl cargo build --release "
-                "-p modron-cli --target x86_64-unknown-linux-musl'"
+                "-p teumi-cli --target x86_64-unknown-linux-musl'"
             )
         api_key = os.environ.get("ZAI_API_KEY", "")
         if not api_key:

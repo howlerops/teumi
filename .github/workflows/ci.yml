@@ -113,7 +113,7 @@ jobs:
             app
       # Dev profile, like a local `cargo build`: the suite runs these binaries.
       - name: Build modron (serve, CLI)
-        run: cargo build -p modron-cli --bin modron
+        run: cargo build -p teumi-cli --bin modron
       - name: Build modron-app-tui (terminal target)
         working-directory: app
         run: cargo build --bin modron-app-tui
@@ -220,7 +220,7 @@ jobs:
       - name: Startup performance gate (the ~6ms promise — fails above 50ms)
         if: matrix.os == 'macos-latest'
         run: |
-          cargo build --release -p modron-cli
+          cargo build --release -p teumi-cli
           cat > /tmp/startup_gate.py <<'PY'
           import subprocess, time
           times = []
@@ -277,7 +277,7 @@ jobs:
       - name: Build release binary
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo build --release --locked --target "$TARGET" -p modron-cli
+        run: cargo build --release --locked --target "$TARGET" -p teumi-cli
       - name: Binary size (keep it honest — PLAN §"lightweight")
         env:
           TARGET: ${{ matrix.target }}

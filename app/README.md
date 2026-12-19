@@ -64,7 +64,7 @@ Environment:
   Server output never reaches the terminal UI.
 
 Connection line: `connected` / `connecting` / `disconnected` (the core's
-words), then the address, then `started by modron-app` when the app started
+words), then the address, then `started by teumi-app` when the app started
 the server. If the connection drops, the app shows `disconnected`, retries
 every 2 s (doubling, capped at 30 s) and re-attaches to the same session.
 Esc or Ctrl+C leaves while it retries.

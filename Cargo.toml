@@ -1,17 +1,17 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/modron-core",
-    "crates/modron-types",
-    "crates/modron-providers",
-    "crates/modron-tools",
-    "crates/modron-store",
-    "crates/modron-router",
-    "crates/modron-mcp",
-    "crates/modron-cli",
-    "crates/modron-protocol",
-    "crates/modron-view",
-    "crates/modron-server",
+    "crates/teumi-core",
+    "crates/teumi-types",
+    "crates/teumi-providers",
+    "crates/teumi-tools",
+    "crates/teumi-store",
+    "crates/teumi-router",
+    "crates/teumi-mcp",
+    "crates/teumi-cli",
+    "crates/teumi-protocol",
+    "crates/teumi-view",
+    "crates/teumi-server",
     "mobile/rust-core",
 ]
 
@@ -21,11 +21,11 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-modron-core = { path = "crates/modron-core", version = "0.1.7" }
-modron-providers = { path = "crates/modron-providers", version = "0.1.7" }
-modron-tools = { path = "crates/modron-tools", version = "0.1.7" }
-modron-store = { path = "crates/modron-store", version = "0.1.7" }
-modron-router = { path = "crates/modron-router", version = "0.1.7" }
+teumi-core = { path = "crates/teumi-core", version = "0.1.7" }
+teumi-providers = { path = "crates/teumi-providers", version = "0.1.7" }
+teumi-tools = { path = "crates/teumi-tools", version = "0.1.7" }
+teumi-store = { path = "crates/teumi-store", version = "0.1.7" }
+teumi-router = { path = "crates/teumi-router", version = "0.1.7" }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time", "process", "io-util", "io-std", "sync", "fs", "signal", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

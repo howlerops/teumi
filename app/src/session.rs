@@ -15,9 +15,6 @@
 //! the session it had. [`Status::reconnecting`] tells the terminal host that
 //! Esc may leave.
 
-use modron_mobile_core::view::{
-    connection_address_label, no_session_to_continue, NO_SESSION_LABEL,
-};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -25,12 +22,13 @@ use std::{
     },
     time::Duration,
 };
+use teumi_mobile_core::view::{connection_address_label, no_session_to_continue, NO_SESSION_LABEL};
 
-use modron_mobile_core::{
+use teumi_mobile_core::{
     approval_mode_next, connection_label, retrying_label, sandbox_next, ClientError, ConfigPatch,
     ConnectOptions, ConnectionState, Phase, RemoteClient, ViewModelSnapshot, PLAN_DECISION_LABELS,
 };
-use modron_protocol::SessionMetaWire;
+use teumi_protocol::SessionMetaWire;
 use tokio::sync::mpsc::{
     error::TryRecvError, unbounded_channel, UnboundedReceiver, UnboundedSender,
 };
@@ -818,7 +816,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::TaskStatusOf(session) => client.task_status(session),
         // The rules setter replaces the whole set, so the rest is sent.
         UiAction::RemoveRule(index) => {
-            match modron_mobile_core::view::rules_without(&client.state().rules, index) {
+            match teumi_mobile_core::view::rules_without(&client.state().rules, index) {
                 Some(rules) => {
                     client.set_config(ConfigPatch { rules: Some(rules), ..Default::default() })
                 }
@@ -828,10 +826,10 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::RemoveToolRule { allow, tool } => {
             let state = client.state();
             if allow {
-                let list = modron_mobile_core::view::tools_without(&state.allow_tools, &tool);
+                let list = teumi_mobile_core::view::tools_without(&state.allow_tools, &tool);
                 client.set_tool_lists(Some(list), None)
             } else {
-                let list = modron_mobile_core::view::tools_without(&state.deny_tools, &tool);
+                let list = teumi_mobile_core::view::tools_without(&state.deny_tools, &tool);
                 client.set_tool_lists(None, Some(list))
             }
         }
@@ -839,7 +837,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::AttachFile { name, mime, bytes } => {
             // The same chip as Ctrl+V; a refusal from the core's type check is
             // the note (the chip is not staged).
-            match modron_mobile_core::attachment_from_bytes(&name, &mime, &bytes) {
+            match teumi_mobile_core::attachment_from_bytes(&name, &mime, &bytes) {
                 Ok(wire) => {
                     let size = bytes.len() as u64;
                     let label = crate::chat::chip_label(&name, size);
@@ -1042,7 +1040,7 @@ fn paste_clipboard() -> String {
         use crate::clipboard::{harvest, Harvest};
         match harvest() {
             Harvest::Image { name, mime, bytes } => {
-                match modron_mobile_core::attachment_from_bytes(&name, mime, &bytes) {
+                match teumi_mobile_core::attachment_from_bytes(&name, mime, &bytes) {
                     Ok(wire) => {
                         let size = bytes.len() as u64;
                         let label = crate::chat::chip_label(&name, size);

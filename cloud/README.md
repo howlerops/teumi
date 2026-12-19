@@ -60,7 +60,7 @@ deploy` from your own login is still the only way to publish it.
   itself runs in the cloud against a cloned repo (the sprite-machine
   Workspace DO pattern) - same relay in front.
 - Phase 3: the web viewer moves to the nsh web target sharing
-  modron-mobile-core (same protocol client in wasm). Packet C4b serves that
+  teumi-mobile-core (same protocol client in wasm). Packet C4b serves that
   app from the bridge; the classic inline viewer remains as a fallback.
 
 ## Cloud containers (phase 2, scaffold)

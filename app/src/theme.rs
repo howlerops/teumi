@@ -8,8 +8,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use modron_mobile_core::view::{THEME_DARK_NAME, THEME_LIGHT_NAME, THEME_SYSTEM_NAME};
 use nsh_core::prelude::{set_color_scheme, Appearance};
+use teumi_mobile_core::view::{THEME_DARK_NAME, THEME_LIGHT_NAME, THEME_SYSTEM_NAME};
 
 /// What the user picked.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

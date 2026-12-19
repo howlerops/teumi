@@ -14,8 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use modron_mobile_core::{split_url_token, ConfigPatch, Effort, SandboxPolicy};
-use modron_protocol::{ApprovalModeWire, DEFAULT_PORT};
+use teumi_mobile_core::{split_url_token, ConfigPatch, Effort, SandboxPolicy};
+use teumi_protocol::{ApprovalModeWire, DEFAULT_PORT};
 use uuid::Uuid;
 
 use crate::session::Resume;
@@ -294,7 +294,7 @@ pub fn decide(
     if !endpoint.is_local() {
         return Plan::Fail {
             reason: format!(
-                "nothing answers at {url}, and modron-app only starts a server on this machine"
+                "nothing answers at {url}, and teumi-app only starts a server on this machine"
             ),
         };
     }
@@ -315,7 +315,7 @@ fn connect_plan(args: &Args, url: String, source: Source) -> Plan {
     if args.working_dir.is_some() || args.sessions_dir.is_some() {
         return Plan::Fail {
             reason: format!(
-                "--working-dir and --sessions-dir apply only when modron-app starts the \
+                "--working-dir and --sessions-dir apply only when teumi-app starts the \
                  server; this run would attach to the server at {url}"
             ),
         };

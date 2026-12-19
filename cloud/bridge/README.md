@@ -100,7 +100,7 @@ secret key that never leaves the machine running modron; the share link
 carries only the viewer key, a one-way hash of it (`/s/<viewer key>`).
 Someone holding a share link therefore cannot connect as the agent. The
 derivation is shared by `viewerKeyOf` (src/index.ts) and `viewer_key`
-(crates/modron-server/src/rc.rs); deploy the bridge and upgrade modron
+(crates/teumi-server/src/rc.rs); deploy the bridge and upgrade modron
 together, or share links will not meet their agent.
 
 Limits: viewer frames up to 96KB; agent frames are relayed live up to
@@ -230,7 +230,7 @@ never be silently ignored).
 
 1. Dial `wss://<bridge>/agent/<agent key>` with the header
    `Authorization: Bearer <HOST_TOKEN>` (the agent key still derives the
-   viewer key, see above). `crates/modron-server/src/rc.rs` sends that bearer
+   viewer key, see above). `crates/teumi-server/src/rc.rs` sends that bearer
    on the upgrade, and on every portal PUT and DELETE below.
 2. Register each session it serves:
    `PUT /api/host/sessions/<session uuid, lowercase>` with the bearer and
@@ -294,7 +294,7 @@ A socket tagged with a role (invite or owner) is filtered in the
 A frame outside the list is not forwarded. The sender gets
 `{"type":"error","message":"not permitted for this invite","kind":"forbidden"}`
 (with the request's `id` when it had one), which is `Payload::Error` with
-`ErrorKind::Forbidden` in `crates/modron-protocol`. Malformed JSON from a
+`ErrorKind::Forbidden` in `crates/teumi-protocol`. Malformed JSON from a
 tagged socket is dropped with no reply, and oversized frames are dropped
 under the existing size limits.
 
@@ -309,7 +309,7 @@ off, share key only) get no `role` at all.
   from `SessionBridge.webSocketMessage`). It first deletes any `role` the
   client sent, so a client can never choose or raise its role. A
   tagged socket's frame that is not a JSON object is dropped.
-- Who trusts it: `modron serve` (crates/modron-server, `handle_relayed_frame`
+- Who trusts it: `modron serve` (crates/teumi-server, `handle_relayed_frame`
   and `relay_gate` in dispatch.rs), and only on a tunnel that authenticated
   to this bridge with the host token (`MODRON_HOST_TOKEN` set on the
   serve, so `/agent/<key>` carried the bearer). Any other tunnel ignores

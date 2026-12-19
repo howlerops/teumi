@@ -3,7 +3,7 @@
 The mobile remote-control shell (Phase 5 spike). A TSX app with a Rust crate of its own:
 `App.tsx` is the app, and the directory is also a crate (`Cargo.toml`, `src/lib.rs`;
 `nsh.json` `"rust": "."`) whose `#[native_module("modron-remote/native")]` exports the
-`Remote` module. `Remote` wraps `mobile/rust-core` (`modron-mobile-core`, the shared
+`Remote` module. `Remote` wraps `mobile/rust-core` (`teumi-mobile-core`, the shared
 remote-client core): one `RemoteClient` on a background tokio runtime, the folded
 `ViewModelSnapshot` handed to TSX as JSON so the screen renders the shared copy verbatim
 (the AGENTS.md UI/UX parity contract - TSX styles, it never re-formats).

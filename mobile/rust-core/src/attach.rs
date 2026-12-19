@@ -4,17 +4,17 @@
 //!
 //! Sources of the limits (no client or server code checks anything else):
 //! - Types: `crates/modron-tui/src/lib.rs` `attach_image` maps the extension
-//!   to png, jpeg, gif or webp; `crates/modron-cli/src/main.rs`
+//!   to png, jpeg, gif or webp; `crates/teumi-cli/src/main.rs`
 //!   `load_attachment` does the same and also checks the magic bytes. The
 //!   bytes must be non-empty.
 //! - Size: the server reads each websocket message whole, up to 256 MiB
-//!   (`crates/modron-server/src/ws.rs`, `max_message_size`). The image is
+//!   (`crates/teumi-server/src/ws.rs`, `max_message_size`). The image is
 //!   base64 inside the submit JSON, so its encoded length must fit that
 //!   message with room left for the envelope and the task text. Neither the
 //!   old TUI nor the server caps an image lower; provider-side limits are
 //!   applied by the provider, not here.
 
-use modron_types::Attachment;
+use teumi_types::Attachment;
 
 /// Image media types a submit may carry.
 pub const IMAGE_MEDIA_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];

@@ -1059,229 +1059,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "modron-cli"
-version = "0.1.7"
-dependencies = [
- "anyhow",
- "clap",
- "dirs",
- "jiff",
- "libc",
- "modron-core",
- "modron-mcp",
- "modron-mobile-core",
- "modron-providers",
- "modron-router",
- "modron-server",
- "modron-store",
- "modron-tools",
- "modron-types",
- "modron-view",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "modron-core"
-version = "0.1.7"
-dependencies = [
- "anyhow",
- "async-trait",
- "futures",
- "jiff",
- "libc",
- "modron-types",
- "png",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "modron-mcp"
-version = "0.1.7"
-dependencies = [
- "anyhow",
- "async-trait",
- "modron-core",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "modron-mobile-core"
-version = "0.1.7"
-dependencies = [
- "futures-timer",
- "futures-util",
- "modron-protocol",
- "modron-types",
- "modron-view",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite 0.28.0",
- "tracing",
- "uuid",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
-name = "modron-protocol"
-version = "0.1.7"
-dependencies = [
- "modron-types",
- "modron-view",
- "serde",
- "serde_json",
- "uuid",
-]
-
-[[package]]
-name = "modron-providers"
-version = "0.1.7"
-dependencies = [
- "anyhow",
- "async-trait",
- "futures",
- "modron-core",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "twox-hash",
- "uuid",
-]
-
-[[package]]
-name = "modron-router"
-version = "0.1.7"
-dependencies = [
- "anyhow",
- "modron-core",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "toml",
- "tracing",
-]
-
-[[package]]
-name = "modron-server"
-version = "0.1.7"
-dependencies = [
- "anyhow",
- "async-trait",
- "dirs",
- "futures",
- "modron-core",
- "modron-protocol",
- "modron-router",
- "modron-store",
- "modron-tools",
- "modron-types",
- "modron-view",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "toml",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "modron-store"
-version = "0.1.7"
-dependencies = [
- "anyhow",
- "async-trait",
- "modron-core",
- "modron-types",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "modron-tools"
-version = "0.1.7"
-dependencies = [
- "anyhow",
- "async-trait",
- "ignore",
- "libc",
- "modron-core",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tree-sitter",
- "tree-sitter-go",
- "tree-sitter-javascript",
- "tree-sitter-python",
- "tree-sitter-rust",
- "walkdir",
-]
-
-[[package]]
-name = "modron-types"
-version = "0.1.7"
-dependencies = [
- "jiff",
- "serde",
- "serde_json",
- "uuid",
-]
-
-[[package]]
-name = "modron-view"
-version = "0.1.7"
-dependencies = [
- "js-sys",
- "modron-types",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1906,6 +1683,229 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "teumi-cli"
+version = "0.1.7"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dirs",
+ "jiff",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "teumi-core",
+ "teumi-mcp",
+ "teumi-mobile-core",
+ "teumi-providers",
+ "teumi-router",
+ "teumi-server",
+ "teumi-store",
+ "teumi-tools",
+ "teumi-types",
+ "teumi-view",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "teumi-core"
+version = "0.1.7"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures",
+ "jiff",
+ "libc",
+ "png",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "teumi-types",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "teumi-mcp"
+version = "0.1.7"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "teumi-core",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "teumi-mobile-core"
+version = "0.1.7"
+dependencies = [
+ "futures-timer",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "teumi-protocol",
+ "teumi-types",
+ "teumi-view",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.28.0",
+ "tracing",
+ "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "teumi-protocol"
+version = "0.1.7"
+dependencies = [
+ "serde",
+ "serde_json",
+ "teumi-types",
+ "teumi-view",
+ "uuid",
+]
+
+[[package]]
+name = "teumi-providers"
+version = "0.1.7"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "teumi-core",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "twox-hash",
+ "uuid",
+]
+
+[[package]]
+name = "teumi-router"
+version = "0.1.7"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "teumi-core",
+ "thiserror 2.0.21",
+ "toml",
+ "tracing",
+]
+
+[[package]]
+name = "teumi-server"
+version = "0.1.7"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "dirs",
+ "futures",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "teumi-core",
+ "teumi-protocol",
+ "teumi-router",
+ "teumi-store",
+ "teumi-tools",
+ "teumi-types",
+ "teumi-view",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "teumi-store"
+version = "0.1.7"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "teumi-core",
+ "teumi-types",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "teumi-tools"
+version = "0.1.7"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "ignore",
+ "libc",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "teumi-core",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tree-sitter",
+ "tree-sitter-go",
+ "tree-sitter-javascript",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "walkdir",
+]
+
+[[package]]
+name = "teumi-types"
+version = "0.1.7"
+dependencies = [
+ "jiff",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "teumi-view"
+version = "0.1.7"
+dependencies = [
+ "js-sys",
+ "serde",
+ "serde_json",
+ "teumi-types",
 ]
 
 [[package]]

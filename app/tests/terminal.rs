@@ -11,13 +11,13 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use modron_app::{
+use teumi_app::{
     chat::UiAction,
     session::{self, LiveOptions, Resume},
     startup::{self, Args, Plan, ServerChild, ServerSpec, Source},
 };
-use modron_mobile_core::ConnectionState;
-use modron_protocol::{Frame, LiveState, Payload, PROTOCOL_VERSION};
+use teumi_mobile_core::ConnectionState;
+use teumi_protocol::{Frame, LiveState, Payload, PROTOCOL_VERSION};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{accept_async, WebSocketStream};

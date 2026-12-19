@@ -4,11 +4,11 @@
 //! keepalive traffic, and asserts that the server reads them.
 
 use futures_util::{SinkExt, StreamExt};
-use modron_mobile_core::{ConnectOptions, KeepaliveConfig, RemoteClient};
-use modron_protocol::{
+use std::time::Duration;
+use teumi_mobile_core::{ConnectOptions, KeepaliveConfig, RemoteClient};
+use teumi_protocol::{
     ErrorKind, Frame, LiveState, Payload, WireDelta, WireToolActivity, PROTOCOL_VERSION,
 };
-use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{accept_async, WebSocketStream};
@@ -73,7 +73,7 @@ async fn greet(ws: &mut Ws) {
     .await;
 }
 
-fn snapshot(session: Uuid, events: Vec<modron_types::SessionEvent>, running: bool) -> Frame {
+fn snapshot(session: Uuid, events: Vec<teumi_types::SessionEvent>, running: bool) -> Frame {
     Frame::event(
         Some(session),
         0,
@@ -96,7 +96,7 @@ fn run_frames(session: Uuid) -> Vec<Frame> {
             Some(session),
             1,
             Payload::Event {
-                event: modron_types::SessionEvent::Task {
+                event: teumi_types::SessionEvent::Task {
                     text: "count the files".into(),
                 },
             },
@@ -125,7 +125,7 @@ fn run_frames(session: Uuid) -> Vec<Frame> {
             4,
             Payload::ApprovalRequested {
                 request_id: "req-1".into(),
-                call: modron_types::ToolCall {
+                call: teumi_types::ToolCall {
                     id: "c1".into(),
                     name: "bash".into(),
                     arguments: serde_json::json!({"command": "ls"}),
@@ -139,19 +139,19 @@ fn run_frames(session: Uuid) -> Vec<Frame> {
             5,
             Payload::ApprovalResolved {
                 request_id: "req-1".into(),
-                decision: modron_protocol::Decision::AllowOnce,
+                decision: teumi_protocol::Decision::AllowOnce,
             },
         ),
         Frame::event(
             Some(session),
             6,
             Payload::TurnDone {
-                summary: modron_protocol::WireRunSummary {
+                summary: teumi_protocol::WireRunSummary {
                     session_id: session,
                     answer: "There are 42 files.".into(),
                     turns: 1,
                     tool_calls: 1,
-                    usage: modron_types::Usage::default(),
+                    usage: teumi_types::Usage::default(),
                     models_used: vec![],
                 },
             },
@@ -241,7 +241,7 @@ async fn snapshot_over_200_kb_does_not_stop_later_sends() {
     let big = "x".repeat(260 * 1024);
     let snap = snapshot(
         session,
-        vec![modron_types::SessionEvent::Task { text: big }],
+        vec![teumi_types::SessionEvent::Task { text: big }],
         false,
     );
     run_variant("large snapshot", session, snap, vec![]).await;
@@ -299,7 +299,7 @@ async fn a_send_on_a_dead_connection_is_an_error_and_says_why() {
         .compact()
         .expect_err("a send on a dead connection must be an error");
     assert!(
-        matches!(err, modron_mobile_core::ClientError::Closed),
+        matches!(err, teumi_mobile_core::ClientError::Closed),
         "unexpected error: {err:?}"
     );
     let last = client.state().last_error.expect("the refusal is surfaced");

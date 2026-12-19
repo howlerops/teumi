@@ -9,8 +9,8 @@
 
 use crate::client::{handshake_timeout, hello_frame, In};
 use crate::error::ClientError;
-use modron_protocol::client::WelcomeInfo;
-use modron_protocol::{Frame, Payload, PROTOCOL_VERSION};
+use teumi_protocol::client::WelcomeInfo;
+use teumi_protocol::{Frame, Payload, PROTOCOL_VERSION};
 use tokio::sync::mpsc;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;

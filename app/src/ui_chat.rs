@@ -11,13 +11,13 @@
 
 use std::rc::Rc;
 
-use modron_mobile_core::view::{
+use nsh_core::prelude::*;
+use teumi_mobile_core::view::{
     connection_label, queue_chip, welcome_model_line, welcome_title, ConnectionState,
     CHAT_TITLE_LABEL, HELP_TITLE, RECONNECTING_LABEL, REMOVE_LABEL, RETRY_NOW_LABEL, SEND_LABEL,
     SESSIONS_LABEL, SESSION_DETAIL_LABEL, SETTINGS_LABEL, WELCOME_TAGLINE,
 };
-use modron_view::{QUEUE_LABEL, STOP_LABEL};
-use nsh_core::prelude::*;
+use teumi_view::{QUEUE_LABEL, STOP_LABEL};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::chat::{self, Model, Style, UiAction};
@@ -602,7 +602,7 @@ fn status_strip(model: Signal<Model>) -> impl IntoElement {
             let run = format!("{} {}", m.running, m.spinner).trim().to_string();
             // The key hint for interrupting is the terminal's: here the
             // stop control says it (AGENTS.md divergence table, Input).
-            let hint = if m.hint == modron_mobile_core::view::RUNNING_HINT { "" } else { &m.hint };
+            let hint = if m.hint == teumi_mobile_core::view::RUNNING_HINT { "" } else { &m.hint };
             join_facts(&[&run, &m.provider, &m.status_line, &m.goal, hint])
         })
     })

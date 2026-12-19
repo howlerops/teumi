@@ -8,8 +8,8 @@
 use crate::client::{handshake_timeout, hello_frame, In};
 use crate::error::ClientError;
 use futures_util::{SinkExt, StreamExt};
-use modron_protocol::client::WelcomeInfo;
-use modron_protocol::{Frame, Payload, PROTOCOL_VERSION};
+use teumi_protocol::client::WelcomeInfo;
+use teumi_protocol::{Frame, Payload, PROTOCOL_VERSION};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};

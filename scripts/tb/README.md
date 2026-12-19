@@ -24,7 +24,7 @@ docker run --platform linux/amd64 -v "$PWD":/repo -w /repo rust:1.99 sh -c \
   'apt-get update -qq && apt-get install -y musl-tools && \
    rustup target add x86_64-unknown-linux-musl && \
    CARGO_TARGET_DIR=/repo/target-linux-musl cargo build --release \
-   -p modron-cli --target x86_64-unknown-linux-musl'
+   -p teumi-cli --target x86_64-unknown-linux-musl'
 
 # 2. Harness (PyPI has no harbor-bench; the harness CLI is `tb`):
 uv tool install terminal-bench

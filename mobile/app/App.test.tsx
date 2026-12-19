@@ -26,7 +26,7 @@ test("demo sessions screen renders", async () => {
 test("demo chat screen renders the shared copy", async () => {
   const app = await openDemoChat();
   const texts = app.texts();
-  // Status header (snapshot.status_line verbatim from modron-mobile-core).
+  // Status header (snapshot.status_line verbatim from teumi-mobile-core).
   expect(texts).toContain(
     "claude-opus-5 \u00b7 18.4k tok \u00b7 cache 71% \u00b7 ask",
   );
@@ -211,7 +211,7 @@ test("chat header has share, fork and task controls", async () => {
 });
 
 // Drift guard: EXECUTABLE_SLASH is derived from the served table
-// (modron-view::slash via Remote.slashCommandsJson), and /help renders
+// (teumi-view::slash via Remote.slashCommandsJson), and /help renders
 // exactly that table. The names below are the shared table's contract -
 // if the served table and what the shell lists ever disagree, this
 // fails either way.

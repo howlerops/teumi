@@ -1,7 +1,7 @@
 //! The mobile view-model: one serde-friendly projection of a session that
 //! a native shell (nsh TSX) or a future Swift/Kotlin bridge renders by
 //! polling. All strings a screen shows are produced here, from the same
-//! modron-view primitives the TUI and desktop use — per the AGENTS.md
+//! teumi-view primitives the TUI and desktop use — per the AGENTS.md
 //! parity contract, no client formats anything locally.
 //!
 //! Folding rules (one defined effect per protocol event):
@@ -14,8 +14,8 @@
 //!   history at `TurnDone` and clear (uncommitted) on abort/failure —
 //!   TUI streaming parity.
 //! - `Event` frames append committed rows by folding through
-//!   [`modron_view::ReplayFolder`] one push at a time (see `FoldState`).
-//! - `Tool` frames feed [`modron_view::ActivityTracker`] (the live strip).
+//!   [`teumi_view::ReplayFolder`] one push at a time (see `FoldState`).
+//! - `Tool` frames feed [`teumi_view::ActivityTracker`] (the live strip).
 //! - `ApprovalRequested` joins a FIFO queue; the view shows the front.
 //!   `ApprovalResolved` removes its request id wherever it sits in the
 //!   queue; answering removes the front. A `Snapshot` replaces the queue
@@ -25,7 +25,7 @@
 //!   the same text removes it; turn end and a Snapshot clear the rest.
 //! - `QueueChanged` replaces the queue; `ContextChanged` sets the context
 //!   gauge; `PlanProposed` opens the plan block (lines from
-//!   `modron_view::plan_lines`), `PlanDecided` clears it. A Snapshot sets
+//!   `teumi_view::plan_lines`), `PlanDecided` clears it. A Snapshot sets
 //!   the plan block from `LiveState.plan_pending` (no lines on attach).
 //! - `ConfigChanged` `phase` sets the phase label, `rules` replaces the
 //!   rule list; a Snapshot sets all of them from `LiveState`.
@@ -35,16 +35,16 @@
 //! attach, so a reconnect never double-counts. `TurnDone` summaries do
 //! not add usage (the server's `Usage` events already covered the turn).
 
-use modron_protocol::{
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use teumi_protocol::{
     ApprovalModeWire, ContextGaugeWire, Decision, LiveState, ModelWire, PendingApproval,
     PersonaWire, PlanDecision, RuleWire, SessionMetaWire, TaskFileStat, WireRunSummary,
 };
-use modron_types::{Effort, Phase, PlanItem, Role, SessionEvent, ToolActivity, ToolCall, Usage};
-use modron_view::{
+use teumi_types::{Effort, Phase, PlanItem, Role, SessionEvent, ToolActivity, ToolCall, Usage};
+use teumi_view::{
     compact_tokens, replay, ActivityTracker, ReplayFolder, SwarmRow, ToolEvent, TranscriptEntry,
 };
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
@@ -328,7 +328,7 @@ pub fn goal_label(goal: &str) -> String {
     if goal.is_empty() {
         String::new()
     } else {
-        format!("[goal: {}]", modron_view::short(goal, GOAL_MAX_CHARS))
+        format!("[goal: {}]", teumi_view::short(goal, GOAL_MAX_CHARS))
     }
 }
 
@@ -363,9 +363,9 @@ pub fn approval_mode_label(mode: Option<ApprovalModeWire>) -> &'static str {
 }
 
 /// The sandbox label for the settings views (`off` / `seatbelt` /
-/// `bwrap`), delegating to the shared modron-view label.
-pub fn sandbox_label(policy: modron_types::SandboxPolicy) -> &'static str {
-    modron_view::sandbox_label(policy)
+/// `bwrap`), delegating to the shared teumi-view label.
+pub fn sandbox_label(policy: teumi_types::SandboxPolicy) -> &'static str {
+    teumi_view::sandbox_label(policy)
 }
 
 /// Connection-state words for the mobile header.
@@ -520,8 +520,8 @@ pub const NO_SESSION_LABEL: &str = "no session attached";
 /// The sessions screen's delete control (Packet C3f).
 pub const DELETE_LABEL: &str = "delete";
 
-/// The app's own server, in the connection line (`started by modron-app`).
-pub const OWN_SERVER_NOTE: &str = "started by modron-app";
+/// The app's own server, in the connection line (`started by teumi-app`).
+pub const OWN_SERVER_NOTE: &str = "started by teumi-app";
 /// Owner sign-in and the portal's session list (Packet C4g).
 pub const SIGN_IN_LABEL: &str = "sign in";
 pub const SIGN_OUT_LABEL: &str = "sign out";
@@ -562,7 +562,7 @@ pub const PUSH_FAILED_LABEL: &str = "could not change notifications";
 pub const SETTING_AUTH_LABEL: &str = "auth";
 pub const AUTH_TITLE_LABEL: &str = "auth";
 /// The provider status the core reports for a provider with no credentials
-/// (crates/modron-protocol AuthProviderWire.status).
+/// (crates/teumi-protocol AuthProviderWire.status).
 pub const AUTH_NOT_CONFIGURED: &str = "not configured";
 /// Shown on the first run when no provider is signed in (the old TUI's
 /// idle hint, lib.rs HINTS, with an ASCII dash).
@@ -603,7 +603,7 @@ pub const AUTH_ROW_REUSE_LABEL: &str = "reuse sign-in";
 /// The setup line naming the sign-ins other tools hold, one per provider:
 /// `found your Claude Code sign-in (anthropic) - u on its row reuses it`.
 /// `None` when there are none.
-pub fn setup_reuse_line(reusable: &[modron_protocol::ReusableSigninWire]) -> Option<String> {
+pub fn setup_reuse_line(reusable: &[teumi_protocol::ReusableSigninWire]) -> Option<String> {
     if reusable.is_empty() {
         return None;
     }
@@ -639,7 +639,7 @@ pub const AUTH_ROW_SIGN_IN_LABEL: &str = "sign in";
 pub const AUTH_ROW_KEY_LABEL: &str = "api key";
 
 /// The core's provider status for a stored subscription sign-in and for a
-/// key in the environment (crates/modron-protocol AuthProviderWire.status).
+/// key in the environment (crates/teumi-protocol AuthProviderWire.status).
 pub const AUTH_STATUS_SUBSCRIPTION: &str = "subscription (oauth)";
 pub const AUTH_STATUS_API_KEY: &str = "api key";
 
@@ -812,9 +812,9 @@ pub const BTW_USAGE: &str = "use /btw <quick question>";
 pub const PLAN_USAGE: &str = "use /plan <task>";
 pub const AGENT_USAGE: &str = "use /agent <name>";
 /// The canned task text (REVIEW_TASK, the BTW and PLAN suffixes, btw_task,
-/// plan_task, learn_task, skill_slug) has one home in modron-view's slash
+/// plan_task, learn_task, skill_slug) has one home in teumi-view's slash
 /// module. Re-exported under the same names so the app keeps compiling.
-pub use modron_view::slash::{
+pub use teumi_view::slash::{
     btw_task, learn_task, plan_task, skill_slug, BTW_SUFFIX, PLAN_SUFFIX, REVIEW_TASK,
 };
 
@@ -865,7 +865,7 @@ pub fn kill_confirm_text(label: &str) -> String {
 }
 
 /// The smallest interval an automation may fire at, in minutes. Mirrors
-/// `MIN_INTERVAL_MINUTES` in `crates/modron-server/src/automations.rs`: the
+/// `MIN_INTERVAL_MINUTES` in `crates/teumi-server/src/automations.rs`: the
 /// server clamps on load and refuses a smaller interval on add. Clients check
 /// the form against this before sending; the server stays the authority, and
 /// its refusal arrives as the snapshot's last error.
@@ -884,7 +884,7 @@ pub const AUTOMATION_INTERVAL_NOT_A_NUMBER: &str = "interval must be a whole num
 
 /// One automation row: `name - every N min - last run TIME` (`never` before
 /// its first run). The time is [`short_time`] of the server's stamp.
-pub fn automation_row(automation: &modron_protocol::AutomationWire) -> String {
+pub fn automation_row(automation: &teumi_protocol::AutomationWire) -> String {
     let last = automation
         .last_run
         .as_deref()
@@ -1297,8 +1297,8 @@ pub fn phase_next(phase: Phase) -> Phase {
 }
 
 /// The next sandbox policy: off, seatbelt, bwrap, off.
-pub fn sandbox_next(policy: modron_types::SandboxPolicy) -> modron_types::SandboxPolicy {
-    use modron_types::SandboxPolicy as S;
+pub fn sandbox_next(policy: teumi_types::SandboxPolicy) -> teumi_types::SandboxPolicy {
+    use teumi_types::SandboxPolicy as S;
     match policy {
         S::Off => S::Seatbelt,
         S::Seatbelt => S::Bubblewrap,
@@ -1426,7 +1426,7 @@ pub fn tool_detail_rows(events: &[ToolEvent], calls: &BTreeMap<String, ToolCall>
     let mut rows = Vec::with_capacity(events.len());
     for event in events {
         let event = titled(event, calls);
-        rows.push(modron_view::tool_block_title(&event));
+        rows.push(teumi_view::tool_block_title(&event));
         if let Some(call) = event.call_id.as_ref().and_then(|id| calls.get(id)) {
             rows.extend(
                 // The title shows a short command; a cut one shows whole.
@@ -1461,7 +1461,7 @@ pub fn titled(event: &ToolEvent, calls: &BTreeMap<String, ToolCall>) -> ToolEven
             .call_id
             .as_ref()
             .and_then(|id| calls.get(id))
-            .and_then(|call| modron_view::tool_title(&call.name, &call.arguments));
+            .and_then(|call| teumi_view::tool_title(&call.name, &call.arguments));
     }
     event
 }
@@ -1472,7 +1472,7 @@ pub const TODO_MAX_ITEMS: usize = 6;
 
 /// The live todo list for the composer: the newest plan the model wrote
 /// with its `plan` tool, as a `Plan n/m` title then one row per item (the
-/// shared marks of `modron_view::plan_lines`, without the done criteria).
+/// shared marks of `teumi_view::plan_lines`, without the done criteria).
 /// Shown while the plan has unfinished items and either belongs to the
 /// latest task or a run is going; a finished plan leaves once the run ends.
 pub fn todo_rows(history: &[RenderedRow], running: bool) -> Vec<String> {
@@ -1497,7 +1497,7 @@ pub fn todo_rows(history: &[RenderedRow], running: bool) -> Vec<String> {
         return Vec::new();
     }
     let mut rows = vec![format!("Plan {done}/{}", items.len())];
-    let row = |item: &modron_types::PlanItem| {
+    let row = |item: &teumi_types::PlanItem| {
         let mark = match item.status.as_str() {
             "done" => "\u{2713}",
             "active" => "\u{25b8}",
@@ -1610,7 +1610,7 @@ pub fn entry_lines(entry: &TranscriptEntry) -> Vec<String> {
     match entry {
         TranscriptEntry::Task { text } => vec![format!("❯ {text}")],
         TranscriptEntry::Note { text } => vec![text.clone()],
-        TranscriptEntry::User { text } => modron_view::harness_note_rows(text),
+        TranscriptEntry::User { text } => teumi_view::harness_note_rows(text),
         TranscriptEntry::Assistant { text } => vec![text.clone()],
         TranscriptEntry::ToolSummary { line, .. } => vec![line.clone()],
         TranscriptEntry::Swarm { lines } => lines.clone(),
@@ -1620,7 +1620,7 @@ pub fn entry_lines(entry: &TranscriptEntry) -> Vec<String> {
             lines,
             private,
             ..
-        } => modron_view::shell_rows(command, lines, *private),
+        } => teumi_view::shell_rows(command, lines, *private),
         TranscriptEntry::Model { model, reason } => match route_warning(model, reason) {
             Some(warning) => vec![warning],
             None => vec![format!("model: {model} ({})", plain_route_reason(reason))],
@@ -1631,13 +1631,13 @@ pub fn entry_lines(entry: &TranscriptEntry) -> Vec<String> {
             elapsed_ms,
             cost_usd,
             ..
-        } => vec![modron_view::turn_footer(usage, *elapsed_ms, *cost_usd)],
+        } => vec![teumi_view::turn_footer(usage, *elapsed_ms, *cost_usd)],
         TranscriptEntry::Compaction {
             summary,
             summarized_events,
         } => vec![format!("compacted {summarized_events} events: {summary}")],
-        TranscriptEntry::GenerativeUi { ui } => modron_view::render_ascii(ui),
-        TranscriptEntry::Plan { items } => modron_view::plan_lines(items),
+        TranscriptEntry::GenerativeUi { ui } => teumi_view::render_ascii(ui),
+        TranscriptEntry::Plan { items } => teumi_view::plan_lines(items),
         // Reviewer verdict: the shared one-line summary, then the shared
         // finding rows (same words as every client).
         TranscriptEntry::Review {
@@ -1660,7 +1660,7 @@ pub struct PendingApprovalView {
     pub request_id: String,
     /// Tool name.
     pub tool: String,
-    /// One-line summary: `modron_view::approval_summary` (essential
+    /// One-line summary: `teumi_view::approval_summary` (essential
     /// argument first, `[+N chars]` when truncated), shared with the TUI
     /// and desktop.
     pub args_summary: String,
@@ -1702,10 +1702,10 @@ impl PendingApprovalView {
     /// top-level run's own calls (`agent: None`) keep the bare summary.
     pub fn for_agent(request_id: String, call: &ToolCall, agent: Option<&str>) -> Self {
         let full = serde_json::to_string(&call.arguments).unwrap_or_default();
-        let summary = modron_view::approval_summary(
+        let summary = teumi_view::approval_summary(
             &call.name,
             &call.arguments,
-            modron_view::APPROVAL_SUMMARY_MAX,
+            teumi_view::APPROVAL_SUMMARY_MAX,
         );
         Self {
             request_id,
@@ -1715,7 +1715,7 @@ impl PendingApprovalView {
                 None => summary,
             },
             arguments: call.arguments.clone(),
-            arguments_text: modron_view::sanitize_display(&full),
+            arguments_text: teumi_view::sanitize_display(&full),
             options: DECISION_LABELS
                 .iter()
                 .map(|(d, label)| DecisionOption {
@@ -1743,7 +1743,7 @@ pub struct PlanDecisionOption {
 /// A proposed plan awaiting a decision (`PlanProposed`), pre-rendered.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingPlanView {
-    /// The plan as checkbox rows (`modron_view::plan_lines`). Empty when
+    /// The plan as checkbox rows (`teumi_view::plan_lines`). Empty when
     /// the plan came from a Snapshot: its `LiveState` carries only the
     /// pending flag, not the items.
     pub lines: Vec<String>,
@@ -1754,7 +1754,7 @@ pub struct PendingPlanView {
 impl PendingPlanView {
     pub fn new(items: &[PlanItem]) -> Self {
         Self {
-            lines: modron_view::plan_lines(items),
+            lines: teumi_view::plan_lines(items),
             options: PLAN_DECISION_LABELS.map(|(decision, label)| PlanDecisionOption {
                 decision,
                 label: label.to_string(),
@@ -1877,7 +1877,7 @@ pub struct SessionViewModel {
     pub approval_mode: Option<ApprovalModeWire>,
     /// Sandbox for tool execution (the last config patch; the settings
     /// views cycle it).
-    pub sandbox: modron_types::SandboxPolicy,
+    pub sandbox: teumi_types::SandboxPolicy,
     /// Tool allow/deny lists (the last config patches).
     pub allow_tools: Vec<String>,
     pub deny_tools: Vec<String>,
@@ -1928,17 +1928,17 @@ pub struct SessionViewModel {
     pub sessions: Vec<SessionMetaWire>,
     /// Scheduled automations (answers to `list_automations`; settings
     /// views render these).
-    pub automations: Vec<modron_protocol::AutomationWire>,
+    pub automations: Vec<teumi_protocol::AutomationWire>,
     /// Provider auth rows (answers to `auth_providers`; the settings
     /// providers card renders these).
-    pub providers: Vec<modron_protocol::AuthProviderWire>,
+    pub providers: Vec<teumi_protocol::AuthProviderWire>,
     /// The server runs with no usable provider (answers to `auth_providers`
     /// carry it; absent once a credential made one usable): clients open
     /// first-run setup on it.
-    pub provider_setup: Option<modron_protocol::ProviderSetupWire>,
+    pub provider_setup: Option<teumi_protocol::ProviderSetupWire>,
     /// The router's default-model picture (answers to
     /// `router_defaults_req`; the settings defaults card renders it).
-    pub router_defaults: Option<modron_protocol::RouterDefaults>,
+    pub router_defaults: Option<teumi_protocol::RouterDefaults>,
     /// The model catalog (answers to `models_req`), in the server's order.
     pub models: Vec<ModelWire>,
     /// The configured personas (answers to `personas_req`), in server order.
@@ -1946,7 +1946,7 @@ pub struct SessionViewModel {
     pub personas: Vec<PersonaWire>,
     /// Project command names from the welcome (`.claude/commands`), sorted.
     /// Empty from servers that predate them: every unknown `/word` is then a
-    /// local notice (see `modron_protocol::Payload::Welcome`).
+    /// local notice (see `teumi_protocol::Payload::Welcome`).
     #[serde(default)]
     pub project_commands: Vec<String>,
     /// The session's current persona (`LiveState.persona`, `ConfigPatch`).
@@ -2008,9 +2008,9 @@ pub(crate) fn tool_detail_events(vm: &SessionViewModel) -> &[ToolEvent] {
 
 impl SessionViewModel {
     /// The collapsed turn-tool line (`⏺ 21 tools · glob ×9 · read ×8 …`),
-    /// straight from modron-view.
+    /// straight from teumi-view.
     pub fn turn_summary_line(&self) -> Option<String> {
-        (!self.turn_tools.is_empty()).then(|| modron_view::tool_summary_line(&self.turn_tools))
+        (!self.turn_tools.is_empty()).then(|| teumi_view::tool_summary_line(&self.turn_tools))
     }
 }
 
@@ -2026,7 +2026,7 @@ pub struct AgentRowView {
     pub id: String,
     pub label: String,
     pub text: String,
-    pub state: modron_types::AgentState,
+    pub state: teumi_types::AgentState,
     pub state_word: String,
     pub running: bool,
     /// The sub-agent's own session id, once the core reports it (attach it
@@ -2044,10 +2044,10 @@ impl AgentRowView {
             label: row.label.clone(),
             text: row.summary(),
             state,
-            state_word: modron_view::agent_state_word(state).to_string(),
+            state_word: teumi_view::agent_state_word(state).to_string(),
             running: matches!(
                 state,
-                modron_types::AgentState::Running | modron_types::AgentState::WaitingApproval
+                teumi_types::AgentState::Running | teumi_types::AgentState::WaitingApproval
             ),
             session_id: row.session_id.clone(),
         }
@@ -2142,7 +2142,7 @@ pub struct ViewModelSnapshot {
     /// `off` / `seatbelt` / `bwrap` (the desktop's sandbox words).
     pub sandbox: String,
     /// The sandbox policy itself (the settings cycle sends the next one).
-    pub sandbox_policy: modron_types::SandboxPolicy,
+    pub sandbox_policy: teumi_types::SandboxPolicy,
     /// The run phase and the reasoning effort as values (the settings
     /// cycles start from them; the labels above are for display).
     pub phase: Phase,
@@ -2183,14 +2183,14 @@ pub struct ViewModelSnapshot {
     pub goal: String,
     pub sessions: Vec<SessionMetaWire>,
     /// Scheduled automations (settings views render these).
-    pub automations: Vec<modron_protocol::AutomationWire>,
+    pub automations: Vec<teumi_protocol::AutomationWire>,
     /// Provider auth rows (the settings providers card renders these).
-    pub providers: Vec<modron_protocol::AuthProviderWire>,
+    pub providers: Vec<teumi_protocol::AuthProviderWire>,
     /// The server has no usable provider: the pinned provider and the
     /// one-line reason (first-run setup).
-    pub provider_setup: Option<modron_protocol::ProviderSetupWire>,
+    pub provider_setup: Option<teumi_protocol::ProviderSetupWire>,
     /// The router's default-model picture (the settings defaults card).
-    pub router_defaults: Option<modron_protocol::RouterDefaults>,
+    pub router_defaults: Option<teumi_protocol::RouterDefaults>,
     /// The model picker rows, one per catalog entry, in the server's
     /// order ([`model_row`]). Unavailable rows are listed but not selectable.
     pub models: Vec<ModelRowView>,
@@ -2219,7 +2219,7 @@ impl ViewModelSnapshot {
     pub fn from_vm(vm: &SessionViewModel) -> Self {
         let detail = tool_detail_events(vm);
         // The shared cache-hit arithmetic (None before any tokens).
-        let session_cache_pct = modron_view::cache_hit_pct(&vm.cumulative_usage);
+        let session_cache_pct = teumi_view::cache_hit_pct(&vm.cumulative_usage);
         let routed = vm.turn_model.as_ref().filter(|_| vm.running);
         let mut parts = Vec::new();
         let mut part = |kind, text: String| parts.push(StatusPart { kind, text });
@@ -2243,7 +2243,7 @@ impl ViewModelSnapshot {
             part(StatusKind::Usage, format!("cache {pct:.0}%"));
         }
         // What output trimming saved, once it has saved anything.
-        if let Some(label) = modron_view::trimmed_label(vm.trimmed_bytes) {
+        if let Some(label) = teumi_view::trimmed_label(vm.trimmed_bytes) {
             part(StatusKind::Usage, label);
         }
         part(
@@ -2285,7 +2285,7 @@ impl ViewModelSnapshot {
         }
         // How many files the run left changed (`*3`), hidden at zero.
         if let Some(dirty) = vm.workspace_dirty.filter(|n| *n > 0) {
-            part(StatusKind::Folder, modron_view::dirty_label(dirty));
+            part(StatusKind::Folder, teumi_view::dirty_label(dirty));
         }
         let status_line = parts
             .iter()
@@ -2322,7 +2322,7 @@ impl ViewModelSnapshot {
             tool_lines: vm
                 .turn_tools
                 .iter()
-                .map(|event| modron_view::tool_block_title(&titled(event, &vm.tool_calls)))
+                .map(|event| teumi_view::tool_block_title(&titled(event, &vm.tool_calls)))
                 .collect(),
             turn_summary_line: vm.turn_summary_line(),
             // The raw provider error follows the tool rows, so the panel
@@ -2337,23 +2337,23 @@ impl ViewModelSnapshot {
                     .map(|row| &row.entry)
                     .find(|entry| matches!(entry, TranscriptEntry::Usage { .. }))
                 {
-                    rows.extend(modron_view::turn_call_rows(calls));
+                    rows.extend(teumi_view::turn_call_rows(calls));
                 }
                 if let Some(raw) = &vm.last_error {
-                    rows.extend(modron_view::error_detail_rows(raw, ERROR_DETAIL_WIDTH));
+                    rows.extend(teumi_view::error_detail_rows(raw, ERROR_DETAIL_WIDTH));
                 }
                 rows
             },
             tool_detail_title: if detail.is_empty() {
                 String::new()
             } else {
-                modron_view::tool_summary_line(detail)
+                teumi_view::tool_summary_line(detail)
             },
             // The live tree; no clock, so a snapshot only changes when a
             // row does. The committed block carries elapsed times.
-            subagent_rows: modron_view::agents::agent_tree(&vm.subagents, None),
+            subagent_rows: teumi_view::agents::agent_tree(&vm.subagents, None),
             // The same order as `subagent_rows`, so row i opens agent i.
-            agents: modron_view::agents::agent_tree_order(&vm.subagents)
+            agents: teumi_view::agents::agent_tree_order(&vm.subagents)
                 .into_iter()
                 .map(|(index, _)| AgentRowView::from_row(&vm.subagents[index]))
                 .collect(),
@@ -2442,7 +2442,7 @@ impl ViewModelSnapshot {
             last_error: vm
                 .last_error
                 .as_deref()
-                .map(modron_view::provider_error_line),
+                .map(teumi_view::provider_error_line),
             last_note: vm.last_note.clone(),
             oauth: vm.oauth.clone(),
             // Rows are rendered at commit time (`commit`/`fold_snapshot`);
@@ -2460,7 +2460,7 @@ impl ViewModelSnapshot {
 // ---------------------------------------------------------------------------
 
 /// Bookkeeping for folding live `Event` frames: a
-/// [`modron_view::ReplayFolder`] IS the replay algorithm, so `fold_event`
+/// [`teumi_view::ReplayFolder`] IS the replay algorithm, so `fold_event`
 /// is a single `folder.push` (O(new rows), never a re-replay of the log)
 /// and a live fold groups tools exactly like a whole-log `replay` by
 /// construction. The mobile-only bits (streaming-buffer clears, usage
@@ -2537,7 +2537,7 @@ impl FoldState {
         if let (TranscriptEntry::Usage { elapsed_ms, .. }, Some(started)) =
             (&mut entry, self.turn_started_ms)
         {
-            if let Some(now) = modron_view::now_epoch_ms() {
+            if let Some(now) = teumi_view::now_epoch_ms() {
                 *elapsed_ms = Some(now.saturating_sub(started));
             }
         }
@@ -2582,7 +2582,7 @@ impl FoldState {
                 // picked a model or called a tool yet.
                 vm.turn_model = None;
                 vm.tool_calls.clear();
-                self.turn_started_ms = modron_view::now_epoch_ms();
+                self.turn_started_ms = teumi_view::now_epoch_ms();
                 new_run = true;
             }
         }
@@ -2620,7 +2620,7 @@ impl FoldState {
             self.calls.clear();
         }
         if let SessionEvent::ToolResult { outcome, .. } = &event {
-            vm.trimmed_bytes += modron_view::trimmed_bytes(outcome);
+            vm.trimmed_bytes += teumi_view::trimmed_bytes(outcome);
         }
         // Usage accounting: persisted Usage events are ground truth.
         if let SessionEvent::Usage { usage, .. } = event {
@@ -2718,7 +2718,7 @@ pub(crate) fn fold_snapshot(
     let mut entries = if live.running {
         replay(events)
     } else {
-        modron_view::replay_idle(events)
+        teumi_view::replay_idle(events)
     };
     // Every call in the log (not only the latest run's) names its change.
     let mut all_calls: BTreeMap<String, ToolCall> = BTreeMap::new();
@@ -2847,7 +2847,7 @@ pub(crate) fn fold_snapshot(
     let (turns, tool_calls) = count_log(events);
     vm.turns_completed = turns;
     vm.tool_calls_total = tool_calls;
-    vm.trimmed_bytes = modron_view::trimmed_totals(events).0;
+    vm.trimmed_bytes = teumi_view::trimmed_totals(events).0;
     fold.seed_from_live(vm, live);
 }
 
@@ -2916,7 +2916,7 @@ pub(crate) fn fold_turn_done(
         commit(
             vm,
             TranscriptEntry::ToolSummary {
-                line: modron_view::tool_summary_line(&fold.tracker.turn_tools),
+                line: teumi_view::tool_summary_line(&fold.tracker.turn_tools),
                 events: fold.tracker.turn_tools.clone(),
             },
         );
@@ -2970,7 +2970,7 @@ pub(crate) fn fold_turn_unfinished(
         commit(
             vm,
             TranscriptEntry::ToolSummary {
-                line: modron_view::tool_summary_line(&fold.tracker.turn_tools),
+                line: teumi_view::tool_summary_line(&fold.tracker.turn_tools),
                 events: fold.tracker.turn_tools.clone(),
             },
         );
@@ -3031,7 +3031,7 @@ mod tests {
     }
 
     use super::*;
-    use modron_types::{Message, ToolOutcome};
+    use teumi_types::{Message, ToolOutcome};
 
     fn assistant_with_calls(content: &str, call_id: &str) -> SessionEvent {
         let mut message = Message::assistant(content);
@@ -3057,11 +3057,7 @@ mod tests {
         let view = PendingApprovalView::new("r".into(), &call);
         assert_eq!(
             view.args_summary,
-            modron_view::approval_summary(
-                "bash",
-                &call.arguments,
-                modron_view::APPROVAL_SUMMARY_MAX
-            )
+            teumi_view::approval_summary("bash", &call.arguments, teumi_view::APPROVAL_SUMMARY_MAX)
         );
         assert!(
             view.args_summary.ends_with(" [+120 chars]"),
@@ -3167,7 +3163,7 @@ mod tests {
         // the allow/deny copy come from the server.
         let live = LiveState {
             approval_mode: Some(ApprovalModeWire::ApproveAll),
-            sandbox: Some(modron_types::SandboxPolicy::Bubblewrap),
+            sandbox: Some(teumi_types::SandboxPolicy::Bubblewrap),
             allow: vec!["diagnostics".into()],
             deny: vec!["bash".into()],
             ..LiveState::default()
@@ -3448,7 +3444,7 @@ mod tests {
     #[test]
     fn the_detail_panel_lists_the_last_turns_model_calls() {
         let mut vm = SessionViewModel::default();
-        let call = modron_view::TurnCall {
+        let call = teumi_view::TurnCall {
             model: "m1".into(),
             usage: Usage {
                 input_tokens: 100,
@@ -3605,7 +3601,7 @@ mod tests {
 
     #[test]
     fn the_todo_list_counts_done_items_and_folds_a_long_plan() {
-        let item = |text: &str, status: &str| modron_types::PlanItem {
+        let item = |text: &str, status: &str| teumi_types::PlanItem {
             text: text.into(),
             done_criteria: "it works".into(),
             status: status.into(),
@@ -4126,7 +4122,7 @@ mod tests {
         let mut vm = SessionViewModel::default();
         let none = ViewModelSnapshot::from_vm(&vm).status_line;
         assert!(!none.contains("trimmed"), "{none}");
-        let mut outcome = modron_types::ToolOutcome::ok("short");
+        let mut outcome = teumi_types::ToolOutcome::ok("short");
         outcome.meta = Some(serde_json::json!({
             "compression": {"filter": "cargo build", "raw_bytes": 42_000, "sent_bytes": 2_000}
         }));
@@ -4189,7 +4185,7 @@ mod tests {
 #[cfg(test)]
 mod copy_tests {
     use super::*;
-    use modron_types::SandboxPolicy;
+    use teumi_types::SandboxPolicy;
 
     fn meta(id: &str, title: &str, count: u32, state: Option<&str>) -> SessionMetaWire {
         SessionMetaWire {
@@ -4251,7 +4247,7 @@ mod copy_tests {
     #[test]
     fn a_forked_session_row_names_its_parent_and_turn() {
         let mut m = meta(ID_A, "retry", 4, None);
-        m.forked_from = Some(modron_protocol::ForkOriginWire {
+        m.forked_from = Some(teumi_protocol::ForkOriginWire {
             session_id: Uuid::parse_str(ID_B).expect("uuid"),
             turn: 2,
         });
@@ -4358,7 +4354,7 @@ mod copy_tests {
 #[cfg(test)]
 mod c3f_tests {
     use super::*;
-    use modron_types::AgentState;
+    use teumi_types::AgentState;
 
     fn row(state: AgentState, done: Option<bool>) -> SwarmRow {
         SwarmRow {
@@ -4416,7 +4412,7 @@ mod portal_copy_tests {
         );
         assert_eq!(
             connection_address_label("connected", "ws://h/ws", OWN_SERVER_NOTE),
-            "connected \u{b7} ws://h/ws \u{b7} started by modron-app"
+            "connected \u{b7} ws://h/ws \u{b7} started by teumi-app"
         );
     }
 
@@ -4590,11 +4586,11 @@ mod auth_copy_tests {
             "enter replace the API key \u{00b7} d sign out"
         );
         assert_eq!(AUTH_KEY_KEY, "k");
-        let claude = modron_protocol::ReusableSigninWire {
+        let claude = teumi_protocol::ReusableSigninWire {
             provider: "anthropic".into(),
             source: "Claude Code".into(),
         };
-        let codex = modron_protocol::ReusableSigninWire {
+        let codex = teumi_protocol::ReusableSigninWire {
             provider: "chatgpt".into(),
             source: "Codex CLI".into(),
         };
@@ -4720,7 +4716,7 @@ mod auth_copy_tests {
 #[cfg(test)]
 mod app4_shared_copy_tests {
     use super::*;
-    use modron_protocol::AutomationWire;
+    use teumi_protocol::AutomationWire;
 
     fn automation(last_run: Option<&str>) -> AutomationWire {
         AutomationWire {
@@ -4815,7 +4811,7 @@ mod app4_shared_copy_tests {
 
     #[test]
     fn the_interval_floor_is_the_servers_five_minutes() {
-        // Pinned to MIN_INTERVAL_MINUTES in crates/modron-server/src/automations.rs.
+        // Pinned to MIN_INTERVAL_MINUTES in crates/teumi-server/src/automations.rs.
         assert_eq!(AUTOMATION_MIN_INTERVAL_MINUTES, 5);
     }
 

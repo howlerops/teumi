@@ -2,7 +2,7 @@
 
 Status: design, 2026-11-15. Plan: PLAN.md section 10. Ledger: LEDGER.md
 "Program U". This file is the contract both tracks (harness, NSH client)
-build against. Each addition lands in `crates/modron-protocol/src/lib.rs`
+build against. Each addition lands in `crates/teumi-protocol/src/lib.rs`
 with a doc comment stating its one UI effect before any client renders it
 (AGENTS.md process rule 4).
 
@@ -163,7 +163,7 @@ non-LLM claim checks (for example "N tests passed" with no test command
 run) produce `Finding`s with `model: "rules"`.
 
 UI effect: a transcript entry (`TranscriptEntry::Review`) with a one-line
-verdict and an expandable findings list; grouped in modron-view.
+verdict and an expandable findings list; grouped in teumi-view.
 
 ## 6. Pause, wake, notify (H5)
 
@@ -403,7 +403,7 @@ Persisted event `handed_off` (C6c, `modron handoff export`, additive):
 ```
 
 Written only as the last line of the exporting host's log; the bundle
-never carries it. Effect: one transcript note (`modron_view::handoff_note`),
+never carries it. Effect: one transcript note (`teumi_view::handoff_note`),
 no other state. While it is the last line, the host refuses runs, compaction
 and `!` commands on the session (the refusal is an error reply that names
 `modron handoff import <ref>`). A longer log that continues past the line,
@@ -427,7 +427,7 @@ Welcome { server_version, protocol, commands?: [name] }
   (a user turn is one `task` event). `turn` 0 or past the last turn is an
   `error` frame with the plain message; nothing is copied.
 - `sessions` rows carry `forked_from` for a forked session; clients show it
-  as `forked from <short id> at turn <n>` (`modron_mobile_core::view`).
+  as `forked from <short id> at turn <n>` (`teumi_mobile_core::view`).
   Older servers send no key: the row is a plain row.
 - `welcome.commands` lists the project command names of the served
   directory (`.claude/commands/<name>.md`), sorted. Clients store them,
@@ -450,7 +450,7 @@ Persisted event `progress` (team mode, `SessionEvent::Progress`):
 
 Written by a team run (`/team`, `modron team`) at each stage boundary: the
 plan (`team plan: N item(s)`), each round's start, merge, verify, review and
-result. The words are the constants in `modron_core::team` (`progress`
+result. The words are the constants in `teumi_core::team` (`progress`
 module). It travels as the ordinary live `Event` frame, so no frame is new.
 
 Effect: one transcript note (`TranscriptEntry::Note`), in log order, and no

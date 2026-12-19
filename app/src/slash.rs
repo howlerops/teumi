@@ -1,7 +1,7 @@
 //! Slash commands in the composer (Packet C3f). Target-neutral.
 //!
 //! The names, usage lines and descriptions come from the shared table
-//! (`modron_view::slash::SLASH_COMMANDS`). [`LOCAL`] lists the commands this
+//! (`teumi_view::slash::SLASH_COMMANDS`). [`LOCAL`] lists the commands this
 //! app serves beyond that table (the table has no `compact`, `effort`,
 //! `plan`, `build` or `sessions` yet); they appear in the suggestions and in
 //! help, after the table rows.
@@ -16,13 +16,13 @@
 use std::borrow::Cow;
 use std::sync::Mutex;
 
-use modron_mobile_core::view::{
+use teumi_mobile_core::view::{
     btw_task, learn_task, plan_task, BTW_USAGE, PROJECT_COMMAND_ABOUT, REVIEW_TASK,
     SLASH_NEEDS_ARG_PREFIX, SLASH_UNKNOWN_LABEL,
 };
-use modron_mobile_core::{ApprovalModeWire, Effort, Phase, SandboxPolicy};
-use modron_protocol::MIN_CONTEXT_LIMIT;
-use modron_view::slash::{slash_lookup, SLASH_COMMANDS};
+use teumi_mobile_core::{ApprovalModeWire, Effort, Phase, SandboxPolicy};
+use teumi_protocol::MIN_CONTEXT_LIMIT;
+use teumi_view::slash::{slash_lookup, SLASH_COMMANDS};
 
 use crate::chat::{UiAction, WEB_CONTROLS};
 use crate::nav::{NavStep, PickerKind, Screen};
@@ -89,7 +89,7 @@ pub fn project_entries(names: &[String]) -> Vec<Entry> {
 
 /// Commands this app serves beyond the shared table. Empty: `/sessions`,
 /// `/compact`, `/effort`, `/plan` and `/build` moved into
-/// `modron_view::slash::SLASH_COMMANDS`, so every client lists them.
+/// `teumi_view::slash::SLASH_COMMANDS`, so every client lists them.
 pub const LOCAL: &[Entry] = &[
     Entry {
         name: Cow::Borrowed("review"),
@@ -338,7 +338,7 @@ pub fn run_with(line: &str, commands: &[String]) -> UiAction {
                 Some(tokens) if tokens >= MIN_CONTEXT_LIMIT => UiAction::SetContextLimit(tokens),
                 Some(_) => UiAction::Notice(format!(
                     "the context limit must be at least {}",
-                    modron_view::compact_tokens(MIN_CONTEXT_LIMIT)
+                    teumi_view::compact_tokens(MIN_CONTEXT_LIMIT)
                 )),
                 None => usage("max-tokens"),
             },

@@ -1,7 +1,7 @@
 # mobile/SPIKE.md - the nsh spike (Phase 5, mobile track)
 
 Opened/closed 2026-11-09. Track 1 deliverable: `mobile/rust-core`
-(`modron-mobile-core`), the shared remote-client core. Track 2 deliverable:
+(`teumi-mobile-core`), the shared remote-client core. Track 2 deliverable:
 this spike - `mobile/app`, a real nsh app wired to that core.
 
 ## Verdict: GO on nsh
@@ -47,7 +47,7 @@ mobile/app/
 ```
 
 - The Rust side exports ONE module: `Remote` - a thin bridge over
-  `modron-mobile-core::RemoteClient` held in a static, driven by a
+  `teumi-mobile-core::RemoteClient` held in a static, driven by a
   dedicated tokio runtime on its own thread. Data methods return JSON
   strings (`snapshot_json()`, `take_new_entries_json()`,
   `list_sessions_json()`); command methods take plain args
@@ -77,8 +77,8 @@ mobile/app/
 
 Evidence (all captured on this machine, 2026-11-09):
 
-- `nsh check` - `checked nsh-app-modron-remote; built the Rust crate
-  nsh-app-modron-remote` (cargo check + TS typecheck against generated
+- `nsh check` - `checked nsh-app-teumi-remote; built the Rust crate
+  nsh-app-teumi-remote` (cargo check + TS typecheck against generated
   declarations).
 - `nsh test` - 4/4 headless tests pass: sessions screen renders, chat
   screen renders the shared copy (status_line `claude-opus-5 - 18.4k tok -
@@ -166,13 +166,13 @@ Evidence (all captured on this machine, 2026-11-09):
 ## Parity conformance (AGENTS.md UI/UX parity contract)
 
 Shared strings the spike screen renders verbatim (all produced by
-`modron-mobile-core`, zero formatting in TSX):
+`teumi-mobile-core`, zero formatting in TSX):
 
 - Status line: `status_line` = `<model> - <tok> tok - cache <pct>% -
   <mode>` (TUI status-strip words), plus `connection_label`
   (connected/connecting/disconnected), `running_label` (running/idle),
   `approval_mode_label` (ask/yolo/deny).
-- Transcript rows: `history[].lines` from `modron_view::replay` +
+- Transcript rows: `history[].lines` from `teumi_view::replay` +
   `entry_lines` - task echo (`<task text>` with the accent color, the
   `>` echo prefix), assistant/user text, `ToolSummary.line` (the
   collapsed `N tools - name xN` line), swarm rows (`[label] done -
@@ -220,7 +220,7 @@ terminal affordances). Words, states, ordering, semantics: shared.
      unsigned bundle via Xcode Devices & Simulator / sideloadly).
    - Android analog: `nsh package app --target android` (`.apk`;
      Android SDK + a debug keystore needed - not attempted on this Mac).
-4. Point the app at a live server: run `modron-server` (Phase 2 tranche)
+4. Point the app at a live server: run `teumi-server` (Phase 2 tranche)
    on the LAN, set the URL field to `ws://<host>:7699`, toggle demo off,
    connect; then exercise attach/resume (kill the server mid-run,
    reconnect) and approvals end to end.

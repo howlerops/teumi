@@ -8,13 +8,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use modron_app::{
+use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
+use ratatui::{backend::TestBackend, Terminal};
+use teumi_app::{
     chat::{link, Host, UiAction},
     App, CLIENT,
 };
-use modron_mobile_core::{session_row, ApprovalModeWire, SessionMetaWire, ViewModelSnapshot};
-use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
-use ratatui::{backend::TestBackend, Terminal};
+use teumi_mobile_core::{session_row, ApprovalModeWire, SessionMetaWire, ViewModelSnapshot};
 use uuid::Uuid;
 
 const COLS: u16 = 120;
@@ -193,7 +193,7 @@ fn a_forked_session_row_shows_its_parent_and_turn() {
     let mut snap = fixture();
     let mut forked = meta(IDS[2], "retry", false);
     forked.forked_from =
-        Some(modron_protocol::ForkOriginWire { session_id: Uuid::from_u128(IDS[0]), turn: 2 });
+        Some(teumi_protocol::ForkOriginWire { session_id: Uuid::from_u128(IDS[0]), turn: 2 });
     snap.session_rows[2] = session_row(&forked, false);
     snap.sessions[2] = forked;
     h.push(&snap);

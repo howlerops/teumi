@@ -11,7 +11,7 @@
 
 // Provider ids the vault accepts, each mapped to the environment variable it
 // stands for on a host. The ids are the auth catalog's (provider_registry in
-// crates/modron-core/src/auth.rs); keep the two in step.
+// crates/teumi-core/src/auth.rs); keep the two in step.
 export const VAULT_PROVIDERS: Readonly<Record<string, string>> = {
   anthropic: "ANTHROPIC_API_KEY",
   "openai-compat": "OPENAI_API_KEY",

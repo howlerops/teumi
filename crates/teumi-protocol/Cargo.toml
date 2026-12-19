@@ -1,0 +1,12 @@
+[package]
+name = "teumi-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+teumi-types = { path = "../teumi-types", version = "0.1.0" }
+teumi-view = { path = "../teumi-view", version = "0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

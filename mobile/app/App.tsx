@@ -6,9 +6,9 @@
 import { mount, signal, computed, Text, View } from "nsh";
 import { Input, NavStack, createNavStack } from "nsh/base";
 import { Scroll } from "nsh";
-import { Remote } from "modron-remote/native";
+import { Remote } from "teumi-remote/native";
 
-// ---- snapshot types (mirrors of modron-mobile-core's serde JSON) ----
+// ---- snapshot types (mirrors of teumi-mobile-core's serde JSON) ----
 
 interface Usage {
   input_tokens: number;
@@ -75,7 +75,7 @@ interface RouterDefaultsWire {
   strong_fallback: string[];
 }
 
-// One row of the shared slash-command table (modron-view::slash), served
+// One row of the shared slash-command table (teumi-view::slash), served
 // by Remote.slashCommandsJson() as name/usage/about/scope.
 interface SlashCommand {
   name: string;
@@ -180,7 +180,7 @@ const approvalDetail = signal(false);
 const selectedIds = signal<string[]>([]);
 const confirmingId = signal<string | null>(null);
 
-// The shared slash-command table is compile-time (modron-view::slash): fetch
+// The shared slash-command table is compile-time (teumi-view::slash): fetch
 // it once at startup for the composer's suggestions and the /help body.
 const slashCommands = signal<SlashCommand[]>([]);
 try {
@@ -312,7 +312,7 @@ function submitDraft(): void {
 }
 
 // Only what this shell can execute - no invented exports. The set is
-// DERIVED from the served table (`slashCommands`, modron-view::slash):
+// DERIVED from the served table (`slashCommands`, teumi-view::slash):
 // this shell implements every command the shared table lists, so a
 // shared addition flows through with no hand-copied drift, and the
 // App.test.tsx drift guard pins the served table to what /help shows.
@@ -399,7 +399,7 @@ function setConfig(patch: Record<string, unknown>): void {
   if (demo()) {
     const next = { ...snap() };
     // The TSX cannot call Rust here, so this echo mirrors the canonical
-    // mapping by hand: modron_mobile_core::approval_mode_label
+    // mapping by hand: teumi_mobile_core::approval_mode_label
     // (mobile/rust-core/src/view.rs: ApproveAll -> "yolo", Ask/None ->
     // "ask", Deny -> "deny"). Keep the two in sync.
     // Wire values are the server's serde names (ApprovalModeWire,

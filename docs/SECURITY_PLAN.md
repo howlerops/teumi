@@ -97,7 +97,7 @@ D6. **"Allow all" is per run.** Cleared when a run starts and when it ends,
     in the server hub and in every client.
 
 D7. **Approval prompts show the essential argument first, in full on
-    demand.** One shared function in modron-view produces the prompt
+    demand.** One shared function in teumi-view produces the prompt
     summary: for `bash` the command, for `write`/`edit` the path, otherwise
     compact JSON; control and bidi characters replaced with `?`. When the
     text is truncated the summary ends with a visible ` [+N chars]` marker,
@@ -111,7 +111,7 @@ D8. **Checkpoints distinguish three states**: `Absent` (file did not
 
 D9. **Children never inherit model-provider secrets.** Every spawned tool
     process (bash, verify, diagnostics, interact, hooks, lsp) has these env
-    vars removed, via `modron_core::hooks::is_secret_env`: names ending in
+    vars removed, via `teumi_core::hooks::is_secret_env`: names ending in
     `_API_KEY`, names starting with `ANTHROPIC_`, `OPENAI_`, `ZAI_`, and
     Modron's own `GITHUB_MODELS_TOKEN`, `MODRON_GITHUB_TOKEN`,
     `MODRON_DEVICE_TOKEN`, `MODRON_PUBLISH_TOKEN`. Generic `_TOKEN`,
@@ -155,7 +155,7 @@ You are a worker on the Modron repo (Rust workspace). Do exactly one packet.
 
 Format: `ID | tier | severity` then problem, files, change, acceptance.
 
-### Lane A - approval gate and engine (`crates/modron-core/src/engine.rs`)
+### Lane A - approval gate and engine (`crates/teumi-core/src/engine.rs`)
 
 Strictly serial: A1 -> A2 -> A3 -> A4 -> A5 -> A6 -> A7.
 
@@ -164,8 +164,8 @@ Strictly serial: A1 -> A2 -> A3 -> A4 -> A5 -> A6 -> A7.
   write, edit, verify. `diagnostics` (runs `sh -c` on a model-supplied
   `command`), `interact` (tmux), `delegate`, and all `mcp__*` tools run
   with no approval in ask and deny mode.
-- Files: `crates/modron-core/src/engine.rs`,
-  `crates/modron-core/tests/interactivity.rs`.
+- Files: `crates/teumi-core/src/engine.rs`,
+  `crates/teumi-core/tests/interactivity.rs`.
 - Change: add one helper `fn is_gated(name: &str) -> bool` that returns
   true for the D1 list or a `mcp__` prefix, and use it at the approval
   site (search `MUTATING_TOOLS.contains`). Every OTHER use of the constant
@@ -182,7 +182,7 @@ Strictly serial: A1 -> A2 -> A3 -> A4 -> A5 -> A6 -> A7.
 - Problem: `subagent.rs` builds the child `EngineConfig` with
   `..EngineConfig::default()` (search `max_turns: 24`), dropping sandbox,
   hooks, parent deny, `max_cost_usd`, `price_lookup`.
-- Files: `crates/modron-core/src/subagent.rs` (+ its tests module).
+- Files: `crates/teumi-core/src/subagent.rs` (+ its tests module).
 - Change: per D2.
 - Acceptance: unit test builds a parent with sandbox=Bubblewrap,
   deny=["bash"], one pre_tool hook, max_cost_usd=Some(1.0) and asserts the
@@ -193,8 +193,8 @@ Strictly serial: A1 -> A2 -> A3 -> A4 -> A5 -> A6 -> A7.
   "did not exist" and "over 256 KB / unreadable"; `rewind_last_checkpoint`
   deletes on `None`. Also it does `std::fs::read` of a model-chosen path
   before any gate (hangs on /dev/zero or a FIFO; stores secrets in the log).
-- Files: `crates/modron-core/src/engine.rs`,
-  `crates/modron-core/src/rewind.rs`, `crates/modron-types/src/lib.rs`
+- Files: `crates/teumi-core/src/engine.rs`,
+  `crates/teumi-core/src/rewind.rs`, `crates/teumi-types/src/lib.rs`
   (Checkpoint event; add an optional `uncaptured: bool` field with
   `#[serde(default)]` so old logs still load).
 - Change: (1) use `std::fs::symlink_metadata` first: if not a regular file
@@ -214,8 +214,8 @@ Strictly serial: A1 -> A2 -> A3 -> A4 -> A5 -> A6 -> A7.
 - Problem: `prune_unanswered_tool_calls` runs only when
   `resume_from_event` is set. After an interrupt mid-tool, a normal resume
   replays an assistant `tool_use` with no `tool_result`.
-- Files: `crates/modron-core/src/engine.rs`,
-  `crates/modron-core/tests/engine_test.rs`.
+- Files: `crates/teumi-core/src/engine.rs`,
+  `crates/teumi-core/tests/engine_test.rs`.
 - Change: apply the prune in the `None =>` arm too (the `reconstruct_from`
   match near the "Rewind support (C2)" comment).
 - Acceptance: test - log ends with an assistant message holding a tool call
@@ -225,7 +225,7 @@ Strictly serial: A1 -> A2 -> A3 -> A4 -> A5 -> A6 -> A7.
 - Problem: the finish gate arms when a mutating call is merely requested
   (even if blocked) and calls `verify_tool.execute` directly, past the deny
   list, approval, and hooks.
-- Files: `crates/modron-core/src/engine.rs`.
+- Files: `crates/teumi-core/src/engine.rs`.
 - Change: arm `mutated_this_run` only when a file-mutating call actually
   executed successfully; route the finish-gate verify through the same gate
   function as model-issued calls (deny => skip verify with a note; Ask with
@@ -239,7 +239,7 @@ Strictly serial: A1 -> A2 -> A3 -> A4 -> A5 -> A6 -> A7.
   "[verification still failing after 2 rounds]" note when no verify tool is
   configured; (b) once `self_check_sent` is set, any later provider error is
   swallowed and the run returns Ok.
-- Files: `crates/modron-core/src/engine.rs`.
+- Files: `crates/teumi-core/src/engine.rs`.
 - Change: (a) clear the flag after one self-check; never append the
   "verification still failing" note unless a verify tool actually ran and
   failed. (b) swallow the provider error only on the turn immediately after
@@ -251,7 +251,7 @@ Strictly serial: A1 -> A2 -> A3 -> A4 -> A5 -> A6 -> A7.
   ignores the rewind cut; request grows until the summariser 400s.
 - Files: `engine.rs`, `compact.rs`. Leader-owned (design).
 
-### Lane B - server and remote surface (`crates/modron-server`, `cloud/bridge`, docs)
+### Lane B - server and remote surface (`crates/teumi-server`, `cloud/bridge`, docs)
 
 Serial: B1 -> B2 -> B3 -> B4 -> B5 -> B6 -> B7. B8 (docs) after B1.
 
@@ -259,10 +259,10 @@ Serial: B1 -> B2 -> B3 -> B4 -> B5 -> B6 -> B7. B8 (docs) after B1.
 - Problem: `serve.rs` sets `trusted = bound.ip().is_loopback()`; `ws.rs`
   uses `accept_async_with_config` with no header callback. Any web page can
   open `ws://127.0.0.1:7699` and drive the agent.
-- Files: `crates/modron-server/src/ws.rs`, `serve.rs`,
-  `crates/modron-cli/src/main.rs` (flag plumbing only: add `--require-token`
+- Files: `crates/teumi-server/src/ws.rs`, `serve.rs`,
+  `crates/teumi-cli/src/main.rs` (flag plumbing only: add `--require-token`
   to the `serve` subcommand and pass it into the serve options),
-  `crates/modron-server/tests/integration.rs`.
+  `crates/teumi-server/tests/integration.rs`.
 - Change: switch to `accept_hdr_async_with_config`; in the callback, if the
   request has an `Origin` header not in `options.allowed_origins` (default
   empty), respond 403. `trusted = bound.ip().is_loopback() &&
@@ -274,8 +274,8 @@ Serial: B1 -> B2 -> B3 -> B4 -> B5 -> B6 -> B7. B8 (docs) after B1.
 **B2 | H+ | high - 122-bit share key; scoped tunnel context (D4, D5)**
 - Problem: `share_key()` in `rc.rs` returns 8 hex chars; tunnel frames go
   through `handle_frame(&state, &mut ctx, true, frame)` as fully trusted.
-- Files: `crates/modron-server/src/rc.rs`, `dispatch.rs`,
-  `crates/modron-server/tests/` (new `rc.rs` test file).
+- Files: `crates/teumi-server/src/rc.rs`, `dispatch.rs`,
+  `crates/teumi-server/tests/` (new `rc.rs` test file).
 - Change: key = full `Uuid::new_v4().simple()` string. Add
   `scope: Option<SessionId>` to `ConnCtx`; when set, `handle_frame` applies
   the D5 allowlist and forces attach/submit/approve/interrupt to that
@@ -288,7 +288,7 @@ Serial: B1 -> B2 -> B3 -> B4 -> B5 -> B6 -> B7. B8 (docs) after B1.
 
 **B3 | H | high - "Allow all" is per run in the hub (D6)**
 - Problem: `allow_rest` in `hub.rs` is set on AllowAll and never cleared.
-- Files: `crates/modron-server/src/hub.rs`, `tests/hub.rs`.
+- Files: `crates/teumi-server/src/hub.rs`, `tests/hub.rs`.
 - Change: `handle.allow_rest.store(false, ..)` in `start_run` next to the
   `aborted` reset, and again in `complete`.
 - Acceptance: test - run 1 answers allow_all; run 2's first mutating call
@@ -297,7 +297,7 @@ Serial: B1 -> B2 -> B3 -> B4 -> B5 -> B6 -> B7. B8 (docs) after B1.
 **B4 | H | medium - Pre-auth limits and bounded queues**
 - Problem: 256 MiB message cap applies before hello; no handshake timeout;
   per-connection outbound channel is unbounded.
-- Files: `crates/modron-server/src/ws.rs`, `unix.rs`.
+- Files: `crates/teumi-server/src/ws.rs`, `unix.rs`.
 - Change: first frame must arrive within 10 s and be <= 64 KiB (read it
   with a small-limit config, or check length before parse); outbound channel
   becomes bounded (4096) and a full queue closes that connection;
@@ -309,7 +309,7 @@ Serial: B1 -> B2 -> B3 -> B4 -> B5 -> B6 -> B7. B8 (docs) after B1.
 - Problem: registry is `<working_dir>/.modron/automations.json`, so a
   cloned repo can ship prompts that auto-fire; `interval_minutes: 0` is
   accepted; no overlap bound.
-- Files: `crates/modron-server/src/automations.rs` (+ tests).
+- Files: `crates/teumi-server/src/automations.rs` (+ tests).
 - Change: registry path moves to the user data dir keyed by a hash of the
   canonical working dir (`~/.modron/automations/<sha256-prefix>.json`); do
   NOT read the in-repo file. Reject interval < 5 minutes. Skip a fire while
@@ -336,7 +336,7 @@ Serial: B1 -> B2 -> B3 -> B4 -> B5 -> B6 -> B7. B8 (docs) after B1.
   `record.base`; `merge --abort` runs before the unmerged-file listing so
   conflicts are always reported empty; `base` is passed to git with no
   leading-dash check.
-- Files: `crates/modron-server/src/tasks.rs` (+ tests).
+- Files: `crates/teumi-server/src/tasks.rs` (+ tests).
 - Change: refuse to merge unless HEAD is `record.base` (actionable error);
   collect `git diff --name-only --diff-filter=U` BEFORE `merge --abort`;
   reject a `base` starting with `-`.
@@ -353,7 +353,7 @@ Serial: B1 -> B2 -> B3 -> B4 -> B5 -> B6 -> B7. B8 (docs) after B1.
   one session (D5).
 - Acceptance: leader read-through; plain ASCII.
 
-### Lane C - clients and parity (`modron-view`, `modron-tui`, `modron-desktop`, `mobile`, `modron-protocol`)
+### Lane C - clients and parity (`teumi-view`, `modron-tui`, `modron-desktop`, `mobile`, `teumi-protocol`)
 
 Serial: C1 -> C2 -> C3 -> C4 -> C5 -> C6.
 
@@ -361,14 +361,14 @@ Serial: C1 -> C2 -> C3 -> C4 -> C5 -> C6.
 - Problem: TUI shows `short(args_json, 80)`; desktop `short(.., 80)`;
   mobile cuts at 120 then clamps to 2 lines. A long command hides its tail;
   a write hides its path.
-- Files: `crates/modron-view/src/lib.rs` (new `approval_summary(name,
+- Files: `crates/teumi-view/src/lib.rs` (new `approval_summary(name,
   args, max) -> String` + tests), `crates/modron-tui/src/lib.rs`
   (`status_line`), `crates/modron-desktop/src/app_state.rs`,
   `mobile/rust-core/src/view.rs`, `mobile/app/App.tsx` (render
   `PendingApprovalView.arguments` in an expandable block; remove the
   2-line clamp on the summary).
-- Change: per D7. All three clients call the one modron-view function.
-- Acceptance: modron-view tests - bash summary starts with the command;
+- Change: per D7. All three clients call the one teumi-view function.
+- Acceptance: teumi-view tests - bash summary starts with the command;
   write/edit summary starts with the path; truncation ends with
   ` [+N chars]`; U+202E and ESC are replaced. TUI, desktop AppState and
   mobile view tests assert they render the shared string. `needs-macos`
@@ -408,11 +408,11 @@ Serial: C1 -> C2 -> C3 -> C4 -> C5 -> C6.
   remote_client test asserts the server side sees the close.
 
 **C5 | H+ | medium - Clients show the real approval mode on attach**
-- Problem: `LiveState` in modron-protocol carries no approval mode,
+- Problem: `LiveState` in teumi-protocol carries no approval mode,
   sandbox, allow or deny; all clients default the label to "ask".
-- Files: `crates/modron-protocol/src/lib.rs` (add optional fields with
+- Files: `crates/teumi-protocol/src/lib.rs` (add optional fields with
   serde defaults + doc comment per AGENTS.md process rule 4),
-  `crates/modron-server/src/hub.rs` (populate), desktop `app_state.rs`,
+  `crates/teumi-server/src/hub.rs` (populate), desktop `app_state.rs`,
   TUI `run.rs`, mobile `view.rs`.
 - Also (from C3): the TUI's `RemoteLists` (run.rs) starts empty per
   connection; seed it from the snapshot's allow/deny so the first remote
@@ -440,7 +440,7 @@ Serial: C1 -> C2 -> C3 -> C4 -> C5 -> C6.
   hello frame carries the token when set; mobile rejects
   `ws://example.com` by default.
 
-### Lane D - tools (`crates/modron-tools`, `modron-core/src/sandbox.rs`, `hooks.rs`)
+### Lane D - tools (`crates/teumi-tools`, `teumi-core/src/sandbox.rs`, `hooks.rs`)
 
 Serial: D1 -> D2 -> D3 -> D4 -> D5 -> D6.
 
@@ -448,7 +448,7 @@ Serial: D1 -> D2 -> D3 -> D4 -> D5 -> D6.
 - Problem: `write_atomic` in `common.rs` uses `path.with_extension(
   "modron-tmp")` (predictable, follows a planted symlink, shared between
   `a.rs` and `a.ts`) and resets the mode to 0644.
-- Files: `crates/modron-tools/src/common.rs` (+ tests).
+- Files: `crates/teumi-tools/src/common.rs` (+ tests).
 - Change: create the temp file in the same directory with a random suffix
   using `OpenOptions::create_new(true)`; copy the original file's
   permission bits onto it before rename; if the target is a symlink, write
@@ -457,7 +457,7 @@ Serial: D1 -> D2 -> D3 -> D4 -> D5 -> D6.
   0755 script stays 0755; symlinked target stays a symlink.
 
 **D2 | H | medium - bash: interrupt kills, no pipe hang, capped sandbox output**
-- Files: `crates/modron-tools/src/bash.rs` (+ tests).
+- Files: `crates/teumi-tools/src/bash.rs` (+ tests).
 - Change: `kill_on_drop(true)` plus a drop guard that SIGKILLs the process
   group; after `child.wait()` give the pipe readers a 2 s grace timeout
   then stop reading; the sandboxed path uses the same capped reader instead
@@ -468,15 +468,15 @@ Serial: D1 -> D2 -> D3 -> D4 -> D5 -> D6.
   truncation with a success status.
 
 **D3 | H+ | medium - Scrub provider secrets from child environments (D9)**
-- Files: `crates/modron-tools/src/common.rs` (new `scrub_env(&mut
+- Files: `crates/teumi-tools/src/common.rs` (new `scrub_env(&mut
   Command)`), `bash.rs`, `verify.rs`, `diagnostics.rs`, `interact.rs`,
-  `lsp.rs`, `crates/modron-core/src/hooks.rs`.
+  `lsp.rs`, `crates/teumi-core/src/hooks.rs`.
 - Acceptance: test - with `ANTHROPIC_API_KEY=x` set in the test process,
   `bash: env` output does not contain it; `PATH` and `HOME` survive.
 
 **D4 | H | medium - Protected-path check resolves symlinks and case**
 - Problem: `is_protected_path` in `edit.rs` is lexical on the raw argument.
-- Files: `crates/modron-tools/src/edit.rs`, `write.rs` if it has its own
+- Files: `crates/teumi-tools/src/edit.rs`, `write.rs` if it has its own
   call site (+ tests).
 - Change: canonicalize the deepest existing ancestor, re-append the rest,
   compare components case-insensitively. Also (follow-up from D1, which
@@ -488,8 +488,8 @@ Serial: D1 -> D2 -> D3 -> D4 -> D5 -> D6.
   is refused; a symlink pointing outside the workspace is refused; `.GIT/hooks/x` and `agents.md` are refused.
 
 **D5 | H | low - Bounded reads on model-supplied paths**
-- Files: `crates/modron-tools/src/read.rs`, `grep.rs`, `minify.rs`,
-  `crates/modron-core/src/context.rs` (AGENTS.md / CLAUDE.md / SKILL.md
+- Files: `crates/teumi-tools/src/read.rs`, `grep.rs`, `minify.rs`,
+  `crates/teumi-core/src/context.rs` (AGENTS.md / CLAUDE.md / SKILL.md
   loaders).
 - Change: refuse non-regular files via metadata (no /dev/zero, FIFOs);
   cap `read` line length (e.g. 64 KiB per line, 10 MiB total), skip files
@@ -504,7 +504,7 @@ Serial: D1 -> D2 -> D3 -> D4 -> D5 -> D6.
   make `/lib64` bind conditional. Seatbelt: escape the workspace path, put
   the profile outside the writable temp dir. Carried over from D2: the
   sandboxed bash path still uses `.output()` inside
-  `modron-core/src/sandbox.rs` (`run_seatbelt` / `run_bubblewrap`), so it
+  `teumi-core/src/sandbox.rs` (`run_seatbelt` / `run_bubblewrap`), so it
   has no output cap, no truncation marker and no kill-on-interrupt; make
   those return a spawned child that bash.rs drains with `spawn_capture` /
   `settle_readers`. Leader-owned (needs macOS and
@@ -518,7 +518,7 @@ E1 -> E2 -> E3 serial (providers). E4 -> E5 serial (auth). E6 -> E7 serial
 **E1 | H | medium - Streaming must not die at 120 s**
 - Problem: `build_client` in `providers/src/http.rs` sets a total
   `.timeout(REQUEST_TIMEOUT)` on the client that also drives SSE.
-- Files: `crates/modron-providers/src/http.rs`, `anthropic.rs`,
+- Files: `crates/teumi-providers/src/http.rs`, `anthropic.rs`,
   `openai_compat.rs`, `openai_responses.rs`.
 - Change: remove the client-wide total timeout; apply
   `RequestBuilder::timeout(REQUEST_TIMEOUT)` on non-streaming calls only;
@@ -530,7 +530,7 @@ E1 -> E2 -> E3 serial (providers). E4 -> E5 serial (auth). E6 -> E7 serial
   `timeout:` prefix; an endless line errors at the cap.
 
 **E2 | H | medium - Retry 429/5xx on streaming before any output; honor Retry-After**
-- Files: `crates/modron-providers/src/retry.rs`, `http.rs` (carry
+- Files: `crates/teumi-providers/src/retry.rs`, `http.rs` (carry
   `Retry-After` seconds into the error text in a parseable form).
 - Change: in the streaming retry arm, replay when nothing was emitted and
   the error is transport death OR HTTP 429/500/502/503/529. Backoff =
@@ -542,17 +542,17 @@ E1 -> E2 -> E3 serial (providers). E4 -> E5 serial (auth). E6 -> E7 serial
 - Problem: `input_tokens` excludes cached tokens and
   `cache_creation_input_tokens` is never parsed, so budgets under-count;
   cache % is computed differently per provider.
-- Files: `crates/modron-providers/src/anthropic.rs`,
-  `crates/modron-types/src/lib.rs` (Usage: document that `input` INCLUDES
+- Files: `crates/teumi-providers/src/anthropic.rs`,
+  `crates/teumi-types/src/lib.rs` (Usage: document that `input` INCLUDES
   cached and cache-write tokens for every provider; `total()` uses
-  saturating add), `crates/modron-view/src/lib.rs` (`cache_hit_pct` =
+  saturating add), `crates/teumi-view/src/lib.rs` (`cache_hit_pct` =
   cached / input).
 - Acceptance: fixture tests for both Anthropic parse sites; view test for
   the percentage; existing streaming fixtures updated.
 
 **E4 | H | medium - Keep the refresh token when a refresh omits it; redact errors**
-- Files: `crates/modron-providers/src/anthropic.rs`,
-  `crates/modron-core/src/auth.rs`.
+- Files: `crates/teumi-providers/src/anthropic.rs`,
+  `crates/teumi-core/src/auth.rs`.
 - Change: on refresh, if the response has no `refresh_token`, keep the old
   one (as the ChatGPT path does). Remove response/file bodies from the
   `token response missing access_token: {body}` error and the two poll-body
@@ -563,7 +563,7 @@ E1 -> E2 -> E3 serial (providers). E4 -> E5 serial (auth). E6 -> E7 serial
   `format!("{:?}", token_set)` contains no token text.
 
 **E5 | H | low - Env-file writes: validate and atomic**
-- Files: `crates/modron-core/src/auth.rs`.
+- Files: `crates/teumi-core/src/auth.rs`.
 - Change: reject keys/values containing `\n`, `\r`, `"`, `` ` ``, `$`;
   write via temp file + rename with 0600 from creation. Callback listener:
   accept in a loop until a request with the expected `state` arrives, with
@@ -573,13 +573,13 @@ E1 -> E2 -> E3 serial (providers). E4 -> E5 serial (auth). E6 -> E7 serial
   the real callback does not abort login.
 
 **E6 | H | medium - Session files are private**
-- Files: `crates/modron-store/src/lib.rs`.
+- Files: `crates/teumi-store/src/lib.rs`.
 - Change: sessions dir 0700; transcript and meta files 0600 from creation
   (`OpenOptionsExt::mode`); on open, tighten existing files.
 - Acceptance: unix-only test on the modes.
 
 **E7 | H | medium - Atomic appends across processes**
-- Files: `crates/modron-store/src/lib.rs`.
+- Files: `crates/teumi-store/src/lib.rs`.
 - Change: build `line + "\n"` in one buffer and issue a single `write_all`
   on an `O_APPEND` handle; unique temp name for the meta file
   (`<id>.meta.json.<pid>.<rand>.tmp`); recompute the event count from the
@@ -591,7 +591,7 @@ E1 -> E2 -> E3 serial (providers). E4 -> E5 serial (auth). E6 -> E7 serial
 - File lock around refresh + re-read the token file before refreshing.
   Leader-owned.
 
-### Lane F - CLI (`crates/modron-cli`)
+### Lane F - CLI (`crates/teumi-cli`)
 
 Serial: F1 -> F2 -> F3 -> F4 -> F5.
 
@@ -599,7 +599,7 @@ Serial: F1 -> F2 -> F3 -> F4 -> F5.
 - Problem: `<id>.rewind` is written by `rewind` / `sessions restart`, read
   on every `--resume=<id>`, never cleared; later work is discarded on each
   resume. Bare `--resume` ignores it.
-- Files: `crates/modron-cli/src/main.rs` (+ its tests module).
+- Files: `crates/teumi-cli/src/main.rs` (+ its tests module).
 - Change: store a RANGE in the marker instead of a single cut: the marker
   file holds `<cut> <end>` where `end` is the event count at rewind time.
   On resume, the CLI builds the event list as `events[..cut]` followed by
@@ -608,19 +608,19 @@ Serial: F1 -> F2 -> F3 -> F4 -> F5.
   that moment, and the file is rewritten in the two-number form. Bare `--resume` resolves the latest session id
   and honors its marker the same way.
 - If the engine only accepts a single `resume_from_event` cut and cannot
-  take a skip range without editing `modron-core`, STOP and report BLOCKED;
+  take a skip range without editing `teumi-core`, STOP and report BLOCKED;
   the leader will add a `resume_skip_range` field in lane A after A4.
 - Acceptance: test - rewind, resume + run, resume again: the second resume
   sees the first resumed run's events and does not see the abandoned ones.
 
 **F2 | H | medium - Eval workspaces are per model and clean**
-- Files: `crates/modron-cli/src/evals.rs`.
+- Files: `crates/teumi-cli/src/evals.rs`.
 - Change: workspace dir `eval-<task>-<sanitized model>`; remove it before
   each run.
 - Acceptance: test - a file left by model a is absent for model b.
 
 **F3 | H | low - CLI panics and small bugs**
-- Files: `crates/modron-cli/src/main.rs`.
+- Files: `crates/teumi-cli/src/main.rs`.
 - Change: clamp `--older-than-days` / `ttl_days` before
   `Duration::days`; replace `&h[..16]` with a char-safe truncation; guard
   `events[usage_baseline..]` with `.get(..)`; `bench` deletes
@@ -631,7 +631,7 @@ Serial: F1 -> F2 -> F3 -> F4 -> F5.
 - Acceptance: one test per item.
 
 **F4 | H | medium - ACP cancel and tool-call ids**
-- Files: `crates/modron-cli/src/acp.rs`.
+- Files: `crates/teumi-cli/src/acp.rs`.
 - Change: handle the `session/cancel` notification by aborting the running
   prompt task; completion sends `tool_call_update` with the SAME
   `call-<n>` id used at start; unknown `sessionId` on prompt returns a
@@ -640,8 +640,8 @@ Serial: F1 -> F2 -> F3 -> F4 -> F5.
 - Acceptance: tests driving the ACP loop over in-memory pipes.
 
 **F5 | H | low - Publish client sends the bridge PUBLISH_TOKEN**
-- Depends on B6. Files: the publish call site in `modron-cli` /
-  `modron-server` (worker locates via `"/pages/"`). Token from
+- Depends on B6. Files: the publish call site in `teumi-cli` /
+  `teumi-server` (worker locates via `"/pages/"`). Token from
   `MODRON_PUBLISH_TOKEN`.
 
 ### Lane G - infra (no Rust; fully parallel with everything)
@@ -668,7 +668,7 @@ G1..G5 touch disjoint files and may run concurrently.
 - Change: download `<archive>.sha256` and verify with `shasum -a 256 -c` /
   `sha256sum -c`; a mismatch is fatal (no source fallback). Source fallback
   only on 404, prints why, checks out the release tag when `MODRON_VERSION`
-  is set, and builds with `cargo build --release --locked -p modron-cli`.
+  is set, and builds with `cargo build --release --locked -p teumi-cli`.
   Do not hide curl/tar stderr.
 - Acceptance: `bash -n`; manual test notes in the report.
 
@@ -683,7 +683,7 @@ G1..G5 touch disjoint files and may run concurrently.
 - Acceptance: leader validates YAML and the SHAs.
 
 **G5 | H | low - Untrack ignored files**
-- Change: `git rm --cached .DS_Store crates/modron-cli/demo-output.txt`.
+- Change: `git rm --cached .DS_Store crates/teumi-cli/demo-output.txt`.
 
 ---
 
@@ -715,7 +715,7 @@ Statuses: TODO -> IN_PROGRESS -> REVIEW -> DONE | BLOCKED | ESCALATED.
 | C5 | H+ | medium | DONE | | d32e19b | Haiku. Desktop NOT compiled. TUI has no sandbox label to set. 9 new tests. |
 | C6 | H | high | DONE | | acd215b | Haiku. Desktop and App.tsx NOT compiled; cargo-deny NOT run (not installed). No mobile allow-insecure toggle. |
 | D1 | H+ | medium | DONE | | 4e4b6cc | Haiku. 4 new tests. Follow-up added to D4 (write-through symlink outside workspace). |
-| D2 | H | medium | DONE | | 1a279c2 | Haiku, PARTIAL: sandboxed path deferred to D6 (needs modron-core sandbox.rs). 4 new tests. |
+| D2 | H | medium | DONE | | 1a279c2 | Haiku, PARTIAL: sandboxed path deferred to D6 (needs teumi-core sandbox.rs). 4 new tests. |
 | D3 | H+ | medium | DONE | | bde1226 | Haiku. Leader narrowed the list to model-provider credentials (D9). delegate.rs git spawns not scrubbed. |
 | D4 | H | medium | DONE | | 61a813c | Haiku. 8 new tests. |
 | D5 | H | low | DONE | | 9d12dbc | Haiku. skill.rs SKILL.md body read still unbounded (backlog). 21 new tests. |
@@ -752,7 +752,7 @@ toolchain), `cargo deny check`, the GitHub workflows, the container
 image, the Seatbelt profile changes.
 
 Lesson from wave 1: workers must NOT share one CARGO_TARGET_DIR across
-worktrees - it produced a stale modron-core artifact and a false test
+worktrees - it produced a stale teumi-core artifact and a false test
 failure in the leader's workspace run. Each worker uses its own target
 dir; the leader touches all sources before the merge gates.
 
@@ -770,12 +770,12 @@ Lanes are independent, so each wave is "the next packet of every lane".
 - Leader packets A7, D6, E8 run alongside from wave 2 on.
 
 Cross-lane file overlaps the leader must sequence by hand:
-- B1 touches `crates/modron-cli/src/main.rs` (flag only): merge B1 before
+- B1 touches `crates/teumi-cli/src/main.rs` (flag only): merge B1 before
   starting F1.
-- A3 and E3 both touch `crates/modron-types/src/lib.rs`: merge A3 first.
+- A3 and E3 both touch `crates/teumi-types/src/lib.rs`: merge A3 first.
 - C5 touches `hub.rs`: start only after B3 is merged.
-- D3 touches `modron-core/src/hooks.rs`; D5 touches
-  `modron-core/src/context.rs`: neither is in lane A's file set, no
+- D3 touches `teumi-core/src/hooks.rs`; D5 touches
+  `teumi-core/src/context.rs`: neither is in lane A's file set, no
   conflict, but rebase before merge.
 
 ## 7. Round 2: low-severity findings and open items (2026-11-14)
@@ -800,7 +800,7 @@ Same operating model. Haiku workers did LA-LM; the leader did the rest.
 | - | Leader | DONE | Every rewind range is recorded (`resume_skip_ranges`). |
 | - | Leader | DONE | Read-before-edit ledger is per session; interrupt hooks; TUI Esc/quit abort background delegates. |
 | - | Leader | DONE | A task session re-created after a restart runs in its recorded worktree. |
-| - | Leader | DONE | Request ids start at 1; `DeviceLogin` and the Kev API key redacted in Debug; hooks kill their process group; one shared undecodable-frame notice in modron-view. |
+| - | Leader | DONE | Request ids start at 1; `DeviceLogin` and the Kev API key redacted in Debug; hooks kill their process group; one shared undecodable-frame notice in teumi-view. |
 
 Round 2 gate evidence (leader): fmt clean, clippy clean, 922 tests pass on
 Linux (`--workspace --exclude modron-desktop`).
@@ -813,8 +813,8 @@ instruction can persist a global memory into future system prompts.
 Not fixed, with the reason:
 - Token usage of a delegate that FAILS is not counted against the budget:
   the child's usage is dropped on the error path; fixing it needs an error
-  type that carries usage across modron-types, modron-core and
-  modron-tools.
+  type that carries usage across teumi-types, teumi-core and
+  teumi-tools.
 - Z.ai sign-in has no PKCE: adding it needs the provider to support it,
   which could not be confirmed here. The callback listener now also binds
   `[::1]`, which closes the local-listener variant of the issue.

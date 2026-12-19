@@ -1,5 +1,5 @@
-//! modron-app: the unified client app. NSH renders the chat screen over the
-//! shared client core (`modron-mobile-core`); the host feeds snapshots in and
+//! teumi-app: the unified client app. NSH renders the chat screen over the
+//! shared client core (`teumi-mobile-core`); the host feeds snapshots in and
 //! takes actions out through [`chat::link`]. Two hosts drive the screen: the
 //! terminal host (`session`, `demo`, the `modron-app-tui` binary) and the web
 //! host ([`web`], wasm32 only).
@@ -81,7 +81,7 @@ pub static CLIENT: Mutex<Option<Client>> = Mutex::new(None);
 
 /// The app's UI set (`nsh.json` `"rust"`): the native module the NSH CLI's
 /// describe step requires, with the root component registered.
-#[native_module("modron-app/native")]
+#[native_module("teumi-app/native")]
 fn native(registry: &mut Registry) {
     registry.register::<App>();
 }

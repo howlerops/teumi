@@ -6,9 +6,10 @@
 //! changes. Presentation only: every word comes from the core or the shared
 //! table.
 
-use modron_mobile_core::client::TASK_STATUS_REFRESH_BATCH;
-use modron_mobile_core::view::setup_reuse_line;
-use modron_mobile_core::view::{
+use std::time::Duration;
+use teumi_mobile_core::client::TASK_STATUS_REFRESH_BATCH;
+use teumi_mobile_core::view::setup_reuse_line;
+use teumi_mobile_core::view::{
     auth_is_signed_in, auth_row_line, auth_state, delete_confirm_text, kill_confirm_text,
     remove_confirm_text, sandbox_label, setup_step_line, AgentRowView, AuthState,
     OAuthProgressView, MODEL_ROLE_CHEAP, MODEL_ROLE_CURRENT, MODEL_ROLE_FALLBACK,
@@ -16,22 +17,21 @@ use modron_mobile_core::view::{
     SETTING_ALLOW_LABEL, SETTING_AUTH_LABEL, SETTING_DENY_LABEL, SETTING_THEME_LABEL,
     SETUP_MODEL_HINT, SETUP_PROVIDER_HINT,
 };
-use modron_mobile_core::view::{
+use teumi_mobile_core::view::{
     automation_interval_error, automation_row, merge_confirm_text, AUTOMATION_FIELDS_NEEDED,
     AUTOMATION_INTERVAL_LABEL, AUTOMATION_NAME_LABEL, AUTOMATION_PROMPT_LABEL, TASK_TITLE_LABEL,
     TASK_TITLE_NEEDED,
 };
-use modron_mobile_core::view::{
+use teumi_mobile_core::view::{
     cloud_account_remove_text, credential_remove_confirm_text, PersonaRowView,
 };
-use modron_mobile_core::{
+use teumi_mobile_core::{
     phase_next, ApprovalModeWire, Effort, SandboxPolicy, ViewModelSnapshot, EFFORT_UNSET_LABEL,
     RULES_NONE_LABEL, SETTING_APPROVAL_LABEL, SETTING_COMPACT_LABEL, SETTING_CONTEXT_LABEL,
     SETTING_EFFORT_LABEL, SETTING_MODEL_LABEL, SETTING_PHASE_LABEL, SETTING_PROVIDER_LABEL,
     SETTING_RULES_LABEL, SETTING_SANDBOX_LABEL,
 };
-use modron_protocol::AutomationWire;
-use std::time::Duration;
+use teumi_protocol::AutomationWire;
 
 use crate::clock::Instant;
 
@@ -680,7 +680,7 @@ pub struct Setup {
     /// The provider that became usable (step 2 lists its models).
     pub provider: Option<String>,
     /// Sign-ins other tools hold that step 1 offers to reuse.
-    pub reusable: Vec<modron_protocol::ReusableSigninWire>,
+    pub reusable: Vec<teumi_protocol::ReusableSigninWire>,
 }
 
 /// The navigation state the host owns.
@@ -839,9 +839,9 @@ impl Nav {
         for row in self.auth.iter_mut().filter(|r| !r.oauth_capable) {
             if let Some((_, set)) = rows.iter().find(|(id, _)| *id == row.id) {
                 row.status = if *set {
-                    modron_mobile_core::view::VAULT_SAVED_LABEL.to_string()
+                    teumi_mobile_core::view::VAULT_SAVED_LABEL.to_string()
                 } else {
-                    modron_mobile_core::view::AUTH_NOT_CONFIGURED.to_string()
+                    teumi_mobile_core::view::AUTH_NOT_CONFIGURED.to_string()
                 };
             }
         }
@@ -2078,7 +2078,7 @@ pub fn settings_rows(s: &ViewModelSnapshot) -> Vec<SettingRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use modron_mobile_core::{ApprovalModeWire, SessionMetaWire};
+    use teumi_mobile_core::{ApprovalModeWire, SessionMetaWire};
 
     fn id(n: u128) -> Uuid {
         Uuid::from_u128(n)
@@ -2214,7 +2214,7 @@ mod portal_tests {
     use super::*;
     use crate::chat::{route_key, Key, KeyFacts, Routed};
     use crate::portal::parse_sessions;
-    use modron_mobile_core::view::ModelRowView;
+    use teumi_mobile_core::view::ModelRowView;
 
     const ROWS: &str = r#"[
         {"id":"a","title":"fix router","host_label":"laptop","online":true,
@@ -2350,7 +2350,7 @@ mod portal_tests {
 #[cfg(test)]
 mod auth_tests {
     use super::*;
-    use modron_protocol::AuthProviderWire;
+    use teumi_protocol::AuthProviderWire;
 
     fn provider(id: &str, label: &str, status: &str, oauth: bool) -> AuthProviderWire {
         AuthProviderWire {
@@ -2628,8 +2628,8 @@ mod auth_tests {
 
     // ---- first-run setup: the provider, then the default model ----
 
-    use modron_mobile_core::view::ModelRowView;
-    use modron_protocol::ProviderSetupWire;
+    use teumi_mobile_core::view::ModelRowView;
+    use teumi_protocol::ProviderSetupWire;
 
     /// The rows of a server with no usable provider, pinned to `anthropic`.
     fn no_provider() -> ViewModelSnapshot {
@@ -2680,7 +2680,7 @@ mod auth_tests {
         let mut nav = Nav::default();
         let mut snap = no_provider();
         if let Some(setup) = snap.provider_setup.as_mut() {
-            setup.reusable = vec![modron_protocol::ReusableSigninWire {
+            setup.reusable = vec![teumi_protocol::ReusableSigninWire {
                 provider: "anthropic".into(),
                 source: "Claude Code".into(),
             }];
@@ -2861,11 +2861,11 @@ mod auth_tests {
 #[cfg(test)]
 mod model_mark_tests {
     use super::*;
-    use modron_mobile_core::view::model_row;
-    use modron_protocol::ModelWire;
+    use teumi_mobile_core::view::model_row;
+    use teumi_protocol::ModelWire;
 
     /// A catalog row as the core builds it: `current` is the session's model.
-    fn model(id: &str, available: bool, current: &str) -> modron_mobile_core::view::ModelRowView {
+    fn model(id: &str, available: bool, current: &str) -> teumi_mobile_core::view::ModelRowView {
         let wire = ModelWire {
             id: id.into(),
             provider: "anthropic".into(),
@@ -2915,9 +2915,9 @@ mod model_mark_tests {
 #[cfg(test)]
 mod list_screen_tests {
     use super::*;
-    use modron_mobile_core::view::{merge_confirm_text, TASK_TITLE_NEEDED};
-    use modron_mobile_core::{SessionMetaWire, ViewModelSnapshot};
-    use modron_protocol::AutomationWire;
+    use teumi_mobile_core::view::{merge_confirm_text, TASK_TITLE_NEEDED};
+    use teumi_mobile_core::{SessionMetaWire, ViewModelSnapshot};
+    use teumi_protocol::AutomationWire;
 
     fn meta(n: u128, title: &str, branch: Option<&str>, state: Option<&str>) -> SessionMetaWire {
         SessionMetaWire {
@@ -2940,7 +2940,7 @@ mod list_screen_tests {
                 meta(2, "plain chat", None, None),
             ],
             session_rows: vec!["fix parser".into(), "plain chat".into()],
-            task_rows: vec![modron_mobile_core::view::TaskRowView {
+            task_rows: vec![teumi_mobile_core::view::TaskRowView {
                 session_id: Uuid::from_u128(1),
                 text: "fix parser \u{b7} task/fix \u{b7} running".into(),
                 summary: String::new(),
@@ -3099,7 +3099,7 @@ mod list_screen_tests {
 #[cfg(test)]
 mod picker_tests {
     use super::*;
-    use modron_mobile_core::ViewModelSnapshot;
+    use teumi_mobile_core::ViewModelSnapshot;
 
     fn base() -> ViewModelSnapshot {
         ViewModelSnapshot {
@@ -3146,7 +3146,7 @@ mod picker_tests {
         nav.apply(NavStep::OpenPicker(PickerKind::Sandbox));
         assert_eq!(labels(&nav), ["off", "seatbelt", "bwrap"]);
         let sent = nav.apply(NavStep::PickRow(2));
-        assert_eq!(sent, vec![UiAction::SetSandbox(modron_types::SandboxPolicy::Bubblewrap)]);
+        assert_eq!(sent, vec![UiAction::SetSandbox(teumi_types::SandboxPolicy::Bubblewrap)]);
         assert_eq!(nav.top(), Screen::Settings);
     }
 
@@ -3291,8 +3291,8 @@ mod picker_tests {
 #[cfg(test)]
 mod persona_task_auth_tests {
     use super::*;
-    use modron_mobile_core::view::{TaskRowView, AUTH_NOT_CONFIGURED};
-    use modron_protocol::{AuthProviderWire, SessionMetaWire};
+    use teumi_mobile_core::view::{TaskRowView, AUTH_NOT_CONFIGURED};
+    use teumi_protocol::{AuthProviderWire, SessionMetaWire};
 
     fn persona(name: &str, text: &str, current: bool) -> PersonaRowView {
         PersonaRowView { name: name.into(), text: text.into(), current }
@@ -3464,7 +3464,7 @@ mod persona_task_auth_tests {
 mod cloud_nav_tests {
     use super::*;
     use crate::cloud::{AccountRow, RepoRow};
-    use modron_mobile_core::view::VAULT_SAVED_LABEL;
+    use teumi_mobile_core::view::VAULT_SAVED_LABEL;
 
     fn account(id: &str, login: &str) -> AccountRow {
         AccountRow { id: id.into(), login: login.into(), text: format!("{login} \u{b7} token") }

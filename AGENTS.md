@@ -2,7 +2,7 @@
 
 Modron is a terminal-first Rust coding agent (8+ crate workspace, single
 `modron` binary). Architecture and phase history live in PLAN.md and
-LEDGER.md; frozen cross-crate contracts live in crates/modron-core/src/lib.rs.
+LEDGER.md; frozen cross-crate contracts live in crates/teumi-core/src/lib.rs.
 
 ## Engineering gates (every increment, no exceptions)
 
@@ -14,7 +14,7 @@ LEDGER.md; frozen cross-crate contracts live in crates/modron-core/src/lib.rs.
    tests passed.
 5. Never `git add -A` in a multi-agent workspace; add only your own paths.
 6. Internal path dependencies carry inline versions
-   (`modron-core = { path = "../modron-core", version = "0.1.0" }`) —
+   (`teumi-core = { path = "../teumi-core", version = "0.1.0" }`) —
    cargo-deny's wildcard ban rejects version-less path deps.
 7. Docs and commit messages in plain ASCII.
 
@@ -24,8 +24,8 @@ Status 2026-11-16 (Program U, PLAN.md section 10): the old terminal UI
 (crates/modron-tui) is deleted. There is ONE interactive client, the NSH app
 under `app/`, with two targets: a terminal binary (`modron-app-tui`, started
 by `modron tui`, by bare `modron` on a terminal, or by `modron app`) and a web
-bundle (`app/src/web.rs`). Shared logic lives in crates/modron-view (grouped
-tool activity, transcript replay, microcopy), crates/modron-protocol (wire
+bundle (`app/src/web.rs`). Shared logic lives in crates/teumi-view (grouped
+tool activity, transcript replay, microcopy), crates/teumi-protocol (wire
 vocabulary) and mobile/rust-core (client core: state, connection, attach).
 `mobile/app` (TSX) is frozen: no new features, shared logic only, and it is not
 a parity target. New protocol frames follow docs/PROTOCOL_V2.md.
@@ -36,11 +36,11 @@ rule, not by memory.
 ### Shared invariants (identical in both targets)
 
 1. **Copy and microcopy.** Labels, hints and formatted strings come from
-   modron-view or mobile/rust-core: tool summary lines, per-event rows, swarm
+   teumi-view or mobile/rust-core: tool summary lines, per-event rows, swarm
    rows, byte formatting, the interrupt affordance, approval decisions (allow
    once / allow all / allow <tool> for session / deny), mode names (ask / yolo / deny). Grep the constants;
    do not retype them.
-2. **Grouping and replay.** Tool activity is grouped by modron-view's
+2. **Grouping and replay.** Tool activity is grouped by teumi-view's
    ActivityTracker (one summary line per turn, plus an expandable detail
    panel). Transcripts render replay() / TranscriptEntry order. No target
    reimplements grouping or replay.
@@ -58,7 +58,7 @@ rule, not by memory.
    reasoning streams only when the user opted in; buffers commit to history at
    TurnDone and clear on abort.
 6. **State mapping.** Every protocol event has one defined effect, as documented
-   in modron-protocol (Snapshot resets, Delta appends, Tool updates the tracker,
+   in teumi-protocol (Snapshot resets, Delta appends, Tool updates the tracker,
    ApprovalRequested blocks on a decision, ConfigChanged updates labels).
 
 ### Normative divergence table (terminal target vs web target)
@@ -68,8 +68,8 @@ rule, not by memory.
 | Input | Terminal keys (Esc, Ctrl+T, Shift+Tab, Ctrl+J newline, Ctrl+V image paste, `!` and `!!` shell passthrough) | Mouse and native shortcuts; a stop control instead of Esc; an attach control for images |
 | Scrollback and selection | Alt screen; PgUp/PgDn/Home/End scroll; terminal selection; wraps at terminal width | Wheel and native scrolling; reflows with the window (content model stays width-independent) |
 | Approval surface | Inline status strip, y / a / s / n keys; typing text and Enter denies and steers | Strip with buttons; the composer steers the same way |
-| Live todo list | The newest plan sits over the composer as "Plan n/m" and its items with coloured marks; past six items it folds finished ones into one row and the tail into "N more" (`modron_mobile_core::view::todo_rows`, `app/src/chat.rs` `todo_token`); hidden once every item is done and the run has ended | Not shown; the plan stays in the transcript |
-| Committed tool groups | Each call is a titled block (`modron_view::tool_block_title`: mark, tool, what it acted on, nonzero exit, time); bash and failed calls preview three dim output lines with a "more lines" fold, other calls a line count; a bash call that changed files also shows a folded per-file diff under its title (the tool appends a `files changed by this command:` section to its result; `modron_view::fill_tool_output` turns it into the block's change rows); groups over eight calls keep their summary line and show failures and the last three (`app/src/chat.rs` `tool_blocks`) | One collapsed summary row per group |
+| Live todo list | The newest plan sits over the composer as "Plan n/m" and its items with coloured marks; past six items it folds finished ones into one row and the tail into "N more" (`teumi_mobile_core::view::todo_rows`, `app/src/chat.rs` `todo_token`); hidden once every item is done and the run has ended | Not shown; the plan stays in the transcript |
+| Committed tool groups | Each call is a titled block (`teumi_view::tool_block_title`: mark, tool, what it acted on, nonzero exit, time); bash and failed calls preview three dim output lines with a "more lines" fold, other calls a line count; a bash call that changed files also shows a folded per-file diff under its title (the tool appends a `files changed by this command:` section to its result; `teumi_view::fill_tool_output` turns it into the block's change rows); groups over eight calls keep their summary line and show failures and the last three (`app/src/chat.rs` `tool_blocks`) | One collapsed summary row per group |
 | Tool detail panel | Ctrl+T panel, Up/Down to move a row | Tap on the turn summary toggles it |
 | Theming | ANSI palette, Oculus tokens | System appearance, semantic roles mapped to browser colors |
 | Platform chrome | None (fullscreen terminal) | Browser chrome |
@@ -92,15 +92,15 @@ ordering and the semantics do not diverge. A row not listed here must match.
 ### Process rules for agents
 
 1. When you change user-visible copy, grouping or state mapping, change the
-   shared source (modron-view, mobile/rust-core, modron-protocol), then grep
+   shared source (teumi-view, mobile/rust-core, teumi-protocol), then grep
    `app/` for the affected strings or behavior and update both targets in the
    same commit, with tests for both.
 2. Never duplicate a format function or grouping rule locally; import it from
-   modron-view or mobile/rust-core. If it needs to change, change it there.
+   teumi-view or mobile/rust-core. If it needs to change, change it there.
 3. A new interactive affordance lands in both targets in the same increment,
    or gets an explicit row in the divergence table in the same commit. No
    silent one-sided features.
-4. New protocol events get a defined effect documented in modron-protocol's doc
+4. New protocol events get a defined effect documented in teumi-protocol's doc
    comment before any target renders them.
 5. Regression tests guard the invariants: the app's Rust tests assert AppState
    and terminal-view projections, and `app/web-test.js` checks the web target.

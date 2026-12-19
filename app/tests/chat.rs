@@ -9,18 +9,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use modron_app::{
+use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
+use ratatui::{backend::TestBackend, Terminal};
+use teumi_app::{
     chat::{link, Host, UiAction},
     clock::Instant as Clock,
     App, CLIENT,
 };
-use modron_mobile_core::{
+use teumi_mobile_core::{
     entry_lines, ConnectionState, DecisionOption, PendingApprovalView, RenderedRow,
     ViewModelSnapshot, DECISION_LABELS,
 };
-use modron_view::TranscriptEntry;
-use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
-use ratatui::{backend::TestBackend, Terminal};
+use teumi_view::TranscriptEntry;
 
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
@@ -53,8 +53,8 @@ impl Harness {
         let mut view = AppView::new(options);
         // As the real host does: the mascot is a native component.
         view.register_component(
-            modron_app::mascot::COMPONENT,
-            modron_app::mascot::MascotView::factory(),
+            teumi_app::mascot::COMPONENT,
+            teumi_app::mascot::MascotView::factory(),
         )
         .expect("register the mascot");
         view.load(Root::of::<App>()).expect("load root");
@@ -186,15 +186,15 @@ fn pending(snapshot: &mut ViewModelSnapshot) {
     snapshot.pending_approval = Some(PendingApprovalView {
         request_id: "req-1".into(),
         tool: "edit".into(),
-        args_summary: "crates/modron-router/src/lib.rs".into(),
+        args_summary: "crates/teumi-router/src/lib.rs".into(),
         arguments: serde_json::json!({}),
         arguments_text: "{}".into(),
         options: DECISION_LABELS
             .iter()
             .map(|(decision, label)| DecisionOption {
                 decision: *decision,
-                label: if *decision == modron_protocol::Decision::AllowTool {
-                    modron_mobile_core::view::allow_tool_label("edit")
+                label: if *decision == teumi_protocol::Decision::AllowTool {
+                    teumi_mobile_core::view::allow_tool_label("edit")
                 } else {
                     (*label).into()
                 },
@@ -301,7 +301,7 @@ fn status_sits_under_a_framed_composer() {
     let rows: Vec<&str> = screen.lines().collect();
     let prompt = rows
         .iter()
-        .rposition(|r| r.trim_start().starts_with(modron_app::chat::PROMPT_GLYPH.trim()))
+        .rposition(|r| r.trim_start().starts_with(teumi_app::chat::PROMPT_GLYPH.trim()))
         .unwrap_or_else(|| panic!("no prompt row\n{screen}"));
     let header =
         rows.iter().position(|r| r.contains("anthropic \u{b7} connected")).expect("status row");
@@ -379,7 +379,7 @@ fn an_edit_approval_shows_the_change_itself() {
     pending(&mut snapshot);
     if let Some(p) = snapshot.pending_approval.as_mut() {
         p.arguments = serde_json::json!({
-            "path": "crates/modron-router/src/lib.rs",
+            "path": "crates/teumi-router/src/lib.rs",
             "old_string": "let tier = Tier::Cheap;",
             "new_string": "let tier = Tier::Strong;",
         });
@@ -459,7 +459,7 @@ fn typing_text_during_an_approval_and_enter_denies_and_steers() {
     for c in "use a sandbox".chars() {
         h.send(key(&c.to_string()));
         typed.push(c);
-        h.wait_for("the letter applied", |_| modron_app::chat::composer_text() == typed);
+        h.wait_for("the letter applied", |_| teumi_app::chat::composer_text() == typed);
     }
     h.send(key("Enter"));
     assert_eq!(h.action(), Some(UiAction::DenySteer("use a sandbox".into())));
@@ -476,7 +476,7 @@ fn a_slash_command_during_an_approval_is_still_a_command() {
     for c in "/help".chars() {
         h.send(key(&c.to_string()));
         typed.push(c);
-        h.wait_for("the letter applied", |_| modron_app::chat::composer_text() == typed);
+        h.wait_for("the letter applied", |_| teumi_app::chat::composer_text() == typed);
     }
     h.send(key("Enter"));
     assert!(!matches!(h.action(), Some(UiAction::DenySteer(_))));
@@ -516,7 +516,7 @@ fn context_command_shows_the_snapshot_numbers_as_a_note() {
     h.push(&snapshot);
     h.wait_for("transcript", |s| s.contains("fix the router crate"));
     h.type_text("/context");
-    h.wait_for("the command typed", |_| modron_app::chat::composer_text() == "/context");
+    h.wait_for("the command typed", |_| teumi_app::chat::composer_text() == "/context");
     h.send(key("Enter"));
     // The host makes the note when it pumps the action; the action never
     // reaches the driver, so every pump returns nothing.
@@ -550,11 +550,11 @@ fn a_standing_goal_shows_in_the_header() {
 /// the openers row; an unknown width keeps the plain banner.
 #[test]
 fn a_blank_wide_session_shows_teumi_beside_the_welcome() {
-    if !modron_app::mascot::enabled() {
+    if !teumi_app::mascot::enabled() {
         return; // NO_COLOR: no mascot to look for.
     }
     let mut h = Harness::new();
-    modron_app::chat::set_term_cols(usize::from(COLS));
+    teumi_app::chat::set_term_cols(usize::from(COLS));
     let blank = ViewModelSnapshot {
         connection: ConnectionState::Connected,
         connection_label: "connected".into(),
@@ -571,7 +571,7 @@ fn a_blank_wide_session_shows_teumi_beside_the_welcome() {
     let gold = [ratatui::style::Color::Rgb(217, 165, 32), ratatui::style::Color::Indexed(178)];
     let buf = h.term.backend().buffer();
     assert!(buf.content.iter().any(|c| gold.contains(&c.fg)), "no gold cell\n{}", h.screen());
-    modron_app::chat::set_term_cols(0);
+    teumi_app::chat::set_term_cols(0);
     h.push(&ViewModelSnapshot { model: "m2".into(), ..blank });
     h.wait_for("plain banner", |s| {
         s.contains("modron v") && !s.lines().any(|l| half(l) && l.contains("modron v"))
@@ -816,7 +816,7 @@ fn a_new_prompt_restarts_the_window_even_when_the_last_one_was_old() {
 fn plan_keys_follow_the_same_window() {
     let mut h = Harness::new();
     let mut snapshot = fixture();
-    snapshot.plan_pending = Some(modron_mobile_core::PendingPlanView::new(&[]));
+    snapshot.plan_pending = Some(teumi_mobile_core::PendingPlanView::new(&[]));
     let shown = Clock::now();
     h.host.push_at(&snapshot, shown);
     h.wait_for("plan", |_| true);
@@ -844,13 +844,13 @@ fn left_and_right_move_the_caret_and_typing_lands_there() {
     h.push(&fixture());
     h.wait_for("transcript", |s| s.contains("fix the router crate"));
     h.type_text("ab");
-    h.wait_for("typed ab", |_| modron_app::chat::composer_text() == "ab");
+    h.wait_for("typed ab", |_| teumi_app::chat::composer_text() == "ab");
     h.send(key("ArrowLeft"));
     h.type_text("x");
-    h.wait_for("x inserted before b", |_| modron_app::chat::composer_text() == "axb");
+    h.wait_for("x inserted before b", |_| teumi_app::chat::composer_text() == "axb");
     h.send(key("ArrowRight"));
     h.type_text("y");
-    h.wait_for("y at the end", |_| modron_app::chat::composer_text() == "axby");
+    h.wait_for("y at the end", |_| teumi_app::chat::composer_text() == "axby");
 }
 
 #[test]
@@ -859,10 +859,10 @@ fn delete_removes_the_character_under_the_caret() {
     h.push(&fixture());
     h.wait_for("transcript", |s| s.contains("fix the router crate"));
     h.type_text("abc");
-    h.wait_for("typed abc", |_| modron_app::chat::composer_text() == "abc");
+    h.wait_for("typed abc", |_| teumi_app::chat::composer_text() == "abc");
     h.send(key("ArrowLeft"));
     h.send(key("Delete"));
-    h.wait_for("c deleted", |_| modron_app::chat::composer_text() == "ab");
+    h.wait_for("c deleted", |_| teumi_app::chat::composer_text() == "ab");
 }
 
 #[test]
@@ -873,15 +873,15 @@ fn up_and_down_move_the_caret_between_lines_of_a_draft() {
     h.type_text("a");
     h.send(shifted("Enter"));
     h.type_text("b");
-    h.wait_for("two lines", |_| modron_app::chat::composer_text() == "a\nb");
+    h.wait_for("two lines", |_| teumi_app::chat::composer_text() == "a\nb");
     // Up from the end of "b" lands at column 1 of the first line (after "a").
     h.send(key("ArrowUp"));
     h.type_text("x");
-    h.wait_for("x after a on the first line", |_| modron_app::chat::composer_text() == "ax\nb");
+    h.wait_for("x after a on the first line", |_| teumi_app::chat::composer_text() == "ax\nb");
     // Down from column 2 of the first line lands at the end of "b".
     h.send(key("ArrowDown"));
     h.type_text("z");
-    h.wait_for("z after b on the second line", |_| modron_app::chat::composer_text() == "ax\nbz");
+    h.wait_for("z after b on the second line", |_| teumi_app::chat::composer_text() == "ax\nbz");
 }
 
 #[test]
@@ -892,7 +892,7 @@ fn clear_hides_the_transcript_rows_on_screen_and_sends_nothing() {
     h.push(&idle);
     h.wait_for("transcript", |s| s.contains("fix the router crate"));
     h.type_text("/clear");
-    h.wait_for("the command typed", |_| modron_app::chat::composer_text() == "/clear");
+    h.wait_for("the command typed", |_| teumi_app::chat::composer_text() == "/clear");
     h.send(key("Enter"));
     // Clear is applied by the host while it drains its actions: nothing is
     // left for the driver.
@@ -907,12 +907,12 @@ fn exit_asks_the_host_to_quit() {
     idle.running = false;
     h.push(&idle);
     h.wait_for("transcript", |s| s.contains("fix the router crate"));
-    assert!(!modron_app::chat::quit_requested());
+    assert!(!teumi_app::chat::quit_requested());
     h.type_text("/exit");
-    h.wait_for("command typed", |_| modron_app::chat::composer_text() == "/exit");
+    h.wait_for("command typed", |_| teumi_app::chat::composer_text() == "/exit");
     h.send(key("Enter"));
     assert_eq!(h.action(), None, "/exit is applied by the host");
-    assert!(modron_app::chat::quit_requested());
+    assert!(teumi_app::chat::quit_requested());
 }
 
 #[test]
@@ -985,11 +985,11 @@ fn a_sign_in_fallback_shows_as_a_bold_warning() {
 
 #[test]
 fn the_status_bar_is_one_coloured_line_without_the_address() {
-    use modron_mobile_core::view::{StatusKind, StatusPart};
+    use teumi_mobile_core::view::{StatusKind, StatusPart};
     let mut h = Harness::new();
     let mut snapshot = fixture();
     snapshot.connection_label =
-        "connected \u{b7} ws://127.0.0.1:7699 \u{b7} started by modron-app".into();
+        "connected \u{b7} ws://127.0.0.1:7699 \u{b7} started by teumi-app".into();
     snapshot.status_parts = vec![
         StatusPart { kind: StatusKind::Model, text: "claude-opus-5".into() },
         StatusPart { kind: StatusKind::Usage, text: "18.4k tok".into() },
@@ -1054,7 +1054,7 @@ fn a_turn_opens_on_a_shaded_prompt_and_narration_is_dim_italic() {
 
 #[test]
 fn a_tool_call_is_a_titled_block_with_folded_output() {
-    use modron_view::ToolEvent;
+    use teumi_view::ToolEvent;
     let mut h = Harness::new();
     let mut snapshot = fixture();
     snapshot.running = false;
@@ -1084,7 +1084,7 @@ fn a_tool_call_is_a_titled_block_with_folded_output() {
         },
     ];
     snapshot.history.push(row(TranscriptEntry::ToolSummary {
-        line: modron_view::tool_summary_line(&events),
+        line: teumi_view::tool_summary_line(&events),
         events,
     }));
     h.push(&snapshot);
@@ -1135,20 +1135,20 @@ fn no_provider_snapshot() -> ViewModelSnapshot {
         provider: "anthropic".into(),
         shown_provider: "anthropic".into(),
         providers: vec![
-            modron_protocol::AuthProviderWire {
+            teumi_protocol::AuthProviderWire {
                 id: "anthropic".into(),
                 label: "Anthropic (Claude)".into(),
                 status: "not configured".into(),
                 oauth_capable: true,
             },
-            modron_protocol::AuthProviderWire {
+            teumi_protocol::AuthProviderWire {
                 id: "groq".into(),
                 label: "Groq".into(),
                 status: "not configured".into(),
                 oauth_capable: false,
             },
         ],
-        provider_setup: Some(modron_protocol::ProviderSetupWire {
+        provider_setup: Some(teumi_protocol::ProviderSetupWire {
             provider: "anthropic".into(),
             reason: "anthropic: no API key \u{2014} add one below".into(),
             reusable: Vec::new(),
@@ -1181,14 +1181,14 @@ fn a_saved_key_moves_setup_to_the_model_step_and_a_pick_lands_in_the_chat() {
     snapshot.providers[1].status = "api key".into();
     snapshot.provider_setup = None;
     snapshot.models = vec![
-        modron_mobile_core::view::ModelRowView {
+        teumi_mobile_core::view::ModelRowView {
             id: "claude-opus-5".into(),
             provider: "anthropic".into(),
             text: "claude-opus-5 - anthropic".into(),
             available: false,
             current: false,
         },
-        modron_mobile_core::view::ModelRowView {
+        teumi_mobile_core::view::ModelRowView {
             id: "llama-3.3-70b".into(),
             provider: "groq".into(),
             text: "llama-3.3-70b - groq".into(),

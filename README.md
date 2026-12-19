@@ -212,7 +212,7 @@ Run the agent against a scripted mock provider. This exercises the full loop
 (engine, approval gate, tools, session store, budget, usage table) offline:
 
 ```sh
-cargo run -p modron-cli -- "list the rust files here and summarize" --provider mock
+cargo run -p teumi-cli -- "list the rust files here and summarize" --provider mock
 ```
 
 You get the assistant's answer on stdout, then a usage table with the estimated
@@ -227,7 +227,7 @@ of the run, `n` to refuse). Without one it blocks with an explanation.
 ### Interactive chat
 
 ```sh
-cargo run -p modron-cli -- chat --provider mock        # or any live provider
+cargo run -p teumi-cli -- chat --provider mock        # or any live provider
 ```
 
 One session, many turns: each line is a task, answers stream as they arrive,
@@ -248,7 +248,7 @@ Old flags map to the app: `--resume` and `--connect` pick the session and the se
 app's config. Flags with no app equivalent (`--max-turns`, `--max-cost`, `--attach`,
 compaction flags) are named on stderr and ignored.
 
-The slash commands are shared with the app (`crates/modron-view/src/slash.rs`); `/help`
+The slash commands are shared with the app (`crates/teumi-view/src/slash.rs`); `/help`
 lists them. Transient notes appear in the status area and expire.
 
 ## Live usage
@@ -257,14 +257,14 @@ lists them. Transient notes appear in the status area and expire.
 
 ```sh
 export ANTHROPIC_API_KEY=sk-ant-...
-cargo run -p modron-cli -- "explain what this repo does" --model claude-haiku-5-5
+cargo run -p teumi-cli -- "explain what this repo does" --model claude-haiku-5-5
 ```
 
 **Any OpenAI-compatible endpoint** (OpenAI, OpenRouter, DeepSeek, ...):
 
 ```sh
 export OPENAI_API_KEY=sk-...
-cargo run -p modron-cli -- "explain what this repo does" \
+cargo run -p teumi-cli -- "explain what this repo does" \
     --provider openai-compat --model gpt-5-mini
 # Optional: export OPENAI_BASE_URL=https://openrouter.ai/api/v1
 ```
@@ -273,7 +273,7 @@ cargo run -p modron-cli -- "explain what this repo does" \
 
 ```sh
 export OPENAI_BASE_URL=http://localhost:11434/v1
-cargo run -p modron-cli -- "summarize this directory" \
+cargo run -p teumi-cli -- "summarize this directory" \
     --provider openai-compat --model llama3.1
 ```
 
@@ -281,7 +281,7 @@ cargo run -p modron-cli -- "summarize this directory" \
 
 ```sh
 export ZAI_API_KEY=...          # pay-as-you-go key: https://z.ai/manage-apikey/apikey-list
-cargo run -p modron-cli -- "list the rust files here and summarize" \
+cargo run -p teumi-cli -- "list the rust files here and summarize" \
     --provider zai --model glm-5.3-flash
 ```
 
@@ -296,7 +296,7 @@ pay-as-you-go endpoint above. Coding Plan holders:
 ```sh
 export ZAI_API_KEY=<coding-plan-key>
 export ZAI_BASE_URL=https://api.z.ai/api/coding/paas/v4
-cargo run -p modron-cli -- "task" --provider zai --model glm-5.3
+cargo run -p teumi-cli -- "task" --provider zai --model glm-5.3
 ```
 
 Other providers (Groq, Google, Cerebras, Mistral, NVIDIA, OpenRouter, GitHub
@@ -496,7 +496,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
 - **NSH app (`app/`).** The one interactive client, with two targets: a terminal binary
   (`modron-app-tui`, started by `modron tui`, bare `modron` on a terminal, or `modron app`)
   and a web bundle. Both connect to a running `modron serve`, share their logic with
-  `crates/modron-view` and `mobile/rust-core`, and follow the parity contract in
+  `crates/teumi-view` and `mobile/rust-core`, and follow the parity contract in
   AGENTS.md. `mobile/app` (TSX) is frozen. Open items are listed in LEDGER.md.
 
   Run it with a server up:
@@ -588,13 +588,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 `node web-test.js` after `nsh package --target web` (see [app/README.md](app/README.md)).
 
 The **model router is learned**: a hashing-vectorizer over character n-grams scores each task
-against corpus-trained centroids (the corpus lives in `crates/modron-router/src/corpus.toml`;
+against corpus-trained centroids (the corpus lives in `crates/teumi-router/src/corpus.toml`;
 edit it and rerun `modron router eval` to retune), falling back to rules when unsure. Routing
 decisions are logged with their features for future training. The **prompt budget is a CI gate**
-(`crates/modron-cli/tests/budget.rs`): the system prompt and tool specs must stay under 2048
+(`crates/teumi-cli/tests/budget.rs`): the system prompt and tool specs must stay under 2048
 estimated tokens with the real registry.
 
-Acceptance suites live in `crates/modron-cli/tests/`: `e2e.rs` (mock provider drives the real
+Acceptance suites live in `crates/teumi-cli/tests/`: `e2e.rs` (mock provider drives the real
 engine, tools and store, as a binary subprocess), `phase1a.rs` (memory persistence and compaction
 under pressure), `phase1b.rs` (approval gate, Seatbelt network-deny, hook veto, checkpoint rewind)
 and `phase1c.rs`, `phase2a.rs`, `phase3a.rs` and `acp_e2e.rs` for later phases. No network is
@@ -607,25 +607,25 @@ in [e2e/README.md](e2e/README.md).
 ## Layout
 
 ```
-crates/modron-core        agent engine, budget and USD caps, approval, permission rules,
+crates/teumi-core        agent engine, budget and USD caps, approval, permission rules,
                            hooks, sandbox, checkpoints, autocompaction, memory, auth,
                            sub-agents, reviewer, goal loop
-crates/modron-types       session and transcript data types (split out of core so wasm
+crates/teumi-types       session and transcript data types (split out of core so wasm
                            targets can use them)
-crates/modron-protocol    remote-control wire frames (see docs/PROTOCOL_V2.md)
-crates/modron-view        shared client view-models: tool activity grouping, transcript
+crates/teumi-protocol    remote-control wire frames (see docs/PROTOCOL_V2.md)
+crates/teumi-view        shared client view-models: tool activity grouping, transcript
                            replay, shared labels
-crates/modron-providers   Anthropic Messages, OpenAI-compatible, ChatGPT Responses and
+crates/teumi-providers   Anthropic Messages, OpenAI-compatible, ChatGPT Responses and
                            free-tier providers; retry and backoff
-crates/modron-tools       built-in tools (read, write, edit, edit_lines, bash, grep, glob,
+crates/teumi-tools       built-in tools (read, write, edit, edit_lines, bash, grep, glob,
                            webfetch, web_search, interact, remember, memory_search, diagnostics, skill,
                            explore, delegate, plan, verify), output reduction, tiered registry
-crates/modron-store       JSONL session store (append-only, corrupt-line tolerant)
-crates/modron-router      model selection, learned and heuristic routers, model catalog (pricing)
-crates/modron-mcp         MCP client over stdio and Streamable HTTP
-crates/modron-server      remote-control server (modron serve): session hub, bridge tunnel,
+crates/teumi-store       JSONL session store (append-only, corrupt-line tolerant)
+crates/teumi-router      model selection, learned and heuristic routers, model catalog (pricing)
+crates/teumi-mcp         MCP client over stdio and Streamable HTTP
+crates/teumi-server      remote-control server (modron serve): session hub, bridge tunnel,
                            wakes, publishing
-crates/modron-cli         the modron binary: CLI, config, daemon, onboarding, subcommands
+crates/teumi-cli         the modron binary: CLI, config, daemon, onboarding, subcommands
 
 app/                      NSH client: terminal and web targets (see app/README.md)
 mobile/                   frozen mobile client (app/ TSX) and the shared rust-core

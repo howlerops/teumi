@@ -61,7 +61,7 @@ fi
 # On a stop signal, serve exports the session it serves for the next host
 # (docs/HANDOFF.md, "Exit hand-off"). That push is the one use serve makes of
 # MODRON_GIT_TOKEN: it stays in serve's environment, and modron scrubs it from
-# every tool, hook and MCP child (crates/modron-core hooks.rs).
+# every tool, hook and MCP child (crates/teumi-core hooks.rs).
 export MODRON_HANDOFF_ON_EXIT=1
 
 # Provider keys come from the owner's bridge vault, not from this container's

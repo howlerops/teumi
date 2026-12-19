@@ -19,7 +19,7 @@ export const OWNER_TTL_MS = OWNER_MAX_AGE_S * 1000;
 export const TICKET_TTL_MS = 60 * 1000;
 export const AUTH_WINDOW_MS = 60 * 1000;
 export const AUTH_MAX_ATTEMPTS = 5;
-// Hosts re-PUT every 60 s (crates/modron-server/src/rc.rs). A session whose
+// Hosts re-PUT every 60 s (crates/teumi-server/src/rc.rs). A session whose
 // last PUT is older than 5 minutes (5 missed heartbeats) is reported offline,
 // and a registration older than 30 days is deleted outright.
 export const SESSION_STALE_MS = 5 * 60 * 1000;
@@ -289,7 +289,7 @@ export function judgeViewerFrame(role: "viewer" | "approver", message: string): 
   return { verdict: "forbidden", id };
 }
 
-// The protocol's Error payload (crates/modron-protocol Payload::Error with
+// The protocol's Error payload (crates/teumi-protocol Payload::Error with
 // kind Forbidden), plus the request id when there was one.
 export function forbiddenFrame(id?: number): string {
   const base = { type: "error", message: "not permitted for this invite", kind: "forbidden" };

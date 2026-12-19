@@ -1,13 +1,13 @@
 [package]
-name = "modron-mobile-core"
+name = "teumi-mobile-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-modron-types = { path = "../../crates/modron-types", version = "0.1.0" }
-modron-protocol = { path = "../../crates/modron-protocol", version = "0.1.0" }
-modron-view = { path = "../../crates/modron-view", version = "0.1.0" }
+teumi-types = { path = "../../crates/teumi-types", version = "0.1.0" }
+teumi-protocol = { path = "../../crates/teumi-protocol", version = "0.1.0" }
+teumi-view = { path = "../../crates/teumi-view", version = "0.1.0" }
 # sync + macros only: channels, select! — no runtime needed on either
 # target (native spawns onto the owned RT below, wasm onto spawn_local).
 tokio = { version = "1", default-features = false, features = [

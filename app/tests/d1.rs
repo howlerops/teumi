@@ -8,15 +8,15 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use modron_app::{
+use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
+use ratatui::{backend::TestBackend, Terminal};
+use teumi_app::{
     chat::{link, Host, UiAction},
     session::{self, LiveOptions},
     App, CLIENT,
 };
-use modron_mobile_core::{ConfigPatch, ConnectionState, Effort, ViewModelSnapshot};
-use modron_protocol::{Frame, LiveState, Payload, PROTOCOL_VERSION};
-use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
-use ratatui::{backend::TestBackend, Terminal};
+use teumi_mobile_core::{ConfigPatch, ConnectionState, Effort, ViewModelSnapshot};
+use teumi_protocol::{Frame, LiveState, Payload, PROTOCOL_VERSION};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{accept_async, WebSocketStream};
@@ -114,7 +114,7 @@ impl Harness {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             self.draw();
-            if modron_app::chat::composer_text() == want {
+            if teumi_app::chat::composer_text() == want {
                 return;
             }
             assert!(
@@ -130,7 +130,7 @@ impl Harness {
     /// engine has applied it (Enter after the text reads the whole text).
     fn type_text(&mut self, text: &str) {
         for c in text.chars() {
-            let want = format!("{}{c}", modron_app::chat::composer_text());
+            let want = format!("{}{c}", teumi_app::chat::composer_text());
             if self.send(key(&c.to_string())) {
                 self.wait_draft(&want);
             }

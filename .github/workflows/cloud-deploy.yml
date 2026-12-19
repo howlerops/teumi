@@ -85,7 +85,7 @@ jobs:
       # The image copies a prebuilt binary (cloud/container/Dockerfile).
       - name: Build the server binary for the image
         run: |
-          cargo build --release --locked -p modron-cli --bin modron
+          cargo build --release --locked -p teumi-cli --bin modron
           mkdir -p cloud/container/.build
           cp target/release/modron cloud/container/.build/modron
       # Wrangler is pinned to the version cloud/bridge uses. It builds the

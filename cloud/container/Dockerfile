@@ -4,7 +4,7 @@
 # copies a prebuilt server binary: build it first, on Ubuntu 24.04 or any
 # glibc 2.39 host (the base image is Ubuntu 24.04 with git and CA
 # certificates already installed, so the image build needs no network):
-#   cargo build --release -p modron-cli --bin modron
+#   cargo build --release -p teumi-cli --bin modron
 #   mkdir -p cloud/container/.build
 #   cp target/release/modron cloud/container/.build/modron
 # then `npx wrangler deploy` in cloud/container (the workflow does both).

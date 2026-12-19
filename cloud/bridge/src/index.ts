@@ -36,7 +36,7 @@ function isKeepalive(message: string): boolean {
 // a one-way hash of it. Both resolve to the same Durable Object (named by
 // the viewer key), but someone holding a share link cannot derive the agent
 // key and so cannot connect as the agent and impersonate it to other
-// viewers. Must match `viewer_key` in crates/modron-server/src/rc.rs.
+// viewers. Must match `viewer_key` in crates/teumi-server/src/rc.rs.
 async function viewerKeyOf(agentKey: string): Promise<string> {
   const bytes = new TextEncoder().encode("modron-viewer:" + agentKey);
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));

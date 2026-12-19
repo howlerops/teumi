@@ -4,9 +4,9 @@
 //! HTTP calls and the page's timers live in `web.rs` (wasm32 only). The
 //! words come from the client core (`view.rs`).
 
-use modron_mobile_core::view::{account_line, repo_line, run_line};
 use serde::Deserialize;
 use serde_json::json;
+use teumi_mobile_core::view::{account_line, repo_line, run_line};
 
 /// The repo picker sends its query once the text has not changed this long.
 pub const QUERY_PAUSE_MS: f64 = 300.0;

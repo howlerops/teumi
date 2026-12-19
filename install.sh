@@ -109,9 +109,9 @@ if [ "$INSTALLED" -ne 1 ]; then
   else
     git clone --depth 1 --branch "$VERSION" "https://github.com/$REPO.git" "$SRC"
   fi
-  # -p modron-cli: the CLI only. The terminal app (`modron app`) is its own
+  # -p teumi-cli: the CLI only. The terminal app (`modron app`) is its own
   # workspace under app/; tags that predate it have no app/ and skip it.
-  (cd "$SRC" && cargo build --release --locked -p modron-cli)
+  (cd "$SRC" && cargo build --release --locked -p teumi-cli)
   cp "$SRC/target/release/modron" "$INSTALL_DIR/modron"
   if [ -f "$SRC/app/Cargo.toml" ]; then
     (cd "$SRC/app" && cargo build --release --locked --bin modron-app-tui)

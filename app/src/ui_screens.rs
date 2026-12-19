@@ -9,7 +9,9 @@
 //! where a visible control does the same thing (the form hints, the key
 //! hints on the save controls); their constants stay in the shared table.
 
-use modron_mobile_core::view::{
+use nsh_core::element::input;
+use nsh_core::prelude::*;
+use teumi_mobile_core::view::{
     AGENT_ENDED_LABEL, AGENT_KILL_LABEL, AGENT_NONE_LABEL, AGENT_OPEN_LABEL, APPROVER_LABEL,
     AUTH_KEY_HINT, AUTH_KEY_PLACEHOLDER, AUTH_NO_PROVIDERS_LABEL, AUTH_ROW_KEY_LABEL,
     AUTH_ROW_REUSE_LABEL, AUTH_ROW_SIGN_IN_LABEL, AUTOMATIONS_EMPTY_LABEL,
@@ -23,11 +25,9 @@ use modron_mobile_core::view::{
     TASKS_EMPTY_LABEL, TASKS_NO_MATCH_LABEL, TASK_MERGE_LABEL, TASK_NEW_LABEL, VAULT_NOTE_LABEL,
     VIEWER_LABEL,
 };
-use modron_mobile_core::{
+use teumi_mobile_core::{
     FILTER_LABEL, NEW_SESSION_LABEL, SESSIONS_EMPTY_LABEL, SESSIONS_NO_MATCH_LABEL,
 };
-use nsh_core::element::input;
-use nsh_core::prelude::*;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::chat::UiAction;

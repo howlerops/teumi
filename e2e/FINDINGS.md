@@ -91,7 +91,7 @@ approval, a run, and two queued messages. It passes.
   `first_run_waits_for_the_sessions_provider`.
 
 ### F11. Build break: shell transcript rows had no style arm (app/src/chat.rs). FIXED in this packet
-- The shared view (crates/modron-view, in progress) added
+- The shared view (crates/teumi-view, in progress) added
   `TranscriptEntry::Shell`; `style_of` in app/src/chat.rs did not match it, so
   the web bundle did not build.
 - Fix: `TranscriptEntry::Shell` is styled as a tool row (chat.rs `style_of`).
@@ -101,7 +101,7 @@ approval, a run, and two queued messages. It passes.
   from the sessions screen.
 - Observed: `list_sessions` (and `new_session`) get
   `{"type":"error","kind":"forbidden","message":"this request is not available through a remote-control tunnel"}`.
-  This is deliberate: crates/modron-server/src/dispatch.rs `relay_tier`
+  This is deliberate: crates/teumi-server/src/dispatch.rs `relay_tier`
   ("Refused for every role: list / delete / create sessions", the
   `SERVER_WIDE` constant at dispatch.rs:265). A tunnel page is pinned to one session.
 - Root cause: design (not a defect). The test expected a capability the tunnel
@@ -127,7 +127,7 @@ approval, a run, and two queued messages. It passes.
   The writer did not die.
 - Root cause (test, e2e/run.mjs W6): the step waited for the `note` on the
   LOCAL client's stream (`lx.waitFor`). The compact reply is correlated to the
-  requesting connection (crates/modron-server/src/dispatch.rs `compact`: "The
+  requesting connection (crates/teumi-server/src/dispatch.rs `compact`: "The
   reply is the correlated Note"), so only the browser receives it.
 - Root cause of the "never reached the socket" reading: the evidence was
   truncated. run.mjs kept the first 40 socket frames and the last 15 console
@@ -167,7 +167,7 @@ approval, a run, and two queued messages. It passes.
 has six levels (mobile/rust-core/src/view.rs: low, medium, high, xhigh, max).
 
 ### F16. Clearing the persona leaves the picker unmarked (W7). OPEN (mobile/rust-core, outside this packet)
-- Server: `persona: ""` clears the persona (crates/modron-server/src/hub.rs
+- Server: `persona: ""` clears the persona (crates/teumi-server/src/hub.rs
   ~1293-1373). The snapshot after the clear has no `live.persona`, which the
   W7 check reads: the server side is correct.
 - Client: `ConfigChanged` folds the patch into the view model at
@@ -213,7 +213,7 @@ Packet CONNECT (after W6 and T1 closed), two full runs (`node e2e/run.mjs`):
 run A 22/22 passed, run B 22/22 passed; left-over tracked processes 0 in both.
 All 22 steps (S1-S7d, P1-P4, W1-W6, T1) PASS in both runs; no SKIP.
 web-test.js: 26 PASS, 0 FAIL in each of two runs.
-Core: `cargo test -p modron-mobile-core` 68 + 5 (connection_sends) + 37 passed;
+Core: `cargo test -p teumi-mobile-core` 68 + 5 (connection_sends) + 37 passed;
 clippy -D warnings clean; wasm32 check clean. App: `cargo test` 190 passed,
 0 failed; clippy -D warnings clean; wasm32 lib check clean.
 T1 by pty (e2e/tui_pty-equivalent driver, rendered screen): 10 of 10 runs
@@ -229,7 +229,7 @@ registrations removed, 0 chromium and 0 tracked processes left.
 F-LIVE-1 (test-environment limit). `modron serve` cannot dial a deployed bridge
 from a container whose HTTPS is re-signed by an egress proxy: tokio-tungstenite
 and reqwest use webpki roots only, and HTTPS_PROXY is not read. The serve log
-shows `WARN modron_server::rc: remote-control tunnel ended ... error=connecting
+shows `WARN teumi_server::rc: remote-control tunnel ended ... error=connecting
 to the remote-control bridge at wss://...`. Direct and proxied curl both reach
 the bridge (302); the presented chain is the proxy's Egress Gateway CA. The
 harness works around it with a loopback forwarder for serve-side traffic only.

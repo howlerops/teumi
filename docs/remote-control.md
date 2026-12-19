@@ -21,7 +21,7 @@ running task, and a run keeps going with zero clients attached.
 
 ## Wire protocol
 
-One vocabulary for both transports: `modron-protocol::Frame`, tagged
+One vocabulary for both transports: `teumi-protocol::Frame`, tagged
 `type` in snake_case, serialized as JSON.
 
 - WebSocket: one JSON `Frame` per text message (default
@@ -235,4 +235,4 @@ MODRON_HOST_TOKEN=... modron serve --listen 127.0.0.1:7699 \
 - A run whose task panics would leave the run slot occupied until restart;
   engine failures are reported as `turn_failed` frames, never slots.
 - v1 wire format is JSON over WS/NDJSON; a binary codec can replace the
-  framing later without touching `modron-protocol`.
+  framing later without touching `teumi-protocol`.

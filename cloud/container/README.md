@@ -66,8 +66,8 @@ execs:
 
 `MODRON_GIT_TOKEN` stays in serve's environment for one use: the handoff push
 on exit. `modron serve` passes it to that push only, as a `GIT_CONFIG_*` header
-(`crates/modron-cli/src/handoff.rs`). Every tool, hook, MCP and LSP child
-process has it removed from its environment (`crates/modron-core/src/hooks.rs`,
+(`crates/teumi-cli/src/handoff.rs`). Every tool, hook, MCP and LSP child
+process has it removed from its environment (`crates/teumi-core/src/hooks.rs`,
 `scrub_tokio_command`), so the agent cannot read it.
 
 ## Handoff on exit
@@ -123,5 +123,5 @@ with the Worker.
 - **Image build context.** The image is built from `cloud/container/` and
   copies a prebuilt binary; build it on Ubuntu 24.04 (same glibc as the base
   image). The image build was verified locally; the Cloudflare deploy was not.
-- **Workspace coupling.** The image builds `modron-cli` and runs `modron serve`.
+- **Workspace coupling.** The image builds `teumi-cli` and runs `modron serve`.
   It does not build the terminal app (`modron-app-tui`), which it does not need.
