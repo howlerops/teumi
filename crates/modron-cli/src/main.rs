@@ -1559,6 +1559,7 @@ fn build_agent_opt(
                 model,
                 max_rounds: cfg.review_max_rounds.unwrap_or(1),
             }),
+        delegation_policy: None,
         review_independent: cfg
             .review
             .as_ref()
@@ -1758,6 +1759,12 @@ fn build_agent_opt(
             .with_max_parallel(pair.max_parallel),
         ));
         engine_config.role_prompt = lead_prompt(pair);
+        engine_config.delegation_policy =
+            pair.policy_min_units
+                .map(|min_units| modron_core::DelegationPolicy {
+                    min_units,
+                    agent: modron_router::pair::PARTNER_AGENT.to_string(),
+                });
         if pair.keep_warm {
             engine_config.keep_warm = Some(PAIR_KEEP_WARM_EVERY);
         }
@@ -2448,6 +2455,9 @@ struct PairPlan {
     max_parallel: usize,
     /// Keep an Anthropic lead's prompt cache warm while the partner works.
     keep_warm: bool,
+    /// `[pair] policy = "auto"`: the independent-unit count that triggers the
+    /// one delegation steer. `None` = policy off.
+    policy_min_units: Option<usize>,
 }
 
 /// Whether pair mode runs, and with which models. `--no-pair` and
@@ -2522,6 +2532,7 @@ fn resolve_pair(
             persistent: pcfg.persistent.unwrap_or(true),
             max_parallel: pcfg.max_parallel.unwrap_or(4).clamp(1, 8),
             keep_warm: pcfg.keep_warm.unwrap_or(true),
+            policy_min_units: delegation_policy_units(&pcfg),
         }),
         _ => {
             if asked {
@@ -2529,6 +2540,19 @@ fn resolve_pair(
                     "note: pair mode off — no strong lead with a cheaper partner among your signed-in providers (set [pair] lead and partner)"
                 );
             }
+            None
+        }
+    }
+}
+
+/// `[pair] policy`: `Some(units)` for `auto`, `None` for `off` or unset. An
+/// unknown value is reported and treated as off.
+fn delegation_policy_units(pcfg: &config::PairConfig) -> Option<usize> {
+    match pcfg.policy.as_deref().map(str::trim) {
+        None | Some("") | Some("off") => None,
+        Some("auto") => Some(pcfg.auto_min_units.unwrap_or(6).max(1)),
+        Some(other) => {
+            eprintln!("note: [pair] policy `{other}` is not `off` or `auto`; using `off`");
             None
         }
     }
@@ -4591,6 +4615,26 @@ mod tests {
         };
         assert!(pair_for(&[], &routed, &["anthropic"]).is_none());
         assert!(pair_for(&["--pair"], &routed, &["anthropic"]).is_some());
+    }
+
+    #[test]
+    fn pair_policy_is_off_by_default_and_auto_is_opt_in() {
+        let off = pair_for(&[], &config::Config::default(), &["anthropic"]).unwrap();
+        assert_eq!(off.policy_min_units, None);
+        let with = |policy: Option<&str>, units: Option<usize>| config::Config {
+            pair: Some(config::PairConfig {
+                policy: policy.map(String::from),
+                auto_min_units: units,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let units =
+            |cfg: &config::Config| pair_for(&[], cfg, &["anthropic"]).unwrap().policy_min_units;
+        assert_eq!(units(&with(Some("auto"), None)), Some(6));
+        assert_eq!(units(&with(Some("auto"), Some(3))), Some(3));
+        assert_eq!(units(&with(Some("off"), Some(3))), None);
+        assert_eq!(units(&with(Some("bogus"), None)), None);
     }
 
     #[test]

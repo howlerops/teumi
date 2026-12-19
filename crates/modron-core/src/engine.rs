@@ -693,6 +693,8 @@ struct RunLoopState {
     /// land in the same working tree, so the end-of-run independent review
     /// sees them in the diff and counts them as changed files.
     delegated_work: bool,
+    /// The one delegation steer (`[pair] policy = "auto"`) has been sent.
+    delegation_steered: bool,
     /// Whether a passing test/check/build bash command ran after the last
     /// file mutation this run. The self-check turn is skipped then: the
     /// model already showed its evidence.
@@ -809,6 +811,7 @@ impl RunLoopState {
             last_dispatch_ended_with_passing_verify: false,
             ran_file_mutation: false,
             delegated_work: false,
+            delegation_steered: false,
             run_facts: review::RunFacts::default(),
             passing_check_since_mutation: false,
             review_feedback_rounds: 0,
@@ -1844,6 +1847,61 @@ impl Engine {
                 .push(Message::tool_result(call.id.clone(), outcome));
             state.tool_calls_executed += 1;
         }
+        self.steer_toward_delegation(session_id, tool_calls, &outcomes, state)
+            .await?;
+        Ok(())
+    }
+
+    /// `[pair] policy = "auto"`: once per run, when this turn's tool output
+    /// shows enough independent units, append one user message suggesting a
+    /// parallel `delegate` batch. Silent outside pair mode (no policy, or no
+    /// `delegate` tool), after the lead has already delegated, and after the
+    /// first steer.
+    async fn steer_toward_delegation(
+        &self,
+        session_id: SessionId,
+        tool_calls: &[ToolCall],
+        outcomes: &[ToolOutcome],
+        state: &mut RunLoopState,
+    ) -> Result<()> {
+        let Some(policy) = self.config.delegation_policy.as_ref() else {
+            return Ok(());
+        };
+        if state.delegation_steered || state.delegated_work || self.tools.get("delegate").is_none()
+        {
+            return Ok(());
+        }
+        let observations: Vec<crate::delegation::Observation<'_>> = tool_calls
+            .iter()
+            .zip(outcomes)
+            .map(|(call, outcome)| crate::delegation::Observation {
+                tool: call.name.as_str(),
+                command: call.arguments.get("command").and_then(|c| c.as_str()),
+                output: outcome.content.as_str(),
+            })
+            .collect();
+        let signals = crate::delegation::extract_signals(&observations);
+        let Some(text) =
+            crate::delegation::steer_message(&signals, policy.min_units, &policy.agent)
+        else {
+            return Ok(());
+        };
+        state.delegation_steered = true;
+        tracing::info!(
+            units = signals.units(),
+            "delegation policy: steering the lead toward a batch"
+        );
+        let message = Message::user(text);
+        self.store
+            .append(
+                session_id,
+                &SessionEvent::Message {
+                    parent_id: None,
+                    message: message.clone(),
+                },
+            )
+            .await?;
+        state.transcript.push(message);
         Ok(())
     }
 
@@ -7914,6 +7972,178 @@ mod review_pass_tests {
                 .any(|m| m.content.contains("refused in review")),
             "the reviewer is told why the write was refused"
         );
+    }
+}
+
+#[cfg(test)]
+mod delegation_policy_tests {
+    //! `[pair] policy = "auto"`: one steer when a turn's tool output shows
+    //! enough independent units; silent otherwise.
+    use super::*;
+    use crate::testing::{InMemoryStore, MockProvider, StaticSelector};
+    use crate::{
+        ApprovalMode, ApprovalPolicy, DelegationPolicy, EngineConfig, SessionStore, Tool,
+        ToolRegistry,
+    };
+    use async_trait::async_trait;
+    use std::collections::HashMap;
+
+    struct Fixed {
+        name: &'static str,
+        output: String,
+    }
+
+    #[async_trait]
+    impl Tool for Fixed {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.into(),
+                description: "test".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            }
+        }
+        async fn execute(&self, _a: serde_json::Value, _c: &ToolCtx) -> Result<ToolOutcome> {
+            Ok(ToolOutcome::ok(self.output.clone()))
+        }
+    }
+
+    fn failing(n: usize) -> String {
+        (0..n)
+            .map(|i| format!("test mod{i}::case ... FAILED\n"))
+            .collect()
+    }
+
+    fn call(name: &str, args: serde_json::Value) -> TurnResponse {
+        TurnResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: format!("{name}-{}", uuid::Uuid::new_v4()),
+                name: name.into(),
+                arguments: args,
+            }],
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            provider_blocks: Vec::new(),
+        }
+    }
+
+    fn done() -> TurnResponse {
+        TurnResponse {
+            text: "done".into(),
+            tool_calls: Vec::new(),
+            usage: Usage::default(),
+            stop_reason: StopReason::EndTurn,
+            provider_blocks: Vec::new(),
+        }
+    }
+
+    fn test_run() -> TurnResponse {
+        call("bash", serde_json::json!({"command": "cargo test"}))
+    }
+
+    async fn run(
+        script: Vec<TurnResponse>,
+        units: usize,
+        policy: Option<DelegationPolicy>,
+        with_delegate: bool,
+    ) -> Vec<Arc<crate::TurnRequest>> {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Fixed {
+            name: "bash",
+            output: failing(units),
+        }));
+        if with_delegate {
+            registry.register(Arc::new(Fixed {
+                name: "delegate",
+                output: "partner done".into(),
+            }));
+        }
+        let mock = Arc::new(MockProvider::with_script(script));
+        let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), Arc::clone(&mock) as Arc<dyn ModelProvider>);
+        let engine = Engine {
+            selector: Arc::new(StaticSelector::new("m", "mock")),
+            providers,
+            tools: Arc::new(registry),
+            store: Arc::new(InMemoryStore::default()) as Arc<dyn SessionStore>,
+            config: EngineConfig {
+                approvals: ApprovalPolicy {
+                    mode: ApprovalMode::ApproveAll,
+                    ..ApprovalPolicy::default()
+                },
+                delegation_policy: policy,
+                ..EngineConfig::default()
+            },
+        };
+        engine.run_task("fix the tests").await.unwrap();
+        mock.requests()
+    }
+
+    fn policy(min_units: usize) -> Option<DelegationPolicy> {
+        Some(DelegationPolicy {
+            min_units,
+            agent: "partner".into(),
+        })
+    }
+
+    fn hints(request: &crate::TurnRequest) -> usize {
+        request
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::User && m.content.contains("Delegation hint"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn enough_failing_modules_steer_the_lead_exactly_once() {
+        let requests = run(
+            vec![test_run(), test_run(), test_run(), done()],
+            7,
+            policy(6),
+            true,
+        )
+        .await;
+        assert_eq!(requests.len(), 4);
+        assert_eq!(hints(&requests[0]), 0, "nothing to measure before turn one");
+        assert_eq!(hints(&requests[1]), 1, "the steer follows the first turn");
+        assert_eq!(hints(&requests[3]), 1, "and is not repeated");
+        let text = requests[1]
+            .messages
+            .iter()
+            .find(|m| m.content.contains("Delegation hint"))
+            .unwrap();
+        assert!(text.content.contains("7 failing test files or modules"));
+        assert!(text.content.contains("review the partner's diffs"));
+    }
+
+    #[tokio::test]
+    async fn too_few_units_send_no_steer() {
+        let requests = run(vec![test_run(), done()], 5, policy(6), true).await;
+        assert_eq!(hints(&requests[1]), 0);
+    }
+
+    #[tokio::test]
+    async fn policy_off_and_non_pair_runs_send_no_steer() {
+        let off = run(vec![test_run(), done()], 9, None, true).await;
+        assert_eq!(hints(&off[1]), 0, "policy off");
+        let no_pair = run(vec![test_run(), done()], 9, policy(6), false).await;
+        assert_eq!(hints(&no_pair[1]), 0, "no delegate tool means no pair mode");
+    }
+
+    #[tokio::test]
+    async fn a_lead_that_already_delegated_is_left_alone() {
+        let requests = run(
+            vec![
+                call("delegate", serde_json::json!({"task": "x"})),
+                test_run(),
+                done(),
+            ],
+            9,
+            policy(6),
+            true,
+        )
+        .await;
+        assert_eq!(hints(requests.last().unwrap()), 0);
     }
 }
 

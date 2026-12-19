@@ -20,6 +20,7 @@ pub mod builtin_skills;
 pub mod compact;
 pub mod context;
 pub mod credential_overlay;
+pub mod delegation;
 pub mod engine;
 pub mod goal;
 pub mod handoff;
@@ -887,6 +888,15 @@ impl Default for ReviewerConfig {
     }
 }
 
+/// Auto delegation policy (see [`EngineConfig::delegation_policy`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelegationPolicy {
+    /// Independent units at which the steer fires.
+    pub min_units: usize,
+    /// The partner agent the steer names.
+    pub agent: String,
+}
+
 /// Injected reviewer diff source (see [`EngineConfig::review_diff_source`]).
 pub type ReviewDiffSource = dyn Fn() -> Option<String> + Send + Sync;
 
@@ -972,6 +982,11 @@ pub struct EngineConfig {
     /// reviewer model when one is set, else the lead model. It replaces the
     /// same-context self-check. Default `false`.
     pub review_independent: bool,
+    /// `[pair] policy = "auto"` (pair mode only): after a turn whose tool
+    /// output shows at least this many independent units (failing test files,
+    /// search-hit files), send the lead ONE steer suggesting a parallel
+    /// `delegate` batch. `None` (default) = off.
+    pub delegation_policy: Option<DelegationPolicy>,
     /// `[review] max_rounds`: feedback rounds an independent review may ask
     /// for (default: the reviewer's own, else 1).
     pub review_max_rounds: Option<u32>,
@@ -1116,6 +1131,7 @@ impl Default for EngineConfig {
             escalate_on_check_failure: None,
             reviewer: None,
             review_independent: false,
+            delegation_policy: None,
             review_max_rounds: None,
             review_diff_source: None,
             sandbox: SandboxPolicy::Off,
