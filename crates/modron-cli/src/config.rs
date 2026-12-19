@@ -349,6 +349,9 @@ pub struct PairConfig {
     /// Keep the partner's session across hand-offs, so it remembers its own
     /// earlier work (default `true`).
     pub persistent: Option<bool>,
+    /// Partner instances of one `tasks` batch that run at once (default 4,
+    /// 1 to 8). A batch always runs on fresh sessions, side by side.
+    pub max_parallel: Option<usize>,
     /// While the partner works, replay an Anthropic lead's last request
     /// every 4 minutes so its prompt cache stays warm (default `true`).
     pub keep_warm: Option<bool>,

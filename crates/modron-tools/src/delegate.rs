@@ -2242,6 +2242,135 @@ mod phase5i_tests {
         }
     }
 
+    /// A provider whose turns all wait until `want` of them are in flight at
+    /// once; it fails the turn when they never meet. Records the peak.
+    struct MeetingProvider {
+        want: usize,
+        inflight: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl modron_core::ModelProvider for MeetingProvider {
+        fn id(&self) -> &str {
+            "mock"
+        }
+        async fn turn(
+            &self,
+            _req: Arc<modron_core::TurnRequest>,
+        ) -> modron_core::Result<modron_core::TurnResponse> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.inflight.fetch_add(1, SeqCst) + 1;
+            self.peak.fetch_max(now, SeqCst);
+            let met = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while self.peak.load(SeqCst) < self.want {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            self.inflight.fetch_sub(1, SeqCst);
+            if met.is_err() {
+                return Err(modron_core::Error::Provider {
+                    provider: "mock".into(),
+                    message: format!("only {} turns ran at once", self.peak.load(SeqCst)),
+                });
+            }
+            Ok(modron_core::TurnResponse {
+                text: "report".into(),
+                tool_calls: vec![],
+                usage: modron_core::Usage::default(),
+                stop_reason: modron_core::StopReason::EndTurn,
+                provider_blocks: vec![],
+            })
+        }
+    }
+
+    /// With a persistent partner that already has a kept session, a batch
+    /// still runs its items side by side on fresh sessions, up to the cap,
+    /// and a single hand-off afterwards continues the kept session.
+    async fn persistent_batch(
+        want: usize,
+        tool: DelegateTool,
+        items: usize,
+    ) -> (ToolOutcome, Arc<MeetingProvider>) {
+        use modron_core::SessionStore as _;
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(MeetingProvider {
+            want,
+            inflight: Default::default(),
+            peak: Default::default(),
+        });
+        let mut providers: HashMap<String, Arc<dyn modron_core::ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), provider.clone());
+        let store = Arc::new(InMemoryStore::default());
+        let lead = store.create_session("lead").await.unwrap().id;
+        store
+            .append(
+                lead,
+                &modron_core::SessionEvent::Task {
+                    text: "Fix 8 modules".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let mut config = modron_core::EngineConfig::default();
+        config.personas.insert(
+            "partner".into(),
+            modron_core::PersonaSpec {
+                full_context: Some(true),
+                persistent: Some(true),
+                ..Default::default()
+            },
+        );
+        let engine = Arc::new(modron_core::Engine {
+            selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+            providers,
+            tools: Arc::new(modron_core::ToolRegistry::new()),
+            store,
+            config,
+        });
+        let mut ctx = ctx_with(&engine, dir.path());
+        ctx.session_id = Some(lead);
+        let tasks: Vec<_> = (0..items)
+            .map(|i| serde_json::json!({"task": format!("Fix module {i}"), "description": format!("Module {i}")}))
+            .collect();
+        let out = tool
+            .execute(serde_json::json!({"tasks": tasks}), &ctx)
+            .await
+            .unwrap();
+        (out, provider)
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_a_persistent_partner_runs_its_items_concurrently() {
+        let (out, provider) = persistent_batch(4, pair_tool(), 6).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("6 subagents finished."),
+            "{}",
+            out.content
+        );
+        assert_eq!(
+            provider.peak.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "the default cap is 4 at once"
+        );
+    }
+
+    #[tokio::test]
+    async fn max_parallel_raises_and_lowers_the_batch_cap() {
+        let (out, provider) = persistent_batch(6, pair_tool().with_max_parallel(6), 8).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(provider.peak.load(std::sync::atomic::Ordering::SeqCst), 6);
+        // Cap 1 runs one at a time: four never meet, so the turns fail.
+        let (out, provider) = persistent_batch(2, pair_tool().with_max_parallel(1), 2).await;
+        assert!(out.is_error, "{}", out.content);
+        assert_eq!(provider.peak.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The cap never exceeds the 8 items a batch may hold.
+        let wide = pair_tool().with_max_parallel(99);
+        assert!(wide.spec().description.contains("up to 8 at once"));
+    }
+
     /// The pair default needs the agent to exist, and a subagent's own
     /// children never inherit it.
     #[tokio::test]

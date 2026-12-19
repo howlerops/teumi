@@ -1733,10 +1733,13 @@ fn build_agent_opt(
         // A `delegate` that names no agent goes to the partner (cheap
         // model), not to a general child on the lead's model. The tool
         // description tells the lead so; it is not in the system prompt.
-        registry.register(Arc::new(modron_tools::DelegateTool::with_default_agent(
-            modron_router::pair::PARTNER_AGENT,
-            pair.partner.0.clone(),
-        )));
+        registry.register(Arc::new(
+            modron_tools::DelegateTool::with_default_agent(
+                modron_router::pair::PARTNER_AGENT,
+                pair.partner.0.clone(),
+            )
+            .with_max_parallel(pair.max_parallel),
+        ));
         engine_config.role_prompt = lead_prompt(pair);
         if pair.keep_warm {
             engine_config.keep_warm = Some(PAIR_KEEP_WARM_EVERY);
@@ -2424,6 +2427,8 @@ struct PairPlan {
     full_context: bool,
     /// The partner keeps its session across hand-offs.
     persistent: bool,
+    /// Partner instances of one batch that run at once.
+    max_parallel: usize,
     /// Keep an Anthropic lead's prompt cache warm while the partner works.
     keep_warm: bool,
 }
@@ -2498,6 +2503,7 @@ fn resolve_pair(
                 .unwrap_or(pair::DEFAULT_PARTNER_BUDGET_TOKENS),
             full_context: pcfg.handoff_context.as_deref() != Some("brief"),
             persistent: pcfg.persistent.unwrap_or(true),
+            max_parallel: pcfg.max_parallel.unwrap_or(4).clamp(1, 8),
             keep_warm: pcfg.keep_warm.unwrap_or(true),
         }),
         _ => {
@@ -4595,6 +4601,28 @@ mod tests {
         assert_eq!(agent.full_context, Some(true));
         assert_eq!(agent.persistent, Some(true));
         assert!(lead_prompt(&plan).contains("deepseek-flash"));
+    }
+
+    #[test]
+    fn pair_max_parallel_defaults_to_four_and_is_clamped() {
+        let with = |n: Option<usize>| config::Config {
+            pair: Some(config::PairConfig {
+                max_parallel: n,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let plan = |n| {
+            pair_for(&[], &with(n), &["anthropic"])
+                .unwrap()
+                .max_parallel
+        };
+        assert_eq!(plan(None), 4);
+        assert_eq!(plan(Some(6)), 6);
+        assert_eq!(plan(Some(0)), 1);
+        assert_eq!(plan(Some(50)), 8);
+        let cfg: config::Config = toml::from_str("[pair]\nmax_parallel = 6\n").unwrap();
+        assert_eq!(cfg.pair.unwrap().max_parallel, Some(6));
     }
 
     #[test]
