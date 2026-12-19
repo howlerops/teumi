@@ -1711,7 +1711,11 @@ impl Engine {
                     if let Some(command) = call.arguments.get("command").and_then(|c| c.as_str()) {
                         state.run_facts.commands.push(command.to_string());
                         if review::is_verification_command(command) {
-                            state.passing_check_since_mutation = !outcome.is_error;
+                            state.passing_check_since_mutation = review::verification_passed(
+                                command,
+                                &outcome.content,
+                                outcome.is_error,
+                            );
                         }
                     }
                 }
@@ -6234,6 +6238,13 @@ mod tests {
                 .get("command")
                 .and_then(|c| c.as_str())
                 .is_some_and(|c| c.contains("FAILING"));
+            let command = args.get("command").and_then(|c| c.as_str()).unwrap_or("");
+            // A compound line whose tests pass but whose last segment exits 1.
+            if command.contains("SUMMARYOK") {
+                return Ok(ToolOutcome::err(
+                    "test result: ok. 3 passed; 0 failed; 0 ignored\nexit code: 1",
+                ));
+            }
             Ok(if self.0 && !failing {
                 ToolOutcome::ok("ok\nexit code: 0")
             } else {
@@ -6387,6 +6398,23 @@ mod tests {
         )
         .await;
         assert_eq!(requests, 4, "write, test, failing grep, answer: skip");
+    }
+
+    #[tokio::test]
+    async fn a_compound_check_whose_tests_passed_skips_the_self_check() {
+        let requests = self_check_requests(
+            vec![
+                call("write"),
+                bash_call(
+                    "b1",
+                    "cargo test 2>&1 | tail -30; grep -rn raw src # SUMMARYOK",
+                ),
+                text("done"),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(requests, 3, "write, compound test, answer: skip");
     }
 
     #[tokio::test]

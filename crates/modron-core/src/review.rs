@@ -478,6 +478,106 @@ pub fn is_verification_command(command: &str) -> bool {
         .any(|words| segment_runs_tests(words) || segment_runs_build(words))
 }
 
+/// Whether a verification-like bash command passed, judged from the
+/// runner's own summary in `output` when one is recognised, else from the
+/// exit status (`is_error`). A compound line such as
+/// `cargo test 2>&1 | tail -30; grep -rn foo src` exits with the LAST
+/// segment's status, so a clean test run followed by a grep that found
+/// nothing used to read as a failed check.
+///
+/// Conservative: any recognised failure marker (cargo `test result: FAILED`,
+/// node `fail N`, go `FAIL`, pytest/jest `N failed`, `error TS1234`, a cargo
+/// compile error) means failing, even when the exit status was clean. A
+/// recognised pass summary with no failure marker means passing, even when
+/// the exit status was not. tsc prints nothing on success, so a tsc segment
+/// with no `error TS` counts as passing. Otherwise the exit status decides.
+pub fn verification_passed(command: &str, output: &str, is_error: bool) -> bool {
+    let mut failed = false;
+    let mut passed = false;
+    for raw in output.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("test result: ") {
+            if rest.starts_with("FAILED") {
+                failed = true;
+            } else if rest.starts_with("ok.") {
+                passed = true;
+            }
+            continue;
+        }
+        if (line.starts_with("test ") && line.ends_with(" FAILED"))
+            || line.starts_with("error: could not compile")
+            || line.starts_with("error: test failed")
+            || line.starts_with("error[E")
+            || line.contains("error TS")
+        {
+            failed = true;
+            continue;
+        }
+        // node --test (TAP `# fail 0`, spec reporter `ℹ fail 0`).
+        if let Some(count) = line
+            .strip_prefix("ℹ fail ")
+            .or_else(|| line.strip_prefix("# fail "))
+        {
+            match count.trim().parse::<u64>() {
+                Ok(0) => passed = true,
+                Ok(_) => failed = true,
+                Err(_) => {}
+            }
+            continue;
+        }
+        // go test: `ok  \tpkg\t0.1s` and `FAIL\tpkg` / `--- FAIL: TestX`.
+        if line.starts_with("ok ") && line.contains('\t') {
+            passed = true;
+            continue;
+        }
+        if line.starts_with("--- FAIL")
+            || line.starts_with("FAILED ")
+            || line
+                .strip_prefix("FAIL")
+                .is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric()))
+        {
+            failed = true;
+            continue;
+        }
+        // pytest / jest / vitest summary lines: `N passed`, `N failed`.
+        let summary_line = line.starts_with('=')
+            || line.starts_with("Test")
+            || (line.contains(" in ") && line.ends_with('s'));
+        if summary_line {
+            let tokens: Vec<&str> = line
+                .split(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '|' | '(' | ')' | '=')
+                })
+                .filter(|t| !t.is_empty())
+                .collect();
+            for pair in tokens.windows(2) {
+                let Ok(n) = pair[0].parse::<u64>() else {
+                    continue;
+                };
+                match pair[1] {
+                    "failed" | "error" | "errors" if n > 0 => failed = true,
+                    "passed" if n > 0 => passed = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if failed {
+        return false;
+    }
+    if passed {
+        return true;
+    }
+    let tsc_check = command_segments(command).iter().any(|words| {
+        let first = words.first().map(|w| program(w)).unwrap_or("");
+        first == "tsc" || (first == "npx" && words.get(1) == Some(&"tsc"))
+    });
+    if tsc_check && !output.contains("not found") && !output.contains("ERR!") {
+        return true;
+    }
+    !is_error
+}
+
 /// Whether a bash command line may change files. `false` only when every
 /// shell segment is a plain reader (`ls`, `cat`, `grep`, read-only `git`
 /// ...), a shell no-op (`cd`, `export`), or a test/build/lint run, and no
@@ -1106,5 +1206,171 @@ mod tests {
         assert_eq!(verdict, ReviewVerdict::NeedsFix);
         let (verdict, _) = merge_claims(ReviewVerdict::Skipped, Vec::new(), p1);
         assert_eq!(verdict, ReviewVerdict::Skipped);
+    }
+    #[test]
+    fn verification_passed_reads_the_runner_summary_over_the_exit_code() {
+        let cargo_ok = "running 3 tests\ntest a ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+        // The exact eval command: tests pass, the trailing grep exits 1.
+        let compound = "cargo test 2>&1 | tail -30; grep -rn \"raw(\" src | grep -v foo";
+        assert!(is_verification_command(compound));
+        assert!(verification_passed(
+            compound,
+            &format!("{cargo_ok}exit code: 1"),
+            true
+        ));
+        assert!(verification_passed("cargo test | tail -5", cargo_ok, true));
+        assert!(verification_passed(
+            "cargo test; echo rc=$?",
+            &format!("{cargo_ok}rc=0\n"),
+            false
+        ));
+        // Multi-crate: all ok.
+        let two = format!("{cargo_ok}{cargo_ok}");
+        assert!(verification_passed("cargo test --workspace", &two, true));
+    }
+
+    #[test]
+    fn verification_passed_any_recognised_failure_wins() {
+        let ok = "test result: ok. 3 passed; 0 failed; 0 ignored\n";
+        let bad = "test b ... FAILED\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored\n";
+        // Mixed pass + fail outputs, clean exit code.
+        assert!(!verification_passed(
+            "cargo test --workspace; echo done",
+            &format!("{ok}{bad}"),
+            false
+        ));
+        assert!(!verification_passed("cargo test", bad, false));
+        assert!(!verification_passed(
+            "cargo test",
+            "error[E0425]: cannot find value\nerror: could not compile `x`\n",
+            false
+        ));
+        assert!(!verification_passed(
+            "cargo test",
+            &format!("{ok}error: test failed, to rerun pass `-p x`\n"),
+            true
+        ));
+    }
+
+    #[test]
+    fn verification_passed_falls_back_to_the_exit_code() {
+        assert!(verification_passed("npm run build", "built in 2s\n", false));
+        assert!(!verification_passed("npm run build", "boom\n", true));
+        // Truncated output with no summary line: exit code decides.
+        assert!(!verification_passed(
+            "cargo test | head -3",
+            "running 3 tests\ntest a ... ok\n",
+            true
+        ));
+        assert!(verification_passed(
+            "cargo test | head -3",
+            "running 3 tests\ntest a ... ok\n",
+            false
+        ));
+        assert!(!verification_passed("make build", "", true));
+    }
+
+    #[test]
+    fn verification_passed_recognises_other_runners() {
+        // node --test
+        assert!(verification_passed(
+            "node --test | tail",
+            "# pass 4\n# fail 0\n",
+            true
+        ));
+        assert!(verification_passed(
+            "node --test",
+            "ℹ pass 4\nℹ fail 0\n",
+            true
+        ));
+        assert!(!verification_passed(
+            "node --test",
+            "ℹ pass 3\nℹ fail 1\n",
+            false
+        ));
+        assert!(!verification_passed(
+            "node --test",
+            "# pass 3\n# fail 2\n",
+            false
+        ));
+        // go
+        assert!(verification_passed(
+            "go test ./...; grep x y",
+            "ok  \texample.com/a\t0.01s\nok  \texample.com/b\t0.02s\n",
+            true
+        ));
+        assert!(!verification_passed(
+            "go test ./...",
+            "ok  \texample.com/a\t0.01s\n--- FAIL: TestB (0.00s)\nFAIL\texample.com/b\t0.02s\n",
+            false
+        ));
+        assert!(!verification_passed("go test ./...", "FAIL\n", false));
+        // pytest
+        assert!(verification_passed(
+            "pytest -q; grep x y",
+            "...\n3 passed in 0.02s\n",
+            true
+        ));
+        assert!(verification_passed(
+            "pytest",
+            "=== 12 passed in 0.5s ===\n",
+            true
+        ));
+        assert!(!verification_passed(
+            "pytest",
+            "=== 1 failed, 11 passed in 0.5s ===\n",
+            false
+        ));
+        assert!(!verification_passed(
+            "pytest",
+            "=== 2 passed, 1 error in 0.5s ===\n",
+            false
+        ));
+        assert!(!verification_passed(
+            "pytest",
+            "FAILED tests/t.py::test_x - assert\n2 passed in 1s\n",
+            false
+        ));
+        // jest / vitest
+        assert!(verification_passed(
+            "npm test 2>&1 | tail -20; ls nope",
+            "Tests:       5 passed, 5 total\n",
+            true
+        ));
+        assert!(!verification_passed(
+            "npx jest",
+            "Tests:       1 failed, 4 passed, 5 total\n",
+            false
+        ));
+        assert!(!verification_passed(
+            "npx vitest run",
+            "Test Files  1 failed | 2 passed (3)\n",
+            false
+        ));
+        assert!(verification_passed(
+            "npx vitest run",
+            "Test Files  3 passed (3)\n      Tests  9 passed (9)\n",
+            true
+        ));
+    }
+
+    #[test]
+    fn verification_passed_tsc_is_silent_on_success() {
+        assert!(verification_passed(
+            "npx tsc --noEmit; grep foo src",
+            "exit code: 1",
+            true
+        ));
+        assert!(verification_passed("tsc --noEmit", "", false));
+        assert!(!verification_passed(
+            "tsc --noEmit",
+            "src/a.ts(3,1): error TS2304: Cannot find name 'x'.\n",
+            false
+        ));
+        assert!(!verification_passed(
+            "npx tsc",
+            "sh: tsc: command not found\n",
+            true
+        ));
     }
 }
