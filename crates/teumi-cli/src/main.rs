@@ -27,6 +27,7 @@ pub mod evals;
 mod mcp_preset;
 mod mcp_trust;
 mod secret;
+mod toolbench;
 pub mod upgrade;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -265,6 +266,26 @@ enum Command {
     /// report tokens/turns/duration/cost per model (the OpenCode-style
     /// comparison; the default list is Z.ai's free tier).
     Bench {
+        /// `tools`: time the harness's own per-call work (grep, glob, read,
+        /// edit, replace, the bash wrapper, change detection, checkpoint,
+        /// preflight, startup) on a synthetic tree or `--repo`; no model is
+        /// called. Omit for the multi-model suite.
+        #[arg(value_enum)]
+        suite: Option<BenchSuite>,
+        /// `bench tools`: measure this tree instead of a synthetic one.
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
+        /// `bench tools`: files in the synthetic tree (default 50000).
+        #[arg(long)]
+        files: Option<usize>,
+        /// `bench tools`: timed runs per operation (default 15).
+        #[arg(long)]
+        runs: Option<usize>,
+        /// `bench tools`: exit 1 when a row with a target is over FIVE times
+        /// it (a CI guard with generous thresholds); defaults to a 3000-file
+        /// tree.
+        #[arg(long)]
+        check: bool,
         /// Comma-separated model list (default: the curated free tier).
         #[arg(long)]
         models: Option<String>,
@@ -320,6 +341,13 @@ enum Command {
         #[arg(long)]
         last: Option<usize>,
     },
+}
+
+/// What `teumi bench` measures besides the model suite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum BenchSuite {
+    /// The harness's own per-tool-call cost.
+    Tools,
 }
 
 #[derive(Subcommand, Clone)]
@@ -1039,10 +1067,35 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
 
     // `teumi bench` — multi-model measurement (Phase 5f).
     if let Some(Command::Bench {
+        suite: Some(BenchSuite::Tools),
+        repo,
+        files,
+        runs,
+        check,
+        json,
+        ..
+    }) = cli.command.clone()
+    {
+        let code = toolbench::run(toolbench::Options {
+            repo,
+            files: files.unwrap_or(if check {
+                toolbench::CHECK_FILES
+            } else {
+                50_000
+            }),
+            runs: runs.unwrap_or(15),
+            check,
+            json,
+        })
+        .await?;
+        std::process::exit(code);
+    }
+    if let Some(Command::Bench {
         models,
         list,
         delay_ms,
         json,
+        ..
     }) = cli.command.clone()
     {
         return run_bench(

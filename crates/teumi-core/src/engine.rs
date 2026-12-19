@@ -2488,6 +2488,24 @@ impl Engine {
         Ok(())
     }
 
+    /// Benchmark hook for `teumi bench tools`: records the checkpoint an
+    /// `edit` of `path` would, through the same code path.
+    #[doc(hidden)]
+    pub async fn bench_checkpoint(&self, session_id: SessionId, path: &str) -> Result<()> {
+        let call = ToolCall {
+            id: "bench".into(),
+            name: "edit".into(),
+            arguments: serde_json::json!({ "path": path }),
+        };
+        let ctx = ToolCtx {
+            sandbox: self.config.sandbox,
+            working_dir: self.config.working_dir.clone(),
+            engine: None,
+            session_id: Some(session_id),
+        };
+        self.record_checkpoint(session_id, &call, &ctx).await
+    }
+
     /// Observe-only `session_start` hook, run once per run before the first
     /// route. A no-op unless configured; never fails the run.
     async fn run_session_start_hook(&self, session_id: SessionId) {
