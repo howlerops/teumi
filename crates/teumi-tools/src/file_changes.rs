@@ -491,6 +491,49 @@ fn read_small(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// Runs `git -C dir args`, returning stdout when it exits 0 in time.
+///
+/// The caller blocks on the pipe (no polling sleep, which cost up to 5 ms
+/// per call); a watchdog thread kills `git` if it outlives [`GIT_TIMEOUT`].
+#[cfg(unix)]
+fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::sync::mpsc;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let pid = child.id() as i32;
+    let (done, waiting) = mpsc::channel::<()>();
+    let reaped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watchdog = {
+        let reaped = std::sync::Arc::clone(&reaped);
+        std::thread::spawn(move || {
+            if waiting.recv_timeout(GIT_TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout)
+                && !reaped.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                // SAFETY: signalling a pid we spawned that the parent has
+                // not reaped yet (`reaped` is set the moment it is), so the
+                // pid cannot belong to anything else.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        })
+    };
+    let mut out = Vec::new();
+    let read = child.stdout.take()?.read_to_end(&mut out);
+    let status = child.wait();
+    reaped.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = done.send(());
+    let _ = watchdog.join();
+    (read.is_ok() && status.ok()?.success()).then_some(out)
+}
+
+#[cfg(not(unix))]
 fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut child = Command::new("git")
         .arg("-C")
@@ -527,10 +570,13 @@ fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     }
 }
 
+/// The work tree's root: the nearest ancestor of `dir` holding `.git` (a
+/// directory, or the file a linked work tree and a submodule have). Found by
+/// walking up in process, which saves a `git rev-parse` spawn.
 fn git_root(dir: &Path) -> Option<PathBuf> {
-    let out = git(dir, &["rev-parse", "--show-toplevel"])?;
-    let root = String::from_utf8(out).ok()?;
-    Some(PathBuf::from(root.trim_end_matches(['\n', '\r'])))
+    dir.ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .map(Path::to_path_buf)
 }
 
 /// Paths (relative to the root) that `git status` lists: modified, added,
@@ -538,7 +584,13 @@ fn git_root(dir: &Path) -> Option<PathBuf> {
 fn git_dirty(root: &Path) -> Option<HashSet<String>> {
     let out = git(
         root,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ],
     )?;
     let mut paths = HashSet::new();
     let mut entries = out.split(|b| *b == 0).filter(|e| !e.is_empty());
