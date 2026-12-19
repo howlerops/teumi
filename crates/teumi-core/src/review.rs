@@ -112,6 +112,56 @@ pub fn changed_paths(diff: &str) -> Vec<String> {
     out
 }
 
+/// The per-file sections of a unified diff: `(path, section text)`, in order.
+/// A section starts at a `diff --git` line. Text before the first one (and
+/// trailing notes such as `[3 more untracked files not shown]`) belongs to no
+/// file and is dropped.
+pub fn diff_sections(diff: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    for line in diff.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some(done) = current.take() {
+                out.push(done);
+            }
+            let header = rest.trim_end();
+            let path = header
+                .rsplit_once(" b/")
+                .map_or(header, |(_, path)| path)
+                .to_string();
+            current = Some((path, line.to_string()));
+        } else if let Some((_, text)) = current.as_mut() {
+            text.push_str(line);
+        }
+    }
+    out.extend(current);
+    out
+}
+
+/// Paths whose diff section in `after` is new or differs from `before`: the
+/// files a stretch of work (a delegate call) changed. Order of `after`.
+pub fn newly_changed_paths(before: &str, after: &str) -> Vec<String> {
+    let before = diff_sections(before);
+    diff_sections(after)
+        .into_iter()
+        .filter(|(path, text)| {
+            !before
+                .iter()
+                .any(|(old_path, old_text)| old_path == path && old_text == text)
+        })
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// `diff` limited to the sections of `paths`.
+pub fn restrict_diff(diff: &str, paths: &[String]) -> String {
+    diff_sections(diff)
+        .into_iter()
+        .filter(|(path, _)| paths.contains(path))
+        .map(|(_, text)| text)
+        .collect()
+}
+
 /// The leading doc comment of a source file (`//!`, `///`, `//`, `#`, a
 /// `/** */` block or a triple-quoted docstring), at most `max` bytes. Empty
 /// when the file does not open with one.
@@ -214,6 +264,19 @@ pub fn build_independent_prompt(task: &str, diff: &str, specs: &str) -> String {
         "TASK:\n{task}\n\nDIFF:\n{diff}\n\n{specs}Review the diff against the task and the \
          specs. Use your tools to confirm anything you doubt. Reply in the required format."
     )
+}
+
+/// The user message for the scoped independent review (`independent =
+/// "delegated"`): like [`build_independent_prompt`], with the diff limited to
+/// the files delegated work changed and a line saying so.
+pub fn build_delegated_prompt(task: &str, diff: &str, specs: &str, files: &[String]) -> String {
+    let scope = format!(
+        "SCOPE: a partner (a cheaper model) changed only these files; the diff below is limited to \
+         them. Check them against their contracts (doc comments, spec files), including rules the \
+         visible tests do not cover: {}.\n\n",
+        files.join(", ")
+    );
+    format!("{scope}{}", build_independent_prompt(task, diff, specs))
 }
 
 /// Whether the independent reviewer's bash may run `command`. Allowed: test,
@@ -1788,5 +1851,52 @@ mod independent_tests {
             ReviewVerdict::NeedsFix
         );
         assert_eq!(parse_independent_review("lgtm").0, ReviewVerdict::Skipped);
+    }
+}
+
+#[cfg(test)]
+mod scoped_diff_tests {
+    use super::*;
+
+    const A: &str = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+    const B: &str =
+        "diff --git a/src/b.rs b/src/b.rs\n--- a/src/b.rs\n+++ b/src/b.rs\n@@ -1 +1 @@\n-x\n+y\n";
+
+    #[test]
+    fn sections_split_per_file_and_drop_trailing_notes() {
+        let diff = format!("{A}{B}[2 more untracked files not shown]\n");
+        let sections = diff_sections(&diff);
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].0, "src/a.rs");
+        assert_eq!(sections[1].0, "src/b.rs");
+        assert!(sections[1]
+            .1
+            .ends_with("+y\n[2 more untracked files not shown]\n"));
+        assert!(diff_sections("no diff here").is_empty());
+    }
+
+    #[test]
+    fn newly_changed_paths_see_new_and_edited_sections_only() {
+        let a_again = A.replace("+new", "+newer");
+        assert_eq!(
+            newly_changed_paths("", &format!("{A}{B}")),
+            ["src/a.rs", "src/b.rs"]
+        );
+        assert_eq!(newly_changed_paths(A, &format!("{A}{B}")), ["src/b.rs"]);
+        assert_eq!(
+            newly_changed_paths(A, &format!("{a_again}{B}")),
+            ["src/a.rs", "src/b.rs"]
+        );
+        assert!(newly_changed_paths(A, A).is_empty());
+    }
+
+    #[test]
+    fn restrict_diff_keeps_only_the_named_files() {
+        let diff = format!("{A}{B}");
+        assert_eq!(restrict_diff(&diff, &["src/b.rs".to_string()]), B);
+        assert_eq!(restrict_diff(&diff, &[]), "");
+        let prompt = build_delegated_prompt("task", B, "", &["src/b.rs".to_string()]);
+        assert!(prompt.starts_with("SCOPE:") && prompt.contains("src/b.rs"));
+        assert!(prompt.contains("TASK:\ntask") && prompt.contains("+y"));
     }
 }

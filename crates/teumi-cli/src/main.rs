@@ -1465,6 +1465,11 @@ fn build_agent_opt(
         .resume
         .flatten()
         .and_then(|id| read_rewind_marker(&sessions_dir, id));
+    let review_mode = cfg
+        .review
+        .as_ref()
+        .and_then(|r| r.independent)
+        .unwrap_or(config::IndependentReview::Off);
     let mut engine_config = EngineConfig {
         working_dir: working_dir.clone(),
         system: persona
@@ -1588,11 +1593,8 @@ fn build_agent_opt(
                 max_rounds: cfg.review_max_rounds.unwrap_or(1),
             }),
         delegation_policy: None,
-        review_independent: cfg
-            .review
-            .as_ref()
-            .and_then(|r| r.independent)
-            .unwrap_or(false),
+        review_independent: review_mode == config::IndependentReview::On,
+        review_independent_delegated: review_mode == config::IndependentReview::Delegated,
         review_max_rounds: cfg.review.as_ref().and_then(|r| r.max_rounds),
         review_diff_source: None,
         on_delta: sinks.on_delta,

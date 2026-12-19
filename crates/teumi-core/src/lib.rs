@@ -988,6 +988,13 @@ pub struct EngineConfig {
     /// reviewer model when one is set, else the lead model. It replaces the
     /// same-context self-check. Default `false`.
     pub review_independent: bool,
+    /// `[review] independent = "delegated"`: the independent review (above)
+    /// runs only when the run delegated and a delegate call changed files,
+    /// scoped to those files (diff limited to them, their contract docs, a
+    /// smaller token and turn budget). A run that did not delegate keeps the
+    /// ordinary end-of-run behaviour. Ignored when `review_independent` is
+    /// set. Default `false`.
+    pub review_independent_delegated: bool,
     /// `[pair] policy = "auto"` (pair mode only): after a turn whose tool
     /// output shows at least this many independent units (failing test files,
     /// search-hit files), send the lead ONE steer suggesting a parallel
@@ -1112,6 +1119,14 @@ pub enum BackgroundStatus {
     },
 }
 
+impl EngineConfig {
+    /// `independent = "delegated"` is the active review setting (the full
+    /// `independent = true` review takes precedence).
+    pub fn review_delegated_scoped(&self) -> bool {
+        self.review_independent_delegated && !self.review_independent
+    }
+}
+
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
@@ -1138,6 +1153,7 @@ impl Default for EngineConfig {
             escalate_on_check_failure: None,
             reviewer: None,
             review_independent: false,
+            review_independent_delegated: false,
             delegation_policy: None,
             review_max_rounds: None,
             review_diff_source: None,

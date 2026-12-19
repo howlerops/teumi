@@ -430,10 +430,41 @@ pub struct ReviewConfig {
     /// tools plus a test-only bash), on `review_model` or else the lead
     /// model. Its findings go back to the lead as one message. The
     /// same-context self-check is skipped when it runs. Default `false`.
-    pub independent: Option<bool>,
+    ///
+    /// `"delegated"` runs that review only when the run delegated and a
+    /// delegate call (pair partner or any sub-agent) changed files: scoped to
+    /// those files and their contract docs, with a smaller budget.
+    pub independent: Option<IndependentReview>,
     /// Feedback rounds a review may ask for (default 1). Overrides
     /// `review_max_rounds`.
     pub max_rounds: Option<u32>,
+}
+
+/// `[review] independent`: `true`, `false` or `"delegated"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndependentReview {
+    Off,
+    On,
+    Delegated,
+}
+
+impl<'de> Deserialize<'de> for IndependentReview {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Flag(bool),
+            Mode(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Flag(true) => Ok(Self::On),
+            Raw::Flag(false) => Ok(Self::Off),
+            Raw::Mode(mode) if mode.eq_ignore_ascii_case("delegated") => Ok(Self::Delegated),
+            Raw::Mode(other) => Err(serde::de::Error::custom(format!(
+                "`independent` must be true, false or \"delegated\", not \"{other}\""
+            ))),
+        }
+    }
 }
 
 /// `[verify]` section (Phase-2a D3).
@@ -1183,8 +1214,20 @@ mod review_config_tests {
     fn review_section_parses_and_defaults_off() {
         let cfg = parse_config("[review]\nindependent = true\nmax_rounds = 2\n").unwrap();
         let review = cfg.review.expect("review");
-        assert_eq!(review.independent, Some(true));
+        assert_eq!(review.independent, Some(IndependentReview::On));
         assert_eq!(review.max_rounds, Some(2));
+        let delegated = parse_config("[review]\nindependent = \"delegated\"\n").unwrap();
+        assert_eq!(
+            delegated.review.unwrap().independent,
+            Some(IndependentReview::Delegated)
+        );
+        let off = parse_config("[review]\nindependent = false\n").unwrap();
+        assert_eq!(
+            off.review.unwrap().independent,
+            Some(IndependentReview::Off)
+        );
+        let bad = parse_config("[review]\nindependent = \"sometimes\"\n");
+        assert!(bad.is_none(), "an unknown mode does not parse");
         assert!(parse_config("default_model = 'm'\n")
             .unwrap()
             .review
