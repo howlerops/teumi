@@ -155,20 +155,34 @@ enum FileResult {
 /// its matching lines, at most [`STOP_AFTER`] of them.
 fn search_file(path: &std::path::Path, re: &Regex, prefilter: Option<&Regex>) -> FileResult {
     use std::io::Read;
-    // metadata follows symlinks: a link to a device or a FIFO is not regular.
-    let is_small_regular =
-        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_INPUT_BYTES);
-    if !is_small_regular {
-        return FileResult::Skipped;
+    // One open and one fstat, not two stats and an open. O_NONBLOCK keeps
+    // the open of a FIFO from waiting for a writer; the fstat then refuses
+    // anything that is not a regular file (a device behind a symlink, a
+    // FIFO) before a byte is read.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
     }
-    let read = crate::common::open_regular_file(path).and_then(|file| {
-        let mut bytes = Vec::new();
-        file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes)?;
-        Ok(bytes)
-    });
-    let Ok(bytes) = read else {
+    let Ok(file) = options.open(path) else {
         return FileResult::Skipped;
     };
+    let Ok(meta) = file.metadata() else {
+        return FileResult::Skipped;
+    };
+    if !meta.is_file() || meta.len() > MAX_INPUT_BYTES {
+        return FileResult::Skipped;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
+    if file
+        .take(MAX_INPUT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return FileResult::Skipped;
+    }
     if bytes.len() as u64 > MAX_INPUT_BYTES {
         return FileResult::Skipped; // grew past the cap between stat and read
     }
