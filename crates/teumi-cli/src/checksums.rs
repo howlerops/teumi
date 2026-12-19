@@ -1,6 +1,6 @@
 //! SHA-256 verification of release archives against the release's
 //! `SHA256SUMS` manifest. The release workflow writes it with
-//! `shasum -a 256 modron-*.tar.gz`, one `<hex>  <file name>` line per archive.
+//! `shasum -a 256 teumi-*.tar.gz`, one `<hex>  <file name>` line per archive.
 //!
 //! What this detects: a corrupted or truncated download, and an archive that
 //! was replaced in the release while `SHA256SUMS` was left unchanged.
@@ -164,12 +164,12 @@ mod tests {
     #[test]
     fn parses_both_separator_forms_and_skips_blank_lines() {
         let text = format!(
-            "{HEX_A}  modron-x86_64-unknown-linux-gnu.tar.gz\n\n   \n{HEX_B} *modron-aarch64-apple-darwin.tar.gz\n"
+            "{HEX_A}  teumi-x86_64-unknown-linux-gnu.tar.gz\n\n   \n{HEX_B} *teumi-aarch64-apple-darwin.tar.gz\n"
         );
         let entries = parse_sha256sums(&text).unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].0, "modron-x86_64-unknown-linux-gnu.tar.gz");
-        assert_eq!(entries[1].0, "modron-aarch64-apple-darwin.tar.gz");
+        assert_eq!(entries[0].0, "teumi-x86_64-unknown-linux-gnu.tar.gz");
+        assert_eq!(entries[1].0, "teumi-aarch64-apple-darwin.tar.gz");
         assert_eq!(to_hex(&entries[1].1), HEX_B);
     }
 
@@ -185,10 +185,10 @@ mod tests {
             ),
             ("non-hex char", &format!("{}g  teumi.tar.gz", &HEX_A[..63])),
             ("single space", &format!("{HEX_A} teumi.tar.gz")),
-            ("tab separator", &format!("{HEX_A}\tmodron.tar.gz")),
+            ("tab separator", &format!("{HEX_A}\tteumi.tar.gz")),
             ("three spaces", &format!("{HEX_A}   teumi.tar.gz")),
             ("no name", &format!("{HEX_A}  ")),
-            ("name with slash", &format!("{HEX_A}  dir/modron.tar.gz")),
+            ("name with slash", &format!("{HEX_A}  dir/teumi.tar.gz")),
             ("CRLF ending", &format!("{HEX_A}  teumi.tar.gz\r")),
             ("bare hash", HEX_A),
         ];
@@ -213,22 +213,22 @@ mod tests {
     #[test]
     fn extra_unrelated_entries_still_find_the_archive() {
         let text = format!(
-            "{HEX_B}  modron-other.tar.gz\n{HEX_A}  modron-x86_64-unknown-linux-gnu.tar.gz\n"
+            "{HEX_B}  teumi-other.tar.gz\n{HEX_A}  teumi-x86_64-unknown-linux-gnu.tar.gz\n"
         );
-        let digest = expected_digest(&text, "modron-x86_64-unknown-linux-gnu.tar.gz").unwrap();
+        let digest = expected_digest(&text, "teumi-x86_64-unknown-linux-gnu.tar.gz").unwrap();
         assert_eq!(to_hex(&digest), HEX_A);
     }
 
     #[test]
     fn unlisted_and_duplicate_entries_are_errors() {
-        let one = format!("{HEX_A}  modron-a.tar.gz\n");
-        let err = expected_digest(&one, "modron-b.tar.gz")
+        let one = format!("{HEX_A}  teumi-a.tar.gz\n");
+        let err = expected_digest(&one, "teumi-b.tar.gz")
             .unwrap_err()
             .to_string();
         assert!(err.contains("does not list"), "{err}");
 
-        let dup = format!("{HEX_A}  modron-a.tar.gz\n{HEX_B}  modron-a.tar.gz\n");
-        let err = expected_digest(&dup, "modron-a.tar.gz")
+        let dup = format!("{HEX_A}  teumi-a.tar.gz\n{HEX_B}  teumi-a.tar.gz\n");
+        let err = expected_digest(&dup, "teumi-a.tar.gz")
             .unwrap_err()
             .to_string();
         assert!(err.contains("more than once"), "{err}");
@@ -236,8 +236,8 @@ mod tests {
 
     #[test]
     fn name_match_is_exact() {
-        let text = format!("{HEX_A}  modron-x86_64-unknown-linux-gnu.tar.gz.sig\n");
-        assert!(expected_digest(&text, "modron-x86_64-unknown-linux-gnu.tar.gz").is_err());
+        let text = format!("{HEX_A}  teumi-x86_64-unknown-linux-gnu.tar.gz.sig\n");
+        assert!(expected_digest(&text, "teumi-x86_64-unknown-linux-gnu.tar.gz").is_err());
     }
 
     #[test]
@@ -255,18 +255,18 @@ mod tests {
     #[test]
     fn verify_archive_accepts_a_match_and_reports_both_digests_on_mismatch() {
         let dir = tempfile::tempdir().unwrap();
-        let archive = dir.path().join("modron-test.tar.gz");
+        let archive = dir.path().join("teumi-test.tar.gz");
         std::fs::write(&archive, b"archive bytes").unwrap();
         let actual = to_hex(&sha256_file(&archive).unwrap());
-        let good = format!("{actual}  modron-test.tar.gz\n");
-        verify_archive(&archive, "modron-test.tar.gz", &good).unwrap();
+        let good = format!("{actual}  teumi-test.tar.gz\n");
+        verify_archive(&archive, "teumi-test.tar.gz", &good).unwrap();
 
-        let bad = format!("{HEX_A}  modron-test.tar.gz\n");
-        let err = verify_archive(&archive, "modron-test.tar.gz", &bad)
+        let bad = format!("{HEX_A}  teumi-test.tar.gz\n");
+        let err = verify_archive(&archive, "teumi-test.tar.gz", &bad)
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("checksum mismatch for modron-test.tar.gz"),
+            err.contains("checksum mismatch for teumi-test.tar.gz"),
             "{err}"
         );
         assert!(err.contains(HEX_A), "{err}");
