@@ -1,5 +1,5 @@
 //! gen_ui — generative UI: structured widgets the model emits inside a
-//! fenced ```modron-ui block, rendered natively by every client.
+//! fenced ```teumi-ui block, rendered natively by every client.
 //!
 //! The contract is deliberately boring: JSON in a code fence. No protocol
 //! or engine change (the block rides in the assistant text), so the same
@@ -12,8 +12,11 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The fence tag that marks a generative-UI block: ```modron-ui
-pub const FENCE_TAG: &str = "modron-ui";
+/// The fence tag that marks a generative-UI block: ```teumi-ui
+pub const FENCE_TAG: &str = "teumi-ui";
+/// The tag before the rename: still parsed, so old transcripts and a model
+/// that follows an old prompt keep rendering natively.
+pub const LEGACY_FENCE_TAG: &str = "modron-ui";
 
 /// One widget: a form the user fills (GUI submits the values as the next
 /// message), a data table, or a chart.
@@ -87,14 +90,19 @@ pub enum GenSegment {
 }
 
 /// Split an assistant answer into text segments and parsed widgets.
-/// Malformed `modron-ui` blocks stay as plain text (the model sees its own
+/// Malformed `teumi-ui` blocks stay as plain text (the model sees its own
 /// output next turn and can fix the JSON).
 pub fn split_generative_ui(text: &str) -> Vec<GenSegment> {
-    let fence = format!("```{FENCE_TAG}");
+    let fences = [format!("```{FENCE_TAG}"), format!("```{LEGACY_FENCE_TAG}")];
     let mut segments = Vec::new();
     let mut rest = text;
     loop {
-        let Some(start) = find_line(rest, &fence) else {
+        // The earliest fence of either tag.
+        let next = fences
+            .iter()
+            .filter_map(|f| find_line(rest, f).map(|at| (at, f)))
+            .min_by_key(|(at, _)| *at);
+        let Some((start, fence)) = next else {
             let tail = rest.trim_start_matches('\n');
             if !tail.is_empty() {
                 segments.push(GenSegment::Text(tail.to_string()));
@@ -307,7 +315,7 @@ mod tests {
 
     #[test]
     fn splits_text_and_blocks() {
-        let text = "before\n```modron-ui\n{\"type\":\"table\",\"columns\":[\"a\"],\"rows\":[[\"1\"]]}\n```\nafter";
+        let text = "before\n```teumi-ui\n{\"type\":\"table\",\"columns\":[\"a\"],\"rows\":[[\"1\"]]}\n```\nafter";
         let segments = split_generative_ui(text);
         assert_eq!(segments.len(), 3);
         assert!(matches!(&segments[0], GenSegment::Text(t) if t == "before"));
@@ -316,8 +324,25 @@ mod tests {
     }
 
     #[test]
+    fn the_old_modron_ui_fence_still_renders() {
+        let block = "{\"type\":\"table\",\"columns\":[\"a\"],\"rows\":[[\"1\"]]}";
+        let old = format!("x\n```modron-ui\n{block}\n```\ny");
+        let segments = split_generative_ui(&old);
+        assert_eq!(segments.len(), 3, "{segments:?}");
+        assert!(matches!(&segments[1], GenSegment::Ui(GenUi::Table { .. })));
+        // Both tags in one answer come out in order.
+        let mixed = format!("```modron-ui\n{block}\n```\n```teumi-ui\n{block}\n```");
+        let segments = split_generative_ui(&mixed);
+        let uis = segments
+            .iter()
+            .filter(|s| matches!(s, GenSegment::Ui(_)))
+            .count();
+        assert_eq!(uis, 2, "{segments:?}");
+    }
+
+    #[test]
     fn malformed_blocks_stay_visible_as_text() {
-        let text = "```modron-ui\n{not json}\n```";
+        let text = "```teumi-ui\n{not json}\n```";
         let segments = split_generative_ui(text);
         assert_eq!(segments.len(), 1);
         assert!(matches!(&segments[0], GenSegment::Text(t) if t.contains("{not json}")));
@@ -325,7 +350,7 @@ mod tests {
 
     #[test]
     fn unterminated_block_keeps_as_text() {
-        let segments = split_generative_ui("```modron-ui\n{\"type\":");
+        let segments = split_generative_ui("```teumi-ui\n{\"type\":");
         assert_eq!(segments.len(), 1);
         assert!(matches!(&segments[0], GenSegment::Text(_)));
     }

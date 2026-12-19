@@ -86,7 +86,7 @@ pub fn default_registry() -> ToolRegistry {
 }
 
 /// [`default_registry`] plus the `remember` tool wired to persist under
-/// `memory_root` (e.g. `~/.modron/memory`). The plain [`default_registry`]
+/// `memory_root` (e.g. `~/.teumi/memory`). The plain [`default_registry`]
 /// stays memory-free so memory-less runs and tests are unaffected.
 pub fn default_registry_with_memory(memory_root: &Path) -> ToolRegistry {
     let mut registry = default_registry();
@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn prefer_edit_lines_swaps_edit_for_edit_lines() {
-        let mut registry = default_registry_with_memory(Path::new("/tmp/modron-test-memory"));
+        let mut registry = default_registry_with_memory(Path::new("/tmp/teumi-test-memory"));
         tier_default_tools(&mut registry);
         let swapped = prefer_edit_lines(&registry);
         let names: Vec<String> = swapped.specs().into_iter().map(|s| s.name).collect();
@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn tiering_keeps_only_essential_tools_in_the_prompt() {
-        let mut registry = default_registry_with_memory(Path::new("/tmp/modron-test-memory"));
+        let mut registry = default_registry_with_memory(Path::new("/tmp/teumi-test-memory"));
         tier_default_tools(&mut registry);
         let prompt = registry.specs_prompt();
         let names: Vec<&str> = prompt.iter().map(|s| s.name.as_str()).collect();
@@ -260,8 +260,7 @@ mod tests {
 
     #[test]
     fn default_registry_with_memory_adds_remember() {
-        let registry =
-            default_registry_with_memory(std::path::Path::new("/tmp/modron-test-memory"));
+        let registry = default_registry_with_memory(std::path::Path::new("/tmp/teumi-test-memory"));
         let names: Vec<String> = registry.specs().into_iter().map(|s| s.name).collect();
         assert_eq!(
             names,

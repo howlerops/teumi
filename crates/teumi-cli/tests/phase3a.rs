@@ -3,14 +3,14 @@
 
 use std::process::Command;
 
-fn modron_bin() -> &'static str {
+fn teumi_bin() -> &'static str {
     env!("CARGO_BIN_EXE_teumi")
 }
 
 /// R4: `teumi router eval` runs offline and reports accuracy + savings.
 #[test]
 fn router_eval_reports_accuracy_and_savings() {
-    let out = Command::new(modron_bin())
+    let out = Command::new(teumi_bin())
         .args(["router", "eval"])
         .output()
         .unwrap();
@@ -29,20 +29,17 @@ fn router_eval_reports_accuracy_and_savings() {
     );
 }
 
-/// R1 (binary surface, via MODRON_CONFIG injection): an unknown router mode
+/// R1 (binary surface, via TEUMI_CONFIG injection): an unknown router mode
 /// fails actionably before any provider is contacted.
 #[test]
 fn unknown_router_mode_is_actionable() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("config.toml");
     std::fs::write(&cfg, "[router]\nmode = \"psychic\"\n").unwrap();
-    let out = Command::new(modron_bin())
+    let out = Command::new(teumi_bin())
         .args(["--provider", "mock", "x"])
-        .env("MODRON_CONFIG", cfg.to_str().unwrap())
-        .env(
-            "MODRON_SESSIONS_DIR",
-            dir.path().join("s").to_str().unwrap(),
-        )
+        .env("TEUMI_CONFIG", cfg.to_str().unwrap())
+        .env("TEUMI_SESSIONS_DIR", dir.path().join("s").to_str().unwrap())
         .output()
         .unwrap();
     assert!(!out.status.success(), "psychic mode must not run");
@@ -64,9 +61,9 @@ fn router_config_models_apply() {
         "[router]\nmode = \"heuristic\"\nstrong_model = \"claude-haiku-4-5\"\n",
     )
     .unwrap();
-    let out = Command::new(modron_bin())
+    let out = Command::new(teumi_bin())
         .args(["router", "eval"])
-        .env("MODRON_CONFIG", cfg.to_str().unwrap())
+        .env("TEUMI_CONFIG", cfg.to_str().unwrap())
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -86,11 +83,11 @@ fn config_flag_overlay_is_applied_and_missing_file_is_an_error() {
     let overlay = dir.path().join("overlay.toml");
     std::fs::write(&overlay, "[router]\nmode = \"psychic\"\n").unwrap();
     let run = |args: &[&str]| {
-        Command::new(modron_bin())
+        Command::new(teumi_bin())
             .args(args)
             .env("HOME", &home)
-            .env_remove("MODRON_CONFIG")
-            .env("MODRON_SESSIONS_DIR", dir.path().join("s"))
+            .env_remove("TEUMI_CONFIG")
+            .env("TEUMI_SESSIONS_DIR", dir.path().join("s"))
             .output()
             .unwrap()
     };

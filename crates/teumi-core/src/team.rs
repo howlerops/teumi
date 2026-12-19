@@ -2,7 +2,7 @@
 //! splits the task into up to N independent work items with file scopes. Each
 //! item runs as a `delegate` child ([`crate::subagent::delegate_owned`], the
 //! same path as every other subagent) in its own git worktree under
-//! `.modron/worktrees/`, in parallel. The team works on its own branch
+//! `.teumi/worktrees/`, in parallel. The team works on its own branch
 //! `team/<id>` (created from HEAD) in an integration worktree; the finished
 //! item worktrees are committed and merged into it in item order, with
 //! `--no-ff` merge commits. A merge that does not apply becomes a fix item.
@@ -517,7 +517,7 @@ impl Engine {
         worktree::write_marker(&main, &id).map_err(|reason| {
             Error::Config(
                 format!("team mode could not write its marker: {reason}"),
-                "check that .modron/worktrees is writable".into(),
+                "check that .teumi/worktrees is writable".into(),
             )
         })?;
         let mut guard = worktree::TeamGuard::new(&main, &id);
@@ -1688,7 +1688,7 @@ mod tests {
 
     /// No team worktree directory, marker or `team/` branch is left in `dir`.
     fn assert_no_team_state(dir: &Path) {
-        let root = dir.join(".modron").join("worktrees");
+        let root = dir.join(".teumi").join("worktrees");
         let leftovers: Vec<String> = std::fs::read_dir(&root)
             .map(|rd| {
                 rd.flatten()
@@ -1760,7 +1760,7 @@ mod tests {
         // The integration worktree is gone; the branch is what remains.
         assert!(!dir
             .path()
-            .join(".modron/worktrees")
+            .join(".teumi/worktrees")
             .join(format!("team-{id}"))
             .exists());
     }

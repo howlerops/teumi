@@ -365,7 +365,7 @@ mod tests {
 
     #[test]
     fn spec_description_is_under_60_words() {
-        let words = RememberTool::new("/tmp/modron-test-memory")
+        let words = RememberTool::new("/tmp/teumi-test-memory")
             .spec()
             .description;
         let count = words.split_whitespace().count();

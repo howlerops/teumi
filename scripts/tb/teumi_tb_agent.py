@@ -11,7 +11,7 @@ Run (pilot):
 
     source ~/.zshrc   # ZAI_API_KEY (coding-plan key)
     export ZAI_BASE_URL=https://api.z.ai/api/coding/paas/v4
-    export MODRON_TB_BINARY=$PWD/target-linux-musl/x86_64-unknown-linux-musl/release/teumi
+    export TEUMI_TB_BINARY=$PWD/target-linux-musl/x86_64-unknown-linux-musl/release/teumi
     PYTHONPATH=scripts/tb tb run \\
         --dataset-path /path/to/terminal-bench \\
         --task-id hello-world \\
@@ -66,7 +66,7 @@ class TeumiTbAgent(BaseAgent):
 
     @property
     def version(self) -> str | None:
-        return os.environ.get("MODRON_TB_VERSION")
+        return os.environ.get("TEUMI_TB_VERSION")
 
     def perform_task(
         self,
@@ -75,7 +75,7 @@ class TeumiTbAgent(BaseAgent):
         logging_dir: Path | None = None,
     ) -> AgentResult:
         binary = Path(
-            os.environ.get("MODRON_TB_BINARY", DEFAULT_BINARY)
+            os.environ.get("TEUMI_TB_BINARY", DEFAULT_BINARY)
         ).resolve()
         if not binary.is_file():
             raise FileNotFoundError(
@@ -140,7 +140,7 @@ class TeumiTbAgent(BaseAgent):
             # the home dir (aws creds, jupyter config, .ssh) and every TB
             # trial is already a fresh container — isolation is free.
             # Sessions still go to an explicit dir.
-            f"export MODRON_SESSIONS_DIR={home}/sessions "
+            f"export TEUMI_SESSIONS_DIR={home}/sessions "
             f"ZAI_API_KEY='{api_key}' ZAI_BASE_URL='{base_url}'; "
             f"mkdir -p {home}/sessions; rm -f /tmp/modron-exit; "
             f"{BINARY_IN_CONTAINER} --provider {self._provider} "
@@ -210,7 +210,7 @@ class TeumiTbAgent(BaseAgent):
             (out.output or b"").decode("utf-8", "replace")
         )
         exit_code = (result.output or b"").strip().decode()
-        escalate = os.environ.get("MODRON_ESCALATE_MODEL", "")
+        escalate = os.environ.get("TEUMI_ESCALATE_MODEL", "")
         if exit_code not in ("0", "") and escalate:
             # Second-model ladder: the first pass failed; retry once with
             # the escalation provider/model (transcript and servers from

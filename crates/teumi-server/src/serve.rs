@@ -26,9 +26,9 @@ pub struct ServeOptions {
     /// WebSocket bind address, or `Some("disabled")` to run with the Unix
     /// socket only. `None` = the default `127.0.0.1:7699`.
     pub listen: Option<String>,
-    /// Unix-socket path; `None` = `~/.modron/serve.sock`.
+    /// Unix-socket path; `None` = `~/.teumi/serve.sock`.
     pub socket: Option<PathBuf>,
-    /// Device-token directory; `None` = `~/.modron/clients`.
+    /// Device-token directory; `None` = `~/.teumi/clients`.
     pub clients_dir: Option<PathBuf>,
     /// Remote-control bridge base (scheme + host) used by /publish; the
     /// `/remote-control` command takes its own URL.
@@ -203,7 +203,7 @@ pub async fn bind_server(engine: Engine, options: &ServeOptions) -> anyhow::Resu
     // Checks that need no listener run first, so a bad flag fails before
     // anything is bound.
     if options.share_url_file.is_some() && options.remote_control.is_none() {
-        anyhow::bail!("--share-url-file needs --remote-control (or MODRON_REMOTE_CONTROL)");
+        anyhow::bail!("--share-url-file needs --remote-control (or TEUMI_REMOTE_CONTROL)");
     }
     if let Some(bridge) = &options.remote_control {
         crate::rc::check_tunnel_bridge(bridge)?;
@@ -232,11 +232,11 @@ pub async fn bind_server(engine: Engine, options: &ServeOptions) -> anyhow::Resu
     }
 
     // Task records persist under the server's data dir (the parent of the
-    // device-token directory, `~/.modron` by default) so a restart keeps
+    // device-token directory, `~/.teumi` by default) so a restart keeps
     // each task's worktree. Records whose worktree is gone are dropped.
     let data_dir = match clients_dir.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-        _ => pairing::default_modron_dir()?,
+        _ => pairing::default_data_dir()?,
     };
     let task_registry = crate::tasks::TaskRegistry::load(data_dir.join(crate::tasks::TASKS_FILE));
 
@@ -289,7 +289,7 @@ pub async fn bind_server(engine: Engine, options: &ServeOptions) -> anyhow::Resu
     // Unix-socket listener (always on: same frames over NDJSON lines).
     let unix_path = match &options.socket {
         Some(path) => Some(path.clone()),
-        None => Some(pairing::default_modron_dir()?.join("serve.sock")),
+        None => Some(pairing::default_data_dir()?.join("serve.sock")),
     };
     if let Some(path) = &unix_path {
         let listener = unix::bind_private_socket(path)?;
@@ -335,9 +335,9 @@ pub async fn bind_server(engine: Engine, options: &ServeOptions) -> anyhow::Resu
 
 /// `teumi serve`: bind, print, run until ctrl+c, clean up.
 pub async fn run_serve(engine: Engine, options: &ServeOptions) -> anyhow::Result<()> {
-    let modron_dir = pairing::default_modron_dir()?;
-    pairing::create_private_dir(&modron_dir)?;
-    let pid_path = modron_dir.join("serve.pid");
+    let data_dir = pairing::default_data_dir()?;
+    pairing::create_private_dir(&data_dir)?;
+    let pid_path = data_dir.join("serve.pid");
     std::fs::write(&pid_path, std::process::id().to_string())?;
 
     let server = match bind_server(engine, options).await {

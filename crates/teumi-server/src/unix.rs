@@ -1,4 +1,4 @@
-//! The local Unix-socket listener (Phase 2): `~/.modron/serve.sock`,
+//! The local Unix-socket listener (Phase 2): `~/.teumi/serve.sock`,
 //! newline-delimited JSON [`Frame`]s — the same wire vocabulary as the
 //! WebSocket transport, framed like the existing daemon (daemon.rs).
 //! Unix-socket peers are always trusted: the file's permissions are the
@@ -224,7 +224,7 @@ mod tests {
     async fn bound_socket_and_its_directory_are_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("modron-home");
+        let dir = root.path().join("teumi-home");
         let path = dir.join("serve.sock");
         let _listener = bind_private_socket(&path).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;

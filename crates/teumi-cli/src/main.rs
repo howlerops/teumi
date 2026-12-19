@@ -18,7 +18,7 @@ pub mod daemon;
 mod handoff;
 mod handoff_furrow;
 pub mod onboarding;
-use daemon as modron_daemon;
+use daemon as teumi_daemon;
 pub mod auth;
 mod checksums;
 pub mod config;
@@ -206,9 +206,9 @@ enum Command {
         /// Open remote control at start, with no client: a tunnel to this
         /// bridge (wss://host) for the most recent session in the working
         /// directory (a new one when there is none). Also set by env
-        /// MODRON_REMOTE_CONTROL; this flag wins. Needs a git repository in
-        /// the working directory (its .modron marker is created) or an
-        /// existing .modron directory.
+        /// TEUMI_REMOTE_CONTROL; this flag wins. Needs a git repository in
+        /// the working directory (its .teumi marker is created) or an
+        /// existing .teumi directory.
         #[arg(long = "remote-control", value_name = "BRIDGE_URL")]
         remote_control: Option<String>,
         /// With --remote-control: write the share URL to this file (0600) at
@@ -218,7 +218,7 @@ enum Command {
         /// On graceful shutdown (ctrl+c or SIGTERM), stop the session that
         /// remote control serves and hand it to the `[handoff]` carrier, so
         /// the next host can import it. Needs --remote-control. Also set by
-        /// env MODRON_HANDOFF_ON_EXIT=1. Failures are printed; the shutdown
+        /// env TEUMI_HANDOFF_ON_EXIT=1. Failures are printed; the shutdown
         /// goes on after 30 s.
         #[arg(long = "handoff-on-exit")]
         handoff_on_exit: bool,
@@ -229,14 +229,14 @@ enum Command {
         allow_origin: Vec<String>,
         /// Fetch the owner's provider keys from the bridge vault at start and
         /// after each tunnel reconnect (needs --remote-control and
-        /// MODRON_HOST_TOKEN). The keys stay in memory only; a key set in the
+        /// TEUMI_HOST_TOKEN). The keys stay in memory only; a key set in the
         /// environment or env file wins. Also set by env
-        /// MODRON_PORTAL_CREDENTIALS=1 (the cloud container sets it).
+        /// TEUMI_PORTAL_CREDENTIALS=1 (the cloud container sets it).
         #[arg(long = "portal-credentials")]
         portal_credentials: bool,
         /// The cloud run this serve belongs to (PLAN 10.10). Its portal
         /// session carries the id, so the owner's run list links the run to
-        /// the session. Also set by env MODRON_RUN_ID; [a-z0-9-], 1 to 64.
+        /// the session. Also set by env TEUMI_RUN_ID; [a-z0-9-], 1 to 64.
         #[arg(long = "run-id", value_name = "ID")]
         run_id: Option<String>,
     },
@@ -337,7 +337,7 @@ enum HandoffAction {
         #[arg(long)]
         no_push: bool,
     },
-    /// Import a handoff: a `modron/handoff/<id>` ref or a session id. Fetches
+    /// Import a handoff: a `teumi/handoff/<id>` (or old `modron/handoff/<id>`) ref or a session id. Fetches
     /// from `--remote` when that remote exists, checks the tree out into the
     /// working directory (the branch is not switched), and restores the log.
     Import {
@@ -477,7 +477,7 @@ enum MemoryAction {
     name = "teumi",
     version,
     about = "Teumi — a token-efficient Rust AI coding agent (approvals, sandbox, memory, compaction, TUI)",
-    after_help = "Config file: ~/.config/modron/config.toml — Sessions: ~/.modron/sessions/ — Memory: ~/.modron/memory/"
+    after_help = "Config file: ~/.config/teumi/config.toml — Sessions: ~/.teumi/sessions/ — Memory: ~/.teumi/memory/"
 )]
 struct Cli {
     /// `teumi --upgrade` / `--update` — alias for the `upgrade` subcommand.
@@ -490,7 +490,7 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
     /// Per-run config overlay: a TOML file merged over
-    /// ~/.config/modron/config.toml (overlay keys win).
+    /// ~/.config/teumi/config.toml (overlay keys win).
     #[arg(long = "config", value_name = "PATH", global = true)]
     config_overlay: Option<PathBuf>,
     /// Provider to use (default: config `default_provider`, else "anthropic").
@@ -524,7 +524,7 @@ struct Cli {
     /// Overrides config `effort`; unset = the provider default.
     #[arg(long, global = true)]
     effort: Option<String>,
-    /// Session store directory (default: ~/.modron/sessions). The workspace
+    /// Session store directory (default: ~/.teumi/sessions). The workspace
     /// memory root is derived as <this dir's parent>/memory.
     #[arg(long, global = true)]
     sessions_dir: Option<PathBuf>,
@@ -590,6 +590,32 @@ struct Cli {
     attach: Vec<PathBuf>,
 }
 
+/// Moves `~/.modron`, `~/.config/modron` and the state directory to their
+/// `teumi` names before anything else touches them (a symlink is left at each
+/// old path for an old binary). A failure is reported once and is not fatal:
+/// the path helpers fall back to reading the old directory.
+fn migrate_user_dirs_at_startup() {
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    let xdg = |name: &str| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let state = xdg("XDG_STATE_HOME");
+    let config = xdg("XDG_CONFIG_HOME");
+    for report in teumi_core::brand::migrate_user_dirs(&home, state.as_deref(), config.as_deref()) {
+        if let teumi_core::brand::Migration::Failed(err) = report.outcome {
+            eprintln!(
+                "teumi: could not move {} to {} ({err}); using the old directory",
+                report.old.display(),
+                report.new.display()
+            );
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     // `teumi app ...` is intercepted before clap: every later argument,
@@ -598,6 +624,7 @@ async fn main() {
     if let Some(rest) = app::passthrough_args(&argv) {
         std::process::exit(app::launch(rest));
     }
+    migrate_user_dirs_at_startup();
     let mut cli = Cli::parse();
     // The default `--working-dir .` reached clients verbatim, so the welcome
     // and status line read `in .`. Make it absolute once, lexically (no
@@ -657,7 +684,7 @@ fn tui_session(cli: &Cli) -> bool {
 /// corrupts the frame — raw mode means LF without CR and no wrap control,
 /// so interleaved "engine turn start" lines staircase over the UI and
 /// desync ratatui's scroll tracking (the ghost-box/duplicated-lines bug).
-/// TUI logs land in ~/.modron/logs/modron.log.
+/// TUI logs land in ~/.teumi/logs/teumi.log.
 fn init_tracing(verbose: bool, tui: bool) {
     use std::io::IsTerminal as _;
     let default_filter = if verbose { "debug" } else { "info" };
@@ -859,21 +886,21 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         run_id,
     }) = &cli.command
     {
-        // The flag wins over MODRON_REMOTE_CONTROL (see rc::resolve_remote_control).
-        let env_bridge = std::env::var(teumi_server::rc::REMOTE_CONTROL_ENV).ok();
+        // The flag wins over TEUMI_REMOTE_CONTROL (see rc::resolve_remote_control).
+        let env_bridge = teumi_core::brand::env_var(teumi_server::rc::REMOTE_CONTROL_ENV);
         let remote = teumi_server::rc::resolve_remote_control(
             remote_control.as_deref(),
             env_bridge.as_deref(),
         );
         // The env form is read here: the workspace's clap has no `env` feature.
         let env_on = matches!(
-            std::env::var("MODRON_HANDOFF_ON_EXIT").ok().as_deref(),
+            teumi_core::brand::env_var("TEUMI_HANDOFF_ON_EXIT").as_deref(),
             Some("1" | "true")
         );
         let on_exit = if *handoff_on_exit || env_on {
             anyhow::ensure!(
                 remote.is_some(),
-                "--handoff-on-exit needs --remote-control (or MODRON_REMOTE_CONTROL): \
+                "--handoff-on-exit needs --remote-control (or TEUMI_REMOTE_CONTROL): \
                  it hands off the session that remote control serves"
             );
             let carrier = handoff::Carrier::from_config(
@@ -907,10 +934,9 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         // before any provider is built, so a provider with no local key still
         // starts. The tunnel refetches them on each reconnect (rc::dial_once).
         let portal = *portal_credentials
-            || teumi_server::rc::portal_credentials_on(&|name| std::env::var(name).ok());
-        let host_token = std::env::var(teumi_server::rc::HOST_TOKEN_ENV)
-            .ok()
-            .filter(|t| !t.is_empty());
+            || teumi_server::rc::portal_credentials_on(&|name| teumi_core::brand::env_var(name));
+        let host_token =
+            teumi_core::brand::env_var(teumi_server::rc::HOST_TOKEN_ENV).filter(|t| !t.is_empty());
         teumi_server::rc::check_portal_credentials(
             portal,
             remote.as_deref(),
@@ -955,9 +981,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 share_url_file: share_url_file.clone(),
                 handoff_on_exit: on_exit,
                 run_id: run_id.clone().or_else(|| {
-                    std::env::var("MODRON_RUN_ID")
-                        .ok()
-                        .filter(|v| !v.is_empty())
+                    teumi_core::brand::env_var("TEUMI_RUN_ID").filter(|v| !v.is_empty())
                 }),
                 ..teumi_server::ServeOptions::default()
             },
@@ -1144,8 +1168,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         if !attachments.is_empty() {
             anyhow::bail!("--attach is not supported with --goal yet — run the attachment task without --goal");
         }
-        let max_iters = std::env::var("MODRON_GOAL_MAX_ITERATIONS")
-            .ok()
+        let max_iters = teumi_core::brand::env_var("TEUMI_GOAL_MAX_ITERATIONS")
             .and_then(|v| v.parse().ok())
             .unwrap_or(teumi_core::goal::DEFAULT_MAX_ITERATIONS);
         let outcome = teumi_core::goal::run_goal_loop(
@@ -1208,7 +1231,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `~/.modron/sessions`, with an honest in-cwd fallback when the platform
+/// `~/.teumi/sessions`, with an honest in-cwd fallback when the platform
 /// has no home directory.
 /// Assembled agent pieces shared by the one-shot run, chat, and the TUI.
 struct Agent {
@@ -1334,7 +1357,7 @@ fn build_agent_opt(
     if let Some(threshold) = cli.compact_threshold {
         validate_compact_threshold(threshold, "--compact-threshold")?;
     }
-    // `[tools] compress_output` (MODRON_COMPRESS_OUTPUT wins): bash output
+    // `[tools] compress_output` (TEUMI_COMPRESS_OUTPUT wins): bash output
     // trimming is process-wide, set once here before any tool runs.
     teumi_tools::compress::configure(compress_setting(cfg));
     // `[cache] ttl`: prompt-cache lifetime, process-wide, body-only.
@@ -1375,7 +1398,7 @@ fn build_agent_opt(
     }
 
     // Workspace user memory (Phase 1a §4.9): <sessions-parent>/memory, i.e.
-    // ~/.modron/memory by default. Same root feeds the `remember` tool and
+    // ~/.teumi/memory by default. Same root feeds the `remember` tool and
     // the engine's system-prompt section.
     let memory_root = memory_root_for(&sessions_dir);
 
@@ -1960,7 +1983,7 @@ fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
             let args = short(&call.arguments.to_string(), 90);
             let _ = write!(
                 tty,
-                "\r\nmodron: allow {who}{} {}? [y/N/a] ",
+                "\r\nteumi: allow {who}{} {}? [y/N/a] ",
                 call.name, args
             );
             let _ = tty.flush();
@@ -2025,7 +2048,8 @@ pub(crate) fn build_provider_shim(pid: &str) -> anyhow::Result<Arc<dyn ModelProv
     // With --portal-credentials the key is resolved per turn: the process
     // environment, then the vault overlay (see teumi_providers::overlay).
     if pid != "mock" && teumi_core::credential_overlay::enabled() {
-        let env: teumi_providers::overlay::EnvFn = Arc::new(|name: &str| std::env::var(name).ok());
+        let env: teumi_providers::overlay::EnvFn =
+            Arc::new(|name: &str| teumi_core::brand::env_var(name));
         if let Some(provider) = teumi_providers::overlay::OverlayProvider::new(
             pid,
             teumi_core::credential_overlay::shared(),
@@ -2228,10 +2252,10 @@ fn run_doctor(cfg: &config::Config, working_dir: &Path) -> anyhow::Result<()> {
     // Sessions + memory dirs.
     println!("\nstorage:");
     if let Some(home) = dirs::home_dir() {
-        let sessions = home.join(".modron").join("sessions");
+        let sessions = teumi_core::brand::data_dir(&home).join("sessions");
         let count = std::fs::read_dir(&sessions).map(|d| d.count()).unwrap_or(0);
         println!("  sessions: {} in {}", count, sessions.display());
-        let memory = home.join(".modron").join("memory");
+        let memory = teumi_core::brand::data_dir(&home).join("memory");
         let mem_count = std::fs::read_dir(&memory).map(|d| d.count()).unwrap_or(0);
         println!("  memory workspaces: {mem_count}");
     }
@@ -2312,14 +2336,14 @@ fn run_pair(name: Option<String>, action: Option<PairAction>) -> anyhow::Result<
 async fn run_daemon(action: DaemonAction, cli: &Cli, cfg: &config::Config) -> anyhow::Result<()> {
     match action {
         DaemonAction::Status => {
-            if modron_daemon::is_running() {
-                let pid = std::fs::read_to_string(modron_daemon::pid_file()?)
+            if teumi_daemon::is_running() {
+                let pid = std::fs::read_to_string(teumi_daemon::pid_file()?)
                     .unwrap_or_default()
                     .trim()
                     .to_string();
                 println!(
                     "daemon running (pid {pid}) — socket at {}",
-                    modron_daemon::socket_path()?.display()
+                    teumi_daemon::socket_path()?.display()
                 );
             } else {
                 println!("daemon not running — start with `teumi daemon start`");
@@ -2327,20 +2351,20 @@ async fn run_daemon(action: DaemonAction, cli: &Cli, cfg: &config::Config) -> an
             Ok(())
         }
         DaemonAction::Stop => {
-            if !modron_daemon::is_running() {
+            if !teumi_daemon::is_running() {
                 println!("daemon not running");
                 return Ok(());
             }
             // Connect and send stop.
             use tokio::io::AsyncWriteExt;
-            if let Some(mut stream) = modron_daemon::connect().await? {
+            if let Some(mut stream) = teumi_daemon::connect().await? {
                 let msg = "{\"id\":1,\"method\":\"stop\",\"params\":{}}\n";
                 stream.write_all(msg.as_bytes()).await?;
             }
             // Bounded verification poll: report what actually happened, not
             // an unconditional success.
             for _ in 0..20 {
-                if !modron_daemon::is_running() {
+                if !teumi_daemon::is_running() {
                     println!("daemon stopped");
                     return Ok(());
                 }
@@ -2349,7 +2373,7 @@ async fn run_daemon(action: DaemonAction, cli: &Cli, cfg: &config::Config) -> an
             anyhow::bail!("daemon did not stop within 2s — check `daemon status`");
         }
         DaemonAction::Start => {
-            if modron_daemon::is_running() {
+            if teumi_daemon::is_running() {
                 println!("daemon already running — `teumi daemon status` for details");
                 return Ok(());
             }
@@ -2362,7 +2386,7 @@ async fn run_daemon(action: DaemonAction, cli: &Cli, cfg: &config::Config) -> an
                 AgentSinks::for_mode(RunMode::HEADLESS),
                 &mcp,
             )?;
-            let daemon = modron_daemon::Daemon::new(agent.engine);
+            let daemon = teumi_daemon::Daemon::new(agent.engine);
             println!("starting daemon (ctrl+c to stop)…");
             daemon.run().await?;
             Ok(())
@@ -3149,7 +3173,7 @@ struct BenchComparisonRow {
 
 /// `teumi bench` (Phase 5f): run the suite across a model list, print the
 /// per-model comparison, and persist every task record to
-/// `~/.modron/bench/<timestamp>.jsonl` — the accumulating baseline file
+/// `~/.teumi/bench/<timestamp>.jsonl` — the accumulating baseline file
 /// PLAN's cost tracking reads from. `--json <path>` additionally writes the
 /// per-model comparison rows as a JSON array.
 async fn run_bench(
@@ -3426,7 +3450,7 @@ async fn run_bench(
 
     // Persist the baseline (PLAN: measured, never claimed).
     if let Some(home) = dirs::home_dir() {
-        let dir = home.join(".modron").join("bench");
+        let dir = teumi_core::brand::data_dir(&home).join("bench");
         let _ = std::fs::create_dir_all(&dir);
         let stamp = teumi_types::Timestamp::now()
             .to_rfc3339()
@@ -3671,16 +3695,16 @@ fn short(s: &str, max_chars: usize) -> String {
 
 fn default_sessions_dir() -> PathBuf {
     match dirs::home_dir() {
-        Some(home) => home.join(".modron").join("sessions"),
+        Some(home) => teumi_core::brand::data_dir(&home).join("sessions"),
         None => {
-            eprintln!("warning: no home directory found; using ./.modron/sessions");
-            PathBuf::from(".modron").join("sessions")
+            eprintln!("warning: no home directory found; using ./.teumi/sessions");
+            PathBuf::from(".teumi").join("sessions")
         }
     }
 }
 
 /// The workspace user-memory root for a sessions dir: `<parent>/memory`
-/// (default layout `~/.modron/sessions` → `~/.modron/memory`). Deriving it
+/// (default layout `~/.teumi/sessions` → `~/.teumi/memory`). Deriving it
 /// from `--sessions-dir` keeps runs and `teumi memory` inspectable in tests.
 fn memory_root_for(sessions_dir: &Path) -> PathBuf {
     match sessions_dir.parent() {
@@ -4377,7 +4401,7 @@ mod tests {
     }
 
     #[test]
-    fn only_bare_modron_and_modron_tui_start_the_app() {
+    fn only_bare_teumi_and_teumi_tui_start_the_app() {
         let entry = |line: &[&str]| app_entry(&Cli::try_parse_from(line).unwrap());
         assert!(entry(&["teumi"]));
         assert!(entry(&["teumi", "--connect", "unix"]));
@@ -4747,8 +4771,8 @@ mod tests {
     #[test]
     fn memory_root_sits_beside_sessions_dir() {
         assert_eq!(
-            memory_root_for(Path::new("/home/u/.modron/sessions")),
-            PathBuf::from("/home/u/.modron/memory")
+            memory_root_for(Path::new("/home/u/.teumi/sessions")),
+            PathBuf::from("/home/u/.teumi/memory")
         );
         assert_eq!(
             memory_root_for(Path::new("/tmp/e2e/sessions")),

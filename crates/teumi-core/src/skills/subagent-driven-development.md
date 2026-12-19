@@ -20,7 +20,7 @@ see `executing-plans` for rulings-not-stalls and the only four stops.
 
 1. Isolated workspace: `delegate {"isolate": true}` worktree (see
    `using-git-worktrees`) or the current worktree per the plan.
-2. Ledger at `.modron/sdd/<plan-slug>/progress.md` (see
+2. Ledger at `.teumi/sdd/<plan-slug>/progress.md` (see
    `executing-plans` for the format). If one exists, resume - never
    re-dispatch completed tasks.
 3. Read the plan; pre-flight it (missing files? ambiguous tasks ->

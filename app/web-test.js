@@ -1587,7 +1587,7 @@ async function testWebWelcomeEmptyState(browser, base) {
       throw new Error('no welcome: ' + JSON.stringify(await page.evaluate(() => document.body.innerText)).slice(0, 700) + ' / ' + e.message);
     });
     const text = await page.evaluate(() => document.body.innerText);
-    if (!/modron v\S+/.test(text)) throw new Error('the welcome shows no title: ' + text.slice(0, 300));
+    if (!/teumi v\S+/.test(text)) throw new Error('the welcome shows no title: ' + text.slice(0, 300));
     if (!/\bmodel\b/.test(text)) throw new Error('the welcome shows no model line');
     if (/shift\+enter|pgup|esc interrupt/i.test(text)) throw new Error('terminal key hints on the web welcome');
     if (errors.length) throw new Error('page errors: ' + errors.join('; '));

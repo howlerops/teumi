@@ -151,14 +151,14 @@ fn the_flag_needs_remote_control_and_the_host_token() {
     let no_remote = check_portal_credentials(true, None, Some("t")).unwrap_err();
     assert!(format!("{no_remote}").contains("--remote-control"));
     let no_token = check_portal_credentials(true, Some("wss://b.example"), None).unwrap_err();
-    assert!(format!("{no_token}").contains("MODRON_HOST_TOKEN"));
+    assert!(format!("{no_token}").contains("TEUMI_HOST_TOKEN"));
     assert!(check_portal_credentials(true, Some("wss://b.example"), Some("")).is_err());
 }
 
 #[test]
 fn the_env_switch_reads_one_or_true() {
     let on = |v: &'static str| {
-        move |name: &str| (name == "MODRON_PORTAL_CREDENTIALS").then(|| v.to_string())
+        move |name: &str| (name == "TEUMI_PORTAL_CREDENTIALS").then(|| v.to_string())
     };
     assert!(portal_credentials_on(&on("1")));
     assert!(portal_credentials_on(&on("true")));

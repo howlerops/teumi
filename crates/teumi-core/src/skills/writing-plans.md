@@ -10,7 +10,7 @@ this codebase: they write idiomatic code once told the exact files,
 names, signatures, and the exact test that proves each task. What they
 cannot know is what you decided - document those decisions.
 
-Save plans to `.modron/plans/YYYY-MM-DD-<slug>.md`.
+Save plans to `.teumi/plans/YYYY-MM-DD-<slug>.md`.
 
 ## Structure
 

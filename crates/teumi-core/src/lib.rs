@@ -543,7 +543,7 @@ pub struct PersonaSpec {
     /// agent file's body). Unlike `system`, the tool list and memory stay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
-    /// Where the definition came from (`built-in`, `.modron/agents`, ...).
+    /// Where the definition came from (`built-in`, `.teumi/agents`, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// Agents this one may start in turn (nesting). Empty = none.
@@ -915,7 +915,7 @@ pub struct EngineConfig {
     pub max_total_tokens: u64,
     /// Autocompaction policy (defaults to enabled at 80% of the input cap).
     pub compaction: CompactionPolicy,
-    /// Root of the per-workspace user memory (`~/.modron/memory`), Phase-1a
+    /// Root of the per-workspace user memory (`~/.teumi/memory`), Phase-1a
     /// lead amendment (additive, `None` by default). When set, the engine
     /// appends the workspace's user-memory section to the system prompt (see
     /// `context::load_user_memory`); `None` keeps runs memory-free (tests,

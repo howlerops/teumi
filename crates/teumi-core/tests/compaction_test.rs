@@ -63,7 +63,7 @@ fn long_text() -> String {
 
 fn compaction_config(max_input_tokens: u64, threshold_frac: f64) -> EngineConfig {
     EngineConfig {
-        working_dir: PathBuf::from("/nonexistent/modron-compaction-test"),
+        working_dir: PathBuf::from("/nonexistent/teumi-compaction-test"),
         system: "You are a test agent.".into(),
         max_input_tokens,
         compaction: CompactionPolicy {

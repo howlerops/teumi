@@ -1,6 +1,6 @@
 //! Persistent per-workspace memory (LEDGER Phase 1a M1, PLAN.md §4.9 user tier).
 //!
-//! Layout under the memory root (default `~/.modron/memory`):
+//! Layout under the memory root (default `~/.teumi/memory`):
 //!
 //! ```text
 //! <memory_root>/<workspace-slug>/MEMORY.md                    index, newest first, ≤16 KiB
@@ -19,7 +19,7 @@
 //! The workspace slug is derived from the canonicalized working directory:
 //! lowercase alnum/dash segments joined by `-`, plus a short FNV-1a hash
 //! suffix so truncation and lookalike paths cannot collide
-//! (e.g. `users-jacob-documents-projects-modron-a1b2c3`).
+//! (e.g. `users-jacob-documents-projects-teumi-a1b2c3`).
 //!
 //! Deliberately durable-simple: std::fs only; the index (and entry files) are
 //! written through a temp-file-then-rename so a crash never leaves a
@@ -714,7 +714,7 @@ fn index_bytes(lines: &[String]) -> usize {
 }
 
 /// Workspace slug: sanitized path segments + short hash
-/// (e.g. `users-jacob-documents-projects-modron-a1b2c3`).
+/// (e.g. `users-jacob-documents-projects-teumi-a1b2c3`).
 fn workspace_slug(canonical: &Path) -> String {
     let mut segments: Vec<String> = Vec::new();
     for component in canonical.components() {
@@ -1250,9 +1250,9 @@ body second
         // Shape contract on synthetic paths (workspace_slug is pure): a
         // typical workspace path yields the PLAN.md §4.9 example shape
         // `<sanitized path>-<6 hex chars>`.
-        let slug = workspace_slug(Path::new("/Users/jacob/Documents/projects/modron"));
+        let slug = workspace_slug(Path::new("/Users/jacob/Documents/projects/teumi"));
         assert!(
-            slug.starts_with("users-jacob-documents-projects-modron-"),
+            slug.starts_with("users-jacob-documents-projects-teumi-"),
             "path prefix kept in full, hash suffix appended: {slug}"
         );
         let suffix = slug.rsplit('-').next().unwrap();

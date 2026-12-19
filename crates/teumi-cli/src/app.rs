@@ -219,7 +219,7 @@ pub(crate) fn request_from_cli(cli: &crate::Cli, rust_log: Option<&OsStr>) -> Ap
 
     match cli.connect.as_deref() {
         None => {}
-        Some("unix") => match teumi_server::pairing::default_modron_dir() {
+        Some("unix") => match teumi_server::pairing::default_data_dir() {
             Ok(dir) => {
                 args.push("--socket".into());
                 args.push(dir.join("serve.sock").into_os_string());

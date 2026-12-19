@@ -1,9 +1,10 @@
 //! Git worktree steps shared by `delegate` (`isolate`), the `merge_worktree`
 //! tool and team mode ([`crate::team`]): create an isolated worktree under
-//! `.modron/worktrees/`, commit its work, and merge that commit into the main
+//! `.teumi/worktrees/`, commit its work, and merge that commit into the main
 //! checkout with a merge commit. The git steps live here once; the tool layer
 //! keeps its own path checks and wording.
 
+use crate::brand;
 use crate::hooks::scrub_tokio_command;
 use std::path::{Path, PathBuf};
 
@@ -16,9 +17,17 @@ fn git(dir: &Path) -> tokio::process::Command {
     cmd
 }
 
-/// Where the worktree `id` lives: `<main>/.modron/worktrees/<id>`.
+/// Where the worktree `id` lives: `<main>/.teumi/worktrees/<id>`, or the
+/// pre-rename `<main>/.modron/worktrees/<id>` when only that one exists (a
+/// worktree made by an older version stays reachable by its id).
 pub fn path_for(main: &Path, id: &str) -> PathBuf {
-    main.join(".modron").join("worktrees").join(id)
+    brand::project_path(main, Path::new("worktrees").join(id))
+}
+
+/// The directories that can hold worktrees of `main`: `.teumi/worktrees`
+/// (where new ones go) and the pre-rename `.modron/worktrees`.
+pub fn worktree_roots(main: &Path) -> [PathBuf; 2] {
+    brand::project_dirs(main).map(|dir| dir.join("worktrees"))
 }
 
 /// Create a detached worktree of `main`'s HEAD at `path`. The error is git's
@@ -146,7 +155,7 @@ pub async fn head_sha(dir: &Path) -> Option<String> {
 // ---------------------------------------------------------------------------
 // Team workspaces (team mode, see [`crate::team`]).
 //
-// A team run owns, under `<main>/.modron/worktrees/`:
+// A team run owns, under `<main>/.teumi/worktrees/`:
 //   - `team-<id>`            the integration worktree, on branch `team/<id>`
 //   - `team-<id>-<label>`    one worktree per work item, detached
 //   - `team-<id>.marker`     a file holding the pid of the run that owns them
@@ -164,7 +173,7 @@ pub fn team_branch(id: &str) -> String {
 }
 
 fn worktrees_root(main: &Path) -> PathBuf {
-    main.join(".modron").join("worktrees")
+    brand::project_dir(main).join("worktrees")
 }
 
 /// Team `id`'s integration worktree.

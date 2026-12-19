@@ -34,7 +34,7 @@ fn test_state() -> Arc<ServerState> {
         },
     };
     hub.set_engine(engine);
-    let dir = std::env::temp_dir().join(format!("modron-rc-test-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("teumi-rc-test-{}", uuid::Uuid::new_v4()));
     Arc::new(ServerState {
         hub,
         store: broadcasting as Arc<dyn SessionStore>,
@@ -1318,7 +1318,7 @@ async fn serve_flag_opens_the_tunnel_at_start_and_writes_the_share_file() {
         .expect("one session has a share key");
     assert_eq!(server.state.rc_tunnels.lock().unwrap().len(), 1);
     // The git repository got its project marker.
-    assert!(dir.path().join(".modron").is_dir());
+    assert!(dir.path().join(".teumi").is_dir());
 
     // The share file holds the viewer page for that tunnel, never the agent key.
     let http = bridge.base.replacen("ws://", "http://", 1);
@@ -1355,7 +1355,7 @@ async fn serve_without_the_flag_dials_nothing() {
     assert!(bridge.ws_auth().is_empty());
     assert!(server.state.rc_keys.lock().unwrap().is_empty());
     assert!(server.state.rc_tunnels.lock().unwrap().is_empty());
-    assert!(!dir.path().join(".modron").exists());
+    assert!(!dir.path().join(".teumi").exists());
     server.shutdown();
 }
 
@@ -1374,7 +1374,7 @@ async fn serve_flag_with_an_invalid_bridge_fails_before_binding() {
         .expect("an https bridge is refused");
     assert!(err.to_string().contains("ws://"), "{err}");
     assert!(!dir.path().join("serve.sock").exists());
-    assert!(!dir.path().join(".modron").exists());
+    assert!(!dir.path().join(".teumi").exists());
 }
 
 #[tokio::test]

@@ -19,7 +19,7 @@ use teumi_core::{Result, Tool, ToolCtx, ToolOutcome, ToolSpec};
 
 const NAME: &str = "interact";
 const MAX_BYTES: usize = 8 * 1024;
-const DEFAULT_SESSION: &str = "modron-interact";
+const DEFAULT_SESSION: &str = "teumi-interact";
 
 pub struct InteractTool;
 
@@ -59,7 +59,7 @@ impl Tool for InteractTool {
                     "enter": {"type": "boolean",
                               "description": "(send) press Enter after the keys."},
                     "session": {"type": "string",
-                                "description": "Session name (default modron-interact)."}
+                                "description": "Session name (default teumi-interact)."}
                 },
                 "required": ["action"]
             }),

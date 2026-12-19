@@ -1,4 +1,4 @@
-//! modron-acp — Agent Client Protocol server (Phase 5d X1): Teumi inside
+//! teumi-acp — Agent Client Protocol server (Phase 5d X1): Teumi inside
 //! editors that speak ACP (Zed first). JSON-RPC 2.0 over stdio, mirroring
 //! the MCP client's transport discipline.
 //!
@@ -559,7 +559,7 @@ impl Server {
             "initialize" => self.reply(json_response(id, route_initialize(&params))),
             "session/load" => match session_load_id(&params) {
                 None => self.reply_err(id, -32602, "missing sessionId"),
-                Some(modron_id) => match modron_id.parse::<teumi_core::SessionId>() {
+                Some(teumi_id) => match teumi_id.parse::<teumi_core::SessionId>() {
                     Ok(parsed) => {
                         let acp = self.new_session(Some(parsed), &params);
                         self.reply(json_response(id, load_session_result(&acp)));
@@ -615,7 +615,7 @@ impl Server {
         let sid = session_id.clone();
         let handle = tokio::spawn(async move {
             let outcome = match resume {
-                Some(modron_id) => engine.run_task_resuming(modron_id, &task).await,
+                Some(teumi_id) => engine.run_task_resuming(teumi_id, &task).await,
                 None => engine.run_task(&task).await,
             };
             let _ = done.send((run, sid, outcome));

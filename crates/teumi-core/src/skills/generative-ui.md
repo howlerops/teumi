@@ -1,6 +1,6 @@
 ---
 name: generative-ui
-description: Use when the answer contains a table, chart, or a set of choices the user should fill in - emit a modron-ui fenced block so clients render it natively
+description: Use when the answer contains a table, chart, or a set of choices the user should fill in - emit a teumi-ui fenced block so clients render it natively
 ---
 
 # Generative UI
@@ -21,11 +21,11 @@ natively instead of prose.
 
 ## How
 
-End your reply with a fenced block tagged `modron-ui` containing ONE
+End your reply with a fenced block tagged `teumi-ui` containing ONE
 JSON object:
 
 ~~~
-```modron-ui
+```teumi-ui
 {"type": "table", "title": "Deps", "columns": ["crate", "version"],
  "rows": [["serde", "1.0"], ["tokio", "1"]]}
 ```
@@ -34,7 +34,7 @@ JSON object:
 Forms:
 
 ~~~
-```modron-ui
+```teumi-ui
 {"type": "form", "title": "Deploy", "fields": [
   {"name": "env", "label": "Environment", "kind": "select",
    "options": ["dev", "prod"]},
@@ -45,7 +45,7 @@ Forms:
 Charts:
 
 ~~~
-```modron-ui
+```teumi-ui
 {"type": "chart", "kind": "bar", "points": [{"label": "rust", "value": 42},
  {"label": "ts", "value": 17}]}
 ```

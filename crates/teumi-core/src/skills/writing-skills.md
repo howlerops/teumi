@@ -22,7 +22,7 @@ found at the right moment and obeyed.
 5. **Test it:** does a fresh session pick the skill at the right moment
    from the description alone? Rewrite until it does.
 
-Repo-local skills live in `.modron/skills/<name>/SKILL.md` (or
+Repo-local skills live in `.teumi/skills/<name>/SKILL.md` (or
 `.claude/skills/`); repo skills with the same name OVERRIDE the
 built-ins.
 

@@ -36,8 +36,8 @@ pub const USAGE: &str =
                  [--agent <name>] [--sandbox <off|seatbelt|bwrap>]
                  [--allow <tool>]... [--deny <tool>]...
                  [--working-dir <dir>] [--sessions-dir <dir>]
-  no flags: the unix socket (~/.modron/serve.sock) when it answers, else the
-            server at MODRON_URL or ws://127.0.0.1:7699; if nothing answers
+  no flags: the unix socket (~/.teumi/serve.sock) when it answers, else the
+            server at TEUMI_URL or ws://127.0.0.1:7699; if nothing answers
             there, start `teumi serve` on that port
   --resume <id> is --session; --approve-all is --yolo
   --yolo, --effort, --goal, --agent, --sandbox, --allow and --deny set the
@@ -45,8 +45,8 @@ pub const USAGE: &str =
   --provider, --model, --working-dir and --sessions-dir go to a server the
             app starts; they are refused when attaching to a running one
   --insecure-lan allows plain ws:// to a non-loopback host (trusted LAN only)
-  env: MODRON_URL (server url), MODRON_BIN (the teumi binary),
-       MODRON_DEVICE_TOKEN (device token, when --token is not given)
+  env: TEUMI_URL (server url), TEUMI_BIN (the teumi binary),
+       TEUMI_DEVICE_TOKEN (device token, when --token is not given)
   log of a server the app starts: $XDG_STATE_HOME/teumi/app-serve.log
                (or ~/.local/state/teumi/app-serve.log)";
 
@@ -207,7 +207,7 @@ pub fn startup_patches(args: &Args) -> Vec<ConfigPatch> {
 }
 
 /// The device token to authenticate with: `--token`, else the URL's
-/// `?token=`, else `MODRON_DEVICE_TOKEN`. Empty values count as absent.
+/// `?token=`, else `TEUMI_DEVICE_TOKEN`. Empty values count as absent.
 pub fn resolve_token(
     explicit: Option<&str>,
     url: Option<&str>,
@@ -223,9 +223,9 @@ pub fn resolve_token(
 /// Where the closed-over startup inputs come from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Env {
-    /// `MODRON_URL`, when set and not empty.
+    /// `TEUMI_URL`, when set and not empty.
     pub url: Option<String>,
-    /// The default unix socket (`~/.modron/serve.sock`).
+    /// The default unix socket (`~/.teumi/serve.sock`).
     pub socket: PathBuf,
 }
 
@@ -252,14 +252,14 @@ pub enum Plan {
     Fail { reason: String },
 }
 
-/// The local server address when neither `--url` nor `MODRON_URL` is set.
+/// The local server address when neither `--url` nor `TEUMI_URL` is set.
 pub fn default_url() -> String {
     format!("ws://127.0.0.1:{DEFAULT_PORT}")
 }
 
 /// The startup order: `--demo`; `--socket` and `--url` (connect, no probe);
-/// the default unix socket when `MODRON_URL` is unset and it answers; the
-/// websocket address (`MODRON_URL`, else the default) when it answers;
+/// the default unix socket when `TEUMI_URL` is unset and it answers; the
+/// websocket address (`TEUMI_URL`, else the default) when it answers;
 /// otherwise start a server on that port, when the address is local and a
 /// binary exists. Flags that only a started server can take (`--working-dir`,
 /// `--sessions-dir`) refuse every connect plan.
@@ -289,7 +289,7 @@ pub fn decide(
         return connect_plan(args, url, Source::Running);
     }
     let Some(endpoint) = WsEndpoint::parse(&url) else {
-        return Plan::Fail { reason: format!("MODRON_URL is not a ws://host:port address: {url}") };
+        return Plan::Fail { reason: format!("TEUMI_URL is not a ws://host:port address: {url}") };
     };
     if !endpoint.is_local() {
         return Plan::Fail {
@@ -303,7 +303,7 @@ pub fn decide(
         None => Plan::Fail {
             reason: format!(
                 "nothing answers at {url}, and no teumi binary was found \
-                 (looked at MODRON_BIN, next to this app, and on PATH)"
+                 (looked at TEUMI_BIN, next to this app, and on PATH)"
             ),
         },
     }
@@ -333,7 +333,7 @@ fn connect_plan(args: &Args, url: String, source: Source) -> Plan {
     Plan::Connect { url, source }
 }
 
-/// The binary lookup: `MODRON_BIN` when set (and it must be a file: no
+/// The binary lookup: `TEUMI_BIN` when set (and it must be a file: no
 /// silent fallback), else `teumi` next to the app's executable, else
 /// `teumi` on `PATH`. The pre-rename `modron` is the last resort in each
 /// place (an old install whose server binary was never replaced).
@@ -461,11 +461,14 @@ pub fn probe_ws(url: &str) -> bool {
 /// Where the log of a server the app starts goes:
 /// `$XDG_STATE_HOME/teumi/app-serve.log`, else `~/.local/state/teumi/`.
 pub fn log_path(xdg_state_home: Option<&str>, home: Option<&str>) -> PathBuf {
-    let dir = match (xdg_state_home.filter(|s| !s.is_empty()), home.filter(|s| !s.is_empty())) {
-        (Some(xdg), _) => PathBuf::from(xdg).join("teumi"),
-        (None, Some(home)) => PathBuf::from(home).join(".local/state/teumi"),
-        (None, None) => std::env::temp_dir().join("teumi"),
-    };
+    // `<state base>/teumi`, moved from `<state base>/modron` on first use.
+    let state_base =
+        match (xdg_state_home.filter(|s| !s.is_empty()), home.filter(|s| !s.is_empty())) {
+            (Some(xdg), _) => PathBuf::from(xdg),
+            (None, Some(home)) => PathBuf::from(home).join(".local/state"),
+            (None, None) => std::env::temp_dir(),
+        };
+    let dir = teumi_types::brand::xdg_dir(&state_base);
     dir.join("app-serve.log")
 }
 
@@ -606,7 +609,7 @@ mod tests {
     }
 
     fn env(url: Option<&str>) -> Env {
-        Env { url: url.map(str::to_string), socket: PathBuf::from("/home/u/.modron/serve.sock") }
+        Env { url: url.map(str::to_string), socket: PathBuf::from("/home/u/.teumi/serve.sock") }
     }
 
     fn no_probe(_: &str) -> bool {
@@ -668,14 +671,11 @@ mod tests {
 
     #[test]
     fn a_running_unix_socket_is_preferred_when_no_url_is_set() {
-        let socket = PathBuf::from("/home/u/.modron/serve.sock");
+        let socket = PathBuf::from("/home/u/.teumi/serve.sock");
         let plan = decide(&args(), &env(None), no_probe, |p| p == socket, no_bin);
         assert_eq!(
             plan,
-            Plan::Connect {
-                url: "unix:/home/u/.modron/serve.sock".into(),
-                source: Source::Running
-            }
+            Plan::Connect { url: "unix:/home/u/.teumi/serve.sock".into(), source: Source::Running }
         );
     }
 
@@ -750,7 +750,7 @@ mod tests {
     #[test]
     fn a_non_ws_env_url_fails_with_a_reason() {
         match decide(&args(), &env(Some("https://127.0.0.1:7699")), |_| false, |_| false, no_bin) {
-            Plan::Fail { reason } => assert!(reason.contains("MODRON_URL"), "{reason}"),
+            Plan::Fail { reason } => assert!(reason.contains("TEUMI_URL"), "{reason}"),
             other => panic!("expected a failure, got {other:?}"),
         }
     }

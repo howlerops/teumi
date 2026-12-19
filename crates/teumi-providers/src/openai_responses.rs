@@ -6,7 +6,7 @@
 //!   Responses API (`instructions` + typed `input` items) and requires the
 //!   `chatgpt-account-id` header alongside the OAuth bearer token. Login is
 //!   the device flow in `teumi_core::auth::oauth::chatgpt` (`/auth add` in
-//!   the TUI); tokens live 0600 in `~/.modron/auth/openai.json`.
+//!   the TUI); tokens live 0600 in `~/.teumi/auth/openai.json`.
 //! - API key ([`API_KEY_PROVIDER_ID`] = "openai-responses"): the public
 //!   `POST {OPENAI_BASE_URL}/responses` (default `https://api.openai.com/v1`)
 //!   with `Authorization: Bearer $OPENAI_API_KEY`. No account header, no
@@ -45,7 +45,7 @@ pub const API_KEY_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const REPLAY_API: &str = "responses";
 /// Debug-only: when set to a directory, every outgoing request body is written
 /// there as `NNNN-<provider>.json` (body only, never headers). Off by default.
-const DEBUG_REQUEST_DIR_ENV: &str = "MODRON_DEBUG_REQUEST_DIR";
+const DEBUG_REQUEST_DIR_ENV: &str = "TEUMI_DEBUG_REQUEST_DIR";
 static DEBUG_REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use crate::http::{
@@ -350,10 +350,11 @@ pub fn build_body(req: &TurnRequest) -> Value {
     build_body_for(req, PROVIDER_ID)
 }
 
-/// Write the request body to `$MODRON_DEBUG_REQUEST_DIR` when that is set
+/// Write the request body to `$TEUMI_DEBUG_REQUEST_DIR` when that is set
 /// (debug only; errors are ignored). Only the JSON body is written.
 fn debug_dump_request(provider_id: &str, body: &Value) {
-    let Some(dir) = std::env::var_os(DEBUG_REQUEST_DIR_ENV).filter(|d| !d.is_empty()) else {
+    let Some(dir) = teumi_core::brand::env_var_os(DEBUG_REQUEST_DIR_ENV).filter(|d| !d.is_empty())
+    else {
         return;
     };
     let seq = DEBUG_REQUEST_SEQ.fetch_add(1, Ordering::SeqCst);

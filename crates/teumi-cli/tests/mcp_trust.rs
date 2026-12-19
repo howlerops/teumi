@@ -9,17 +9,17 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-fn modron_bin() -> &'static str {
+fn teumi_bin() -> &'static str {
     env!("CARGO_BIN_EXE_teumi")
 }
 
 /// Run `teumi <args>` in `workspace`, with the config dir (and so the trust
 /// file) and HOME inside `home`.
 fn teumi(workspace: &Path, home: &Path, args: &[&str]) -> Output {
-    Command::new(modron_bin())
+    Command::new(teumi_bin())
         .args(args)
         .current_dir(workspace)
-        .env("MODRON_CONFIG", home)
+        .env("TEUMI_CONFIG", home)
         .env("HOME", home)
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")

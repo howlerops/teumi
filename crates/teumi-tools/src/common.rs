@@ -103,7 +103,7 @@ pub(crate) fn resolve_tool_path(working_dir: &Path, raw: &str) -> std::io::Resul
 
 /// True when a resolved path is write-protected: its file name is an
 /// instruction source (`AGENTS.md`, `CLAUDE.md`), or a path component below
-/// the working dir is `.modron`, `.claude` or `.git`. ASCII case-insensitive.
+/// the working dir is `.teumi`, `.claude` or `.git`. ASCII case-insensitive.
 pub(crate) fn is_protected_path(resolved: &Path, canonical_working_dir: &Path) -> bool {
     let name = resolved
         .file_name()
@@ -117,7 +117,7 @@ pub(crate) fn is_protected_path(resolved: &Path, canonical_working_dir: &Path) -
         .unwrap_or(resolved);
     rel.components().any(|c| {
         let s = c.as_os_str().to_string_lossy();
-        [".modron", ".claude", ".git"]
+        [".teumi", ".modron", ".claude", ".git"]
             .iter()
             .any(|p| s.eq_ignore_ascii_case(p))
     })
@@ -319,7 +319,7 @@ async fn create_unique_temp(target: &Path) -> std::io::Result<(PathBuf, tokio::f
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let tmp = dir.join(format!(".{file_name}.modron-tmp-{pid}-{nanos}-{attempt}"));
+        let tmp = dir.join(format!(".{file_name}.teumi-tmp-{pid}-{nanos}-{attempt}"));
         match tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -401,7 +401,7 @@ mod write_atomic_tests {
         std::fs::write(&victim, "precious").unwrap();
         let target = dir.path().join("x.rs");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&victim, dir.path().join("x.modron-tmp")).unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join("x.teumi-tmp")).unwrap();
 
         write_atomic(&target, b"new").await.unwrap();
 

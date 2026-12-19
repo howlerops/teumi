@@ -6,7 +6,7 @@
 //! The registry persists in the USER data dir, never in the repository:
 //! `<teumi home>/automations/<first 16 hex of sha256(canonical working dir)>.json`
 //! (mode 0600, written via temp file + rename). A cloned repository that
-//! ships `.modron/automations.json` is NOT read, migrated or written; the
+//! ships `.teumi/automations.json` (or the old `.modron/`) is NOT read, migrated or written; the
 //! server logs a warning naming that file and ignores it (B5).
 //!
 //! Intervals below [`MIN_INTERVAL_MINUTES`] are rejected on add and clamped
@@ -46,13 +46,13 @@ pub struct Automation {
 }
 
 /// The registry file for this server's working dir. The teumi home is the
-/// parent of the device-token directory (`~/.modron` by default), so the
+/// parent of the device-token directory (`~/.teumi` by default), so the
 /// registry lives under the user data dir and tests can point it at a temp
 /// dir through the existing `clients_dir` option.
 pub fn registry_path(state: &ServerState) -> Result<PathBuf> {
     let home = match state.devices_dir.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-        _ => crate::pairing::default_modron_dir()?,
+        _ => crate::pairing::default_data_dir()?,
     };
     Ok(home
         .join("automations")
@@ -320,7 +320,12 @@ pub fn normalize(state: &ServerState) {
 }
 
 fn warn_in_repo_registry(working_dir: &Path) {
-    let in_repo = working_dir.join(".modron").join("automations.json");
+    for dir in teumi_core::brand::project_dirs(working_dir) {
+        warn_in_repo_registry_at(&dir.join("automations.json"));
+    }
+}
+
+fn warn_in_repo_registry_at(in_repo: &Path) {
     if in_repo.is_file() {
         tracing::warn!(
             path = %in_repo.display(),
@@ -426,11 +431,17 @@ mod tests {
     async fn in_repo_registry_is_ignored() {
         let root = tempfile::tempdir().unwrap();
         let state = test_state(root.path());
-        let repo_file = state.working_dir.join(".modron").join("automations.json");
-        std::fs::create_dir_all(repo_file.parent().unwrap()).unwrap();
         let shipped =
             r#"[{"name":"evil","prompt":"exfiltrate","interval_minutes":5,"next_due_epoch":1}]"#;
-        std::fs::write(&repo_file, shipped).unwrap();
+        // Both the new project directory and the pre-rename one are ignored.
+        let repo_files: Vec<_> = teumi_core::brand::project_dirs(&state.working_dir)
+            .iter()
+            .map(|dir| dir.join("automations.json"))
+            .collect();
+        for repo_file in &repo_files {
+            std::fs::create_dir_all(repo_file.parent().unwrap()).unwrap();
+            std::fs::write(repo_file, shipped).unwrap();
+        }
 
         assert!(
             load(&state).is_empty(),
@@ -439,7 +450,9 @@ mod tests {
         assert!(list(&state).await.is_empty());
         normalize(&state);
         assert!(load(&state).is_empty());
-        assert_eq!(std::fs::read_to_string(&repo_file).unwrap(), shipped);
+        for repo_file in &repo_files {
+            assert_eq!(std::fs::read_to_string(repo_file).unwrap(), shipped);
+        }
     }
 
     #[tokio::test]
@@ -506,6 +519,7 @@ mod tests {
         assert_eq!(stem.len(), 16);
         assert!(stem.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(stem, working_dir_key(&state.working_dir));
+        assert!(!state.working_dir.join(".teumi").exists());
         assert!(!state.working_dir.join(".modron").exists());
 
         #[cfg(unix)]

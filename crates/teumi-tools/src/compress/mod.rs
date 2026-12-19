@@ -30,9 +30,9 @@ mod runners;
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Environment switch: `MODRON_COMPRESS_OUTPUT=0` (or `false`/`off`/`no`)
+/// Environment switch: `TEUMI_COMPRESS_OUTPUT=0` (or `false`/`off`/`no`)
 /// turns compression off for the process.
-pub const ENV_SWITCH: &str = "MODRON_COMPRESS_OUTPUT";
+pub const ENV_SWITCH: &str = "TEUMI_COMPRESS_OUTPUT";
 
 /// 0 = not yet read from the environment, 1 = on, 2 = off.
 static ENABLED: AtomicU8 = AtomicU8::new(0);
@@ -43,7 +43,7 @@ pub fn enabled() -> bool {
         1 => true,
         2 => false,
         _ => {
-            let on = std::env::var(ENV_SWITCH)
+            let on = teumi_core::brand::env_var(ENV_SWITCH)
                 .map(|v| !is_off_word(&v))
                 .unwrap_or(true);
             // A concurrent `set_enabled` wins over the environment default.
@@ -71,9 +71,9 @@ pub fn configure(from_config: Option<bool>) {
 /// What [`configure`] sets: the environment switch if set, else the file,
 /// else on.
 fn startup_value(from_config: Option<bool>) -> bool {
-    match std::env::var(ENV_SWITCH) {
-        Ok(value) => !is_off_word(&value),
-        Err(_) => from_config.unwrap_or(true),
+    match teumi_core::brand::env_var(ENV_SWITCH) {
+        Some(value) => !is_off_word(&value),
+        None => from_config.unwrap_or(true),
     }
 }
 
@@ -658,7 +658,7 @@ mod tests {
 
     #[test]
     fn startup_value_follows_the_config_file_without_the_env_switch() {
-        if std::env::var(ENV_SWITCH).is_err() {
+        if teumi_core::brand::env_var(ENV_SWITCH).is_none() {
             assert!(startup_value(None), "on by default");
             assert!(!startup_value(Some(false)));
             assert!(startup_value(Some(true)));

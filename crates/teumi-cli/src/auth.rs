@@ -5,7 +5,7 @@
 //! Flow (PKCE, RFC 7636): `teumi auth login claude` prints the authorize
 //! URL and opens a localhost callback listener; the code exchanges at
 //! api.anthropic.com and refreshes at platform.claude.com (Claude Code /
-//! omp wire). Tokens persist 0600 under `~/.modron/auth/`.
+//! omp wire). Tokens persist 0600 under `~/.teumi/auth/`.
 //!
 //! Live Pro/Max verification still needs a subscription account. ToS-gray:
 //! third-party use of subscription auth is not something Anthropic
@@ -292,7 +292,7 @@ async fn zai_login() -> anyhow::Result<()> {
 
 /// ChatGPT subscription sign-in (Codex device flow). Used by
 /// `auth login --provider chatgpt`, the `auth add` wizard and onboarding.
-/// Tokens land in `~/.modron/auth/openai.json`, the same store the Codex
+/// Tokens land in `~/.teumi/auth/openai.json`, the same store the Codex
 /// import writes and the provider refreshes.
 pub(crate) async fn chatgpt_login() -> anyhow::Result<()> {
     use teumi_core::auth::oauth::chatgpt;

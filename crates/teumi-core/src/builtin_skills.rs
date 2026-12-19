@@ -72,7 +72,7 @@ pub const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
     ),
     (
         "generative-ui",
-        "emit tables, charts, and forms the clients render natively (modron-ui fenced JSON)",
+        "emit tables, charts, and forms the clients render natively (teumi-ui fenced JSON)",
         include_str!("skills/generative-ui.md"),
     ),
 ];

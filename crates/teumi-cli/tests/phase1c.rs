@@ -5,7 +5,7 @@
 use std::process::Command;
 use std::time::Duration;
 
-fn modron_bin() -> &'static str {
+fn teumi_bin() -> &'static str {
     env!("CARGO_BIN_EXE_teumi")
 }
 
@@ -18,7 +18,7 @@ fn modron_bin() -> &'static str {
 fn chat_repl_runs_multi_turn_through_one_session() {
     let dir = tempfile::tempdir().unwrap();
     let sessions = dir.path().join("sessions");
-    let mut child = Command::new(modron_bin())
+    let mut child = Command::new(teumi_bin())
         .args([
             "chat",
             "--provider",
@@ -70,7 +70,7 @@ fn chat_repl_runs_multi_turn_through_one_session() {
 fn sessions_list_shows_tokens_and_cost() {
     let dir = tempfile::tempdir().unwrap();
     let sessions = dir.path().join("sessions");
-    let out = Command::new(modron_bin())
+    let out = Command::new(teumi_bin())
         .args([
             "demo",
             "--provider",
@@ -83,7 +83,7 @@ fn sessions_list_shows_tokens_and_cost() {
         .unwrap();
     assert!(out.status.success());
 
-    let list = Command::new(modron_bin())
+    let list = Command::new(teumi_bin())
         .args(["sessions", "--sessions-dir", sessions.to_str().unwrap()])
         .output()
         .unwrap();
@@ -103,7 +103,7 @@ fn sessions_list_shows_tokens_and_cost() {
 #[test]
 fn one_shot_print_mode_does_not_double_print() {
     let dir = tempfile::tempdir().unwrap();
-    let out = Command::new(modron_bin())
+    let out = Command::new(teumi_bin())
         .args([
             "demo",
             "--provider",

@@ -14,7 +14,7 @@ use teumi_core::{
 use teumi_store::JsonlSessionStore;
 use teumi_tools::{default_registry, VerifyTool};
 
-fn modron_bin() -> &'static str {
+fn teumi_bin() -> &'static str {
     env!("CARGO_BIN_EXE_teumi")
 }
 
@@ -29,8 +29,8 @@ fn usage_dashboard_aggregates_sessions() {
     // would change the demo's model row.
     let config_dir = dir.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
-    let run = Command::new(modron_bin())
-        .env("MODRON_CONFIG", config_dir.to_str().unwrap())
+    let run = Command::new(teumi_bin())
+        .env("TEUMI_CONFIG", config_dir.to_str().unwrap())
         .args([
             "demo",
             "--provider",
@@ -43,8 +43,8 @@ fn usage_dashboard_aggregates_sessions() {
         .unwrap();
     assert!(run.status.success());
 
-    let out = Command::new(modron_bin())
-        .env("MODRON_CONFIG", config_dir.to_str().unwrap())
+    let out = Command::new(teumi_bin())
+        .env("TEUMI_CONFIG", config_dir.to_str().unwrap())
         .args(["usage", "--sessions-dir", sessions.to_str().unwrap()])
         .output()
         .unwrap();
@@ -68,7 +68,7 @@ fn usage_dashboard_aggregates_sessions() {
 #[test]
 fn usage_on_empty_store_is_honest() {
     let dir = tempfile::tempdir().unwrap();
-    let out = Command::new(modron_bin())
+    let out = Command::new(teumi_bin())
         .args([
             "usage",
             "--sessions-dir",

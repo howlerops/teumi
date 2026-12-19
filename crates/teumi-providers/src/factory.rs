@@ -31,7 +31,7 @@ const ZAI_KEY_HINT: &str = "get a pay-as-you-go key at https://z.ai/manage-apike
 /// API key — the user opted into the subscription explicitly.
 pub fn provider_from_env(provider_id: &str) -> Result<Arc<dyn ModelProvider>> {
     provider_from_env_with(provider_id, |key| {
-        std::env::var(key).ok().filter(|value| !value.is_empty())
+        teumi_core::brand::env_var(key).filter(|value| !value.is_empty())
     })
 }
 

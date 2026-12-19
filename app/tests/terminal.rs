@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{accept_async, WebSocketStream};
 use uuid::Uuid;
 
-const BIN: &str = "/tmp/claude-0/e2e/modron";
+const BIN: &str = "/tmp/claude-0/e2e/teumi";
 const HOME: &str = "/tmp/claude-0/c7/h";
 const REPO: &str = "/tmp/claude-0/c7/repo";
 const WAIT: Duration = Duration::from_secs(20);

@@ -47,8 +47,7 @@ pub fn agent_betas(thinking: bool) -> Vec<&'static str> {
 pub fn user_agent() -> String {
     format!(
         "claude-cli/{} (external, cli)",
-        std::env::var("MODRON_CLAUDE_CODE_VERSION")
-            .ok()
+        teumi_core::brand::env_var("TEUMI_CLAUDE_CODE_VERSION")
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| DEFAULT_CLAUDE_CODE_VERSION.into())
     )
@@ -154,8 +153,7 @@ pub fn strip_tool_prefix(name: &str) -> String {
 
 /// Billing system block text with `cch=00000` placeholder (patched later).
 pub fn billing_header(first_user_text: &str) -> String {
-    let version = std::env::var("MODRON_CLAUDE_CODE_VERSION")
-        .ok()
+    let version = teumi_core::brand::env_var("TEUMI_CLAUDE_CODE_VERSION")
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| DEFAULT_CLAUDE_CODE_VERSION.into());
     let k: String = [4usize, 7, 20]

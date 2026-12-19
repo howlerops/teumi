@@ -146,7 +146,7 @@ fn session_meta_and_handed_off_carry_the_serde_shape() {
     let ev = SessionEvent::HandedOff {
         to: Some("laptop".into()),
         at: created,
-        carrier_ref: "refs/modron/x".into(),
+        carrier_ref: "refs/teumi/x".into(),
     };
     let v = serde_json::to_value(&ev).unwrap();
     assert_eq!(v["type"], json!("handed_off"));
@@ -154,7 +154,7 @@ fn session_meta_and_handed_off_carry_the_serde_shape() {
     let line = json!({
         "type": "handed_off",
         "at": "2026-11-18T04:00:05.000Z",
-        "carrier_ref": "refs/modron/x"
+        "carrier_ref": "refs/teumi/x"
     });
     let old: SessionEvent = serde_json::from_value(line).unwrap();
     match old {

@@ -350,7 +350,7 @@ impl AnthropicProvider {
         Ok(true)
     }
 
-    /// Follow the stored subscription sign-in (`~/.modron/auth`): before
+    /// Follow the stored subscription sign-in (`~/.teumi/auth`): before
     /// each request a sign-in newer than the one in use replaces it, a
     /// sign-in made after an API-key start switches to the subscription
     /// (the same precedence as the factory), and a logout that removes

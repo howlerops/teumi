@@ -1,5 +1,5 @@
 //! Device pairing (Phase 3): `teumi pair` mints a bearer token per
-//! device, stored under `~/.modron/clients/<name>.token` (mode 0600) as a
+//! device, stored under `~/.teumi/clients/<name>.token` (mode 0600) as a
 //! small JSON record. Remote (non-loopback) WebSocket connections must
 //! present a token that matches a stored record in their `hello` frame;
 //! loopback and Unix-socket peers are always trusted.
@@ -17,16 +17,18 @@ pub struct DeviceToken {
     pub created_at: String,
 }
 
-/// The pairing directory (default `~/.modron/clients`).
+/// The pairing directory (default `~/.teumi/clients`).
 pub fn default_clients_dir() -> anyhow::Result<PathBuf> {
     let home = dirs::home_dir().ok_or_else(|| anyhow!("no home directory"))?;
-    Ok(home.join(".modron").join("clients"))
+    Ok(teumi_core::brand::data_dir(&home).join("clients"))
 }
 
 /// The `teumi serve` socket + pid live here too.
-pub fn default_modron_dir() -> anyhow::Result<PathBuf> {
+/// `~/.teumi`, moved from `~/.modron` on first use (an old binary keeps
+/// working through the symlink left behind).
+pub fn default_data_dir() -> anyhow::Result<PathBuf> {
     let home = dirs::home_dir().ok_or_else(|| anyhow!("no home directory"))?;
-    Ok(home.join(".modron"))
+    Ok(teumi_core::brand::data_dir(&home))
 }
 
 fn token_path(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {

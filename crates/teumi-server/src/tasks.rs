@@ -273,8 +273,7 @@ pub async fn create_task(
     let session_id = Uuid::new_v4();
     let short = &session_id.simple().to_string()[..6];
     let branch = format!("teumi/{slug}-{short}");
-    let worktree = cwd
-        .join(".modron")
+    let worktree = teumi_core::brand::project_dir(cwd)
         .join("worktrees")
         .join(format!("{slug}-{short}"));
     if worktree.exists() {
@@ -426,7 +425,7 @@ pub async fn merge_task(
 
 /// Persist `[router] cheap_model/strong_model` (+ optional fallbacks as
 /// comments-free plain keys) into the user's config.toml. The dir honors
-/// MODRON_CONFIG (the CLI's directory convention).
+/// TEUMI_CONFIG (the CLI's directory convention).
 pub fn persist_router_toml(
     _working_dir: &Path,
     cheap: &str,
@@ -472,14 +471,14 @@ pub fn persist_default_model_at(path: &Path, model: &str, provider: &str) -> Res
     })
 }
 
-/// The config file: `$MODRON_CONFIG` (a directory, or the file itself), else
-/// `<config dir>/modron/config.toml`.
+/// The config file: `$TEUMI_CONFIG` (a directory, or the file itself), else
+/// `<config dir>/teumi/config.toml`.
 fn config_toml_path() -> Result<PathBuf> {
-    let mut dir = match std::env::var("MODRON_CONFIG") {
-        Ok(v) => PathBuf::from(v),
-        Err(_) => dirs::config_dir()
-            .ok_or_else(|| anyhow!("cannot resolve the config directory"))?
-            .join("teumi"),
+    let mut dir = match teumi_core::brand::env_var("TEUMI_CONFIG") {
+        Some(v) => PathBuf::from(v),
+        None => teumi_core::brand::xdg_dir(
+            &dirs::config_dir().ok_or_else(|| anyhow!("cannot resolve the config directory"))?,
+        ),
     };
     if !dir.ends_with("config.toml") {
         dir = dir.join("config.toml");

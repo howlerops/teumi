@@ -67,7 +67,7 @@ impl HttpLink {
         }
         let mut map = HeaderMap::new();
         for (name, template) in headers {
-            let value = expand_env_templates(name, template, |var| std::env::var(var).ok())
+            let value = expand_env_templates(name, template, teumi_core::brand::env_var)
                 .map_err(|e| anyhow!("MCP server `{server_name}`: {e}"))?;
             let header_name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| anyhow!("MCP server `{server_name}`: invalid header name `{name}`"))?;

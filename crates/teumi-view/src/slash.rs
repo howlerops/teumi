@@ -343,7 +343,7 @@ pub fn learn_task(title: &str) -> String {
         title
     });
     format!(
-        "Distill this session into a reusable skill. Write the file .modron/skills/{slug}/SKILL.md with `---` frontmatter (name: {slug}, description: one line) followed by a concise, step-by-step workflow capturing what actually worked here (commands, file paths, pitfalls). Create the directories. Then reply with just the path you wrote."
+        "Distill this session into a reusable skill. Write the file .teumi/skills/{slug}/SKILL.md with `---` frontmatter (name: {slug}, description: one line) followed by a concise, step-by-step workflow capturing what actually worked here (commands, file paths, pitfalls). Create the directories. Then reply with just the path you wrote."
     )
 }
 
@@ -624,9 +624,9 @@ mod tests {
         );
         assert_eq!(
             learn_task("Fix the Parser!"),
-            "Distill this session into a reusable skill. Write the file .modron/skills/fix-the-parser/SKILL.md with `---` frontmatter (name: fix-the-parser, description: one line) followed by a concise, step-by-step workflow capturing what actually worked here (commands, file paths, pitfalls). Create the directories. Then reply with just the path you wrote."
+            "Distill this session into a reusable skill. Write the file .teumi/skills/fix-the-parser/SKILL.md with `---` frontmatter (name: fix-the-parser, description: one line) followed by a concise, step-by-step workflow capturing what actually worked here (commands, file paths, pitfalls). Create the directories. Then reply with just the path you wrote."
         );
-        assert!(learn_task("").contains(".modron/skills/session-skill/SKILL.md"));
+        assert!(learn_task("").contains(".teumi/skills/session-skill/SKILL.md"));
         assert_eq!(skill_slug("  a -- b  "), "a-b");
         assert_eq!(skill_slug(&"x".repeat(80)).len(), 48);
     }

@@ -114,7 +114,7 @@ fn engine(
         }),
         store: Arc::new(InMemoryStore::new()),
         config: EngineConfig {
-            working_dir: PathBuf::from("/tmp/modron-tier-fallback-test"),
+            working_dir: PathBuf::from("/tmp/teumi-tier-fallback-test"),
             tier_fallbacks: fallbacks.map(Arc::new),
             ..EngineConfig::default()
         },

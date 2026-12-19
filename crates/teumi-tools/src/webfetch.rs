@@ -30,7 +30,7 @@ pub const HARD_MAX_BYTES: usize = 200_000;
 /// Total request budget, covering connect, headers and body.
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Fixed, generic User-Agent; no cookies are stored.
-const USER_AGENT: &str = "modron-webfetch";
+const USER_AGENT: &str = "teumi-webfetch";
 /// Byte cap for error messages.
 const ERROR_BYTES: usize = 4096;
 const UNTRUSTED_OPEN: &str = "--- untrusted web content ---";

@@ -1,13 +1,13 @@
 // Packet E2E: real `teumi serve` (mock provider) -> real bridge Worker
 // (wrangler dev --local) -> real web app in headless Chromium.
-// Run:  node /home/user/modron/e2e/run.mjs      (see e2e/README.md)
+// Run:  node /home/user/teumi/e2e/run.mjs      (see e2e/README.md)
 import { createDecipheriv, createECDH, createVerify, generateKeyPairSync, hkdfSync, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  freePort, MODRON, REPO, Local, SCRATCH, api, bodyText, clickContains, clickText, copyApp, inviteUrlIn,
+  freePort, TEUMI, REPO, Local, SCRATCH, api, bodyText, clickContains, clickText, copyApp, inviteUrlIn,
   killEverything, taggedCount, launchBrowser, liveCount, newestMtime, openViewer, ownerCookie, ownerCookieFrom, refused, sleep,
   shot, snapshotViewer, startBridge, startFakeCloud, startFakeOpenAi, startServe, stopProc, tail, toHttp, typeAndSend, waitBody,
   waitPastPromptGuard, waitUntil, wsFrames,
@@ -279,7 +279,7 @@ if (portal) {
     console.log('note: POST /auth failed: ' + e.message);
   }
 
-  await scenario('S7a', 'portal: serve WITHOUT MODRON_HOST_TOKEN is refused by the bridge', async (s) => {
+  await scenario('S7a', 'portal: serve WITHOUT TEUMI_HOST_TOKEN is refused by the bridge', async (s) => {
     const p7n = track(serves, await startServe('p7-nohost', { bridgeWs: portal.ws }));
     const l7n = track(locals, new Local(p7n));
     await l7n.connect();
@@ -702,7 +702,7 @@ await scenario('P5', 'web push: a serve approval request reaches the subscribed 
     const host5 = hex();
     const pushB = track(bridges, await startBridge('push', {
       OWNER_TOKEN: owner5, HOST_TOKEN: host5, VAPID_PUBLIC_KEY: vpub, VAPID_PRIVATE_KEY: vpriv,
-      VAPID_SUBJECT: 'https://modron.example.invalid', PUSH_TEST_ORIGIN: pushOrigin, MODRON_TEST_HOOKS: '1',
+      VAPID_SUBJECT: 'https://teumi.example.invalid', PUSH_TEST_ORIGIN: pushOrigin, MODRON_TEST_HOOKS: '1',
     }));
     const cookie5 = await ownerCookie(pushB.base, owner5);
     const key = await api(pushB.base, cookie5, 'GET', '/api/push/key');
@@ -939,7 +939,7 @@ if (!want('T1')) {
     mkdirSync(work, { recursive: true });
     const cfgPath = join(SCRATCH, 'tui-pty.cfg.json');
     const out = join(SCRATCH, 'tui-pty.json');
-    writeFileSync(cfgPath, JSON.stringify({ bin: TUI_BIN, serve_bin: MODRON, url: `ws://127.0.0.1:${port}`, home, cwd: work, out }));
+    writeFileSync(cfgPath, JSON.stringify({ bin: TUI_BIN, serve_bin: TEUMI, url: `ws://127.0.0.1:${port}`, home, cwd: work, out }));
     const run = spawnSync('python3', ['-I', join(REPO, 'e2e/tui_pty.py'), cfgPath], { timeout: 170000, encoding: 'utf8' });
     if (!existsSync(out)) throw new Error(`pty driver produced no output: ${run.stderr || run.error}`);
     const r = JSON.parse(readFileSync(out, 'utf8'));
@@ -966,7 +966,7 @@ function startPty(mode, port) {
   mkdirSync(marks, { recursive: true });
   const cfgPath = join(SCRATCH, `tui-pty-${mode}.cfg.json`);
   const out = join(SCRATCH, `tui-pty-${mode}.json`);
-  writeFileSync(cfgPath, JSON.stringify({ mode, marks, bin: TUI_BIN, serve_bin: MODRON, url: `ws://127.0.0.1:${port}`, home, cwd: work, out }));
+  writeFileSync(cfgPath, JSON.stringify({ mode, marks, bin: TUI_BIN, serve_bin: TEUMI, url: `ws://127.0.0.1:${port}`, home, cwd: work, out }));
   const child = spawn('python3', ['-I', join(REPO, 'e2e/tui_pty.py'), cfgPath], { stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
   child.stderr.on('data', (d) => { stderr += d; });
@@ -981,9 +981,9 @@ async function ptyResult(p, ms = 170000) {
   return JSON.parse(readFileSync(p.out, 'utf8'));
 }
 
-// The task's text in the serve's own session store (<home>/.modron/sessions).
+// The task's text in the serve's own session store (<home>/.teumi/sessions).
 function storedWithin(p, needle, ms = 30000) {
-  const store = join(p.home, '.modron', 'sessions');
+  const store = join(p.home, '.teumi', 'sessions');
   const stored = () => existsSync(store) && readdirSync(store)
     .filter((f) => f.endsWith('.jsonl'))
     .some((f) => readFileSync(join(store, f), 'utf8').includes(needle));
@@ -1052,7 +1052,7 @@ if (!want('T2') && !want('T3') && !want('T4')) {
     const p = startPty('t4', port);
     const r0 = await awaitMark(p, 'm1');
     if (!r0) throw new Error('no approval for the Ctrl+J task');
-    // The serve's side: it writes each session to <home>/.modron/sessions as
+    // The serve's side: it writes each session to <home>/.teumi/sessions as
     // JSON lines, and a task's newline is stored as the two characters \n.
     s.check(await storedWithin(p, 'line one\\nline two\\nline three'), 'the server did not store the Ctrl+J and Shift+Enter task as one three-line task');
     const r = await ptyResult(p);
@@ -1101,9 +1101,9 @@ await scenario('P6', 'cloud run: account, run start, a real serve registers the 
   };
 
   const acct = await post('/api/github/accounts', { token: ghToken });
-  s.check(acct.status === 201 && acct.json && acct.json.login === 'modron-e2e', 'adding the GitHub account failed: ' + acct.status + ' ' + acct.text.slice(0, 120));
+  s.check(acct.status === 201 && acct.json && acct.json.login === 'teumi-e2e', 'adding the GitHub account failed: ' + acct.status + ' ' + acct.text.slice(0, 120));
   if (!acct.json) return;
-  const run = await post('/api/runs', { account: acct.json.id, repo: 'modron-e2e/app', branch: 'main' });
+  const run = await post('/api/runs', { account: acct.json.id, repo: 'teumi-e2e/app', branch: 'main' });
   s.check(run.status === 201 && run.json && run.json.state === 'starting', 'starting the run failed: ' + run.status + ' ' + run.text.slice(0, 120));
   s.check(!run.text.includes(ghToken), 'the run row carries the git token');
   const wake = fake.wakes.find((w) => w.path === '/wake');
@@ -1147,7 +1147,7 @@ await scenario('P6', 'cloud run: account, run start, a real serve registers the 
 // the handoff, serves, and resumes the same session: transcript and file
 // change present. Host A then refuses a new run on the handed-off session.
 function cli(home, work, args) {
-  const r = spawnSync(MODRON, [...args, '--working-dir', work], {
+  const r = spawnSync(TEUMI, [...args, '--working-dir', work], {
     env: { ...process.env, HOME: home }, encoding: 'utf8', timeout: 120000,
   });
   return { status: r.status, out: `${r.stdout || ''}${r.stderr || ''}` };
@@ -1194,7 +1194,7 @@ await scenario('H1', 'handoff: host A exports a session with a file change; host
 
   const exp = cli(homeA, workA, ['handoff', 'export', '--session', sid, '--remote', 'origin']);
   s.check(exp.status === 0, 'export on host A failed: ' + exp.out);
-  const ref = /modron handoff import (\S+)/.exec(exp.out)?.[1];
+  const ref = /teumi handoff import (\S+)/.exec(exp.out)?.[1];
   s.check(Boolean(ref), 'export printed no import command: ' + exp.out);
   if (!ref) return;
 

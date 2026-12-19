@@ -1,7 +1,7 @@
 //! Real-terminal host for the unified client app: crossterm events in,
 //! ratatui frames out.
 //!
-//! With no flags it connects to the local server (`MODRON_URL`, else
+//! With no flags it connects to the local server (`TEUMI_URL`, else
 //! `ws://127.0.0.1:7699`). When nothing answers there it starts `teumi serve`
 //! as its own child and stops it on exit (`--keep-server` leaves it running).
 //! `--url <ws url>` connects to that server, `--demo` plays the built-in
@@ -274,6 +274,18 @@ mod terminal {
     }
 
     pub fn main() -> ExitCode {
+        // The same first-run move `teumi` does, for a user who starts the app
+        // directly (best effort: the path helpers also migrate on first use).
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let dir = |name: &str| {
+                std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+            };
+            let _ = teumi_types::brand::migrate_user_dirs(
+                std::path::Path::new(&home),
+                dir("XDG_STATE_HOME").as_deref(),
+                dir("XDG_CONFIG_HOME").as_deref(),
+            );
+        }
         let args = match startup::parse_args(std::env::args().skip(1)) {
             Ok(args) => args,
             Err(message) => {
@@ -285,10 +297,10 @@ mod terminal {
             println!("{}", startup::USAGE);
             return ExitCode::SUCCESS;
         }
-        let env_url = std::env::var("MODRON_URL").ok().filter(|s| !s.is_empty());
+        let env_url = teumi_types::brand::env_var("TEUMI_URL").filter(|s| !s.is_empty());
         let env = startup::Env { url: env_url.clone(), socket: default_socket_path() };
         let plan = startup::decide(&args, &env, startup::probe_ws, startup::probe_unix, || {
-            let env_bin = std::env::var("MODRON_BIN").ok();
+            let env_bin = teumi_types::brand::env_var("TEUMI_BIN");
             let path = std::env::var("PATH").ok();
             startup::find_bin(env_bin.as_deref(), exe_dir().as_deref(), path.as_deref(), |p| {
                 p.is_file()

@@ -336,7 +336,7 @@ fn cli_compacts_under_pressure_and_reports_it() {
         oai_tool_response(
             "c1",
             "bash",
-            json!({"command": "echo modron-e2e-start"}),
+            json!({"command": "echo teumi-e2e-start"}),
             &"initial scan of the login module. ".repeat(30),
             (100, 20),
         ),
@@ -369,7 +369,7 @@ fn cli_compacts_under_pressure_and_reports_it() {
     let output = Command::new(bin)
         .arg("review the login module")
         .args(["--provider", "openai-compat"])
-        .args(["--model", "modron-e2e-model"])
+        .args(["--model", "teumi-e2e-model"])
         .args(["--max-input-tokens", "12000"])
         .args(["--compact-threshold", "0.5"])
         .args(["--sessions-dir", sessions_dir.to_str().unwrap()])

@@ -1,7 +1,7 @@
-//! modron-daemon — the persistent engine server (Phase 9).
+//! teumi-daemon — the persistent engine server (Phase 9).
 //!
 //! `teumi daemon start` runs the agent engine as a background process
-//! listening on a Unix domain socket (`~/.modron/daemon.sock`). Sessions
+//! listening on a Unix domain socket (`~/.teumi/daemon.sock`). Sessions
 //! survive terminal close; `teumi chat` and `teumi tui` auto-connect as
 //! clients when the daemon is running (falling back to in-process when not).
 //!
@@ -33,13 +33,13 @@ const MAX_IN_FLIGHT_PER_CONN: usize = 64;
 /// The daemon's socket path.
 pub fn socket_path() -> anyhow::Result<PathBuf> {
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("no home directory"))?;
-    Ok(home.join(".modron").join("daemon.sock"))
+    Ok(teumi_core::brand::data_dir(&home).join("daemon.sock"))
 }
 
 /// The daemon's PID file (for status/stop).
 pub fn pid_file() -> anyhow::Result<PathBuf> {
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("no home directory"))?;
-    Ok(home.join(".modron").join("daemon.pid"))
+    Ok(teumi_core::brand::data_dir(&home).join("daemon.pid"))
 }
 
 // ---------------------------------------------------------------------------
@@ -456,9 +456,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn socket_path_is_under_modron_dir() {
+    fn socket_path_is_under_teumi_dir() {
         let path = socket_path().unwrap();
-        assert!(path.to_string_lossy().contains(".modron"));
+        assert!(path.to_string_lossy().contains(".teumi"));
         assert!(path.to_string_lossy().contains("daemon.sock"));
     }
 }

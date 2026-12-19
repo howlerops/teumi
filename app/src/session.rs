@@ -51,10 +51,10 @@ pub const LIST_WAIT: Duration = Duration::from_secs(2);
 pub const CONNECT_STALL: Duration = Duration::from_secs(3);
 
 /// Debug trace for the driver (T1, FINDINGS F14): appends one line per call
-/// to the file named by `MODRON_APP_TRACE`. Off unless the variable is set.
+/// to the file named by `TEUMI_APP_TRACE`. Off unless the variable is set.
 pub fn trace(line: impl AsRef<str>) {
     use std::io::Write;
-    let Some(path) = std::env::var_os("MODRON_APP_TRACE") else {
+    let Some(path) = teumi_types::brand::env_var_os("TEUMI_APP_TRACE") else {
         return;
     };
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -271,7 +271,7 @@ impl Live {
 pub fn spawn(options: LiveOptions) -> std::io::Result<Live> {
     let (live, actions, out) = Live::channels();
     let status = Arc::clone(&live.status);
-    std::thread::Builder::new().name("modron-session".into()).spawn(move || {
+    std::thread::Builder::new().name("teumi-session".into()).spawn(move || {
         if let Some(mut driver) = Driver::start(options, status, actions, out) {
             while driver.step() {
                 std::thread::sleep(TICK);

@@ -1,8 +1,8 @@
 //! Provider credential store — shared by the CLI (`teumi auth`) and the
 //! TUI (`/auth`), so both read and write the same truth.
 //!
-//! Keys live as `export <VAR>="<key>"` lines in `~/.config/modron/env`
-//! (0600; or `<MODRON_CONFIG>/env` when that override is set, matching the
+//! Keys live as `export <VAR>="<key>"` lines in `~/.config/teumi/env`
+//! (0600; or `<TEUMI_CONFIG>/env` when that override is set, matching the
 //! theme-dir convention). First-run onboarding, `teumi auth set`, and the
 //! TUI `/auth <provider> <key>` command all write here; every launch path
 //! (TUI, one-shot, daemon) sources the file into the process environment,
@@ -115,7 +115,7 @@ pub fn oauth_capable(provider_id: &str) -> bool {
 }
 
 /// Whether stored sign-in tokens exist for an OAuth-capable provider
-/// (`~/.modron/auth/<provider>.json`).
+/// (`~/.teumi/auth/<provider>.json`).
 pub fn oauth_signed_in(provider_id: &str) -> bool {
     let file = match provider_id {
         "anthropic" => oauth::auth_file(),
@@ -164,7 +164,7 @@ pub fn open_browser(url: &str) -> bool {
 
 /// The env file where keys are saved.
 pub fn env_file() -> std::io::Result<std::path::PathBuf> {
-    if let Ok(dir) = std::env::var("MODRON_CONFIG") {
+    if let Some(dir) = crate::brand::env_var("TEUMI_CONFIG") {
         // Same convention as `teumi-cli::config::config_path`: the
         // variable names the config DIRECTORY. An empty value means unset.
         if !dir.is_empty() {
@@ -172,10 +172,8 @@ pub fn env_file() -> std::io::Result<std::path::PathBuf> {
         }
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    Ok(std::path::PathBuf::from(home)
-        .join(".config")
-        .join("teumi")
-        .join("env"))
+    // `~/.config/teumi`, moved from `~/.config/teumi` on first use.
+    Ok(crate::brand::config_dir(std::path::Path::new(&home)).join("env"))
 }
 
 /// Parse every `export VAR="value"` line of an env file into pairs.
@@ -308,7 +306,7 @@ struct TokenFiles {
     openai: std::path::PathBuf,
 }
 
-/// Remove what MODRON stored for one provider: its key line in the env
+/// Remove what Teumi stored for one provider: its key line in the env
 /// file and its own OAuth tokens. Never touches another tool's credential
 /// files. When nothing is stored Teumi holds but another tool's sign-in
 /// is discovered, the call is refused and nothing is changed.
@@ -737,7 +735,7 @@ pub mod discovery {
 
         // Codex CLI (ChatGPT subscription): ~/.codex/auth.json, tokens
         // nested under "tokens" (older builds stored them flat).
-        if !modron_chatgpt_stored_in(home) {
+        if !teumi_chatgpt_stored_in(home) {
             if let Some(text) = read_file(&home.join(".codex").join("auth.json")) {
                 if let Some(credentials) = parse_codex_auth(&text) {
                     found.push(DetectedSignin {
@@ -753,7 +751,7 @@ pub mod discovery {
         // keychain item (probe injectable — tests must stay hermetic).
         // Anthropic refresh tokens ROTATE — imported copies go stale
         // when either side refreshes (re-import fixes).
-        if !modron_anthropic_stored_in(home) {
+        if !teumi_anthropic_stored_in(home) {
             let file = home.join(".claude").join(".credentials.json");
             if let Some(text) = read_file(&file) {
                 if let Some(credentials) = parse_claude_credentials(&text) {
@@ -864,15 +862,15 @@ pub mod discovery {
             .filter(|t| !t.trim().is_empty())
     }
 
-    fn modron_chatgpt_stored_in(home: &Path) -> bool {
-        home.join(".modron")
+    fn teumi_chatgpt_stored_in(home: &Path) -> bool {
+        crate::brand::data_dir(home)
             .join("auth")
             .join("openai.json")
             .exists()
     }
 
-    fn modron_anthropic_stored_in(home: &Path) -> bool {
-        home.join(".modron")
+    fn teumi_anthropic_stored_in(home: &Path) -> bool {
+        crate::brand::data_dir(home)
             .join("auth")
             .join("anthropic.json")
             .exists()
@@ -1103,7 +1101,7 @@ pub mod discovery {
         }
 
         #[test]
-        fn skips_stores_modron_already_owns() {
+        fn skips_stores_teumi_already_owns() {
             let home = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(home.path().join(".codex")).unwrap();
             std::fs::write(
@@ -1113,6 +1111,24 @@ pub mod discovery {
             .unwrap();
             // Teumi already has a ChatGPT sign-in: the codex store is not
             // importable, and nothing else is present.
+            std::fs::create_dir_all(home.path().join(".teumi").join("auth")).unwrap();
+            std::fs::write(
+                home.path().join(".teumi").join("auth").join("openai.json"),
+                "{}",
+            )
+            .unwrap();
+            assert!(find_existing_signins_with(home.path(), || None).is_empty());
+        }
+
+        #[test]
+        fn an_old_modron_sign_in_is_found_and_moved_to_the_new_directory() {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+            std::fs::write(
+                home.path().join(".codex").join("auth.json"),
+                codex_fixture(Some("acc-9")),
+            )
+            .unwrap();
             std::fs::create_dir_all(home.path().join(".modron").join("auth")).unwrap();
             std::fs::write(
                 home.path().join(".modron").join("auth").join("openai.json"),
@@ -1120,6 +1136,8 @@ pub mod discovery {
             )
             .unwrap();
             assert!(find_existing_signins_with(home.path(), || None).is_empty());
+            // The data moved to ~/.teumi; ~/.modron is a link to it.
+            assert!(home.path().join(".teumi/auth/openai.json").exists());
         }
     }
 }
@@ -1325,8 +1343,8 @@ mod remove_credential_tests {
         (
             home.join(".config").join("teumi").join("env"),
             TokenFiles {
-                anthropic: home.join(".modron").join("auth").join("anthropic.json"),
-                openai: home.join(".modron").join("auth").join("openai.json"),
+                anthropic: home.join(".teumi").join("auth").join("anthropic.json"),
+                openai: home.join(".teumi").join("auth").join("openai.json"),
             },
         )
     }
@@ -1903,8 +1921,7 @@ button{background:#121214;color:#f7f7f8}
         if tokens.account_id.is_some() && tokens.email.is_some() && org_ok {
             return Ok(());
         }
-        let version = std::env::var("MODRON_CLAUDE_CODE_VERSION")
-            .ok()
+        let version = crate::brand::env_var("TEUMI_CLAUDE_CODE_VERSION")
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "2.1.336".into());
         let client = oauth_client()?;
@@ -2340,11 +2357,11 @@ button{background:#121214;color:#f7f7f8}
             .map(String::from)
     }
 
-    /// Token storage: `~/.modron/auth/anthropic.json`, 0600.
+    /// Token storage: `~/.teumi/auth/anthropic.json`, 0600 (moved from
+    /// `~/.teumi` on first use).
     pub fn auth_file() -> anyhow::Result<PathBuf> {
         let home = std::env::var("HOME").map_err(|_| anyhow!("no home directory"))?;
-        Ok(std::path::PathBuf::from(home)
-            .join(".modron")
+        Ok(crate::brand::data_dir(std::path::Path::new(&home))
             .join("auth")
             .join("anthropic.json"))
     }
@@ -2965,8 +2982,7 @@ button{background:#121214;color:#f7f7f8}
 
         pub fn token_file() -> anyhow::Result<PathBuf> {
             let home = std::env::var("HOME").map_err(|_| anyhow!("no home directory"))?;
-            Ok(std::path::PathBuf::from(home)
-                .join(".modron")
+            Ok(crate::brand::data_dir(std::path::Path::new(&home))
                 .join("auth")
                 .join("openai.json"))
         }
@@ -3198,7 +3214,7 @@ button{background:#121214;color:#f7f7f8}
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let dir = std::env::temp_dir().join(format!(
-                "modron-chatgpt-{tag}-{}-{nanos}",
+                "teumi-chatgpt-{tag}-{}-{nanos}",
                 std::process::id()
             ));
             std::fs::create_dir_all(&dir).unwrap();

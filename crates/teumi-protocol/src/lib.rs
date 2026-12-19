@@ -840,7 +840,7 @@ pub struct PersonaWire {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
     /// Where the agent is defined (`built-in`, `.claude/agents`,
-    /// `.modron/agents`, `config.toml`, ...). Absent on older servers.
+    /// `.teumi/agents`, `config.toml`, ...). Absent on older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }

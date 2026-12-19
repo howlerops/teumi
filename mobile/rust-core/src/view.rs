@@ -155,7 +155,7 @@ pub fn welcome_lines(model: &str, version: &str) -> Vec<String> {
 }
 
 /// [`welcome_lines`] with the folder the session runs in, as its own row
-/// under the model (`in ~/code/modron`). Before the first snapshot names a
+/// under the model (`in ~/code/teumi`). Before the first snapshot names a
 /// model the model part is left out, so the row never reads `model  ·`.
 pub fn welcome_lines_in(model: &str, version: &str, folder: Option<&str>) -> Vec<String> {
     let keys = if model.trim().is_empty() {
@@ -190,7 +190,7 @@ pub fn display_folder(path: &str, home: Option<&str>) -> String {
 }
 
 /// The last part of the current session's folder (`teumi` for
-/// `/home/me/src/modron`), from its row in the session list; `None` before
+/// `/home/me/src/teumi`), from its row in the session list; `None` before
 /// the list arrives or for a session the server reports no folder for.
 pub fn session_folder_name(vm: &SessionViewModel) -> Option<String> {
     let id = vm.session_id?;
@@ -3723,7 +3723,7 @@ mod tests {
             "created_at": "2026-12-15T00:00:00Z",
             "updated_at": "2026-12-15T00:00:00Z",
             "message_count": 1,
-            "working_dir": "/home/me/src/modron/",
+            "working_dir": "/home/me/src/teumi/",
         }))
         .unwrap();
         vm.sessions = vec![row];
@@ -3983,9 +3983,9 @@ mod tests {
 
     #[test]
     fn the_welcome_leaves_out_an_unknown_model_and_names_the_folder() {
-        let lines = welcome_lines_in("", "0.2.0", Some("~/code/modron"));
+        let lines = welcome_lines_in("", "0.2.0", Some("~/code/teumi"));
         assert_eq!(lines[4], format!("  {WELCOME_KEYS}"));
-        assert_eq!(lines[5], "  in ~/code/modron");
+        assert_eq!(lines[5], "  in ~/code/teumi");
         assert_eq!(welcome_lines_in("m", "0.2.0", None).len(), 6);
         assert_eq!(
             display_folder("/home/j/code/x", Some("/home/j")),
@@ -4497,9 +4497,9 @@ mod task_copy_tests {
     #[test]
     fn learn_names_the_skill_file_with_the_slug() {
         let text = learn_task("Fix the Parser!");
-        assert!(text.contains(".modron/skills/fix-the-parser/SKILL.md"));
+        assert!(text.contains(".teumi/skills/fix-the-parser/SKILL.md"));
         assert!(text.contains("(name: fix-the-parser, description: one line)"));
-        assert!(learn_task("").contains(".modron/skills/session-skill/SKILL.md"));
+        assert!(learn_task("").contains(".teumi/skills/session-skill/SKILL.md"));
     }
 
     #[test]

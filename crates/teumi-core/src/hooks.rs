@@ -5,16 +5,16 @@
 //! without touching harness code. `post_tool` failures are logged, never
 //! blocking.
 //!
-//! Hook contract (env vars, always set): `MODRON_TOOL_NAME`,
-//! `MODRON_TOOL_ARGS` (compact JSON), `MODRON_SESSION_ID`, and for
-//! `post_tool` also `MODRON_TOOL_EXIT_CODE` ("0"/"1" — the tool's
+//! Hook contract (env vars, always set): `TEUMI_TOOL_NAME`,
+//! `TEUMI_TOOL_ARGS` (compact JSON), `TEUMI_SESSION_ID`, and for
+//! `post_tool` also `TEUMI_TOOL_EXIT_CODE` ("0"/"1" — the tool's
 //! `ToolOutcome::is_error`, not the shell's).
 //!
 //! Large arguments: Linux rejects a single environment string over 128 KiB
 //! (E2BIG), which would make every large `write` fail its spawn and, for a
-//! `pre_tool` hook, be vetoed. So `MODRON_TOOL_ARGS` is capped at
+//! `pre_tool` hook, be vetoed. So `TEUMI_TOOL_ARGS` is capped at
 //! [`MAX_ENV_ARGS_BYTES`] (truncated on a char boundary, suffixed with
-//! ` ...[truncated]`) and `MODRON_TOOL_ARGS_TRUNCATED=1` is set when that
+//! ` ...[truncated]`) and `TEUMI_TOOL_ARGS_TRUNCATED=1` is set when that
 //! happens. The FULL, untruncated arguments JSON is always written to the
 //! hook's stdin, which is then closed. Hooks that need complete arguments
 //! must read stdin.
@@ -27,7 +27,7 @@
 //! async executor via `tokio::process` with an explicit timeout; acceptable
 //! for the one-shot CLI.
 
-use crate::{Error, Result};
+use crate::{brand, Error, Result};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,14 +35,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// Default wall-clock budget for one hook invocation.
 pub const HOOK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Largest `MODRON_TOOL_ARGS` value placed in the environment, in bytes.
+/// Largest `TEUMI_TOOL_ARGS` value placed in the environment, in bytes.
 /// Above this the value is truncated and the full JSON goes on stdin.
 pub const MAX_ENV_ARGS_BYTES: usize = 32 * 1024;
 
 /// Env var carrying the (possibly truncated) tool arguments JSON.
-const TOOL_ARGS_VAR: &str = "MODRON_TOOL_ARGS";
-/// Env var set to "1" when `MODRON_TOOL_ARGS` was truncated.
-const TOOL_ARGS_TRUNCATED_VAR: &str = "MODRON_TOOL_ARGS_TRUNCATED";
+const TOOL_ARGS_VAR: &str = "TEUMI_TOOL_ARGS";
+/// Env var set to "1" when `TEUMI_TOOL_ARGS` was truncated.
+const TOOL_ARGS_TRUNCATED_VAR: &str = "TEUMI_TOOL_ARGS_TRUNCATED";
 /// Suffix appended to a truncated env value.
 const TRUNCATION_SUFFIX: &str = " ...[truncated]";
 
@@ -97,8 +97,9 @@ const SCRUB_EXEMPT: &[&str] = &[
 ];
 
 /// Prefix of the Teumi hook/tool contract variables; never treated as
-/// secrets, whatever follows the prefix.
-const TOOL_CONTRACT_PREFIX: &str = "MODRON_TOOL_";
+/// secrets, whatever follows the prefix. The pre-rename `MODRON_TOOL_`
+/// variables are the same contract (hooks receive both).
+const TOOL_CONTRACT_PREFIX: &str = "TEUMI_TOOL_";
 
 /// Name suffixes that mark a model-provider credential (matched
 /// case-insensitively). Deliberately narrow: generic `_TOKEN` / `_SECRET` /
@@ -107,16 +108,17 @@ const TOOL_CONTRACT_PREFIX: &str = "MODRON_TOOL_";
 /// `CARGO_REGISTRY_TOKEN`, database passwords for tests) to do its job.
 const SECRET_SUFFIXES: &[&str] = &["_API_KEY"];
 
-/// Teumi's own non-`_API_KEY` credentials, by exact name.
+/// Teumi's own non-`_API_KEY` credentials, by exact (`TEUMI_*`) name; the
+/// pre-rename `MODRON_*` spelling of each is matched too ([`is_secret_env`]).
 const SECRET_EXACT: &[&str] = &[
     "GITHUB_MODELS_TOKEN",
-    "MODRON_GITHUB_TOKEN",
-    "MODRON_DEVICE_TOKEN",
-    "MODRON_PUBLISH_TOKEN",
+    "TEUMI_GITHUB_TOKEN",
+    "TEUMI_DEVICE_TOKEN",
+    "TEUMI_PUBLISH_TOKEN",
     // The cloud container's git token (handed to `teumi serve` for the
     // handoff push only) and the portal host token (PLAN 10.10).
-    "MODRON_GIT_TOKEN",
-    "MODRON_HOST_TOKEN",
+    "TEUMI_GIT_TOKEN",
+    "TEUMI_HOST_TOKEN",
 ];
 
 /// Name prefixes that mark a provider credential or config (matched
@@ -128,6 +130,11 @@ const SECRET_PREFIXES: &[&str] = &["ANTHROPIC_", "OPENAI_", "ZAI_"];
 /// Matching is case-insensitive.
 pub fn is_secret_env(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
+    // One namespace to judge: `MODRON_X` is `TEUMI_X`.
+    let upper = match upper.strip_prefix(brand::LEGACY_ENV_PREFIX) {
+        Some(rest) => format!("{}{rest}", brand::ENV_PREFIX),
+        None => upper,
+    };
     if upper.starts_with(TOOL_CONTRACT_PREFIX) || SCRUB_EXEMPT.contains(&upper.as_str()) {
         return false;
     }
@@ -178,11 +185,37 @@ mod scrub_tests {
 
     #[test]
     fn cloud_run_token_names_are_secret_by_name() {
-        assert!(is_secret_env("MODRON_GIT_TOKEN"));
+        assert!(is_secret_env("TEUMI_GIT_TOKEN"));
         assert!(is_secret_env("modron_host_token"));
-        assert!(is_secret_env("MODRON_PUBLISH_TOKEN"));
-        assert!(!is_secret_env("MODRON_RUN_ID"));
+        assert!(is_secret_env("TEUMI_PUBLISH_TOKEN"));
+        assert!(!is_secret_env("TEUMI_RUN_ID"));
         assert!(!is_secret_env("PATH"));
+    }
+
+    #[test]
+    fn the_old_prefix_is_scrubbed_exactly_like_the_new_one() {
+        for name in [
+            "MODRON_GITHUB_TOKEN",
+            "MODRON_DEVICE_TOKEN",
+            "MODRON_PUBLISH_TOKEN",
+            "MODRON_GIT_TOKEN",
+            "MODRON_HOST_TOKEN",
+            "TEUMI_GITHUB_TOKEN",
+            "TEUMI_DEVICE_TOKEN",
+        ] {
+            assert!(is_secret_env(name), "{name}");
+            assert!(is_secret_env(&name.to_ascii_lowercase()), "{name}");
+        }
+        // Non-secret contract variables stay visible under both prefixes.
+        for name in [
+            "MODRON_RUN_ID",
+            "TEUMI_RUN_ID",
+            "MODRON_TOOL_NAME",
+            "TEUMI_TOOL_API_KEY",
+            "MODRON_TOOL_API_KEY",
+        ] {
+            assert!(!is_secret_env(name), "{name}");
+        }
     }
 
     #[test]
@@ -200,14 +233,15 @@ mod scrub_tests {
     #[test]
     fn scrub_selects_the_token_names_and_keeps_the_rest() {
         let env = pairs(&[
-            ("MODRON_GIT_TOKEN", "t1"),
-            ("MODRON_HOST_TOKEN", "h1"),
-            ("MODRON_PUBLISH_TOKEN", "p1"),
+            ("TEUMI_GIT_TOKEN", "t1"),
+            ("TEUMI_HOST_TOKEN", "h1"),
+            ("TEUMI_PUBLISH_TOKEN", "p1"),
+            ("MODRON_HOST_TOKEN", "h0"),
             ("GIT_CONFIG_COUNT", "1"),
             ("GIT_CONFIG_KEY_0", "http.extraHeader"),
             ("GIT_CONFIG_VALUE_0", "Authorization: Basic eC1hY2Nlc3M="),
             ("PATH", "/usr/bin"),
-            ("MODRON_RUN_ID", "run-1"),
+            ("TEUMI_RUN_ID", "run-1"),
         ]);
         let mut names: Vec<String> = secret_env_names_in(env)
             .into_iter()
@@ -218,9 +252,10 @@ mod scrub_tests {
             names,
             vec![
                 "GIT_CONFIG_VALUE_0",
-                "MODRON_GIT_TOKEN",
                 "MODRON_HOST_TOKEN",
-                "MODRON_PUBLISH_TOKEN",
+                "TEUMI_GIT_TOKEN",
+                "TEUMI_HOST_TOKEN",
+                "TEUMI_PUBLISH_TOKEN",
             ]
         );
     }
@@ -265,7 +300,7 @@ impl Drop for HookGroup {
 /// timeout counts as a veto (for pre-tool hooks; post-tool callers ignore
 /// `blocked` and just log).
 ///
-/// `MODRON_TOOL_ARGS` is capped in the environment (see the module docs); the
+/// `TEUMI_TOOL_ARGS` is capped in the environment (see the module docs); the
 /// full value is always written to the hook's stdin, which is then closed.
 /// A timed-out hook is killed, as is one whose future is dropped.
 pub async fn run_hook(
@@ -307,7 +342,11 @@ async fn spawn_hook(
     command
         .arg("-c")
         .arg(cmd)
-        .envs(child_envs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .envs(
+            brand::with_legacy_twins(child_envs.to_vec())
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -413,32 +452,32 @@ fn log_lifecycle(hook: &'static str, result: Result<HookOutcome>) {
     }
 }
 
-/// Runs the `session_start` hook. Env: `MODRON_EVENT=session_start`,
-/// `MODRON_SESSION_ID`, `MODRON_WORKING_DIR`. Observe-only: a failure or a
+/// Runs the `session_start` hook. Env: `TEUMI_EVENT=session_start`,
+/// `TEUMI_SESSION_ID`, `TEUMI_WORKING_DIR`. Observe-only: a failure or a
 /// timeout is logged and never fails the run.
 pub async fn run_session_start_hook(cmd: &str, session_id: &str, working_dir: &str) {
     let envs = vec![
-        ("MODRON_EVENT".to_string(), "session_start".to_string()),
-        ("MODRON_SESSION_ID".to_string(), session_id.to_string()),
-        ("MODRON_WORKING_DIR".to_string(), working_dir.to_string()),
+        ("TEUMI_EVENT".to_string(), "session_start".to_string()),
+        ("TEUMI_SESSION_ID".to_string(), session_id.to_string()),
+        ("TEUMI_WORKING_DIR".to_string(), working_dir.to_string()),
     ];
     log_lifecycle("session_start", run_hook(cmd, &envs, HOOK_TIMEOUT).await);
 }
 
-/// Runs the `turn_end` hook. Env: `MODRON_EVENT=turn_end`, `MODRON_SESSION_ID`,
-/// `MODRON_WORKING_DIR`, `MODRON_TURN`, `MODRON_MODEL`, `MODRON_TOOL_CALLS`.
+/// Runs the `turn_end` hook. Env: `TEUMI_EVENT=turn_end`, `TEUMI_SESSION_ID`,
+/// `TEUMI_WORKING_DIR`, `TEUMI_TURN`, `TEUMI_MODEL`, `TEUMI_TOOL_CALLS`.
 /// Stdin is a small JSON object with the same facts plus `input_tokens` and
 /// `output_tokens`. Observe-only: failures are logged, never propagated.
 pub async fn run_turn_end_hook(cmd: &str, facts: TurnEndFacts<'_>) {
     let turn = facts.turn.to_string();
     let tool_calls = facts.tool_calls.to_string();
     let envs: Vec<(String, String)> = [
-        ("MODRON_EVENT", "turn_end"),
-        ("MODRON_SESSION_ID", facts.session_id),
-        ("MODRON_WORKING_DIR", facts.working_dir),
-        ("MODRON_TURN", turn.as_str()),
-        ("MODRON_MODEL", facts.model),
-        ("MODRON_TOOL_CALLS", tool_calls.as_str()),
+        ("TEUMI_EVENT", "turn_end"),
+        ("TEUMI_SESSION_ID", facts.session_id),
+        ("TEUMI_WORKING_DIR", facts.working_dir),
+        ("TEUMI_TURN", turn.as_str()),
+        ("TEUMI_MODEL", facts.model),
+        ("TEUMI_TOOL_CALLS", tool_calls.as_str()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -567,11 +606,11 @@ mod tests {
         let stdin_out = dir.path().join("stdin.json");
         let flag = dir.path().join("flag.txt");
         let args = format!("{{\"content\":\"{}\"}}", "a".repeat(300 * 1024));
-        let envs = vec![("MODRON_TOOL_ARGS".to_string(), args.clone())];
+        let envs = vec![("TEUMI_TOOL_ARGS".to_string(), args.clone())];
         // Env value must be capped (well under the 128 KiB single-string limit).
         let script = format!(
-            "cat > {stdin}; printf '%s' \"$MODRON_TOOL_ARGS_TRUNCATED\" > {flag}; \
-             test \"${{#MODRON_TOOL_ARGS}}\" -le 40000",
+            "cat > {stdin}; printf '%s' \"$TEUMI_TOOL_ARGS_TRUNCATED\" > {flag}; \
+             test \"${{#TEUMI_TOOL_ARGS}}\" -le 40000",
             stdin = stdin_out.display(),
             flag = flag.display(),
         );
@@ -600,14 +639,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let env_out = dir.path().join("env.txt");
         let script = format!(
-            "printf '%s|%s|%s' \"$MODRON_TOOL_NAME\" \"$MODRON_SESSION_ID\" \"$MODRON_TOOL_ARGS\" > {}",
+            "printf '%s|%s|%s' \"$TEUMI_TOOL_NAME\" \"$TEUMI_SESSION_ID\" \"$TEUMI_TOOL_ARGS\" > {}",
             env_out.display()
         );
         let envs = vec![
-            ("MODRON_TOOL_NAME".to_string(), "write".to_string()),
-            ("MODRON_SESSION_ID".to_string(), "sess-123".to_string()),
+            ("TEUMI_TOOL_NAME".to_string(), "write".to_string()),
+            ("TEUMI_SESSION_ID".to_string(), "sess-123".to_string()),
             (
-                "MODRON_TOOL_ARGS".to_string(),
+                "TEUMI_TOOL_ARGS".to_string(),
                 "{\"path\":\"a.txt\"}".to_string(),
             ),
         ];
@@ -617,6 +656,29 @@ mod tests {
         assert!(!out.blocked);
         let captured = std::fs::read_to_string(&env_out).unwrap();
         assert_eq!(captured, "write|sess-123|{\"path\":\"a.txt\"}");
+    }
+
+    #[tokio::test]
+    async fn hooks_also_get_the_old_modron_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let env_out = dir.path().join("env.txt");
+        let script = format!(
+            "printf '%s|%s|%s' \"$MODRON_TOOL_NAME\" \"$MODRON_SESSION_ID\" \"$MODRON_TOOL_ARGS\" > {}",
+            env_out.display()
+        );
+        let envs = vec![
+            ("TEUMI_TOOL_NAME".to_string(), "write".to_string()),
+            ("TEUMI_SESSION_ID".to_string(), "sess-9".to_string()),
+            ("TEUMI_TOOL_ARGS".to_string(), "{}".to_string()),
+        ];
+        let out = run_hook(&script, &envs, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!out.blocked);
+        assert_eq!(
+            std::fs::read_to_string(&env_out).unwrap(),
+            "write|sess-9|{}"
+        );
     }
 
     #[test]
@@ -632,6 +694,7 @@ mod tests {
             "Stripe_Api_Key",
             "GITHUB_MODELS_TOKEN",
             "modron_device_token",
+            "teumi_device_token",
         ];
         for name in secret {
             assert!(is_secret_env(name), "{name} should be scrubbed");
@@ -651,10 +714,11 @@ mod tests {
             "RUSTUP_HOME",
             "SSH_AUTH_SOCK",
             "path",
+            "TEUMI_TOOL_NAME",
+            "TEUMI_TOOL_ARGS",
+            "TEUMI_TOOL_API_KEY",
             "MODRON_TOOL_NAME",
-            "MODRON_TOOL_ARGS",
-            "MODRON_TOOL_API_KEY",
-            "MODRON_SESSION_ID",
+            "TEUMI_SESSION_ID",
             "TOKENIZER_DIR",
             "MY_TOKEN_DIR",
             "SECRETARY",
@@ -668,48 +732,48 @@ mod tests {
     #[test]
     fn scrub_std_command_removes_secret_vars_only() {
         // Unique name: no other test reads or sets it.
-        std::env::set_var("MODRON_TEST_STD_API_KEY", "sekrit-std");
+        std::env::set_var("TEUMI_TEST_STD_API_KEY", "sekrit-std");
         let mut cmd = std::process::Command::new("sh");
         scrub_std_command(&mut cmd);
         let out = cmd
             .arg("-c")
-            .arg("printf '%s|%s' \"${MODRON_TEST_STD_API_KEY-unset}\" \"${PATH:+path}\"")
+            .arg("printf '%s|%s' \"${TEUMI_TEST_STD_API_KEY-unset}\" \"${PATH:+path}\"")
             .output()
             .unwrap();
-        std::env::remove_var("MODRON_TEST_STD_API_KEY");
+        std::env::remove_var("TEUMI_TEST_STD_API_KEY");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "unset|path");
     }
 
     #[tokio::test]
     async fn scrub_tokio_command_removes_secret_vars_only() {
         // Unique name: no other test reads or sets it.
-        std::env::set_var("MODRON_TEST_TOKIO_API_KEY", "sekrit-tokio");
+        std::env::set_var("TEUMI_TEST_TOKIO_API_KEY", "sekrit-tokio");
         let mut cmd = tokio::process::Command::new("sh");
         scrub_tokio_command(&mut cmd);
         let out = cmd
             .arg("-c")
-            .arg("printf '%s|%s' \"${MODRON_TEST_TOKIO_API_KEY-unset}\" \"${PATH:+path}\"")
+            .arg("printf '%s|%s' \"${TEUMI_TEST_TOKIO_API_KEY-unset}\" \"${PATH:+path}\"")
             .output()
             .await
             .unwrap();
-        std::env::remove_var("MODRON_TEST_TOKIO_API_KEY");
+        std::env::remove_var("TEUMI_TEST_TOKIO_API_KEY");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "unset|path");
     }
 
     #[tokio::test]
     async fn hook_env_does_not_leak_provider_secret() {
         // Unique name: no other test reads or sets it.
-        std::env::set_var("MODRON_TEST_HOOK_API_KEY", "sekrit-hook");
+        std::env::set_var("TEUMI_TEST_HOOK_API_KEY", "sekrit-hook");
         let dir = tempfile::tempdir().unwrap();
         let seen = dir.path().join("seen.txt");
         let script = format!(
-            "printf '%s' \"${{MODRON_TEST_HOOK_API_KEY-unset}}\" > {}",
+            "printf '%s' \"${{TEUMI_TEST_HOOK_API_KEY-unset}}\" > {}",
             seen.display()
         );
         let out = run_hook(&script, &[], Duration::from_secs(5))
             .await
             .unwrap();
-        std::env::remove_var("MODRON_TEST_HOOK_API_KEY");
+        std::env::remove_var("TEUMI_TEST_HOOK_API_KEY");
         assert!(!out.blocked, "{}", out.message);
         assert_eq!(std::fs::read_to_string(&seen).unwrap(), "unset");
     }
@@ -719,7 +783,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let seen = dir.path().join("start.txt");
         let cmd = format!(
-            "printf '%s|%s|%s' \"$MODRON_EVENT\" \"$MODRON_SESSION_ID\" \"$MODRON_WORKING_DIR\" > {}",
+            "printf '%s|%s|%s' \"$TEUMI_EVENT\" \"$TEUMI_SESSION_ID\" \"$TEUMI_WORKING_DIR\" > {}",
             seen.display()
         );
         run_session_start_hook(&cmd, "sess-9", "/work/dir").await;
@@ -737,7 +801,7 @@ mod tests {
         let env_out = dir.path().join("env.txt");
         let stdin_out = dir.path().join("stdin.json");
         let cmd = format!(
-            "printf '%s|%s|%s|%s|%s|%s' \"$MODRON_EVENT\" \"$MODRON_SESSION_ID\" \"$MODRON_TURN\" \"$MODRON_MODEL\" \"$MODRON_TOOL_CALLS\" \"$MODRON_WORKING_DIR\" > {env}; cat > {stdin}",
+            "printf '%s|%s|%s|%s|%s|%s' \"$TEUMI_EVENT\" \"$TEUMI_SESSION_ID\" \"$TEUMI_TURN\" \"$TEUMI_MODEL\" \"$TEUMI_TOOL_CALLS\" \"$TEUMI_WORKING_DIR\" > {env}; cat > {stdin}",
             env = env_out.display(),
             stdin = stdin_out.display()
         );
@@ -771,11 +835,11 @@ mod tests {
     #[tokio::test]
     async fn turn_end_hook_env_does_not_leak_provider_secret() {
         // Unique name: no other test reads or sets it.
-        std::env::set_var("MODRON_TEST_TURN_API_KEY", "sekrit-turn");
+        std::env::set_var("TEUMI_TEST_TURN_API_KEY", "sekrit-turn");
         let dir = tempfile::tempdir().unwrap();
         let seen = dir.path().join("seen.txt");
         let cmd = format!(
-            "printf '%s' \"${{MODRON_TEST_TURN_API_KEY-unset}}\" > {}",
+            "printf '%s' \"${{TEUMI_TEST_TURN_API_KEY-unset}}\" > {}",
             seen.display()
         );
         run_turn_end_hook(
@@ -791,7 +855,7 @@ mod tests {
             },
         )
         .await;
-        std::env::remove_var("MODRON_TEST_TURN_API_KEY");
+        std::env::remove_var("TEUMI_TEST_TURN_API_KEY");
         assert_eq!(std::fs::read_to_string(&seen).unwrap(), "unset");
     }
 

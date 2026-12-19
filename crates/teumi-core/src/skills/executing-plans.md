@@ -15,7 +15,7 @@ and tool results carry the record.
 
 ## The ledger
 
-`.modron/sdd/<plan-slug>/progress.md`, first line names the plan file:
+`.teumi/sdd/<plan-slug>/progress.md`, first line names the plan file:
 
     # <plan-slug> — executing docs/plans/....md
     Task 1: in progress

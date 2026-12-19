@@ -4,7 +4,7 @@
 //! the bundle allow-list) is shared with the git carrier in `handoff.rs`.
 //!
 //! Teumi shells out to the `furrow` CLI, found on PATH or named by
-//! `MODRON_FURROW_BIN`. Furrow 0.3.7 reads its own settings from the
+//! `TEUMI_FURROW_BIN`. Furrow 0.3.7 reads its own settings from the
 //! environment; teumi never reads them from config and never prints them:
 //!
 //! - `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` (or
@@ -39,7 +39,7 @@ use teumi_store::JsonlSessionStore;
 /// Env var that holds the workspace recovery key (read by furrow `clone`).
 pub const RECOVERY_KEY_ENV: &str = "FURROW_RECOVERY_KEY";
 /// Env var that names the furrow binary to run instead of the one on PATH.
-pub const BIN_ENV: &str = "MODRON_FURROW_BIN";
+pub const BIN_ENV: &str = "TEUMI_FURROW_BIN";
 /// Env vars whose values must never appear in an error message.
 const SECRET_ENVS: [&str; 3] = [
     "AWS_SECRET_ACCESS_KEY",
@@ -76,15 +76,14 @@ pub struct Furrow {
 }
 
 impl Furrow {
-    /// The production runner: `MODRON_FURROW_BIN` or `furrow` on PATH, and the
+    /// The production runner: `TEUMI_FURROW_BIN` or `furrow` on PATH, and the
     /// recovery key from `FURROW_RECOVERY_KEY`.
     pub fn from_env() -> Result<Self> {
         let bin = locate(
-            std::env::var_os(BIN_ENV).as_deref(),
+            teumi_core::brand::env_var_os(BIN_ENV).as_deref(),
             std::env::var_os("PATH").as_deref(),
         )?;
-        let recovery_key = std::env::var(RECOVERY_KEY_ENV)
-            .ok()
+        let recovery_key = teumi_core::brand::env_var(RECOVERY_KEY_ENV)
             .map(|key| key.trim().to_string())
             .filter(|key| !key.is_empty())
             .with_context(|| {
@@ -108,7 +107,7 @@ impl Furrow {
                 .iter()
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.clone())
-                .or_else(|| std::env::var(name).ok());
+                .or_else(|| teumi_core::brand::env_var(name));
             if let Some(value) = value {
                 if value.len() >= 8 {
                     out.push(value);
@@ -155,7 +154,7 @@ fn redact(text: &str, secrets: &[String]) -> String {
         })
 }
 
-/// Finds the furrow binary: the `MODRON_FURROW_BIN` path when set, else the
+/// Finds the furrow binary: the `TEUMI_FURROW_BIN` path when set, else the
 /// first `furrow` on `path`. Pure, so tests pass the variables directly.
 pub fn locate(bin_env: Option<&OsStr>, path: Option<&OsStr>) -> Result<PathBuf> {
     if let Some(bin) = bin_env {
@@ -181,7 +180,16 @@ pub fn locate(bin_env: Option<&OsStr>, path: Option<&OsStr>) -> Result<PathBuf> 
     )
 }
 
-/// The furrow namespace of a session: one workspace per session.
+/// Where the bundle sits inside a furrow snapshot, in lookup order. The
+/// exporter writes the first (what every release so far reads); the importer
+/// accepts both.
+const BUNDLE_DIRS: [&str; 2] = [".modron/handoff", ".teumi/handoff"];
+/// The directory above the bundle directory the exporter writes to.
+const BUNDLE_DIR_PARENT: &str = ".modron";
+
+/// The furrow namespace of a session: one workspace per session. Still
+/// `modron-<id>`: an older `handoff import furrow:<url>` strips that prefix
+/// to recover the session id (the importer here accepts `teumi-` too).
 pub fn namespace(id: SessionId) -> String {
     format!("modron-{id}")
 }
@@ -205,19 +213,22 @@ pub fn url_for(reference: &str, store: &str, id: SessionId) -> String {
 struct BundleFile {
     tar: PathBuf,
     dir: PathBuf,
-    modron_dir: PathBuf,
+    marker_dir: PathBuf,
 }
 
 impl BundleFile {
     fn write(store_root: &Path, id: SessionId, repo: &Path) -> Result<Self> {
-        let modron_dir = repo.join(".modron");
-        let dir = modron_dir.join("handoff");
+        // The bundle sits at `.modron/handoff` INSIDE the snapshot: an old
+        // `modron handoff import` looks exactly there, so the exporter keeps
+        // the old location (docs/PROTOCOL_V2.md, "Handoff carriers").
+        let marker_dir = repo.join(BUNDLE_DIR_PARENT);
+        let dir = marker_dir.join("handoff");
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("could not create {}", dir.display()))?;
         let guard = Self {
             tar: dir.join(format!("{id}.handoff.tar")),
             dir,
-            modron_dir,
+            marker_dir,
         };
         handoff::bundle_tar(store_root, id, &guard.dir)?;
         Ok(guard)
@@ -227,14 +238,16 @@ impl BundleFile {
 impl Drop for BundleFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.tar);
-        // Only empty directories go: `.modron` is the user's marker directory.
+        // Only empty directories go: `.modron` may be the user's marker
+        // directory.
         let _ = std::fs::remove_dir(&self.dir);
-        let _ = std::fs::remove_dir(&self.modron_dir);
+        let _ = std::fs::remove_dir(&self.marker_dir);
     }
 }
 
 /// Every file and symlink under `root` as a `/`-separated relative path, with
-/// the control state left out: `.git`, `.furrow` and `.modron/handoff`.
+/// the control state left out: `.git`, `.furrow` and the bundle directory
+/// (`.modron/handoff`, or `.teumi/handoff` from a future exporter).
 fn tree_paths(root: &Path) -> Result<BTreeSet<String>> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeSet<String>) -> Result<()> {
         for entry in
@@ -246,7 +259,7 @@ fn tree_paths(root: &Path) -> Result<BTreeSet<String>> {
                 .strip_prefix(root)?
                 .to_string_lossy()
                 .replace('\\', "/");
-            if rel == ".git" || rel == ".furrow" || rel == ".modron/handoff" {
+            if rel == ".git" || rel == ".furrow" || BUNDLE_DIRS.contains(&rel.as_str()) {
                 continue;
             }
             // `file_type` does not follow symlinks, so a link is a file here.
@@ -350,9 +363,14 @@ pub async fn import(
         .run("clone", &["clone", &url, &tree_arg, "--no-watch"], true)
         .with_context(|| format!("could not fetch the handoff from {url}"))?;
 
-    let tar = tree
-        .join(".modron/handoff")
-        .join(format!("{id}.handoff.tar"));
+    // The exporter's bundle location: `.modron/handoff` (all releases so
+    // far), or `.teumi/handoff`.
+    let tar_name = format!("{id}.handoff.tar");
+    let tar = BUNDLE_DIRS
+        .iter()
+        .map(|dir| tree.join(dir).join(&tar_name))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| tree.join(BUNDLE_DIRS[0]).join(&tar_name));
     anyhow::ensure!(
         tar.is_file(),
         "the furrow snapshot at {url} holds no session bundle for {id}; it was not exported by teumi"
@@ -375,7 +393,7 @@ pub async fn import(
 
     // The snapshot's own control state stays behind: its git dir, furrow
     // state and the bundle. Everything else is the handed-off tree.
-    for path in [".git", ".furrow", ".modron/handoff"] {
+    for path in [".git", ".furrow", BUNDLE_DIRS[0], BUNDLE_DIRS[1]] {
         let full = tree.join(path);
         if full.is_dir() {
             let _ = std::fs::remove_dir_all(&full);
@@ -609,7 +627,7 @@ esac
         let err = locate(None, Some(std::ffi::OsStr::new(""))).unwrap_err();
         assert!(err.to_string().contains("not found on PATH"), "{err}");
         let err = locate(Some(std::ffi::OsStr::new("/nonexistent/furrow")), None).unwrap_err();
-        assert!(err.to_string().contains("MODRON_FURROW_BIN"), "{err}");
+        assert!(err.to_string().contains("TEUMI_FURROW_BIN"), "{err}");
     }
 
     #[test]

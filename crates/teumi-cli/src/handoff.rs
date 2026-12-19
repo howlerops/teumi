@@ -36,7 +36,10 @@ impl Carrier {
     }
 }
 
-/// The ref that carries a session's working tree.
+/// The ref that carries a session's working tree. The name keeps its
+/// pre-rename `modron/handoff/` prefix: the importing side (an older release,
+/// or a cloud container started from one) parses it, so it is a wire
+/// identifier, not a label. Import accepts `teumi/handoff/` as well.
 pub fn tree_ref(id: SessionId) -> String {
     format!("refs/heads/modron/handoff/{id}")
 }
@@ -64,15 +67,21 @@ pub fn bundle_members(id: SessionId) -> [String; 3] {
 /// with or without the `-session` suffix) and returns the session id.
 pub fn parse_reference(arg: &str) -> Result<SessionId> {
     if let Some(rest) = arg.trim().strip_prefix("furrow:") {
-        // furrow:<workspace url>[@snapshot]; the workspace is modron-<id>.
+        // furrow:<workspace url>[@snapshot]; the workspace is modron-<id> (or teumi-<id>).
         let url = rest.split('@').next().unwrap_or(rest);
         let last = url.rsplit('/').next().unwrap_or(url);
-        let id = last.strip_prefix("modron-").unwrap_or(last);
+        let id = last
+            .strip_prefix("modron-")
+            .or_else(|| last.strip_prefix("teumi-"))
+            .unwrap_or(last);
         return SessionId::parse_str(id).with_context(|| format!("`{arg}` names no teumi session"));
     }
     let s = arg.trim();
     let s = s.strip_prefix("refs/heads/").unwrap_or(s);
-    let s = s.strip_prefix("modron/handoff/").unwrap_or(s);
+    let s = s
+        .strip_prefix("modron/handoff/")
+        .or_else(|| s.strip_prefix("teumi/handoff/"))
+        .unwrap_or(s);
     let s = s.strip_suffix("-session").unwrap_or(s);
     SessionId::parse_str(s)
         .with_context(|| format!("`{arg}` is neither a session id nor a handoff ref"))
@@ -130,7 +139,7 @@ pub(crate) fn scratch_dir(label: &str) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     std::env::temp_dir().join(format!(
-        "modron-handoff-{label}-{}-{nanos}",
+        "teumi-handoff-{label}-{}-{nanos}",
         std::process::id()
     ))
 }
@@ -220,7 +229,7 @@ pub async fn export(
     let head = git_try(&top, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]);
 
     // Tree commit from a temporary index: the user's index stays as it is.
-    let index = Cleanup(gitdir.join(format!("modron-handoff-{id}.index")));
+    let index = Cleanup(gitdir.join(format!("teumi-handoff-{id}.index")));
     let index_str = index.0.to_string_lossy().to_string();
     let envs = [("GIT_INDEX_FILE", index_str.as_str())];
     match &head {
@@ -255,7 +264,7 @@ pub async fn export(
     std::fs::create_dir_all(&scratch.0)?;
     let tar_path = bundle_tar(store_root, id, &scratch.0)?;
     let blob = git(&top, &["hash-object", "-w", &tar_path.to_string_lossy()])?;
-    let bundle_index = Cleanup(gitdir.join(format!("modron-handoff-{id}-bundle.index")));
+    let bundle_index = Cleanup(gitdir.join(format!("teumi-handoff-{id}-bundle.index")));
     let bundle_index_str = bundle_index.0.to_string_lossy().to_string();
     let bundle_envs = [("GIT_INDEX_FILE", bundle_index_str.as_str())];
     git_env(&top, &["read-tree", "--empty"], &bundle_envs)?;
@@ -306,7 +315,7 @@ pub async fn export(
             // The log prefix rule, not the ref history, decides ownership.
             // The cloud container's git token (PLAN 10.10) rides in this one
             // git call's environment, never on its command line.
-            let token_env = remote_git_env(std::env::var(GIT_TOKEN_ENV).ok().as_deref());
+            let token_env = remote_git_env(teumi_core::brand::env_var(GIT_TOKEN_ENV).as_deref());
             let envs: Vec<(&str, &str)> = token_env
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -532,7 +541,7 @@ pub async fn import(
             }
         }
     }
-    let index = Cleanup(gitdir.join(format!("modron-import-{id}.index")));
+    let index = Cleanup(gitdir.join(format!("teumi-import-{id}.index")));
     let index_str = index.0.to_string_lossy().to_string();
     let envs = [("GIT_INDEX_FILE", index_str.as_str())];
     git_env(&top, &["read-tree", &tree_commit], &envs)?;
@@ -622,7 +631,7 @@ fn incoming_title(extract: &Path, id: SessionId) -> Option<String> {
 /// runs as a cloud run (cloud/container/entrypoint.sh). It is scrubbed from
 /// every tool child (crates/teumi-core hooks.rs); only this module's git
 /// calls use it.
-pub const GIT_TOKEN_ENV: &str = "MODRON_GIT_TOKEN";
+pub const GIT_TOKEN_ENV: &str = "TEUMI_GIT_TOKEN";
 
 /// Environment for one git call that talks to a remote: with a token, it goes
 /// as an HTTP Basic `Authorization` header through `GIT_CONFIG_*`, the same
@@ -698,6 +707,30 @@ mod token_env_tests {
         assert!(env
             .iter()
             .any(|(k, v)| k == "GIT_CONFIG_KEY_0" && v == "http.extraHeader"));
+    }
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+
+    #[test]
+    fn refs_are_still_emitted_with_the_old_prefix_and_both_prefixes_parse() {
+        let id = SessionId::new_v4();
+        // Wire identifier: an older importer parses `modron/handoff/<id>`.
+        assert_eq!(tree_ref(id), format!("refs/heads/modron/handoff/{id}"));
+        for arg in [
+            id.to_string(),
+            format!("refs/heads/modron/handoff/{id}"),
+            format!("modron/handoff/{id}-session"),
+            format!("refs/heads/teumi/handoff/{id}"),
+            format!("teumi/handoff/{id}-session"),
+            format!("furrow:s3://b/p/modron-{id}@snap"),
+            format!("furrow:s3://b/p/teumi-{id}"),
+        ] {
+            assert_eq!(parse_reference(&arg).unwrap(), id, "{arg}");
+        }
+        assert!(parse_reference("teumi/handoff/not-a-uuid").is_err());
     }
 }
 

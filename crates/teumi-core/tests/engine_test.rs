@@ -77,7 +77,7 @@ fn engine(
 
 fn base_config() -> EngineConfig {
     EngineConfig {
-        working_dir: PathBuf::from("/tmp/modron-engine-test"),
+        working_dir: PathBuf::from("/tmp/teumi-engine-test"),
         ..EngineConfig::default()
     }
 }
@@ -153,7 +153,7 @@ async fn full_tool_loop_end_to_end() {
     );
     assert!(requests[1].messages[2]
         .content
-        .contains("echo from /tmp/modron-engine-test"));
+        .contains("echo from /tmp/teumi-engine-test"));
 
     // Session events appended as they happened.
     // Session events appended as they happened. TurnTrace observability

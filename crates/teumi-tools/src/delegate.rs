@@ -629,7 +629,7 @@ impl Tool for DelegateTool {
                     },
                     "output_schema": {"type": "object", "description": "A JSON Schema the result must match. The subagent ends with that JSON and you get it back as JSON (checked; one repair try). Applies to every item of `tasks`."},
                     "background": {"type": "boolean", "description": "Run detached; check later with delegate_status (single task only)."},
-                    "isolate": {"type": "boolean", "description": "Run in a git worktree under .modron/worktrees/ (requires git; results reported, never auto-merged; single task only)."}
+                    "isolate": {"type": "boolean", "description": "Run in a git worktree under .teumi/worktrees/ (requires git; results reported, never auto-merged; single task only)."}
                 },
                 "required": []
             }),
@@ -2131,7 +2131,7 @@ mod phase5i_tests {
             outcome.content.contains("NOT merged"),
             "review-first semantics: {outcome:?}"
         );
-        let wt = dir.path().join(".modron").join("worktrees");
+        let wt = dir.path().join(".teumi").join("worktrees");
         assert!(wt.exists(), "worktree dir created");
     }
 
@@ -2562,22 +2562,21 @@ impl Tool for MergeWorktreeTool {
         } else {
             ctx.working_dir.join(raw)
         };
-        // The worktree must live under the repo's .modron/worktrees —
-        // merging arbitrary paths is not this tool's contract.
+        // The worktree must live under the repo's .teumi/worktrees (or the
+        // pre-rename .modron/worktrees) — merging arbitrary paths is not
+        // this tool's contract.
         let canonical = joined.canonicalize().map_err(|e| teumi_core::Error::Tool {
             tool: MERGE_NAME.into(),
             message: format!("worktree path unreadable: {e}"),
         })?;
-        let allowed_root = ctx
-            .working_dir
-            .join(".modron")
-            .join("worktrees")
-            .canonicalize()
-            .unwrap_or_else(|_| ctx.working_dir.join(".modron").join("worktrees"));
-        if !canonical.starts_with(&allowed_root) {
+        let allowed = teumi_core::worktree::worktree_roots(&ctx.working_dir)
+            .into_iter()
+            .map(|root| root.canonicalize().unwrap_or(root))
+            .any(|root| canonical.starts_with(&root));
+        if !allowed {
             return Ok(tool_err(
                 MERGE_NAME,
-                "path is not under .modron/worktrees — only isolated delegate worktrees can be merged",
+                "path is not under .teumi/worktrees — only isolated delegate worktrees can be merged",
                 MAX_BYTES,
             ));
         }
@@ -2618,7 +2617,7 @@ mod merge_tests {
     #[test]
     fn git_helper_scrubs_provider_keys_but_keeps_path() {
         // Unique name: no other test reads or sets it.
-        let key = "MODRON_LD_TEST_API_KEY";
+        let key = "TEUMI_LD_TEST_API_KEY";
         std::env::set_var(key, "sekrit");
         let cmd = git_command(std::path::Path::new("."));
         std::env::remove_var(key);
@@ -2652,6 +2651,10 @@ mod merge_tests {
     }
 
     fn repo_with_worktree() -> (tempfile::TempDir, std::path::PathBuf) {
+        repo_with_worktree_in(".teumi")
+    }
+
+    fn repo_with_worktree_in(project_dir_name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         git(dir.path(), &["init", "-q"]);
         git(dir.path(), &["config", "user.email", "t@t"]);
@@ -2662,7 +2665,7 @@ mod merge_tests {
         // The worktree an isolated delegate would have created.
         let wt = dir
             .path()
-            .join(".modron")
+            .join(project_dir_name)
             .join("worktrees")
             .join("abc12345");
         git(dir.path(), &["worktree", "add", wt.to_str().unwrap()]);
@@ -2699,6 +2702,21 @@ mod merge_tests {
     }
 
     #[tokio::test]
+    async fn merges_work_from_a_pre_rename_modron_worktree() {
+        let (dir, wt) = repo_with_worktree_in(".modron");
+        let ctx = ToolCtx::new(dir.path());
+        let out = MergeWorktreeTool
+            .execute(
+                serde_json::json!({"path": wt.to_str().unwrap(), "message": "merge old"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{out:?}");
+        assert!(dir.path().join("feature.txt").exists());
+    }
+
+    #[tokio::test]
     async fn refuses_paths_outside_worktrees() {
         let (dir, _wt) = repo_with_worktree();
         let outside = dir.path().join("..");
@@ -2708,7 +2726,7 @@ mod merge_tests {
             .await
             .unwrap();
         assert!(out.is_error);
-        assert!(out.content.contains("not under .modron/worktrees"));
+        assert!(out.content.contains("not under .teumi/worktrees"));
     }
 
     #[tokio::test]
@@ -2719,7 +2737,7 @@ mod merge_tests {
         let ctx = ToolCtx::new(dir.path());
         let out = MergeWorktreeTool
             .execute(
-                serde_json::json!({"path": ".modron/worktrees/abc12345"}),
+                serde_json::json!({"path": ".teumi/worktrees/abc12345"}),
                 &ctx,
             )
             .await

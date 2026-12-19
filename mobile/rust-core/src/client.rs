@@ -40,7 +40,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 /// The `client` string sent in the hello frame.
-pub const CLIENT_NAME: &str = "modron-mobile";
+pub const CLIENT_NAME: &str = "teumi-mobile";
 
 /// Loopback URL for the default remote port (TLS terminates in front of
 /// the server; the client speaks wss:// in production).
@@ -164,7 +164,7 @@ fn is_loopback_host(host: &str) -> bool {
 /// crates/modron-tui/src/remote.rs).
 const TOKEN_PARAM: &str = "token";
 /// The environment variable [`device_token_from_env`] reads.
-pub const DEVICE_TOKEN_ENV: &str = "MODRON_DEVICE_TOKEN";
+pub const DEVICE_TOKEN_ENV: &str = "TEUMI_DEVICE_TOKEN";
 
 /// Split a `token` query parameter off a ws(s) target. Returns the target
 /// without that parameter (safe to show or log) and the token, if one was
@@ -196,14 +196,12 @@ pub fn split_url_token(url: &str) -> (String, Option<String>) {
     (stripped, token)
 }
 
-/// The device token from `MODRON_DEVICE_TOKEN`, when set and non-empty.
+/// The device token from `TEUMI_DEVICE_TOKEN`, when set and non-empty.
 /// Not read implicitly: a shell passes the result to `connect` as the
 /// explicit token. Precedence in `connect`: the explicit argument, then the
 /// URL's `?token=`.
 pub fn device_token_from_env() -> Option<String> {
-    std::env::var(DEVICE_TOKEN_ENV)
-        .ok()
-        .filter(|token| !token.is_empty())
+    teumi_types::brand::env_var(DEVICE_TOKEN_ENV).filter(|token| !token.is_empty())
 }
 
 /// True for the unix-socket targets: `unix` (the default socket),
@@ -212,7 +210,7 @@ fn is_unix_target(url: &str) -> bool {
     url == "unix" || url.starts_with("unix:")
 }
 
-/// The default local socket: `~/.modron/serve.sock` (the terminal client's
+/// The default local socket: `~/.teumi/serve.sock` (the terminal client's
 /// default; `.` stands in when no home is known, as there).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn default_socket_path() -> std::path::PathBuf {
@@ -220,7 +218,9 @@ pub fn default_socket_path() -> std::path::PathBuf {
         .filter(|home| !home.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    home.join(".modron").join("serve.sock")
+    // `~/.teumi`, moved from `~/.modron` on first use (the old path stays a
+    // link to it, so an old server's socket is found either way).
+    teumi_types::brand::data_dir(&home).join("serve.sock")
 }
 
 /// The socket a unix target names. `Ok(None)` for a ws(s) target. An empty
@@ -1993,13 +1993,13 @@ mod tests {
 
     #[test]
     fn client_name_is_set() {
-        assert_eq!(CLIENT_NAME, "modron-mobile");
+        assert_eq!(CLIENT_NAME, "teumi-mobile");
     }
 
     #[test]
     fn url_validation() {
         assert!(validate_ws_url("ws://127.0.0.1:7699", false).is_ok());
-        assert!(validate_ws_url("wss://modron.example.com", false).is_ok());
+        assert!(validate_ws_url("wss://teumi.example.com", false).is_ok());
         assert!(validate_ws_url("http://127.0.0.1:7699", false).is_err());
         assert!(validate_ws_url("ws://", false).is_err());
         assert!(validate_ws_url("ws:///path", false).is_err());

@@ -1,6 +1,6 @@
 //! First-run onboarding (Phase 12): when no provider keys exist, the TUI
 //! shows a friendly setup screen instead of erroring. The user picks a
-//! provider, pastes a key, and it's saved to `~/.config/modron/env` (0600)
+//! provider, pastes a key, and it's saved to `~/.config/teumi/env` (0600)
 //! — sourced automatically on every subsequent launch.
 
 use std::io::Write;
@@ -37,8 +37,8 @@ pub fn option_for_provider(provider_id: &str) -> Option<teumi_core::auth::Provid
     teumi_core::auth::provider_info(provider_id)
 }
 
-/// The env file where onboarding saves keys: `~/.config/modron/env`
-/// (or `<MODRON_CONFIG>/env` when that override is set) — shared with
+/// The env file where onboarding saves keys: `~/.config/teumi/env`
+/// (or `<TEUMI_CONFIG>/env` when that override is set) — shared with
 /// `teumi auth` and the TUI `/auth` command via `teumi_core::auth`.
 pub fn env_file() -> anyhow::Result<PathBuf> {
     teumi_core::auth::env_file().map_err(|e| anyhow::anyhow!("cannot resolve env file: {e}"))
@@ -311,7 +311,7 @@ fn claude_subscription_flow(stdout: &mut std::io::Stdout) -> anyhow::Result<Stri
 }
 
 fn save_and_confirm(opt: &ProviderOption, key: &str) -> anyhow::Result<String> {
-    // Save to ~/.config/modron/env (0600).
+    // Save to ~/.config/teumi/env (0600).
     let path = env_file()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -350,7 +350,7 @@ fn save_and_confirm(opt: &ProviderOption, key: &str) -> anyhow::Result<String> {
 }
 
 /// Persist `default_provider` to config.toml — via config::config_path so
-/// MODRON_CONFIG overrides land in the file the loader actually reads.
+/// TEUMI_CONFIG overrides land in the file the loader actually reads.
 /// Shared by the key flow and the sign-in import path.
 fn save_default_provider(provider_id: &str) -> anyhow::Result<()> {
     let config_path = crate::config::config_path().ok_or_else(|| anyhow::anyhow!("no home"))?;

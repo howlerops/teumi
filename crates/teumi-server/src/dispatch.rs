@@ -155,7 +155,7 @@ pub struct ConnCtx {
     /// connection, unchanged.
     pub scope: Option<SessionId>,
     /// True only for a remote-control tunnel that authenticated to its
-    /// bridge with the host token (`MODRON_HOST_TOKEN`). Such a tunnel
+    /// bridge with the host token (`TEUMI_HOST_TOKEN`). Such a tunnel
     /// trusts the `role` each relayed frame carries (see
     /// [`handle_relayed_frame`] and [`relay_gate`]). Every other connection
     /// ignores `Frame::role`.
@@ -3508,7 +3508,7 @@ mod tests {
         );
     }
 
-    /// Serialises the tests that point HOME and MODRON_CONFIG at a temp dir.
+    /// Serialises the tests that point HOME and TEUMI_CONFIG at a temp dir.
     static CREDENTIAL_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Local AuthRemove: the key line goes, the note carries no secret, and
@@ -3611,9 +3611,9 @@ mod tests {
         )
         .unwrap();
         let saved_home = std::env::var_os("HOME");
-        let saved_config = std::env::var_os("MODRON_CONFIG");
+        let saved_config = std::env::var_os("TEUMI_CONFIG");
         std::env::set_var("HOME", home.path());
-        std::env::set_var("MODRON_CONFIG", &config);
+        std::env::set_var("TEUMI_CONFIG", &config);
 
         let reusable = reusable_signins();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -3650,7 +3650,7 @@ mod tests {
         let refused = next_outbound(&mut rx).await;
         let stored = home
             .path()
-            .join(".modron")
+            .join(".teumi")
             .join("auth")
             .join("openai.json")
             .exists();
@@ -3660,8 +3660,8 @@ mod tests {
             None => std::env::remove_var("HOME"),
         }
         match saved_config {
-            Some(v) => std::env::set_var("MODRON_CONFIG", v),
-            None => std::env::remove_var("MODRON_CONFIG"),
+            Some(v) => std::env::set_var("TEUMI_CONFIG", v),
+            None => std::env::remove_var("TEUMI_CONFIG"),
         }
 
         // (A Mac's keychain may add a Claude Code entry; the Codex file is
@@ -3714,10 +3714,10 @@ mod tests {
         )
         .unwrap();
         let saved_home = std::env::var_os("HOME");
-        let saved_config = std::env::var_os("MODRON_CONFIG");
+        let saved_config = std::env::var_os("TEUMI_CONFIG");
         let saved_key = std::env::var_os("GROQ_API_KEY");
         std::env::set_var("HOME", home.path());
-        std::env::set_var("MODRON_CONFIG", &config);
+        std::env::set_var("TEUMI_CONFIG", &config);
         std::env::set_var("GROQ_API_KEY", fixture);
 
         let id = SessionId::new_v4();
@@ -3787,7 +3787,7 @@ mod tests {
             None => std::env::remove_var(name),
         };
         restore("HOME", saved_home);
-        restore("MODRON_CONFIG", saved_config);
+        restore("TEUMI_CONFIG", saved_config);
         restore("GROQ_API_KEY", saved_key);
     }
 

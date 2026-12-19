@@ -74,7 +74,7 @@ fn engine(
         tools,
         store: Arc::new(InMemoryStore::new()),
         config: EngineConfig {
-            working_dir: PathBuf::from("/tmp/modron-approval-test"),
+            working_dir: PathBuf::from("/tmp/teumi-approval-test"),
             approvals,
             ..EngineConfig::default()
         },
@@ -268,7 +268,7 @@ async fn resume_unaffected_by_blocks() {
         tools,
         store: Arc::clone(&engine.store),
         config: EngineConfig {
-            working_dir: PathBuf::from("/tmp/modron-approval-test"),
+            working_dir: PathBuf::from("/tmp/teumi-approval-test"),
             approvals: ApprovalPolicy {
                 mode: ApprovalMode::ApproveAll,
                 non_interactive: true,

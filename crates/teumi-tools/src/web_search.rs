@@ -38,7 +38,7 @@ const SNIPPET_CHARS: usize = 400;
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Byte cap for error messages.
 const ERROR_BYTES: usize = 4096;
-const USER_AGENT: &str = "modron-web-search";
+const USER_AGENT: &str = "teumi-web-search";
 const NAME: &str = "web_search";
 
 const BRAVE_URL: &str = "https://api.search.brave.com/res/v1/web/search";

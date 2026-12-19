@@ -11,12 +11,12 @@ your partner's explicit consent.
 ## In teumi
 
 - Dispatching an implementing worker: `delegate {"isolate": true, ...}`
-  creates `.modron/worktrees/<id>` automatically.
+  creates `.teumi/worktrees/<id>` automatically.
 - Merging back: the `merge_worktree` tool - conflicts ABORT cleanly for
   review; nothing is force-resolved. Merge/push decisions belong to the
   partner.
 - Leading the work yourself: create the worktree with
-  `git worktree add .modron/worktrees/<slug> -b <branch>` and work
+  `git worktree add .teumi/worktrees/<slug> -b <branch>` and work
   there.
 
 ## Rules

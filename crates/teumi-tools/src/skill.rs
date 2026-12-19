@@ -1,6 +1,6 @@
 //! The `skill` tool (Phase 4): loads the full body of a SKILL.md skill on
 //! demand (the open standard — `.claude/skills/*/SKILL.md` and
-//! `.modron/skills/*/SKILL.md` both work). The system prompt carries only
+//! `.teumi/skills/*/SKILL.md` both work). The system prompt carries only
 //! the index (name + description); bodies enter context only when called.
 
 use crate::common::{open_regular_file, tool_err};
@@ -49,8 +49,9 @@ fn read_skill_text(path: &Path) -> Option<String> {
 }
 
 pub struct SkillTool {
-    /// Roots to scan: `<working_dir>/.modron/skills` and
-    /// `<working_dir>/.claude/skills` are appended at registration.
+    /// Roots to scan: `<working_dir>/.teumi/skills`, the pre-rename
+    /// `<working_dir>/.teumi/skills` and `<working_dir>/.claude/skills`
+    /// are appended at registration (first match wins).
     roots: Vec<PathBuf>,
 }
 
@@ -58,6 +59,7 @@ impl SkillTool {
     pub fn for_working_dir(working_dir: &std::path::Path) -> Self {
         Self {
             roots: vec![
+                working_dir.join(".teumi").join("skills"),
                 working_dir.join(".modron").join("skills"),
                 working_dir.join(".claude").join("skills"),
             ],
@@ -79,8 +81,13 @@ impl SkillTool {
                     continue;
                 };
                 let (name, description) = parse_frontmatter(&text);
+                let name = name.unwrap_or_else(|| entry.file_name().to_string_lossy().to_string());
+                // The first root that defines a name wins.
+                if entries.iter().any(|(n, _)| *n == name) {
+                    continue;
+                }
                 entries.push((
-                    name.unwrap_or_else(|| entry.file_name().to_string_lossy().to_string()),
+                    name,
                     description.unwrap_or_else(|| "(no description)".to_string()),
                 ));
             }
@@ -206,6 +213,7 @@ impl Tool for SkillTool {
         // skills from the SESSION working dir (per-session ACP cwd), which
         // can differ from the launch dir this tool was registered with.
         let session_roots = [
+            ctx.working_dir.join(".teumi").join("skills"),
             ctx.working_dir.join(".modron").join("skills"),
             ctx.working_dir.join(".claude").join("skills"),
         ];
@@ -294,7 +302,7 @@ mod tests {
         // ACP pins a per-session cwd: the tool was registered against the
         // launch dir, but the SESSION's repo skills must still load.
         let session = tempfile::tempdir().unwrap();
-        let skill = session.path().join(".modron").join("skills").join("local");
+        let skill = session.path().join(".teumi").join("skills").join("local");
         std::fs::create_dir_all(&skill).unwrap();
         std::fs::write(
             skill.join("SKILL.md"),
@@ -344,7 +352,7 @@ mod tests {
 
 /// A4 — gallery compatibility: real community skills carry extra
 /// frontmatter (license, allowed-tools, nested metadata), come from
-/// `.modron/skills` too, and occasionally have no frontmatter at all. The
+/// `.teumi/skills` too, and occasionally have no frontmatter at all. The
 /// parser must tolerate all of it without inventing data.
 #[cfg(test)]
 mod gallery_compat_tests {
@@ -360,7 +368,7 @@ mod gallery_compat_tests {
             "---\nname: pdf\ndescription: Process PDFs: extraction, merging, generation.\nlicense: MIT\nallowed-tools: Read, Bash\nmetadata:\n  author: anthropic\n  version: 1.0\n---\nUse pypdf for extraction...\n",
         )
         .unwrap();
-        // .modron location parity + nested YAML in frontmatter.
+        // pre-rename .modron location is still read + nested YAML in frontmatter.
         let teumi = dir.path().join(".modron").join("skills").join("deploy");
         std::fs::create_dir_all(&teumi).unwrap();
         std::fs::write(

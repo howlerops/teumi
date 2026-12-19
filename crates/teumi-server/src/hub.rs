@@ -60,11 +60,10 @@ pub type RunStarter = Arc<dyn Fn(SessionId, String) + Send + Sync>;
 /// words the result as a timeout, not a refusal.
 pub const DEFAULT_APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// The approval wait for a new session: `MODRON_APPROVAL_TIMEOUT_SECS`
+/// The approval wait for a new session: `TEUMI_APPROVAL_TIMEOUT_SECS`
 /// (seconds; `0` = wait forever) or [`DEFAULT_APPROVAL_TIMEOUT`].
 fn default_approval_timeout() -> Option<std::time::Duration> {
-    match std::env::var("MODRON_APPROVAL_TIMEOUT_SECS")
-        .ok()
+    match teumi_core::brand::env_var("TEUMI_APPROVAL_TIMEOUT_SECS")
         .and_then(|v| v.trim().parse::<u64>().ok())
     {
         Some(0) => None,
@@ -696,7 +695,7 @@ impl SessionHandle {
     /// client, and park the engine task on a sync channel until a client
     /// answers (or an interrupt drains the pending map with denials, or
     /// the approval timeout elapses (10 minutes by default,
-    /// `MODRON_APPROVAL_TIMEOUT_SECS`, 0 = never) — an unanswered request
+    /// `TEUMI_APPROVAL_TIMEOUT_SECS`, 0 = never) — an unanswered request
     /// cannot wedge the session forever).
     /// Override the approval wait (tests: prove the timeout path without
     /// a 30s sleep).

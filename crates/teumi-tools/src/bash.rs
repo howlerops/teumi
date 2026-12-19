@@ -318,7 +318,7 @@ fn trim_output(command: &str, text: &str, code: Option<i32>) -> Option<(String, 
 /// the same relay summary and cap the untrimmed path applies, so savings
 /// are counted against what really would have been sent.
 fn untrimmed_view_len(text: &str, truncated: bool) -> usize {
-    const PLACEHOLDER: &str = "/run/user/1000/modron-relay/1766000000-0123abcd.txt";
+    const PLACEHOLDER: &str = "/run/user/1000/teumi-relay/1766000000-0123abcd.txt";
     let shown = if text.len() > RELAY_THRESHOLD_BYTES {
         summarize_relayed(text, Path::new(PLACEHOLDER))
     } else {
@@ -353,8 +353,8 @@ fn relay_oversized(text: &str) -> String {
 /// user cannot pre-create the directory the relay writes into.
 fn relay_dir() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Some(base) => PathBuf::from(base).join("modron-relay"),
-        None => std::env::temp_dir().join(format!("modron-relay-{}", owner_tag())),
+        Some(base) => PathBuf::from(base).join("teumi-relay"),
+        None => std::env::temp_dir().join(format!("teumi-relay-{}", owner_tag())),
     }
 }
 
@@ -984,7 +984,7 @@ mod tests {
         assert!(out.content.starts_with("hi"), "{out:?}");
         assert!(dir.path().join("ok.txt").exists());
 
-        let out = run("echo x > /usr/modron-sbx-bash-test").await.unwrap();
+        let out = run("echo x > /usr/teumi-sbx-bash-test").await.unwrap();
         assert!(
             out.is_error,
             "write outside the workspace must fail: {out:?}"
@@ -998,11 +998,11 @@ mod tests {
         assert!(out.content.ends_with("exit code: 3"), "{out:?}");
 
         // Provider secrets are scrubbed inside the sandbox too (D9).
-        std::env::set_var("MODRON_TEST_SBX_API_KEY", "sekrit-sbx");
-        let out = run("echo \"[${MODRON_TEST_SBX_API_KEY-unset}]\"")
+        std::env::set_var("TEUMI_TEST_SBX_API_KEY", "sekrit-sbx");
+        let out = run("echo \"[${TEUMI_TEST_SBX_API_KEY-unset}]\"")
             .await
             .unwrap();
-        std::env::remove_var("MODRON_TEST_SBX_API_KEY");
+        std::env::remove_var("TEUMI_TEST_SBX_API_KEY");
         assert!(out.content.contains("[unset]"), "{out:?}");
 
         // A backgrounded child cannot hold the tool open or outlive it.
@@ -1061,20 +1061,20 @@ mod tests {
     #[tokio::test]
     async fn child_env_never_carries_provider_secrets() {
         // Unique name: no other test reads or sets it.
-        std::env::set_var("MODRON_TEST_FAKE_API_KEY", "sekrit");
+        std::env::set_var("TEUMI_TEST_FAKE_API_KEY", "sekrit");
         let dir = tempdir().unwrap();
         // `env` filtered to the two names under test: the full environment
         // is long and the tool's output relay may cut the middle, which
         // would hide a leak. The filter keeps the check deterministic.
         let out = run(
-            json!({"command": "env | grep -E '^(PATH|MODRON_TEST_FAKE_API_KEY)='"}),
+            json!({"command": "env | grep -E '^(PATH|TEUMI_TEST_FAKE_API_KEY)='"}),
             dir.path(),
         )
         .await;
-        std::env::remove_var("MODRON_TEST_FAKE_API_KEY");
+        std::env::remove_var("TEUMI_TEST_FAKE_API_KEY");
         assert!(out.content.contains("PATH="), "{out:?}");
         assert!(!out.content.contains("sekrit"), "{out:?}");
-        assert!(!out.content.contains("MODRON_TEST_FAKE_API_KEY"), "{out:?}");
+        assert!(!out.content.contains("TEUMI_TEST_FAKE_API_KEY"), "{out:?}");
     }
 
     /// A stand-in `cargo` that prints a build with 60 `Compiling` lines.

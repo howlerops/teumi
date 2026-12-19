@@ -37,7 +37,7 @@ until build; do
 done
 
 while true; do
-  MODRON_APP_BIN="$PWD/app/target/release/teumi-app-tui" \
+  TEUMI_APP_BIN="$PWD/app/target/release/teumi-app-tui" \
     ./target/release/teumi tui --provider "$PROVIDER" --approve-all "$@" || true
   echo "── TUI exited — rebuilding on source changes (ctrl+c to stop) ──"
   wait_for_change

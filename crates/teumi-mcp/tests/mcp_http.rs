@@ -306,10 +306,10 @@ async fn http_404_after_reinitialize_is_an_error_not_a_loop() {
 async fn http_header_templates_expand_from_the_environment() {
     let state = new_state();
     let url = serve(fake_server(false, Arc::clone(&state))).await;
-    std::env::set_var("MODRON_MCP_TEST_TOKEN_H9D", "secret-h9d");
+    std::env::set_var("TEUMI_MCP_TEST_TOKEN_H9D", "secret-h9d");
     let headers = vec![(
         "Authorization".to_string(),
-        "Bearer ${MODRON_MCP_TEST_TOKEN_H9D}".to_string(),
+        "Bearer ${TEUMI_MCP_TEST_TOKEN_H9D}".to_string(),
     )];
     let (handle, _) = McpServerHandle::connect_http("auth", &url, &headers)
         .await
@@ -324,14 +324,14 @@ async fn http_unset_header_variable_is_a_startup_error_naming_it() {
     let url = serve(fake_server(false, new_state())).await;
     let headers = vec![(
         "Authorization".to_string(),
-        "Bearer ${MODRON_MCP_TEST_UNSET_H9D}".to_string(),
+        "Bearer ${TEUMI_MCP_TEST_UNSET_H9D}".to_string(),
     )];
     let err = McpServerHandle::connect_http("auth", &url, &headers)
         .await
         .err()
         .expect("unset variable must fail at connect");
     let text = err.to_string();
-    assert!(text.contains("MODRON_MCP_TEST_UNSET_H9D"), "{text}");
+    assert!(text.contains("TEUMI_MCP_TEST_UNSET_H9D"), "{text}");
     assert!(text.contains("auth"), "{text}");
 }
 

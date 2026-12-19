@@ -2384,15 +2384,15 @@ impl Engine {
     ) -> Result<(ToolOutcome, bool)> {
         let hook_envs = |exit: Option<u8>| {
             let mut envs: Vec<(String, String)> = vec![
-                ("MODRON_TOOL_NAME".to_string(), call.name.clone()),
+                ("TEUMI_TOOL_NAME".to_string(), call.name.clone()),
                 (
-                    "MODRON_TOOL_ARGS".to_string(),
+                    "TEUMI_TOOL_ARGS".to_string(),
                     serde_json::to_string(&call.arguments).unwrap_or_else(|_| "{}".to_string()),
                 ),
-                ("MODRON_SESSION_ID".to_string(), session_id.to_string()),
+                ("TEUMI_SESSION_ID".to_string(), session_id.to_string()),
             ];
             if let Some(code) = exit {
-                envs.push(("MODRON_TOOL_EXIT_CODE".to_string(), code.to_string()));
+                envs.push(("TEUMI_TOOL_EXIT_CODE".to_string(), code.to_string()));
             }
             envs
         };
@@ -4783,11 +4783,11 @@ mod tests {
         let config = EngineConfig {
             hooks: crate::hooks::HookConfig {
                 session_start: Some(format!(
-                    "printf '%s\\n' \"$MODRON_EVENT\" >> {}",
+                    "printf '%s\\n' \"$TEUMI_EVENT\" >> {}",
                     starts.display()
                 )),
                 turn_end: Some(format!(
-                    "printf '%s|%s|%s\\n' \"$MODRON_EVENT\" \"$MODRON_TURN\" \"$MODRON_TOOL_CALLS\" >> {ends}; \
+                    "printf '%s|%s|%s\\n' \"$TEUMI_EVENT\" \"$TEUMI_TURN\" \"$TEUMI_TOOL_CALLS\" >> {ends}; \
                      cat >> {json}; echo >> {json}",
                     ends = ends.display(),
                     json = json.display()
@@ -8228,7 +8228,7 @@ OPEN ITEMS: write the fix.";
 
     fn config() -> EngineConfig {
         EngineConfig {
-            working_dir: PathBuf::from("/nonexistent/modron-context-test"),
+            working_dir: PathBuf::from("/nonexistent/teumi-context-test"),
             system: "You are a test agent.".into(),
             compaction: CompactionPolicy {
                 // Autocompaction stays out of the way: only the manual

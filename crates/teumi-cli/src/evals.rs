@@ -510,7 +510,7 @@ pub(crate) struct EvalPlan<'a> {
 
 /// `teumi eval` (Phase 6c): run the suite (or a filter) across a model
 /// list and arms, print the SWE-bench-style scorecard with cost per task,
-/// persist to `~/.modron/evals/<ts>.jsonl`.
+/// persist to `~/.teumi/evals/<ts>.jsonl`.
 pub(crate) async fn run_evals(
     cli: &Cli,
     cfg: &config::Config,
@@ -563,7 +563,7 @@ pub(crate) async fn run_evals(
     let stamp = teumi_types::Timestamp::now()
         .to_rfc3339()
         .replace([':', '+'], "-");
-    let workspaces_root = std::env::temp_dir().join(format!("modron-evals-{stamp}"));
+    let workspaces_root = std::env::temp_dir().join(format!("teumi-evals-{stamp}"));
     std::fs::create_dir_all(&workspaces_root)?;
     let mut all: Vec<EvalResult> = Vec::new();
     // (arm, model) in the order they ran, for the scorecard.
@@ -670,7 +670,7 @@ pub(crate) async fn run_evals(
 
     // Persist (the accumulating eval record).
     if let Some(home) = dirs::home_dir() {
-        let dir = home.join(".modron").join("evals");
+        let dir = teumi_core::brand::data_dir(&home).join("evals");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("{stamp}.jsonl"));
         let mut file = tokio::io::BufWriter::new(tokio::fs::File::create(&path).await?);

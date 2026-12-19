@@ -262,7 +262,7 @@ async fn merge_refuses_when_checkout_is_not_the_base() {
         std::fs::read_to_string(repo.join("a.txt")).unwrap(),
         "line1\n"
     );
-    // Tracked files only: the task worktree itself lives under `.modron/`.
+    // Tracked files only: the task worktree itself lives under `.teumi/`.
     assert_eq!(
         run_git(&repo, &["status", "--porcelain", "--untracked-files=no"]).trim(),
         ""
@@ -312,6 +312,6 @@ async fn create_task_rejects_malformed_base() {
             .await
             .expect_err("malformed base must be refused");
         assert!(err.to_string().contains("invalid base"), "{bad:?}: {err}");
-        assert!(!repo.join(".modron").exists(), "no worktree for {bad:?}");
+        assert!(!repo.join(".teumi").exists(), "no worktree for {bad:?}");
     }
 }

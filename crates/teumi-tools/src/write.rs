@@ -269,6 +269,7 @@ mod protection_tests {
             "AGENTS.md",
             "docs/CLAUDE.md",
             ".claude/skills/x.md",
+            ".teumi/config.toml",
             ".modron/config.toml",
         ] {
             let outcome = WriteTool

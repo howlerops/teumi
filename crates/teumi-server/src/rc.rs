@@ -130,13 +130,13 @@ pub fn share_key() -> String {
 /// Environment variable holding the portal host token (the bridge's
 /// `HOST_TOKEN` secret). Unset or empty: the tunnel connects exactly as
 /// before and registers nothing with the portal.
-pub const HOST_TOKEN_ENV: &str = "MODRON_HOST_TOKEN";
+pub const HOST_TOKEN_ENV: &str = "TEUMI_HOST_TOKEN";
 
 /// Environment variable that turns the portal credentials overlay on:
 /// `teumi serve --portal-credentials` sets it, and so does the cloud
 /// container. The tunnel refetches the keys after each reconnect only when
 /// it is set (see `dial_once`).
-pub const PORTAL_CREDENTIALS_ENV: &str = "MODRON_PORTAL_CREDENTIALS";
+pub const PORTAL_CREDENTIALS_ENV: &str = "TEUMI_PORTAL_CREDENTIALS";
 
 /// Whether the portal credentials overlay is on, per `lookup` (`1` or `true`).
 pub fn portal_credentials_on(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
@@ -159,7 +159,7 @@ pub fn check_portal_credentials(
     }
     if remote.is_none() {
         return Err(anyhow!(
-            "--portal-credentials needs --remote-control (or MODRON_REMOTE_CONTROL): \
+            "--portal-credentials needs --remote-control (or TEUMI_REMOTE_CONTROL): \
              the keys come from the bridge the tunnel dials"
         ));
     }
@@ -249,7 +249,7 @@ pub async fn refresh_portal_credentials_logged(bridge_base: &str, host_token: &s
 
 /// Environment variable naming this host's kind in the portal directory:
 /// `cloud`; `local` when unset.
-pub const HOST_KIND_ENV: &str = "MODRON_HOST_KIND";
+pub const HOST_KIND_ENV: &str = "TEUMI_HOST_KIND";
 
 /// The cloud run this process serves (PLAN 10.10), set once at start by
 /// `teumi serve --run-id`. One serve process is one run, so a process-wide
@@ -293,7 +293,7 @@ pub type EnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// The process environment as an [`EnvLookup`].
 pub fn process_env() -> EnvLookup {
-    Arc::new(|name| std::env::var(name).ok())
+    Arc::new(teumi_core::brand::env_var)
 }
 
 /// A variable through `lookup`; empty counts as unset.
@@ -758,7 +758,7 @@ fn key_is_current(state: &ServerState, session: SessionId, key: &str) -> bool {
 /// Run the tunnel for one session until it is stopped. Frames from the relay
 /// are dispatched exactly like local client frames; outbound frames
 /// (snapshot, deltas, events) are relayed to the bridge. With
-/// `MODRON_HOST_TOKEN` set, the session is also registered in the portal
+/// `TEUMI_HOST_TOKEN` set, the session is also registered in the portal
 /// directory for as long as each connection lives.
 pub async fn run_tunnel(
     state: Arc<ServerState>,
@@ -931,7 +931,7 @@ async fn dial_once(
     let hello = teumi_protocol::Frame::request(
         0,
         teumi_protocol::Payload::Hello {
-            client: "modron-remote-control".into(),
+            client: "teumi-remote-control".into(),
             protocol: teumi_protocol::PROTOCOL_VERSION,
             token: None,
         },
@@ -1050,7 +1050,7 @@ pub fn share_key_for(state: &ServerState, session: &SessionId) -> Option<String>
 }
 
 /// Environment variable holding the bridge's `PUBLISH_TOKEN` secret.
-pub const PUBLISH_TOKEN_ENV: &str = "MODRON_PUBLISH_TOKEN";
+pub const PUBLISH_TOKEN_ENV: &str = "TEUMI_PUBLISH_TOKEN";
 
 /// Read the publish token through `lookup` (the process environment in
 /// production, a closure in tests). Empty counts as unset.
@@ -1058,7 +1058,7 @@ fn publish_token_from(lookup: impl Fn(&str) -> Option<String>) -> Result<String>
     lookup(PUBLISH_TOKEN_ENV)
         .filter(|token| !token.is_empty())
         .ok_or_else(|| {
-            anyhow!("publishing needs MODRON_PUBLISH_TOKEN (the bridge's PUBLISH_TOKEN secret)")
+            anyhow!("publishing needs TEUMI_PUBLISH_TOKEN (the bridge's PUBLISH_TOKEN secret)")
         })
 }
 
@@ -1069,7 +1069,7 @@ pub fn publish_auth_header(token: &str) -> String {
 
 /// Publish an assistant answer as a shareable web page on the bridge.
 /// The request is authorized by the deploy-time `PUBLISH_TOKEN` (read from
-/// `MODRON_PUBLISH_TOKEN`), never by the share key. `key` only selects the
+/// `TEUMI_PUBLISH_TOKEN`), never by the share key. `key` only selects the
 /// bridge's storage object. Pages are served at /p/<id> with no auth.
 /// Fails before sending anything if the token is unset or empty.
 pub async fn publish_page(
@@ -1080,7 +1080,7 @@ pub async fn publish_page(
     content_md: &str,
 ) -> Result<String> {
     publish_page_with_lookup(
-        |name| std::env::var(name).ok(),
+        teumi_core::brand::env_var,
         bridge_base,
         key,
         session,
@@ -1170,7 +1170,7 @@ fn redact(text: &str, secrets: &[&str]) -> String {
 
 /// Environment variable naming a bridge to open remote control against at
 /// `teumi serve` start (the `--remote-control` flag wins over it).
-pub const REMOTE_CONTROL_ENV: &str = "MODRON_REMOTE_CONTROL";
+pub const REMOTE_CONTROL_ENV: &str = "TEUMI_REMOTE_CONTROL";
 
 /// The bridge URL `teumi serve` opens at start: the flag when given,
 /// else the environment variable. Empty counts as unset (for both).
@@ -1182,22 +1182,31 @@ pub fn resolve_remote_control(flag: Option<&str>, env: Option<&str>) -> Option<S
         .map(str::to_string)
 }
 
+/// True when `working_dir` carries the project marker directory, under the
+/// new name or the pre-rename one.
+fn has_project_marker(working_dir: &Path) -> bool {
+    teumi_core::brand::project_dirs(working_dir)
+        .iter()
+        .any(|dir| dir.exists())
+}
+
 /// The project marker `serve --remote-control` needs before it can open a
-/// tunnel: the `.modron` directory in the working directory (the same rule
-/// the `remote_control` frame applies). An existing marker is kept. Without
+/// tunnel: the `.teumi` directory (or the pre-rename `.modron`) in the
+/// working directory (the same rule the `remote_control` frame applies). An existing marker is kept. Without
 /// one, a git repository (`.git` present, as a directory or a worktree
 /// file) gets the marker created; anything else is refused, because remote
 /// control hands the agent its working directory. Returns true when this
 /// call created the marker.
 pub fn prepare_project_marker(working_dir: &Path) -> Result<bool> {
-    let marker = working_dir.join(".modron");
-    if marker.exists() {
+    let marker = teumi_core::brand::project_dir(working_dir);
+    // An existing pre-rename `.modron` marker counts too.
+    if has_project_marker(working_dir) {
         return Ok(false);
     }
     if !working_dir.join(".git").exists() {
         return Err(anyhow!(
             "serve --remote-control needs a project in its working directory: run it inside a \
-             git repository, or create an empty .modron directory there yourself"
+             git repository, or create an empty .teumi directory there yourself"
         ));
     }
     std::fs::create_dir_all(&marker)
@@ -1292,7 +1301,7 @@ pub fn start_remote_control(
     bridge_base: &str,
 ) -> Result<String> {
     check_tunnel_bridge(bridge_base)?;
-    if !working_dir.join(".modron").exists() {
+    if !has_project_marker(working_dir) {
         return Err(anyhow!(
             "remote-control hands the agent its working directory - run from inside a \
              project (git repo) rather than an empty dir"
@@ -1426,7 +1435,7 @@ mod publish_tests {
         let message = publish_token_from(|_| None).unwrap_err().to_string();
         assert_eq!(
             message,
-            "publishing needs MODRON_PUBLISH_TOKEN (the bridge's PUBLISH_TOKEN secret)"
+            "publishing needs TEUMI_PUBLISH_TOKEN (the bridge's PUBLISH_TOKEN secret)"
         );
     }
 
@@ -1445,7 +1454,7 @@ mod publish_tests {
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("MODRON_PUBLISH_TOKEN"));
+        assert!(err.to_string().contains("TEUMI_PUBLISH_TOKEN"));
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock,
@@ -1632,13 +1641,19 @@ mod serve_start_tests {
         let dir = tempfile::tempdir().unwrap();
         // Neither a marker nor a git repository: refused, nothing created.
         assert!(prepare_project_marker(dir.path()).is_err());
-        assert!(!dir.path().join(".modron").exists());
+        assert!(!dir.path().join(".teumi").exists());
         // A git repository (a `.git` entry) gets the marker, and says so.
         std::fs::create_dir(dir.path().join(".git")).unwrap();
         assert!(prepare_project_marker(dir.path()).unwrap());
-        assert!(dir.path().join(".modron").is_dir());
+        assert!(dir.path().join(".teumi").is_dir());
         // An existing marker is kept as it is.
         assert!(!prepare_project_marker(dir.path()).unwrap());
+        // A pre-rename `.modron` marker counts as the marker.
+        let old = tempfile::tempdir().unwrap();
+        std::fs::create_dir(old.path().join(".git")).unwrap();
+        std::fs::create_dir(old.path().join(".modron")).unwrap();
+        assert!(!prepare_project_marker(old.path()).unwrap());
+        assert!(!old.path().join(".teumi").exists());
         // A worktree-style `.git` file counts as a repository too.
         let worktree = tempfile::tempdir().unwrap();
         std::fs::write(worktree.path().join(".git"), "gitdir: /x").unwrap();

@@ -883,7 +883,7 @@ pub enum TranscriptEntry {
     /// whole plan). UIs render checkbox rows; the latest plan is the
     /// run's tracked state.
     Plan { items: Vec<teumi_types::PlanItem> },
-    /// A generative-UI widget parsed from a ```modron-ui fenced block in
+    /// A generative-UI widget parsed from a ```teumi-ui fenced block in
     /// an assistant answer (table, chart, form). The GUI renders native
     /// widgets; the TUI renders the ASCII projection.
     GenerativeUi { ui: crate::gen_ui::GenUi },
@@ -1091,7 +1091,7 @@ impl ReplayFolder {
                         }
                     }
                     if !message.content.is_empty() {
-                        // Generative-UI split: ```modron-ui blocks become
+                        // Generative-UI split: ```teumi-ui blocks become
                         // native-widget entries; the surrounding prose
                         // stays as assistant text.
                         for segment in gen_ui::split_generative_ui(&message.content) {

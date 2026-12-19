@@ -65,7 +65,7 @@ async fn greet_with_version(ws: &mut Ws, version: &str) {
             protocol,
             token,
         } => {
-            assert_eq!(client, "modron-mobile");
+            assert_eq!(client, "teumi-mobile");
             assert_eq!(protocol, PROTOCOL_VERSION);
             assert_eq!(token, None);
         }
@@ -2543,9 +2543,9 @@ fn unix_targets_need_a_path_and_insecure_lan_still_needs_the_flag() {
 
 #[cfg(unix)]
 #[test]
-fn default_socket_path_is_under_dot_modron() {
+fn default_socket_path_is_under_dot_teumi() {
     let path = teumi_mobile_core::default_socket_path();
-    assert!(path.ends_with(".modron/serve.sock"), "{}", path.display());
+    assert!(path.ends_with(".teumi/serve.sock"), "{}", path.display());
 }
 
 // ---------------------------------------------------------------------------

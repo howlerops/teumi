@@ -5,9 +5,9 @@
 //! malformed numeric env var warns and is ignored (the file value survives).
 //! Nothing in this module panics.
 //!
-//! File location: `~/.config/modron/config.toml`. Env keys:
-//! `MODRON_DEFAULT_PROVIDER`, `MODRON_DEFAULT_MODEL`,
-//! `MODRON_MAX_INPUT_TOKENS`, `MODRON_MAX_TOTAL_TOKENS`. An empty env value
+//! File location: `~/.config/teumi/config.toml`. Env keys:
+//! `TEUMI_DEFAULT_PROVIDER`, `TEUMI_DEFAULT_MODEL`,
+//! `TEUMI_MAX_INPUT_TOKENS`, `TEUMI_MAX_TOTAL_TOKENS`. An empty env value
 //! counts as unset (so wrappers can pass through unset vars harmlessly).
 //!
 //! API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, …) are
@@ -60,7 +60,7 @@ pub struct Config {
     pub roles: Option<RolesConfig>,
     /// Lifecycle hooks around tool calls (Phase-1c I4): `pre_tool` may veto
     /// (non-zero exit blocks the tool), `post_tool` observes. Shell commands
-    /// receiving the `MODRON_TOOL_*` env contract.
+    /// receiving the `TEUMI_TOOL_*` env contract.
     #[serde(default)]
     pub hooks: Option<HooksConfig>,
     /// Autocompaction tuning (Phase-2a D2); CLI flags override these.
@@ -411,7 +411,7 @@ pub struct ToolsConfig {
     pub bash_interceptor: Option<bool>,
     /// Trim the output of common commands (git, cargo, test runners,
     /// installers) before it reaches the model (default on). Set `false` to
-    /// send command output as printed. `MODRON_COMPRESS_OUTPUT` overrides it.
+    /// send command output as printed. `TEUMI_COMPRESS_OUTPUT` overrides it.
     pub compress_output: Option<bool>,
     /// Check a model-issued `bash` command before running it: a shell syntax
     /// error, a first word that is not a builtin, a function defined in the
@@ -456,15 +456,15 @@ pub struct HooksConfig {
     pub turn_end: Option<String>,
 }
 
-/// `~/.config/modron/config.toml`, or `None` when no home directory is
+/// `~/.config/teumi/config.toml`, or `None` when no home directory is
 /// known (the rest of the stack must treat that as "no config file").
 pub fn config_path() -> Option<PathBuf> {
-    // `MODRON_CONFIG` overrides the default location — how tests and
+    // `TEUMI_CONFIG` overrides the default location — how tests and
     // multi-project setups inject configuration. Convention: a DIRECTORY
     // (holding config.toml and the auth `env` file — see
     // `teumi_core::auth::env_file`); a value naming a `.toml` file is
     // honored as-is so both styles work.
-    if let Ok(path) = std::env::var("MODRON_CONFIG") {
+    if let Some(path) = teumi_core::brand::env_var("TEUMI_CONFIG") {
         if !path.is_empty() {
             let path = PathBuf::from(path);
             let file = if path.extension().is_some_and(|e| e == "toml") || path.is_file() {
@@ -475,7 +475,7 @@ pub fn config_path() -> Option<PathBuf> {
             return Some(file);
         }
     }
-    dirs::home_dir().map(|home| home.join(".config").join("teumi").join("config.toml"))
+    dirs::home_dir().map(|home| teumi_core::brand::config_dir(&home).join("config.toml"))
 }
 
 /// Per-run overlay set by the global `--config <path>` flag.
@@ -486,26 +486,24 @@ pub fn set_cli_overlay(path: PathBuf) {
     let _ = CLI_OVERLAY.set(path);
 }
 
-/// `MODRON_CONFIG` when it names a TOML file (not a directory). That form is
+/// `TEUMI_CONFIG` when it names a TOML file (not a directory). That form is
 /// a per-run overlay merged over the default config, not a replacement.
 fn env_overlay_file() -> Option<PathBuf> {
-    let raw = std::env::var("MODRON_CONFIG")
-        .ok()
-        .filter(|v| !v.is_empty())?;
+    let raw = teumi_core::brand::env_var("TEUMI_CONFIG").filter(|v| !v.is_empty())?;
     let path = PathBuf::from(raw);
     (path.extension().is_some_and(|e| e == "toml") || path.is_file()).then_some(path)
 }
 
 /// Load config from the default path with process-environment overrides, then
-/// the per-run overlays (`MODRON_CONFIG` naming a file, then `--config`).
+/// the per-run overlays (`TEUMI_CONFIG` naming a file, then `--config`).
 /// Never fails: see the module docs for the degradation ladder.
 pub fn load() -> Config {
-    let env_reader = |key: &str| std::env::var(key).ok();
+    let env_reader = |key: &str| teumi_core::brand::env_var(key);
     let mut overlays: Vec<PathBuf> = Vec::new();
     overlays.extend(env_overlay_file());
     overlays.extend(CLI_OVERLAY.get().cloned());
     let base = if env_overlay_file().is_some() {
-        dirs::home_dir().map(|h| h.join(".config").join("teumi").join("config.toml"))
+        dirs::home_dir().map(|h| teumi_core::brand::config_dir(&h).join("config.toml"))
     } else {
         config_path()
     };
@@ -603,19 +601,22 @@ fn parse_config(src: &str) -> Option<Config> {
 /// Apply env overrides on top of a base config. String keys override when
 /// non-empty; numeric keys must parse as `u64` or they warn and are ignored.
 fn apply_env(mut config: Config, env: &impl Fn(&str) -> Option<String>) -> Config {
-    if let Some(value) = non_empty(env("MODRON_DEFAULT_PROVIDER")) {
+    // `TEUMI_X` first, then the pre-rename `MODRON_X`, through whatever lookup
+    // the caller injected.
+    let env = |name: &str| teumi_core::brand::env_with(env, name);
+    if let Some(value) = non_empty(env("TEUMI_DEFAULT_PROVIDER")) {
         config.default_provider = Some(value);
     }
-    if let Some(value) = non_empty(env("MODRON_DEFAULT_MODEL")) {
+    if let Some(value) = non_empty(env("TEUMI_DEFAULT_MODEL")) {
         config.default_model = Some(value);
     }
-    if let Some(raw) = non_empty(env("MODRON_MAX_INPUT_TOKENS")) {
-        if let Some(n) = parse_env_number("MODRON_MAX_INPUT_TOKENS", &raw) {
+    if let Some(raw) = non_empty(env("TEUMI_MAX_INPUT_TOKENS")) {
+        if let Some(n) = parse_env_number("TEUMI_MAX_INPUT_TOKENS", &raw) {
             config.max_input_tokens = Some(n);
         }
     }
-    if let Some(raw) = non_empty(env("MODRON_MAX_TOTAL_TOKENS")) {
-        if let Some(n) = parse_env_number("MODRON_MAX_TOTAL_TOKENS", &raw) {
+    if let Some(raw) = non_empty(env("TEUMI_MAX_TOTAL_TOKENS")) {
+        if let Some(n) = parse_env_number("TEUMI_MAX_TOTAL_TOKENS", &raw) {
             config.max_total_tokens = Some(n);
         }
     }
@@ -674,6 +675,25 @@ mod tests {
     }
 
     #[test]
+    fn the_old_modron_env_names_still_override_and_the_new_ones_win() {
+        let dir = tempdir().expect("tempdir");
+        let base = write_config(dir.path(), "default_model = 'a'\n");
+        let old_only = load_layered(&base, &[], |k| match k {
+            "MODRON_DEFAULT_MODEL" => Some("from-old".to_string()),
+            "MODRON_MAX_INPUT_TOKENS" => Some("123".to_string()),
+            _ => None,
+        });
+        assert_eq!(old_only.default_model.as_deref(), Some("from-old"));
+        assert_eq!(old_only.max_input_tokens, Some(123));
+        let both = load_layered(&base, &[], |k| match k {
+            "MODRON_DEFAULT_MODEL" => Some("from-old".to_string()),
+            "TEUMI_DEFAULT_MODEL" => Some("from-new".to_string()),
+            _ => None,
+        });
+        assert_eq!(both.default_model.as_deref(), Some("from-new"));
+    }
+
+    #[test]
     fn later_overlay_beats_earlier_and_env_beats_overlay() {
         let dir = tempdir().expect("tempdir");
         let base = write_config(dir.path(), "default_model = 'a'\n");
@@ -684,7 +704,7 @@ mod tests {
         let config = load_layered(&base, &[o1.clone(), o2.clone()], no_env);
         assert_eq!(config.default_model.as_deref(), Some("c"));
         let config = load_layered(&base, &[o1, o2], |k| {
-            (k == "MODRON_DEFAULT_MODEL").then(|| "env".to_string())
+            (k == "TEUMI_DEFAULT_MODEL").then(|| "env".to_string())
         });
         assert_eq!(config.default_model.as_deref(), Some("env"));
     }
@@ -735,8 +755,8 @@ mod tests {
              max_input_tokens = 100_000\n",
         );
         let config = load_from(&path, |key| match key {
-            "MODRON_DEFAULT_MODEL" => Some("claude-haiku-4-5".to_string()),
-            "MODRON_MAX_INPUT_TOKENS" => Some("999".to_string()),
+            "TEUMI_DEFAULT_MODEL" => Some("claude-haiku-4-5".to_string()),
+            "TEUMI_MAX_INPUT_TOKENS" => Some("999".to_string()),
             _ => None,
         });
         // File value kept where env is silent.
@@ -748,7 +768,7 @@ mod tests {
 
     #[test]
     fn missing_everything_yields_all_none() {
-        let config = load_from(Path::new("/nonexistent/modron/config.toml"), no_env);
+        let config = load_from(Path::new("/nonexistent/teumi/config.toml"), no_env);
         assert_eq!(config, Config::default());
         assert!(config.default_provider.is_none());
         assert!(config.default_model.is_none());
@@ -784,8 +804,8 @@ mod tests {
             "max_input_tokens = 5_000\nmax_total_tokens = 10_000\n",
         );
         let config = load_from(&path, |key| match key {
-            "MODRON_MAX_INPUT_TOKENS" => Some("abc".to_string()),
-            "MODRON_MAX_TOTAL_TOKENS" => Some("12.5".to_string()),
+            "TEUMI_MAX_INPUT_TOKENS" => Some("abc".to_string()),
+            "TEUMI_MAX_TOTAL_TOKENS" => Some("12.5".to_string()),
             _ => None,
         });
         assert_eq!(config.max_input_tokens, Some(5_000));
@@ -795,9 +815,9 @@ mod tests {
     #[test]
     fn bad_numeric_env_with_no_file_stays_none() {
         let config = load_from(
-            Path::new("/nonexistent/modron/config.toml"),
+            Path::new("/nonexistent/teumi/config.toml"),
             |key| match key {
-                "MODRON_MAX_TOTAL_TOKENS" => Some("not-a-number".to_string()),
+                "TEUMI_MAX_TOTAL_TOKENS" => Some("not-a-number".to_string()),
                 _ => None,
             },
         );
@@ -807,9 +827,9 @@ mod tests {
     #[test]
     fn empty_env_values_count_as_unset() {
         let config = load_from(
-            Path::new("/nonexistent/modron/config.toml"),
+            Path::new("/nonexistent/teumi/config.toml"),
             |key| match key {
-                "MODRON_DEFAULT_PROVIDER" => Some("   ".to_string()),
+                "TEUMI_DEFAULT_PROVIDER" => Some("   ".to_string()),
                 _ => None,
             },
         );
@@ -853,7 +873,7 @@ mod tests {
     fn mcp_http_server_parses_url_and_headers() {
         let config = parse_config(
             "[mcp.servers.web]\nurl = \"https://example.test/mcp\"\n\
-             headers = { Authorization = \"Bearer ${MODRON_MCP_TOKEN}\" }\n",
+             headers = { Authorization = \"Bearer ${TEUMI_MCP_TOKEN}\" }\n",
         )
         .expect("valid TOML");
         let server = &config.mcp.expect("mcp section").servers["web"];
@@ -861,7 +881,7 @@ mod tests {
         assert!(server.command.is_empty());
         assert_eq!(
             server.headers.as_ref().unwrap()["Authorization"],
-            "Bearer ${MODRON_MCP_TOKEN}"
+            "Bearer ${TEUMI_MCP_TOKEN}"
         );
         assert!(server.validate("web").is_ok());
     }
@@ -912,10 +932,10 @@ mod tests {
     }
 
     #[test]
-    fn config_path_points_at_modron_config() {
+    fn config_path_points_at_teumi_config() {
         if let Some(path) = config_path() {
             assert!(
-                path.ends_with(".config/modron/config.toml"),
+                path.ends_with(".config/teumi/config.toml"),
                 "path: {path:?}"
             );
         }

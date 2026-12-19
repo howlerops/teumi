@@ -4574,7 +4574,7 @@ mod tests {
 
     #[test]
     fn git_branch_reads_head_from_the_repo_or_a_worktree() {
-        let root = std::env::temp_dir().join(format!("modron-branch-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("teumi-branch-{}", std::process::id()));
         let repo = root.join("repo");
         let nested = repo.join("src").join("deep");
         std::fs::create_dir_all(repo.join(".git")).unwrap();

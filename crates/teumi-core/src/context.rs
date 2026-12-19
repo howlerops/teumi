@@ -5,6 +5,7 @@
 //! directory (size-capped). The prompt is kept terse on purpose: prompt
 //! weight is a tax on every turn (PLAN.md §3.1).
 
+use crate::brand;
 use crate::memory::MemoryStore;
 use crate::ToolSpec;
 use std::path::Path;
@@ -800,13 +801,17 @@ mod tests {
 const MAX_SKILL_INDEX_BYTES: usize = 64 * 1024;
 
 /// SKILL.md index (Phase 4): `- name: description` per skill found under
+/// `<dir>/.teumi/skills/*/SKILL.md`, the pre-rename
 /// `<dir>/.modron/skills/*/SKILL.md` and `<dir>/.claude/skills/*/SKILL.md`.
 /// The system prompt carries only this index; bodies load via the `skill`
 /// tool on demand. Byte-capped at 2KB.
 pub fn load_skills_index(working_dir: &std::path::Path) -> String {
     let mut entries: Vec<(String, String)> = Vec::new();
     for root in [
-        working_dir.join(".modron").join("skills"),
+        working_dir.join(brand::PROJECT_DIR_NAME).join("skills"),
+        working_dir
+            .join(brand::LEGACY_PROJECT_DIR_NAME)
+            .join("skills"),
         working_dir.join(".claude").join("skills"),
     ] {
         let Ok(read_dir) = std::fs::read_dir(&root) else {
@@ -820,8 +825,14 @@ pub fn load_skills_index(working_dir: &std::path::Path) -> String {
                 continue;
             };
             let (name, description) = parse_skill_frontmatter(&text);
+            let name = name.unwrap_or_else(|| entry.file_name().to_string_lossy().to_string());
+            // The first root that defines a name wins (`.teumi` before the
+            // pre-rename `.modron`).
+            if entries.iter().any(|(n, _)| *n == name) {
+                continue;
+            }
             entries.push((
-                name.unwrap_or_else(|| entry.file_name().to_string_lossy().to_string()),
+                name,
                 description.unwrap_or_else(|| "(no description)".to_string()),
             ));
         }
@@ -929,6 +940,28 @@ mod skills_tests {
     }
 
     #[test]
+    fn skills_are_read_from_teumi_and_the_pre_rename_modron_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |root: &str, name: &str, description: &str| {
+            let skill = dir.path().join(root).join("skills").join(name);
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {description}\n---\nbody"),
+            )
+            .unwrap();
+        };
+        write(".modron", "only-old", "OLD ONLY.");
+        write(".modron", "both", "FROM MODRON DIR.");
+        write(".teumi", "both", "FROM TEUMI DIR.");
+        let index = load_skills_index(dir.path());
+        assert!(index.contains("- only-old: OLD ONLY."), "{index}");
+        assert!(index.contains("- both: FROM TEUMI DIR."), "{index}");
+        assert!(!index.contains("FROM MODRON DIR."), "{index}");
+        assert_eq!(index.matches("- both:").count(), 1, "{index}");
+    }
+
+    #[test]
     fn no_skills_dir_still_lists_builtins() {
         let dir = tempfile::tempdir().unwrap();
         let index = load_skills_index(dir.path());
@@ -938,7 +971,7 @@ mod skills_tests {
         // A repo skill overrides its built-in twin's line exactly once.
         let skill = dir
             .path()
-            .join(".modron")
+            .join(".teumi")
             .join("skills")
             .join("brainstorming");
         std::fs::create_dir_all(&skill).unwrap();

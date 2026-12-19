@@ -23,10 +23,10 @@
 //!
 //! Lookup, lowest to highest: built-ins, `.claude/agents/*.md` (Claude Code
 //! files work unchanged; their tool names are mapped), the user's
-//! `~/.config/modron/agents/*.md`, `[agents.<name>]` in config.toml, then the
-//! project's `.modron/agents/*.md`. The caller merges in that order.
+//! `~/.config/teumi/agents/*.md`, `[agents.<name>]` in config.toml, then the
+//! project's `.teumi/agents/*.md`. The caller merges in that order.
 
-use crate::PersonaSpec;
+use crate::{brand, PersonaSpec};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -56,9 +56,11 @@ pub fn subagent_max_turns(persona: Option<&PersonaSpec>) -> u32 {
 /// Where an agent definition came from (shown by `/agents`).
 pub const SOURCE_BUILTIN: &str = "built-in";
 pub const SOURCE_CLAUDE: &str = ".claude/agents";
-pub const SOURCE_USER: &str = "~/.config/modron/agents";
+pub const SOURCE_USER: &str = "~/.config/teumi/agents";
 pub const SOURCE_CONFIG: &str = "config.toml";
-pub const SOURCE_PROJECT: &str = ".modron/agents";
+pub const SOURCE_PROJECT: &str = ".teumi/agents";
+/// The project agents directory before the rename (still read).
+pub const SOURCE_PROJECT_LEGACY: &str = ".modron/agents";
 
 /// Read-only tools shared by the read-only built-ins.
 const READ_ONLY: [&str; 3] = ["read", "glob", "grep"];
@@ -371,7 +373,7 @@ pub fn load_agent_dir(dir: &Path, source: &str) -> BTreeMap<String, PersonaSpec>
 
 /// Every agent for a working dir: built-ins, then `.claude/agents`, the
 /// user's directory, `config` (TOML personas) and the project's
-/// `.modron/agents`, each layer replacing same-named agents below it.
+/// `.teumi/agents`, each layer replacing same-named agents below it.
 pub fn resolve_agents(
     working_dir: &Path,
     user_agents_dir: Option<&Path>,
@@ -391,8 +393,16 @@ pub fn resolve_agents(
         }
         out.insert(name, spec);
     }
+    // The pre-rename directory first so a `.teumi/agents` file of the same
+    // name overrides it.
     out.extend(load_agent_dir(
-        &working_dir.join(".modron").join("agents"),
+        &working_dir
+            .join(brand::LEGACY_PROJECT_DIR_NAME)
+            .join("agents"),
+        SOURCE_PROJECT_LEGACY,
+    ));
+    out.extend(load_agent_dir(
+        &working_dir.join(brand::PROJECT_DIR_NAME).join("agents"),
         SOURCE_PROJECT,
     ));
     out
@@ -474,10 +484,39 @@ mod tests {
     }
 
     #[test]
+    fn the_pre_rename_modron_agents_directory_is_read_and_teumi_overrides_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for (root, name, description) in [
+            (".modron", "old-only", "old only"),
+            (".modron", "both", "from modron dir"),
+            (".teumi", "both", "from teumi dir"),
+        ] {
+            let agents = dir.path().join(root).join("agents");
+            std::fs::create_dir_all(&agents).unwrap();
+            std::fs::write(
+                agents.join(format!("{name}.md")),
+                format!("---\ndescription: {description}\n---\n"),
+            )
+            .unwrap();
+        }
+        let agents = resolve_agents(dir.path(), None, BTreeMap::new());
+        assert_eq!(agents["old-only"].description.as_deref(), Some("old only"));
+        assert_eq!(
+            agents["old-only"].source.as_deref(),
+            Some(SOURCE_PROJECT_LEGACY)
+        );
+        assert_eq!(
+            agents["both"].description.as_deref(),
+            Some("from teumi dir")
+        );
+        assert_eq!(agents["both"].source.as_deref(), Some(SOURCE_PROJECT));
+    }
+
+    #[test]
     fn layers_override_in_order() {
         let dir = tempfile::tempdir().unwrap();
         let claude = dir.path().join(".claude").join("agents");
-        let project = dir.path().join(".modron").join("agents");
+        let project = dir.path().join(".teumi").join("agents");
         std::fs::create_dir_all(&claude).unwrap();
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(

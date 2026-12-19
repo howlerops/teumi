@@ -27,7 +27,7 @@ use teumi_core::{
 use teumi_store::JsonlSessionStore;
 use teumi_tools::default_registry;
 
-const MARKER: &str = "modron-e2e-marker";
+const MARKER: &str = "teumi-e2e-marker";
 
 fn tool_call_response(
     id: &str,

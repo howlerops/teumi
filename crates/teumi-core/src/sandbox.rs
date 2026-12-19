@@ -188,7 +188,7 @@ fn write_seatbelt_profile(workspace: &Path) -> Result<ProfileFile> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let path = std::env::temp_dir().join(format!(
-        "modron-sb-{}-{nanos}-{}.sb",
+        "teumi-sb-{}-{nanos}-{}.sb",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
@@ -218,6 +218,8 @@ fn write_seatbelt_profile(workspace: &Path) -> Result<ProfileFile> {
 /// command can read the rest of the filesystem (it needs toolchains), but
 /// not the user's credentials.
 const MASKED_HOME_DIRS: &[&str] = &[
+    ".teumi",
+    ".config/teumi",
     ".modron",
     ".config/modron",
     ".ssh",
@@ -356,7 +358,7 @@ mod tests {
         // Outside write: denied.
         let out = run_sandboxed(
             SandboxPolicy::Seatbelt,
-            "echo x > /usr/local/modron-sbx-test 2>/dev/null; echo $?",
+            "echo x > /usr/local/teumi-sbx-test 2>/dev/null; echo $?",
             dir.path(),
         )
         .await
@@ -390,7 +392,7 @@ mod tests {
         let ws = Path::new("/home/u/proj");
         let home = Path::new("/home/u");
         let exists = |p: &Path| {
-            (p == Path::new("/home/u/.ssh") || p == Path::new("/home/u/.modron")).then_some(true)
+            (p == Path::new("/home/u/.ssh") || p == Path::new("/home/u/.teumi")).then_some(true)
         };
         let args = arg_strings(&bubblewrap_args(ws, Some(home), &exists));
         for flag in [
@@ -414,7 +416,7 @@ mod tests {
         );
         // Existing credential dirs are masked; missing ones add nothing.
         assert!(joined.contains("--tmpfs /home/u/.ssh"), "{joined}");
-        assert!(joined.contains("--tmpfs /home/u/.modron"), "{joined}");
+        assert!(joined.contains("--tmpfs /home/u/.teumi"), "{joined}");
         assert!(!joined.contains(".aws"), "{joined}");
         // The workspace bind comes after the read-only root and the masks.
         let ro = joined.find("--ro-bind / /").unwrap();
@@ -425,12 +427,12 @@ mod tests {
 
     #[test]
     fn bubblewrap_never_masks_the_workspace() {
-        let ws = Path::new("/home/u/.modron/work");
+        let ws = Path::new("/home/u/.teumi/work");
         let home = Path::new("/home/u");
         let args = arg_strings(&bubblewrap_args(ws, Some(home), &|_| Some(true)));
         let joined = args.join(" ");
-        assert!(!joined.contains("--tmpfs /home/u/.modron "), "{joined}");
-        assert!(joined.contains("--bind /home/u/.modron/work"), "{joined}");
+        assert!(!joined.contains("--tmpfs /home/u/.teumi "), "{joined}");
+        assert!(joined.contains("--bind /home/u/.teumi/work"), "{joined}");
     }
 
     #[test]
@@ -469,11 +471,11 @@ mod tests {
             "workspace write lands on the host"
         );
         assert_ne!(
-            run("echo x > /usr/modron-sbx-test 2>/dev/null; echo $?").await,
+            run("echo x > /usr/teumi-sbx-test 2>/dev/null; echo $?").await,
             "0",
             "writes outside the workspace are refused"
         );
-        assert!(!Path::new("/usr/modron-sbx-test").exists());
+        assert!(!Path::new("/usr/teumi-sbx-test").exists());
         // Only loopback exists inside the network namespace (/proc is
         // mounted fresh, so /proc/net/dev shows the sandbox's own view).
         assert_eq!(

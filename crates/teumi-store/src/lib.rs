@@ -572,7 +572,7 @@ impl JsonlSessionStore {
         Ok(())
     }
 
-    /// Store rooted at `root` (e.g. `~/.modron/sessions/`).
+    /// Store rooted at `root` (e.g. `~/.teumi/sessions/`).
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             inner: Arc::new(Inner {

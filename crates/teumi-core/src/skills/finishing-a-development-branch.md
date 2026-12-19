@@ -15,7 +15,7 @@ description: Use when implementation is complete, tests pass, and the work needs
    - push and open a PR,
    - keep the branch for later.
 4. **Cleanup:** after an integration decision, remove the worktree
-   (`git worktree remove`) and the plan's `.modron/sdd/<slug>/`
+   (`git worktree remove`) and the plan's `.teumi/sdd/<slug>/`
    workspace; keep the plan document.
 
 Never merge, push, or delete a shared resource without the partner's
