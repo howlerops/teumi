@@ -34,13 +34,14 @@ const MAX_OUTPUT_TOKENS: u32 = 8192;
 ///
 /// Every new tool needs an explicit gated/ungated decision here: a tool that
 /// is not added to this list runs without approval.
-const MUTATING_TOOLS: [&str; 10] = [
+const MUTATING_TOOLS: [&str; 11] = [
     "webfetch",
     "web_search",
     "bash",
     "write",
     "edit",
     "edit_lines",
+    "replace",
     "verify",
     "diagnostics",
     "interact",
@@ -50,7 +51,7 @@ const MUTATING_TOOLS: [&str; 10] = [
 /// The file-mutating subset of the approval-gated class. Finish-gate arming
 /// and pre-mutation checkpoints key off this list, not [`MUTATING_TOOLS`]:
 /// widening the approval gate must not change their behavior.
-const FILE_MUTATING_TOOLS: [&str; 5] = ["bash", "write", "edit", "edit_lines", "verify"];
+const FILE_MUTATING_TOOLS: [&str; 6] = ["bash", "write", "edit", "edit_lines", "replace", "verify"];
 
 /// Whether an executed call changed (or may have changed) workspace files:
 /// the write tools always; `bash` only when its result carries a
@@ -59,6 +60,12 @@ const FILE_MUTATING_TOOLS: [&str; 5] = ["bash", "write", "edit", "edit_lines", "
 fn call_mutates_files(call: &ToolCall, outcome: &ToolOutcome) -> bool {
     match call.name.as_str() {
         "write" | "edit" | "edit_lines" => true,
+        // A sweep that only previewed, or was refused (count guard, no
+        // match), wrote nothing.
+        "replace" => {
+            call.arguments.get("dry_run").and_then(|v| v.as_bool()) != Some(true)
+                && (!outcome.is_error || outcome.content.starts_with("replaced"))
+        }
         // A failing verify leaves the run owing a passing one; a passing
         // verify (or none at all) changes nothing.
         "verify" => outcome.is_error,
@@ -2292,6 +2299,16 @@ impl Engine {
         let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) else {
             return Ok(None);
         };
+        self.checkpoint_event(session_id, path).await
+    }
+
+    /// The pre-mutation snapshot of one path, or `None` when it resolves
+    /// outside the working dir.
+    async fn checkpoint_event(
+        &self,
+        session_id: SessionId,
+        path: &str,
+    ) -> Result<Option<SessionEvent>> {
         // Only paths that resolve inside the working dir are checkpointed
         // (A3): anything else records nothing.
         let Some(resolved) = resolve_inside(&self.config.working_dir, path) else {
@@ -2317,8 +2334,32 @@ impl Engine {
 
     /// Record the pre-mutation checkpoint for an allowed call (A3). Called
     /// from `execute_tool` only after the deny and approval gates pass, so a
-    /// refused call records nothing.
-    async fn record_checkpoint(&self, session_id: SessionId, call: &ToolCall) -> Result<()> {
+    /// refused call records nothing. A tool that finds its own file set
+    /// (`replace`) gets one checkpoint per file it will rewrite.
+    ///
+    /// Serialized process-wide: the checkpoint's `event_index` is the log
+    /// length plus one, so two calls running in parallel (different files in
+    /// one turn) must not read the length before the other has appended.
+    async fn record_checkpoint(
+        &self,
+        session_id: SessionId,
+        call: &ToolCall,
+        ctx: &ToolCtx,
+    ) -> Result<()> {
+        static CHECKPOINT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = CHECKPOINT_LOCK.lock().await;
+        if call.name == "replace" {
+            let paths = match self.tools.get("replace") {
+                Some(tool) => tool.checkpoint_paths(&call.arguments, ctx).await,
+                None => None,
+            };
+            for path in paths.unwrap_or_default() {
+                if let Some(checkpoint) = self.checkpoint_event(session_id, &path).await? {
+                    self.store.append(session_id, &checkpoint).await?;
+                }
+            }
+            return Ok(());
+        }
         if let Some(checkpoint) = self.checkpoint_for(session_id, call).await? {
             self.store.append(session_id, &checkpoint).await?;
         }
@@ -2475,8 +2516,9 @@ impl Engine {
         // entry for `edit` covers both, so an existing `--deny edit` is
         // not bypassed by the anchored variant.
         let listed = |list: &[String]| {
-            list.iter()
-                .any(|entry| entry == name || (name == "edit_lines" && entry == "edit"))
+            list.iter().any(|entry| {
+                entry == name || (matches!(name, "edit_lines" | "replace") && entry == "edit")
+            })
         };
         if listed(&self.config.approvals.deny) {
             return Admission::Refused(format!("tool `{name}` denied by configuration (--deny)"));
@@ -2679,7 +2721,7 @@ impl Engine {
         // Pre-mutation checkpoint (D8, A3): taken only now, after the gates
         // allowed the call, in every approval mode. If it cannot be recorded
         // the call fails closed: a write rewind cannot undo must not run.
-        if let Err(err) = self.record_checkpoint(session_id, call).await {
+        if let Err(err) = self.record_checkpoint(session_id, call, ctx).await {
             return (
                 ToolOutcome::err(format!(
                     "checkpoint not recorded; `{}` did not run: {err}",

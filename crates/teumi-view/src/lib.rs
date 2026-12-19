@@ -419,9 +419,28 @@ pub fn approval_summary(name: &str, args: &serde_json::Value, max: usize) -> Str
         "write" | "edit" | "edit_lines" => args.get("path").and_then(serde_json::Value::as_str),
         _ => None,
     };
-    let raw = match essential {
-        Some(text) => text.to_string(),
-        None => serde_json::to_string(args).unwrap_or_default(),
+    // A sweep shows what it will do: `s/pattern/replacement/ [glob] [path]`.
+    let sweep = (name == "replace").then(|| {
+        let field = |key: &str| args.get(key).and_then(serde_json::Value::as_str);
+        let mut text = format!(
+            "s/{}/{}/",
+            field("pattern").unwrap_or(""),
+            field("replacement").unwrap_or("")
+        );
+        for key in ["glob", "path"] {
+            if let Some(value) = field(key) {
+                text.push_str(&format!(" {key}={value}"));
+            }
+        }
+        if args.get("dry_run").and_then(serde_json::Value::as_bool) == Some(true) {
+            text.push_str(" (dry run)");
+        }
+        text
+    });
+    let raw = match (sweep, essential) {
+        (Some(text), _) => text,
+        (None, Some(text)) => text.to_string(),
+        (None, None) => serde_json::to_string(args).unwrap_or_default(),
     };
     let clean = sanitize_display(&raw);
     let total = clean.chars().count();
@@ -1824,6 +1843,17 @@ mod tests {
         // A bash call with no string command falls back to compact JSON.
         let s = approval_summary("bash", &json!({"cmd": 3}), 80);
         assert_eq!(s, r#"{"cmd":3}"#);
+    }
+
+    #[test]
+    fn approval_summary_shows_what_a_replace_sweep_will_do() {
+        let args = serde_json::json!({
+            "pattern": "oldName", "replacement": "newName", "glob": "*.ts", "dry_run": true
+        });
+        assert_eq!(
+            approval_summary("replace", &args, 200),
+            "s/oldName/newName/ glob=*.ts (dry run)"
+        );
     }
 
     #[test]

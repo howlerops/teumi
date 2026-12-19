@@ -38,6 +38,7 @@ mod plan;
 mod read;
 pub mod reduce;
 mod remember;
+mod replace;
 mod skill;
 mod subagent_output;
 mod tool_search;
@@ -59,6 +60,7 @@ pub use plan::PlanTool;
 pub use read::ReadTool;
 pub use reduce::reduce_output;
 pub use remember::RememberTool;
+pub use replace::ReplaceTool;
 pub use skill::SkillTool;
 pub use validate::validate_args;
 pub use verify::VerifyTool;
@@ -71,7 +73,7 @@ use std::sync::Arc;
 use teumi_core::ToolRegistry;
 
 /// Registry containing the built-in tools: `read`, `glob`, `grep`, `bash`,
-/// `write`, `edit`, and the on-demand `edit_lines` (hidden by tiering).
+/// `write`, `edit`, `replace`, and the on-demand `edit_lines` (hidden by tiering).
 pub fn default_registry() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     // A user interrupt must also stop detached background delegates.
@@ -82,6 +84,7 @@ pub fn default_registry() -> ToolRegistry {
     registry.register(Arc::new(BashTool));
     registry.register(Arc::new(WriteTool));
     registry.register(Arc::new(EditTool));
+    registry.register(Arc::new(ReplaceTool));
     registry.register(Arc::new(EditLinesTool));
     registry
 }
@@ -111,10 +114,11 @@ pub fn default_registry_with_memory(memory_root: &Path) -> ToolRegistry {
 /// keeps the rest discoverable. `delegate` is essential (2026-11-11):
 /// the model must see it to auto-delegate — the oh-my-pi pattern of
 /// spinning off background/isolated subtasks unprompted.
-pub const ESSENTIAL_TOOLS: [&str; 14] = [
+pub const ESSENTIAL_TOOLS: [&str; 15] = [
     "read",
     "write",
     "edit",
+    "replace",
     "bash",
     "grep",
     "glob",
@@ -207,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn default_registry_has_seven_tools() {
+    fn default_registry_has_eight_tools() {
         let registry = default_registry();
         let names: Vec<String> = registry.specs().into_iter().map(|s| s.name).collect();
         assert_eq!(
@@ -219,6 +223,7 @@ mod tests {
                 "glob",
                 "grep",
                 "read",
+                "replace",
                 "write"
             ],
             "sorted spec names"
@@ -277,6 +282,7 @@ mod tests {
                 "read",
                 "read_minified",
                 "remember",
+                "replace",
                 "tool_search",
                 "web_search",
                 "webfetch",
