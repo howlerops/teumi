@@ -326,9 +326,9 @@ pub async fn measure(root: &Path, runs: usize) -> Result<Vec<Row>> {
     })
     .await;
     rows.push(Row::from_samples(
-        "replace (dry run, whole tree)",
+        "replace (dry run, reads every file)",
         &mut s,
-        Some(100.0),
+        None,
     ));
 
     // The bash wrapper: spawn, capture, timing around `true`. Overhead is

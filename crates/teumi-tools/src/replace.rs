@@ -344,11 +344,7 @@ pub fn plan_replace(spec: &SearchSpec<'_>, matcher: &Matcher) -> std::result::Re
                     .map_err(|e| format!("invalid glob `{glob}`: {e}"))?,
             );
         }
-        builder.threads(
-            std::thread::available_parallelism()
-                .map(|n| n.get().min(8))
-                .unwrap_or(4),
-        );
+        builder.threads(crate::common::read_threads());
         builder.build_parallel().run(|| {
             Box::new(|entry| {
                 let Ok(entry) = entry else {

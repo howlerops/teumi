@@ -247,7 +247,7 @@ fn collect_matches(
         visit(&root);
     } else {
         let mut builder = walk_builder(&root);
-        builder.threads(crate::common::walk_threads());
+        builder.threads(crate::common::read_threads());
         builder.build_parallel().run(|| {
             Box::new(|entry| {
                 if found.load(Ordering::Relaxed) >= STOP_AFTER {
