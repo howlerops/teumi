@@ -1336,7 +1336,7 @@ fn build_agent_opt(
     }
     // `[tools] compress_output` (MODRON_COMPRESS_OUTPUT wins): bash output
     // trimming is process-wide, set once here before any tool runs.
-    modron_tools::compress::configure(cfg.tools.as_ref().and_then(|t| t.compress_output));
+    modron_tools::compress::configure(compress_setting(cfg));
     // `[cache] ttl`: prompt-cache lifetime, process-wide, body-only.
     if let Some(value) = cfg.cache.as_ref().and_then(|c| c.ttl.as_deref()) {
         match modron_providers::CacheTtl::parse(value) {
@@ -2548,6 +2548,13 @@ fn resolve_pair(
             None
         }
     }
+}
+
+/// `[tools] compress_output` from the loaded config (overlay included). The
+/// one call site is `build_agent_opt`, which every run uses, headless ones
+/// included.
+fn compress_setting(cfg: &config::Config) -> Option<bool> {
+    cfg.tools.as_ref().and_then(|t| t.compress_output)
 }
 
 /// `[pair] policy`: `Some(units)` for `auto`, `None` for `off` or unset. An
@@ -4620,6 +4627,21 @@ mod tests {
         };
         assert!(pair_for(&[], &routed, &["anthropic"]).is_none());
         assert!(pair_for(&["--pair"], &routed, &["anthropic"]).is_some());
+    }
+
+    #[test]
+    fn an_overlay_switches_output_compression_for_a_headless_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("config.toml");
+        std::fs::write(&base, "[tools]\ncompress_output = true\n").unwrap();
+        let over = dir.path().join("ablate.toml");
+        std::fs::write(&over, "[tools]\ncompress_output = false\n").unwrap();
+        let plain = config::load_layered(&base, &[], |_| None);
+        assert_eq!(compress_setting(&plain), Some(true));
+        let ablated = config::load_layered(&base, std::slice::from_ref(&over), |_| None);
+        assert_eq!(compress_setting(&ablated), Some(false));
+        // The env switch still wins over any file (see `compress::configure`).
+        assert_eq!(compress_setting(&config::Config::default()), None);
     }
 
     #[test]
