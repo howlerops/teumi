@@ -2,8 +2,8 @@
 //! screen prints it, and the key-router test iterates it, so help cannot
 //! drift from behaviour. Slash commands come from [`crate::slash::all`].
 
-use modron_mobile_core::view::WELCOME_TAGLINE;
-use modron_view::slash::{slash_help_lines, slash_lookup};
+use teumi_mobile_core::view::WELCOME_TAGLINE;
+use teumi_view::slash::{slash_help_lines, slash_lookup};
 use uuid::Uuid;
 
 use crate::chat::{Key, KeyFacts, Routed, ScrollStep, ToolsStep, UiAction};

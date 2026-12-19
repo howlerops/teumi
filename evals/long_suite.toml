@@ -1,5 +1,5 @@
-# Modron long suite: tasks that touch many files, where a strong lead can
-# hand broad or repetitive work to a cheap partner (`modron eval --suite
+# Teumi long suite: tasks that touch many files, where a strong lead can
+# hand broad or repetitive work to a cheap partner (`teumi eval --suite
 # long --arms single,routed,pair,pair-fresh`). Each is verified objectively
 # by its shell exit code; setup runs before the agent, verify after.
 

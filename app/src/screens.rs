@@ -4,26 +4,26 @@
 //! `chat::route_key`; taps send [`UiAction`]s. The words come from the core
 //! or the shared table.
 
-use modron_mobile_core::view::{
+use nsh_core::element::{input, AdaptiveColor, AnyElement};
+use nsh_core::prelude::*;
+use teumi_mobile_core::view::{
     auth_panel, auth_row_hint, AuthState, AGENT_ENDED_LABEL, AGENT_KILL_LABEL, AGENT_NONE_LABEL,
     AGENT_OPEN_LABEL, APPROVER_LABEL, AUTH_KEY_HINT, AUTH_KEY_PLACEHOLDER, AUTH_KEY_SAVE_HINT,
     AUTH_NO_PROVIDERS_LABEL, AUTH_TITLE_LABEL, CONFIRM_NO_LABEL, CONFIRM_YES_LABEL, COPIED_LABEL,
     COPY_LABEL, DELETE_LABEL, HELP_TITLE, MODELS_EMPTY_LABEL, NO_INVITES_LABEL, REFRESH_LABEL,
     REVOKE_LABEL, SHARE_LABEL, SIGN_IN_LABEL, SIGN_IN_PLACEHOLDER, SIGN_OUT_LABEL, VIEWER_LABEL,
 };
-use modron_mobile_core::{
+use teumi_mobile_core::{
     FILTER_LABEL, NEW_SESSION_LABEL, SESSIONS_EMPTY_LABEL, SESSIONS_LABEL, SESSIONS_NO_MATCH_LABEL,
     SETTINGS_LABEL,
 };
-use nsh_core::element::{input, AdaptiveColor, AnyElement};
-use nsh_core::prelude::*;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::chat::{self, style_token, token_ink, Model, SecretKey, Style, UiAction, WEB_CONTROLS};
 use crate::ui::{self, tok, Bar, Tone};
 use crate::ui_chat;
 use crate::ui_screens;
-use modron_mobile_core::view::{
+use teumi_mobile_core::view::{
     AUTOMATIONS_EMPTY_LABEL, AUTOMATIONS_NO_MATCH_LABEL, AUTOMATIONS_TITLE_LABEL,
     AUTOMATION_ADD_LABEL, AUTOMATION_FORM_HINT, SAVE_DEFAULT_HINT, SAVE_DEFAULT_LABEL,
     SIGN_IN_HINT, TASKS_EMPTY_LABEL, TASKS_NO_MATCH_LABEL, TASKS_TITLE_LABEL, TASK_FORM_HINT,
@@ -32,9 +32,9 @@ use modron_mobile_core::view::{
 
 use crate::help::{HELP_TABS, HELP_VISIBLE};
 use crate::nav::{FormKind, NavStep, NavView, PickerRow, Screen};
-use modron_mobile_core::view::REMOVE_LABEL;
-use modron_mobile_core::view::{auth_reuse_hint, AUTH_ROW_REUSE_LABEL};
-use modron_mobile_core::view::{
+use teumi_mobile_core::view::REMOVE_LABEL;
+use teumi_mobile_core::view::{auth_reuse_hint, AUTH_ROW_REUSE_LABEL};
+use teumi_mobile_core::view::{
     CLOUD_ACCOUNTS_EMPTY_LABEL, CLOUD_ACCOUNTS_LABEL, CLOUD_ACCOUNT_ADD_LABEL,
     CLOUD_ACCOUNT_PICK_LABEL, CLOUD_BRANCH_LABEL, CLOUD_LABEL, CLOUD_NO_ACCOUNT_LABEL,
     CLOUD_OPEN_LABEL, CLOUD_REPOS_EMPTY_LABEL, CLOUD_REPO_PICK_LABEL, CLOUD_RUNS_EMPTY_LABEL,
@@ -1639,7 +1639,7 @@ fn sign_in_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> imp
         .child(ui::card(ui::card_content(form)).w_full())
 }
 
-/// The Modron wordmark for the sign-in card: a gold dot and the name.
+/// The Teumi wordmark for the sign-in card: a gold dot and the name.
 fn wordmark() -> impl IntoElement {
     view()
         .flex_row()
@@ -1648,7 +1648,7 @@ fn wordmark() -> impl IntoElement {
         .gap(px(8.0))
         .child(view().w(px(10.0)).h(px(10.0)).rounded_full().bg(tok("primary")))
         .child(
-            text("Modron")
+            text("Teumi")
                 .text_size(px(20.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(tok("foreground")),

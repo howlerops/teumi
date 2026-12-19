@@ -1,42 +1,30 @@
-# Homebrew formula: installs the prebuilt release binaries. Each release
-# archive (.github/workflows/release.yml) carries `modron` and
-# `modron-app-tui`; both are installed. The sha256 values are the release's
-# SHA256SUMS entries. Release archives exist for Apple silicon macOS and
-# x86_64 Linux only.
+# DEPRECATED alias formula: Modron was renamed to Teumi (2026-12). This
+# formula installs nothing of its own; it depends on `teumi`, whose formula
+# (packaging/teumi.rb) provides the `modron` command as a link to `teumi`.
+# Keep it in the tap for a transition period so `brew install modron` and
+# `brew upgrade` keep landing on the new tool, then delete it.
 #
-# There is no tap yet. To install from this file, put it in a local tap:
-#   brew tap-new jbeck018/local
-#   cp packaging/modron.rb "$(brew --repository jbeck018/local)/Formula/"
-#   brew install jbeck018/local/modron
+# In an official tap the rename belongs in formula_renames.json instead:
+#   { "modron": "teumi" }
 class Modron < Formula
-  desc "Token-efficient Rust AI coding agent harness"
-  homepage "https://github.com/jbeck018/modron"
-  version "0.1.7"
+  desc "Renamed to Teumi: install `teumi` (this formula only depends on it)"
+  homepage "https://github.com/jbeck018/teumi"
+  # Platform-neutral stub payload (nothing from it is installed).
+  url "https://github.com/jbeck018/teumi/archive/refs/tags/v0.1.8.tar.gz"
+  version "0.1.8"
+  sha256 "FILL_FROM_SHA256_OF_THE_v0.1.8_SOURCE_TARBALL"
   license "MIT"
 
-  on_macos do
-    on_arm do
-      url "https://github.com/jbeck018/modron/releases/download/v0.1.7/modron-aarch64-apple-darwin.tar.gz"
-      sha256 "209b85b325f215ebcf2a9dd3dc7ae439db6e27e41cd2ee34107612f05f3ee2ee"
-    end
-  end
+  deprecate! date: "2026-12-19", because: "was renamed to teumi (brew install teumi)"
 
-  on_linux do
-    on_intel do
-      url "https://github.com/jbeck018/modron/releases/download/v0.1.7/modron-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "cca6b8073c6a3c2f4f0b25e95e5b571c304a8bdceb67ac52835029ea3960f736"
-    end
-  end
+  depends_on "teumi"
 
   def install
-    # Both binaries go into the same bin/: `modron` looks for
-    # modron-app-tui next to itself.
-    bin.install "modron", "modron-app-tui"
+    # Nothing to install: the dependency provides bin/teumi and bin/modron.
+    (prefix/"RENAMED").write "modron is now teumi; this formula only depends on it.\n"
   end
 
   test do
-    assert_match version.to_s, shell_output("#{bin}/modron --version")
-    assert_predicate bin/"modron-app-tui", :executable?
-    system bin/"modron", "smoke", "--provider", "mock"
+    assert_match version.to_s, shell_output("#{Formula["teumi"].opt_bin}/teumi --version")
   end
 end

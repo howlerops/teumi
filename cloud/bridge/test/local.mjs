@@ -79,7 +79,7 @@ try {
   // Classic inline viewer still served.
   const r2 = await fetch(base + "/s/abc?classic=1");
   const t2 = await r2.text();
-  check("/s/abc?classic=1 is the inline viewer", r2.status === 200 && t2.includes("<title>modron abc</title>") && (r2.headers.get("content-type") || "").startsWith("text/html"),
+  check("/s/abc?classic=1 is the inline viewer", r2.status === 200 && t2.includes("<title>teumi abc</title>") && (r2.headers.get("content-type") || "").startsWith("text/html"),
     "status " + r2.status);
 
   // App index from the bundle, revalidated every load.
@@ -100,7 +100,7 @@ try {
 
   // Unchanged routes.
   const r5 = await fetch(base + "/");
-  check("/ unchanged", r5.status === 200 && (await r5.text()).startsWith("modron remote-control bridge"));
+  check("/ unchanged", r5.status === 200 && (await r5.text()).startsWith("teumi remote-control bridge"));
   const r6 = await fetch(base + "/nope");
   check("unknown path is 404 as before", r6.status === 404 && (await r6.text()).includes("see cloud/bridge/README.md"));
 

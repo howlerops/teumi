@@ -11,11 +11,11 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use modron_app::{
+use teumi_app::{
     chat::{SecretKey, UiAction},
     session::{self, Live, LiveOptions},
 };
-use modron_protocol::{Frame, LiveState, Payload, PROTOCOL_VERSION};
+use teumi_protocol::{Frame, LiveState, Payload, PROTOCOL_VERSION};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{accept_async, WebSocketStream};
@@ -42,7 +42,7 @@ async fn send_frame(ws: &mut Ws, frame: &Frame) {
     ws.send(WsMessage::Text(json.into())).await.expect("server: send");
 }
 
-/// A server that answers like modron serve for the frames under test: a
+/// A server that answers like teumi serve for the frames under test: a
 /// new session is answered with a correlated note naming it (no
 /// subscription), an attach with a snapshot. Every request other than the
 /// connect's own (auth_providers_req, list_sessions) is reported.
@@ -124,7 +124,7 @@ fn wait_connected(live: &mut Live) {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         if let Some(snapshot) = live.try_snapshot() {
-            if snapshot.connection == modron_mobile_core::ConnectionState::Connected {
+            if snapshot.connection == teumi_mobile_core::ConnectionState::Connected {
                 return;
             }
         }
@@ -225,7 +225,7 @@ fn sign_in_goes_out_at_once_when_a_session_is_attached() {
 fn startup_flags_attach_the_new_session_before_setting_config() {
     let session = Uuid::new_v4();
     let (url, reports) = start_server(session);
-    let goal = modron_protocol::ConfigPatch { goal: Some("ship it".into()), ..Default::default() };
+    let goal = teumi_protocol::ConfigPatch { goal: Some("ship it".into()), ..Default::default() };
     let mut live = session::spawn(LiveOptions {
         url,
         token: None,

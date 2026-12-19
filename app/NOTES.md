@@ -2,7 +2,7 @@
 
 ## Result
 
-- Build: `nsh package --target web -o dist` succeeds and writes `dist/Modron/`
+- Build: `nsh package --target web -o dist` succeeds and writes `dist/Teumi/`
   (the app name, not `dist/`). 98 files, 12,529,967 bytes in total.
   - `nsh.c30214878b.wasm` 5,556,766 bytes; `.gz` 2,054,116; `.br` 1,512,669.
   - `nsh-syntaxes.ea0da56d04.bin` 921,717 bytes (loaded on first code block).
@@ -73,7 +73,7 @@ Stop while `running`, the approval and plan options (labels from the core),
 and Queue beside the composer. Each is `role("button")` with `on_press`.
 
 New user-visible string on web: "stop" (Stop control) and "queue" (Queue
-control). Neither exists in the core or modron-view; both need a shared home.
+control). Neither exists in the core or teumi-view; both need a shared home.
 
 ## Activity rows
 
@@ -113,10 +113,10 @@ success, warning, destructive, border (where used).
   (`route_key`, `Dequeue`). On the web, each queue chip is a button that
   sends `Dequeue` for its position. The chip removes itself when the server's
   `QueueChanged` arrives.
-- Shared copy in modron-view: `STOP_LABEL`, `QUEUE_LABEL`,
+- Shared copy in teumi-view: `STOP_LABEL`, `QUEUE_LABEL`,
   `COMPOSER_PLACEHOLDER`; `compact_tokens` (moved from the client view).
 
-Literal copy still in app/src, not from the core or modron-view:
+Literal copy still in app/src, not from the core or teumi-view:
 - chat.rs: queue chip format `[n] text`, steer echo `> text`, the key hints
   `y a n` / `y r` and their `   ` joiner (terminal only).
 - demo.rs: demo fixture rows and `running` / `idle` (the core has the same
@@ -144,7 +144,7 @@ Literal copy still in app/src, not from the core or modron-view:
   both kinds; the view and the router call the same function, so the list and
   the keys cannot drift.
 - Unix socket: the default socket is probed with `UnixStream::connect`, and
-  only when `MODRON_URL` is unset (an explicit URL keeps its own probe).
+  only when `TEUMI_URL` is unset (an explicit URL keeps its own probe).
 - Startup config is sent as `SetConfig` frames after attach, in the flag
   order (approval, sandbox, effort, goal, persona, tool lists). With no
   session yet, the app creates one first; that is a change from `--new`'s
@@ -233,7 +233,7 @@ the screen only when the host's actions are pumped (`Harness::action`), since
   (generative UI, turn-end usage, swarm summary) are covered by the existing
   `tests/live.rs::turn_end_usage_swarm_and_generative_rows_render_from_the_core_entries`.
   10 (protocol handshake refusal) is `a_server_one_protocol_ahead_is_refused...`.
-  11 (10 KiB `!command` cap) lives in the core: `crates/modron-core/src/engine.rs`
+  11 (10 KiB `!command` cap) lives in the core: `crates/teumi-core/src/engine.rs`
   (the cap test near line 7300); an app test would only check a frame the server
   already truncated, so none was added.
 - Persona clear: the agent picker shows `PERSONA_CLEAR_NOTE` (shared, in
@@ -244,7 +244,7 @@ the screen only when the host's actions are pumped (`Harness::action`), since
   follows the denial), T3 (one Ctrl+C interrupts, app stays, second quits),
   T4 (Ctrl+J draft, stored by the serve as one two-line task), T4b (trailing
   backslash, same check). T4 and T4b read the serve's session store
-  (`<home>/.modron/sessions/*.jsonl`): the local client's `attach` did not
+  (`<home>/.teumi/sessions/*.jsonl`): the local client's `attach` did not
   return the TUI's session.
 
 ## Open
@@ -263,7 +263,7 @@ the screen only when the host's actions are pumped (`Harness::action`), since
   Tap subscribes or unsubscribes. The state rules and bodies are pure and
   unit-tested (`src/push.rs`); the browser calls are in `src/web.rs`, with
   `Reflect` and `JsFuture` only, so no closure is created and none can outlive
-  its owner. Labels are shared in `modron-mobile-core` view.rs (`PUSH_*`,
+  its owner. Labels are shared in `teumi-mobile-core` view.rs (`PUSH_*`,
   `push_line`).
 - The row is hidden unless the key route answers 200 for a non-viewer and the
   browser has `serviceWorker` and `PushManager`. An iOS tab without them shows

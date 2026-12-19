@@ -1,4 +1,4 @@
-# Modron
+# Teumi
 
 A terminal-first AI coding agent in Rust, built on one thesis: **the model decides
 how smart the agent is; the harness decides how fast, safe, and expensive that
@@ -6,10 +6,16 @@ intelligence is to use.** Read the founding document in [PLAN.md](PLAN.md); the 
 work ledger is [LEDGER.md](LEDGER.md); the configuration reference is
 [docs/CONFIG.md](docs/CONFIG.md).
 
-Status: version 0.1.3 (`[workspace.package]` in Cargo.toml). One `modron` binary
-provides one-shot runs, a multi-turn REPL (`modron chat`), the terminal app
-(`modron tui`, also the default when you run `modron` alone in a terminal; it starts `modron-app-tui`), a
-remote-control server (`modron serve`), and an editor protocol server (`modron acp`).
+> **Teumi was called Modron until 2026-12.** The old name keeps working while you
+> move over: the `modron` command is a link to `teumi`, `MODRON_*` environment
+> variables are still read (`TEUMI_*` wins when both are set), and `~/.modron`,
+> `~/.config/modron` and the state directory are moved to their `teumi` names on
+> first run. See [Renamed from Modron](#renamed-from-modron).
+
+Status: version 0.1.3 (`[workspace.package]` in Cargo.toml). One `teumi` binary
+provides one-shot runs, a multi-turn REPL (`teumi chat`), the terminal app
+(`teumi tui`, also the default when you run `teumi` alone in a terminal; it starts `teumi-app-tui`), a
+remote-control server (`teumi serve`), and an editor protocol server (`teumi acp`).
 Work in progress on the clients and remote access is tracked in LEDGER.md, Program U.
 
 ## What is new
@@ -45,7 +51,7 @@ One line per feature. The detail is in the linked document.
   `BRAVE_API_KEY`, `TAVILY_API_KEY` or `EXA_API_KEY` (the first one set is used, in that order);
   with none set it refuses, and it never scrapes a search page. Returns up to 10 numbered
   results (title, url, snippet) with optional `allowed_domains` and `blocked_domains`. Keys are
-  set with `modron auth set brave|tavily|exa`. See CONFIG.md.
+  set with `teumi auth set brave|tavily|exa`. See CONFIG.md.
 - **`edit_lines` and `webfetch` tools.** Both are on demand (found with `tool_search`) and
   approval-gated. `edit_lines` replaces a line range only if every line still matches the
   hash that `read` returned with `line_hashes`. `webfetch` fetches one public http(s) URL,
@@ -53,7 +59,7 @@ One line per feature. The detail is in the linked document.
   sandbox.
 - **MCP over HTTP.** `[mcp.servers.<name>]` accepts a `url` (Streamable HTTP) with header
   templates `${NAME}`, alongside stdio `command` servers. See CONFIG.md.
-  `modron mcp add playwright` writes a browser-automation preset entry (Playwright MCP through
+  `teumi mcp add playwright` writes a browser-automation preset entry (Playwright MCP through
   `npx`) into the config; it refuses to replace an existing entry without `--force`.
 - **Wake and notify (protocol).** A session holds at most one scheduled wake (one-shot or
   recurring) through the `wake` and `cancel_wake` frames. The server sends `notify` frames
@@ -71,13 +77,22 @@ One line per feature. The detail is in the linked document.
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jbeck018/modron/main/install.sh | bash
 # or from source:
-cargo install --locked --git https://github.com/jbeck018/modron
+cargo install --locked --git https://github.com/jbeck018/modron teumi-cli
+# Homebrew (a local tap for now, see packaging/teumi.rb):
+brew install jbeck018/local/teumi
 ```
+
+The installer puts `teumi` and `teumi-app-tui` in `~/.local/bin` (or
+`$TEUMI_INSTALL_DIR`) and a `modron` link to `teumi`. The GitHub repository is
+being renamed from `jbeck018/modron` to `jbeck018/teumi`; the installer and
+`teumi upgrade` try the new name first and fall back to the old one, and GitHub
+redirects the old URLs after the rename, so the commands above work before and
+after it.
 
 ## First run & auth
 
-With no provider configured, `modron`, `modron tui` and `modron app` still open
-the app. The `modron serve` it starts runs with no provider (a "no provider"
+With no provider configured, `teumi`, `teumi tui` and `teumi app` still open
+the app. The `teumi serve` it starts runs with no provider (a "no provider"
 state, not an exit with status 1), and the app opens a two-step setup:
 
 1. **Provider.** The provider list with each one's auth kind. Enter on a
@@ -94,7 +109,7 @@ restart and you land in the chat. Esc skips a step (a submit with no provider
 says why); everything else (theme, approvals, effort) stays at its default and
 lives in `/settings`.
 
-Before the app opens, bare `modron` checks for sign-ins other agent CLIs
+Before the app opens, bare `teumi` checks for sign-ins other agent CLIs
 already hold on this machine and offers one-press reuse, only when it finds one:
 
 - **Codex CLI**: ChatGPT tokens in `~/.codex/auth.json`
@@ -104,52 +119,52 @@ Enter reuses the first detected sign-in; `s` falls through to the manual
 provider list. The source tool keeps its copy. If it refreshes its tokens
 first, re-import.
 
-`modron auth` manages credentials any time: `auth add` (interactive wizard),
+`teumi auth` manages credentials any time: `auth add` (interactive wizard),
 `auth login` (Claude subscription OAuth in the browser), `auth set <provider>
 [key]` (omit the key or pass `-` and it is read from stdin, so piped secrets
 never touch shell history or `ps`; on a terminal the key is typed with echo off
 and confirmed masked, `saved sk-ant-...AbCd`; `auth add` and the first-run key
 prompts do the same), `auth status` (masked), and `auth logout
-[provider]`. Saved keys live in `~/.config/modron/env` (mode 0600), sourced on
+[provider]`. Saved keys live in `~/.config/teumi/env` (mode 0600), sourced on
 every launch. The `/auth` command opens the same manager mid-session.
 
-EXPERIMENTAL: ChatGPT subscription sign-in. `modron auth login --provider chatgpt`
+EXPERIMENTAL: ChatGPT subscription sign-in. `teumi auth login --provider chatgpt`
 (also option `g` in `auth add`, and `c` in the first-run provider list) shows a code and
-opens the OpenAI device page in your browser; enter the code there and Modron
-stores the tokens 0600 in `~/.modron/auth/openai.json`, the same store the Codex
+opens the OpenAI device page in your browser; enter the code there and Teumi
+stores the tokens 0600 in `~/.teumi/auth/openai.json`, the same store the Codex
 import uses, and refreshes them itself. `--provider chatgpt` then uses the
-ChatGPT backend. `modron auth logout chatgpt` deletes that sign-in. Like the
+ChatGPT backend. `teumi auth logout chatgpt` deletes that sign-in. Like the
 Claude subscription login this is ToS-gray and not verified against a live
 account in this repository; OpenAI API keys remain the supported route.
 
 ## Daemon (persistent sessions)
 
 ```sh
-modron daemon start --provider zai --model glm-5.3-flash
-modron daemon status      # running? socket path?
-modron daemon stop
+teumi daemon start --provider zai --model glm-5.3-flash
+teumi daemon status      # running? socket path?
+teumi daemon stop
 ```
 
-The daemon runs the engine on a Unix socket (`~/.modron/daemon.sock`), so
+The daemon runs the engine on a Unix socket (`~/.teumi/daemon.sock`), so
 sessions survive terminal close. RPC is newline-delimited JSON with the methods
 `ping`, `send_task`, `resume_task`, `list_sessions` and `stop`.
 
 ## Diagnostics
 
 ```sh
-modron doctor    # check keys, config, git, PDF support, storage, terminal
+teumi doctor    # check keys, config, git, PDF support, storage, terminal
 ```
 
-`modron doctor` also lists the project files Modron reads from other agents:
+`teumi doctor` also lists the project files Teumi reads from other agents:
 rule files (`.cursor/rules`, `GEMINI.md`, ...), `.claude/commands`, and
 project MCP servers from `.mcp.json`. Those servers start only after
-`modron mcp trust <name>`; see [docs/CONFIG.md](docs/CONFIG.md).
+`teumi mcp trust <name>`; see [docs/CONFIG.md](docs/CONFIG.md).
 
 ## Attachments (multimodal)
 
 ```sh
-modron "what's in this image?" --attach screenshot.png
-modron "summarize the spec" --attach spec.pdf --attach notes.md
+teumi "what's in this image?" --attach screenshot.png
+teumi "summarize the spec" --attach spec.pdf --attach notes.md
 ```
 
 Images (png/jpg/gif/webp) are sent as image content. Text and PDF files are
@@ -159,15 +174,15 @@ inlined as documents. PDF extraction uses `pdftotext` (`brew install poppler`).
 ## Upgrade
 
 ```sh
-modron upgrade
+teumi upgrade
 ```
 
 Checks the latest GitHub release, downloads the platform archive and installs
-both binaries it ships, `modron` and `modron-app-tui`, next to the running `modron`.
-Previous files are kept as `modron.bak` and `modron-app-tui.bak`. Both binaries must
-be in the archive and the new `modron` must run before anything is replaced, and a
+both binaries it ships, `teumi` and `teumi-app-tui`, next to the running `teumi`.
+Previous files are kept as `teumi.bak` and `teumi-app-tui.bak`. Both binaries must
+be in the archive and the new `teumi` must run before anything is replaced, and a
 failed rename puts back whatever was already swapped, so an upgrade never leaves
-`modron` without its app.
+`teumi` without its app.
 The archive is checked against the release's `SHA256SUMS` (SHA-256) before anything
 is extracted or replaced; a missing manifest, a missing entry, a malformed manifest or
 a digest mismatch aborts the upgrade and leaves the installed binaries untouched.
@@ -175,28 +190,59 @@ This catches a corrupted or truncated download and an archive replaced without t
 manifest changing. It does NOT protect against an attacker who can replace both the
 archive and `SHA256SUMS` in the release; that needs signed releases, which this project
 does not have yet. Downgrades are refused, and redirects are followed only to https.
-When the latest release is the version already running but `modron-app-tui` cannot
-be found, `modron upgrade` installs that release again to repair the install.
+When the latest release is the version already running but `teumi-app-tui` cannot
+be found, `teumi upgrade` installs that release again to repair the install.
 
-Upgrading from 0.1.2 or older replaced only `modron` and left `modron-app-tui` out,
+Upgrading from 0.1.2 or older replaced only `teumi` and left `teumi-app-tui` out,
 because that version's upgrade code did not know about the app. To repair such an
-install by hand, extract the app from the release archive next to `modron`:
+install by hand, extract the app from the release archive next to `teumi`:
 
 ```sh
-# macOS (Apple silicon); use modron-x86_64-unknown-linux-gnu.tar.gz on Linux
-curl -fsSL https://github.com/jbeck018/modron/releases/latest/download/modron-aarch64-apple-darwin.tar.gz \
-  | tar -xz -C ~/.local/bin modron-app-tui
+# macOS (Apple silicon); use teumi-x86_64-unknown-linux-gnu.tar.gz on Linux
+curl -fsSL https://github.com/jbeck018/modron/releases/latest/download/teumi-aarch64-apple-darwin.tar.gz \
+  | tar -xz -C ~/.local/bin teumi-app-tui
 ```
-`modron chat` shows
+`teumi chat` shows
 an upgrade notice when a newer release exists. The check runs at most once per
-24h and is cached in `~/.modron/update-check.json`.
+24h and is cached in `~/.teumi/update-check.json`.
+
+## Renamed from Modron
+
+Teumi (a Teumessian fox kit, the mascot) is the new name of Modron. Nothing you
+had needs to change on the day you upgrade:
+
+- **Command.** `teumi` is the binary; `install.sh` and `teumi upgrade` leave a
+  `modron` symlink to it. `teumi app` and `teumi tui` find `teumi-app-tui` via
+  `TEUMI_APP_BIN`, next to the binary, then `PATH`, and fall back to
+  `MODRON_APP_BIN` and a sibling `modron-app-tui` from an old install.
+- **Environment.** Every `MODRON_*` variable has a `TEUMI_*` twin
+  (`TEUMI_CONFIG`, `TEUMI_APP_BIN`, `TEUMI_DEVICE_TOKEN`, ...). `TEUMI_*` wins
+  when both are set; otherwise the `MODRON_*` value is used. Hook scripts get
+  both `TEUMI_TOOL_NAME` and `MODRON_TOOL_NAME` (and the other hook variables).
+- **Directories.** On first run, `~/.modron` becomes `~/.teumi`,
+  `~/.config/modron` becomes `~/.config/teumi` and `~/.local/state/modron`
+  (or `$XDG_STATE_HOME/modron`) becomes `.../teumi`: the old directory is
+  renamed and a symlink is left at the old path, so an old `modron` binary
+  keeps working on the same data. If both exist the new one wins and the old
+  one is not touched. If the rename fails (a read-only home, say) Teumi reads
+  the old directory instead; nothing is deleted. Project directories are not
+  renamed in your repository: `.teumi/skills`, `.teumi/agents` and friends are
+  read first, then the old `.modron/` ones; new files (worktrees, plans)
+  go under `.teumi/`.
+- **Peers.** Frames, handoff refs, the bridge's cookie, headers and key
+  derivation labels are unchanged where the other side parses them, so old
+  clients, servers and the cloud bridge keep working (PROTOCOL_V2.md,
+  "Rename compatibility").
 
 ## Release archive and install size
 
-Each release archive (`modron-<arch>-<os>.tar.gz`) holds `modron` and
-`modron-app-tui`; `SHA256SUMS` covers the archives. `install.sh` places both in
+Each release archive (`teumi-<arch>-<os>.tar.gz`) holds `teumi` and
+`teumi-app-tui`. For the rename transition every release also carries
+`modron-<arch>-<os>.tar.gz`, which holds the same binaries under the names
+`modron` and `modron-app-tui`: an already installed `modron upgrade` downloads
+that one and keeps working. `SHA256SUMS` covers both families. `install.sh` places both in
 `~/.local/bin` when the archive has the app. The terminal app is much larger than
-`modron`: the spike measured a stripped, size-optimised build at 17,081,600 bytes
+`teumi`: the spike measured a stripped, size-optimised build at 17,081,600 bytes
 (about 17 MB) before any feature trimming (`spikes/nsh-tui/RESULTS.md`, Follow-up
 S2c). That is a measurement, not a promise for the shipped build.
 
@@ -212,7 +258,7 @@ Run the agent against a scripted mock provider. This exercises the full loop
 (engine, approval gate, tools, session store, budget, usage table) offline:
 
 ```sh
-cargo run -p modron-cli -- "list the rust files here and summarize" --provider mock
+cargo run -p teumi-cli -- "list the rust files here and summarize" --provider mock
 ```
 
 You get the assistant's answer on stdout, then a usage table with the estimated
@@ -227,7 +273,7 @@ of the run, `n` to refuse). Without one it blocks with an explanation.
 ### Interactive chat
 
 ```sh
-cargo run -p modron-cli -- chat --provider mock        # or any live provider
+cargo run -p teumi-cli -- chat --provider mock        # or any live provider
 ```
 
 One session, many turns: each line is a task, answers stream as they arrive,
@@ -235,12 +281,12 @@ and the transcript (compaction and memory included) carries context across
 lines. `/exit` or Ctrl-D quits. The session id prints for `--resume`. A token
 line with the exchange count and the cumulative total follows each answer.
 
-### The terminal app (`modron tui`)
+### The terminal app (`teumi tui`)
 
-`modron tui`, and bare `modron` in a terminal, start the terminal target of the NSH
-app (`modron-app-tui`; see `modron app` and [app/README.md](app/README.md) for its
+`teumi tui`, and bare `teumi` in a terminal, start the terminal target of the NSH
+app (`teumi-app-tui`; see `teumi app` and [app/README.md](app/README.md) for its
 flags, keys and server choice). It takes over the terminal and connects to a running
-`modron serve`, or starts one. The old built-in terminal UI (`crates/modron-tui`) was
+`teumi serve`, or starts one. The old built-in terminal UI (`crates/modron-tui`) was
 deleted on 2026-11-16; git history at commit `0ac5423` has it.
 
 Old flags map to the app: `--resume` and `--connect` pick the session and the server;
@@ -248,7 +294,7 @@ Old flags map to the app: `--resume` and `--connect` pick the session and the se
 app's config. Flags with no app equivalent (`--max-turns`, `--max-cost`, `--attach`,
 compaction flags) are named on stderr and ignored.
 
-The slash commands are shared with the app (`crates/modron-view/src/slash.rs`); `/help`
+The slash commands are shared with the app (`crates/teumi-view/src/slash.rs`); `/help`
 lists them. Transient notes appear in the status area and expire.
 
 ## Live usage
@@ -257,14 +303,14 @@ lists them. Transient notes appear in the status area and expire.
 
 ```sh
 export ANTHROPIC_API_KEY=sk-ant-...
-cargo run -p modron-cli -- "explain what this repo does" --model claude-haiku-5-5
+cargo run -p teumi-cli -- "explain what this repo does" --model claude-haiku-5-5
 ```
 
 **Any OpenAI-compatible endpoint** (OpenAI, OpenRouter, DeepSeek, ...):
 
 ```sh
 export OPENAI_API_KEY=sk-...
-cargo run -p modron-cli -- "explain what this repo does" \
+cargo run -p teumi-cli -- "explain what this repo does" \
     --provider openai-compat --model gpt-5-mini
 # Optional: export OPENAI_BASE_URL=https://openrouter.ai/api/v1
 ```
@@ -273,7 +319,7 @@ cargo run -p modron-cli -- "explain what this repo does" \
 
 ```sh
 export OPENAI_BASE_URL=http://localhost:11434/v1
-cargo run -p modron-cli -- "summarize this directory" \
+cargo run -p teumi-cli -- "summarize this directory" \
     --provider openai-compat --model llama3.1
 ```
 
@@ -281,7 +327,7 @@ cargo run -p modron-cli -- "summarize this directory" \
 
 ```sh
 export ZAI_API_KEY=...          # pay-as-you-go key: https://z.ai/manage-apikey/apikey-list
-cargo run -p modron-cli -- "list the rust files here and summarize" \
+cargo run -p teumi-cli -- "list the rust files here and summarize" \
     --provider zai --model glm-5.3-flash
 ```
 
@@ -296,7 +342,7 @@ pay-as-you-go endpoint above. Coding Plan holders:
 ```sh
 export ZAI_API_KEY=<coding-plan-key>
 export ZAI_BASE_URL=https://api.z.ai/api/coding/paas/v4
-cargo run -p modron-cli -- "task" --provider zai --model glm-5.3
+cargo run -p teumi-cli -- "task" --provider zai --model glm-5.3
 ```
 
 Other providers (Groq, Google, Cerebras, Mistral, NVIDIA, OpenRouter, GitHub
@@ -316,63 +362,63 @@ described in [docs/CONFIG.md](docs/CONFIG.md).
 | `--approve-all` / `--yolo` | let `bash`, `write`, `edit` and the other gated tools run without asking | off (Ask mode) |
 | `--allow <tool>` / `--deny <tool>` | per-run tool permissions, repeatable. Deny is checked first | none |
 | `--agent <name>` | run as a persona from `[agents.*]` (prompt, model, tool lists) | none |
-| `--goal "<condition>"` | keep iterating in one session until the model reports the goal met or a cap trips. Iteration cap from `MODRON_GOAL_MAX_ITERATIONS` | cap 10 |
+| `--goal "<condition>"` | keep iterating in one session until the model reports the goal met or a cap trips. Iteration cap from `TEUMI_GOAL_MAX_ITERATIONS` | cap 10 |
 | `--sandbox <off\|seatbelt\|bubblewrap>` | OS sandbox for mutating tool subprocesses. `seatbelt` is macOS, `bubblewrap` is Linux | `off` |
 | `--max-cost <usd>` | USD spend cap for the run, enforced per turn from catalog prices | unlimited |
 | `--resume[=<uuid>]` | continue a session. Bare `--resume` picks the most recent one | none |
-| `--connect <target>` | drive a running `modron serve` instead of an in-process engine: `unix`, `unix:<path>` or `ws://host:port` | in-process |
+| `--connect <target>` | drive a running `teumi serve` instead of an in-process engine: `unix`, `unix:<path>` or `ws://host:port` | in-process |
 | `--max-turns` | max model turns for the run | 40 |
 | `--max-input-tokens` | per-turn assembled-context cap | 180000 |
 | `--max-total-tokens` | cumulative token cap for the run | 2000000 |
 | `--compact-threshold <0..1>` | autocompaction trigger fraction | 0.8 |
 | `--no-compact` | disable autocompaction for this run | compaction on |
 | `--working-dir` | directory the tools run in | `.` |
-| `--sessions-dir` | session store location | `~/.modron/sessions` |
+| `--sessions-dir` | session store location | `~/.teumi/sessions` |
 | `--attach <file>` | attach a file to the task, repeatable | none |
 | `--verbose` | debug tracing to stderr | info-level progress only |
 
 ## Subcommands
 
 ```sh
-modron tui                      # terminal app, modron-app-tui (bare `modron` on a terminal does the same)
-modron chat                     # interactive multi-turn session
-modron serve [--listen ADDR] [--bridge URL] [--require-token] [--allow-origin ORIGIN]
+teumi tui                      # terminal app, teumi-app-tui (bare `teumi` on a terminal does the same)
+teumi chat                     # interactive multi-turn session
+teumi serve [--listen ADDR] [--bridge URL] [--require-token] [--allow-origin ORIGIN]
                                 # remote-control server; see "Remote access"
-modron pair [NAME]              # mint a device token; `pair list`, `pair revoke NAME`
-modron acp                      # Agent Client Protocol server over stdio (editors)
-modron auth add|login|set|status|logout
+teumi pair [NAME]              # mint a device token; `pair list`, `pair revoke NAME`
+teumi acp                      # Agent Client Protocol server over stdio (editors)
+teumi auth add|login|set|status|logout
                                 # provider credentials (API keys + OAuth);
                                 #   auth set <provider> reads the key from
                                 #   stdin when the key arg is omitted or '-'
-modron mcp info <name>          # tools with schema costs, resources, prompts
-modron mcp read <name> <uri>    # read one resource from a configured server
-modron eval [--models a,b] [--filter TEXT] [--suite mini|edit|long]
+teumi mcp info <name>          # tools with schema costs, resources, prompts
+teumi mcp read <name> <uri>    # read one resource from a configured server
+teumi eval [--models a,b] [--filter TEXT] [--suite mini|edit|long]
             [--arms default,single,routed,pair,pair-fresh] [--repeats N]
                                 # mini-swe evals: verifier-scored task suite
-modron router eval              # score the model router offline
-modron bench [--models a,b] [--list] [--delay-ms N] [--json PATH]
+teumi router eval              # score the model router offline
+teumi bench [--models a,b] [--list] [--delay-ms N] [--json PATH]
                                 # compare models on the fixed task suite
-modron usage [--last N]         # aggregate token/cost/cache-hit dashboard; subagent rows (the pair partner) priced at their own model, with a lead vs subagents split
-modron sessions [list]          # stored sessions with tokens + est. cost
-modron sessions vacuum --older-than-days N [--dry-run]
+teumi usage [--last N]         # aggregate token/cost/cache-hit dashboard; subagent rows (the pair partner) priced at their own model, with a lead vs subagents split
+teumi sessions [list]          # stored sessions with tokens + est. cost
+teumi sessions vacuum --older-than-days N [--dry-run]
                                   # delete stale sessions ([sessions] ttl_days in config)
-modron sessions restart <id>    # same session id, fresh context
-modron traces <session>         # per-turn TurnTrace rows for one session
-modron rewind [--session ID]    # undo the last checkpointed file mutation
-modron memory list|show|forget|stats|curate
+teumi sessions restart <id>    # same session id, fresh context
+teumi traces <session>         # per-turn TurnTrace rows for one session
+teumi rewind [--session ID]    # undo the last checkpointed file mutation
+teumi memory list|show|forget|stats|curate
                                 # inspect and forget the workspace's persistent memory
-modron daemon start|status|stop # background engine (see Daemon)
-modron doctor                   # diagnose the setup
-modron upgrade                  # replace the binary with the latest release
-modron team [-n N] [--until-verified] [--max-rounds R] <task>
+teumi daemon start|status|stop # background engine (see Daemon)
+teumi doctor                   # diagnose the setup
+teumi upgrade                  # replace the binary with the latest release
+teumi team [-n N] [--until-verified] [--max-rounds R] <task>
                                 # team mode: parallel workers in git worktrees (see below)
 ```
 
 ## Team mode
 
-`/team [N] <task>` in the app, or `modron team [-n N] <task>`, splits a task
+`/team [N] <task>` in the app, or `teumi team [-n N] <task>`, splits a task
 into up to N independent items (default 3, at most 5). Each item runs as a
-subagent in its own git worktree under `.modron/worktrees/`, in parallel. The
+subagent in its own git worktree under `.teumi/worktrees/`, in parallel. The
 team works on its own branch `team/<id>`, created from HEAD: items are merged
 into it in item order, and a merge conflict becomes a fix item. The `[verify]`
 command and the reviewer then check the team branch, and failures become items
@@ -397,13 +443,15 @@ nobody landed; delete it with `git branch -D team/<id>` once you no longer want 
 
 ## Handoff between hosts
 
-`modron handoff export` moves one session from this host to another: it
+`teumi handoff export` moves one session from this host to another: it
 commits the working tree (not ignored files) and the session log to git refs
-`modron/handoff/<id>` and `modron/handoff/<id>-session`, pushes them to
+`modron/handoff/<id>` and `modron/handoff/<id>-session` (the old prefix is
+kept on purpose: the importing side parses it, see PROTOCOL_V2.md; import also
+accepts `teumi/handoff/`), pushes them to
 `origin`, and marks the session handed off here. On the other host,
-`modron handoff import <id>` fetches them, checks the tree out without
+`teumi handoff import <id>` fetches them, checks the tree out without
 switching branches, and restores the log. The cloud container accepts
-`HANDOFF_REF` and runs that import before `modron serve`. See
+`HANDOFF_REF` and runs that import before `teumi serve`. See
 [docs/HANDOFF.md](docs/HANDOFF.md).
 
 ## Memory, caching, compaction
@@ -411,7 +459,7 @@ switching branches, and restores the log. The cloud container accepts
 - **Memory (two tiers):** the workspace's `AGENTS.md` is loaded into the system prompt,
   or `CLAUDE.md` when there is no `AGENTS.md`. The agent can persist durable facts with the
   `remember` tool (available on demand), and every later session in the same workspace
-  sees them. Memory is inspectable and forgettable (`modron memory ...`), so nothing is silent.
+  sees them. Memory is inspectable and forgettable (`teumi memory ...`), so nothing is silent.
 - **Prompt caching:** Anthropic requests carry explicit `cache_control` breakpoints on the
   stable prefix (system and tools). The prefix is byte-stable across turns (asserted by tests),
   and the usage table shows the provider-reported cache-hit rate.
@@ -430,7 +478,7 @@ switching branches, and restores the log. The cloud container accepts
 - **TurnTrace:** every model turn appends an observability record to the session JSONL: harness
   version, provider and model, a sha256 over the prompt prefix (cache-stability auditing),
   latency, cost, usage, the finish gate's verdict, and a stop label (`end_turn`, `max_turns`,
-  `spend_cap`, `budget_exhausted`). Read them with `modron traces <session>`.
+  `spend_cap`, `budget_exhausted`). Read them with `teumi traces <session>`.
 - **Patient retries:** provider transport errors (429, 5xx, timeouts, connection errors) are
   attempted up to 5 times in total, with exponential backoff (500ms base, factor 4).
 - **Empty-stream replay:** a stream that dies before emitting anything observable is replayed
@@ -446,14 +494,14 @@ switching branches, and restores the log. The cloud container accepts
 
 ## Configuration
 
-The optional config file is `~/.config/modron/config.toml`. Environment variables
+The optional config file is `~/.config/teumi/config.toml`. Environment variables
 override four of its keys, and empty values count as unset. A minimal example:
 
 ```toml
-default_provider = "openai-compat"   # or MODRON_DEFAULT_PROVIDER
-default_model = "gpt-5-mini"         # or MODRON_DEFAULT_MODEL
-max_input_tokens = 180_000           # or MODRON_MAX_INPUT_TOKENS
-max_total_tokens = 2_000_000         # or MODRON_MAX_TOTAL_TOKENS
+default_provider = "openai-compat"   # or TEUMI_DEFAULT_PROVIDER
+default_model = "gpt-5-mini"         # or TEUMI_DEFAULT_MODEL
+max_input_tokens = 180_000           # or TEUMI_MAX_INPUT_TOKENS
+max_total_tokens = 2_000_000         # or TEUMI_MAX_TOTAL_TOKENS
 effort = "medium"                    # low | medium | high | xhigh | max
 
 [verify]
@@ -465,7 +513,7 @@ ask   = ["bash(git push*)"]
 deny  = ["read(.env*)"]
 
 [hooks]
-pre_tool = "echo $MODRON_TOOL_NAME"  # non-zero exit vetoes the tool call
+pre_tool = "echo $TEUMI_TOOL_NAME"  # non-zero exit vetoes the tool call
 
 [agents.debug]                       # select with --agent debug
 system = "You are a debugging specialist. Reproduce first, then fix, then verify."
@@ -473,7 +521,7 @@ model = "glm-5.3"
 deny = ["write", "edit"]
 
 [mcp.servers.echo]
-command = "modron-mcp-echo"
+command = "teumi-mcp-echo"
 ```
 
 Every key, its default and its effect are listed in
@@ -484,9 +532,9 @@ key may be omitted, which is what makes Ollama keyless), and `ZAI_API_KEY` (plus
 `ZAI_BASE_URL`).
 
 Sessions are append-only JSONL transcripts: one `{uuid}.jsonl` plus a `.meta.json` per
-session under `~/.modron/sessions/` (override with `--sessions-dir`). A `{uuid}.rewind`
+session under `~/.teumi/sessions/` (override with `--sessions-dir`). A `{uuid}.rewind`
 marker stores the truncation point that a rewind created. Workspace memory lives under
-`~/.modron/memory/<workspace-slug>/`.
+`~/.teumi/memory/<workspace-slug>/`.
 
 ## Clients
 
@@ -494,23 +542,23 @@ The terminal, web and mobile clients are views over the same session state. The
 protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
 
 - **NSH app (`app/`).** The one interactive client, with two targets: a terminal binary
-  (`modron-app-tui`, started by `modron tui`, bare `modron` on a terminal, or `modron app`)
-  and a web bundle. Both connect to a running `modron serve`, share their logic with
-  `crates/modron-view` and `mobile/rust-core`, and follow the parity contract in
+  (`teumi-app-tui`, started by `teumi tui`, bare `teumi` on a terminal, or `teumi app`)
+  and a web bundle. Both connect to a running `teumi serve`, share their logic with
+  `crates/teumi-view` and `mobile/rust-core`, and follow the parity contract in
   AGENTS.md. `mobile/app` (TSX) is frozen. Open items are listed in LEDGER.md.
 
   Run it with a server up:
 
   ```sh
-  modron serve --listen 127.0.0.1:7000          # loopback clients need no token
-  cd app && cargo run --bin modron-app-tui -- --url ws://127.0.0.1:7000 [--token T] [--session UUID]
+  teumi serve --listen 127.0.0.1:7000          # loopback clients need no token
+  cd app && cargo run --bin teumi-app-tui -- --url ws://127.0.0.1:7000 [--token T] [--session UUID]
   ```
 
-  `modron app` starts the terminal app from an installed `modron`: it finds
-  `modron-app-tui` through `MODRON_APP_BIN`, then next to the `modron` binary, then on
-  `PATH`, sets `MODRON_BIN` to that `modron` so the app starts this server, and passes
-  every later argument through unchanged (`modron app --model x -- --demo`). Without
-  the app binary it exits with code 2 and says how to get it. Plain `modron` still
+  `teumi app` starts the terminal app from an installed `teumi`: it finds
+  `teumi-app-tui` through `TEUMI_APP_BIN`, then next to the `teumi` binary, then on
+  `PATH`, sets `TEUMI_BIN` to that `teumi` so the app starts this server, and passes
+  every later argument through unchanged (`teumi app --model x -- --demo`). Without
+  the app binary it exits with code 2 and says how to get it. Plain `teumi` still
   starts the built-in UI.
 
   In the terminal app, Enter sends (steers while a run is active), Alt+Enter queues, Esc
@@ -518,10 +566,10 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   CLI (0.6.0), the wasm32 target and wasm-bindgen CLI 0.2.130:
 
   ```sh
-  cd app && nsh package --target web -o dist    # writes dist/Modron/
+  cd app && nsh package --target web -o dist    # writes dist/Teumi/
   ```
 
-  Serve `dist/Modron/` with any static server. `index.html` with no query runs the built-in
+  Serve `dist/Teumi/` with any static server. `index.html` with no query runs the built-in
   demo. `index.html?url=ws%3A%2F%2Fhost%3A7000&token=T&session=UUID` runs live against a
   server. The real server refuses browser origins unless it was started with
   `--allow-origin <origin>`. See [app/README.md](app/README.md).
@@ -532,14 +580,14 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
 
 ## Remote access
 
-- **`modron serve`** runs the session server. It listens on a WebSocket at `--listen`
-  (default `127.0.0.1:7699`; `disabled` keeps only the Unix socket, `~/.modron/serve.sock`).
+- **`teumi serve`** runs the session server. It listens on a WebSocket at `--listen`
+  (default `127.0.0.1:7699`; `disabled` keeps only the Unix socket, `~/.teumi/serve.sock`).
   Sessions live in the server, so they keep running with no client attached.
 - **Who may connect.** Loopback clients are trusted. Any other address needs a paired device
-  token: `modron pair <name>` mints one, `modron pair list` lists them, and `modron pair revoke
+  token: `teumi pair <name>` mints one, `teumi pair list` lists them, and `teumi pair revoke
   <name>` revokes one. `--require-token` asks for a token on every connection, even on loopback.
   Browser origins are refused unless named with `--allow-origin` (exact match, repeatable).
-- **Drive a server from a client.** `modron --connect ws://host:port` (or `--connect unix`)
+- **Drive a server from a client.** `teumi --connect ws://host:port` (or `--connect unix`)
   starts the terminal app or chat against a running server, and `--resume` reattaches to a session.
 - **Share a session.** In a client connected to a server, `/remote-control <bridge url>` opens a
   tunnel through a bridge and prints a share URL. Open it on any device. The share link is the
@@ -552,7 +600,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   [docs/PORTAL.md](docs/PORTAL.md) is the design. Linked GitHub accounts and Web Push are not built
   yet (ledger C4e and C5).
 - **Publishing pages.** `/share` (alias `/publish`) publishes the last answer as a page through the
-  bridge. The server needs `--bridge <URL>` and the client needs `MODRON_PUBLISH_TOKEN`.
+  bridge. The server needs `--bridge <URL>` and the client needs `TEUMI_PUBLISH_TOKEN`.
 - **The bridge is yours.** The Cloudflare bridge is a Worker in [cloud/bridge](cloud/bridge). You
   deploy it into your own Cloudflare account with `npx wrangler deploy` after your own
   `wrangler login`. Nothing in this repository deploys on your behalf, and nothing is hosted for
@@ -560,8 +608,8 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
 
 ## Benchmarks
 
-`modron bench` compares models on a fixed task suite. `--list` prints the curated free-tier
-model list. `modron eval` scores verifier-checked mini-swe tasks (see `evals/mini_swe.toml`).
+`teumi bench` compares models on a fixed task suite. `--list` prints the curated free-tier
+model list. `teumi eval` scores verifier-checked mini-swe tasks (see `evals/mini_swe.toml`).
 `--suite long` runs many-file tasks (`evals/long_suite.toml`), and `--arms` compares the same
 tasks on one model (`single`), per-turn routing (`routed`) and pair mode with the model leading
 (`pair`, or `pair-fresh` for a new partner session per hand-off). The scorecard shows the resolved
@@ -574,7 +622,7 @@ more than once. Evals spend real tokens on the providers they reach.
 Free-tier providers are registered when their key is set (`GROQ_API_KEY`,
 `GEMINI_API_KEY`, `CEREBRAS_API_KEY`, `MISTRAL_API_KEY`, `NVIDIA_API_KEY`,
 `OPENROUTER_API_KEY`; see [docs/CONFIG.md](docs/CONFIG.md)).
-`modron bench --models a,b` names the models to compare.
+`teumi bench --models a,b` names the models to compare.
 
 ## Tests
 
@@ -588,44 +636,44 @@ cargo clippy --workspace --all-targets -- -D warnings
 `node web-test.js` after `nsh package --target web` (see [app/README.md](app/README.md)).
 
 The **model router is learned**: a hashing-vectorizer over character n-grams scores each task
-against corpus-trained centroids (the corpus lives in `crates/modron-router/src/corpus.toml`;
-edit it and rerun `modron router eval` to retune), falling back to rules when unsure. Routing
+against corpus-trained centroids (the corpus lives in `crates/teumi-router/src/corpus.toml`;
+edit it and rerun `teumi router eval` to retune), falling back to rules when unsure. Routing
 decisions are logged with their features for future training. The **prompt budget is a CI gate**
-(`crates/modron-cli/tests/budget.rs`): the system prompt and tool specs must stay under 2048
+(`crates/teumi-cli/tests/budget.rs`): the system prompt and tool specs must stay under 2048
 estimated tokens with the real registry.
 
-Acceptance suites live in `crates/modron-cli/tests/`: `e2e.rs` (mock provider drives the real
+Acceptance suites live in `crates/teumi-cli/tests/`: `e2e.rs` (mock provider drives the real
 engine, tools and store, as a binary subprocess), `phase1a.rs` (memory persistence and compaction
 under pressure), `phase1b.rs` (approval gate, Seatbelt network-deny, hook veto, checkpoint rewind)
 and `phase1c.rs`, `phase2a.rs`, `phase3a.rs` and `acp_e2e.rs` for later phases. No network is
 required for any of them.
 
-The local remote-control chain (`modron serve` with the mock provider, the bridge under
+The local remote-control chain (`teumi serve` with the mock provider, the bridge under
 `wrangler dev --local`, and the web app in headless Chromium) is in [e2e/](e2e) and is documented
 in [e2e/README.md](e2e/README.md).
 
 ## Layout
 
 ```
-crates/modron-core        agent engine, budget and USD caps, approval, permission rules,
+crates/teumi-core        agent engine, budget and USD caps, approval, permission rules,
                            hooks, sandbox, checkpoints, autocompaction, memory, auth,
                            sub-agents, reviewer, goal loop
-crates/modron-types       session and transcript data types (split out of core so wasm
+crates/teumi-types       session and transcript data types (split out of core so wasm
                            targets can use them)
-crates/modron-protocol    remote-control wire frames (see docs/PROTOCOL_V2.md)
-crates/modron-view        shared client view-models: tool activity grouping, transcript
+crates/teumi-protocol    remote-control wire frames (see docs/PROTOCOL_V2.md)
+crates/teumi-view        shared client view-models: tool activity grouping, transcript
                            replay, shared labels
-crates/modron-providers   Anthropic Messages, OpenAI-compatible, ChatGPT Responses and
+crates/teumi-providers   Anthropic Messages, OpenAI-compatible, ChatGPT Responses and
                            free-tier providers; retry and backoff
-crates/modron-tools       built-in tools (read, write, edit, edit_lines, bash, grep, glob,
+crates/teumi-tools       built-in tools (read, write, edit, edit_lines, bash, grep, glob,
                            webfetch, web_search, interact, remember, memory_search, diagnostics, skill,
                            explore, delegate, plan, verify), output reduction, tiered registry
-crates/modron-store       JSONL session store (append-only, corrupt-line tolerant)
-crates/modron-router      model selection, learned and heuristic routers, model catalog (pricing)
-crates/modron-mcp         MCP client over stdio and Streamable HTTP
-crates/modron-server      remote-control server (modron serve): session hub, bridge tunnel,
+crates/teumi-store       JSONL session store (append-only, corrupt-line tolerant)
+crates/teumi-router      model selection, learned and heuristic routers, model catalog (pricing)
+crates/teumi-mcp         MCP client over stdio and Streamable HTTP
+crates/teumi-server      remote-control server (teumi serve): session hub, bridge tunnel,
                            wakes, publishing
-crates/modron-cli         the modron binary: CLI, config, daemon, onboarding, subcommands
+crates/teumi-cli         the teumi binary: CLI, config, daemon, onboarding, subcommands
 
 app/                      NSH client: terminal and web targets (see app/README.md)
 mobile/                   frozen mobile client (app/ TSX) and the shared rust-core

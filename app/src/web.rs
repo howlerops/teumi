@@ -11,7 +11,7 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use modron_mobile_core::view::{
+use teumi_mobile_core::view::{
     invite_row, token_refused_line, CLOUD_FAILED_LABEL, CLOUD_NOT_CONFIGURED_LABEL, COPIED_LABEL,
     PUSH_BLOCKED_LABEL, PUSH_FAILED_LABEL, PUSH_NOT_ALLOWED_LABEL, VAULT_SAVE_FAILED_LABEL,
 };
@@ -924,7 +924,7 @@ pub fn start() -> Client {
             Feed::Probing
         }
         Err(message) => {
-            web_sys::console::error_1(&JsValue::from_str(&format!("modron: {message}")));
+            web_sys::console::error_1(&JsValue::from_str(&format!("teumi: {message}")));
             Feed::Demo { player: Player::default(), started: now() }
         }
     };

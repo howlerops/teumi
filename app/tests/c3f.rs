@@ -4,22 +4,22 @@
 //! AppView rendered into ratatui's TestBackend (120x40), keys through the
 //! host's filter first, as the terminal host sends them.
 
-use modron_mobile_core::view::AgentRowView;
 use std::{
     sync::{mpsc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
+use teumi_mobile_core::view::AgentRowView;
 
-use modron_app::{
+use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
+use ratatui::{backend::TestBackend, Terminal};
+use teumi_app::{
     chat::{link, Host, UiAction},
     App, CLIENT,
 };
-use modron_mobile_core::{session_row, ApprovalModeWire, SessionMetaWire, ViewModelSnapshot};
-use modron_protocol::RouterDefaults;
-use modron_types::AgentState;
-use modron_view::SwarmRow;
-use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
-use ratatui::{backend::TestBackend, Terminal};
+use teumi_mobile_core::{session_row, ApprovalModeWire, SessionMetaWire, ViewModelSnapshot};
+use teumi_protocol::RouterDefaults;
+use teumi_types::AgentState;
+use teumi_view::SwarmRow;
 use uuid::Uuid;
 
 const COLS: u16 = 120;
@@ -127,7 +127,7 @@ impl Harness {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             self.draw();
-            if modron_app::chat::composer_text() == want {
+            if teumi_app::chat::composer_text() == want {
                 return;
             }
             assert!(
@@ -143,7 +143,7 @@ impl Harness {
     /// engine has applied it, so Enter after the text reads the whole text.
     fn type_text(&mut self, text: &str) {
         for c in text.chars() {
-            let want = format!("{}{c}", modron_app::chat::composer_text());
+            let want = format!("{}{c}", teumi_app::chat::composer_text());
             if self.send(key(&c.to_string())) {
                 self.wait_draft(&want);
             }

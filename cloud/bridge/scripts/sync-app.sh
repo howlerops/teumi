@@ -6,7 +6,7 @@ set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 bridge=$(dirname "$here")
-src="$bridge/../../app/dist/Modron"
+src="$bridge/../../app/dist/Teumi"
 dst="$bridge/public/app"
 
 if [ ! -f "$src/index.html" ]; then

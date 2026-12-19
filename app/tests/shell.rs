@@ -11,14 +11,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use modron_app::{
+use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
+use ratatui::{backend::TestBackend, Terminal};
+use teumi_app::{
     chat::{link, Host, UiAction},
     App, CLIENT,
 };
-use modron_mobile_core::{entry_lines, ConnectionState, RenderedRow, ViewModelSnapshot};
-use modron_view::TranscriptEntry;
-use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
-use ratatui::{backend::TestBackend, Terminal};
+use teumi_mobile_core::{entry_lines, ConnectionState, RenderedRow, ViewModelSnapshot};
+use teumi_view::TranscriptEntry;
 
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
@@ -165,7 +165,7 @@ fn shell_rows_render_the_command_header_and_their_output() {
     h.wait_for("shell rows", |s| s.contains("$ ls") && s.contains("HOME=/x"));
     let screen = h.screen();
     assert!(screen.contains("a.txt"), "{screen}");
-    assert!(screen.contains(&format!("$ env [{}]", modron_view::PRIVATE_SHELL_MARK)), "{screen}");
+    assert!(screen.contains(&format!("$ env [{}]", teumi_view::PRIVATE_SHELL_MARK)), "{screen}");
 }
 
 #[test]

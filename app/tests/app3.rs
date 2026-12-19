@@ -11,14 +11,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use modron_app::{
+use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
+use ratatui::{backend::TestBackend, Terminal};
+use teumi_app::{
     chat::{link, Host, UiAction},
     App, CLIENT,
 };
-use modron_mobile_core::{view::model_row, ConnectionState, ViewModelSnapshot};
-use modron_protocol::ModelWire;
-use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
-use ratatui::{backend::TestBackend, Terminal};
+use teumi_mobile_core::{view::model_row, ConnectionState, ViewModelSnapshot};
+use teumi_protocol::ModelWire;
 
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
@@ -111,7 +111,7 @@ impl Harness {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             self.draw();
-            if modron_app::chat::composer_text() == want {
+            if teumi_app::chat::composer_text() == want {
                 return;
             }
             assert!(
@@ -127,7 +127,7 @@ impl Harness {
     /// engine has applied it (Enter after the text reads the whole text).
     fn type_text(&mut self, text: &str) {
         for c in text.chars() {
-            let want = format!("{}{c}", modron_app::chat::composer_text());
+            let want = format!("{}{c}", teumi_app::chat::composer_text());
             if self.send(key(&c.to_string())) {
                 self.wait_draft(&want);
             }
@@ -258,7 +258,7 @@ fn ctrl(name: &str) -> Input {
 
 #[test]
 fn ctrl_v_asks_for_a_paste_and_a_staged_image_shows_its_chip() {
-    modron_app::chat::clear_staged();
+    teumi_app::chat::clear_staged();
     let mut h = Harness::new();
     let mut snapshot = fixture();
     snapshot.running = false;
@@ -267,10 +267,10 @@ fn ctrl_v_asks_for_a_paste_and_a_staged_image_shows_its_chip() {
     h.send(ctrl("v"));
     assert_eq!(action_matching(&mut h, |a| *a == UiAction::Paste), Some(UiAction::Paste));
 
-    modron_app::chat::stage(modron_app::chat::Staged {
+    teumi_app::chat::stage(teumi_app::chat::Staged {
         name: "clipboard.png".into(),
         bytes: 2048,
-        wire: modron_mobile_core::Attachment::Image {
+        wire: teumi_mobile_core::Attachment::Image {
             media_type: "image/png".into(),
             data: String::new(),
         },
@@ -280,5 +280,5 @@ fn ctrl_v_asks_for_a_paste_and_a_staged_image_shows_its_chip() {
     assert!(h.screen().contains("2.0 KB"), "{}", h.screen());
     h.send(key("Backspace"));
     assert_eq!(action_matching(&mut h, |a| *a == UiAction::Detach), Some(UiAction::Detach));
-    modron_app::chat::clear_staged();
+    teumi_app::chat::clear_staged();
 }

@@ -1,9 +1,9 @@
-# modron remote-control bridge
+# teumi remote-control bridge
 
-A transport-only relay for [modron](../../) remote-control sessions,
+A transport-only relay for [teumi](../../) remote-control sessions,
 deployed on Cloudflare Workers with a Durable Object per share key.
 
-- `modron serve` (any machine - laptop, home server, cloud box) runs
+- `teumi serve` (any machine - laptop, home server, cloud box) runs
   `/remote-control <bridge url>`; it dials ONE outbound WebSocket to this
   relay (no ports opened).
 - Any browser opens `https://<your-bridge>/s/<viewer key>`, which redirects
@@ -19,7 +19,7 @@ deployed on Cloudflare Workers with a Durable Object per share key.
 ## Web app (static assets)
 
 The web app is a static bundle built by the NSH CLI in `app/`
-(`nsh package --target web -o dist`, output in `app/dist/Modron/`). It is
+(`nsh package --target web -o dist`, output in `app/dist/Teumi/`). It is
 served from Workers Static Assets at `/app/`. The bundle is not committed:
 
 ```sh
@@ -69,7 +69,7 @@ never written to `wrangler.jsonc` or the repository):
 npx wrangler secret put PUBLISH_TOKEN
 ```
 
-Clients that publish (the modron server's page publish) read the same
+Clients that publish (the teumi server's page publish) read the same
 value from the environment variable `MODRON_PUBLISH_TOKEN`. If that
 variable is unset or empty, publishing fails locally with an error and no
 request is sent.
@@ -84,7 +84,7 @@ npx wrangler login   # once, with your own account
 npx wrangler deploy  # prints https://modron-bridge.<you>.workers.dev
 ```
 
-Then from the machine running `modron serve`:
+Then from the machine running `teumi serve`:
 
 ```
 /remote-control wss://modron-bridge.<you>.workers.dev
@@ -96,11 +96,11 @@ the URL as the secret. Publishing pages needs the separate `PUBLISH_TOKEN`
 secret (see Publishing above).
 
 Two keys per session: the agent connects to `/agent/<agent key>` with a
-secret key that never leaves the machine running modron; the share link
+secret key that never leaves the machine running teumi; the share link
 carries only the viewer key, a one-way hash of it (`/s/<viewer key>`).
 Someone holding a share link therefore cannot connect as the agent. The
 derivation is shared by `viewerKeyOf` (src/index.ts) and `viewer_key`
-(crates/modron-server/src/rc.rs); deploy the bridge and upgrade modron
+(crates/teumi-server/src/rc.rs); deploy the bridge and upgrade teumi
 together, or share links will not meet their agent.
 
 Limits: viewer frames up to 96KB; agent frames are relayed live up to
@@ -176,7 +176,7 @@ optional for the rest of the portal; without them the run routes answer 503
 ### Provider keys (vault)
 
 Provider API keys belong to the owner, not to a container deploy (PLAN 10.9).
-The owner stores a key here; a host running `modron serve --remote-control
+The owner stores a key here; a host running `teumi serve --remote-control
 --portal-credentials` fetches the set and uses it for future turns.
 
 - `VAULT_KEY` (Wrangler secret) unset: `GET/PUT/DELETE /api/credentials*` and
@@ -226,11 +226,11 @@ Every JSON body is capped at 16 KB and every field must be on the route's
 list (an unknown field is 400, because a field that could widen access must
 never be silently ignored).
 
-### What a host sends (contract for `modron serve`)
+### What a host sends (contract for `teumi serve`)
 
 1. Dial `wss://<bridge>/agent/<agent key>` with the header
    `Authorization: Bearer <HOST_TOKEN>` (the agent key still derives the
-   viewer key, see above). `crates/modron-server/src/rc.rs` sends that bearer
+   viewer key, see above). `crates/teumi-server/src/rc.rs` sends that bearer
    on the upgrade, and on every portal PUT and DELETE below.
 2. Register each session it serves:
    `PUT /api/host/sessions/<session uuid, lowercase>` with the bearer and
@@ -294,7 +294,7 @@ A socket tagged with a role (invite or owner) is filtered in the
 A frame outside the list is not forwarded. The sender gets
 `{"type":"error","message":"not permitted for this invite","kind":"forbidden"}`
 (with the request's `id` when it had one), which is `Payload::Error` with
-`ErrorKind::Forbidden` in `crates/modron-protocol`. Malformed JSON from a
+`ErrorKind::Forbidden` in `crates/teumi-protocol`. Malformed JSON from a
 tagged socket is dropped with no reply, and oversized frames are dropped
 under the existing size limits.
 
@@ -309,7 +309,7 @@ off, share key only) get no `role` at all.
   from `SessionBridge.webSocketMessage`). It first deletes any `role` the
   client sent, so a client can never choose or raise its role. A
   tagged socket's frame that is not a JSON object is dropped.
-- Who trusts it: `modron serve` (crates/modron-server, `handle_relayed_frame`
+- Who trusts it: `teumi serve` (crates/teumi-server, `handle_relayed_frame`
   and `relay_gate` in dispatch.rs), and only on a tunnel that authenticated
   to this bridge with the host token (`MODRON_HOST_TOKEN` set on the
   serve, so `/agent/<key>` carried the bearer). Any other tunnel ignores
@@ -334,7 +334,7 @@ Redeeming it deletes it whether or not it matches.
 - `OWNER_TOKEN` set: a bare `/ws/<key>` (share link) stops opening the viewer
   socket (401). Share-link holders need an invite or an owner sign-in.
 - `HOST_TOKEN` set: hosts without the bearer are refused at `/agent`. Upgrade
-  `modron serve` before setting it.
+  `teumi serve` before setting it.
 - The schema changes (`Directory`, migration tag `v2`) are additive. Existing
   `SessionBridge` storage is untouched.
 
@@ -407,7 +407,7 @@ is answered with its status, never its body. Outbound calls: GitHub only at
 
 Tests: `node test/cloud.mjs` (wrangler local, with a fake GitHub and a fake
 container worker on loopback). The e2e scenario P6 runs a real
-`modron serve --run-id` against this bridge.
+`teumi serve --run-id` against this bridge.
 
 ## Web push (approvals, plans, finished runs)
 
@@ -417,7 +417,7 @@ subscribed to that session. The bridge forwards the frame unchanged to the
 viewers, and in the background it sends one push per subscription:
 
 - Payload (JSON, encrypted with RFC 8291 aes128gcm): `title` (the session
-  title, or `modron` when the session is not registered), `body` (the Notify
+  title, or `teumi` when the session is not registered), `body` (the Notify
   text exactly as the server wrote it: tool names only, never arguments),
   and `data.url` (the session's portal URL, `<origin>/app/?url=...`).
 - Headers: `Authorization: vapid t=<ES256 JWT>, k=<public key>` (RFC 8292,

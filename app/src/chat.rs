@@ -1,6 +1,6 @@
 //! The chat screen: a thin render model over `ViewModelSnapshot`.
 //!
-//! Every string shown comes from the client core (`modron-mobile-core`),
+//! Every string shown comes from the client core (`teumi-mobile-core`),
 //! already formatted: this module only chooses which field goes where and
 //! splits multi-line transcript rows into one visual line each. Nothing is
 //! re-formatted here (AGENTS.md shared invariants).
@@ -22,18 +22,18 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use modron_mobile_core::view::{idle_hint, spinner_frame, RUNNING_HINT};
-use modron_mobile_core::view::{scrolled_up_hint, NEW_OUTPUT_BELOW_LABEL, NO_TOOLS_NOTE};
-use modron_mobile_core::Attachment;
-use modron_mobile_core::{
-    parse_shell_input, ApprovalModeWire, Effort, Phase, RenderedRow, SandboxPolicy,
-    ViewModelSnapshot,
-};
-use modron_view::{TranscriptEntry, COMPOSER_PLACEHOLDER, QUEUE_LABEL, STOP_LABEL};
 use nsh_core::element::{input, AdaptiveColor, AnyElement};
 use nsh_core::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
 use nsh_platform_tui::{Input, Modifiers};
+use teumi_mobile_core::view::{idle_hint, spinner_frame, RUNNING_HINT};
+use teumi_mobile_core::view::{scrolled_up_hint, NEW_OUTPUT_BELOW_LABEL, NO_TOOLS_NOTE};
+use teumi_mobile_core::Attachment;
+use teumi_mobile_core::{
+    parse_shell_input, ApprovalModeWire, Effort, Phase, RenderedRow, SandboxPolicy,
+    ViewModelSnapshot,
+};
+use teumi_view::{TranscriptEntry, COMPOSER_PLACEHOLDER, QUEUE_LABEL, STOP_LABEL};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
 
@@ -1263,7 +1263,7 @@ pub struct Approval {
     pub preview: Vec<String>,
     /// The line under the options: `type to deny and steer`, then
     /// `auto-denies in 42s` in the last minute before the server's approval
-    /// deadline (`modron_mobile_core::view::approval_deadline_note`).
+    /// deadline (`teumi_mobile_core::view::approval_deadline_note`).
     pub hint: String,
 }
 
@@ -1287,7 +1287,7 @@ pub struct Model {
     pub status_line: String,
     /// The status line's parts with their kinds (the terminal's segmented
     /// bar colours them). Empty: the bar shows `status_line` as one part.
-    pub status_parts: Vec<modron_mobile_core::view::StatusPart>,
+    pub status_parts: Vec<teumi_mobile_core::view::StatusPart>,
     pub lines: Vec<Line>,
     pub streaming: String,
     pub approval: Option<Approval>,
@@ -1334,7 +1334,7 @@ impl Model {
     pub fn from_snapshot(s: &ViewModelSnapshot) -> Self {
         Self {
             attachments: staged_labels(),
-            goal: modron_mobile_core::view::goal_label(&s.goal),
+            goal: teumi_mobile_core::view::goal_label(&s.goal),
             spinner: spinner_text(s.running, ANIM_TICK.load(Ordering::SeqCst)),
             elapsed: run_elapsed(s.running, Instant::now()),
             hint: hint_text(
@@ -1387,7 +1387,7 @@ impl Model {
                 tool: p.tool.clone(),
                 args_summary: p.args_summary.clone(),
                 labels: p.options.iter().map(|o| o.label.clone()).collect(),
-                preview: modron_mobile_core::view::approval_preview(
+                preview: teumi_mobile_core::view::approval_preview(
                     &p.tool,
                     &p.arguments,
                     PREVIEW_SLOTS,
@@ -1431,14 +1431,14 @@ fn welcome_banner(s: &ViewModelSnapshot, first_run: bool) -> Vec<String> {
             None => folder,
         }
     });
-    let mut lines = modron_mobile_core::view::welcome_lines_in(
+    let mut lines = teumi_mobile_core::view::welcome_lines_in(
         &s.model,
         env!("CARGO_PKG_VERSION"),
         folder.as_deref(),
     );
     if first_run {
         let at = lines.len().saturating_sub(1);
-        lines.insert(at, format!("  {}", modron_mobile_core::view::WELCOME_FIRST_RUN));
+        lines.insert(at, format!("  {}", teumi_mobile_core::view::WELCOME_FIRST_RUN));
     }
     lines
 }
@@ -1490,7 +1490,7 @@ fn session_folder(s: &ViewModelSnapshot) -> Option<String> {
     let id = s.session_id?;
     let dir = s.sessions.iter().find(|m| m.id == id)?.working_dir.as_deref()?;
     let home = std::env::var("HOME").ok();
-    Some(modron_mobile_core::view::display_folder(dir, home.as_deref()))
+    Some(teumi_mobile_core::view::display_folder(dir, home.as_deref()))
 }
 
 /// The last `count` lines of `text` (the live reasoning tail).
@@ -1508,7 +1508,7 @@ pub fn style_of(entry: &TranscriptEntry) -> Style {
         // its output dim.
         TranscriptEntry::Shell { .. } => Style::Tool,
         TranscriptEntry::Model { model, reason }
-            if modron_mobile_core::view::route_warning(model, reason).is_some() =>
+            if teumi_mobile_core::view::route_warning(model, reason).is_some() =>
         {
             Style::Warning
         }
@@ -1638,14 +1638,14 @@ pub const TOOL_BLOCKS_TAIL: usize = 3;
 pub const TOOL_PREVIEW_LINES: usize = 3;
 
 /// A committed tool group as titled blocks (terminal): each call's title
-/// row ([`modron_view::tool_block_title`]: mark, tool, what it acted on,
+/// row ([`teumi_view::tool_block_title`]: mark, tool, what it acted on,
 /// a nonzero exit code, the time), then its folded output in dim lines.
 /// A bash call or a failed one previews its first lines; any other call
 /// shows its one line of result or how many lines it returned. A large
 /// group keeps its summary line and shows blocks for the failures and the
 /// last few calls. `newest` adds the key that opens the full output.
-pub fn tool_blocks(summary: &[Line], events: &[modron_view::ToolEvent], newest: bool) -> Vec<Line> {
-    let failed = |e: &modron_view::ToolEvent| e.is_error || e.exit.is_some_and(|code| code != 0);
+pub fn tool_blocks(summary: &[Line], events: &[teumi_view::ToolEvent], newest: bool) -> Vec<Line> {
+    let failed = |e: &teumi_view::ToolEvent| e.is_error || e.exit.is_some_and(|code| code != 0);
     let mut out = Vec::new();
     let shown: Vec<usize> = if events.len() > TOOL_BLOCKS_MAX {
         out.extend(summary.iter().cloned());
@@ -1657,7 +1657,7 @@ pub fn tool_blocks(summary: &[Line], events: &[modron_view::ToolEvent], newest: 
     let last = events.len() - 1;
     for index in shown {
         let event = &events[index];
-        out.push(Line::new(Style::Tool, modron_view::tool_block_title(event)));
+        out.push(Line::new(Style::Tool, teumi_view::tool_block_title(event)));
         // What an edit or write changed: a folded diff under its title.
         for row in &event.changes {
             let style = match row.get(..2) {
@@ -1945,7 +1945,7 @@ impl Host {
     /// clock when its text changes.
     fn bookkeeping(&mut self, raw: &ViewModelSnapshot) {
         if raw.session_id != self.view_session
-            || !matches!(raw.connection, modron_mobile_core::ConnectionState::Connected)
+            || !matches!(raw.connection, teumi_mobile_core::ConnectionState::Connected)
         {
             self.clear_floor = 0;
         }
@@ -1973,7 +1973,7 @@ impl Host {
     fn shown_approval<'a>(
         &self,
         raw: &'a ViewModelSnapshot,
-    ) -> Option<&'a modron_mobile_core::PendingApprovalView> {
+    ) -> Option<&'a teumi_mobile_core::PendingApprovalView> {
         let pending = raw.pending_approval.as_ref()?;
         match &self.answered {
             Some((id, _)) if *id == pending.request_id => None,
@@ -2098,13 +2098,13 @@ impl Host {
     /// as a local note for [`NOTE_TTL`].
     fn context_note(&mut self) {
         let text = match self.raw.as_ref() {
-            Some(raw) => modron_mobile_core::view::context_note(
+            Some(raw) => teumi_mobile_core::view::context_note(
                 &raw.context_label,
                 raw.cumulative_tokens,
                 raw.session_cache_pct,
                 &raw.compaction_note,
             ),
-            None => modron_mobile_core::view::context_note("", 0, None, ""),
+            None => teumi_mobile_core::view::context_note("", 0, None, ""),
         };
         self.local_note = Some((text, Instant::now()));
         self.republish();
@@ -2670,7 +2670,7 @@ pub(crate) fn style_token(style: Style) -> &'static str {
 /// `✗` destructive, anything else (`● name …`) the tool colour.
 pub(crate) fn tool_row_token(line: &str) -> &'static str {
     // A change row under a tool (the shared preview, indented).
-    if let Some(change) = line.strip_prefix(modron_mobile_core::view::TOOL_PREVIEW_INDENT) {
+    if let Some(change) = line.strip_prefix(teumi_mobile_core::view::TOOL_PREVIEW_INDENT) {
         return preview_token(change);
     }
     if line.starts_with('\u{2713}') {
@@ -2883,7 +2883,7 @@ pub const BAR_SEPARATOR: &str = " \u{2502} ";
 /// folder), then the provider, the connection word (no address), the goal,
 /// and the key hint last. Empty groups are left out.
 pub fn status_bar(m: &Model) -> Vec<BarSegment> {
-    use modron_mobile_core::view::StatusKind;
+    use teumi_mobile_core::view::StatusKind;
     let seg = |token: &'static str, bold: bool, text: &str| BarSegment {
         token,
         bold,
@@ -3033,7 +3033,7 @@ fn queue_rows(m: &Model) -> Vec<String> {
     m.queued
         .iter()
         .enumerate()
-        .map(|(i, q)| modron_mobile_core::view::queue_chip(i + 1, q))
+        .map(|(i, q)| teumi_mobile_core::view::queue_chip(i + 1, q))
         .collect()
 }
 
@@ -3066,8 +3066,8 @@ fn queue_chips(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl
 }
 
 /// The live todo list's rows: the title and up to
-/// `modron_mobile_core::view::TODO_MAX_ITEMS` items plus their fold rows.
-const TODO_SLOTS: usize = modron_mobile_core::view::TODO_MAX_ITEMS + 2;
+/// `teumi_mobile_core::view::TODO_MAX_ITEMS` items plus their fold rows.
+const TODO_SLOTS: usize = teumi_mobile_core::view::TODO_MAX_ITEMS + 2;
 
 fn todo_rows(m: &Model) -> Vec<String> {
     m.todo.clone()
@@ -3087,7 +3087,7 @@ fn todo_token(line: &str) -> &'static str {
 }
 
 fn steer_rows(m: &Model) -> Vec<String> {
-    m.pending_steers.iter().map(|s| modron_mobile_core::view::steer_echo(s)).collect()
+    m.pending_steers.iter().map(|s| teumi_mobile_core::view::steer_echo(s)).collect()
 }
 
 fn plan_line_rows(m: &Model) -> Vec<String> {
@@ -3354,17 +3354,17 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
 /// The hint row of an approval: the steer hint, then the time left when the
 /// deadline is near.
 fn approval_hint(deadline_ms: Option<u64>, now_ms: u64) -> String {
-    match modron_mobile_core::view::approval_deadline_note(deadline_ms, now_ms) {
-        Some(note) => format!("{} \u{b7} {note}", modron_mobile_core::view::APPROVAL_STEER_HINT),
-        None => modron_mobile_core::view::APPROVAL_STEER_HINT.to_string(),
+    match teumi_mobile_core::view::approval_deadline_note(deadline_ms, now_ms) {
+        Some(note) => format!("{} \u{b7} {note}", teumi_mobile_core::view::APPROVAL_STEER_HINT),
+        None => teumi_mobile_core::view::APPROVAL_STEER_HINT.to_string(),
     }
 }
 
 /// Unix milliseconds now (the approval deadline's clock).
-/// Goes through `modron_view::now_epoch_ms`, because `SystemTime::now`
+/// Goes through `teumi_view::now_epoch_ms`, because `SystemTime::now`
 /// panics on wasm32-unknown-unknown (the web viewer).
 fn unix_ms_now() -> u64 {
-    modron_view::now_epoch_ms().unwrap_or(0)
+    teumi_view::now_epoch_ms().unwrap_or(0)
 }
 
 /// The approval's diff rows, one line each (clipped, never wrapped, so the
@@ -3920,7 +3920,7 @@ mod tests {
 
     #[test]
     fn a_committed_edit_shows_its_diff_under_the_title() {
-        let event = modron_view::ToolEvent {
+        let event = teumi_view::ToolEvent {
             name: "edit".into(),
             title: Some("src/cart.js".into()),
             done: true,
@@ -3931,7 +3931,7 @@ mod tests {
                 "+ return b;".into(),
                 "\u{2026} 5 more lines".into(),
             ],
-            ..modron_view::ToolEvent::default()
+            ..teumi_view::ToolEvent::default()
         };
         let lines = tool_blocks(&[], &[event], true);
         let shown: Vec<(Style, &str)> = lines.iter().map(|l| (l.style, l.text.as_str())).collect();
@@ -3943,7 +3943,7 @@ mod tests {
 
     #[test]
     fn a_bash_call_that_changed_files_shows_a_diff_per_file_under_the_title() {
-        let event = modron_view::ToolEvent {
+        let event = teumi_view::ToolEvent {
             name: "bash".into(),
             title: Some("sed -i s/a/c/ a.js".into()),
             done: true,
@@ -3951,7 +3951,7 @@ mod tests {
             output: vec!["done".into()],
             output_lines: 1,
             changes: vec!["a.js".into(), "- let a;".into(), "+ let c;".into()],
-            ..modron_view::ToolEvent::default()
+            ..teumi_view::ToolEvent::default()
         };
         let lines = tool_blocks(&[], &[event], true);
         let shown: Vec<(Style, &str)> = lines.iter().map(|l| (l.style, l.text.as_str())).collect();
@@ -3989,7 +3989,7 @@ mod tests {
 
     #[test]
     fn a_large_tool_group_keeps_its_summary_and_shows_failures_and_the_tail() {
-        use modron_view::ToolEvent;
+        use teumi_view::ToolEvent;
         let mut events: Vec<ToolEvent> = (0..12)
             .map(|i| ToolEvent {
                 name: "glob".into(),
@@ -4023,13 +4023,13 @@ mod tests {
 
     #[test]
     fn the_status_bar_colours_each_part_and_keeps_the_address_out() {
-        use modron_mobile_core::view::{StatusKind, StatusPart};
+        use teumi_mobile_core::view::{StatusKind, StatusPart};
         let m = Model {
             is_running: true,
             running: "running".into(),
             elapsed: "4s".into(),
             provider: "zai".into(),
-            connection: "connected \u{b7} ws://127.0.0.1:7699 \u{b7} started by modron-app".into(),
+            connection: "connected \u{b7} ws://127.0.0.1:7699 \u{b7} started by teumi-app".into(),
             hint: "esc to interrupt".into(),
             status_parts: vec![
                 StatusPart { kind: StatusKind::Model, text: "glm-5.4".into() },
@@ -4065,7 +4065,7 @@ mod tests {
 
     #[test]
     fn the_status_bar_never_drops_text_past_its_slots() {
-        use modron_mobile_core::view::{StatusKind, StatusPart};
+        use teumi_mobile_core::view::{StatusKind, StatusPart};
         let parts: Vec<StatusPart> = (0..60)
             .map(|i| StatusPart { kind: StatusKind::Usage, text: format!("p{i}") })
             .collect();
@@ -4574,7 +4574,7 @@ mod tests {
 
     #[test]
     fn git_branch_reads_head_from_the_repo_or_a_worktree() {
-        let root = std::env::temp_dir().join(format!("modron-branch-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("teumi-branch-{}", std::process::id()));
         let repo = root.join("repo");
         let nested = repo.join("src").join("deep");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -4598,7 +4598,7 @@ mod tests {
     #[test]
     fn a_blank_idle_session_shows_the_welcome_banner() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let welcome = modron_mobile_core::view::welcome_lines("m1", env!("CARGO_PKG_VERSION"));
+        let welcome = teumi_mobile_core::view::welcome_lines("m1", env!("CARGO_PKG_VERSION"));
         let blank = ViewModelSnapshot { model: "m1".into(), ..Default::default() };
         assert_eq!(Model::from_snapshot(&blank).lines.len(), welcome.len());
         let running = ViewModelSnapshot { model: "m1".into(), running: true, ..Default::default() };
@@ -4953,9 +4953,9 @@ mod auth_key_tests {
 #[cfg(test)]
 mod first_run_tests {
     use super::*;
-    use modron_mobile_core::view::AUTH_NOT_CONFIGURED;
-    use modron_mobile_core::ViewModelSnapshot;
-    use modron_protocol::AuthProviderWire;
+    use teumi_mobile_core::view::AUTH_NOT_CONFIGURED;
+    use teumi_mobile_core::ViewModelSnapshot;
+    use teumi_protocol::AuthProviderWire;
 
     /// The first-run screen opens over Chat on the first snapshot with rows,
     /// and Esc closes it on the terminal host's route (no connection needed).
@@ -5002,7 +5002,7 @@ mod wheel_tests {
 #[cfg(test)]
 mod shell_input_tests {
     use super::*;
-    use modron_mobile_core::view::entry_lines;
+    use teumi_mobile_core::view::entry_lines;
 
     #[test]
     fn bang_is_shared_and_double_bang_is_private() {
@@ -5058,7 +5058,7 @@ mod shell_input_tests {
             private: true,
         };
         let lines = entry_lines(&entry);
-        assert_eq!(lines[0], format!("$ env [{}]", modron_view::PRIVATE_SHELL_MARK));
+        assert_eq!(lines[0], format!("$ env [{}]", teumi_view::PRIVATE_SHELL_MARK));
     }
 }
 
@@ -5077,7 +5077,7 @@ static STAGED: Mutex<Vec<Staged>> = Mutex::new(Vec::new());
 
 /// The chip text: `[img name · size]`, the size through the shared formatter.
 pub fn chip_label(name: &str, bytes: u64) -> String {
-    format!("[img {name} \u{b7} {}]", modron_view::human_bytes(bytes))
+    format!("[img {name} \u{b7} {}]", teumi_view::human_bytes(bytes))
 }
 
 /// Stages an image for the next submit.

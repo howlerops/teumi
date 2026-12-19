@@ -13,15 +13,15 @@ const require = createRequire(import.meta.url);
 
 // Paths: the repository is this file's parent; the prebuilt server and web
 // bundle default to this machine's staging directory and can be pointed
-// elsewhere (CI) with E2E_MODRON, E2E_APP_SRC and E2E_SCRATCH.
+// elsewhere (CI) with E2E_TEUMI, E2E_APP_SRC and E2E_SCRATCH.
 export const REPO = process.env.E2E_REPO || dirname(dirname(fileURLToPath(import.meta.url)));
 export const BRIDGE_DIR = join(REPO, 'cloud/bridge');
 export const WRANGLER = join(BRIDGE_DIR, 'node_modules/.bin/wrangler');
 const STAGE = process.env.E2E_SCRATCH || '/tmp/claude-0/e2e';
 mkdirSync(STAGE, { recursive: true });
-export const MODRON = process.env.E2E_MODRON || join(STAGE, 'modron');
+export const TEUMI = process.env.E2E_TEUMI || process.env.E2E_MODRON || join(STAGE, 'teumi');
 export const APP_SRC = process.env.E2E_APP_SRC || join(STAGE, 'app');
-// Short scratch root: the modron Unix socket path must stay under 108 bytes.
+// Short scratch root: the teumi Unix socket path must stay under 108 bytes.
 export const SCRATCH = mkdtempSync(join(STAGE, 'run-'));
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -49,7 +49,7 @@ export function killAll(signal = 'SIGTERM') {
 // Every Chromium this run starts carries RUN_TAG on its command line (see
 // launchBrowser). Playwright's browser is not one of `procs`, so it is found
 // by the tag: killed with the same signal as the tracked groups.
-export const RUN_TAG = `modron-e2e-run-${process.pid}`;
+export const RUN_TAG = `teumi-e2e-run-${process.pid}`;
 
 export function killTagged(signal = 'SIGKILL') {
   spawnSync('pkill', [`-${signal.replace(/^SIG/, '')}`, '-f', RUN_TAG], { stdio: 'ignore' });
@@ -164,7 +164,7 @@ export function copyApp() {
   cpSync(APP_SRC, dst, { recursive: true });
 }
 
-// ---- modron serve ----------------------------------------------------------
+// ---- teumi serve ----------------------------------------------------------
 
 // remoteControl: a bridge ws(s) URL; the serve opens its tunnel at start
 // (--remote-control) and writes the share URL to shareUrlFile (returned).
@@ -175,16 +175,16 @@ export function copyApp() {
 export async function startServe(name, { bridgeWs, hostToken, config, remoteControl, provider = 'mock', portalCredentials = false, runId, extraEnv = {} } = {}) {
   const home = join(SCRATCH, 'h-' + name);
   const work = join(home, 'w');
-  mkdirSync(join(work, '.modron'), { recursive: true }); // remote-control needs a project marker
+  mkdirSync(join(work, '.teumi'), { recursive: true }); // remote-control needs a project marker
   if (config) {
-    // The serve reads ~/.config/modron/config.toml under this run's own HOME.
-    mkdirSync(join(home, '.config', 'modron'), { recursive: true });
-    writeFileSync(join(home, '.config', 'modron', 'config.toml'), config);
+    // The serve reads ~/.config/teumi/config.toml under this run's own HOME.
+    mkdirSync(join(home, '.config', 'teumi'), { recursive: true });
+    writeFileSync(join(home, '.config', 'teumi', 'config.toml'), config);
   }
   const port = await freePort();
   const env = { ...process.env, HOME: home };
-  delete env.MODRON_HOST_TOKEN;
-  if (hostToken) env.MODRON_HOST_TOKEN = hostToken;
+  delete env.TEUMI_HOST_TOKEN;
+  if (hostToken) env.TEUMI_HOST_TOKEN = hostToken;
   if (provider !== 'mock') delete env.OPENAI_API_KEY;
   Object.assign(env, extraEnv);
   const log = join(SCRATCH, `serve-${name}.log`);
@@ -194,7 +194,7 @@ export async function startServe(name, { bridgeWs, hostToken, config, remoteCont
   if (remoteControl) args.push('--remote-control', remoteControl, '--share-url-file', shareUrlFile);
   if (portalCredentials) args.push('--portal-credentials');
   if (runId) args.push('--run-id', runId);
-  const child = spawnLogged('serve-' + name, MODRON, args, { cwd: work, env, log });
+  const child = spawnLogged('serve-' + name, TEUMI, args, { cwd: work, env, log });
   await waitUntil(() => portOpen(port), 60000, `serve ${name} listening (log ${log})`);
   return { name, port, ws: `ws://127.0.0.1:${port}`, log, shareUrlFile, home, pid: child.pid };
 }
@@ -202,7 +202,7 @@ export async function startServe(name, { bridgeWs, hostToken, config, remoteCont
 // The cloud scenario's two fakes on 127.0.0.1 (PLAN 10.10): GitHub (GET /user,
 // GET /user/repos, one repo) and the container worker (POST /wake, /stop).
 // Every call is recorded; the wake body carries the git token, by design.
-export async function startFakeCloud({ ghToken, wakeToken, login = 'modron-e2e' }) {
+export async function startFakeCloud({ ghToken, wakeToken, login = 'teumi-e2e' }) {
   const wakes = [];
   const json = (res, status, value) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)); };
   const gh = createHttpServer((req, res) => {
@@ -283,6 +283,7 @@ export class Local {
     this.frames = [];
     this.auto = false;
     this.pending = new Map(); // request_id -> frame, unresolved approvals
+    this.answered = new Set(); // request_ids already approved or resolved
     this.nextId = 100;
   }
 
@@ -300,11 +301,26 @@ export class Local {
 
   onFrame(f) {
     this.frames.push(f);
-    if (f.type === 'approval_requested') {
-      this.pending.set(f.request_id, f);
-      if (this.auto) this.approve(f.request_id);
+    // An approval can also arrive inside a snapshot: an attach that lands
+    // between a session's frames (the harness attaches ~250 ms after submit,
+    // while the mock's turns run in a few ms) detaches the live feed, and the
+    // approval_requested published in that gap is covered by the snapshot's
+    // watermark and reported as live.pending_approval, never as a live frame.
+    // Ignoring it left the run waiting forever for an answer nobody asked for.
+    let ask = null;
+    if (f.type === 'approval_requested') ask = f;
+    else if (f.type === 'snapshot' && f.live && f.live.pending_approval) {
+      const pa = f.live.pending_approval;
+      ask = { type: 'approval_requested', session: f.session_id, request_id: pa.request_id, call: pa.call, agent: pa.agent, deadline_ms: pa.deadline_ms };
     }
-    if (f.type === 'approval_resolved') this.pending.delete(f.request_id);
+    if (ask && !this.answered.has(ask.request_id)) {
+      this.pending.set(ask.request_id, ask);
+      if (this.auto) this.approve(ask.request_id);
+    }
+    if (f.type === 'approval_resolved') {
+      this.pending.delete(f.request_id);
+      this.answered.add(f.request_id);
+    }
   }
 
   setAuto(on) {
@@ -313,6 +329,7 @@ export class Local {
   }
 
   approve(requestId) {
+    this.answered.add(requestId);
     this.send({ type: 'approve', request_id: requestId, decision: 'allow_once' });
   }
 

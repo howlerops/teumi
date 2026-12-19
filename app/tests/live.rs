@@ -9,24 +9,24 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use modron_app::{
+use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
+use ratatui::{backend::TestBackend, Terminal};
+use teumi_app::{
     chat::{link, Host, UiAction},
     session::{self, Live, LiveOptions},
     App, CLIENT,
 };
-use modron_mobile_core::{
+use teumi_mobile_core::{
     entry_lines, ConnectionState, DecisionOption, PendingApprovalView, PendingPlanView,
     PlanDecisionOption, RenderedRow, ViewModelSnapshot, DECISION_LABELS, PLAN_DECISION_LABELS,
     UNDECODABLE_NOTE,
 };
-use modron_protocol::{
+use teumi_protocol::{
     AuthProviderWire, Frame, LiveState, Payload, PendingApproval, PersonaWire, SessionMetaWire,
     WireDelta, PROTOCOL_VERSION,
 };
-use modron_types::{ToolCall, Usage};
-use modron_view::{GenUi, TranscriptEntry};
-use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
-use ratatui::{backend::TestBackend, Terminal};
+use teumi_types::{ToolCall, Usage};
+use teumi_view::{GenUi, TranscriptEntry};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{accept_async, WebSocketStream};
@@ -118,7 +118,7 @@ impl Harness {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             self.draw();
-            if modron_app::chat::composer_text() == want {
+            if teumi_app::chat::composer_text() == want {
                 return;
             }
             assert!(
@@ -134,7 +134,7 @@ impl Harness {
     /// engine has applied it (Enter after the text reads the whole text).
     fn type_text(&mut self, text: &str) {
         for c in text.chars() {
-            let want = format!("{}{c}", modron_app::chat::composer_text());
+            let want = format!("{}{c}", teumi_app::chat::composer_text());
             if self.send(key(&c.to_string())) {
                 self.wait_draft(&want);
             }
@@ -145,7 +145,7 @@ impl Harness {
     /// approval type-ahead window (300 ms) is closed for the keys sent at
     /// once. The window has its own tests in tests/chat.rs.
     fn push(&mut self, snapshot: &ViewModelSnapshot) {
-        self.host.push_at(snapshot, modron_app::clock::Instant::now() - Duration::from_secs(1));
+        self.host.push_at(snapshot, teumi_app::clock::Instant::now() - Duration::from_secs(1));
     }
 
     /// The next action the view sent, waiting briefly for the engine.
@@ -181,7 +181,7 @@ fn composer_is_empty(screen: &str) -> bool {
     // The composer row is the prompt mark, then the placeholder.
     screen
         .lines()
-        .any(|line| line.trim() == format!("{}Message", modron_app::chat::PROMPT_GLYPH).trim())
+        .any(|line| line.trim() == format!("{}Message", teumi_app::chat::PROMPT_GLYPH).trim())
 }
 
 fn row(entry: TranscriptEntry) -> RenderedRow {
@@ -540,7 +540,7 @@ fn start_server(session: Uuid, script: Script) -> (String, mpsc::Receiver<Payloa
 /// app clock; see `chat::prompt_guard_open`).
 fn wait_past_guard(h: &mut Harness, live: &mut Live) {
     let deadline = Instant::now() + TIMEOUT;
-    while modron_app::chat::prompt_guard_open(modron_app::clock::Instant::now()) {
+    while teumi_app::chat::prompt_guard_open(teumi_app::clock::Instant::now()) {
         live.pump(&mut h.host);
         h.draw();
         assert!(Instant::now() < deadline, "the type-ahead window never closed\n{}", h.screen());
@@ -674,7 +674,7 @@ fn pending_view() -> PendingApprovalView {
     PendingApprovalView {
         request_id: "req-1".into(),
         tool: "edit".into(),
-        args_summary: "crates/modron-router/src/lib.rs".into(),
+        args_summary: "crates/teumi-router/src/lib.rs".into(),
         arguments: serde_json::json!({}),
         arguments_text: "{}".into(),
         options: DECISION_LABELS
@@ -1005,7 +1005,7 @@ fn the_tasks_screen_renders_the_core_summary_under_the_row() {
         task_branch: Some("task/fix".into()),
         task_state: Some("idle".into()),
     }];
-    snapshot.task_rows = vec![modron_mobile_core::view::TaskRowView {
+    snapshot.task_rows = vec![teumi_mobile_core::view::TaskRowView {
         session_id: Uuid::from_u128(1),
         text: "fix parser - task/fix - idle".into(),
         summary: "ahead 3 - 1 file (+120 -14)".into(),
@@ -1028,7 +1028,7 @@ fn the_agent_picker_renders_the_personas_the_snapshot_names() {
         connection_label: "connected".into(),
         ..Default::default()
     };
-    snapshot.personas = vec![modron_mobile_core::view::PersonaRowView {
+    snapshot.personas = vec![teumi_mobile_core::view::PersonaRowView {
         name: "reviewer".into(),
         text: "reviewer - reviews diffs".into(),
         current: true,

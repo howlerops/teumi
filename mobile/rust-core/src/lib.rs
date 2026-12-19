@@ -1,8 +1,8 @@
-//! modron-mobile-core — the shared remote-client core for the mobile
+//! teumi-mobile-core — the shared remote-client core for the mobile
 //! shell (Phase 5, mobile track).
 //!
-//! A [`RemoteClient`] holds one WebSocket to the modron server, folds
-//! every inbound [`modron_protocol::Frame`] into a serde-friendly
+//! A [`RemoteClient`] holds one WebSocket to the teumi server, folds
+//! every inbound [`teumi_protocol::Frame`] into a serde-friendly
 //! [`view::SessionViewModel`] behind a mutex, and exposes a polling API
 //! for UI shells: [`RemoteClient::state`],
 //! [`RemoteClient::take_new_entries`], and
@@ -25,9 +25,9 @@
 //! The fold, request correlation, and polling API are shared.
 //!
 //! Parity substrate (AGENTS.md UI/UX parity contract): all display
-//! strings are produced here from the same modron-view primitives the TUI
-//! and desktop use — [`modron_view::replay`] transcripts,
-//! [`modron_view::ActivityTracker`] grouping, `ToolEvent::summary()`
+//! strings are produced here from the same teumi-view primitives the TUI
+//! and desktop use — [`teumi_view::replay`] transcripts,
+//! [`teumi_view::ActivityTracker`] grouping, `ToolEvent::summary()`
 //! rows, swarm rows, `human_bytes` sizes, the ask/yolo/deny mode words,
 //! and the allow once / allow all / deny decision labels. The
 //! snapshot pre-renders each row (`view::RenderedRow`) so a TSX screen
@@ -59,9 +59,9 @@ pub use client::{
     KeepaliveConfig, RemoteClient, ShellInput, CLIENT_NAME, DEVICE_TOKEN_ENV, UNDECODABLE_NOTE,
 };
 pub use error::ClientError;
-pub use modron_protocol::{ApprovalModeWire, ConfigPatch, SessionMetaWire};
-pub use modron_types::{Attachment, Effort, Phase, SandboxPolicy};
-pub use modron_view::{QUEUE_LABEL, STOP_LABEL};
+pub use teumi_protocol::{ApprovalModeWire, ConfigPatch, SessionMetaWire};
+pub use teumi_types::{Attachment, Effort, Phase, SandboxPolicy};
+pub use teumi_view::{QUEUE_LABEL, STOP_LABEL};
 pub use view::{
     approval_mode_label, approval_mode_next, connection_label, context_label, effort_next,
     entry_lines, model_row_text, phase_label, phase_next, retrying_label, sandbox_next,

@@ -2232,84 +2232,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "modron-app"
-version = "0.1.7"
-dependencies = [
- "crossterm",
- "futures-util",
- "ignore",
- "js-sys",
- "modron-mobile-core",
- "modron-protocol",
- "modron-types",
- "modron-view",
- "nsh-base",
- "nsh-core",
- "nsh-platform-tui",
- "ratatui",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite",
- "uuid",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
-name = "modron-mobile-core"
-version = "0.1.7"
-dependencies = [
- "futures-timer",
- "futures-util",
- "modron-protocol",
- "modron-types",
- "modron-view",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "tracing",
- "uuid",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
-name = "modron-protocol"
-version = "0.1.7"
-dependencies = [
- "modron-types",
- "modron-view",
- "serde",
- "serde_json",
- "uuid",
-]
-
-[[package]]
-name = "modron-types"
-version = "0.1.7"
-dependencies = [
- "jiff",
- "serde",
- "serde_json",
- "uuid",
-]
-
-[[package]]
-name = "modron-view"
-version = "0.1.7"
-dependencies = [
- "js-sys",
- "modron-types",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4356,6 +4278,84 @@ dependencies = [
  "wezterm-dynamic",
  "wezterm-input-types",
  "winapi",
+]
+
+[[package]]
+name = "teumi-app"
+version = "0.1.7"
+dependencies = [
+ "crossterm",
+ "futures-util",
+ "ignore",
+ "js-sys",
+ "nsh-base",
+ "nsh-core",
+ "nsh-platform-tui",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "teumi-mobile-core",
+ "teumi-protocol",
+ "teumi-types",
+ "teumi-view",
+ "tokio",
+ "tokio-tungstenite",
+ "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "teumi-mobile-core"
+version = "0.1.7"
+dependencies = [
+ "futures-timer",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "teumi-protocol",
+ "teumi-types",
+ "teumi-view",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "teumi-protocol"
+version = "0.1.7"
+dependencies = [
+ "serde",
+ "serde_json",
+ "teumi-types",
+ "teumi-view",
+ "uuid",
+]
+
+[[package]]
+name = "teumi-types"
+version = "0.1.7"
+dependencies = [
+ "jiff",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "teumi-view"
+version = "0.1.7"
+dependencies = [
+ "js-sys",
+ "serde",
+ "serde_json",
+ "teumi-types",
 ]
 
 [[package]]

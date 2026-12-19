@@ -1,5 +1,5 @@
 //! `RemoteClient` — the mobile remote-control client: one WebSocket to
-//! the modron server, one background task folding every inbound [`Frame`]
+//! the teumi server, one background task folding every inbound [`Frame`]
 //! into a [`SessionViewModel`] behind a std mutex, and a polling API for
 //! UI shells (`state()` / `take_new_entries()` / `take_pending_approval()`
 //! plus one method per client command). No callbacks: a shell ticks the
@@ -26,21 +26,21 @@ use crate::view::{
     fold_snapshot, fold_turn_done, fold_turn_unfinished, FoldState, OAuthProgressView,
     PendingApprovalView, PendingPlanView, SessionViewModel, TaskStatusRecord, ViewModelSnapshot,
 };
-use modron_protocol::{
-    ApprovalModeWire, ConfigPatch, ContextGaugeWire, Decision, ErrorKind, Frame, Payload,
-    PlanDecision, WireDelta, WireToolActivity, DEFAULT_PORT, PROTOCOL_VERSION,
-};
-use modron_types::{Attachment, Effort, Phase, SandboxPolicy, SessionEvent, ToolActivity};
-use modron_view::TranscriptEntry;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use teumi_protocol::{
+    ApprovalModeWire, ConfigPatch, ContextGaugeWire, Decision, ErrorKind, Frame, Payload,
+    PlanDecision, WireDelta, WireToolActivity, DEFAULT_PORT, PROTOCOL_VERSION,
+};
+use teumi_types::{Attachment, Effort, Phase, SandboxPolicy, SessionEvent, ToolActivity};
+use teumi_view::TranscriptEntry;
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 /// The `client` string sent in the hello frame.
-pub const CLIENT_NAME: &str = "modron-mobile";
+pub const CLIENT_NAME: &str = "teumi-mobile";
 
 /// Loopback URL for the default remote port (TLS terminates in front of
 /// the server; the client speaks wss:// in production).
@@ -95,7 +95,7 @@ impl Default for ConnectOptions {
 
 /// The one notice a connection shows when it receives a frame this client
 /// cannot decode (shared copy: the same words in every client).
-pub const UNDECODABLE_NOTE: &str = modron_view::UNDECODABLE_FRAME_NOTICE;
+pub const UNDECODABLE_NOTE: &str = teumi_view::UNDECODABLE_FRAME_NOTICE;
 
 /// Inbound events after the handshake; the transport-specific shapes
 /// (tungstenite messages / browser events) normalize to these.
@@ -164,7 +164,7 @@ fn is_loopback_host(host: &str) -> bool {
 /// crates/modron-tui/src/remote.rs).
 const TOKEN_PARAM: &str = "token";
 /// The environment variable [`device_token_from_env`] reads.
-pub const DEVICE_TOKEN_ENV: &str = "MODRON_DEVICE_TOKEN";
+pub const DEVICE_TOKEN_ENV: &str = "TEUMI_DEVICE_TOKEN";
 
 /// Split a `token` query parameter off a ws(s) target. Returns the target
 /// without that parameter (safe to show or log) and the token, if one was
@@ -196,14 +196,12 @@ pub fn split_url_token(url: &str) -> (String, Option<String>) {
     (stripped, token)
 }
 
-/// The device token from `MODRON_DEVICE_TOKEN`, when set and non-empty.
+/// The device token from `TEUMI_DEVICE_TOKEN`, when set and non-empty.
 /// Not read implicitly: a shell passes the result to `connect` as the
 /// explicit token. Precedence in `connect`: the explicit argument, then the
 /// URL's `?token=`.
 pub fn device_token_from_env() -> Option<String> {
-    std::env::var(DEVICE_TOKEN_ENV)
-        .ok()
-        .filter(|token| !token.is_empty())
+    teumi_types::brand::env_var(DEVICE_TOKEN_ENV).filter(|token| !token.is_empty())
 }
 
 /// True for the unix-socket targets: `unix` (the default socket),
@@ -212,7 +210,7 @@ fn is_unix_target(url: &str) -> bool {
     url == "unix" || url.starts_with("unix:")
 }
 
-/// The default local socket: `~/.modron/serve.sock` (the terminal client's
+/// The default local socket: `~/.teumi/serve.sock` (the terminal client's
 /// default; `.` stands in when no home is known, as there).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn default_socket_path() -> std::path::PathBuf {
@@ -220,7 +218,9 @@ pub fn default_socket_path() -> std::path::PathBuf {
         .filter(|home| !home.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    home.join(".modron").join("serve.sock")
+    // `~/.teumi`, moved from `~/.modron` on first use (the old path stays a
+    // link to it, so an old server's socket is found either way).
+    teumi_types::brand::data_dir(&home).join("serve.sock")
 }
 
 /// The socket a unix target names. `Ok(None)` for a ws(s) target. An empty
@@ -312,9 +312,9 @@ pub(crate) fn handshake_timeout() -> Duration {
 
 /// The uncorrelated hello frame (id 0 is reserved for it).
 /// The uncorrelated hello frame (id 0 is reserved for it) - shared
-/// construction via modron_protocol::client.
+/// construction via teumi_protocol::client.
 pub(crate) fn hello_frame(token: Option<&str>) -> Frame {
-    modron_protocol::client::hello_frame(CLIENT_NAME, token.map(Into::into))
+    teumi_protocol::client::hello_frame(CLIENT_NAME, token.map(Into::into))
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,7 +1077,7 @@ impl RemoteClient {
     /// Model switch: send the model only. The server follows the provider
     /// through the catalog (hub.apply_config); pinning the CURRENT provider
     /// here would cross-pin a foreign model to the old provider
-    /// (2026-11-12 audit fix - desktop parity via modron_router::lookup).
+    /// (2026-11-12 audit fix - desktop parity via teumi_router::lookup).
     pub fn select_model(&self, model: impl Into<String>) -> Result<(), ClientError> {
         self.set_config(ConfigPatch {
             model: Some(model.into()),
@@ -1222,7 +1222,7 @@ impl RemoteClient {
         ))
     }
 
-    /// Remove a provider's saved credential (the env-file key and Modron's
+    /// Remove a provider's saved credential (the env-file key and Teumi's
     /// own sign-in tokens). The outcome arrives as a note and the refreshed
     /// rows land in `state().providers`.
     pub fn auth_remove(&self, session_id: Uuid, provider: &str) -> Result<(), ClientError> {
@@ -1618,7 +1618,7 @@ fn shutdown(shared: &Shared, gen: u64, reason: Option<String>) {
 }
 
 // ---------------------------------------------------------------------------
-// Frame folding (one defined effect per payload, per modron-protocol docs)
+// Frame folding (one defined effect per payload, per teumi-protocol docs)
 // ---------------------------------------------------------------------------
 
 /// Whether a live frame can only come from a run in progress. The server
@@ -1786,7 +1786,7 @@ fn fold_frame(shared: &Shared, frame: Frame) {
             cheap_fallback,
             strong_fallback,
         } => {
-            vm.router_defaults = Some(modron_protocol::RouterDefaults {
+            vm.router_defaults = Some(teumi_protocol::RouterDefaults {
                 authed,
                 recommended_cheap,
                 recommended_strong,
@@ -1855,7 +1855,7 @@ fn fold_frame(shared: &Shared, frame: Frame) {
                 .find(|row| row.id == agent)
                 .map(|row| row.label.clone())
                 .unwrap_or_else(|| agent.chars().take(8).collect());
-            vm.last_note = Some(modron_view::agent_finished_text(&label, ok));
+            vm.last_note = Some(teumi_view::agent_finished_text(&label, ok));
         }
         Payload::OAuthProgress {
             provider,
@@ -1903,7 +1903,7 @@ fn fold_frame(shared: &Shared, frame: Frame) {
 fn apply_config(vm: &mut SessionViewModel, patch: &ConfigPatch) {
     if let Some(model) = &patch.model {
         if !model.is_empty() {
-            vm.last_note = Some(modron_view::model_pinned_note(model));
+            vm.last_note = Some(teumi_view::model_pinned_note(model));
         }
         vm.model = model.clone();
     }
@@ -1993,13 +1993,13 @@ mod tests {
 
     #[test]
     fn client_name_is_set() {
-        assert_eq!(CLIENT_NAME, "modron-mobile");
+        assert_eq!(CLIENT_NAME, "teumi-mobile");
     }
 
     #[test]
     fn url_validation() {
         assert!(validate_ws_url("ws://127.0.0.1:7699", false).is_ok());
-        assert!(validate_ws_url("wss://modron.example.com", false).is_ok());
+        assert!(validate_ws_url("wss://teumi.example.com", false).is_ok());
         assert!(validate_ws_url("http://127.0.0.1:7699", false).is_err());
         assert!(validate_ws_url("ws://", false).is_err());
         assert!(validate_ws_url("ws:///path", false).is_err());
@@ -2009,7 +2009,7 @@ mod tests {
     /// follows the snapshot's persona and then a `ConfigChanged` switch.
     #[test]
     fn welcome_commands_fold_into_the_snapshot() {
-        use modron_protocol::PROTOCOL_VERSION;
+        use teumi_protocol::PROTOCOL_VERSION;
         let welcome = |commands: Vec<String>| Frame {
             id: None,
             session: None,
@@ -2032,7 +2032,7 @@ mod tests {
 
     #[test]
     fn personas_reply_marks_the_current_persona() {
-        use modron_protocol::{LiveState, PersonaWire};
+        use teumi_protocol::{LiveState, PersonaWire};
         let session = Uuid::new_v4();
         let snapshot = Frame {
             id: None,
@@ -2140,7 +2140,7 @@ mod tests {
     /// get no row.
     #[test]
     fn task_status_folds_into_the_task_rows() {
-        use modron_protocol::{SessionMetaWire, TaskFileStat};
+        use teumi_protocol::{SessionMetaWire, TaskFileStat};
         let meta = |n: u128, branch: Option<&str>| SessionMetaWire {
             forked_from: None,
             id: Uuid::from_u128(n),
@@ -2203,7 +2203,7 @@ mod tests {
     /// is marked current, and an unavailable row keeps its flag.
     #[test]
     fn models_reply_folds_into_picker_rows() {
-        use modron_protocol::ModelWire;
+        use teumi_protocol::ModelWire;
         let row = |id: &str, provider: &str, window: u64, available: bool| ModelWire {
             id: id.into(),
             provider: provider.into(),
@@ -2266,7 +2266,7 @@ mod tests {
                 Some(session),
                 1,
                 Payload::Tool {
-                    activity: modron_protocol::WireToolActivity::SubagentStarted {
+                    activity: teumi_protocol::WireToolActivity::SubagentStarted {
                         id: "agent-1".into(),
                         label: "delegate".into(),
                         agent: None,
@@ -2335,7 +2335,7 @@ mod tests {
                 session_id: session,
                 last_seq: 0,
                 events: vec![],
-                live: modron_protocol::LiveState::default(),
+                live: teumi_protocol::LiveState::default(),
             },
         )
     }
@@ -2418,7 +2418,7 @@ mod tests {
             1,
             Payload::AuthProviders {
                 rows: Vec::new(),
-                setup: Some(modron_protocol::ProviderSetupWire {
+                setup: Some(teumi_protocol::ProviderSetupWire {
                     provider: "anthropic".into(),
                     reason: "anthropic: no API key - add one below".into(),
                     reusable: Vec::new(),
@@ -2484,7 +2484,7 @@ mod tests {
     #[test]
     fn plan_proposed_opens_the_block_and_plan_decided_clears_it() {
         let session = Uuid::new_v4();
-        let items = vec![modron_types::PlanItem {
+        let items = vec![teumi_types::PlanItem {
             text: "Add the endpoint".into(),
             done_criteria: "curl returns 200".into(),
             status: "pending".into(),
@@ -2637,7 +2637,7 @@ mod tests {
             Payload::ConfigChanged {
                 patch: ConfigPatch {
                     phase: Some(Phase::Plan),
-                    rules: Some(vec![modron_protocol::RuleWire {
+                    rules: Some(vec![teumi_protocol::RuleWire {
                         effect: "ask".into(),
                         spec: "bash(git push*)".into(),
                     }]),

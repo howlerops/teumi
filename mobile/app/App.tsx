@@ -1,4 +1,4 @@
-// Modron Remote - the mobile shell over the shared remote-client core
+// Teumi Remote - the mobile shell over the shared remote-client core
 // (`src/lib.rs` bridges to `mobile/rust-core`). The screen renders the
 // snapshot's pre-rendered strings verbatim (AGENTS.md parity contract):
 // status_line, tool lines, transcript rows, decision labels are the same
@@ -6,9 +6,9 @@
 import { mount, signal, computed, Text, View } from "nsh";
 import { Input, NavStack, createNavStack } from "nsh/base";
 import { Scroll } from "nsh";
-import { Remote } from "modron-remote/native";
+import { Remote } from "teumi-remote/native";
 
-// ---- snapshot types (mirrors of modron-mobile-core's serde JSON) ----
+// ---- snapshot types (mirrors of teumi-mobile-core's serde JSON) ----
 
 interface Usage {
   input_tokens: number;
@@ -75,7 +75,7 @@ interface RouterDefaultsWire {
   strong_fallback: string[];
 }
 
-// One row of the shared slash-command table (modron-view::slash), served
+// One row of the shared slash-command table (teumi-view::slash), served
 // by Remote.slashCommandsJson() as name/usage/about/scope.
 interface SlashCommand {
   name: string;
@@ -180,7 +180,7 @@ const approvalDetail = signal(false);
 const selectedIds = signal<string[]>([]);
 const confirmingId = signal<string | null>(null);
 
-// The shared slash-command table is compile-time (modron-view::slash): fetch
+// The shared slash-command table is compile-time (teumi-view::slash): fetch
 // it once at startup for the composer's suggestions and the /help body.
 const slashCommands = signal<SlashCommand[]>([]);
 try {
@@ -312,7 +312,7 @@ function submitDraft(): void {
 }
 
 // Only what this shell can execute - no invented exports. The set is
-// DERIVED from the served table (`slashCommands`, modron-view::slash):
+// DERIVED from the served table (`slashCommands`, teumi-view::slash):
 // this shell implements every command the shared table lists, so a
 // shared addition flows through with no hand-copied drift, and the
 // App.test.tsx drift guard pins the served table to what /help shows.
@@ -337,7 +337,7 @@ function slashSuggestions(): SlashCommand[] {
 function publishTranscript(): void {
   const title =
     snap().sessions.find((s) => s.id === snap().session_id)?.title ??
-    "modron transcript";
+    "teumi transcript";
   const content = snap().history
     .map((row) => row.lines.join("\n"))
     .join("\n\n");
@@ -399,7 +399,7 @@ function setConfig(patch: Record<string, unknown>): void {
   if (demo()) {
     const next = { ...snap() };
     // The TSX cannot call Rust here, so this echo mirrors the canonical
-    // mapping by hand: modron_mobile_core::approval_mode_label
+    // mapping by hand: teumi_mobile_core::approval_mode_label
     // (mobile/rust-core/src/view.rs: ApproveAll -> "yolo", Ask/None ->
     // "ask", Deny -> "deny"). Keep the two in sync.
     // Wire values are the server's serde names (ApprovalModeWire,
@@ -787,7 +787,7 @@ function StatusHeader() {
   return (
     <View class="px-4 pt-[env(safe-area-inset-top)] pb-2 border-b border-border bg-background gap-1">
       <View class="flex-row items-center gap-2">
-        <Text class="text-foreground font-semibold text-lg">modron</Text>
+        <Text class="text-foreground font-semibold text-lg">teumi</Text>
         <Text class="text-muted-foreground text-sm">
           {snap().connection_label}
         </Text>
@@ -1045,7 +1045,7 @@ function SessionsScreen() {
     <View class="flex-1 bg-background">
       <View class="px-4 pt-[env(safe-area-inset-top)] pb-3 gap-2 border-b border-border">
         <View class="flex-row items-center gap-2">
-          <Text class="text-foreground font-semibold text-xl">modron</Text>
+          <Text class="text-foreground font-semibold text-xl">teumi</Text>
           <View class="flex-1" />
           <View
             role="button"
@@ -1646,9 +1646,9 @@ function SettingsScreen() {
         {/* About. */}
         <View class="rounded-xl border border-border bg-card p-3 gap-1">
           <Text class="text-muted-foreground text-xs">about</Text>
-          <Text class="text-foreground font-semibold text-lg">modron</Text>
+          <Text class="text-foreground font-semibold text-lg">teumi</Text>
           <Text class="text-muted-foreground text-xs">
-            one shared shell over the modron server - web, iOS, desktop, TUI
+            one shared shell over the teumi server - web, iOS, desktop, TUI
           </Text>
           <Text class="text-muted-foreground text-xs">
             server {snap().server_version}

@@ -8,8 +8,8 @@
 use crate::client::{handshake_timeout, hello_frame, In};
 use crate::error::ClientError;
 use futures_util::{SinkExt, StreamExt};
-use modron_protocol::client::WelcomeInfo;
-use modron_protocol::{Frame, Payload, PROTOCOL_VERSION};
+use teumi_protocol::client::WelcomeInfo;
+use teumi_protocol::{Frame, Payload, PROTOCOL_VERSION};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
@@ -139,7 +139,7 @@ async fn unix_handshake(
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let stream = tokio::net::UnixStream::connect(path).await.map_err(|e| {
         ClientError::Connect(format!(
-            "no server at {} ({e}); start one with: modron serve",
+            "no server at {} ({e}); start one with: teumi serve",
             path.display()
         ))
     })?;

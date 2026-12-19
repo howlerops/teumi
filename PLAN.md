@@ -1,4 +1,8 @@
-# Modron — a token-efficient Rust AI coding agent harness
+# Teumi (formerly Modron) — a token-efficient Rust AI coding agent harness
+
+> **Rename note (2026-12):** Modron is now Teumi (mascot: Teumi, a Teumessian
+> fox kit). This founding document keeps the original name where it tells the
+> history of the project; see README.md, "Renamed from Modron".
 
 *Founding document — 2026-10-30. Renamed from the working title "Kestrel" on
 2026-10-31: the old name collides with Microsoft's ASP.NET Core web server and

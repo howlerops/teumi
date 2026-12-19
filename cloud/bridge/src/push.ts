@@ -208,13 +208,13 @@ export function parseNotify(message: string): NotifyFrame | null {
 // The service worker the web app registers at /app/sw.js (served by the
 // Worker, so the bundle needs no extra file). It shows the push and opens
 // the session on a tap. No caching and no fetch handler.
-export const PUSH_WORKER = `// Modron web push receiver (served by the bridge at /app/sw.js).
+export const PUSH_WORKER = `// Teumi web push receiver (served by the bridge at /app/sw.js).
 self.addEventListener("install", function () { self.skipWaiting(); });
 self.addEventListener("activate", function (event) { event.waitUntil(self.clients.claim()); });
 self.addEventListener("push", function (event) {
   var data = {};
   try { data = event.data ? event.data.json() : {}; } catch (e) { data = {}; }
-  var title = typeof data.title === "string" && data.title ? data.title : "modron";
+  var title = typeof data.title === "string" && data.title ? data.title : "teumi";
   var body = typeof data.body === "string" ? data.body : "";
   var url = data.data && typeof data.data.url === "string" ? data.data.url : "/app/";
   event.waitUntil(self.registration.showNotification(title, { body: body, data: { url: url } }));

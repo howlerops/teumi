@@ -1,6 +1,6 @@
 {
-  "name": "Modron",
-  "id": "dev.modron.app",
+  "name": "Teumi",
+  "id": "dev.teumi.app",
   "version": "0.1.7",
   "build": 1,
   "rust": ".",
