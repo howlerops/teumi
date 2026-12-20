@@ -1650,6 +1650,7 @@ fn build_agent_opt(
             max_rounds: cfg.review_max_rounds.unwrap_or(1),
         }),
         delegation_policy: None,
+        intercom: None,
         review_independent: review_mode == config::IndependentReview::On,
         review_gate: match review_mode {
             config::IndependentReview::Delegated => Some(teumi_core::ReviewGate::Delegated),
@@ -1854,8 +1855,17 @@ fn build_agent_opt(
                 teumi_router::pair::PARTNER_AGENT,
                 pair.partner.0.clone(),
             )
-            .with_max_parallel(pair.max_parallel),
+            .with_max_parallel(pair.max_parallel)
+            .with_intercom(pair.intercom),
         ));
+        // G8: the run board, registered after tiering so it stays in the
+        // schema the partners copy.
+        if pair.intercom != teumi_core::board::IntercomMode::Off {
+            registry.register(Arc::new(teumi_tools::BoardTool));
+            engine_config.intercom = Some(teumi_core::board::IntercomCtx::lead(
+                teumi_core::board::Intercom::new(pair.intercom, pair.ask_timeout),
+            ));
+        }
         engine_config.role_prompt = lead_prompt(pair);
         if let Some(model) = review_model_choice(cfg, Some(pair)) {
             engine_config.reviewer = Some(teumi_core::ReviewerConfig {
@@ -2563,6 +2573,10 @@ struct PairPlan {
     /// `[pair] policy = "auto"`: the independent-unit count that triggers the
     /// one delegation steer. `None` = policy off.
     policy_min_units: Option<usize>,
+    /// `[pair] intercom`: how partners coordinate (default off).
+    intercom: teumi_core::board::IntercomMode,
+    /// `[pair] ask_timeout_secs`: how long a partner's `board ask` waits.
+    ask_timeout: std::time::Duration,
 }
 
 /// Whether pair mode runs, and with which models. `--no-pair` and
@@ -2638,6 +2652,12 @@ fn resolve_pair(
             max_parallel: pcfg.max_parallel.unwrap_or(4).clamp(1, 8),
             keep_warm: pcfg.keep_warm.unwrap_or(true),
             policy_min_units: delegation_policy_units(&pcfg),
+            intercom: intercom_mode(&pcfg),
+            ask_timeout: std::time::Duration::from_secs(
+                pcfg.ask_timeout_secs
+                    .unwrap_or(teumi_core::board::DEFAULT_ASK_TIMEOUT_SECS)
+                    .clamp(1, 3600),
+            ),
         }),
         _ => {
             if asked {
@@ -2686,6 +2706,51 @@ fn delegation_policy_units(pcfg: &config::PairConfig) -> Option<usize> {
     }
 }
 
+/// `[pair] intercom`; an unknown value is reported and treated as off.
+fn intercom_mode(pcfg: &config::PairConfig) -> teumi_core::board::IntercomMode {
+    let Some(text) = pcfg.intercom.as_deref() else {
+        return teumi_core::board::IntercomMode::Off;
+    };
+    teumi_core::board::IntercomMode::parse(text).unwrap_or_else(|| {
+        eprintln!(
+            "note: [pair] intercom `{text}` is not `off`, `claims` or `branches`; using `off`"
+        );
+        teumi_core::board::IntercomMode::Off
+    })
+}
+
+/// What the partner instructions add for the run board (empty when off).
+fn partner_board_note(mode: teumi_core::board::IntercomMode) -> &'static str {
+    use teumi_core::board::IntercomMode;
+    match mode {
+        IntercomMode::Off => "",
+        IntercomMode::Claims => {
+            " Other partners edit this tree at the same time: your first edit of a file claims it, \
+and an edit of a file another partner holds is refused, so work around it or ask. Use `board` to post \
+a finding or decision the others need (the lead publishes what matters), `read` to pull published \
+ones, and `ask` only when a spec edge blocks you (no answer: proceed and say so)."
+        }
+        IntercomMode::Branches => {
+            " You work in your own copy of the repo and the lead merges it; keep to your own files. \
+Use `board` to post a finding or decision the others need (the lead publishes what matters), `read` \
+to pull published ones, and `ask` only when a spec edge blocks you (no answer: proceed and say so)."
+        }
+    }
+}
+
+/// What the lead prompt adds for the run board (empty when off).
+fn lead_board_note(mode: teumi_core::board::IntercomMode) -> &'static str {
+    match mode {
+        teumi_core::board::IntercomMode::Off => "",
+        _ => {
+            " Your partners post to a board: a digest of their claims, blockers, questions and \
+proposals appears before your turns; use `board` to publish or drop proposals and to answer \
+questions. A partner's `ask` waits only while you run: inside a foreground `tasks` call it times \
+out and the partner proceeds."
+        }
+    }
+}
+
 /// Role instructions of the built-in partner agent.
 const PARTNER_INSTRUCTIONS: &str =
     "You are the partner in a pair: a lead model hands you one piece of a larger task, and other \
@@ -2715,7 +2780,10 @@ fn partner_agent(pair: &PairPlan) -> teumi_core::PersonaSpec {
         max_turns: Some(pair.partner_max_turns),
         full_context: Some(pair.full_context),
         persistent: Some(pair.persistent),
-        instructions: Some(PARTNER_INSTRUCTIONS.to_string()),
+        instructions: Some(format!(
+            "{PARTNER_INSTRUCTIONS}{}",
+            partner_board_note(pair.intercom)
+        )),
         source: Some("pair mode".to_string()),
         ..Default::default()
     }
@@ -2730,9 +2798,10 @@ turns. Hand the partner work that is broad or long: searching across the codebas
 test-and-fix loop until it passes, or a batch of mechanical edits. Write the brief for a capable \
 colleague who has not seen this conversation: the goal, what you already know, the files \
 involved, and what done looks like. Read its report before you build on it; you own the final \
-answer.",
+answer.{board}",
         partner = pair.partner.0,
         agent = teumi_router::pair::PARTNER_AGENT,
+        board = lead_board_note(pair.intercom),
     )
 }
 
@@ -4853,6 +4922,42 @@ mod tests {
     fn pair_mode_stays_off_without_a_partner() {
         assert!(pair_for(&[], &config::Config::default(), &["mock"]).is_none());
         assert!(pair_for(&[], &config::Config::default(), &["ollama"]).is_none());
+    }
+
+    #[test]
+    fn pair_intercom_is_off_unless_asked_and_ignores_unknown_values() {
+        use teumi_core::board::IntercomMode;
+        let plan = |intercom: Option<&str>, secs: Option<u64>| {
+            let cfg = config::Config {
+                pair: Some(config::PairConfig {
+                    lead: Some("claude-opus-5-5".into()),
+                    partner: Some("deepseek-flash".into()),
+                    intercom: intercom.map(str::to_string),
+                    ask_timeout_secs: secs,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            pair_for(&[], &cfg, &["anthropic", "deepseek"]).unwrap()
+        };
+        let off = plan(None, None);
+        assert_eq!(off.intercom, IntercomMode::Off);
+        assert_eq!(off.ask_timeout.as_secs(), 120);
+        assert_eq!(
+            plan(Some("claims"), Some(30)).intercom,
+            IntercomMode::Claims
+        );
+        assert_eq!(plan(Some("claims"), Some(30)).ask_timeout.as_secs(), 30);
+        assert_eq!(
+            plan(Some("branches"), None).intercom,
+            IntercomMode::Branches
+        );
+        assert_eq!(plan(Some("maybe"), None).intercom, IntercomMode::Off);
+        // Prompts mention the board only when it is on.
+        assert!(partner_board_note(IntercomMode::Off).is_empty());
+        assert!(lead_board_note(IntercomMode::Off).is_empty());
+        assert!(partner_board_note(IntercomMode::Claims).contains("claims it"));
+        assert!(partner_board_note(IntercomMode::Branches).contains("own copy"));
     }
 
     #[test]

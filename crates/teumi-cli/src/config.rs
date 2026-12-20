@@ -365,6 +365,13 @@ pub struct PairConfig {
     pub policy: Option<String>,
     /// Independent units at which `policy = "auto"` steers (default 6).
     pub auto_min_units: Option<usize>,
+    /// Partner coordination (G8): `off` (default), `claims` (shared tree,
+    /// files are claimed before an edit, plus the run board) or `branches`
+    /// (each batch item in its own git worktree, merged back three-way,
+    /// plus the board).
+    pub intercom: Option<String>,
+    /// Seconds a partner's `board ask` waits for the lead (default 120).
+    pub ask_timeout_secs: Option<u64>,
 }
 
 /// `[router]` section (Phase-3a R1).
