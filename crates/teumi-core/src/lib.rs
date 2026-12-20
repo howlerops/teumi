@@ -972,6 +972,9 @@ pub struct EngineConfig {
     pub resume_skip_ranges: Vec<(u64, u64)>,
     /// Force one self-check turn before ending when no verify tool exists.
     pub self_check_on_finish: bool,
+    /// `[verify] spec_checks`: one scratch-script turn on spec-driven runs
+    /// (see [`SpecChecks`]). Default [`SpecChecks::Off`].
+    pub spec_checks: SpecChecks,
     /// Refuse bash commands that are plainly file IO (`cat file`, `sed -i`,
     /// heredoc writes) with a pointer to `read`/`edit`/`write`
     /// ([`bash_intercept`]). `[tools] bash_interceptor = false` turns it off.
@@ -1151,6 +1154,20 @@ pub enum ReviewGate {
     Auto,
 }
 
+/// `[verify] spec_checks`: whether a spec-driven run gets one extra turn
+/// that writes a throwaway script for the spec rules the visible tests miss.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpecChecks {
+    /// Never.
+    #[default]
+    Off,
+    /// Spec-driven runs only, and not when an independent review runs anyway
+    /// (the reviewer covers the same ground).
+    Auto,
+    /// Spec-driven runs, whether or not a reviewer runs too.
+    Always,
+}
+
 impl EngineConfig {
     /// A gated independent review is configured (the full
     /// `independent = true` review takes precedence).
@@ -1180,6 +1197,7 @@ impl Default for EngineConfig {
             resume_skip_end: None,
             resume_skip_ranges: Vec::new(),
             self_check_on_finish: false,
+            spec_checks: SpecChecks::Off,
             bash_interceptor: true,
             shell_preflight: false,
             escalate_on_check_failure: None,
