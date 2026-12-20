@@ -1098,6 +1098,30 @@ async fn run_child(
         budget_tokens,
         progress_sink,
     );
+    // G8: a delegated child takes a seat on the run board; its claims end
+    // with it (the guard drops on every exit path, a kill included).
+    let seat = parent
+        .config
+        .intercom
+        .as_ref()
+        .filter(|i| {
+            i.mode() != crate::board::IntercomMode::Off && subagent_role && !owner.review_only
+        })
+        .map(|intercom| {
+            let board = intercom.board(owner.session, &parent.config.working_dir);
+            let author = board.register_partner(&label);
+            (
+                Arc::clone(&intercom.hub),
+                crate::board::Seat { board, author },
+            )
+        });
+    let _seat_guard = seat.as_ref().map(|(_, seat)| seat.guard());
+    if let Some((hub, seat)) = seat {
+        config.intercom = Some(crate::board::IntercomCtx {
+            hub,
+            seat: Some(seat),
+        });
+    }
     // H3b/H3c: the child asks through the parent's approver, tagged with the
     // child's label, and only while the owning run is live. H3d: each ask is
     // bracketed by `WaitingApproval` / `Running` state events.

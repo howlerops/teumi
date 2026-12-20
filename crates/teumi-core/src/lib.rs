@@ -16,6 +16,7 @@ pub mod b64;
 pub mod bash_intercept;
 pub mod bash_preflight;
 pub mod bitmap_compact;
+pub mod board;
 pub mod budget;
 pub mod builtin_skills;
 pub mod compact;
@@ -1021,6 +1022,10 @@ pub struct EngineConfig {
     /// search-hit files), send the lead ONE steer suggesting a parallel
     /// `delegate` batch. `None` (default) = off.
     pub delegation_policy: Option<DelegationPolicy>,
+    /// `[pair] intercom = "claims" | "branches"` (G8): the run board shared
+    /// by the lead and its partners, and a partner's seat on it. `None`
+    /// (default) = off.
+    pub intercom: Option<board::IntercomCtx>,
     /// `[review] max_rounds`: feedback rounds an independent review may ask
     /// for (default: the reviewer's own, else 1).
     pub review_max_rounds: Option<u32>,
@@ -1207,6 +1212,7 @@ impl Default for EngineConfig {
             review_min_files: 4,
             review_skip_max_lines: 3,
             delegation_policy: None,
+            intercom: None,
             review_max_rounds: None,
             review_diff_source: None,
             sandbox: SandboxPolicy::Off,

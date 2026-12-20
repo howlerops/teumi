@@ -121,6 +121,173 @@ pub async fn merge_into(main: &Path, sha: &str, message: &str) -> Result<MergeOu
     ))
 }
 
+/// One file a three-way merge could not combine: what each side did, in a
+/// line each (see [`merge_three_way`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictFile {
+    pub path: String,
+    /// Conflicting regions (0 for a binary file or a modify/delete clash).
+    pub hunks: usize,
+    /// Our side (the checkout the merge ran in), first region.
+    pub ours: String,
+    /// Their side (the merged commit), first region.
+    pub theirs: String,
+}
+
+/// What [`merge_three_way`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreeWay {
+    /// The commit brought nothing new.
+    UpToDate,
+    /// Merged with a merge commit; `files` files changed.
+    Merged { files: usize },
+    /// Some files conflicted. The merge was aborted: nothing in the checkout
+    /// changed, and the commit is untouched for the caller to resolve.
+    Conflict(Vec<ConflictFile>),
+    /// Git refused before merging (for example local changes that the merge
+    /// would overwrite). Nothing changed.
+    Refused(String),
+}
+
+/// Three-way merge of commit `sha` into the checkout at `main` (a merge
+/// commit, `--no-ff`). A merge that conflicts is inspected, then aborted:
+/// the result lists each conflicting file with a summary of both sides, and
+/// nothing in `main` is overwritten.
+pub async fn merge_three_way(main: &Path, sha: &str, message: &str) -> Result<ThreeWay, String> {
+    let merge = git(main)
+        .args(["merge", "--no-ff", "-m", message, sha])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if merge.status.success() {
+        let said = String::from_utf8_lossy(&merge.stdout);
+        if said.contains("Already up to date") {
+            return Ok(ThreeWay::UpToDate);
+        }
+        let changed = git(main)
+            .args(["diff", "--name-only", "HEAD^1", "HEAD"])
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        let files = String::from_utf8_lossy(&changed.stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .count();
+        return Ok(ThreeWay::Merged { files });
+    }
+    let unmerged = git(main)
+        .args(["diff", "--name-only", "--diff-filter=U"])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    let paths: Vec<String> = String::from_utf8_lossy(&unmerged.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut conflicts = Vec::new();
+    for path in &paths {
+        conflicts.push(conflict_summary(main, path).await);
+    }
+    let said = format!(
+        "{} {}",
+        String::from_utf8_lossy(&merge.stdout).trim(),
+        String::from_utf8_lossy(&merge.stderr).trim()
+    );
+    // Always leave the checkout as it was.
+    let _ = git(main).args(["merge", "--abort"]).output().await;
+    if conflicts.is_empty() {
+        return Ok(ThreeWay::Refused(said.trim().to_string()));
+    }
+    Ok(ThreeWay::Conflict(conflicts))
+}
+
+/// A line of at most `max` characters for a conflict side.
+fn side_line(lines: &[&str], first: usize, max: usize) -> String {
+    let text: Vec<&str> = lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .take(3)
+        .collect();
+    let mut line = format!(
+        "L{}-{}: {}",
+        first,
+        first + lines.len().saturating_sub(1),
+        if text.is_empty() {
+            "(empty)".to_string()
+        } else {
+            text.join(" / ")
+        }
+    );
+    if line.chars().count() > max {
+        line = line.chars().take(max.saturating_sub(3)).collect::<String>() + "...";
+    }
+    line
+}
+
+/// Summarizes one unmerged file from its conflict markers (or from the
+/// index stages when it has none: binary files and modify/delete clashes).
+async fn conflict_summary(main: &Path, path: &str) -> ConflictFile {
+    let text = tokio::fs::read_to_string(main.join(path))
+        .await
+        .unwrap_or_default();
+    let mut hunks = 0usize;
+    let mut first: Option<(usize, Vec<&str>, Vec<&str>)> = None;
+    let mut side = 0u8; // 0 outside, 1 ours, 2 theirs
+    let mut cur: (usize, Vec<&str>, Vec<&str>) = (0, Vec::new(), Vec::new());
+    for (n, line) in text.lines().enumerate() {
+        if line.starts_with("<<<<<<< ") {
+            hunks += 1;
+            side = 1;
+            cur = (n + 2, Vec::new(), Vec::new());
+        } else if line.starts_with("=======") && side == 1 {
+            side = 2;
+        } else if line.starts_with(">>>>>>> ") && side == 2 {
+            side = 0;
+            if first.is_none() {
+                first = Some(std::mem::take(&mut cur));
+            }
+        } else if side == 1 {
+            cur.1.push(line);
+        } else if side == 2 {
+            cur.2.push(line);
+        }
+    }
+    if let Some((start, ours, theirs)) = first {
+        return ConflictFile {
+            path: path.to_string(),
+            hunks,
+            ours: side_line(&ours, start, 110),
+            theirs: side_line(&theirs, start, 110),
+        };
+    }
+    // No markers: read the index stages (1 base, 2 ours, 3 theirs).
+    let stages = git(main)
+        .args(["ls-files", "-u", "--", path])
+        .output()
+        .await
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let has = |stage: &str| {
+        stages
+            .lines()
+            .any(|l| l.split_whitespace().nth(2) == Some(stage))
+    };
+    let (ours, theirs) = match (has("2"), has("3")) {
+        (false, true) => ("deleted here", "changed in the item"),
+        (true, false) => ("changed here", "deleted in the item"),
+        _ => ("binary or whole-file change", "binary or whole-file change"),
+    };
+    ConflictFile {
+        path: path.to_string(),
+        hunks: 0,
+        ours: ours.to_string(),
+        theirs: theirs.to_string(),
+    }
+}
+
 /// `git diff --no-color base head` in `dir`, cut at `cap` bytes. `None` when
 /// git cannot produce it.
 pub async fn diff(dir: &Path, base: &str, head: &str, cap: usize) -> Option<String> {

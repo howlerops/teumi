@@ -1108,6 +1108,12 @@ impl Engine {
         let prompt_hash = prompt_wire_hash(&system, &tool_specs);
         let mut state = RunLoopState::new(transcript, self.config.max_total_tokens);
         state.current_plan = initial_plan;
+        // G8: a lead run starts a fresh board (a partner's run keeps its seat).
+        if let Some(intercom) = self.config.intercom.as_ref().filter(|i| i.seat.is_none()) {
+            intercom
+                .hub
+                .begin_run(Some(session_id), &self.config.working_dir);
+        }
         self.run_session_start_hook(session_id).await;
 
         loop {
@@ -1124,6 +1130,7 @@ impl Engine {
             // Steer inbox: messages typed while the run was active become
             // user messages between model turns, before the next route.
             self.drain_steer_inbox(session_id, &mut state).await?;
+            self.inject_board_digest(session_id, &mut state).await?;
 
             // Route FIRST (Phase 5i): the selected model's context window
             // (from ModelChoice) is the compaction trigger — a 128k-window
@@ -1424,6 +1431,38 @@ impl Engine {
                 .await?;
             state.transcript.push(Message::user(text));
         }
+        Ok(())
+    }
+
+    /// G8: before a lead turn, one compact digest of what the partners put on
+    /// the run board since the last one (claims, blockers, questions and
+    /// proposals) becomes a user message. Nothing new, nothing sent.
+    async fn inject_board_digest(
+        &self,
+        session_id: SessionId,
+        state: &mut RunLoopState,
+    ) -> Result<()> {
+        let Some(intercom) = self.config.intercom.as_ref().filter(|i| i.seat.is_none()) else {
+            return Ok(());
+        };
+        let Some(text) = intercom
+            .hub
+            .existing(Some(session_id))
+            .and_then(|board| board.digest())
+        else {
+            return Ok(());
+        };
+        let message = Message::user(text);
+        self.store
+            .append(
+                session_id,
+                &SessionEvent::Message {
+                    parent_id: None,
+                    message: message.clone(),
+                },
+            )
+            .await?;
+        state.transcript.push(message);
         Ok(())
     }
 
