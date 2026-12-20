@@ -294,6 +294,21 @@ fn approval_block_hint(mode: ApprovalMode) -> String {
     }
 }
 
+/// Turns the spec-check needs left: write the script, run it, reply.
+const SPEC_CHECK_MIN_TURNS: u32 = 3;
+
+/// The injected spec-check instruction (kept short: it is sent once).
+fn spec_check_message(dir: &std::path::Path) -> String {
+    format!(
+        "Spec check: list at most 8 concrete rules the spec or doc comment states that the \
+         visible tests do not exercise (ordering, ties, error positions and types, limits, \
+         round-trips, edge inputs). Assert each in a throwaway script written with bash into \
+         {} (outside the repo; never in test dirs), run it, and fix the code for any \
+         failure. Reply with ONE line: `spec checks: N rules, all pass`, or what you fixed.",
+        dir.display()
+    )
+}
+
 /// Whether a reply to the finish gate's self-check is only an
 /// acknowledgement: empty, or one short line. Such a reply must not replace
 /// the run's real answer.
@@ -761,6 +776,12 @@ struct RunLoopState {
     /// consumes it. A one-line reply to the check keeps the previous answer
     /// as the run's answer (the check is not a second answer).
     self_check_reply_open: bool,
+    /// Whether the spec-check turn was already injected (once per run).
+    spec_check_sent: bool,
+    /// Open from the spec-check injection until the reply that carries no
+    /// tool calls: scratch-only tool calls do not re-arm the finish gate, and
+    /// a one-line reply keeps the previous answer.
+    spec_check_open: bool,
     /// Tier fallback (remote-control hardening): once an auth failure
     /// promotes the run to a tier's fallback model, every later turn
     /// uses the fallback directly (the dead primary would 401 again
@@ -897,6 +918,8 @@ impl RunLoopState {
             self_check_sent: false,
             self_check_turn_pending: false,
             self_check_reply_open: false,
+            spec_check_sent: false,
+            spec_check_open: false,
             run_tier_override: None,
             last_dispatch_ended_with_passing_verify: false,
             ran_file_mutation: false,
@@ -1181,7 +1204,14 @@ impl Engine {
             let check_reply = std::mem::take(&mut state.self_check_reply_open)
                 && turn.response.tool_calls.is_empty()
                 && is_short_ack(&turn.response.text);
-            if !(check_reply && !state.answer.trim().is_empty()) {
+            let spec_reply = state.spec_check_open && turn.response.tool_calls.is_empty();
+            if spec_reply {
+                state.spec_check_open = false;
+            }
+            let check_reply = check_reply || (spec_reply && is_short_ack(&turn.response.text));
+            // A tool-call turn inside the spec check never replaces the answer.
+            let spec_tool_turn = state.spec_check_open && !turn.response.tool_calls.is_empty();
+            if !spec_tool_turn && !(check_reply && !state.answer.trim().is_empty()) {
                 state.answer = turn.response.text.clone();
             }
 
@@ -1241,6 +1271,12 @@ impl Engine {
                     // drains it and the model answers). Checked before the
                     // escalation so the escalation's one-shot bound holds.
                     if self.steer_pending() {
+                        continue;
+                    }
+                    // Spec-check turn (G4, opt-in): spec-driven runs verify
+                    // the spec rules the visible tests miss with a scratch
+                    // script, unless the reviewer will cover them.
+                    if self.spec_check_round(session_id, task, &mut state).await? {
                         continue;
                     }
                     // Independent reviewer (H4a, opt-in): one tool-less
@@ -1329,6 +1365,11 @@ impl Engine {
             }
         }
 
+        if state.spec_check_sent {
+            // The throwaway spec-check script lives outside the workspace;
+            // remove it with the run.
+            let _ = std::fs::remove_dir_all(Self::spec_scratch_dir(session_id));
+        }
         self.finalize_run(session_id, &mut state).await
     }
 
@@ -1882,11 +1923,9 @@ impl Engine {
         // must not make the run owe verification. A bash call mutates only
         // when it may write (see `call_mutates_files`); reads and test runs
         // never arm the gate.
-        if tool_calls
-            .iter()
-            .zip(&dispatched)
-            .any(|(c, (o, ran))| *ran && call_mutates_files(c, o))
-        {
+        if tool_calls.iter().zip(&dispatched).any(|(c, (o, ran))| {
+            *ran && call_mutates_files(c, o) && !self.spec_scratch_only(state, c, o)
+        }) {
             state.mutated_this_run = true;
             state.ran_file_mutation = true;
         }
@@ -1904,7 +1943,7 @@ impl Engine {
                 state.delegated_work = true;
                 delegate_ran = true;
             }
-            if call_mutates_files(call, outcome) {
+            if call_mutates_files(call, outcome) && !self.spec_scratch_only(state, call, outcome) {
                 state.passing_check_since_mutation = false;
             }
             match call.name.as_str() {
@@ -3269,6 +3308,105 @@ impl Engine {
             state.mutated_this_run = false;
             return Ok(false);
         }
+        Ok(true)
+    }
+
+    /// The scratch directory for a session's spec-check script: under the OS
+    /// temp dir, so it is never part of the workspace.
+    fn spec_scratch_dir(session_id: SessionId) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("teumi-spec-{session_id}"))
+    }
+
+    /// Whether a tool call during the spec-check turn touched only the
+    /// scratch script: it must not re-arm the finish gate, clear the
+    /// passing-check evidence or count as a workspace change. A bash call
+    /// counts as a change only when the tool reported changed workspace
+    /// files; a write or edit counts unless it targets the scratch dir.
+    fn spec_scratch_only(
+        &self,
+        state: &RunLoopState,
+        call: &ToolCall,
+        outcome: &ToolOutcome,
+    ) -> bool {
+        if !state.spec_check_open {
+            return false;
+        }
+        match call.name.as_str() {
+            "bash" => !outcome.content.contains("files changed by this command:"),
+            "write" | "edit" | "edit_lines" => call
+                .arguments
+                .get("path")
+                .and_then(|p| p.as_str())
+                .is_some_and(|p| {
+                    let path = std::path::Path::new(p);
+                    path.is_absolute() && path.starts_with(std::env::temp_dir())
+                }),
+            _ => false,
+        }
+    }
+
+    /// Spec-check turn (G4, `[verify] spec_checks`): once per run, when a
+    /// spec-driven run that changed files is about to finish, ask for the
+    /// spec rules the visible tests miss, checked by a throwaway script
+    /// outside the workspace. Returns `true` when the instruction was
+    /// injected and the loop must continue.
+    async fn spec_check_round(
+        &self,
+        session_id: SessionId,
+        task: &str,
+        state: &mut RunLoopState,
+    ) -> Result<bool> {
+        let mode = self.config.spec_checks;
+        if mode == crate::SpecChecks::Off
+            || state.spec_check_sent
+            || self.config.phase != Phase::Build
+            || !state.ran_file_mutation
+        {
+            return Ok(false);
+        }
+        // Budgets: the check needs headroom for a script write, a run and a
+        // reply (and a fix); stop short of the caps.
+        let token_cap = self.config.max_total_tokens;
+        if state.governor.exceeded()
+            || state.turns + SPEC_CHECK_MIN_TURNS > self.config.max_turns
+            || state.governor.cumulative().saturating_mul(10) >= token_cap.saturating_mul(9)
+            || self
+                .config
+                .max_cost_usd
+                .is_some_and(|cap| state.spend_usd > 0.9 * cap)
+        {
+            return Ok(false);
+        }
+        // A review that runs anyway covers the same ground.
+        if mode == crate::SpecChecks::Auto {
+            let gated = self.config.review_gate_active().is_some();
+            let reviewer_runs = self.independent_review_scope(task, state).await.is_some()
+                || (!gated
+                    && (self.config.reviewer.is_some() || self.critic_reviewer(task).is_some()));
+            if reviewer_runs {
+                return Ok(false);
+            }
+        }
+        let paths = review::changed_paths(&self.raw_review_diff().await);
+        let spec_driven = review::task_cites_spec(task)
+            || !crate::delegation::scan_contract_files(&self.config.working_dir, &paths).is_empty();
+        if !spec_driven {
+            return Ok(false);
+        }
+        state.spec_check_sent = true;
+        state.spec_check_open = true;
+        let dir = Self::spec_scratch_dir(session_id);
+        let feedback = Message::user(spec_check_message(&dir));
+        self.store
+            .append(
+                session_id,
+                &SessionEvent::Message {
+                    parent_id: None,
+                    message: feedback.clone(),
+                },
+            )
+            .await?;
+        state.transcript.push(feedback);
         Ok(true)
     }
 
@@ -8307,6 +8445,229 @@ mod review_pass_tests {
     }
 
     // ---- `[review] independent = "delegated"` ---------------------------
+
+    fn spec_check_requests(i: &Independent) -> usize {
+        i.h.mock
+            .requests()
+            .iter()
+            .filter(|r| {
+                r.messages
+                    .iter()
+                    .any(|m| m.role == Role::User && m.content.starts_with("Spec check:"))
+            })
+            .count()
+    }
+
+    fn spec_independent(
+        script: Vec<TurnResponse>,
+        mode: crate::SpecChecks,
+        tweak: impl FnOnce(&mut EngineConfig),
+    ) -> Independent {
+        independent(
+            script,
+            |c| {
+                c.review_independent = false;
+                c.self_check_on_finish = false;
+                c.spec_checks = mode;
+                tweak(c);
+            },
+            Some(DIFF),
+        )
+    }
+
+    fn spec_script() -> Vec<TurnResponse> {
+        vec![
+            write_call(),
+            reply("done"),
+            bash_call("python3 /tmp/teumi-spec-x/spec_checks.py"),
+            reply("spec checks: 3 rules, all pass"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_spec_driven_run_gets_exactly_one_spec_check_turn() {
+        let i = spec_independent(spec_script(), crate::SpecChecks::Auto, |_| {});
+        let summary = i.h.engine.run_task("add x per SPEC.md").await.unwrap();
+        // The one-line reply is an acknowledgement, not the answer.
+        assert_eq!(summary.answer, "done");
+        assert_eq!(i.h.mock.requests().len(), 4);
+        assert_eq!(
+            spec_check_requests(&i),
+            2,
+            "the instruction rides on the 2 later turns"
+        );
+        let last = i.h.mock.requests().last().unwrap().clone();
+        let text = last
+            .messages
+            .iter()
+            .find(|m| m.content.starts_with("Spec check:"))
+            .unwrap()
+            .content
+            .clone();
+        assert!(text.contains("teumi-spec-"), "{text}");
+        assert!(text.contains("at most 8"));
+        assert_eq!(i.bash_calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_spec_check_instruction_is_short() {
+        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"));
+        let words = text.split_whitespace().count();
+        assert!(words < 90, "{words} words");
+    }
+
+    #[tokio::test]
+    async fn a_run_that_cites_no_spec_gets_no_spec_check() {
+        let i = spec_independent(
+            vec![write_call(), reply("done")],
+            crate::SpecChecks::Auto,
+            |_| {},
+        );
+        i.h.engine.run_task("rename x to y").await.unwrap();
+        assert_eq!(i.h.mock.requests().len(), 2);
+        assert_eq!(spec_check_requests(&i), 0);
+    }
+
+    #[tokio::test]
+    async fn a_contract_heavy_changed_file_makes_the_run_spec_driven() {
+        let diff = file_diff("src/a.rs", 5);
+        let i = independent(
+            spec_script(),
+            |c| {
+                c.review_independent = false;
+                c.self_check_on_finish = false;
+                c.spec_checks = crate::SpecChecks::Auto;
+            },
+            Some(&diff),
+        );
+        std::fs::create_dir_all(i.dir.path().join("src")).unwrap();
+        std::fs::write(
+            i.dir.path().join("src/a.rs"),
+            "//! Items must stay ordered; ties are FIFO and the queue never exceeds its limit.\n\nfn f() {}\n",
+        )
+        .unwrap();
+        i.h.engine.run_task("add a queue").await.unwrap();
+        assert_eq!(i.h.mock.requests().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn spec_checks_off_never_runs() {
+        let i = spec_independent(
+            vec![write_call(), reply("done")],
+            crate::SpecChecks::Off,
+            |_| {},
+        );
+        i.h.engine.run_task("add x per SPEC.md").await.unwrap();
+        assert_eq!(i.h.mock.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_independent_review_replaces_the_spec_check_in_auto() {
+        let i = spec_independent(
+            vec![write_call(), reply("done"), reply("VERDICT: PASS\nnone")],
+            crate::SpecChecks::Auto,
+            |c| c.review_independent = true,
+        );
+        i.h.engine.run_task("add x per SPEC.md").await.unwrap();
+        assert_eq!(i.h.mock.requests().len(), 3, "main, main, review");
+        assert_eq!(spec_check_requests(&i), 0);
+    }
+
+    #[tokio::test]
+    async fn an_opened_review_gate_replaces_the_spec_check_in_auto() {
+        let i = spec_independent(
+            vec![write_call(), reply("done"), reply("VERDICT: PASS\nnone")],
+            crate::SpecChecks::Auto,
+            |c| c.review_gate = Some(crate::ReviewGate::Spec),
+        );
+        i.h.engine.run_task("add x per SPEC.md").await.unwrap();
+        assert_eq!(spec_check_requests(&i), 0);
+        assert_eq!(i.h.mock.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn always_runs_the_spec_check_even_with_a_reviewer() {
+        let mut script = spec_script();
+        script.push(reply("VERDICT: PASS\nnone"));
+        let i = spec_independent(script, crate::SpecChecks::Always, |c| {
+            c.review_independent = true
+        });
+        i.h.engine.run_task("add x per SPEC.md").await.unwrap();
+        assert_eq!(i.h.mock.requests().len(), 5);
+        assert_eq!(
+            spec_check_requests(&i),
+            2,
+            "the review runs in a fresh context"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_spec_check_respects_the_turn_cap() {
+        let i = spec_independent(
+            vec![write_call(), reply("done")],
+            crate::SpecChecks::Auto,
+            |c| c.max_turns = 3,
+        );
+        i.h.engine.run_task("add x per SPEC.md").await.unwrap();
+        assert_eq!(i.h.mock.requests().len(), 2, "no headroom for the check");
+    }
+
+    #[tokio::test]
+    async fn the_spec_check_respects_the_token_budget() {
+        let i = spec_independent(
+            vec![
+                write_call(),
+                reply_with_usage(
+                    "done",
+                    Usage {
+                        input_tokens: 950,
+                        output_tokens: 0,
+                        ..Usage::default()
+                    },
+                ),
+            ],
+            crate::SpecChecks::Auto,
+            |c| c.max_total_tokens = 1000,
+        );
+        i.h.engine.run_task("add x per SPEC.md").await.unwrap();
+        assert_eq!(i.h.mock.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_spec_check_runs_once_and_leaves_no_scratch_dir() {
+        let mut script = spec_script();
+        script.push(reply("unused"));
+        let i = spec_independent(script, crate::SpecChecks::Auto, |_| {});
+        let summary = i.h.engine.run_task("add x per SPEC.md").await.unwrap();
+        assert_eq!(i.h.mock.requests().len(), 4, "max one round");
+        let dir = Engine::spec_scratch_dir(summary.session_id);
+        assert!(!dir.exists());
+        assert!(!dir.starts_with(i.dir.path()), "outside the workspace");
+    }
+
+    #[test]
+    fn scratch_calls_do_not_count_as_workspace_changes() {
+        let engine = independent(Vec::new(), |_| {}, None).h.engine;
+        let mut state = RunLoopState::new(Vec::new(), 1000);
+        let call = |name: &str, args: serde_json::Value| ToolCall {
+            id: "c".into(),
+            name: name.into(),
+            arguments: args,
+        };
+        let bash = call("bash", serde_json::json!({"command": "python3 s.py"}));
+        let quiet = ToolOutcome::ok("ok");
+        let changed = ToolOutcome::ok("ok\nfiles changed by this command:\n  M src/a.py");
+        // Outside the spec-check turn nothing is excused.
+        assert!(!engine.spec_scratch_only(&state, &bash, &quiet));
+        state.spec_check_open = true;
+        assert!(engine.spec_scratch_only(&state, &bash, &quiet));
+        assert!(!engine.spec_scratch_only(&state, &bash, &changed));
+        let scratch = std::env::temp_dir().join("teumi-spec-1/s.py");
+        let in_scratch = call("write", serde_json::json!({"path": scratch}));
+        assert!(engine.spec_scratch_only(&state, &in_scratch, &quiet));
+        let in_repo = call("edit", serde_json::json!({"path": "src/a.py"}));
+        assert!(!engine.spec_scratch_only(&state, &in_repo, &quiet));
+    }
 
     const DIFF_A: &str = "diff --git a/src/a.rs b/src/a.rs\n+let lead_line = 1;\n";
     const DIFF_B: &str = "diff --git a/src/b.rs b/src/b.rs\n+let partner_line = 2;\n";

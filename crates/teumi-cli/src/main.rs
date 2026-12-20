@@ -1625,6 +1625,11 @@ fn build_agent_opt(
         },
         async_router,
         self_check_on_finish: true,
+        spec_checks: cfg
+            .verify
+            .as_ref()
+            .and_then(|v| v.spec_checks)
+            .map_or(teumi_core::SpecChecks::Off, |s| s.0),
         bash_interceptor: cfg
             .tools
             .as_ref()
@@ -1748,7 +1753,7 @@ fn build_agent_opt(
 
     let store = Arc::new(JsonlSessionStore::new(&sessions_dir));
     let mut registry = default_registry_with_memory(&memory_root);
-    if let Some(verify) = &cfg.verify {
+    if let Some(verify) = cfg.verify.as_ref().filter(|v| !v.command.trim().is_empty()) {
         registry.register(Arc::new(VerifyTool::new(&verify.command)));
     }
     // Phase 4: read-only subagent for repo-wide questions; skills load

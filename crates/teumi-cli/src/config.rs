@@ -494,8 +494,44 @@ impl<'de> Deserialize<'de> for IndependentReview {
 /// `[verify]` section (Phase-2a D3).
 #[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
 pub struct VerifyConfig {
-    /// The shell command to run, e.g. `cargo test --quiet`.
+    /// The shell command to run, e.g. `cargo test --quiet`. Empty (or
+    /// absent) registers no `verify` tool.
+    #[serde(default)]
     pub command: String,
+    /// `"off"` (default), `"auto"` or `"always"`: one scratch-script turn on
+    /// spec-driven runs ([`teumi_core::SpecChecks`]).
+    #[serde(default)]
+    pub spec_checks: Option<SpecChecksSetting>,
+}
+
+/// `[verify] spec_checks` value; `true` means `"auto"`, `false` `"off"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpecChecksSetting(pub teumi_core::SpecChecks);
+
+impl<'de> Deserialize<'de> for SpecChecksSetting {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Flag(bool),
+            Mode(String),
+        }
+        use teumi_core::SpecChecks;
+        Ok(Self(match Raw::deserialize(d)? {
+            Raw::Flag(true) => SpecChecks::Auto,
+            Raw::Flag(false) => SpecChecks::Off,
+            Raw::Mode(mode) => match mode.to_ascii_lowercase().as_str() {
+                "off" => SpecChecks::Off,
+                "auto" => SpecChecks::Auto,
+                "always" => SpecChecks::Always,
+                _ => {
+                    return Err(serde::de::Error::custom(format!(
+                        "`spec_checks` must be \"off\", \"auto\" or \"always\", not \"{mode}\""
+                    )))
+                }
+            },
+        }))
+    }
 }
 
 /// `[hooks]` section of config.toml (Phase-1c I4).
@@ -1074,6 +1110,32 @@ mod tests {
             config.verify.expect("verify parsed").command,
             "cargo test --quiet"
         );
+    }
+
+    #[test]
+    fn verify_spec_checks_parses_modes_and_needs_no_command() {
+        use teumi_core::SpecChecks;
+        let parse = |body: &str| -> VerifyConfig {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, format!("[verify]\n{body}\n")).unwrap();
+            load_from(&path, no_env).verify.expect("verify parsed")
+        };
+        let only = parse("spec_checks = \"always\"");
+        assert_eq!(only.command, "");
+        assert_eq!(
+            only.spec_checks,
+            Some(SpecChecksSetting(SpecChecks::Always))
+        );
+        assert_eq!(
+            parse("spec_checks = \"auto\"").spec_checks,
+            Some(SpecChecksSetting(SpecChecks::Auto))
+        );
+        assert_eq!(
+            parse("command = \"x\"\nspec_checks = false").spec_checks,
+            Some(SpecChecksSetting(SpecChecks::Off))
+        );
+        assert_eq!(parse("command = \"x\"").spec_checks, None);
     }
 
     #[test]
