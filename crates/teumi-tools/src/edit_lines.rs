@@ -94,6 +94,11 @@ impl Tool for EditLinesTool {
             },
             None => None,
         };
+        if let Some(path) = &resolved {
+            if let Err(message) = crate::common::claim_gate(ctx, path) {
+                return Ok(tool_err(NAME, message, MAX_BYTES));
+            }
+        }
         let spec = self.spec();
         if let Err(message) = validate_args(&spec, &args) {
             return Ok(tool_err(

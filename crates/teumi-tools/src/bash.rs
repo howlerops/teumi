@@ -245,14 +245,17 @@ impl Tool for BashTool {
                     });
                 }
                 let meta = Some(meta);
-                let changes = match snapshot {
-                    Some(snapshot) => tokio::task::spawn_blocking(move || snapshot.changes())
-                        .await
-                        .ok()
-                        .flatten(),
-                    None => None,
+                let (changes, written) = match snapshot {
+                    Some(snapshot) => {
+                        tokio::task::spawn_blocking(move || snapshot.changes_and_paths())
+                            .await
+                            .unwrap_or_default()
+                    }
+                    None => (None, Vec::new()),
                 };
-                let content = [Some(body), changes, Some(code_line)]
+                // G8: files this command wrote count as claimed (or warn).
+                let notes = claim_notes(ctx, &written);
+                let content = [Some(body), notes, changes, Some(code_line)]
                     .into_iter()
                     .flatten()
                     .filter(|part| !part.is_empty())
@@ -292,6 +295,19 @@ impl Tool for BashTool {
             }
         }
     }
+}
+
+/// G8 (`[pair] intercom = "claims"`): after a partner's command wrote files,
+/// claim the free ones and name the ones another live partner holds (the
+/// command already ran, so this can only warn and tell the lead).
+fn claim_notes(ctx: &ToolCtx, written: &[PathBuf]) -> Option<String> {
+    let intercom = ctx.engine.as_ref()?.config.intercom.as_ref()?;
+    let seat = intercom.seat.as_ref()?;
+    if intercom.mode() != teumi_core::board::IntercomMode::Claims || written.is_empty() {
+        return None;
+    }
+    let warnings = seat.board.note_written(&seat.author, written);
+    (!warnings.is_empty()).then(|| format!("claim conflicts:\n{}", warnings.join("\n")))
 }
 
 /// Text of a workspace file for the file-output cap's boundary math: UTF-8

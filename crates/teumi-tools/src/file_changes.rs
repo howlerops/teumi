@@ -144,6 +144,11 @@ impl Snapshot {
 
     /// The section for the bash result, or `None` when nothing changed.
     pub fn changes(self) -> Option<String> {
+        self.changes_and_paths().0
+    }
+
+    /// [`Self::changes`], and the (absolute) paths of the files it found.
+    pub fn changes_and_paths(self) -> (Option<String>, Vec<PathBuf>) {
         let mut files: Vec<FileChange> = Vec::new();
         let mut done: HashSet<PathBuf> = HashSet::new();
         for (path, before) in &self.named {
@@ -195,8 +200,9 @@ impl Snapshot {
             }
         }
         if files.is_empty() {
-            return None;
+            return (None, Vec::new());
         }
+        let written: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
         let mut out = vec![MARKER.to_string()];
         let mut rows_left = MAX_ROWS;
         let total = files.len();
@@ -212,7 +218,7 @@ impl Snapshot {
         if total > MAX_FILES {
             out.push(format!("... {} more files changed", total - MAX_FILES));
         }
-        Some(out.join("\n"))
+        (Some(out.join("\n")), written)
     }
 }
 

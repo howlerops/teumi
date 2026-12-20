@@ -576,6 +576,18 @@ impl Tool for ReplaceTool {
             )));
         }
 
+        // G8: a partner may not rewrite a file another live partner holds;
+        // refused before anything is written.
+        for file in &plan.files {
+            if let Err(message) = crate::common::claim_gate(ctx, &file.path) {
+                return Ok(tool_err(
+                    NAME,
+                    format!("{message}; nothing was changed"),
+                    MAX_BYTES,
+                ));
+            }
+        }
+
         // Read gate: every changed file matched the pattern, which is an
         // exact-match edit of text the model named; count them as read.
         if let Some(engine) = &ctx.engine {

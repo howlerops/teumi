@@ -333,6 +333,41 @@ async fn run_batch(
         }
     }
 
+    // G8 `[pair] intercom = "branches"`: every item works in its own git
+    // worktree and is merged back afterwards.
+    let branches = engine.config.subagent_depth == 0
+        && engine
+            .config
+            .intercom
+            .as_ref()
+            .is_some_and(|i| i.mode() == teumi_core::board::IntercomMode::Branches);
+    let mut trees: Vec<Option<std::path::PathBuf>> = vec![None; jobs.len()];
+    let mut lead_dirty = false;
+    if branches {
+        for slot in trees.iter_mut() {
+            let path = teumi_core::worktree::path_for(
+                &ctx.working_dir,
+                &teumi_core::subagent::new_worktree_id(),
+            );
+            if let Err(detail) = teumi_core::worktree::create(&ctx.working_dir, &path).await {
+                for made in trees.iter().flatten() {
+                    teumi_core::worktree::remove(&ctx.working_dir, made).await;
+                }
+                return tool_err(
+                    NAME,
+                    format!(
+                        "`[pair] intercom = \"branches\"` needs a git repo with at least one commit: {detail}"
+                    ),
+                    MAX_BYTES,
+                );
+            }
+            *slot = Some(path);
+        }
+        lead_dirty = teumi_core::worktree::is_dirty(&ctx.working_dir)
+            .await
+            .unwrap_or(false);
+    }
+
     let owner = teumi_core::subagent::ChildOwner::for_session(ctx.session_id);
     let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(parallel));
     // A JoinSet aborts its children when dropped, so a cancelled turn stops
@@ -342,7 +377,9 @@ async fn run_batch(
     for (index, job) in jobs.into_iter().enumerate() {
         let engine = std::sync::Arc::clone(engine);
         let slots = std::sync::Arc::clone(&slots);
-        let dir = ctx.working_dir.clone();
+        let dir = trees[index]
+            .clone()
+            .unwrap_or_else(|| ctx.working_dir.clone());
         let schema = schema.cloned();
         set.spawn(async move {
             let _slot = slots.acquire_owned().await;
@@ -377,6 +414,21 @@ async fn run_batch(
                 reports[index] = Some((report.map_err(|e| e.to_string()), typed));
             }
             Err(e) => tracing::warn!(error = %e, "batch subagent task ended abnormally"),
+        }
+    }
+
+    // G8 branches: merge the finished items into the lead's tree one at a
+    // time, in item order. A conflict is returned, never overwritten.
+    let mut merges: Vec<Option<ItemMerge>> = (0..labels.len()).map(|_| None).collect();
+    if branches {
+        for (index, tree) in trees.iter().enumerate() {
+            let Some(tree) = tree else { continue };
+            let finished = matches!(&reports[index], Some((Ok(r), _)) if !r.killed);
+            merges[index] = Some(if finished {
+                merge_item(&ctx.working_dir, tree, &labels[index]).await
+            } else {
+                ItemMerge::Kept(tree.clone())
+            });
         }
     }
 
@@ -451,6 +503,10 @@ async fn run_batch(
         if ok == done_before {
             not_done.push(n);
         }
+        let section = match &merges[index] {
+            Some(merge) => format!("{section}\nmerge: {}", merge.line()),
+            None => section,
+        };
         sections.push(section);
     }
     let total = labels.len();
@@ -471,22 +527,220 @@ async fn run_batch(
         Some(reminder) => format!("{head}\n{reminder}"),
         None => head,
     };
+    // Branches: the merge summary goes in the header, the structured
+    // conflict list after the items.
+    let (head, conflicts) = if branches {
+        (
+            format!("{head}\n{}", merge_header(&merges, lead_dirty)),
+            conflict_list(&merges),
+        )
+    } else {
+        (head, String::new())
+    };
+    let mut meta = serde_json::json!({
+        "delegated_spend_usd": spend_usd,
+        "delegated_model": model_tokens
+            .into_iter()
+            .max_by_key(|(_, tokens)| *tokens)
+            .map(|(model, _)| model)
+            .unwrap_or_default(),
+    });
+    if branches {
+        meta["intercom_merges"] = merge_meta(&merges);
+    }
     ToolOutcome {
         content: reduce_output(
-            format!("{head}\n\n{}", sections.join("\n\n")),
-            MAX_BATCH_BYTES + 1024,
+            format!("{head}\n\n{}{conflicts}", sections.join("\n\n")),
+            MAX_BATCH_BYTES + 3 * 1024,
         ),
         is_error: ok == 0,
         usage: Some(usage),
-        meta: Some(serde_json::json!({
-            "delegated_spend_usd": spend_usd,
-            "delegated_model": model_tokens
-                .into_iter()
-                .max_by_key(|(_, tokens)| *tokens)
-                .map(|(model, _)| model)
-                .unwrap_or_default(),
-        })),
+        meta: Some(meta),
     }
+}
+
+/// What happened to one item's worktree when the batch ended
+/// (`[pair] intercom = "branches"`).
+enum ItemMerge {
+    /// Merged cleanly; this many files changed in the lead's tree.
+    Merged(usize),
+    /// The item changed nothing.
+    Same,
+    /// Conflicted; nothing was overwritten and the branch is kept.
+    Conflict {
+        files: Vec<teumi_core::worktree::ConflictFile>,
+        tree: std::path::PathBuf,
+        sha: String,
+    },
+    /// Git refused or the commit failed; the branch is kept.
+    Refused {
+        why: String,
+        tree: std::path::PathBuf,
+    },
+    /// The item did not finish; its worktree is kept as it is.
+    Kept(std::path::PathBuf),
+}
+
+impl ItemMerge {
+    fn line(&self) -> String {
+        match self {
+            Self::Merged(files) => format!("merged into your tree ({files} files)"),
+            Self::Same => "no changes to merge".to_string(),
+            Self::Conflict { files, tree, sha } => format!(
+                "CONFLICT in {} ({} file{}); nothing overwritten; branch kept at {} (commit {sha:.8})",
+                files
+                    .iter()
+                    .map(|f| f.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                files.len(),
+                if files.len() == 1 { "" } else { "s" },
+                tree.display()
+            ),
+            Self::Refused { why, tree } => format!(
+                "NOT merged ({}); branch kept at {}",
+                why.lines().next().unwrap_or("git refused"),
+                tree.display()
+            ),
+            Self::Kept(tree) => format!(
+                "not merged (the item did not finish); worktree kept at {}",
+                tree.display()
+            ),
+        }
+    }
+}
+
+/// Commits `tree`'s work and merges it into `main` with a three-way merge.
+/// A clean or empty merge removes the worktree; anything else keeps it.
+async fn merge_item(main: &std::path::Path, tree: &std::path::Path, label: &str) -> ItemMerge {
+    let sha = match teumi_core::worktree::commit_all(tree).await {
+        Ok(sha) => sha,
+        Err(why) => {
+            return ItemMerge::Refused {
+                why,
+                tree: tree.to_path_buf(),
+            }
+        }
+    };
+    let message = format!("merge delegated work: {label} ({sha:.8})");
+    use teumi_core::worktree::ThreeWay;
+    match teumi_core::worktree::merge_three_way(main, &sha, &message).await {
+        Ok(ThreeWay::Merged { files }) => {
+            teumi_core::worktree::remove(main, tree).await;
+            ItemMerge::Merged(files)
+        }
+        Ok(ThreeWay::UpToDate) => {
+            teumi_core::worktree::remove(main, tree).await;
+            ItemMerge::Same
+        }
+        Ok(ThreeWay::Conflict(files)) => ItemMerge::Conflict {
+            files,
+            tree: tree.to_path_buf(),
+            sha,
+        },
+        Ok(ThreeWay::Refused(why)) | Err(why) => ItemMerge::Refused {
+            why,
+            tree: tree.to_path_buf(),
+        },
+    }
+}
+
+/// The batch header's merge summary.
+fn merge_header(merges: &[Option<ItemMerge>], lead_dirty: bool) -> String {
+    let count = |f: fn(&ItemMerge) -> bool| merges.iter().flatten().filter(|m| f(m)).count();
+    let merged = count(|m| matches!(m, ItemMerge::Merged(_) | ItemMerge::Same));
+    let conflicted = count(|m| matches!(m, ItemMerge::Conflict { .. }));
+    let kept = count(|m| matches!(m, ItemMerge::Refused { .. } | ItemMerge::Kept(_)));
+    let mut head = format!(
+        "Merges (own worktrees): {merged} merged, {conflicted} conflicted, {kept} not merged."
+    );
+    if conflicted + kept > 0 {
+        head.push_str(
+            " Nothing was overwritten; resolve in your tree (the kept branch has their version) \
+             or rerun that item.",
+        );
+    }
+    if lead_dirty {
+        head.push_str(
+            " Items started from HEAD: your uncommitted changes were not visible to them.",
+        );
+    }
+    head
+}
+
+/// The structured conflict list: file, hunk count, and both sides in a line.
+fn conflict_list(merges: &[Option<ItemMerge>]) -> String {
+    let mut out = String::new();
+    for (index, merge) in merges.iter().enumerate() {
+        let Some(ItemMerge::Conflict { files, tree, sha }) = merge else {
+            continue;
+        };
+        if out.is_empty() {
+            out.push_str("\n\nMerge conflicts (nothing was overwritten):");
+        }
+        out.push_str(&format!(
+            "\nitem {} (branch {}, commit {sha:.8}):",
+            index + 1,
+            tree.display()
+        ));
+        for file in files.iter().take(8) {
+            out.push_str(&format!(
+                "\n  {}: {} conflicting hunk{}\n    ours (your tree): {}\n    theirs (item {}): {}",
+                file.path,
+                file.hunks,
+                if file.hunks == 1 { "" } else { "s" },
+                file.ours,
+                index + 1,
+                file.theirs
+            ));
+        }
+        if files.len() > 8 {
+            out.push_str(&format!("\n  ... {} more files", files.len() - 8));
+        }
+    }
+    out
+}
+
+/// The same merge facts as JSON for the call's `meta`.
+fn merge_meta(merges: &[Option<ItemMerge>]) -> serde_json::Value {
+    serde_json::Value::Array(
+        merges
+            .iter()
+            .enumerate()
+            .filter_map(|(index, merge)| {
+                let merge = merge.as_ref()?;
+                let item = index + 1;
+                Some(match merge {
+                    ItemMerge::Merged(files) => {
+                        serde_json::json!({"item": item, "state": "merged", "files": files})
+                    }
+                    ItemMerge::Same => serde_json::json!({"item": item, "state": "unchanged"}),
+                    ItemMerge::Conflict { files, tree, .. } => serde_json::json!({
+                        "item": item,
+                        "state": "conflict",
+                        "branch": tree.display().to_string(),
+                        "files": files.iter().map(|f| serde_json::json!({
+                            "path": f.path,
+                            "hunks": f.hunks,
+                            "ours": f.ours,
+                            "theirs": f.theirs,
+                        })).collect::<Vec<_>>(),
+                    }),
+                    ItemMerge::Refused { why, tree } => serde_json::json!({
+                        "item": item,
+                        "state": "not_merged",
+                        "reason": why.lines().next().unwrap_or(""),
+                        "branch": tree.display().to_string(),
+                    }),
+                    ItemMerge::Kept(tree) => serde_json::json!({
+                        "item": item,
+                        "state": "kept",
+                        "branch": tree.display().to_string(),
+                    }),
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Tokens one repair run may spend turning an answer into the schema.
@@ -546,6 +800,9 @@ pub struct DelegateTool {
     partner: Option<PartnerRoute>,
     /// Children of one batch that run at once; `None` = the default (4).
     max_parallel: Option<usize>,
+    /// `[pair] intercom`: only words in the description (the engine config
+    /// carries the real switch).
+    intercom: teumi_core::board::IntercomMode,
 }
 
 /// The default agent of a pair-mode `delegate` and the model it runs on.
@@ -566,7 +823,15 @@ impl DelegateTool {
                 model: model.into(),
             }),
             max_parallel: None,
+            intercom: Default::default(),
         }
+    }
+
+    /// Mentions `[pair] intercom` in the description (pair mode with the run
+    /// board on).
+    pub fn with_intercom(mut self, mode: teumi_core::board::IntercomMode) -> Self {
+        self.intercom = mode;
+        self
     }
 
     /// Sets how many children of one batch run at once (1 to 8; the rest
@@ -592,6 +857,24 @@ impl DelegateTool {
     }
 }
 
+/// What the `delegate` description adds for `[pair] intercom` (empty when off).
+pub(crate) fn intercom_note(mode: teumi_core::board::IntercomMode) -> &'static str {
+    use teumi_core::board::IntercomMode;
+    match mode {
+        IntercomMode::Off => "",
+        IntercomMode::Claims => {
+            " Partners share your tree and a `board` tool: a file one partner edits is its claim \
+             and another partner's edit of it is refused. Their proposals and questions reach you \
+             as a digest; publish, drop or answer with `board`."
+        }
+        IntercomMode::Branches => {
+            " Each `tasks` item works in its own git worktree and is merged into your tree one at a \
+             time; conflicts come back as a list and nothing is overwritten. Partners post \
+             proposals and questions to `board`; publish, drop or answer there."
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl Tool for DelegateTool {
     fn spec(&self) -> ToolSpec {
@@ -614,10 +897,11 @@ impl Tool for DelegateTool {
                      each with a self-contained brief; use a single `task` only for work that is sequential. \
                      Keep items whose files carry explicit contracts (doc-comment rules, SPEC.md) yourself, \
                      or put the contract text in the brief; send mechanical items to the partner. \
-                     The parent context only sees the result.",
+                     The parent context only sees the result.{board}",
                     agent = p.agent,
                     model = p.model,
-                    par = self.parallel()
+                    par = self.parallel(),
+                    board = intercom_note(self.intercom)
                 ),
                 None => "Spawn a subagent in an isolated context to run a subtask end-to-end \
                          (its own budget and session; results come back as a summary). \
