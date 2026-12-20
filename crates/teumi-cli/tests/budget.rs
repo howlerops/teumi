@@ -72,3 +72,26 @@ fn verify_tool_description_is_terse() {
         spec.description
     );
 }
+
+/// G1: the fix-cycle batching guidance lives in tool descriptions (the
+/// system prompt has no room), so a trimmed description must not lose it.
+#[test]
+fn fix_cycle_batching_guidance_lives_in_tool_descriptions() {
+    let registry = registry_with_verify();
+    let specs = registry.specs();
+    let desc = |name: &str| {
+        specs
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("{name} registered"))
+            .description
+            .clone()
+    };
+    assert!(
+        desc("bash").contains("read every implicated file in one turn"),
+        "{}",
+        desc("bash")
+    );
+    assert!(desc("edit").contains("run in parallel"), "{}", desc("edit"));
+    assert!(desc("read").contains("run in parallel"), "{}", desc("read"));
+}

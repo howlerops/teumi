@@ -358,10 +358,10 @@ pub struct PairConfig {
     /// While the partner works, replay an Anthropic lead's last request
     /// every 4 minutes so its prompt cache stays warm (default `true`).
     pub keep_warm: Option<bool>,
-    /// Delegation policy: `off` (default; the lead decides alone) or `auto`
-    /// (after a turn whose tool output shows at least `auto_min_units`
-    /// independent units, the lead gets one steer suggesting a parallel
-    /// `tasks` batch for the partner).
+    /// Delegation policy: `auto` (default in pair mode: after a turn whose
+    /// test output shows at least `auto_min_units` separately failing test
+    /// files or modules, the lead gets one steer suggesting a parallel
+    /// `tasks` batch for the partner) or `off` (the lead decides alone).
     pub policy: Option<String>,
     /// Independent units at which `policy = "auto"` steers (default 6).
     pub auto_min_units: Option<usize>,
@@ -419,6 +419,12 @@ pub struct ToolsConfig {
     /// redirect into a missing directory is refused with a one-line reason.
     /// Default `false`.
     pub preflight: Option<bool>,
+    /// Byte cap for the output of a bash command that only prints workspace
+    /// files (`cat a b c`, `sed -n 1,80p f`, `head`, `tail`, `nl`). Such
+    /// output is never trimmed; past this cap it is cut at a file boundary
+    /// and the omitted files and line ranges are named. Default 49152
+    /// (48 KiB); values under 1024 are ignored.
+    pub file_output_cap: Option<usize>,
 }
 
 /// `[review]` section: the end-of-run review. `review_model` (top level) and
@@ -430,10 +436,59 @@ pub struct ReviewConfig {
     /// tools plus a test-only bash), on `review_model` or else the lead
     /// model. Its findings go back to the lead as one message. The
     /// same-context self-check is skipped when it runs. Default `false`.
-    pub independent: Option<bool>,
+    ///
+    /// `"spec"` runs it only when the task text or a changed file's doc
+    /// comment cites a spec or contract; `"auto"` when spec, or delegated, or
+    /// the diff touches more than `min_files` files. `"delegated"` runs that review only when the run delegated and a
+    /// delegate call (pair partner or any sub-agent) changed files: scoped to
+    /// those files and their contract docs, with a smaller budget.
+    pub independent: Option<IndependentReview>,
+    /// Model for the review: a model id, or `"partner"` = the pair partner's
+    /// (cheaper) model in pair mode, else the lead model. Overrides the
+    /// top-level `review_model`.
+    pub model: Option<String>,
+    /// With `independent = "auto"`: a diff touching more files than this opens
+    /// the review (default 4).
+    pub min_files: Option<usize>,
+    /// In a gated mode, a change of at most this many lines is not reviewed
+    /// once a verification command passed after it (default 3).
+    pub skip_max_lines: Option<usize>,
     /// Feedback rounds a review may ask for (default 1). Overrides
     /// `review_max_rounds`.
     pub max_rounds: Option<u32>,
+}
+
+/// `[review] independent`: `true`, `false`, `"delegated"`, `"spec"` or `"auto"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndependentReview {
+    Off,
+    On,
+    Delegated,
+    Spec,
+    Auto,
+}
+
+impl<'de> Deserialize<'de> for IndependentReview {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Flag(bool),
+            Mode(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Flag(true) => Ok(Self::On),
+            Raw::Flag(false) => Ok(Self::Off),
+            Raw::Mode(mode) => match mode.to_ascii_lowercase().as_str() {
+                "delegated" => Ok(Self::Delegated),
+                "spec" => Ok(Self::Spec),
+                "auto" => Ok(Self::Auto),
+                _ => Err(serde::de::Error::custom(format!(
+                    "`independent` must be true, false, \"delegated\", \"spec\" or \"auto\", not \"{mode}\""
+                ))),
+            },
+        }
+    }
 }
 
 /// `[verify]` section (Phase-2a D3).
@@ -1183,8 +1238,34 @@ mod review_config_tests {
     fn review_section_parses_and_defaults_off() {
         let cfg = parse_config("[review]\nindependent = true\nmax_rounds = 2\n").unwrap();
         let review = cfg.review.expect("review");
-        assert_eq!(review.independent, Some(true));
+        assert_eq!(review.independent, Some(IndependentReview::On));
         assert_eq!(review.max_rounds, Some(2));
+        let delegated = parse_config("[review]\nindependent = \"delegated\"\n").unwrap();
+        assert_eq!(
+            delegated.review.unwrap().independent,
+            Some(IndependentReview::Delegated)
+        );
+        let off = parse_config("[review]\nindependent = false\n").unwrap();
+        assert_eq!(
+            off.review.unwrap().independent,
+            Some(IndependentReview::Off)
+        );
+        for (text, mode) in [
+            ("spec", IndependentReview::Spec),
+            ("auto", IndependentReview::Auto),
+        ] {
+            let cfg = parse_config(&format!("[review]\nindependent = \"{text}\"\n")).unwrap();
+            assert_eq!(cfg.review.unwrap().independent, Some(mode));
+        }
+        let knobs =
+            parse_config("[review]\nmodel = \"partner\"\nmin_files = 6\nskip_max_lines = 5\n")
+                .unwrap()
+                .review
+                .unwrap();
+        assert_eq!(knobs.model.as_deref(), Some("partner"));
+        assert_eq!((knobs.min_files, knobs.skip_max_lines), (Some(6), Some(5)));
+        let bad = parse_config("[review]\nindependent = \"sometimes\"\n");
+        assert!(bad.is_none(), "an unknown mode does not parse");
         assert!(parse_config("default_model = 'm'\n")
             .unwrap()
             .review
@@ -1195,6 +1276,12 @@ mod review_config_tests {
 #[cfg(test)]
 mod preflight_config_tests {
     use super::*;
+
+    #[test]
+    fn tools_file_output_cap_parses() {
+        let cfg = parse_config("[tools]\nfile_output_cap = 65536\n").unwrap();
+        assert_eq!(cfg.tools.unwrap().file_output_cap, Some(65536));
+    }
 
     #[test]
     fn tools_preflight_parses_and_defaults_unset() {

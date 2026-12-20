@@ -84,22 +84,58 @@ impl Tool for GlobTool {
     }
 }
 
+/// Matches gathered before the walk stops. Well past [`MAX_ENTRIES`], so the
+/// sorted first 100 are stable for any realistic pattern; a pattern that
+/// matches half the tree does not list all of it.
+const STOP_AFTER: usize = 4000;
+
+/// Walks the tree in parallel and returns the matching paths (relative to
+/// `root`), in no particular order.
 fn collect_matches(root: PathBuf, matcher: Gitignore) -> Vec<String> {
-    let mut out = Vec::new();
-    for entry in walk_builder(&root).build() {
-        let Ok(entry) = entry else { continue };
-        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-        if is_dir || !matcher.matched(entry.path(), is_dir).is_ignore() {
-            continue;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let out: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let found = AtomicUsize::new(0);
+    let mut builder = walk_builder(&root);
+    builder.threads(crate::common::walk_threads());
+    builder.build_parallel().run(|| {
+        // Each worker batches locally and merges when it is done.
+        struct Batch<'a> {
+            local: Vec<String>,
+            out: &'a Mutex<Vec<String>>,
         }
-        let rel = entry.path().strip_prefix(&root).unwrap_or(entry.path());
-        out.push(rel.to_string_lossy().into_owned());
-        // One past the cap is enough to know truncation happened.
-        if out.len() > MAX_ENTRIES {
-            break;
+        impl Drop for Batch<'_> {
+            fn drop(&mut self) {
+                let mut out = self
+                    .out
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                out.append(&mut self.local);
+            }
         }
-    }
-    out
+        let mut batch = Batch {
+            local: Vec::new(),
+            out: &out,
+        };
+        let (root, matcher, found) = (&root, &matcher, &found);
+        Box::new(move |entry| {
+            if found.load(Ordering::Relaxed) >= STOP_AFTER {
+                return ignore::WalkState::Quit;
+            }
+            let Ok(entry) = entry else {
+                return ignore::WalkState::Continue;
+            };
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            if !is_dir && matcher.matched(entry.path(), is_dir).is_ignore() {
+                let rel = entry.path().strip_prefix(root).unwrap_or(entry.path());
+                batch.local.push(rel.to_string_lossy().into_owned());
+                found.fetch_add(1, Ordering::Relaxed);
+            }
+            ignore::WalkState::Continue
+        })
+    });
+    out.into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]

@@ -27,6 +27,7 @@ pub mod evals;
 mod mcp_preset;
 mod mcp_trust;
 mod secret;
+mod toolbench;
 pub mod upgrade;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -265,6 +266,26 @@ enum Command {
     /// report tokens/turns/duration/cost per model (the OpenCode-style
     /// comparison; the default list is Z.ai's free tier).
     Bench {
+        /// `tools`: time the harness's own per-call work (grep, glob, read,
+        /// edit, replace, the bash wrapper, change detection, checkpoint,
+        /// preflight, startup) on a synthetic tree or `--repo`; no model is
+        /// called. Omit for the multi-model suite.
+        #[arg(value_enum)]
+        suite: Option<BenchSuite>,
+        /// `bench tools`: measure this tree instead of a synthetic one.
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
+        /// `bench tools`: files in the synthetic tree (default 50000).
+        #[arg(long)]
+        files: Option<usize>,
+        /// `bench tools`: timed runs per operation (default 15).
+        #[arg(long)]
+        runs: Option<usize>,
+        /// `bench tools`: exit 1 when a row with a target is over FIVE times
+        /// it (a CI guard with generous thresholds); defaults to a 3000-file
+        /// tree.
+        #[arg(long)]
+        check: bool,
         /// Comma-separated model list (default: the curated free tier).
         #[arg(long)]
         models: Option<String>,
@@ -320,6 +341,13 @@ enum Command {
         #[arg(long)]
         last: Option<usize>,
     },
+}
+
+/// What `teumi bench` measures besides the model suite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum BenchSuite {
+    /// The harness's own per-tool-call cost.
+    Tools,
 }
 
 #[derive(Subcommand, Clone)]
@@ -1039,10 +1067,35 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
 
     // `teumi bench` — multi-model measurement (Phase 5f).
     if let Some(Command::Bench {
+        suite: Some(BenchSuite::Tools),
+        repo,
+        files,
+        runs,
+        check,
+        json,
+        ..
+    }) = cli.command.clone()
+    {
+        let code = toolbench::run(toolbench::Options {
+            repo,
+            files: files.unwrap_or(if check {
+                toolbench::CHECK_FILES
+            } else {
+                50_000
+            }),
+            runs: runs.unwrap_or(15),
+            check,
+            json,
+        })
+        .await?;
+        std::process::exit(code);
+    }
+    if let Some(Command::Bench {
         models,
         list,
         delay_ms,
         json,
+        ..
     }) = cli.command.clone()
     {
         return run_bench(
@@ -1360,6 +1413,8 @@ fn build_agent_opt(
     // `[tools] compress_output` (TEUMI_COMPRESS_OUTPUT wins): bash output
     // trimming is process-wide, set once here before any tool runs.
     teumi_tools::compress::configure(compress_setting(cfg));
+    // `[tools] file_output_cap`: the larger cap for output that only prints files.
+    teumi_tools::file_output::configure(cfg.tools.as_ref().and_then(|t| t.file_output_cap));
     // `[cache] ttl`: prompt-cache lifetime, process-wide, body-only.
     if let Some(value) = cfg.cache.as_ref().and_then(|c| c.ttl.as_deref()) {
         match teumi_providers::CacheTtl::parse(value) {
@@ -1465,6 +1520,11 @@ fn build_agent_opt(
         .resume
         .flatten()
         .and_then(|id| read_rewind_marker(&sessions_dir, id));
+    let review_mode = cfg
+        .review
+        .as_ref()
+        .and_then(|r| r.independent)
+        .unwrap_or(config::IndependentReview::Off);
     let mut engine_config = EngineConfig {
         working_dir: working_dir.clone(),
         system: persona
@@ -1580,19 +1640,24 @@ fn build_agent_opt(
         escalate_on_check_failure: cfg.escalate_on_check_failure.clone(),
         // config.toml top-level `review_model = "<model id>"` (+ optional
         // `review_max_rounds`): the end-of-run reviewer pass.
-        reviewer: cfg
-            .review_model
-            .clone()
-            .map(|model| teumi_core::ReviewerConfig {
-                model,
-                max_rounds: cfg.review_max_rounds.unwrap_or(1),
-            }),
+        reviewer: review_model_choice(cfg, None).map(|model| teumi_core::ReviewerConfig {
+            model,
+            max_rounds: cfg.review_max_rounds.unwrap_or(1),
+        }),
         delegation_policy: None,
-        review_independent: cfg
+        review_independent: review_mode == config::IndependentReview::On,
+        review_gate: match review_mode {
+            config::IndependentReview::Delegated => Some(teumi_core::ReviewGate::Delegated),
+            config::IndependentReview::Spec => Some(teumi_core::ReviewGate::Spec),
+            config::IndependentReview::Auto => Some(teumi_core::ReviewGate::Auto),
+            _ => None,
+        },
+        review_min_files: cfg.review.as_ref().and_then(|r| r.min_files).unwrap_or(4),
+        review_skip_max_lines: cfg
             .review
             .as_ref()
-            .and_then(|r| r.independent)
-            .unwrap_or(false),
+            .and_then(|r| r.skip_max_lines)
+            .unwrap_or(3),
         review_max_rounds: cfg.review.as_ref().and_then(|r| r.max_rounds),
         review_diff_source: None,
         on_delta: sinks.on_delta,
@@ -1787,6 +1852,12 @@ fn build_agent_opt(
             .with_max_parallel(pair.max_parallel),
         ));
         engine_config.role_prompt = lead_prompt(pair);
+        if let Some(model) = review_model_choice(cfg, Some(pair)) {
+            engine_config.reviewer = Some(teumi_core::ReviewerConfig {
+                model,
+                max_rounds: cfg.review_max_rounds.unwrap_or(1),
+            });
+        }
         engine_config.delegation_policy =
             pair.policy_min_units
                 .map(|min_units| teumi_core::DelegationPolicy {
@@ -2581,12 +2652,28 @@ fn compress_setting(cfg: &config::Config) -> Option<bool> {
     cfg.tools.as_ref().and_then(|t| t.compress_output)
 }
 
-/// `[pair] policy`: `Some(units)` for `auto`, `None` for `off` or unset. An
-/// unknown value is reported and treated as off.
+/// The reviewer model from `[review] model` (else the top-level
+/// `review_model`). `"partner"` is the pair partner's model as an explicit
+/// `provider::model` in pair mode, and nothing (the lead model reviews)
+/// outside it.
+fn review_model_choice(cfg: &config::Config, pair: Option<&PairPlan>) -> Option<String> {
+    let model = cfg
+        .review
+        .as_ref()
+        .and_then(|r| r.model.clone())
+        .or_else(|| cfg.review_model.clone())?;
+    if model.trim().eq_ignore_ascii_case("partner") {
+        return pair.map(|p| format!("{}::{}", p.partner.1, p.partner.0));
+    }
+    Some(model)
+}
+
+/// `[pair] policy`: `Some(units)` for `auto` (the default in pair mode) or
+/// unset, `None` for `off`. An unknown value is reported and treated as off.
 fn delegation_policy_units(pcfg: &config::PairConfig) -> Option<usize> {
     match pcfg.policy.as_deref().map(str::trim) {
-        None | Some("") | Some("off") => None,
-        Some("auto") => Some(pcfg.auto_min_units.unwrap_or(6).max(1)),
+        Some("off") => None,
+        None | Some("") | Some("auto") => Some(pcfg.auto_min_units.unwrap_or(6).max(1)),
         Some(other) => {
             eprintln!("note: [pair] policy `{other}` is not `off` or `auto`; using `off`");
             None
@@ -2599,13 +2686,15 @@ const PARTNER_INSTRUCTIONS: &str =
     "You are the partner in a pair: a lead model hands you one piece of a larger task, and other \
 partners may be working on other pieces at the same time, so touch only your own files. Work \
 through it with your tools until it is done or you are truly stuck, and run the tests or commands \
-that prove it. Put independent tool calls (several reads, searches or edits of different files) \
+that prove it. Before editing a file, read its top doc comment and any spec it names: tests you cannot see \
+check those rules (order, ties, limits). Put independent tool calls (several reads, searches or edits of different files) \
 in one turn instead of one per turn. Then reply with a short report, under 150 words, in this \
 shape:\n\
 Result: done, partly done, or blocked, in one line.\n\
 Changes: one line per file, what changed.\n\
 Evidence: the command you ran and its pass or fail line.\n\
 Open issues: only what is left or unsure.\n\
+contract checks: rules you verified beyond the visible tests, or `none found`.\n\
 Never paste code, diffs or file contents into the report, and do not repeat the task.";
 
 /// The built-in `partner` agent for a pair (a user agent of that name wins).
@@ -3061,7 +3150,38 @@ async fn run_traces(sessions_dir: &std::path::Path, session: &str) -> anyhow::Re
         }
     }
     println!("{} turn(s) · total cost ${:.4}", rows.len(), total_cost);
+    print_tool_overhead(&events);
     Ok(())
+}
+
+/// Per-tool harness overhead from the terminal trace record (G7): calls,
+/// and the median and worst overhead (the call's time minus what it spent
+/// waiting on a child process or IO).
+fn print_tool_overhead(events: &[teumi_core::SessionEvent]) {
+    let mut by_tool: std::collections::BTreeMap<&str, Vec<u64>> = std::collections::BTreeMap::new();
+    for event in events {
+        if let teumi_core::SessionEvent::TurnTrace { tool_timings, .. } = event {
+            for t in tool_timings {
+                by_tool.entry(&t.tool).or_default().push(t.overhead_us);
+            }
+        }
+    }
+    if by_tool.is_empty() {
+        return;
+    }
+    println!("tool harness overhead (call time minus child/IO wait):");
+    for (tool, mut us) in by_tool {
+        us.sort_unstable();
+        let p50 = us[us.len() / 2];
+        let max = us[us.len() - 1];
+        println!(
+            "  {:<14} {:>4} call(s)  p50 {:>8.2}ms  max {:>8.2}ms",
+            tool,
+            us.len(),
+            p50 as f64 / 1000.0,
+            max as f64 / 1000.0
+        );
+    }
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -4667,9 +4787,13 @@ mod tests {
     }
 
     #[test]
-    fn pair_policy_is_off_by_default_and_auto_is_opt_in() {
-        let off = pair_for(&[], &config::Config::default(), &["anthropic"]).unwrap();
-        assert_eq!(off.policy_min_units, None);
+    fn pair_policy_is_auto_by_default_and_off_is_opt_out() {
+        let default = pair_for(&[], &config::Config::default(), &["anthropic"]).unwrap();
+        assert_eq!(default.policy_min_units, Some(6));
+        assert!(
+            pair_for(&[], &config::Config::default(), &["mock"]).is_none(),
+            "no pair mode, no policy"
+        );
         let with = |policy: Option<&str>, units: Option<usize>| config::Config {
             pair: Some(config::PairConfig {
                 policy: policy.map(String::from),
@@ -4684,6 +4808,40 @@ mod tests {
         assert_eq!(units(&with(Some("auto"), Some(3))), Some(3));
         assert_eq!(units(&with(Some("off"), Some(3))), None);
         assert_eq!(units(&with(Some("bogus"), None)), None);
+        assert_eq!(units(&with(None, Some(4))), Some(4));
+    }
+
+    #[test]
+    fn review_model_partner_means_the_partner_in_pair_mode_else_the_lead() {
+        let with = |model: Option<&str>, top: Option<&str>| config::Config {
+            review: Some(config::ReviewConfig {
+                model: model.map(String::from),
+                ..Default::default()
+            }),
+            review_model: top.map(String::from),
+            ..Default::default()
+        };
+        let plan = pair_for(&[], &config::Config::default(), &["anthropic"]).unwrap();
+        let partner = format!("{}::{}", plan.partner.1, plan.partner.0);
+        assert_eq!(
+            review_model_choice(&with(Some("partner"), None), Some(&plan)),
+            Some(partner)
+        );
+        // Outside pair mode the lead model reviews: no explicit model.
+        assert_eq!(
+            review_model_choice(&with(Some("partner"), Some("x")), None),
+            None
+        );
+        // A named model, and the older top-level key.
+        assert_eq!(
+            review_model_choice(&with(Some("claude-opus-4-8"), Some("x")), Some(&plan)),
+            Some("claude-opus-4-8".to_string())
+        );
+        assert_eq!(
+            review_model_choice(&with(None, Some("x")), None),
+            Some("x".to_string())
+        );
+        assert_eq!(review_model_choice(&with(None, None), Some(&plan)), None);
     }
 
     #[test]
@@ -4731,11 +4889,14 @@ mod tests {
             "Changes:",
             "Evidence:",
             "Open issues:",
+            "contract checks:",
+            "top doc comment",
+            "none found",
         ] {
             assert!(text.contains(phrase), "{phrase}");
         }
-        // About 4 characters per token: under 200 tokens.
-        assert!(text.len() < 800, "{} chars", text.len());
+        // About 4 characters per token: under 250 tokens.
+        assert!(text.len() < 1_000, "{} chars", text.len());
     }
 
     #[test]

@@ -65,12 +65,24 @@ pub struct Snapshot {
     /// The git work tree's root and the paths dirty before the command,
     /// with what each held.
     git: Option<(PathBuf, HashMap<String, Kept>)>,
+    /// A tree too big for two `git status` runs: only the time the command
+    /// started, and the root; see [`Snapshot::changes_since`].
+    since: Option<(PathBuf, std::time::SystemTime)>,
 }
+
+/// A git index larger than this (about 20,000 files) marks a tree where two
+/// `git status` runs cost 200 ms or more.
+const BIG_INDEX_BYTES: u64 = 1_600_000;
 
 impl Snapshot {
     /// Keep what [`Self::changes`] compares against. Cheap for a command
     /// that only reads: no git call, and only the files it names.
     pub fn take(command: &str, working_dir: &Path) -> Self {
+        Self::take_with(command, working_dir, BIG_INDEX_BYTES)
+    }
+
+    /// [`Self::take`] with the index size above which a tree counts as big.
+    fn take_with(command: &str, working_dir: &Path, big_index_bytes: u64) -> Self {
         // Resolved, so a named path and git's (always resolved) root agree
         // on one spelling per file (macOS `/var` vs `/private/var`).
         let resolved = working_dir.canonicalize();
@@ -95,10 +107,21 @@ impl Snapshot {
             let before = read_small(&path);
             named.push((path, before));
         }
-        let git = if read_only(command) {
+        let root = if read_only(command) {
             None
         } else {
-            git_root(working_dir).and_then(|root| {
+            git_root(working_dir)
+        };
+        // A big tree is not scanned before the command: the files it
+        // touched are found afterwards by modification time.
+        let since = root
+            .as_ref()
+            .filter(|root| index_bytes(root) > big_index_bytes)
+            .map(|root| (root.clone(), std::time::SystemTime::now()));
+        let git = if since.is_some() {
+            None
+        } else {
+            root.and_then(|root| {
                 let dirty = git_dirty(&root)?;
                 let mut budget = MAX_SNAPSHOT_BYTES;
                 let kept = dirty
@@ -115,6 +138,7 @@ impl Snapshot {
             working_dir: working_dir.to_path_buf(),
             named,
             git,
+            since,
         }
     }
 
@@ -165,6 +189,11 @@ impl Snapshot {
                 }
             }
         }
+        if let Some((root, started)) = &self.since {
+            for change in changes_since(root, *started, &self.working_dir, &done) {
+                files.push(change);
+            }
+        }
         if files.is_empty() {
             return None;
         }
@@ -185,6 +214,130 @@ impl Snapshot {
         }
         Some(out.join("\n"))
     }
+}
+
+/// The size of `root`'s git index, 0 when it cannot be found.
+fn index_bytes(root: &Path) -> u64 {
+    let dot_git = root.join(".git");
+    let dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        // A linked work tree or a submodule: `.git` holds `gitdir: <path>`.
+        let Ok(text) = std::fs::read_to_string(&dot_git) else {
+            return 0;
+        };
+        let Some(target) = text.trim().strip_prefix("gitdir:") else {
+            return 0;
+        };
+        root.join(target.trim())
+    };
+    std::fs::metadata(dir.join("index")).map_or(0, |m| m.len())
+}
+
+/// Files a command touched in a big work tree, found by modification time:
+/// one parallel walk (honouring `.gitignore`) lists the files modified at or
+/// after `started`; each is compared with `HEAD`. A tracked file deleted in
+/// a directory whose entries changed is found with one pathspec-limited
+/// `git ls-files --deleted`. A file that was already dirty before the
+/// command shows its whole difference from `HEAD`.
+fn changes_since(
+    root: &Path,
+    started: std::time::SystemTime,
+    working_dir: &Path,
+    done: &HashSet<PathBuf>,
+) -> Vec<FileChange> {
+    use std::sync::Mutex;
+    // A little before the start, so a clock tick cannot hide a write.
+    let since = started
+        .checked_sub(Duration::from_millis(20))
+        .unwrap_or(started);
+    let touched: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let dirs: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .git_ignore(true)
+        .require_git(false)
+        .threads(
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 8))
+                .unwrap_or(4),
+        )
+        .filter_entry(|entry| entry.file_name() != ".git");
+    builder.build_parallel().run(|| {
+        Box::new(|entry| {
+            let Ok(entry) = entry else {
+                return ignore::WalkState::Continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                return ignore::WalkState::Continue;
+            };
+            if meta.modified().is_ok_and(|m| m >= since) {
+                let rel = entry
+                    .path()
+                    .strip_prefix(root)
+                    .unwrap_or(entry.path())
+                    .to_string_lossy()
+                    .into_owned();
+                if meta.is_dir() {
+                    dirs.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(rel);
+                } else if meta.is_file() {
+                    touched
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(rel);
+                }
+            }
+            ignore::WalkState::Continue
+        })
+    });
+    let mut touched = touched.into_inner().unwrap_or_default();
+    let dirs = dirs.into_inner().unwrap_or_default();
+    // Tracked files that vanished from a directory that changed.
+    if !dirs.is_empty() && dirs.len() <= 20 {
+        // `:(glob)dir/*`: the entries directly in `dir`, so git stats only
+        // those and not the whole index.
+        let specs: Vec<String> = dirs
+            .iter()
+            .map(|d| {
+                if d.is_empty() {
+                    ":(glob)*".to_string()
+                } else {
+                    format!(":(glob){d}/*")
+                }
+            })
+            .collect();
+        let mut args = vec!["ls-files", "--deleted", "-z", "--"];
+        args.extend(specs.iter().map(String::as_str));
+        if let Some(out) = git(root, &args) {
+            touched.extend(
+                out.split(|b| *b == 0)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| String::from_utf8_lossy(p).into_owned()),
+            );
+        }
+    }
+    touched.sort();
+    touched.dedup();
+    let mut changes = Vec::new();
+    for rel in touched.into_iter().take(MAX_NAMED * 2) {
+        let path = root.join(&rel);
+        if done.contains(&path) || !inside(working_dir, &path) {
+            continue;
+        }
+        let before = git_head_content(root, &rel);
+        let after = read_small(&path);
+        if before != after {
+            changes.push(FileChange {
+                path,
+                before,
+                after,
+            });
+        }
+    }
+    changes
 }
 
 struct FileChange {
@@ -376,7 +529,8 @@ fn command_words(command: &str) -> Vec<String> {
         .collect()
 }
 
-/// A command whose every step only reads: no git call is needed.
+/// A command whose every step only reads, or only runs a build or test tool
+/// that writes to ignored output directories: no git call is needed.
 fn read_only(command: &str) -> bool {
     const READERS: &[&str] = &[
         "ls", "cat", "head", "tail", "grep", "rg", "wc", "pwd", "which", "file", "stat", "du",
@@ -417,12 +571,61 @@ fn read_only(command: &str) -> bool {
             if first == "git" {
                 let sub = words.find(|w| !w.starts_with('-')).unwrap_or("");
                 GIT_READERS.contains(&sub)
+            } else if first == "cd" {
+                true
+            } else if let Some(runner) = no_source_writes(first, words) {
+                runner
             } else if first == "find" {
                 !step.contains("-delete") && !step.contains("-exec")
             } else {
                 READERS.contains(&first)
             }
         })
+}
+
+/// Build, test and lint runners write to ignored output directories
+/// (`target/`, `__pycache__/`, `node_modules/.cache`), not to source files:
+/// a change report for them costs two `git status` runs and shows nothing.
+/// `Some(true)` for such a step, `Some(false)` for a runner flag that does
+/// write (`jest -u`, `cargo fmt`), `None` for an unrelated program.
+fn no_source_writes<'a>(first: &str, mut words: impl Iterator<Item = &'a str>) -> Option<bool> {
+    let rest: Vec<&str> = words.by_ref().collect();
+    let sub = rest
+        .iter()
+        .find(|w| !w.starts_with('-') && !w.starts_with('+'));
+    let updates = rest.iter().any(|w| {
+        matches!(
+            *w,
+            "-u" | "--update" | "--updateSnapshot" | "--fix" | "--write"
+        )
+    });
+    match first {
+        "cargo" => Some(
+            !updates
+                && matches!(
+                    sub.copied(),
+                    Some(
+                        "build"
+                            | "check"
+                            | "test"
+                            | "clippy"
+                            | "doc"
+                            | "bench"
+                            | "tree"
+                            | "metadata"
+                            | "version"
+                    )
+                ),
+        ),
+        "go" => Some(matches!(
+            sub.copied(),
+            Some("build" | "test" | "vet" | "list" | "version")
+        )),
+        "pytest" | "py.test" | "jest" | "vitest" => Some(!updates),
+        "npm" | "pnpm" | "yarn" => Some(!updates && matches!(sub.copied(), Some("test" | "t"))),
+        "tsc" => Some(rest.contains(&"--noEmit")),
+        _ => None,
+    }
 }
 
 fn inside(root: &Path, path: &Path) -> bool {
@@ -491,6 +694,49 @@ fn read_small(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// Runs `git -C dir args`, returning stdout when it exits 0 in time.
+///
+/// The caller blocks on the pipe (no polling sleep, which cost up to 5 ms
+/// per call); a watchdog thread kills `git` if it outlives [`GIT_TIMEOUT`].
+#[cfg(unix)]
+fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::sync::mpsc;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let pid = child.id() as i32;
+    let (done, waiting) = mpsc::channel::<()>();
+    let reaped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watchdog = {
+        let reaped = std::sync::Arc::clone(&reaped);
+        std::thread::spawn(move || {
+            if waiting.recv_timeout(GIT_TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout)
+                && !reaped.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                // SAFETY: signalling a pid we spawned that the parent has
+                // not reaped yet (`reaped` is set the moment it is), so the
+                // pid cannot belong to anything else.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        })
+    };
+    let mut out = Vec::new();
+    let read = child.stdout.take()?.read_to_end(&mut out);
+    let status = child.wait();
+    reaped.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = done.send(());
+    let _ = watchdog.join();
+    (read.is_ok() && status.ok()?.success()).then_some(out)
+}
+
+#[cfg(not(unix))]
 fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut child = Command::new("git")
         .arg("-C")
@@ -527,10 +773,13 @@ fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     }
 }
 
+/// The work tree's root: the nearest ancestor of `dir` holding `.git` (a
+/// directory, or the file a linked work tree and a submodule have). Found by
+/// walking up in process, which saves a `git rev-parse` spawn.
 fn git_root(dir: &Path) -> Option<PathBuf> {
-    let out = git(dir, &["rev-parse", "--show-toplevel"])?;
-    let root = String::from_utf8(out).ok()?;
-    Some(PathBuf::from(root.trim_end_matches(['\n', '\r'])))
+    dir.ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .map(Path::to_path_buf)
 }
 
 /// Paths (relative to the root) that `git status` lists: modified, added,
@@ -538,7 +787,13 @@ fn git_root(dir: &Path) -> Option<PathBuf> {
 fn git_dirty(root: &Path) -> Option<HashSet<String>> {
     let out = git(
         root,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ],
     )?;
     let mut paths = HashSet::new();
     let mut entries = out.split(|b| *b == 0).filter(|e| !e.is_empty());
@@ -731,10 +986,95 @@ mod tests {
     }
 
     #[test]
+    fn a_big_tree_finds_touched_files_by_modification_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git_tree(
+            &root,
+            "printf 'a\\nb\\n' > f.txt && printf 'keep\\n' > k.txt && printf 'gone\\n' > d.txt \
+             && mkdir sub && printf 's\\n' > sub/s.txt",
+        );
+        std::fs::write(
+            root.join("w.sh"),
+            "printf 'a\\nB\\n' > f.txt\necho hi > new.txt\nrm d.txt\n",
+        )
+        .unwrap();
+        // Threshold 0: any index counts as big, so the mtime path runs.
+        let snap = Snapshot::take_with("sh w.sh", &root, 0);
+        assert!(snap.since.is_some() && snap.git.is_none());
+        std::thread::sleep(Duration::from_millis(30));
+        run(&root, "sh w.sh");
+        let section = snap.changes().expect("changes");
+        assert!(section.contains("f.txt:2 (+1 -1)\n- b\n+ B"), "{section}");
+        assert!(
+            section.contains("new.txt:1 (+1 -0 new file)\n+ hi"),
+            "{section}"
+        );
+        assert!(section.contains("d.txt (deleted)"), "{section}");
+        assert!(
+            !section.contains("k.txt") && !section.contains("sub/s.txt"),
+            "{section}"
+        );
+    }
+
+    #[test]
+    fn a_big_tree_with_nothing_touched_reports_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git_tree(&root, "printf 'a\\n' > f.txt");
+        let snap = Snapshot::take_with("sh -c true", &root, 0);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(snap.changes(), None);
+    }
+
+    #[test]
+    fn the_index_size_decides_what_a_big_tree_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git_tree(&root, "printf 'a\\n' > f.txt");
+        let bytes = index_bytes(&root);
+        assert!(bytes > 0 && bytes < BIG_INDEX_BYTES, "{bytes}");
+        assert_eq!(index_bytes(dir.path().join("nope").as_path()), 0);
+        assert!(Snapshot::take("sh -c true", &root).since.is_none());
+    }
+
+    #[test]
+    fn build_and_test_runners_skip_git_unless_they_rewrite_files() {
+        for command in [
+            "cargo test",
+            "cargo test --workspace -- --nocapture",
+            "cd app && cargo clippy --all-targets",
+            "cargo +nightly build --release",
+            "go test ./...",
+            "pytest -q",
+            "npm test",
+            "jest --ci",
+            "tsc --noEmit",
+            "cargo check && go vet ./...",
+        ] {
+            assert!(read_only(command), "{command} writes only ignored output");
+        }
+        for command in [
+            "cargo fmt",
+            "cargo fix",
+            "jest -u",
+            "vitest --update",
+            "tsc",
+            "npm install",
+            "go generate ./...",
+            "cargo test && ./deploy.sh",
+        ] {
+            assert!(!read_only(command), "{command} may write sources");
+        }
+    }
+
+    #[test]
     fn read_only_commands_skip_git() {
         assert!(read_only("ls -la && git status && cat a | grep x"));
         assert!(read_only("cat a 2>&1 >/dev/null; echo hi"));
-        assert!(!read_only("cargo test"));
+        assert!(!read_only("cargo fmt"));
+        assert!(!read_only("cargo test --fix"));
+        assert!(!read_only("./run-tests.sh"));
         assert!(!read_only("echo hi > a.txt"));
         assert!(!read_only("sed -i s/a/b/ f"));
         assert!(!read_only("git checkout main"));
