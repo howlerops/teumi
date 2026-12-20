@@ -497,12 +497,24 @@ const INDEPENDENT_REVIEW_MAX_TOKENS: u64 = 150_000;
 const INDEPENDENT_REVIEW_MIN_TOKENS: u64 = 8_000;
 /// Model turns an independent review may take.
 const INDEPENDENT_REVIEW_MAX_TURNS: u32 = 12;
+/// What a run's independent review looks at.
+enum ReviewScope {
+    /// The whole diff.
+    Full,
+    /// Only these files (what delegated work changed).
+    Files(Vec<String>),
+}
+
+/// The same limits for the scoped review of delegated work
+/// (`independent = "delegated"`): a few files, so a smaller run.
+const DELEGATED_REVIEW_MAX_TOKENS: u64 = 60_000;
+const DELEGATED_REVIEW_MAX_TURNS: u32 = 8;
 /// Changed files whose top doc comment goes to the reviewer.
 const INDEPENDENT_REVIEW_DOC_FILES: usize = 12;
 
 /// Read up to `max` bytes of a regular file under `dir`. Never follows a
 /// symlink and refuses any path that leaves `dir`.
-fn read_confined_text(dir: &std::path::Path, rel: &str, max: usize) -> Option<String> {
+pub(crate) fn read_confined_text(dir: &std::path::Path, rel: &str, max: usize) -> Option<String> {
     use std::io::Read as _;
     if rel.is_empty() || rel.starts_with('/') || rel.split('/').any(|p| p == "..") {
         return None;
@@ -765,6 +777,9 @@ struct RunLoopState {
     /// land in the same working tree, so the end-of-run independent review
     /// sees them in the diff and counts them as changed files.
     delegated_work: bool,
+    /// Files a `delegate` call changed this run (`independent = "delegated"`),
+    /// found by comparing the diff before and after each call.
+    delegated_files: Vec<String>,
     /// The one delegation steer (`[pair] policy = "auto"`) has been sent.
     delegation_steered: bool,
     /// Whether a passing test/check/build bash command ran after the last
@@ -886,6 +901,7 @@ impl RunLoopState {
             last_dispatch_ended_with_passing_verify: false,
             ran_file_mutation: false,
             delegated_work: false,
+            delegated_files: Vec::new(),
             delegation_steered: false,
             run_facts: review::RunFacts::default(),
             passing_check_since_mutation: false,
@@ -1219,7 +1235,7 @@ impl Engine {
                 // configured); failures feed the output back verbatim and
                 // continue — StaminaBench's retry-with-test-feedback loop,
                 // bounded to MAX_VERIFY_ROUNDS per run.
-                if !self.run_finish_gate(session_id, &mut state).await? {
+                if !self.run_finish_gate(session_id, task, &mut state).await? {
                     // Steer guard: a message typed during this run that is
                     // still waiting keeps the run going (the next iteration
                     // drains it and the model answers). Checked before the
@@ -1821,6 +1837,15 @@ impl Engine {
                 ok
             })
             .collect();
+        // `independent = "delegated"`: the diff before a delegate call, to
+        // tell afterwards which files that call changed.
+        let diff_before = if self.config.review_gate_active().is_some()
+            && tool_calls.iter().any(|c| c.name == "delegate")
+        {
+            Some(self.raw_review_diff().await)
+        } else {
+            None
+        };
         // Waves (see `parallel`): neighbours that cannot affect each other
         // run concurrently, everything else runs in order. Results stay in
         // call order either way.
@@ -1870,12 +1895,14 @@ impl Engine {
         // flag follows the call order: a mutation clears it, a passing
         // check sets it, a failing check clears it; a failing ad-hoc
         // command changes nothing.
+        let mut delegate_ran = false;
         for (call, (outcome, ran)) in tool_calls.iter().zip(&dispatched) {
             if !*ran {
                 continue;
             }
             if call.name == "delegate" && !outcome.is_error {
                 state.delegated_work = true;
+                delegate_ran = true;
             }
             if call_mutates_files(call, outcome) {
                 state.passing_check_since_mutation = false;
@@ -1898,6 +1925,14 @@ impl Engine {
                     state.run_facts.verify_passed = Some(!outcome.is_error);
                 }
                 _ => {}
+            }
+        }
+        if let (true, Some(before)) = (delegate_ran, diff_before.as_deref()) {
+            let after = self.raw_review_diff().await;
+            for path in review::newly_changed_paths(before, &after) {
+                if !state.delegated_files.contains(&path) {
+                    state.delegated_files.push(path);
+                }
             }
         }
         let outcomes: Vec<ToolOutcome> =
@@ -2009,8 +2044,15 @@ impl Engine {
             })
             .collect();
         let signals = crate::delegation::extract_signals(&observations);
+        // Spec-aware routing: which of the candidate files carry contracts.
+        let contracts = if signals.units() > 0 && signals.units() >= policy.min_units {
+            let tokens = crate::delegation::path_tokens(&signals.failing_units.join("\n"));
+            crate::delegation::scan_contract_files(&self.config.working_dir, &tokens)
+        } else {
+            Vec::new()
+        };
         let Some(text) =
-            crate::delegation::steer_message(&signals, policy.min_units, &policy.agent)
+            crate::delegation::steer_message(&signals, policy.min_units, &policy.agent, &contracts)
         else {
             return Ok(());
         };
@@ -3095,6 +3137,7 @@ impl Engine {
     async fn run_finish_gate(
         &self,
         session_id: SessionId,
+        task: &str,
         state: &mut RunLoopState,
     ) -> Result<bool> {
         // Plan phase (H2a) is read-only and ends with a recorded plan, not a
@@ -3119,7 +3162,7 @@ impl Engine {
             }
             // An independent review replaces the same-context self-check
             // (one fresh reviewer beats the author re-reading its own work).
-            if self.config.review_independent {
+            if self.independent_review_scope(task, state).await.is_some() {
                 return Ok(false);
             }
             // A passing test/check/build command ran after the last
@@ -3243,6 +3286,13 @@ impl Engine {
         state: &mut RunLoopState,
     ) -> Result<bool> {
         let claims = self.run_claim_findings(state);
+        // A gated independent review (`delegated`, `spec`, `auto`) that the
+        // gate did not open leaves no review at all, whatever model is set.
+        let scope = self.independent_review_scope(task, state).await;
+        if scope.is_none() && self.config.review_gate_active().is_some() {
+            self.record_claims_only(session_id, claims).await?;
+            return Ok(false);
+        }
         // An explicit reviewer wins over the `critic` role (H7c).
         let reviewer = self
             .config
@@ -3252,9 +3302,7 @@ impl Engine {
             .or_else(|| {
                 // `[review] independent` with no reviewer model: the lead
                 // model reviews (empty model = the parent's routing).
-                self.config
-                    .review_independent
-                    .then(crate::ReviewerConfig::default)
+                scope.is_some().then(crate::ReviewerConfig::default)
             })
             .map(|mut r| {
                 if let Some(rounds) = self.config.review_max_rounds {
@@ -3267,7 +3315,7 @@ impl Engine {
             return Ok(false);
         };
         let Some(reviewed) = self
-            .run_reviewer(session_id, task, state, &reviewer)
+            .run_reviewer(session_id, task, state, &reviewer, scope)
             .await?
         else {
             self.record_claims_only(session_id, claims).await?;
@@ -3384,10 +3432,12 @@ impl Engine {
         task: &str,
         state: &mut RunLoopState,
         reviewer: &crate::ReviewerConfig,
+        scope: Option<ReviewScope>,
     ) -> Result<Option<ReviewedDiff>> {
         // Build phase only, and only after a file-mutating tool actually ran.
-        let changed_files =
-            state.ran_file_mutation || (self.config.review_independent && state.delegated_work);
+        let changed_files = state.ran_file_mutation
+            || (self.config.review_independent && state.delegated_work)
+            || (scope.is_some() && !state.delegated_files.is_empty());
         if self.config.phase != Phase::Build || !changed_files {
             return Ok(None);
         }
@@ -3415,9 +3465,14 @@ impl Engine {
             return Ok(Some(ReviewedDiff::skipped(model)));
         };
 
-        if self.config.review_independent {
+        if let Some(scope) = scope {
+            // A delegated-only gate reviews just what delegated work changed.
+            let files = match scope {
+                ReviewScope::Full => None,
+                ReviewScope::Files(files) => Some(files),
+            };
             return self
-                .run_independent_reviewer(session_id, task, state, reviewer, &diff)
+                .run_independent_reviewer(session_id, task, state, reviewer, &diff, files)
                 .await;
         }
 
@@ -3530,13 +3585,27 @@ impl Engine {
         state: &mut RunLoopState,
         reviewer: &crate::ReviewerConfig,
         diff: &str,
+        scope: Option<Vec<String>>,
     ) -> Result<Option<ReviewedDiff>> {
+        // The scoped review sees only the delegated files' diff.
+        let scoped_diff = scope
+            .as_ref()
+            .map(|files| review::restrict_diff(diff, files));
+        if scoped_diff.as_deref().is_some_and(|d| d.trim().is_empty()) {
+            return Ok(None);
+        }
+        let diff = scoped_diff.as_deref().unwrap_or(diff);
+        let (max_tokens, max_turns) = if scope.is_some() {
+            (DELEGATED_REVIEW_MAX_TOKENS, DELEGATED_REVIEW_MAX_TURNS)
+        } else {
+            (INDEPENDENT_REVIEW_MAX_TOKENS, INDEPENDENT_REVIEW_MAX_TURNS)
+        };
         // Tokens left in the run's budget; a review must fit in what remains.
         let remaining = self
             .config
             .max_total_tokens
             .saturating_sub(state.total.total());
-        let budget = remaining.min(INDEPENDENT_REVIEW_MAX_TOKENS);
+        let budget = remaining.min(max_tokens);
         let label_model = if reviewer.model.is_empty() {
             self.selector
                 .select(&SelectRequest {
@@ -3561,7 +3630,7 @@ impl Engine {
         // set, its provider and wire model.
         let mut persona = crate::PersonaSpec {
             system: Some(review::INDEPENDENT_REVIEWER_SYSTEM.to_string()),
-            max_turns: Some(INDEPENDENT_REVIEW_MAX_TURNS),
+            max_turns: Some(max_turns),
             ..crate::PersonaSpec::default()
         };
         if !reviewer.model.is_empty() {
@@ -3580,8 +3649,11 @@ impl Engine {
         }
 
         let specs = self.collect_spec_docs(task, diff);
-        let prompt =
-            review::build_independent_prompt(task, diff, &review::render_spec_context(&specs));
+        let specs_text = review::render_spec_context(&specs);
+        let prompt = match &scope {
+            Some(files) => review::build_delegated_prompt(task, diff, &specs_text, files),
+            None => review::build_independent_prompt(task, diff, &specs_text),
+        };
         tracing::info!(model = %label_model, "review turn: independent reviewer (fresh context)");
         // Boxed: the review child runs a whole engine loop (a recursive future).
         let child = Box::pin(crate::subagent::review_child(
@@ -3642,15 +3714,27 @@ impl Engine {
                 docs.push(review::SpecDoc { path, text });
             }
         }
+        let mut heads = String::new();
         for path in changed.iter().take(INDEPENDENT_REVIEW_DOC_FILES) {
             if let Some(text) = read_confined_text(dir, path, 8 * review::SPEC_DOC_MAX_BYTES) {
                 let head = review::top_doc_comment(&text, 1_500);
                 if !head.is_empty() {
+                    heads.push_str(&head);
+                    heads.push('\n');
                     docs.push(review::SpecDoc {
                         path: format!("{path} (top doc comment)"),
                         text: head,
                     });
                 }
+            }
+        }
+        // A doc comment that points at a spec file ("see SPEC.md") brings it in.
+        for path in review::referenced_spec_paths("", &heads) {
+            if changed.contains(&path) || docs.iter().any(|d| d.path == path) {
+                continue;
+            }
+            if let Some(text) = read_confined_text(dir, &path, review::SPEC_DOC_MAX_BYTES) {
+                docs.push(review::SpecDoc { path, text });
             }
         }
         docs
@@ -3679,11 +3763,68 @@ impl Engine {
     /// The diff the reviewer sees: the injected source when configured,
     /// else `git diff --no-color` in the working dir. Empty means no review.
     async fn collect_review_diff(&self) -> Option<String> {
-        let diff = match &self.config.review_diff_source {
+        let diff = self.raw_review_diff().await;
+        (!diff.trim().is_empty()).then_some(diff)
+    }
+
+    /// The working-tree diff as the reviewer would see it; empty when there
+    /// is none or git is unavailable.
+    async fn raw_review_diff(&self) -> String {
+        match &self.config.review_diff_source {
             Some(source) => (source.as_ref())().map(truncate_review_diff),
             None => git_diff_text(&self.config.working_dir).await,
-        }?;
-        (!diff.trim().is_empty()).then_some(diff)
+        }
+        .unwrap_or_default()
+    }
+
+    /// Whether, and over what, this run gets the independent review. Always
+    /// under `independent = true` (full diff). A gated mode opens when its
+    /// trigger holds: `delegated` (a delegate call changed files; scoped to
+    /// them), `spec` (the task or a changed file's doc comment cites a spec
+    /// or contract), `auto` (spec, delegated, or more than
+    /// `review_min_files` changed files). A change of at most
+    /// `review_skip_max_lines` lines that a verification command passed
+    /// after is never reviewed in a gated mode.
+    async fn independent_review_scope(
+        &self,
+        task: &str,
+        state: &RunLoopState,
+    ) -> Option<ReviewScope> {
+        if self.config.review_independent {
+            return Some(ReviewScope::Full);
+        }
+        let gate = self.config.review_gate_active()?;
+        let delegated = !state.delegated_files.is_empty();
+        if gate == crate::ReviewGate::Delegated && !delegated {
+            return None;
+        }
+        let diff = self.raw_review_diff().await;
+        if diff.trim().is_empty() {
+            return None;
+        }
+        if state.passing_check_since_mutation
+            && review::changed_line_count(&diff) <= self.config.review_skip_max_lines
+        {
+            tracing::info!("independent review skipped: tiny change, verification passed");
+            return None;
+        }
+        let paths = review::changed_paths(&diff);
+        let spec = gate != crate::ReviewGate::Delegated
+            && (review::task_cites_spec(task)
+                || !crate::delegation::scan_contract_files(&self.config.working_dir, &paths)
+                    .is_empty());
+        let wide = gate == crate::ReviewGate::Auto && paths.len() > self.config.review_min_files;
+        match gate {
+            crate::ReviewGate::Spec => spec.then_some(ReviewScope::Full),
+            crate::ReviewGate::Delegated => Some(ReviewScope::Files(state.delegated_files.clone())),
+            crate::ReviewGate::Auto => {
+                if spec || wide {
+                    Some(ReviewScope::Full)
+                } else {
+                    delegated.then(|| ReviewScope::Files(state.delegated_files.clone()))
+                }
+            }
+        }
     }
 
     /// ONE best-effort escalation turn after the finish gate exhausted its
@@ -8165,6 +8306,294 @@ mod review_pass_tests {
         assert_eq!(reviews(&i.h, summary.session_id).await.len(), 1);
     }
 
+    // ---- `[review] independent = "delegated"` ---------------------------
+
+    const DIFF_A: &str = "diff --git a/src/a.rs b/src/a.rs\n+let lead_line = 1;\n";
+    const DIFF_B: &str = "diff --git a/src/b.rs b/src/b.rs\n+let partner_line = 2;\n";
+
+    fn delegate_call() -> TurnResponse {
+        TurnResponse {
+            tool_calls: vec![ToolCall {
+                id: "d1".into(),
+                name: "delegate".into(),
+                arguments: serde_json::json!({"task": "edit b"}),
+            }],
+            stop_reason: StopReason::ToolUse,
+            ..reply("")
+        }
+    }
+
+    /// Delegated mode; the diff source shows `before` until `changes_after`
+    /// calls have been made, then `after`.
+    fn delegated_mode(before: &'static str, after: &'static str) -> impl FnOnce(&mut EngineConfig) {
+        move |c: &mut EngineConfig| {
+            c.review_independent = false;
+            c.review_gate = Some(crate::ReviewGate::Delegated);
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            c.review_diff_source = Some(Arc::new(move || {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(if n == 0 { before } else { after }.to_string())
+            }) as Arc<ReviewDiffSource>);
+        }
+    }
+
+    fn is_independent_review(req: &Arc<TurnRequest>) -> bool {
+        req.system
+            .starts_with(crate::review::INDEPENDENT_REVIEWER_SYSTEM)
+    }
+
+    #[tokio::test]
+    async fn delegated_mode_reviews_only_the_files_the_delegate_changed() {
+        let both: &'static str = Box::leak(format!("{DIFF_A}{DIFF_B}").into_boxed_str());
+        let i = independent(
+            vec![
+                delegate_call(),
+                reply("done"),
+                reply("VERDICT: PASS\nno findings"),
+            ],
+            delegated_mode(DIFF_A, both),
+            None,
+        );
+        let summary = i.h.engine.run_task("migrate b").await.unwrap();
+        let requests = i.h.mock.requests();
+        assert_eq!(requests.len(), 3, "main, main, one scoped review");
+        let review = requests.last().unwrap();
+        assert!(is_independent_review(review));
+        let prompt = &review.messages[0].content;
+        assert!(
+            prompt.starts_with("SCOPE:") && prompt.contains("src/b.rs"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("partner_line"), "{prompt}");
+        assert!(
+            !prompt.contains("lead_line"),
+            "the lead's own file is out of scope"
+        );
+        assert_eq!(reviews(&i.h, summary.session_id).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delegated_mode_skips_a_run_that_did_not_delegate() {
+        let i = independent(
+            vec![write_call(), reply("done")],
+            delegated_mode(DIFF_A, DIFF_A),
+            None,
+        );
+        i.h.engine.run_task("add a").await.unwrap();
+        assert!(
+            !i.h.mock.requests().iter().any(is_independent_review),
+            "a lead-only run gets no independent review"
+        );
+    }
+
+    #[tokio::test]
+    async fn delegated_mode_skips_a_delegate_that_changed_nothing() {
+        let i = independent(
+            vec![delegate_call(), reply("done")],
+            delegated_mode(DIFF_A, DIFF_A),
+            None,
+        );
+        i.h.engine.run_task("look around").await.unwrap();
+        assert!(!i.h.mock.requests().iter().any(is_independent_review));
+    }
+
+    #[tokio::test]
+    async fn delegated_review_uses_a_smaller_budget_and_a_turn_cap_of_eight() {
+        let both: &'static str = Box::leak(format!("{DIFF_A}{DIFF_B}").into_boxed_str());
+        // A full review gets the whole remaining budget; the scoped one is
+        // capped, and a nearly-spent budget skips it the same way.
+        let i = independent(
+            vec![delegate_call(), reply("done")],
+            |c| {
+                delegated_mode(DIFF_A, both)(c);
+                c.max_total_tokens = 5_000;
+            },
+            None,
+        );
+        let summary = i.h.engine.run_task("migrate b").await.unwrap();
+        assert!(!i.h.mock.requests().iter().any(is_independent_review));
+        assert_eq!(
+            reviews(&i.h, summary.session_id).await[0].0,
+            ReviewVerdict::Skipped
+        );
+        assert_eq!(super::DELEGATED_REVIEW_MAX_TOKENS, 60_000);
+        assert_eq!(super::DELEGATED_REVIEW_MAX_TURNS, 8);
+    }
+
+    // ---- Gate modes: spec, auto, and the tiny-change skip -------------------
+
+    fn file_diff(path: &str, lines: usize) -> String {
+        let body: String = (0..lines).map(|i| format!("+let v{i} = {i};\n")).collect();
+        format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n{body}")
+    }
+
+    fn gated(gate: crate::ReviewGate) -> impl FnOnce(&mut EngineConfig) {
+        move |c: &mut EngineConfig| {
+            c.review_independent = false;
+            c.review_gate = Some(gate);
+        }
+    }
+
+    fn review_runs(i: &Independent) -> bool {
+        i.h.mock.requests().iter().any(is_independent_review)
+    }
+
+    #[tokio::test]
+    async fn spec_mode_runs_when_the_task_cites_a_spec() {
+        let diff = file_diff("src/a.rs", 5);
+        let i = independent(
+            vec![
+                write_call(),
+                reply("done"),
+                reply("VERDICT: PASS\nno findings"),
+            ],
+            gated(crate::ReviewGate::Spec),
+            Some(&diff),
+        );
+        i.h.engine.run_task("add x per SPEC.md").await.unwrap();
+        assert!(review_runs(&i));
+    }
+
+    #[tokio::test]
+    async fn spec_mode_runs_when_a_changed_files_doc_comment_states_rules() {
+        let diff = file_diff("src/a.rs", 5);
+        let i = independent(
+            vec![write_call(), reply("done"), reply("VERDICT: PASS")],
+            gated(crate::ReviewGate::Spec),
+            Some(&diff),
+        );
+        std::fs::create_dir_all(i.dir.path().join("src")).unwrap();
+        std::fs::write(
+            i.dir.path().join("src/a.rs"),
+            "//! Queue. Contract: ties keep insertion order; it must never panic.\n\nfn f() {}\n",
+        )
+        .unwrap();
+        i.h.engine.run_task("add x").await.unwrap();
+        assert!(review_runs(&i));
+    }
+
+    #[tokio::test]
+    async fn spec_mode_stays_quiet_for_a_plain_task_and_plain_files() {
+        let diff = file_diff("src/a.rs", 5);
+        let i = independent(
+            vec![write_call(), reply("done")],
+            gated(crate::ReviewGate::Spec),
+            Some(&diff),
+        );
+        std::fs::create_dir_all(i.dir.path().join("src")).unwrap();
+        std::fs::write(i.dir.path().join("src/a.rs"), "fn f() {}\n").unwrap();
+        i.h.engine.run_task("rename x to y").await.unwrap();
+        assert!(!review_runs(&i));
+    }
+
+    #[tokio::test]
+    async fn auto_mode_opens_on_a_wide_diff_and_respects_min_files() {
+        let wide: String = (0..5)
+            .map(|n| file_diff(&format!("src/f{n}.rs"), 4))
+            .collect();
+        let run = |min_files: usize| {
+            let wide = wide.clone();
+            async move {
+                let i = independent(
+                    vec![write_call(), reply("done"), reply("VERDICT: PASS")],
+                    move |c| {
+                        gated(crate::ReviewGate::Auto)(c);
+                        c.review_min_files = min_files;
+                    },
+                    Some(&wide),
+                );
+                i.h.engine.run_task("tidy up").await.unwrap();
+                review_runs(&i)
+            }
+        };
+        assert!(run(4).await, "5 files is more than 4");
+        assert!(!run(5).await, "5 files is not more than 5");
+    }
+
+    #[tokio::test]
+    async fn auto_mode_opens_on_delegated_work_with_the_scoped_diff() {
+        let both: &'static str = Box::leak(format!("{DIFF_A}{DIFF_B}").into_boxed_str());
+        let i = independent(
+            vec![delegate_call(), reply("done"), reply("VERDICT: PASS")],
+            |c| {
+                delegated_mode(DIFF_A, both)(c);
+                c.review_gate = Some(crate::ReviewGate::Auto);
+            },
+            None,
+        );
+        i.h.engine.run_task("migrate b").await.unwrap();
+        let requests = i.h.mock.requests();
+        let review = requests.last().unwrap();
+        assert!(is_independent_review(review));
+        assert!(review.messages[0].content.starts_with("SCOPE:"));
+    }
+
+    #[tokio::test]
+    async fn auto_mode_stays_quiet_for_a_small_plain_change() {
+        let diff = file_diff("src/a.rs", 5);
+        let i = independent(
+            vec![write_call(), reply("done")],
+            gated(crate::ReviewGate::Auto),
+            Some(&diff),
+        );
+        i.h.engine.run_task("rename x to y").await.unwrap();
+        assert!(!review_runs(&i));
+    }
+
+    #[tokio::test]
+    async fn a_tiny_verified_change_skips_the_gated_review() {
+        let tiny = file_diff("src/a.rs", 2);
+        let script = || {
+            vec![
+                write_call(),
+                bash_call("cargo test"),
+                reply("done"),
+                reply("VERDICT: PASS"),
+            ]
+        };
+        let i = independent(script(), gated(crate::ReviewGate::Spec), Some(&tiny));
+        i.h.engine.run_task("add x per SPEC.md").await.unwrap();
+        assert!(!review_runs(&i), "2 changed lines and the tests passed");
+
+        // A bigger limit changes nothing; a smaller one lets the review run.
+        let i = independent(
+            script(),
+            |c| {
+                gated(crate::ReviewGate::Spec)(c);
+                c.review_skip_max_lines = 1;
+            },
+            Some(&tiny),
+        );
+        i.h.engine.run_task("add x per SPEC.md").await.unwrap();
+        assert!(review_runs(&i), "2 lines is over a limit of 1");
+
+        // No passing check after the change: the review runs.
+        let i = independent(
+            vec![write_call(), reply("done"), reply("VERDICT: PASS")],
+            gated(crate::ReviewGate::Spec),
+            Some(&tiny),
+        );
+        i.h.engine.run_task("add x per SPEC.md").await.unwrap();
+        assert!(review_runs(&i), "nothing verified the change");
+    }
+
+    #[tokio::test]
+    async fn the_full_review_is_not_gated() {
+        let tiny = file_diff("src/a.rs", 1);
+        let i = independent(
+            vec![
+                write_call(),
+                bash_call("cargo test"),
+                reply("done"),
+                reply("VERDICT: PASS"),
+            ],
+            |_| {},
+            Some(&tiny),
+        );
+        i.h.engine.run_task("rename x").await.unwrap();
+        assert!(review_runs(&i));
+    }
+
     #[tokio::test]
     async fn independent_review_respects_the_token_budget_and_turn_cap() {
         // Budget nearly spent: the review is recorded as skipped, no run.
@@ -8358,6 +8787,114 @@ mod delegation_policy_tests {
             .unwrap();
         assert!(text.content.contains("7 failing test files or modules"));
         assert!(text.content.contains("review the partner's diffs"));
+    }
+
+    #[tokio::test]
+    async fn the_steer_flags_failing_files_that_carry_contracts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pq.rs"),
+            "//! Queue. Equal priorities must come out in insertion order (FIFO ties).\n\nfn f() {}\n",
+        )
+        .unwrap();
+        let hits: String = (0..7)
+            .map(|i| {
+                format!(
+                    "FAILED {}::t\n",
+                    if i == 0 {
+                        "pq.rs".into()
+                    } else {
+                        format!("m{i}.rs")
+                    }
+                )
+            })
+            .collect();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Fixed {
+            name: "bash",
+            output: hits,
+        }));
+        registry.register(Arc::new(Fixed {
+            name: "delegate",
+            output: "x".into(),
+        }));
+        let mock = Arc::new(MockProvider::with_script(vec![test_run(), done()]));
+        let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), Arc::clone(&mock) as Arc<dyn ModelProvider>);
+        let engine = Engine {
+            selector: Arc::new(StaticSelector::new("m", "mock")),
+            providers,
+            tools: Arc::new(registry),
+            store: Arc::new(InMemoryStore::default()) as Arc<dyn SessionStore>,
+            config: EngineConfig {
+                working_dir: dir.path().to_path_buf(),
+                approvals: ApprovalPolicy {
+                    mode: ApprovalMode::ApproveAll,
+                    ..ApprovalPolicy::default()
+                },
+                delegation_policy: policy(6),
+                ..EngineConfig::default()
+            },
+        };
+        engine.run_task("rename old").await.unwrap();
+        let requests = mock.requests();
+        let steer = requests[1]
+            .messages
+            .iter()
+            .find(|m| m.content.contains("Delegation hint"))
+            .expect("steer");
+        assert!(
+            steer.content.contains("Contract-heavy here: pq.rs (rules:"),
+            "{}",
+            steer.content
+        );
+    }
+
+    #[tokio::test]
+    async fn search_spread_alone_never_steers_toward_delegation() {
+        // 40 files hit by one grep: no `Delegation hint`, but ONE
+        // do-it-in-one-pass hint.
+        let hits: String = (0..40).map(|i| format!("src/f{i}.rs:1: old()\n")).collect();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Fixed {
+            name: "grep",
+            output: hits,
+        }));
+        registry.register(Arc::new(Fixed {
+            name: "delegate",
+            output: "x".into(),
+        }));
+        let mock = Arc::new(MockProvider::with_script(vec![
+            call("grep", serde_json::json!({"pattern": "old"})),
+            call("grep", serde_json::json!({"pattern": "old"})),
+            done(),
+        ]));
+        let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), Arc::clone(&mock) as Arc<dyn ModelProvider>);
+        let engine = Engine {
+            selector: Arc::new(StaticSelector::new("m", "mock")),
+            providers,
+            tools: Arc::new(registry),
+            store: Arc::new(InMemoryStore::default()) as Arc<dyn SessionStore>,
+            config: EngineConfig {
+                approvals: ApprovalPolicy {
+                    mode: ApprovalMode::ApproveAll,
+                    ..ApprovalPolicy::default()
+                },
+                delegation_policy: policy(6),
+                ..EngineConfig::default()
+            },
+        };
+        engine.run_task("port old() to new()").await.unwrap();
+        let requests = mock.requests();
+        let last = requests.last().unwrap();
+        assert_eq!(hints(last), 0, "no delegation steer");
+        let one_pass = last
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::User && m.content.contains("do it in one pass"))
+            .count();
+        assert_eq!(one_pass, 1, "one one-pass hint, sent once");
     }
 
     #[tokio::test]

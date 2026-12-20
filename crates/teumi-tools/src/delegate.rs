@@ -387,9 +387,26 @@ async fn run_batch(
     let mut ok = 0usize;
     let mut not_done: Vec<usize> = Vec::new();
     let mut sections = Vec::with_capacity(labels.len());
+    // Pair mode: the contract-heavy files each item named or reported on.
+    let mut contract_items: Vec<(usize, Vec<teumi_core::delegation::ContractFlag>)> = Vec::new();
     for (index, (label, report)) in labels.iter().zip(reports).enumerate() {
         let n = index + 1;
         let done_before = ok;
+        if default_agent.is_some() {
+            let mut text = items[index]
+                .get("task")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some((Ok(report), _)) = &report {
+                text.push('\n');
+                text.push_str(&report.brief);
+            }
+            let flags = teumi_core::delegation::contract_files_in_text(&ctx.working_dir, &text);
+            if !flags.is_empty() {
+                contract_items.push((n, flags));
+            }
+        }
         let section = match report {
             Some((Ok(report), typed)) => {
                 add_usage(&mut usage, &report.usage);
@@ -447,6 +464,12 @@ async fn run_batch(
              Not done: item {}. Rerun only those in a new `tasks` call.",
             numbers.join(", ")
         )
+    };
+    // Pair mode: tell the lead which items touched files with contracts, so
+    // it checks those against the contract and not just the visible tests.
+    let head = match teumi_core::delegation::contract_reminder(&contract_items) {
+        Some(reminder) => format!("{head}\n{reminder}"),
+        None => head,
     };
     ToolOutcome {
         content: reduce_output(
@@ -589,6 +612,8 @@ impl Tool for DelegateTool {
                      name another `agent` (see Subagents in the system prompt) for work that needs your own model. \
                      Independent parts go in ONE `tasks` call, one item per part (they run in parallel, up to {par} at once), \
                      each with a self-contained brief; use a single `task` only for work that is sequential. \
+                     Keep items whose files carry explicit contracts (doc-comment rules, SPEC.md) yourself, \
+                     or put the contract text in the brief; send mechanical items to the partner. \
                      The parent context only sees the result.",
                     agent = p.agent,
                     model = p.model,
@@ -2219,6 +2244,57 @@ mod phase5i_tests {
         assert_eq!(meta["delegated_model"], "cheap-model");
     }
 
+    /// Pair mode: the batch result header names the items that named or
+    /// reported on contract-heavy files; without such files, or outside pair
+    /// mode, there is no reminder.
+    #[tokio::test]
+    async fn a_pair_batch_reminds_the_lead_which_items_touched_contract_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/pqueue.rs"),
+            "//! Priority queue.\n//! Contract: equal priorities come out in insertion order (FIFO ties).\n\nfn f() {}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/fmt.rs"), "fn f() {}\n").unwrap();
+        let tasks = serde_json::json!({"tasks": [
+            {"task": "Fix src/fmt.rs spacing", "description": "Spacing"},
+            {"task": "Make the pqueue tests pass in src/pqueue.rs", "description": "Fix pqueue"}
+        ]});
+
+        let (engine, _mock, _labels) = pair_engine(2);
+        let ctx = ctx_with(&engine, dir.path());
+        let out = pair_tool().execute(tasks.clone(), &ctx).await.unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        let second_line = out.content.lines().nth(1).unwrap_or("");
+        assert!(
+            second_line.starts_with("Contract check: item 2: src/pqueue.rs (rules:"),
+            "{}",
+            out.content
+        );
+        assert!(!out.content.contains("item 1:"), "{}", out.content);
+
+        let (engine, _mock, _labels) = pair_engine(2);
+        let ctx = ctx_with(&engine, dir.path());
+        let plain = DelegateTool::default().execute(tasks, &ctx).await.unwrap();
+        assert!(
+            !plain.content.contains("Contract check"),
+            "{}",
+            plain.content
+        );
+
+        let (engine, _mock, _labels) = pair_engine(1);
+        let ctx = ctx_with(&engine, dir.path());
+        let none = pair_tool()
+            .execute(
+                serde_json::json!({"tasks": [{"task": "Fix src/fmt.rs spacing"}]}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!none.content.contains("Contract check"), "{}", none.content);
+    }
+
     /// An agent the call names still wins over the pair default.
     #[tokio::test]
     async fn pair_mode_keeps_an_explicitly_named_agent() {
@@ -2478,7 +2554,19 @@ mod phase5i_tests {
         assert!(pair
             .description
             .contains("only for work that is sequential"));
-        assert!(pair.description.len() < 900, "keep it short");
+        // Spec-aware routing: contract-heavy items stay with the lead.
+        assert!(
+            pair.description
+                .contains("Keep items whose files carry explicit contracts"),
+            "{}",
+            pair.description
+        );
+        assert!(pair.description.contains("mechanical items to the partner"));
+        assert!(
+            pair.description.len() < 1_100,
+            "keep it short: {}",
+            pair.description.len()
+        );
         assert!(DelegateTool::default()
             .spec()
             .description
