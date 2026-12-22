@@ -496,6 +496,9 @@ struct ResponsesAccumulator {
     /// their output position.
     reasoning: Vec<ProviderBlock>,
     done: bool,
+    /// `response.incomplete` with reason `max_output_tokens`: the response
+    /// was cut by the output cap, so the turn ends with `MaxTokens`.
+    capped: bool,
 }
 
 impl Default for ResponsesAccumulator {
@@ -513,6 +516,7 @@ impl ResponsesAccumulator {
             usage: None,
             reasoning: Vec::new(),
             done: false,
+            capped: false,
         }
     }
 
@@ -556,7 +560,12 @@ impl ResponsesAccumulator {
                             payload: item.clone(),
                         });
                     }
-                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                    // A call the output cap cut off closes with status
+                    // `incomplete` and partial arguments: it is dropped, not
+                    // parsed (the `response.incomplete` event that follows
+                    // ends the turn as MaxTokens).
+                    let cut = item.get("status").and_then(Value::as_str) == Some("incomplete");
+                    if !cut && item.get("type").and_then(Value::as_str) == Some("function_call") {
                         let name = item
                             .get("name")
                             .and_then(Value::as_str)
@@ -593,23 +602,25 @@ impl ResponsesAccumulator {
                     }
                 }
             }
-            "response.completed" => {
-                if let Some(usage) = event.pointer("/response/usage") {
-                    self.usage = Some(Usage {
-                        input_tokens: usage
-                            .get("input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                        output_tokens: usage
-                            .get("output_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                        cached_input_tokens: usage
-                            .pointer("/input_tokens_details/cached_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
+            "response.completed" => self.take_usage(&event),
+            "response.incomplete" => {
+                // The response stopped early. `max_output_tokens` is the
+                // output cap (the engine's MaxTokens path); any other
+                // reason (`content_filter`) is an error that names it.
+                // Either way it is the server's final word, not a dropped
+                // connection.
+                let reason = event
+                    .pointer("/response/incomplete_details/reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown reason");
+                if reason != "max_output_tokens" {
+                    return Err(Error::Provider {
+                        provider: self.provider.into(),
+                        message: format!("response incomplete: {reason}"),
                     });
                 }
+                self.take_usage(&event);
+                self.capped = true;
             }
             "response.failed" | "error" => {
                 let message = event
@@ -627,14 +638,36 @@ impl ResponsesAccumulator {
         Ok(())
     }
 
+    /// Usage from a terminal event's `response.usage`, when present.
+    fn take_usage(&mut self, event: &Value) {
+        if let Some(usage) = event.pointer("/response/usage") {
+            self.usage = Some(Usage {
+                input_tokens: usage
+                    .get("input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                output_tokens: usage
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                cached_input_tokens: usage
+                    .pointer("/input_tokens_details/cached_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            });
+        }
+    }
+
     fn finish(&self) -> Result<TurnResponse> {
-        if !self.done && self.usage.is_none() {
+        if !self.done && !self.capped && self.usage.is_none() {
             return Err(Error::Provider {
                 provider: self.provider.into(),
                 message: "incomplete stream: ended before completion".into(),
             });
         }
-        let stop_reason = if self.tools.is_empty() {
+        let stop_reason = if self.capped {
+            StopReason::MaxTokens
+        } else if self.tools.is_empty() {
             StopReason::EndTurn
         } else {
             StopReason::ToolUse
@@ -986,6 +1019,46 @@ mod tests {
         assert_eq!(input[3]["output"], "a.txt b.txt");
         assert_eq!(body["tools"][0]["name"], "bash");
         assert_eq!(body["max_output_tokens"], 1024);
+    }
+
+    #[test]
+    fn incomplete_for_the_output_cap_ends_the_turn_as_max_tokens() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut acc = ResponsesAccumulator::default();
+        let events = [
+            r#"{"type":"response.output_text.delta","delta":"partial"}"#,
+            // The cut call closes with half its arguments; it must not be
+            // parsed or reported.
+            r#"{"type":"response.output_item.done","item":{"type":"function_call","status":"incomplete","call_id":"c1","name":"bash","arguments":"{\"command\":\"l"}}"#,
+            r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":10,"output_tokens":8192}}}"#,
+        ];
+        for e in events {
+            acc.ingest(e, &tx).unwrap();
+        }
+        // No `[DONE]` needed: the event is terminal.
+        let parsed = acc.finish().unwrap();
+        assert_eq!(parsed.stop_reason, StopReason::MaxTokens);
+        assert_eq!(parsed.text, "partial");
+        assert!(parsed.tool_calls.is_empty());
+        assert_eq!(parsed.usage.output_tokens, 8192);
+    }
+
+    #[test]
+    fn incomplete_for_another_reason_is_an_error_naming_it() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut acc = ResponsesAccumulator::default();
+        let err = acc
+            .ingest(
+                r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}"#,
+                &tx,
+            )
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("response incomplete: content_filter"),
+            "{text}"
+        );
+        assert!(!text.contains("incomplete stream"), "{text}");
     }
 
     #[test]

@@ -147,9 +147,12 @@ pub fn permission_request(
         "params": {
             "sessionId": session_id,
             "toolCall": {"toolCallId": tool_call_id, "title": title},
+            // `optionId` is the schema's field name (PermissionOption:
+            // optionId, name, kind); the answer echoes it back, and
+            // `parse_permission_response` compares it.
             "options": [
-                {"kind": "allow_once", "id": "allow", "name": "Allow"},
-                {"kind": "reject_once", "id": "deny", "name": "Deny"}
+                {"kind": "allow_once", "optionId": "allow", "name": "Allow"},
+                {"kind": "reject_once", "optionId": "deny", "name": "Deny"}
             ]
         }
     })
@@ -898,6 +901,17 @@ mod tests {
         assert_eq!(request["id"], 42);
         assert_eq!(request["method"], "session/request_permission");
         assert_eq!(request["params"]["options"][0]["kind"], "allow_once");
+        // The id the client echoes back is the one the parser accepts.
+        let options = &request["params"]["options"];
+        assert_eq!(options[0]["optionId"], "allow");
+        assert_eq!(options[1]["optionId"], "deny");
+        assert!(
+            options[0].get("id").is_none(),
+            "the schema has no `id` field"
+        );
+        let answer =
+            json!({"outcome": {"outcome": "selected", "optionId": options[0]["optionId"]}});
+        assert!(parse_permission_response(&answer));
 
         assert!(parse_permission_response(&json!({
             "outcome": {"outcome": "selected", "optionId": "allow"}

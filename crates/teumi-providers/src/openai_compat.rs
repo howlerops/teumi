@@ -248,8 +248,9 @@ const DONE_SENTINEL: &str = "[DONE]";
 #[derive(Default)]
 struct OaiStreamAccumulator {
     text: String,
-    /// One entry per tool-call index, in first-appearance order; `id` and
-    /// `name` arrive on the first fragment, `arguments` in fragments.
+    /// One entry per tool call, in first-appearance order; `id` and `name`
+    /// arrive on the first fragment, `arguments` in fragments. Two calls
+    /// can carry the same index (see `ingest`).
     tools: Vec<(i64, String, String, String)>,
     finish_reason: Option<String>,
     usage: Option<OaiUsage>,
@@ -309,22 +310,51 @@ impl OaiStreamAccumulator {
 
         if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for call in tool_calls {
-                let index = call.get("index").and_then(Value::as_i64).unwrap_or(0);
-                if self.tools.iter().all(|(existing, ..)| *existing != index) {
-                    self.tools
-                        .push((index, String::new(), String::new(), String::new()));
-                }
-                let Some((_, id, name, arguments)) = self
-                    .tools
-                    .iter_mut()
-                    .find(|(existing, ..)| *existing == index)
-                else {
-                    continue;
+                // A delta belongs to the latest call with its `index`, or
+                // to the latest call of all when the server sends no index.
+                // A non-empty `id` that differs from that call's id starts a
+                // new call: some servers give every parallel call index 0
+                // (or none), and keying on the index alone merged their
+                // names and arguments into one call.
+                let index = call.get("index").and_then(Value::as_i64);
+                let call_id = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty());
+                let slot = match index {
+                    Some(index) => self
+                        .tools
+                        .iter()
+                        .rposition(|(existing, ..)| *existing == index),
+                    None => self.tools.len().checked_sub(1),
                 };
-                if let Some(call_id) = call.get("id").and_then(Value::as_str) {
-                    if !call_id.is_empty() {
-                        *id = call_id.into();
+                let slot = match slot {
+                    Some(slot)
+                        if call_id.is_none_or(|new| {
+                            let current = &self.tools[slot].1;
+                            current.is_empty() || current == new
+                        }) =>
+                    {
+                        slot
                     }
+                    _ => {
+                        // Without an index the new call sorts after every
+                        // call seen so far (`finish` orders by index).
+                        let index = index.unwrap_or_else(|| {
+                            self.tools
+                                .iter()
+                                .map(|(existing, ..)| existing + 1)
+                                .max()
+                                .unwrap_or(0)
+                        });
+                        self.tools
+                            .push((index, String::new(), String::new(), String::new()));
+                        self.tools.len() - 1
+                    }
+                };
+                let (_, id, name, arguments) = &mut self.tools[slot];
+                if let Some(call_id) = call_id {
+                    *id = call_id.into();
                 }
                 if let Some(function) = call.get("function") {
                     if let Some(function_name) = function.get("name").and_then(Value::as_str) {
@@ -1308,5 +1338,70 @@ mod tests {
         assert_eq!(bodies[2]["max_completion_tokens"], 8192);
         assert_eq!(bodies[2]["stream"], true);
         assert!(bodies[2].get("max_tokens").is_none());
+    }
+
+    fn stream_calls(chunks: &[Value]) -> Vec<ToolCall> {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut acc = OaiStreamAccumulator::default();
+        for tool_calls in chunks {
+            let chunk = json!({"choices": [{"delta": {"tool_calls": tool_calls}}]});
+            acc.ingest(&chunk.to_string(), &tx).unwrap();
+        }
+        acc.done = true;
+        acc.finish().unwrap().tool_calls
+    }
+
+    /// Parallel calls that all say index 0 are separate calls when their
+    /// ids differ; fragments without an id still extend the latest one.
+    #[test]
+    fn stream_calls_sharing_an_index_split_on_a_new_id() {
+        let calls = stream_calls(&[
+            json!([{"index": 0, "id": "a", "function": {"name": "read", "arguments": "{\"path\":"}}]),
+            json!([{"index": 0, "function": {"arguments": "\"x\"}"}}]),
+            json!([{"index": 0, "id": "b", "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}}]),
+        ]);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(
+            (calls[0].id.as_str(), calls[0].name.as_str()),
+            ("a", "read")
+        );
+        assert_eq!(calls[0].arguments["path"], "x");
+        assert_eq!(
+            (calls[1].id.as_str(), calls[1].name.as_str()),
+            ("b", "bash")
+        );
+        assert_eq!(calls[1].arguments["command"], "ls");
+    }
+
+    /// With no index at all, a fragment goes to the latest call unless it
+    /// brings a new id.
+    #[test]
+    fn stream_calls_without_an_index_split_on_a_new_id() {
+        let calls = stream_calls(&[
+            json!([{"id": "a", "function": {"name": "read", "arguments": "{\"path\":"}}]),
+            json!([{"function": {"arguments": "\"x\"}"}}]),
+            json!([{"id": "b", "function": {"name": "bash", "arguments": ""}}]),
+            json!([{"function": {"arguments": "{\"command\":\"ls\"}"}}]),
+        ]);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0].id, "a");
+        assert_eq!(calls[0].arguments["path"], "x");
+        assert_eq!(calls[1].id, "b");
+        assert_eq!(calls[1].arguments["command"], "ls");
+    }
+
+    /// The well-formed shape is unchanged: distinct indexes, the id only on
+    /// the first fragment (or repeated on every fragment), interleaved.
+    #[test]
+    fn stream_calls_with_distinct_indexes_still_interleave() {
+        let calls = stream_calls(&[
+            json!([{"index": 0, "id": "a", "function": {"name": "read", "arguments": ""}}]),
+            json!([{"index": 1, "id": "b", "function": {"name": "bash", "arguments": ""}}]),
+            json!([{"index": 0, "id": "a", "function": {"arguments": "{\"path\":\"x\"}"}}]),
+            json!([{"index": 1, "function": {"arguments": "{\"command\":\"ls\"}"}}]),
+        ]);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0].arguments["path"], "x");
+        assert_eq!(calls[1].arguments["command"], "ls");
     }
 }

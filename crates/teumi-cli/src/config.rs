@@ -1,9 +1,14 @@
 //! L2 — Teumi configuration: optional TOML file + environment overrides.
 //!
-//! Precedence: env > file > none. Config problems are never fatal: a missing
-//! file is normal, a malformed file warns and falls back to defaults, and a
-//! malformed numeric env var warns and is ignored (the file value survives).
-//! Nothing in this module panics.
+//! Precedence: env > file > none. A missing file is normal. A file that
+//! exists but cannot be read or does not parse (TOML syntax, or a value of
+//! the wrong type) is recorded in [`Config::load_error`] and stops every
+//! command that runs the model ([`Config::check`]): falling back to defaults
+//! would silently drop the file's deny rules, hooks and budgets. Unknown
+//! tables and keys are not an error (older and newer files must keep
+//! loading); they are named in one warning line per file. A malformed
+//! numeric env var warns and is ignored (the file value survives). Nothing
+//! in this module panics.
 //!
 //! File location: `~/.config/teumi/config.toml`. Env keys:
 //! `TEUMI_DEFAULT_PROVIDER`, `TEUMI_DEFAULT_MODEL`,
@@ -115,6 +120,28 @@ pub struct Config {
     /// docs/HANDOFF.md.
     #[serde(default)]
     pub handoff: Option<HandoffConfig>,
+    /// Set by the loader, never read from the file: why a config file that
+    /// exists could not be used (the text names the file and the parse
+    /// error). The other fields are then defaults plus the environment
+    /// overrides, good enough for `teumi doctor`; [`Config::check`] turns it
+    /// into the startup error for everything that runs the model.
+    #[serde(skip)]
+    pub load_error: Option<String>,
+}
+
+impl Config {
+    /// `Err` when a config file exists but could not be loaded. Called
+    /// before any run, like the `[permissions]` rule check: a run must not
+    /// start on defaults while the file that restricts it is ignored.
+    pub fn check(&self) -> Result<(), String> {
+        match &self.load_error {
+            Some(error) => Err(format!(
+                "{error}\nfix the file (or move it away) and run again; \
+                 `teumi doctor` still works"
+            )),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Resolve the reasoning effort: the `--effort` flag wins over the config
@@ -595,7 +622,9 @@ fn env_overlay_file() -> Option<PathBuf> {
 
 /// Load config from the default path with process-environment overrides, then
 /// the per-run overlays (`TEUMI_CONFIG` naming a file, then `--config`).
-/// Never fails: see the module docs for the degradation ladder.
+/// Never fails; a file that could not be used is reported in
+/// [`Config::load_error`] (see the module docs). Unknown keys are named on
+/// stderr, once per process.
 pub fn load() -> Config {
     let env_reader = |key: &str| teumi_core::brand::env_var(key);
     let mut overlays: Vec<PathBuf> = Vec::new();
@@ -606,58 +635,162 @@ pub fn load() -> Config {
     } else {
         config_path()
     };
-    match base {
-        Some(path) => load_layered(&path, &overlays, env_reader),
+    let base = match base {
+        Some(path) => path,
         None => {
             tracing::warn!("no home directory found; skipping config file, using environment only");
-            load_layered(Path::new(""), &overlays, env_reader)
+            PathBuf::new()
         }
-    }
+    };
+    let (config, unknown) = load_layered_reporting(&base, &overlays, env_reader);
+    // Once: the server's reloader calls this again on every credential change.
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        for line in unknown {
+            eprintln!("warning: {line}");
+        }
+    });
+    config
 }
 
 /// Pure, testable loader: the file at `path` is the base layer (missing file
-/// = empty base; malformed file = warn + default base), then `env` overrides
-/// win. The `env` closure makes this side-effect free and testable.
+/// = empty base; unusable file = [`Config::load_error`]), then `env`
+/// overrides win. The `env` closure makes this side-effect free and testable.
 pub fn load_from(path: &Path, env: impl Fn(&str) -> Option<String>) -> Config {
     load_layered(path, &[], env)
 }
 
 /// [`load_from`] plus overlay files merged over the base, later overlays
 /// winning. Tables merge key by key; any other value (including arrays) in an
-/// overlay replaces the base value. An unreadable or malformed overlay warns
-/// and is skipped. Env overrides apply last.
+/// overlay replaces the base value. A missing overlay warns and is skipped;
+/// one that exists but does not parse is a load error like the base file.
+/// Env overrides apply last.
 pub fn load_layered(
     base: &Path,
     overlays: &[PathBuf],
     env: impl Fn(&str) -> Option<String>,
 ) -> Config {
-    let mut merged = read_config_file(base)
-        .and_then(|src| parse_table(&src, base))
-        .unwrap_or_default();
-    for overlay in overlays {
-        match read_config_file(overlay).and_then(|src| parse_table(&src, overlay)) {
-            Some(table) => merge_tables(&mut merged, table),
-            None => tracing::warn!(path = %overlay.display(), "config overlay not applied"),
-        }
-    }
-    let base = match toml::Value::Table(merged).try_into::<Config>() {
-        Ok(config) => config,
-        Err(error) => {
-            tracing::warn!(%error, "malformed config; ignoring it and using defaults");
-            Config::default()
-        }
-    };
-    apply_env(base, &env)
+    load_layered_reporting(base, overlays, env).0
 }
 
-fn parse_table(src: &str, path: &Path) -> Option<toml::value::Table> {
-    match toml::from_str::<toml::value::Table>(src) {
-        Ok(table) => Some(table),
+/// [`load_layered`], plus one line per file that has keys this build does
+/// not know (`unknown keys in <path> are ignored: a, b.c`).
+fn load_layered_reporting(
+    base: &Path,
+    overlays: &[PathBuf],
+    env: impl Fn(&str) -> Option<String>,
+) -> (Config, Vec<String>) {
+    let (mut config, unknown) = match try_load_layered(base, overlays) {
+        Ok(loaded) => loaded,
         Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "malformed config file; ignoring it");
-            None
+            // Not logged here: `check` (or doctor) prints it once.
+            let config = Config {
+                load_error: Some(error),
+                ..Config::default()
+            };
+            (config, Vec::new())
         }
+    };
+    // Kept out of `apply_env`'s way so an env override cannot clear it.
+    let load_error = config.load_error.take();
+    let mut config = apply_env(config, &env);
+    config.load_error = load_error;
+    (config, unknown)
+}
+
+/// The merged files as a [`Config`] (no env overrides), or the error that
+/// names the file and what is wrong with it.
+fn try_load_layered(base: &Path, overlays: &[PathBuf]) -> Result<(Config, Vec<String>), String> {
+    let mut unknown = Vec::new();
+    let mut used: Vec<&Path> = Vec::new();
+    let mut merged = toml::value::Table::new();
+    let files = std::iter::once((base, false)).chain(overlays.iter().map(|o| (o.as_path(), true)));
+    for (path, is_overlay) in files {
+        let Some(src) = read_config_file(path)? else {
+            if is_overlay {
+                tracing::warn!(path = %path.display(), "config overlay not found; not applied");
+            }
+            continue;
+        };
+        let table = toml::from_str::<toml::value::Table>(&src).map_err(|error| {
+            let error = error.to_string();
+            format!(
+                "config file {} does not parse: {}",
+                path.display(),
+                error.trim_end()
+            )
+        })?;
+        let keys = unknown_keys(&table);
+        if !keys.is_empty() {
+            unknown.push(format!(
+                "unknown keys in {} are ignored: {}",
+                path.display(),
+                keys.join(", ")
+            ));
+        }
+        used.push(path);
+        merge_tables(&mut merged, table);
     }
+    let config = toml::Value::Table(merged)
+        .try_into::<Config>()
+        .map_err(|error| {
+            let names: Vec<String> = used.iter().map(|p| p.display().to_string()).collect();
+            // The merged value has no source positions; the message still
+            // names the key path and the type that was expected.
+            let error = error.to_string();
+            format!(
+                "config file {} is not valid: {}",
+                names.join(" + "),
+                error.trim_end()
+            )
+        })?;
+    Ok((config, unknown))
+}
+
+/// Key paths in `table` that [`Config`] does not read, e.g. `["colour",
+/// "tools.bash_intercepter"]`.
+///
+/// There is no list of known keys to drift out of date: a key is known when
+/// giving it a value of some wrong type makes the config fail to
+/// deserialize, since serde skips an unknown key whatever it holds. The
+/// test is repeated one level down for each table. A doubtful case counts
+/// as known (a table that is a map of user-named entries, or one with
+/// required fields), so this can miss an unknown key but does not invent
+/// one.
+fn unknown_keys(table: &toml::value::Table) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_unknown(table, &mut Vec::new(), &mut out);
+    out
+}
+
+fn collect_unknown(table: &toml::value::Table, path: &mut Vec<String>, out: &mut Vec<String>) {
+    for (key, value) in table {
+        path.push(key.clone());
+        if !is_known_key(path) {
+            out.push(path.join("."));
+        } else if let toml::Value::Table(inner) = value {
+            collect_unknown(inner, path, out);
+        }
+        path.pop();
+    }
+}
+
+fn is_known_key(path: &[String]) -> bool {
+    // No field accepts all four of these, so a known key rejects one.
+    let probes = [
+        toml::Value::Boolean(true),
+        toml::Value::String("\u{1}".into()),
+        toml::Value::Integer(-1),
+        toml::Value::Array(vec![toml::Value::Boolean(true)]),
+    ];
+    probes.into_iter().any(|probe| {
+        let nested = path.iter().rev().fold(probe, |value, key| {
+            let mut table = toml::value::Table::new();
+            table.insert(key.clone(), value);
+            toml::Value::Table(table)
+        });
+        nested.try_into::<Config>().is_err()
+    })
 }
 
 /// Deep-merge `over` into `base`; `over` wins on conflicts.
@@ -672,21 +805,16 @@ fn merge_tables(base: &mut toml::value::Table, over: toml::value::Table) {
     }
 }
 
-/// Read the file. `None` = "no usable file contents" (missing, unreadable,
-/// or malformed); a missing file is normal and
-/// stays quiet, anything else warns.
-fn read_config_file(path: &Path) -> Option<String> {
+/// Read the file. `Ok(None)` = no file there, which is normal; a file that
+/// exists but cannot be read is an error, like one that does not parse.
+fn read_config_file(path: &Path) -> Result<Option<String>, String> {
     match std::fs::read_to_string(path) {
-        Ok(src) => Some(src),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            tracing::warn!(
-                path = %path.display(),
-                %error,
-                "cannot read config file; ignoring it"
-            );
-            None
-        }
+        Ok(src) => Ok(Some(src)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "config file {} cannot be read: {error}",
+            path.display()
+        )),
     }
 }
 
@@ -809,13 +937,23 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_malformed_overlay_is_skipped_and_base_survives() {
+    fn missing_overlay_is_skipped_and_base_survives() {
+        let dir = tempdir().expect("tempdir");
+        let base = write_config(dir.path(), "default_model = 'a'\n");
+        let config = load_layered(&base, &[dir.path().join("nope.toml")], no_env);
+        assert_eq!(config.default_model.as_deref(), Some("a"));
+        assert_eq!(config.load_error, None);
+    }
+
+    #[test]
+    fn malformed_overlay_is_a_load_error_naming_the_overlay() {
         let dir = tempdir().expect("tempdir");
         let base = write_config(dir.path(), "default_model = 'a'\n");
         let bad = dir.path().join("bad.toml");
         fs::write(&bad, "default_model = [oops").unwrap();
-        let config = load_layered(&base, &[bad, dir.path().join("nope.toml")], no_env);
-        assert_eq!(config.default_model.as_deref(), Some("a"));
+        let config = load_layered(&base, &[bad], no_env);
+        let error = config.check().unwrap_err();
+        assert!(error.contains("bad.toml"), "{error}");
     }
 
     #[test]
@@ -876,11 +1014,97 @@ mod tests {
     }
 
     #[test]
-    fn malformed_toml_falls_back_to_default() {
+    fn malformed_toml_is_a_load_error_naming_the_file_and_the_cause() {
         let dir = tempdir().expect("tempdir");
-        let path = write_config(dir.path(), "default_provider = [oops, not toml");
+        let path = write_config(
+            dir.path(),
+            "[permissions]\ndeny = ['bash(rm *)']\ndefault_provider = [oops, not toml",
+        );
+        let config = load_from(&path, |key| {
+            (key == "TEUMI_DEFAULT_MODEL").then(|| "from-env".to_string())
+        });
+        let error = config
+            .check()
+            .expect_err("a file that does not parse stops a run");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains("does not parse"), "{error}");
+        // The parser's own message (with the line) is passed on.
+        assert!(error.contains("line 3"), "{error}");
+        // What is left is enough for `teumi doctor`: defaults plus env.
+        assert_eq!(config.default_model.as_deref(), Some("from-env"));
+        assert!(config.permissions.is_none());
+    }
+
+    #[test]
+    fn a_value_of_the_wrong_type_is_a_load_error() {
+        let dir = tempdir().expect("tempdir");
+        // Valid TOML, wrong type: this used to drop the whole file,
+        // deny rules included, and run on defaults.
+        let path = write_config(
+            dir.path(),
+            "max_total_tokens = 'lots'\n[permissions]\ndeny = ['bash(rm *)']\n",
+        );
         let config = load_from(&path, no_env);
-        assert_eq!(config, Config::default());
+        let error = config.check().expect_err("a type error stops a run");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains("max_total_tokens"), "{error}");
+    }
+
+    #[test]
+    fn a_good_or_missing_file_passes_the_check() {
+        let dir = tempdir().expect("tempdir");
+        let path = write_config(dir.path(), "default_model = 'm'\n");
+        assert_eq!(load_from(&path, no_env).check(), Ok(()));
+        assert_eq!(
+            load_from(&dir.path().join("none.toml"), no_env).check(),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn unknown_keys_are_named_and_known_ones_are_not() {
+        let dir = tempdir().expect("tempdir");
+        let path = write_config(
+            dir.path(),
+            "default_model = 'm'\n\
+             reasoning_summary = true\n\
+             colour = 'blue'\n\
+             [tools]\n\
+             compress_output = true\n\
+             bash_intercepter = true\n\
+             [review]\n\
+             independent = 'auto'\n\
+             [verify]\n\
+             command = 'cargo test'\n\
+             spec_checks = true\n\
+             [hooks]\n\
+             pre_tool = 'x'\n\
+             [permissions]\n\
+             deny = ['bash(rm *)']\n\
+             [agents.docs]\n\
+             model = 'm'\n\
+             modle = 'typo'\n\
+             [mcp.servers.echo]\n\
+             command = 'echo'\n\
+             [mcp.servers.echo.env]\n\
+             ANY_NAME = 'v'\n\
+             [future_table]\n\
+             x = 1\n",
+        );
+        let (config, unknown) = load_layered_reporting(&path, &[], no_env);
+        // Unknown keys never stop a run and never drop the rest.
+        assert_eq!(config.check(), Ok(()));
+        assert_eq!(config.default_model.as_deref(), Some("m"));
+        assert_eq!(config.permissions.expect("permissions").deny.len(), 1);
+        assert_eq!(unknown.len(), 1, "one line per file: {unknown:?}");
+        assert_eq!(
+            unknown[0],
+            format!(
+                "unknown keys in {} are ignored: agents.docs.modle, colour, future_table, \
+                 tools.bash_intercepter",
+                path.display()
+            )
+        );
     }
 
     #[test]

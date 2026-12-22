@@ -40,6 +40,34 @@ const HTTP_PROTOCOL_VERSION: &str = "2025-03-26";
 /// emitting an enormous run must not grow the buffer without bound (OOM).
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Cap for the text of one tool result. It enters the transcript and is
+/// re-sent every turn, so it gets the same bound as the built-in file tools
+/// (`teumi_tools::read::MAX_BYTES`), not the 16 MiB transport limit.
+pub const MAX_RESULT_BYTES: usize = 48 * 1024;
+
+/// Most pages followed for one `tools/list`, `resources/list` or
+/// `prompts/list`: a server that always returns a `nextCursor` must not
+/// hold the handshake forever.
+const MAX_LIST_PAGES: usize = 20;
+
+/// Cut `text` to [`MAX_RESULT_BYTES`] on a character boundary and say so,
+/// so the model knows the result is partial and how much is missing.
+fn cap_result_text(mut text: String) -> String {
+    if text.len() <= MAX_RESULT_BYTES {
+        return text;
+    }
+    let total = text.len();
+    let mut end = MAX_RESULT_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str(&format!(
+        "\n... [MCP result truncated: {total} bytes, first {end} shown]"
+    ));
+    text
+}
+
 /// Read one newline-terminated line into `line` (newline excluded),
 /// refusing to buffer past `cap` bytes. Returns total bytes consumed,
 /// 0 = EOF — mirroring [`AsyncBufReadExt::read_line`]'s contract.
@@ -342,11 +370,45 @@ impl McpServerHandle {
             .map_err(|e| anyhow::anyhow!("MCP server `{server_name}` initialize failed: {e}"))?;
         self.transport.adopt_protocol_version(&init);
         self.notify("notifications/initialized", json!({})).await;
-        let listing = self
-            .request("tools/list", json!({}))
+        let tools = self
+            .list_all("tools/list", "tools")
             .await
             .map_err(|e| anyhow::anyhow!("MCP server `{server_name}` tools/list failed: {e}"))?;
-        Ok(parse_tools(&listing))
+        Ok(parse_tools(&json!({ "tools": tools })))
+    }
+
+    /// Every item of a paginated list method: follows `nextCursor` until
+    /// the server stops sending one, sends one it already sent, or
+    /// [`MAX_LIST_PAGES`] pages were read (the rest is dropped with a
+    /// warning).
+    async fn list_all(&mut self, method: &str, key: &str) -> anyhow::Result<Vec<Value>> {
+        let mut items = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_LIST_PAGES {
+            let params = match &cursor {
+                Some(cursor) => json!({ "cursor": cursor }),
+                None => json!({}),
+            };
+            let page = self.request(method, params).await?;
+            if let Some(list) = page.get(key).and_then(|v| v.as_array()) {
+                items.extend(list.iter().cloned());
+            }
+            let next = page
+                .get("nextCursor")
+                .and_then(|v| v.as_str())
+                .filter(|next| !next.is_empty())
+                .map(str::to_string);
+            if next.is_none() || next == cursor {
+                return Ok(items);
+            }
+            cursor = next;
+        }
+        tracing::warn!(
+            method,
+            pages = MAX_LIST_PAGES,
+            "MCP list has more pages than the limit; the rest is ignored"
+        );
+        Ok(items)
     }
 
     /// One request/response round trip on whichever transport is live.
@@ -360,14 +422,8 @@ impl McpServerHandle {
 
     /// List resources the server exposes (MCP resources surface).
     pub async fn list_resources(&mut self) -> anyhow::Result<Vec<McpResourceInfo>> {
-        let result = self.request("resources/list", json!({})).await?;
         let mut out = Vec::new();
-        for resource in result
-            .get("resources")
-            .and_then(|r| r.as_array())
-            .cloned()
-            .unwrap_or_default()
-        {
+        for resource in self.list_all("resources/list", "resources").await? {
             out.push(McpResourceInfo {
                 uri: resource
                     .get("uri")
@@ -408,14 +464,8 @@ impl McpServerHandle {
 
     /// List prompt templates the server exposes.
     pub async fn list_prompts(&mut self) -> anyhow::Result<Vec<McpPromptInfo>> {
-        let result = self.request("prompts/list", json!({})).await?;
         let mut out = Vec::new();
-        for prompt in result
-            .get("prompts")
-            .and_then(|p| p.as_array())
-            .cloned()
-            .unwrap_or_default()
-        {
+        for prompt in self.list_all("prompts/list", "prompts").await? {
             out.push(McpPromptInfo {
                 name: prompt
                     .get("name")
@@ -476,7 +526,7 @@ impl McpServerHandle {
             text = "tool reported an error without content".to_string();
         }
         Ok(McpCallResult {
-            content: text,
+            content: cap_result_text(text),
             is_error,
         })
     }

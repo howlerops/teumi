@@ -689,6 +689,25 @@ fn app_entry(cli: &Cli) -> bool {
     cli.task.is_none() && matches!(cli.command, None | Some(Command::Tui))
 }
 
+/// Commands that still run when the config file does not parse (see
+/// [`config::Config::check`]): `doctor` reports the parse error, and the
+/// others never read the config, so there is nothing for them to get wrong.
+/// Everything else, and every run of the model, stops on a broken file.
+fn runs_without_config(command: Option<&Command>) -> bool {
+    matches!(
+        command,
+        Some(
+            Command::Doctor
+                | Command::Upgrade
+                | Command::Auth { .. }
+                | Command::Pair { .. }
+                | Command::Memory { .. }
+                | Command::Traces { .. }
+                | Command::Usage { .. }
+        )
+    )
+}
+
 /// Replace this process with the terminal app for `cli`. Returns only by
 /// exiting (the app's exit code, or 2 when the app binary is missing).
 fn exec_app(cli: &Cli) -> ! {
@@ -773,6 +792,11 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             // first-run setup (provider, then default model). A sign-in
             // another tool already holds is offered there too (`u` on its
             // row), so no line-mode wizard sits in front of the app.
+            //
+            // A config file that does not parse is reported here, on the
+            // terminal, before the app takes the screen (the server it
+            // starts refuses the same file when it builds its engine).
+            config::load().check().map_err(anyhow::Error::msg)?;
             exec_app(&cli);
         }
         // Bare `teumi` with piped stdout: help, as before.
@@ -780,6 +804,13 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         return Ok(());
     }
     let cfg = config::load();
+    // A config file that exists but does not parse stops startup: running
+    // on defaults would drop its deny rules, hooks and budgets without a
+    // word. The commands a user needs to find and fix the problem, or that
+    // read no config at all, still run.
+    if !runs_without_config(cli.command.as_ref()) {
+        cfg.check().map_err(anyhow::Error::msg)?;
+    }
 
     let sessions_dir = cli
         .sessions_dir
@@ -1388,6 +1419,9 @@ fn build_agent_opt(
     mcp: &[McpRegistration],
     allow_no_provider: bool,
 ) -> anyhow::Result<Agent> {
+    // Every path that builds an engine stops on a config file that did not
+    // load, the server's reloader (which reads the file again) included.
+    cfg.check().map_err(anyhow::Error::msg)?;
     let engine_defaults = EngineConfig::default();
     let sessions_dir = cli
         .sessions_dir
@@ -2307,7 +2341,14 @@ fn run_doctor(cfg: &config::Config, working_dir: &Path) -> anyhow::Result<()> {
         Some(path) if path.exists() => {
             // Try parsing it via load_from.
             let loaded = config::load_from(&path, |_| None);
-            println!("  ✓ {} (parses)", path.display());
+            match &loaded.load_error {
+                None => println!("  ✓ {} (parses)", path.display()),
+                Some(error) => {
+                    healthy = false;
+                    println!("  ✗ {error}");
+                    println!("    teumi will not run until this file parses");
+                }
+            }
             if let Some(default) = &loaded.default_provider {
                 println!("    default provider: {default}");
             }

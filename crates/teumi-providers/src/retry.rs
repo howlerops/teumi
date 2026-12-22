@@ -273,6 +273,10 @@ impl ModelProvider for RetryingProvider {
         // BEFORE any output is safe and uses the same attempt budget +
         // backoff (Retry-After aware) as `turn` — the empty-completion
         // safety net providers like oh-my-pi ship.
+        // The one exception: a caller that closed its receiver before
+        // the call (the engine's `turn_unobserved`) reads no delta at all,
+        // so nothing can be duplicated and a death mid-stream is replayed
+        // too. A closed receiver is how a caller says "deltas discarded".
         // (Without this override the trait default silently degrades
         // every streaming turn to one blocking non-streaming call.)
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -300,11 +304,12 @@ impl ModelProvider for RetryingProvider {
             // flushes any tail deltas before we decide on a replay.
             let _ = forwarder.await;
             let nothing_emitted = !emitted.load(Ordering::Relaxed);
+            let deltas_discarded = tx.is_closed();
             match result {
                 Ok(response) => return Ok(response),
                 Err(err)
                     if !is_last
-                        && nothing_emitted
+                        && (nothing_emitted || deltas_discarded)
                         && (is_transport_death(&err) || is_stream_replayable_status(&err)) =>
                 {
                     let wait =
@@ -314,7 +319,7 @@ impl ModelProvider for RetryingProvider {
                         attempt,
                         backoff_ms = wait.as_millis() as u64,
                         error = %err,
-                        "provider failed before any output — replaying"
+                        "provider failed with no observed output; replaying"
                     );
                     // Straight to the caller, not through the forwarder:
                     // the notice is not model output, so the next attempt
@@ -511,6 +516,53 @@ mod tests {
             .expect_err("incomplete streams fail fast");
         assert!(err.to_string().contains("incomplete stream"), "{err}");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "no replay budget spent");
+    }
+
+    #[tokio::test]
+    async fn stream_death_after_output_is_replayed_when_deltas_are_discarded() {
+        struct DiesMidStreamOnce {
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl ModelProvider for DiesMidStreamOnce {
+            fn id(&self) -> &str {
+                "dies-mid-stream-once"
+            }
+            async fn turn(&self, _req: std::sync::Arc<TurnRequest>) -> Result<TurnResponse> {
+                unreachable!()
+            }
+            async fn turn_streaming(
+                &self,
+                _req: std::sync::Arc<TurnRequest>,
+                tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+            ) -> Result<TurnResponse> {
+                let _ = tx.send(StreamDelta::Text("partial ".into()));
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(provider_err("connection error: connection reset"));
+                }
+                Ok(TurnResponse {
+                    text: "whole".into(),
+                    tool_calls: Vec::new(),
+                    usage: Usage::default(),
+                    stop_reason: StopReason::EndTurn,
+                    provider_blocks: Vec::new(),
+                })
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = RetryingProvider::new(Arc::new(DiesMidStreamOnce {
+            calls: Arc::clone(&calls),
+        }))
+        .with_delay_fn(noop_delay());
+        // The receiver is dropped before the call: nobody reads the deltas.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        let response = provider
+            .turn_streaming(stream_request(), tx)
+            .await
+            .expect("a discarded stream is replayed after a mid-stream death");
+        assert_eq!(response.text, "whole");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "exactly one replay");
     }
 
     #[tokio::test]
