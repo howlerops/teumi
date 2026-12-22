@@ -12,17 +12,17 @@
 //! gates (approval, checkpoint, read gate), which treat it like `edit`.
 
 use crate::common::{
-    arg_str, check_write_path, internal_tool_error, opt_bool, opt_usize, resolve_path, tool_err,
-    walk_builder, MAX_INPUT_BYTES,
+    arg_str, check_write_path, opt_bool, opt_usize, resolve_path, tool_err, MAX_INPUT_BYTES,
 };
 use crate::reduce::reduce_output;
 use crate::validate::validate_args;
+use crate::walk::{self, Walk};
 use async_trait::async_trait;
 use ignore::WalkState;
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use teumi_core::{Result, Tool, ToolCtx, ToolOutcome, ToolSpec};
 
 const MAX_BYTES: usize = 24 * 1024;
@@ -304,7 +304,11 @@ pub struct SearchSpec<'a> {
 
 /// Walks `spec.root` (a file or a directory) in parallel and plans the
 /// replacement in every matching text file. Nothing is written.
-pub fn plan_replace(spec: &SearchSpec<'_>, matcher: &Matcher) -> std::result::Result<Plan, String> {
+fn plan_replace(
+    walk: &Arc<Walk>,
+    spec: &SearchSpec<'_>,
+    matcher: &Matcher,
+) -> std::result::Result<Plan, String> {
     let meta = std::fs::metadata(spec.root)
         .map_err(|_| format!("path not found: {}", spec.root.display()))?;
     let canonical_wd =
@@ -313,7 +317,10 @@ pub fn plan_replace(spec: &SearchSpec<'_>, matcher: &Matcher) -> std::result::Re
     let scanned = std::sync::atomic::AtomicUsize::new(0);
     let visit = |path: &Path| {
         scanned.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let outcome = plan_file(path, spec, matcher, &canonical_wd);
+        let outcome = {
+            let _reading = walk.reading(path);
+            plan_file(path, spec, matcher, &canonical_wd)
+        };
         let mut plan = plan
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -332,7 +339,7 @@ pub fn plan_replace(spec: &SearchSpec<'_>, matcher: &Matcher) -> std::result::Re
     if meta.is_file() {
         visit(spec.root);
     } else {
-        let mut builder = walk_builder(spec.root);
+        let mut builder = walk.builder(spec.root, None);
         if let Some(glob) = spec.glob {
             let mut overrides = ignore::overrides::OverrideBuilder::new(spec.root);
             overrides
@@ -347,9 +354,13 @@ pub fn plan_replace(spec: &SearchSpec<'_>, matcher: &Matcher) -> std::result::Re
         builder.threads(crate::common::read_threads());
         builder.build_parallel().run(|| {
             Box::new(|entry| {
+                if walk.stopped() {
+                    return WalkState::Quit;
+                }
                 let Ok(entry) = entry else {
                     return WalkState::Continue;
                 };
+                walk.visited(&entry);
                 if entry.file_type().is_some_and(|ft| ft.is_file()) {
                     visit(entry.path());
                 }
@@ -417,6 +428,49 @@ fn plan_file(
     })
 }
 
+/// Why there is no plan.
+enum NoPlan {
+    /// The call is wrong: a bad path or glob.
+    Refused(String),
+    /// Part of the tree did not answer. Half a sweep is worse than none.
+    Incomplete(String),
+}
+
+/// [`plan_replace`] on a thread of its own, and the parts of the tree it left
+/// out on purpose (network drives), one line each.
+async fn plan_watched(
+    root: &Path,
+    working_dir: &Path,
+    glob: Option<&str>,
+    replacement: &str,
+    matcher: Matcher,
+) -> std::result::Result<(Plan, Vec<String>), NoPlan> {
+    let (search_root, wd) = (root.to_path_buf(), working_dir.to_path_buf());
+    let (glob, replacement) = (glob.map(str::to_string), replacement.to_string());
+    let mut walked = walk::watch(root, walk::Limits::default(), move |walk| {
+        plan_replace(
+            walk,
+            &SearchSpec {
+                root: &search_root,
+                working_dir: &wd,
+                glob: glob.as_deref(),
+                replacement: &replacement,
+            },
+            &matcher,
+        )
+    })
+    .await;
+    let gaps = walked.gaps(working_dir);
+    let complete = walked.complete();
+    match walked.result.take() {
+        Some(plan) if complete => plan.map(|plan| (plan, gaps)).map_err(NoPlan::Refused),
+        _ => Err(NoPlan::Incomplete(format!(
+            "{}\nnothing was changed",
+            gaps.join("\n")
+        ))),
+    }
+}
+
 /// Search and replace across files; see the module docs.
 pub struct ReplaceTool;
 
@@ -469,25 +523,17 @@ impl Tool for ReplaceTool {
         let spec = self.spec();
         validate_args(&spec, args).ok()?;
         let (matcher, replacement, root, glob) = Self::parse(args, ctx).ok()?;
-        let (wd, replacement, glob) = (
-            ctx.working_dir.clone(),
-            replacement.to_string(),
-            glob.map(str::to_string),
-        );
-        let plan = tokio::task::spawn_blocking(move || {
-            plan_replace(
-                &SearchSpec {
-                    root: &root,
-                    working_dir: &wd,
-                    glob: glob.as_deref(),
-                    replacement: &replacement,
-                },
-                &matcher,
-            )
-        })
-        .await
-        .ok()?
-        .ok()?;
+        let planned = plan_watched(&root, &ctx.working_dir, glob, replacement, matcher).await;
+        let plan = match planned {
+            Ok((plan, _)) => plan,
+            Err(NoPlan::Refused(_)) => return None,
+            // The call itself may get further, if the drive is back by then.
+            // The folder is recorded instead of the files: it cannot be
+            // captured, so a rewind refuses rather than miss a change.
+            Err(NoPlan::Incomplete(_)) => {
+                return Some(vec![arg_str(args, "path").unwrap_or(".").to_string()])
+            }
+        };
         Some(plan.files.into_iter().map(|f| f.rel).collect())
     }
 
@@ -519,28 +565,12 @@ impl Tool for ReplaceTool {
             }
         }
 
-        let (wd, replacement_owned, glob_owned) = (
-            ctx.working_dir.clone(),
-            replacement.to_string(),
-            glob.map(str::to_string),
-        );
-        let walk_root = root.clone();
-        let planned = tokio::task::spawn_blocking(move || {
-            plan_replace(
-                &SearchSpec {
-                    root: &walk_root,
-                    working_dir: &wd,
-                    glob: glob_owned.as_deref(),
-                    replacement: &replacement_owned,
-                },
-                &matcher,
-            )
-        })
-        .await
-        .map_err(|e| internal_tool_error(NAME, format!("walk failed: {e}")))?;
-        let plan = match planned {
-            Ok(plan) => plan,
-            Err(message) => return Ok(tool_err(NAME, message, MAX_BYTES)),
+        let planned = plan_watched(&root, &ctx.working_dir, glob, replacement, matcher).await;
+        let (plan, gaps) = match planned {
+            Ok(planned) => planned,
+            Err(NoPlan::Refused(message) | NoPlan::Incomplete(message)) => {
+                return Ok(tool_err(NAME, message, MAX_BYTES))
+            }
         };
         if plan.too_many {
             return Ok(tool_err(
@@ -564,14 +594,19 @@ impl Tool for ReplaceTool {
         if plan.files.is_empty() {
             return Ok(tool_err(
                 NAME,
-                format!("no matches (scanned {} files)", plan.scanned),
+                [format!("no matches (scanned {} files)", plan.scanned)]
+                    .into_iter()
+                    .chain(gaps)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 MAX_BYTES,
             ));
         }
         let scope = format!(" (scanned {} files)", plan.scanned);
+        let gaps: String = gaps.iter().map(|gap| format!("\n{gap}")).collect();
         if dry_run {
             return Ok(ToolOutcome::ok(reduce_output(
-                render_report(&plan, false, &scope),
+                render_report(&plan, false, &scope) + &gaps,
                 MAX_BYTES,
             )));
         }
@@ -614,7 +649,7 @@ impl Tool for ReplaceTool {
                         .await;
             }
         }
-        let mut report = render_report(&plan, true, &scope);
+        let mut report = render_report(&plan, true, &scope) + &gaps;
         if !failures.is_empty() {
             report.push_str(&format!(
                 "\nwrite failed for {} file(s): {}",

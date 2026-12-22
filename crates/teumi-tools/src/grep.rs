@@ -1,14 +1,15 @@
 //! `grep` tool (LEDGER T1) — case-insensitive regex search over text files.
 
-use crate::common::{
-    arg_str, internal_tool_error, resolve_path, tool_err, walk_builder, MAX_INPUT_BYTES,
-};
+use crate::common::{arg_str, resolve_path, tool_err, MAX_INPUT_BYTES};
 use crate::reduce::reduce_output;
 use crate::validate::validate_args;
+use crate::walk::{self, Walk};
 use async_trait::async_trait;
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use teumi_core::{Result, Tool, ToolCtx, ToolOutcome, ToolSpec};
 
 /// Maximum number of matches returned per call.
@@ -92,19 +93,26 @@ impl Tool for GrepTool {
         // Display paths relative to the working dir, not the search root.
         let display_root = ctx.working_dir.clone();
         let pattern_owned = pattern.to_string();
-        let (matches, skipped) = tokio::task::spawn_blocking(move || {
-            collect_matches(root, display_root, re, &pattern_owned)
-        })
-        .await
-        .map_err(|e| internal_tool_error(NAME, format!("walk failed: {e}")))?;
+        let found: Arc<Found> = Arc::default();
+        let walked = {
+            let (root, found) = (root.clone(), Arc::clone(&found));
+            walk::watch(&root.clone(), walk::Limits::default(), move |walk| {
+                collect_matches(walk, &root, &display_root, &re, &pattern_owned, &found);
+            })
+            .await
+        };
+        let gaps = walked.gaps(&ctx.working_dir).join("\n");
+        let (matches, skipped) = found.take_sorted();
         let skipped_note = format!("{skipped} files skipped (too large or not regular)");
 
         if matches.is_empty() {
-            let message = if skipped > 0 {
-                format!("no matches\n{skipped_note}")
-            } else {
-                "no matches".to_string()
-            };
+            let mut message = "no matches".to_string();
+            if skipped > 0 {
+                message.push_str(&format!("\n{skipped_note}"));
+            }
+            if !gaps.is_empty() {
+                message.push_str(&format!("\n{gaps}"));
+            }
             return Ok(tool_err(NAME, message, MAX_BYTES));
         }
         let truncated = matches.len() > MAX_MATCHES;
@@ -118,6 +126,9 @@ impl Tool for GrepTool {
         }
         if skipped > 0 {
             body.push_str(&format!("\n{skipped_note}"));
+        }
+        if !gaps.is_empty() {
+            body.push_str(&format!("\n{gaps}"));
         }
         Ok(ToolOutcome::ok(reduce_output(body, MAX_BYTES)))
     }
@@ -205,73 +216,91 @@ fn search_file(path: &std::path::Path, re: &Regex, prefilter: Option<&Regex>) ->
     FileResult::Matches(found)
 }
 
-/// Walks `root` (in parallel, honouring `.gitignore`) and returns the
-/// matching lines as `path:line: text`, sorted by path then line, plus the
-/// number of files skipped because they were not regular files, were over
-/// [`MAX_INPUT_BYTES`], or could not be read. Devices and FIFOs are never
-/// opened, so a stray `/dev/zero` in the tree cannot stall the search. The
-/// walk stops early once [`STOP_AFTER`] matches are in hand.
+/// What a search has found so far. Shared, so that a walk that is cut short
+/// still leaves its matches.
+#[derive(Default)]
+struct Found {
+    /// (display path, line number, line)
+    hits: Mutex<Vec<(String, usize, String)>>,
+    count: AtomicUsize,
+    skipped: AtomicUsize,
+}
+
+impl Found {
+    fn hits(&self) -> std::sync::MutexGuard<'_, Vec<(String, usize, String)>> {
+        self.hits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The matches as `path:line: text`, sorted by path then line, plus the
+    /// number of files skipped because they were not regular files, were over
+    /// [`MAX_INPUT_BYTES`], or could not be read.
+    fn take_sorted(&self) -> (Vec<String>, usize) {
+        let mut hits = std::mem::take(&mut *self.hits());
+        hits.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        let lines = hits
+            .into_iter()
+            .map(|(rel, n, text)| format!("{rel}:{n}: {text}"))
+            .collect();
+        (lines, self.skipped.load(Ordering::Relaxed))
+    }
+}
+
+/// Walks `root` (in parallel, honouring `.gitignore`) and adds the matching
+/// lines to `found`. Devices and FIFOs are never opened, so a stray
+/// `/dev/zero` in the tree cannot stall the search. The walk stops early once
+/// [`STOP_AFTER`] matches are in hand.
 fn collect_matches(
-    root: PathBuf,
-    display_root: PathBuf,
-    re: Regex,
+    walk: &Arc<Walk>,
+    root: &Path,
+    display_root: &Path,
+    re: &Regex,
     pattern: &str,
-) -> (Vec<String>, usize) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
+    found: &Found,
+) {
     let prefilter = file_prefilter(pattern);
-    let rel_of = |path: &std::path::Path| {
-        path.strip_prefix(&display_root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .into_owned()
-    };
-    let hits: Mutex<Vec<(String, usize, String)>> = Mutex::new(Vec::new());
-    let skipped = AtomicUsize::new(0);
-    let found = AtomicUsize::new(0);
-    let visit = |path: &std::path::Path| match search_file(path, &re, prefilter.as_ref()) {
-        FileResult::Skipped => {
-            skipped.fetch_add(1, Ordering::Relaxed);
-        }
-        FileResult::Matches(lines) if lines.is_empty() => {}
-        FileResult::Matches(lines) => {
-            found.fetch_add(lines.len(), Ordering::Relaxed);
-            let rel = rel_of(path);
-            let mut hits = hits
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            hits.extend(lines.into_iter().map(|(n, text)| (rel.clone(), n, text)));
+    let visit = |path: &Path| {
+        let result = {
+            let _reading = walk.reading(path);
+            search_file(path, re, prefilter.as_ref())
+        };
+        match result {
+            FileResult::Skipped => {
+                found.skipped.fetch_add(1, Ordering::Relaxed);
+            }
+            FileResult::Matches(lines) if lines.is_empty() => {}
+            FileResult::Matches(lines) => {
+                found.count.fetch_add(lines.len(), Ordering::Relaxed);
+                let rel = path.strip_prefix(display_root).unwrap_or(path);
+                let rel = rel.to_string_lossy();
+                found.hits().extend(
+                    lines
+                        .into_iter()
+                        .map(|(n, text)| (rel.to_string(), n, text)),
+                );
+            }
         }
     };
     if root.is_file() {
-        visit(&root);
-    } else {
-        let mut builder = walk_builder(&root);
-        builder.threads(crate::common::read_threads());
-        builder.build_parallel().run(|| {
-            Box::new(|entry| {
-                if found.load(Ordering::Relaxed) >= STOP_AFTER {
-                    return ignore::WalkState::Quit;
-                }
-                let Ok(entry) = entry else {
-                    return ignore::WalkState::Continue;
-                };
-                if !entry.file_type().is_none_or(|ft| ft.is_dir()) {
-                    visit(entry.path());
-                }
-                ignore::WalkState::Continue
-            })
-        });
+        visit(root);
+        return;
     }
-    let mut hits = hits
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    hits.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-    let out = hits
-        .into_iter()
-        .map(|(rel, n, text)| format!("{rel}:{n}: {text}"))
-        .collect();
-    (out, skipped.load(Ordering::Relaxed))
+    let mut builder = walk.builder(root, None);
+    builder.threads(crate::common::read_threads());
+    builder.build_parallel().run(|| {
+        Box::new(|entry| {
+            if walk.stopped() || found.count.load(Ordering::Relaxed) >= STOP_AFTER {
+                return ignore::WalkState::Quit;
+            }
+            let Ok(entry) = entry else {
+                return ignore::WalkState::Continue;
+            };
+            walk.visited(&entry);
+            if !entry.file_type().is_none_or(|ft| ft.is_dir()) {
+                visit(entry.path());
+            }
+            ignore::WalkState::Continue
+        })
+    });
 }
 
 fn truncate_line(line: &str) -> String {

@@ -49,12 +49,32 @@ struct MeterState {
     check_in_asked: bool,
     /// ... and the child answered it: it checked in.
     checked_in: bool,
+    /// The tools running right now, oldest first.
+    open_tools: Vec<String>,
 }
+
+/// What a child's row says between its tools, while it waits for the model.
+const THINKING: &str = "thinking";
 
 impl ChildMeter {
     fn snapshot(&self) -> (u32, u64) {
         let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
         (s.turns, s.usage.total())
+    }
+
+    /// Notes that a tool of the child started or ended; what the child is
+    /// doing now: the newest tool still running, or waiting for the model.
+    fn doing(&self, tool: &str, started: bool) -> String {
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if started {
+            s.open_tools.push(tool.to_string());
+        } else if let Some(at) = s.open_tools.iter().position(|open| open == tool) {
+            s.open_tools.remove(at);
+        }
+        s.open_tools
+            .last()
+            .cloned()
+            .unwrap_or_else(|| THINKING.to_string())
     }
 
     /// The child's own session id, once its run created one.
@@ -1313,8 +1333,9 @@ fn label_agent(label: &str) -> Option<String> {
 }
 
 /// What the parent sees of one event from a child's run. The child's own
-/// tool starts and finishes become heartbeats on its row (naming the tool),
-/// so they never show as the parent's tools. A subagent the child started
+/// tool starts and finishes become heartbeats on its row (naming the tool
+/// that runs, or [`THINKING`] when none does), so they never show as the
+/// parent's tools. A subagent the child started
 /// keeps its own events, tagged with this child as its parent.
 fn forward_child_activity(
     id: &str,
@@ -1322,15 +1343,17 @@ fn forward_child_activity(
     meter: &ChildMeter,
     activity: crate::ToolActivity,
 ) -> crate::ToolActivity {
+    let started = matches!(activity, crate::ToolActivity::Start { .. });
     match activity {
         crate::ToolActivity::Start { name, .. } | crate::ToolActivity::Done { name, .. } => {
             let (turns, tokens) = meter.snapshot();
+            let doing = meter.doing(&name, started);
             crate::ToolActivity::SubagentProgress {
                 id: id.to_string(),
                 label: label.to_string(),
                 turns,
                 tokens,
-                last_tool: Some(name),
+                last_tool: Some(doing),
                 session_id: meter.session(),
             }
         }
@@ -3051,6 +3074,32 @@ mod forward_tests {
             }
             other => panic!("expected a heartbeat, got {other:?}"),
         }
+    }
+
+    /// A row that still named a finished tool looked like a tool that hangs.
+    #[test]
+    fn a_heartbeat_names_the_running_tool_or_says_thinking() {
+        let (meter, _) = meter_with_session();
+        let doing = |activity: ToolActivity| match forward_child_activity(
+            "a1", "explore", &meter, activity,
+        ) {
+            ToolActivity::SubagentProgress { last_tool, .. } => last_tool.unwrap(),
+            other => panic!("expected a heartbeat, got {other:?}"),
+        };
+        let start = |name: &str| ToolActivity::Start {
+            name: name.into(),
+            call_id: None,
+        };
+        let done = |name: &str| ToolActivity::Done {
+            name: name.into(),
+            is_error: false,
+            bytes: 1,
+            call_id: None,
+        };
+        assert_eq!(doing(start("glob")), "glob");
+        assert_eq!(doing(start("read")), "read");
+        assert_eq!(doing(done("read")), "glob");
+        assert_eq!(doing(done("glob")), "thinking");
     }
 
     /// A subagent the child starts is tagged with the child as its parent;

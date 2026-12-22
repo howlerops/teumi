@@ -577,7 +577,9 @@ impl Drop for ServerChild {
     }
 }
 
-/// SIGTERM, then SIGKILL once [`KILL_GRACE`] has passed. Always reaps.
+/// SIGTERM, then SIGKILL once [`KILL_GRACE`] has passed, and reaps. A server
+/// that waits for a drive that does not answer cannot be killed until it
+/// does: after another [`KILL_GRACE`] the app quits without it.
 fn terminate(child: &mut Child) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
@@ -588,15 +590,23 @@ fn terminate(child: &mut Child) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    let deadline = Instant::now() + KILL_GRACE;
+    if gone_within(child, KILL_GRACE) {
+        return;
+    }
+    let _ = child.kill();
+    gone_within(child, KILL_GRACE);
+}
+
+/// Whether `child` has ended, waiting for it at most `limit`.
+fn gone_within(child: &mut Child, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
+            return true;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    false
 }
 
 #[cfg(test)]

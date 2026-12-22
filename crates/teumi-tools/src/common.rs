@@ -224,10 +224,14 @@ pub(crate) fn tool_err(
 /// A `WalkBuilder` used by `glob` and `grep`: skips hidden entries, honors
 /// `.gitignore` even outside git repositories, and never descends into
 /// build/vendor directories.
-pub(crate) fn walk_builder(root: &Path) -> ignore::WalkBuilder {
+/// `enter` decides about each entry that is left (below the root).
+pub(crate) fn walk_builder_with(
+    root: &Path,
+    enter: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
+) -> ignore::WalkBuilder {
     let mut builder = ignore::WalkBuilder::new(root);
     builder.hidden(true).git_ignore(true).require_git(false);
-    builder.filter_entry(|entry| {
+    builder.filter_entry(move |entry| {
         if entry.depth() == 0 {
             return true;
         }
@@ -235,7 +239,7 @@ pub(crate) fn walk_builder(root: &Path) -> ignore::WalkBuilder {
             && SKIPPED_DIRS
                 .iter()
                 .any(|d| entry.file_name().to_string_lossy() == *d);
-        !skip
+        !skip && enter(entry)
     });
     builder
 }

@@ -93,10 +93,14 @@ impl SpeculativeDriver {
                                 session_id: Some(session_id),
                             };
                             let outcome = match engine.tools.get(&name) {
-                                Some(tool) => tool
-                                    .execute(call.arguments.clone(), &ctx)
-                                    .await
-                                    .unwrap_or_else(|e| ToolOutcome::err(e.to_string())),
+                                Some(tool) => crate::fsguard::execute_tool(
+                                    tool,
+                                    &name,
+                                    call.arguments.clone(),
+                                    &ctx,
+                                )
+                                .await
+                                .unwrap_or_else(|e| ToolOutcome::err(e.to_string())),
                                 None => ToolOutcome::err("unknown tool"),
                             };
                             map.lock().unwrap().insert(speculative_key(&call), outcome);

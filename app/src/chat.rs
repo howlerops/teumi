@@ -1402,8 +1402,8 @@ impl Model {
                 labels: p.options.iter().map(|o| o.label.clone()).collect(),
             }),
             turn_summary: s.turn_summary_line.clone(),
-            tool_rows: s.tool_lines.clone(),
-            swarm_rows: s.subagent_rows.clone(),
+            tool_rows: aged_rows(&TOOL_ROWS_SEEN, &s.tool_lines, s.running, Instant::now()),
+            swarm_rows: aged_rows(&SWARM_ROWS_SEEN, &s.subagent_rows, s.running, Instant::now()),
             notes: s.last_note.iter().chain(s.last_error.iter()).cloned().collect(),
             reasoning: if s.show_reasoning {
                 reasoning_tail(&s.streaming_reasoning, 2)
@@ -2608,6 +2608,46 @@ fn run_elapsed(running: bool, now: Instant) -> String {
         return String::new();
     }
     elapsed_label(now.since(*started.get_or_insert(now)))
+}
+
+/// The live rows on screen (position and text) and when each was first drawn.
+type RowsSeen = Mutex<Vec<(usize, String, Instant)>>;
+static TOOL_ROWS_SEEN: RowsSeen = Mutex::new(Vec::new());
+static SWARM_ROWS_SEEN: RowsSeen = Mutex::new(Vec::new());
+
+/// `rows` with the time added to each live one that has not changed for a
+/// while (`teumi_view::agents::long_step_note`), so that a step that is stuck
+/// does not look like one that works. A row's clock starts when its text
+/// changes.
+fn aged_rows(seen: &RowsSeen, rows: &[String], running: bool, now: Instant) -> Vec<String> {
+    use teumi_view::agents::{live_row_tool, long_step_note};
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if !running {
+        seen.clear();
+        return rows.to_vec();
+    }
+    let mut next = Vec::new();
+    let out = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let Some(tool) = live_row_tool(row) else {
+                return row.clone();
+            };
+            let since = seen
+                .iter()
+                .find(|(at, text, _)| *at == i && text == row)
+                .map_or(now, |(_, _, since)| *since);
+            next.push((i, row.clone(), since));
+            let ms = u64::try_from(now.since(since).as_millis()).unwrap_or(u64::MAX);
+            match long_step_note(tool, ms) {
+                Some(note) => format!("{row} · {note}"),
+                None => row.clone(),
+            }
+        })
+        .collect();
+    *seen = next;
+    out
 }
 
 /// A turn's running time in short words: "8s", then "1m 05s".
@@ -4640,6 +4680,29 @@ mod tests {
         assert_eq!(slash_more_label(20, 0, 8), "\u{2193} 12 more");
         assert_eq!(slash_more_label(20, 12, 8), "\u{2191} 12 more");
         assert_eq!(slash_more_label(20, 4, 8), "\u{2191} 4 \u{b7} \u{2193} 8 more");
+    }
+
+    #[test]
+    fn a_live_row_that_does_not_change_says_for_how_long() {
+        use std::time::Duration;
+        let seen: RowsSeen = Mutex::new(Vec::new());
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let rows = |tool: &str| {
+            vec![
+                "✓ explore · a · done · 1 turn · 5 tok".to_string(),
+                format!("⏵ explore · b · 1 turn · 9 tok · now {tool}"),
+            ]
+        };
+        assert_eq!(aged_rows(&seen, &rows("read"), true, at(0)), rows("read"));
+        assert_eq!(aged_rows(&seen, &rows("read"), true, at(4)), rows("read"));
+        let stuck = aged_rows(&seen, &rows("read"), true, at(344));
+        assert_eq!(stuck[0], rows("read")[0], "a finished row has no clock");
+        assert!(stuck[1].ends_with("now read · no answer for 5m 44s"), "{stuck:?}");
+        // The next step starts a new clock, and so does the next run.
+        assert_eq!(aged_rows(&seen, &rows("thinking"), true, at(345)), rows("thinking"));
+        aged_rows(&seen, &[], false, at(400));
+        assert_eq!(aged_rows(&seen, &rows("thinking"), true, at(500)), rows("thinking"));
     }
 
     #[test]
