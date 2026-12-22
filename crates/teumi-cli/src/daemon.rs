@@ -114,6 +114,7 @@ impl Daemon {
             if let Ok(pid) = pid_file() {
                 let _ = std::fs::remove_file(&pid);
             };
+            teumi_core::jobs::stop_all_now();
             std::process::exit(0);
         });
 
@@ -263,6 +264,7 @@ async fn handle_request(
             if let Ok(pid) = pid_file() {
                 let _ = std::fs::remove_file(&pid);
             };
+            teumi_core::jobs::stop_all_now();
             std::process::exit(0);
         }
         other => {

@@ -19,8 +19,8 @@ pub mod client;
 
 use serde::{Deserialize, Serialize};
 use teumi_types::{
-    AgentState, Attachment, Effort, ModelRoles, Phase, PlanItem, RunSummary, SandboxPolicy,
-    SessionEvent, StreamDelta, ToolActivity, ToolCall, Usage,
+    AgentState, Attachment, BackgroundJob, Effort, ModelRoles, Phase, PlanItem, RunSummary,
+    SandboxPolicy, SessionEvent, StreamDelta, ToolActivity, ToolCall, Usage,
 };
 use teumi_view::ToolEvent;
 use uuid::Uuid;
@@ -1243,6 +1243,8 @@ pub enum WireToolActivity {
         ok: bool,
         brief: String,
     },
+    /// Mirror of core `ToolActivity::Job`.
+    Job { job: BackgroundJob },
 }
 
 impl From<&ToolActivity> for WireToolActivity {
@@ -1322,6 +1324,7 @@ impl From<&ToolActivity> for WireToolActivity {
                 ok: *ok,
                 brief: brief.clone(),
             },
+            ToolActivity::Job { job } => Self::Job { job: job.clone() },
         }
     }
 }
@@ -1398,6 +1401,7 @@ impl From<WireToolActivity> for ToolActivity {
                 ok,
                 brief,
             },
+            WireToolActivity::Job { job } => Self::Job { job },
         }
     }
 }

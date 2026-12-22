@@ -18,7 +18,8 @@ use teumi_core::{Tool, ToolCtx, ToolOutcome, ToolSpec};
 
 const NAME: &str = "verify";
 const MAX_BYTES: usize = 10 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(120);
+/// A full test suite on a cold build runs for minutes.
+const TIMEOUT: Duration = Duration::from_secs(600);
 
 pub struct VerifyTool {
     command: String,
