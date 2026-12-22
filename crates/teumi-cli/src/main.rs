@@ -1629,7 +1629,9 @@ fn build_agent_opt(
             .verify
             .as_ref()
             .and_then(|v| v.spec_checks)
-            .map_or(teumi_core::SpecChecks::Off, |s| s.0),
+            // Default "auto": +2 of 20 passes on the spec-heavy tiers in the
+            // eval (evals/PERFORMANCE.md); only spec-driven runs pay the turn.
+            .map_or(teumi_core::SpecChecks::Auto, |s| s.0),
         bash_interceptor: cfg
             .tools
             .as_ref()

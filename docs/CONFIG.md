@@ -168,7 +168,7 @@ call on the diff.
 | Key | Type | Default | Effect |
 |---|---|---|---|
 | `command` | string | none | Shell command for the project's checks, for example `cargo test --quiet`. Registers the `verify` tool (not registered when empty or absent). After a run that changed files, the finish gate re-runs it and feeds failures back, for at most two rounds. |
-| `spec_checks` | `"off"`, `"auto"`, `"always"` | `"off"` | One extra turn on spec-driven runs. When a run that changed files is about to finish and the task cites a spec or contract, or a changed file's doc comment states rules, the model lists the spec rules the visible tests miss (at most 8), asserts them in a throwaway script under the OS temp dir (never in the repo), runs it, fixes any failure and replies in one line. It runs at most once per run, needs three turns and 10% of the token and spend budgets left, and does not count as a workspace change. `auto` skips it when an independent review runs anyway; `always` runs both. `true` means `auto`. |
+| `spec_checks` | `"off"`, `"auto"`, `"always"` | `"auto"` | One extra turn on spec-driven runs. When a run that changed files is about to finish and the task cites a spec or contract, or a changed file's doc comment states rules, the model lists the spec rules the visible tests miss (at most 8), asserts them in a throwaway script under the OS temp dir (never in the repo), runs it, fixes any failure and replies in one line. It runs at most once per run, needs three turns and 10% of the token and spend budgets left, and does not count as a workspace change. `auto` skips it when an independent review runs anyway; `always` runs both. `true` means `auto`. |
 
 ## [compaction]
 
