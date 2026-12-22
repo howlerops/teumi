@@ -76,13 +76,23 @@ request is sent.
 
 ## Deploy (one command)
 
-Deploying runs in your own Cloudflare login. Build and sync the web app
-first (see Web app above), then:
+Deploying runs in your own Cloudflare login. One command builds the web app,
+syncs it into `public/app/`, deploys the production env and checks that the
+app answers:
 
 ```sh
-npx wrangler login   # once, with your own account
-npx wrangler deploy --env production  # https://bridge.howlerops.com (also https://modron-bridge.<you>.workers.dev)
+npx wrangler login                     # once, with your own account
+sh cloud/bridge/scripts/deploy.sh      # https://bridge.howlerops.com (also https://modron-bridge.<you>.workers.dev)
+sh cloud/bridge/scripts/deploy.sh --dry-run   # everything but the deploy
 ```
+
+The script brings its own pinned toolchain where yours differs (nsh 0.6,
+wasm-bindgen 0.2.130, the wasm32 Rust target; on macOS it needs Homebrew LLVM,
+`brew install llvm`, because Apple clang cannot target wasm32), cached under
+`~/.cache/teumi-deploy`, without replacing anything you have installed. It
+never touches Worker secrets. Deploying by hand works too: build and sync the
+web app first (see Web app above), then `npx wrangler deploy --env production`.
+Deploying without the bundle serves 404 at `/app/`.
 
 Then from the machine running `teumi serve`:
 
