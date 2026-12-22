@@ -45,6 +45,7 @@ mod terminal {
     use teumi_app::{
         chat::link,
         demo::Player,
+        painter::{rewrite, CellBackend, Repair, Rows},
         session::{self, Live, LiveOptions, Status},
         startup::{self, Args, Plan, ServerChild, ServerSpec},
         App,
@@ -333,7 +334,7 @@ mod terminal {
         install_panic_hook();
         let log = log_path();
         session::trace(format!("plan {plan:?}"));
-        let (live, mut server) = match plan {
+        let (live, server) = match plan {
             Plan::Demo => (None, None),
             Plan::Connect { url, .. } => {
                 (Some(connect(&args, url, token, held_sessions(&sessions_dir))), None)
@@ -355,8 +356,13 @@ mod terminal {
                     working_dir: args.working_dir.clone(),
                     sessions_dir: args.sessions_dir.clone(),
                 };
+                startup::stop_on_signal(restore_terminal);
                 match ServerChild::start(&spec, startup::START_TIMEOUT) {
-                    Ok(child) => {
+                    Ok(mut child) => {
+                        // Before anything can end the app: it stays up then too.
+                        if args.keep_server {
+                            child.detach();
+                        }
                         drop(default_turn);
                         let held = held_sessions(&sessions_dir);
                         (Some(connect(&args, url, token, held)), Some(child))
@@ -370,11 +376,6 @@ mod terminal {
             live.status.set_note(teumi_mobile_core::view::OWN_SERVER_NOTE);
         }
         let outcome = run(live);
-        if args.keep_server {
-            if let Some(child) = server.as_mut() {
-                child.detach();
-            }
-        }
         // The app's own server stops here (unless --keep-server).
         drop(server);
         let (outcome, session) = match outcome {
@@ -474,8 +475,9 @@ mod terminal {
         }
         let (start, mut demo) = (Instant::now(), Player::default());
         let mut last_ctrl_c: Option<Instant> = None;
+        let mut repair = Repair::default();
         let result = (|| -> io::Result<()> {
-            let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+            let mut term = Terminal::new(CellBackend(CrosstermBackend::new(io::stdout())))?;
             teumi_app::plain::run_app(&mut term, &mut view, |wait| {
                 if status.fatal().is_some() || teumi_app::chat::quit_requested() {
                     return Ok(RunEvent::Exit);
@@ -487,6 +489,9 @@ mod terminal {
                     None => {
                         redraw |= demo.pump(&mut host, start.elapsed().as_millis() as u64);
                     }
+                }
+                if let Some(rows) = repair.tick(host.running(), Instant::now()) {
+                    rewrite(rows);
                 }
                 // A running turn wakes at the animation period, so the spinner moves
                 // during silent waits; an idle app waits for input (no deadline).
@@ -522,7 +527,19 @@ mod terminal {
                         {
                             RunEvent::Exit
                         }
+                        // Ctrl+L: the shell's "clean up the screen" key.
+                        Event::Key(k)
+                            if k.kind == KeyEventKind::Press
+                                && k.code == K::Char('l')
+                                && k.modifiers == M::CONTROL =>
+                        {
+                            rewrite(Rows::All);
+                            RunEvent::Redraw
+                        }
                         Event::Key(k) if k.kind == KeyEventKind::Press => {
+                            if let Some(rows) = repair.key(Instant::now()) {
+                                rewrite(rows);
+                            }
                             host.filter(key_input(k)).map_or(RunEvent::Redraw, RunEvent::Input)
                         }
                         Event::Paste(text) => RunEvent::Input(Input::Paste(text)),

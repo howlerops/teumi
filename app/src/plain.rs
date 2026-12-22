@@ -18,6 +18,7 @@ use ratatui::style::{Color, Modifier};
 use ratatui::Terminal;
 
 use crate::chat::{composer_text, PROMPT_GLYPH};
+use crate::painter;
 
 /// The rows of the composer the most rows can take before the rule under it.
 const MAX_ROWS: u16 = 16;
@@ -25,11 +26,12 @@ const MAX_ROWS: u16 = 16;
 /// Clears the field marks from the composer's rows in `buffer`: the
 /// composer is the last row that starts with the prompt mark right under a
 /// rule across the whole width, with the rows after it up to the next rule.
-/// `empty` dims the placeholder.
-pub fn plain_composer(buffer: &mut Buffer, empty: bool) {
+/// `empty` dims the placeholder. Returns the row of the rule above the
+/// composer, when the screen has one.
+pub fn plain_composer(buffer: &mut Buffer, empty: bool) -> Option<u16> {
     let area = buffer.area;
     if area.width == 0 || area.height < 2 {
-        return;
+        return None;
     }
     let glyph = PROMPT_GLYPH.trim_end();
     let rule = |buffer: &Buffer, y: u16| {
@@ -41,9 +43,7 @@ pub fn plain_composer(buffer: &mut Buffer, empty: bool) {
         let at = (area.x..area.right()).find(|&x| buffer[(x, y)].symbol() != " ")?;
         (buffer[(at, y)].symbol() == glyph && rule(buffer, y - 1)).then_some((at, y))
     });
-    let Some((at, top)) = start else {
-        return;
-    };
+    let (at, top) = start?;
     let ground = buffer[(at, top - 1)].bg;
     let end = (top..area.bottom().min(top + MAX_ROWS))
         .find(|&y| y > top && rule(buffer, y))
@@ -65,9 +65,19 @@ pub fn plain_composer(buffer: &mut Buffer, empty: bool) {
             }
         }
     }
+    Some(top - 1)
 }
 
-/// NSH's `run_app` loop, with the composer drawn plain on each frame.
+/// Finishes a frame NSH rendered into `buffer`: no control characters, the
+/// composer drawn plain (`empty` dims its placeholder), and the rows a
+/// [`painter::rewrite`] asked for marked.
+pub fn finish_frame(buffer: &mut Buffer, empty: bool) {
+    painter::no_controls(buffer);
+    let composer = plain_composer(buffer, empty);
+    painter::mark_rewrite(buffer, composer);
+}
+
+/// NSH's `run_app` loop, with [`finish_frame`] on each frame.
 pub fn run_app<B: Backend>(
     terminal: &mut Terminal<B>,
     view: &mut AppView,
@@ -80,14 +90,17 @@ pub fn run_app<B: Backend>(
         let mut focused = true;
         let mut repaint = false;
         loop {
-            if redraw || view.next_frame_deadline().is_some_and(|due| due <= Instant::now()) {
+            if redraw
+                || painter::rewrite_waits()
+                || view.next_frame_deadline().is_some_and(|due| due <= Instant::now())
+            {
                 if std::mem::take(&mut repaint) {
                     terminal.clear()?;
                 }
                 terminal.draw(|frame| {
                     let area = frame.area();
                     view.render(frame, area);
-                    plain_composer(frame.buffer_mut(), composer_text().is_empty());
+                    finish_frame(frame.buffer_mut(), composer_text().is_empty());
                 })?;
                 redraw = false;
             }

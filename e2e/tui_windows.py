@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Open several terminal windows of plain `teumi` at once, for e2e T5 (run by
+"""Open several terminal windows of plain `teumi` at once, for e2e T7 (run by
 run.mjs, python3 -I).
 
 Config (JSON file path in argv[1]): teumi (the CLI), app (teumi-app-tui), home

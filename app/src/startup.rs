@@ -11,6 +11,7 @@ use std::{
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicI32, Ordering},
     time::{Duration, Instant},
 };
 
@@ -629,7 +630,9 @@ impl ServerChild {
             cmd.env("HOME", home);
         }
         cmd.stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::from(err));
+        own_session(&mut cmd);
         let child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", spec.bin.display()))?;
+        OWNED_SERVER.store(child.id() as i32, Ordering::SeqCst);
         let mut server = Self { child, keep: false };
         let addr: Option<SocketAddr> = match &spec.socket {
             Some(_) => None,
@@ -676,6 +679,7 @@ impl ServerChild {
     /// Leaves the server running when the app exits (`--keep-server`).
     pub fn detach(&mut self) {
         self.keep = true;
+        OWNED_SERVER.store(0, Ordering::SeqCst);
     }
 }
 
@@ -683,7 +687,71 @@ impl Drop for ServerChild {
     fn drop(&mut self) {
         if !self.keep {
             terminate(&mut self.child);
+            OWNED_SERVER.store(0, Ordering::SeqCst);
         }
+    }
+}
+
+/// Starts `cmd` in a session of its own, so it and every process it starts
+/// have no terminal. Its output goes to a file already, but the terminal
+/// stays reachable without it: the macOS kernel writes notices such as "nfs
+/// server ...: is alive again" to the terminal of the process whose read
+/// waits on a stalled mount, and `sudo` or `ssh` ask for a password on
+/// `/dev/tty`. Both would land in the middle of the app's screen.
+fn own_session(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the hook runs in the forked child before exec and makes one
+    // async-signal-safe call. A fresh child leads no process group, so
+    // setsid cannot fail there; a failure would only leave the terminal as
+    // it was, so it does not stop the server from starting.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+}
+
+/// The running server the app has to stop when it exits (0: none).
+static OWNED_SERVER: AtomicI32 = AtomicI32::new(0);
+
+/// From here on a closed terminal (SIGHUP) or a SIGTERM stops the app's
+/// server, runs `restore` and ends the process. The server is in a session
+/// of its own, so the terminal's SIGHUP no longer reaches it. This has its
+/// own thread: the terminal loop may never see the signal, because crossterm
+/// does not return from reading a terminal that is gone.
+pub fn stop_on_signal(restore: impl FnOnce() + Send + 'static) {
+    use signal_hook::consts::{SIGHUP, SIGTERM};
+    let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGHUP, SIGTERM]) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        if let Some(signal) = signals.forever().next() {
+            stop_owned_server();
+            restore();
+            std::process::exit(128 + signal);
+        }
+    });
+}
+
+/// [`terminate`] without the [`Child`], which the main thread holds. The
+/// process id is safe to signal: only this process can reap it.
+fn stop_owned_server() {
+    let pid = OWNED_SERVER.swap(0, Ordering::SeqCst);
+    if pid == 0 {
+        return;
+    }
+    // SAFETY: plain system calls on a child of this process.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+        let deadline = Instant::now() + KILL_GRACE;
+        while Instant::now() < deadline {
+            if libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) != 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        libc::kill(pid, libc::SIGKILL);
     }
 }
 
