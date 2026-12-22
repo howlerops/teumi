@@ -2162,10 +2162,10 @@ impl Engine {
                     .extend(ids.iter().filter_map(|i| i.as_str().map(String::from)));
             }
             // Delegated spend (Phase 5c A2): usage spent behind a tool's
-            // interface joins the governor and the run totals — honest
-            // accounting to the token.
+            // interface joins the governor (by price weight, see
+            // `feed_delegated`) and the run totals at full count.
             if let Some(usage) = outcome.usage {
-                state.governor.feed_turn(usage);
+                state.governor.feed_delegated(usage);
                 // The child priced its own turns at its own models; only a
                 // tool that reports no spend is charged at this turn's model.
                 let meta = outcome.meta.as_ref();
