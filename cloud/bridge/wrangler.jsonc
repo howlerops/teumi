@@ -64,6 +64,9 @@
     "production": {
       "name": "modron-bridge",
       "routes": [{ "pattern": "bridge.howlerops.com", "custom_domain": true }],
+      // Keep the workers.dev address on for clients set up before the domain
+      // (wrangler turns it off by default once a route is configured).
+      "workers_dev": true,
       "durable_objects": {
         "bindings": [
           { "name": "BRIDGE", "class_name": "SessionBridge" },
