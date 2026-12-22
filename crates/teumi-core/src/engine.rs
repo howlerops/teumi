@@ -2130,7 +2130,7 @@ impl Engine {
                 );
             }
             is_gated(&call.name)
-                && self.config.approvals.mode != ApprovalMode::ApproveAll
+                && self.config.approval_mode() != ApprovalMode::ApproveAll
                 && !self.config.approvals.allow.iter().any(|a| a == &call.name)
         };
         // A speculative result was computed mid-stream, before this turn's
@@ -3054,7 +3054,7 @@ impl Engine {
                 // gated tool reach the approver there (falls through to
                 // the mode's refusal).
                 RuleEffect::Ask
-                    if self.config.approvals.mode == ApprovalMode::Deny && is_gated(name) => {}
+                    if self.config.approval_mode() == ApprovalMode::Deny && is_gated(name) => {}
                 RuleEffect::Ask => {
                     // Forced to the approver even when ungated, allow-listed
                     // or ApproveAll. Without an approver it cannot be asked.
@@ -3066,7 +3066,7 @@ impl Engine {
                         verdict.rule
                     ));
                 }
-                RuleEffect::Allow if self.config.approvals.mode != ApprovalMode::Deny => {
+                RuleEffect::Allow if self.config.approval_mode() != ApprovalMode::Deny => {
                     return Admission::Run;
                 }
                 RuleEffect::Allow => {}
@@ -3075,11 +3075,11 @@ impl Engine {
         let explicitly_allowed = listed(&self.config.approvals.allow);
         if !is_gated(name)
             || explicitly_allowed
-            || self.config.approvals.mode == ApprovalMode::ApproveAll
+            || self.config.approval_mode() == ApprovalMode::ApproveAll
         {
             return Admission::Run;
         }
-        if self.config.approvals.mode == ApprovalMode::Ask && self.config.approver.is_some() {
+        if self.config.approval_mode() == ApprovalMode::Ask && self.config.approver.is_some() {
             // `delegate` starts no prompt of its own (H3b): the child's
             // gated calls are what the approver sees, each tagged with the
             // child's label. Deny entries, deny rules and ask rules have
@@ -3089,7 +3089,7 @@ impl Engine {
             }
             return Admission::Ask;
         }
-        let mode = self.config.approvals.mode;
+        let mode = self.config.approval_mode();
         tracing::warn!(
             tool = %name,
             mode = ?mode,

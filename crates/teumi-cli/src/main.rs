@@ -106,6 +106,27 @@ impl SandboxChoice {
     }
 }
 
+/// `--approval-mode` choices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ApprovalChoice {
+    /// Prompt before each command, edit or MCP call.
+    Ask,
+    /// Run them without asking (default).
+    Yolo,
+    /// Refuse them.
+    Deny,
+}
+
+impl ApprovalChoice {
+    fn mode(self) -> teumi_core::ApprovalMode {
+        match self {
+            Self::Ask => teumi_core::ApprovalMode::Ask,
+            Self::Yolo => teumi_core::ApprovalMode::ApproveAll,
+            Self::Deny => teumi_core::ApprovalMode::Deny,
+        }
+    }
+}
+
 #[derive(Subcommand, Clone)]
 enum Command {
     /// Team mode: plan the task into up to N independent items, run each in
@@ -579,13 +600,17 @@ struct Cli {
     /// Disable autocompaction for this run.
     #[arg(long, global = true)]
     no_compact: bool,
-    /// Approve every mutating tool (bash/write/edit) for this run. Without
-    /// it, Ask-mode prompts on the terminal when one is attached and blocks
-    /// otherwise (with an explanation on stderr).
-    #[arg(long, global = true)]
+    /// Whether commands, file edits and MCP calls run without asking.
+    /// Default: config `[permissions] mode`, else yolo. `ask` prompts on the
+    /// terminal, and blocks when there is none. `deny` and `ask` rules, plan
+    /// mode, the sandbox and budgets hold in every mode.
+    #[arg(long, value_enum, value_name = "MODE", global = true)]
+    approval_mode: Option<ApprovalChoice>,
+    /// The same as --approval-mode yolo.
+    #[arg(long, global = true, conflicts_with = "approval_mode")]
     approve_all: bool,
-    /// Alias for --approve-all (the Claude Code / Codex convention).
-    #[arg(long, global = true)]
+    /// The same as --approval-mode yolo (the Claude Code / Codex convention).
+    #[arg(long, global = true, conflicts_with = "approval_mode")]
     yolo: bool,
     /// Run as a named persona from [agents] in config (system prompt, forced
     /// model, tool lists).
@@ -616,6 +641,33 @@ struct Cli {
     /// documents. PDF extraction uses pdftotext when installed.
     #[arg(long, global = true)]
     attach: Vec<PathBuf>,
+}
+
+impl Cli {
+    /// The approval mode the flags ask for, if any.
+    fn approval_flag(&self) -> Option<teumi_core::ApprovalMode> {
+        if self.approve_all || self.yolo {
+            return Some(teumi_core::ApprovalMode::ApproveAll);
+        }
+        self.approval_mode.map(ApprovalChoice::mode)
+    }
+}
+
+/// Once per user: say that this run works without asking, when that is only
+/// the default. The terminal app shows its own line (same marker file).
+fn note_yolo_default(approvals: &teumi_core::ApprovalPolicy) {
+    if !approvals.mode_defaulted || approvals.mode != teumi_core::ApprovalMode::ApproveAll {
+        return;
+    }
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    if teumi_core::brand::first_time(&teumi_core::brand::yolo_note_marker(&home)) {
+        eprintln!(
+            "note: teumi runs commands and edits files without asking (yolo mode). To be asked \
+             first, use --approval-mode ask or set [permissions] mode = \"ask\" in config.toml."
+        );
+    }
 }
 
 /// Moves `~/.modron`, `~/.config/modron` and the state directory to their
@@ -1164,6 +1216,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         }),
         &mcp,
     )?;
+    note_yolo_default(&agent.engine.config.approvals);
     let compaction_tail_messages = agent.engine.config.compaction.tail_messages;
 
     // Events already in the log before this invocation — used to scope the
@@ -1525,6 +1578,30 @@ fn build_agent_opt(
         .as_ref()
         .and_then(|r| r.independent)
         .unwrap_or(config::IndependentReview::Off);
+    let approval_flag = cli.approval_flag();
+    let mut store = JsonlSessionStore::new(&sessions_dir);
+    if let Some(mode) = approval_flag {
+        // The flag's mode is kept with the sessions it starts or continues,
+        // so a later resume without the flag does not become looser.
+        store = store.with_new_session_mode(mode);
+        if let (Some(id), true) = (
+            cli.resume.flatten(),
+            mode != teumi_core::ApprovalMode::ApproveAll,
+        ) {
+            if let Err(err) = store.save_approval_mode(id, mode) {
+                tracing::warn!(error = %err, "the approval mode was not saved with the session");
+            }
+        }
+    }
+    let store = Arc::new(store);
+    let (approval_mode, mode_defaulted) = config::resolve_approval_mode(
+        approval_flag,
+        cfg.permissions.as_ref().and_then(|p| p.mode.as_deref()),
+        cli.resume
+            .flatten()
+            .and_then(|id| store.saved_approval_mode(id)),
+    )
+    .map_err(anyhow::Error::msg)?;
     let mut engine_config = EngineConfig {
         working_dir: working_dir.clone(),
         system: persona
@@ -1547,11 +1624,8 @@ fn build_agent_opt(
         memory_root: Some(memory_root.clone()),
         approvals: {
             let mut approvals = teumi_core::ApprovalPolicy {
-                mode: if cli.approve_all || cli.yolo {
-                    teumi_core::ApprovalMode::ApproveAll
-                } else {
-                    teumi_core::ApprovalMode::Ask
-                },
+                mode: approval_mode,
+                mode_defaulted,
                 non_interactive: !interactive,
                 allow: cli.allow.clone(),
                 deny: cli.deny.clone(),
@@ -1570,6 +1644,7 @@ fn build_agent_opt(
             }
             approvals
         },
+        approval_hold: Default::default(),
         max_cost_usd: cli.max_cost,
         steer: None,
         phase: teumi_core::Phase::Build,
@@ -1618,11 +1693,8 @@ fn build_agent_opt(
             }
             policy
         },
-        approver: if cli.approve_all || cli.yolo {
-            None
-        } else {
-            sinks.approver
-        },
+        // Attached in yolo too: an `ask` rule still prompts there.
+        approver: sinks.approver,
         async_router,
         self_check_on_finish: true,
         spec_checks: cfg
@@ -1758,7 +1830,6 @@ fn build_agent_opt(
         }
     }
 
-    let store = Arc::new(JsonlSessionStore::new(&sessions_dir));
     let mut registry = default_registry_with_memory(&memory_root);
     if let Some(verify) = cfg.verify.as_ref().filter(|v| !v.command.trim().is_empty()) {
         registry.register(Arc::new(VerifyTool::new(&verify.command)));
@@ -2320,6 +2391,20 @@ fn run_doctor(cfg: &config::Config, working_dir: &Path) -> anyhow::Result<()> {
             path.display()
         ),
         None => println!("  · no home directory found; config unavailable"),
+    }
+
+    println!("\napproval mode:");
+    let configured = cfg.permissions.as_ref().and_then(|p| p.mode.as_deref());
+    match config::resolve_approval_mode(None, configured, None) {
+        Ok((mode, true)) => println!(
+            "  {} (default; [permissions] mode in config.toml changes it)",
+            mode.word()
+        ),
+        Ok((mode, false)) => println!("  {} (set in config.toml)", mode.word()),
+        Err(err) => {
+            healthy = false;
+            println!("  ✗ {err}");
+        }
     }
 
     // Git (worktree isolation + checkpoints).
@@ -3799,6 +3884,11 @@ async fn run_chat(cli: &Cli, cfg: &config::Config) -> anyhow::Result<()> {
         &mcp,
     )?;
     println!("teumi chat — one session, streaming answers. /exit or Ctrl-D to quit.");
+    println!(
+        "approval mode: {}",
+        agent.engine.config.approvals.mode.word()
+    );
+    note_yolo_default(&agent.engine.config.approvals);
     if let Some(tag) = crate::upgrade::startup_update_notice() {
         println!("⬆ teumi {tag} is available — run `teumi upgrade`");
     }

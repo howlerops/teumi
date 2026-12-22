@@ -24,7 +24,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use teumi_core::{Error, ForkOrigin, Result, SessionEvent, SessionId, SessionMeta, SessionStore};
+use teumi_core::{
+    ApprovalMode, Error, ForkOrigin, Result, SessionEvent, SessionId, SessionMeta, SessionStore,
+};
 use uuid::Uuid;
 
 /// Monotonic suffix for meta temp file names. Together with the pid and the
@@ -111,6 +113,9 @@ struct Inner {
     /// server's BroadcastingStore already serializes per session; this
     /// guards direct engine use and keeps the caches coherent regardless.
     locks: Mutex<HashMap<SessionId, Arc<std::sync::Mutex<()>>>>,
+    /// Saved into the meta of every session this store creates (see
+    /// [`JsonlSessionStore::with_new_session_mode`]).
+    new_session_mode: Option<String>,
 }
 
 /// Whether an event counts toward a session's `message_count` (the sessions
@@ -233,6 +238,7 @@ impl Inner {
         let mut meta = self.meta_for(id)?;
         if let Ok(disk) = self.read_meta(id) {
             meta.message_count = meta.message_count.max(disk.message_count);
+            meta.approval_mode = disk.approval_mode;
         }
         meta.updated_at = teumi_types::Timestamp::now();
         if meta_bump {
@@ -320,6 +326,24 @@ impl Inner {
         Ok(())
     }
 
+    /// Set (or clear, with `None`) the saved approval mode in the meta.
+    fn set_approval_mode_sync(&self, id: SessionId, word: Option<String>) -> Result<()> {
+        let guard = self.session_lock(id);
+        let _held = guard.lock().unwrap_or_else(|e| e.into_inner());
+        let mut meta = self.meta_for(id)?;
+        if let Ok(disk) = self.read_meta(id) {
+            meta.message_count = meta.message_count.max(disk.message_count);
+        }
+        meta.approval_mode = word;
+        self.write_meta(&meta)?;
+        self.caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .metas
+            .insert(id, meta);
+        Ok(())
+    }
+
     fn create_session_sync(
         &self,
         title: &str,
@@ -334,6 +358,7 @@ impl Inner {
             updated_at: now,
             message_count: 0,
             forked_from: None,
+            approval_mode: self.new_session_mode.clone(),
         };
         // Drop any cached handle first: File::create truncates, and a stale
         // cached offset would silently append after the truncation point.
@@ -453,6 +478,7 @@ impl Inner {
         let mut meta = self.meta_for(id)?;
         if let Ok(disk) = self.read_meta(id) {
             meta.message_count = meta.message_count.max(disk.message_count);
+            meta.approval_mode = disk.approval_mode;
         }
         meta.updated_at = teumi_types::Timestamp::now();
         meta.message_count = meta.message_count.saturating_add(meta_bumps as u32);
@@ -552,6 +578,7 @@ impl JsonlSessionStore {
             updated_at: now,
             message_count: 0,
             forked_from: None,
+            approval_mode: None,
         });
         if let Some(title) = title {
             meta.title = title.to_string();
@@ -579,6 +606,23 @@ impl JsonlSessionStore {
                 root: root.into(),
                 caches: Mutex::new(Caches::default()),
                 locks: Mutex::new(HashMap::new()),
+                new_session_mode: None,
+            }),
+        }
+    }
+
+    /// Every session this store creates is saved with `mode` (yolo saves
+    /// nothing, like [`SessionStore::save_approval_mode`]). For a process
+    /// started with an explicit approval mode: its sessions keep it when
+    /// they are resumed without the flag.
+    pub fn with_new_session_mode(self, mode: ApprovalMode) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                root: self.inner.root.clone(),
+                caches: Mutex::new(Caches::default()),
+                locks: Mutex::new(HashMap::new()),
+                new_session_mode: (mode != ApprovalMode::ApproveAll)
+                    .then(|| mode.word().to_string()),
             }),
         }
     }
@@ -625,6 +669,18 @@ impl SessionStore for JsonlSessionStore {
         self.block(move |inner| inner.event_count_sync(id)).await
     }
 
+    /// Read from the file, not the cache: another process may have set it.
+    /// A word this version does not know counts as `ask`.
+    fn saved_approval_mode(&self, id: SessionId) -> Option<ApprovalMode> {
+        let word = self.inner.read_meta(id).ok()?.approval_mode?;
+        Some(ApprovalMode::parse(&word).unwrap_or(ApprovalMode::Ask))
+    }
+
+    fn save_approval_mode(&self, id: SessionId, mode: ApprovalMode) -> Result<()> {
+        let word = (mode != ApprovalMode::ApproveAll).then(|| mode.word().to_string());
+        self.inner.set_approval_mode_sync(id, word)
+    }
+
     /// Fork at a user turn (Program V4): create the new transcript, record
     /// its lineage in meta, then copy the kept prefix in one batch. The
     /// trait default appends without creating, which a file store refuses.
@@ -640,6 +696,10 @@ impl SessionStore for JsonlSessionStore {
         };
         self.block(move |inner| inner.set_forked_from_sync(id, origin))
             .await?;
+        // A fork of a session that asks asks too.
+        if let Some(mode) = self.saved_approval_mode(from) {
+            self.save_approval_mode(id, mode)?;
+        }
         self.append_batch(id, &events[..cut]).await?;
         Ok(id)
     }
@@ -1333,6 +1393,42 @@ mod fork_lineage_tests {
             .to_string();
         assert!(err.contains("out of range"), "{err}");
         assert_eq!(store.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_approval_mode_is_kept_in_the_meta_and_yolo_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path());
+        let id = store.create_session("s").await.unwrap().id;
+        assert_eq!(store.saved_approval_mode(id), None);
+        let path = dir.path().join(format!("{id}.meta.json"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("approval_mode"), "absent when unset: {text}");
+
+        // Another process chooses; this one's next append keeps the choice.
+        JsonlSessionStore::new(dir.path())
+            .save_approval_mode(id, ApprovalMode::Ask)
+            .unwrap();
+        let task = SessionEvent::Task { text: "t".into() };
+        store.append(id, &task).await.unwrap();
+        assert_eq!(store.saved_approval_mode(id), Some(ApprovalMode::Ask));
+        let fork = store.fork_at(id, None).await.unwrap();
+        assert_eq!(store.saved_approval_mode(fork), Some(ApprovalMode::Ask));
+
+        store
+            .save_approval_mode(id, ApprovalMode::ApproveAll)
+            .unwrap();
+        assert_eq!(store.saved_approval_mode(id), None);
+
+        // A word from a newer version reads as ask, never as yolo.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let newer = text.replacen('{', "{\"approval_mode\":\"ask-cached\",", 1);
+        std::fs::write(&path, newer).unwrap();
+        assert_eq!(store.saved_approval_mode(id), Some(ApprovalMode::Ask));
+
+        let asking = JsonlSessionStore::new(dir.path()).with_new_session_mode(ApprovalMode::Deny);
+        let id = asking.create_session("s").await.unwrap().id;
+        assert_eq!(store.saved_approval_mode(id), Some(ApprovalMode::Deny));
     }
 
     #[tokio::test]

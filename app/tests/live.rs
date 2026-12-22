@@ -438,6 +438,7 @@ fn start_server(session: Uuid, script: Script) -> (String, mpsc::Receiver<Payloa
                         server_version: "0.1.3".into(),
                         protocol: PROTOCOL_VERSION + u32::from(script.protocol_skew),
                         commands: Vec::new(),
+                        approval_mode: None,
                     },
                 ),
             )

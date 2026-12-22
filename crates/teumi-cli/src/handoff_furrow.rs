@@ -438,6 +438,7 @@ pub async fn import(
         store
             .replace_transcript(id, &bundle.log, bundle.title.as_deref())
             .map_err(anyhow::Error::from)?;
+        crate::handoff::keep_approval_mode(&store, id, bundle.approval_mode.as_deref())?;
         if let Some(rewind) = bundle.rewind.as_deref() {
             std::fs::write(store_root.join(format!("{id}.rewind")), rewind)?;
         }

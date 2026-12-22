@@ -135,6 +135,7 @@ fn session_meta_and_handed_off_carry_the_serde_shape() {
             parent: uuid::Uuid::nil(),
             turn: 1,
         }),
+        approval_mode: None,
     };
     let v = serde_json::to_value(&meta).unwrap();
     assert_eq!(v["created_at"], json!("2026-11-18T04:00:05Z"));

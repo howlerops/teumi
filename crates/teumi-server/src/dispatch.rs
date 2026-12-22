@@ -434,6 +434,50 @@ pub(crate) fn relay_gate(
     }
 }
 
+/// Whether the person on this connection may be somewhere else: a
+/// remote-control tunnel (share link or portal), or a client that had to
+/// present a device token. The Unix socket and a trusted loopback listener
+/// are the user at this machine.
+fn is_guest(ctx: &ConnCtx, trusted: bool) -> bool {
+    ctx.scope.is_some() || !trusted
+}
+
+/// The existing session a frame puts work or text into. For a guest it stops
+/// defaulted yolo there first ([`crate::hub::SessionHandle::hold_for_guest`]).
+/// Frames that only read, stop or answer something name none, and frames
+/// that start a new session are held where the session is created. A new
+/// payload that can make the model or a shell do something belongs here.
+fn acts_in(ctx: &ConnCtx, payload: &Payload) -> Option<SessionId> {
+    match payload {
+        Payload::Submit { session_id, .. } => *session_id,
+        Payload::Steer { session_id, .. }
+        | Payload::SteerAgent { session_id, .. }
+        | Payload::Enqueue { session_id, .. }
+        | Payload::DecidePlan { session_id, .. }
+        | Payload::Shell { session_id, .. }
+        | Payload::Wake { session_id, .. } => Some(*session_id),
+        // The goal is text the next run gets. A patch that sets a mode is a
+        // choice of its own.
+        Payload::SetConfig { patch } if patch.goal.is_some() && patch.approval_mode.is_none() => {
+            ctx.subscription.as_ref().map(|sub| sub.session)
+        }
+        _ => None,
+    }
+}
+
+/// Stop defaulted yolo in `session` for a guest. A session that is only on
+/// disk is opened first; an unknown id is left for the handler to refuse.
+async fn hold_for_guest(state: &Arc<ServerState>, session: SessionId) {
+    let handle = match state.hub.handle(&session) {
+        Some(handle) => handle,
+        None if state.store.event_count(session).await.is_ok() => {
+            ensure_session_for(state, session)
+        }
+        None => return,
+    };
+    handle.hold_for_guest();
+}
+
 impl Drop for ConnCtx {
     fn drop(&mut self) {
         if let Some(sub) = self.subscription.take() {
@@ -542,6 +586,12 @@ async fn dispatch_frame(
     frame: Frame,
 ) -> Flow {
     let request_id = frame.id;
+    let guest = is_guest(ctx, trusted);
+    if guest && ctx.authed {
+        if let Some(session) = acts_in(ctx, &frame.payload) {
+            hold_for_guest(state, session).await;
+        }
+    }
     match frame.payload {
         Payload::Hello {
             protocol, token, ..
@@ -576,6 +626,7 @@ async fn dispatch_frame(
                         // The project commands of the served directory (the
                         // engine expands the same files on a run).
                         commands: teumi_core::context::project_command_names(&state.working_dir),
+                        approval_mode: state.hub.starting_mode(guest),
                     },
                 ),
             );
@@ -662,6 +713,9 @@ async fn dispatch_frame(
             .await
             {
                 Ok(record) => {
+                    if guest {
+                        hold_for_guest(state, record.session_id).await;
+                    }
                     send(
                         ctx,
                         reply(
@@ -730,6 +784,7 @@ async fn dispatch_frame(
                     interval_minutes,
                     last_run: String::new(),
                     next_due_epoch: None,
+                    added_here: !guest,
                 },
             )
             .await;
@@ -881,7 +936,10 @@ async fn dispatch_frame(
             .await
         {
             Ok(meta) => {
-                state.hub.ensure_session(meta.id, Some(meta.id));
+                let handle = state.hub.ensure_session(meta.id, Some(meta.id));
+                if guest {
+                    handle.hold_for_guest();
+                }
                 // Direct, correlated reply: the requester cannot be
                 // subscribed to a session it just created.
                 send(
@@ -908,7 +966,7 @@ async fn dispatch_frame(
                 send(ctx, error(request_id, setup.reason));
                 return Flow::Continue;
             }
-            submit(state, ctx, request_id, session_id, task, attachments).await;
+            submit(state, ctx, guest, request_id, session_id, task, attachments).await;
         }
         Payload::Interrupt { session_id } => {
             match state.hub.handle(&session_id) {
@@ -1069,7 +1127,16 @@ async fn dispatch_frame(
                 }
             } else {
                 // Idle (or unknown) session: exactly the Submit path.
-                submit(state, ctx, request_id, Some(session_id), text, Vec::new()).await;
+                submit(
+                    state,
+                    ctx,
+                    guest,
+                    request_id,
+                    Some(session_id),
+                    text,
+                    Vec::new(),
+                )
+                .await;
             }
         }
         Payload::Dequeue { session_id, index } => {
@@ -1170,7 +1237,7 @@ async fn dispatch_frame(
             ),
         },
         Payload::Fork { session_id, turn } => {
-            handle_fork(state, ctx, request_id, session_id, turn).await;
+            handle_fork(state, ctx, guest, request_id, session_id, turn).await;
         }
         Payload::Attach { session_id, .. } => {
             attach(state, ctx, request_id, session_id).await;
@@ -1393,6 +1460,7 @@ async fn handle_router_defaults_req(
 async fn handle_fork(
     state: &Arc<ServerState>,
     ctx: &mut ConnCtx,
+    guest: bool,
     request_id: Option<u64>,
     session_id: SessionId,
     turn: Option<u32>,
@@ -1422,7 +1490,10 @@ async fn handle_fork(
             }
             match state.store.fork_at(session_id, turn).await {
                 Ok(new_id) => {
-                    state.hub.ensure_session(new_id, None);
+                    let forked = state.hub.ensure_session(new_id, None);
+                    if guest {
+                        forked.hold_for_guest();
+                    }
                     let note = Payload::Note {
                         text: format!("forked {session_id} -> {new_id}"),
                     };
@@ -2204,6 +2275,7 @@ async fn handle_persist_router(
 async fn submit(
     state: &Arc<ServerState>,
     ctx: &mut ConnCtx,
+    guest: bool,
     request_id: Option<u64>,
     session_id: Option<SessionId>,
     task: String,
@@ -2225,6 +2297,9 @@ async fn submit(
                 }
             };
             let handle = ensure_session_for(state, meta.id);
+            if guest {
+                handle.hold_for_guest();
+            }
             let engine = handle.engine_cell().clone();
             let run =
                 Box::pin(async move { engine.run_task_with_attachments(&task, attachments).await });
@@ -3789,6 +3864,196 @@ mod tests {
         restore("HOME", saved_home);
         restore("TEUMI_CONFIG", saved_config);
         restore("GROQ_API_KEY", saved_key);
+    }
+
+    /// A template whose yolo is only the default.
+    fn defaulted_yolo() -> teumi_core::ApprovalPolicy {
+        teumi_core::ApprovalPolicy {
+            mode_defaulted: true,
+            ..allow_all()
+        }
+    }
+
+    fn mode_in(state: &ServerState, id: SessionId) -> Option<teumi_protocol::ApprovalModeWire> {
+        state.hub.handle(&id).unwrap().live_state().approval_mode
+    }
+
+    /// Every request a tunnel's owner may send either stops defaulted yolo
+    /// (`acts_in`) or is on this list of requests that start no work with a
+    /// guest's text. A new payload fails here until it is put on one side.
+    #[test]
+    fn every_guest_request_is_known_to_act_or_not() {
+        let (own, other) = (SessionId::new_v4(), SessionId::new_v4());
+        let (ctx, _rx) = authed_ctx();
+        let idle: Vec<&str> = relay_rows(own, other)
+            .into_iter()
+            .filter(|(_, payload, allowed)| allowed[1] && acts_in(&ctx, payload).is_none())
+            .map(|(label, ..)| label)
+            .collect();
+        assert_eq!(
+            idle,
+            [
+                "hello",
+                "ping",
+                "detach",
+                "attach own",
+                "approve",
+                "interrupt own",
+                "kill_agent own",
+                "dequeue own",
+                "compact own",
+                "cancel_wake own",
+                "set_config",
+                "explain_rule own",
+                // Held on the new session, in its own arm.
+                "fork own",
+                "get_task_status own",
+                "auth_providers_req",
+                "router_defaults_req",
+                "models_req",
+                "personas_req",
+            ]
+        );
+    }
+
+    /// Remote control: a share link and a portal owner both stop defaulted
+    /// yolo when they act, a viewer's refused request does not, and the local
+    /// client that opened the session is not a guest.
+    #[tokio::test]
+    async fn a_tunnel_that_acts_stops_defaulted_yolo() {
+        use teumi_protocol::{ApprovalModeWire::*, RelayRole};
+        let steer = |session_id| Payload::Steer {
+            session_id,
+            text: "also".into(),
+        };
+        for (trusted, role, want) in [
+            (false, None, Ask),
+            (true, Some(RelayRole::Owner), Ask),
+            (true, Some(RelayRole::Viewer), ApproveAll),
+        ] {
+            let (state, _dir) = test_state_with(vec![], defaulted_yolo());
+            let id = state.store.create_session("s").await.unwrap().id;
+            let (mut local, _local_rx) = authed_ctx();
+            handle_frame(&state, &mut local, true, Frame::request(1, attach_to(id))).await;
+            handle_frame(&state, &mut local, true, Frame::request(2, steer(id))).await;
+            assert_eq!(mode_in(&state, id), Some(ApproveAll), "the local client");
+
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut tunnel = if trusted {
+                ConnCtx::trusted_tunnel(tx, id)
+            } else {
+                ConnCtx::scoped(tx, id)
+            };
+            let mut attach = Frame::request(3, attach_to(id));
+            attach.role = role;
+            handle_relayed_frame(&state, &mut tunnel, attach).await;
+            assert_eq!(mode_in(&state, id), Some(ApproveAll), "only watching");
+            let mut frame = Frame::request(4, steer(id));
+            frame.role = role;
+            handle_relayed_frame(&state, &mut tunnel, frame).await;
+            assert_eq!(mode_in(&state, id), Some(want), "{role:?}");
+            // Kept with the session, so a restarted server asks there too.
+            let saved = (want == Ask).then_some(teumi_core::ApprovalMode::Ask);
+            assert_eq!(state.store.saved_approval_mode(id), saved);
+            state.hub.remove(&id);
+            assert_eq!(
+                ensure_session_for(&state, id).live_state().approval_mode,
+                Some(want),
+                "reopened"
+            );
+        }
+    }
+
+    fn attach_to(session_id: SessionId) -> Payload {
+        Payload::Attach {
+            session_id,
+            last_seq: 0,
+        }
+    }
+
+    /// Sessions a remote client starts, forks or schedules ask; the same
+    /// requests from this machine keep the default.
+    #[tokio::test]
+    async fn what_a_remote_client_creates_asks() {
+        use teumi_protocol::ApprovalModeWire::*;
+        for (trusted, want) in [(true, ApproveAll), (false, Ask)] {
+            let (state, _dir) = test_state_with(vec![], defaulted_yolo());
+            let source = state.store.create_session("s").await.unwrap().id;
+            let task = teumi_core::SessionEvent::Task { text: "t".into() };
+            state.store.append(source, &task).await.unwrap();
+            let (mut ctx, _rx) = authed_ctx();
+            for payload in [
+                Payload::NewSession { title: None },
+                Payload::Fork {
+                    session_id: source,
+                    turn: None,
+                },
+                Payload::AutomationAdd {
+                    name: "a".into(),
+                    prompt: "p".into(),
+                    interval_minutes: 5,
+                },
+            ] {
+                handle_frame(&state, &mut ctx, trusted, Frame::request(1, payload)).await;
+            }
+            let ids: Vec<SessionId> = state
+                .store
+                .list()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|meta| meta.id)
+                .filter(|id| *id != source)
+                .collect();
+            assert_eq!(ids.len(), 2, "the new session and the fork");
+            for id in ids {
+                assert_eq!(mode_in(&state, id), Some(want), "local: {trusted}");
+            }
+            assert_eq!(crate::automations::load(&state)[0].added_here, trusted);
+        }
+    }
+
+    /// `/mode ask` survives a reopened session and is copied to a fork, and
+    /// `/mode yolo` clears it. A saved mode never loosens a stricter start.
+    #[tokio::test]
+    async fn a_chosen_mode_stays_with_the_session() {
+        use teumi_protocol::ApprovalModeWire::*;
+        let (state, _dir) = test_state_with(vec![], defaulted_yolo());
+        let id = state.store.create_session("s").await.unwrap().id;
+        let choose = |mode| ConfigPatch {
+            approval_mode: Some(mode),
+            ..ConfigPatch::default()
+        };
+        let reopen = || {
+            state.hub.remove(&id);
+            ensure_session_for(&state, id)
+        };
+        let handle = ensure_session_for(&state, id);
+        for (chosen, reopened) in [(Ask, Ask), (Deny, Deny), (ApproveAll, ApproveAll)] {
+            handle.apply_config(&choose(chosen)).unwrap();
+            assert_eq!(reopen().live_state().approval_mode, Some(reopened));
+        }
+        handle.apply_config(&choose(Ask)).unwrap();
+        let fork = state.store.fork_at(id, None).await.unwrap();
+        assert_eq!(
+            ensure_session_for(&state, fork).live_state().approval_mode,
+            Some(Ask)
+        );
+
+        let deny = teumi_core::ApprovalPolicy {
+            mode: teumi_core::ApprovalMode::Deny,
+            ..Default::default()
+        };
+        let (state, _dir) = test_state_with(vec![], deny);
+        let id = state.store.create_session("s").await.unwrap().id;
+        state
+            .store
+            .save_approval_mode(id, teumi_core::ApprovalMode::Ask)
+            .unwrap();
+        assert_eq!(
+            ensure_session_for(&state, id).live_state().approval_mode,
+            Some(Deny)
+        );
     }
 
     /// On a trusted tunnel the relayed role decides: a viewer may ping but

@@ -251,6 +251,7 @@ impl SessionStore for InMemoryStore {
             updated_at: now,
             message_count: 0,
             forked_from: None,
+            approval_mode: None,
         };
         sessions.insert(
             meta.id,
@@ -262,13 +263,31 @@ impl SessionStore for InMemoryStore {
         Ok(meta)
     }
 
+    fn saved_approval_mode(&self, id: SessionId) -> Option<crate::ApprovalMode> {
+        let sessions = lock(&self.sessions);
+        let word = sessions.get(&id)?.meta.approval_mode.as_deref()?;
+        Some(crate::ApprovalMode::parse(word).unwrap_or(crate::ApprovalMode::Ask))
+    }
+
+    fn save_approval_mode(&self, id: SessionId, mode: crate::ApprovalMode) -> Result<()> {
+        if let Some(record) = lock(&self.sessions).get_mut(&id) {
+            record.meta.approval_mode =
+                (mode != crate::ApprovalMode::ApproveAll).then(|| mode.word().to_string());
+        }
+        Ok(())
+    }
+
     async fn fork_at(&self, from: SessionId, turn: Option<u32>) -> Result<SessionId> {
-        let (events, title) = {
+        let (events, title, saved_mode) = {
             let sessions = lock(&self.sessions);
             let record = sessions
                 .get(&from)
                 .ok_or_else(|| Error::Session(format!("unknown session {from}")))?;
-            (record.events.clone(), record.meta.title.clone())
+            (
+                record.events.clone(),
+                record.meta.title.clone(),
+                record.meta.approval_mode.clone(),
+            )
         };
         let (cut, kept) = crate::rewind::fork_cut(&events, turn)?;
         let meta = self.create_session(&format!("fork of {title}")).await?;
@@ -280,6 +299,7 @@ impl SessionStore for InMemoryStore {
             parent: from,
             turn: kept,
         });
+        record.meta.approval_mode = saved_mode;
         for event in &events[..cut] {
             if matches!(
                 event,

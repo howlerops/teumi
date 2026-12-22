@@ -29,6 +29,8 @@ pub type HandshakeResult = Result<String, String>;
 pub struct WelcomeInfo {
     pub server_version: String,
     pub commands: Vec<String>,
+    /// The mode a new session starts in (`None` from older servers).
+    pub approval_mode: Option<crate::ApprovalModeWire>,
 }
 
 /// Validate the first server frame. A matching `welcome` yields the
@@ -49,11 +51,13 @@ pub fn check_welcome_info(frame: Option<Frame>, target: &str) -> Result<WelcomeI
             server_version,
             protocol,
             commands,
+            approval_mode,
         } => {
             if protocol == PROTOCOL_VERSION {
                 Ok(WelcomeInfo {
                     server_version,
                     commands,
+                    approval_mode,
                 })
             } else {
                 Err(format!(
@@ -127,6 +131,7 @@ mod tests {
                 server_version: "1".into(),
                 protocol: PROTOCOL_VERSION,
                 commands: vec!["deploy".into(), "review-pr".into()],
+                approval_mode: None,
             },
         );
         let info = check_welcome_info(Some(with), "t").unwrap();
@@ -141,6 +146,7 @@ mod tests {
                 server_version: "0.1.2".into(),
                 protocol: PROTOCOL_VERSION,
                 commands: Vec::new(),
+                approval_mode: None,
             },
         );
         let json = serde_json::to_string(&old).unwrap();
@@ -161,6 +167,7 @@ mod tests {
                 server_version: "9.9".into(),
                 protocol: PROTOCOL_VERSION,
                 commands: Vec::new(),
+                approval_mode: None,
             },
         );
         assert_eq!(check_welcome(Some(welcome), "t").unwrap(), "9.9");
@@ -172,6 +179,7 @@ mod tests {
                 server_version: "9.9".into(),
                 protocol: PROTOCOL_VERSION + 1,
                 commands: Vec::new(),
+                approval_mode: None,
             },
         );
         let err = check_welcome(Some(mismatch), "t").unwrap_err();

@@ -1445,6 +1445,7 @@ pub(crate) fn child_config(
         weighted_budget: true,
         approvals: crate::ApprovalPolicy {
             mode: parent.approvals.mode,
+            mode_defaulted: parent.approvals.mode_defaulted,
             non_interactive: parent.approvals.non_interactive,
             allow: persona.map(|p| p.allow.clone()).unwrap_or_default(),
             deny,
@@ -1452,6 +1453,7 @@ pub(crate) fn child_config(
             // parent `ask` or `deny` rule by running as a subagent.
             rules: parent.approvals.rules.clone(),
         },
+        approval_hold: parent.approval_hold.clone(),
         sandbox: parent.sandbox,
         hooks: parent.hooks.clone(),
         max_cost_usd: parent.max_cost_usd,
@@ -2072,6 +2074,7 @@ mod tests {
             sandbox: SandboxPolicy::Bubblewrap,
             approvals: ApprovalPolicy {
                 mode: ApprovalMode::default(),
+                mode_defaulted: false,
                 non_interactive: false,
                 allow: vec!["diagnostics".into()],
                 deny: vec!["bash".into()],

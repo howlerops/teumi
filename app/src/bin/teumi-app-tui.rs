@@ -324,6 +324,7 @@ mod terminal {
                     listen,
                     provider: args.provider.clone(),
                     model: args.model.clone(),
+                    approval_mode: args.approval_mode,
                     log: log.clone(),
                     dir: None,
                     home: None,
@@ -383,6 +384,8 @@ mod terminal {
             cwd: current_dir(),
             insecure_lan: args.insecure_lan,
             startup: startup::startup_patches(args),
+            yolo_note: std::env::var_os("HOME")
+                .map(|home| teumi_types::brand::yolo_note_marker(Path::new(&home))),
         })
         .unwrap_or_else(|e| panic!("cannot start the session driver: {e}"))
     }

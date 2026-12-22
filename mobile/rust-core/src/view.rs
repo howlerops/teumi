@@ -1267,12 +1267,13 @@ pub fn fork_origin_text(parent: Uuid, turn: u32) -> String {
     format!("{FORKED_FROM_LABEL} {short} {FORK_AT_TURN_LABEL} {turn}")
 }
 
-/// The next approval mode in the settings cycle: ask, yolo, deny, ask.
+/// The next approval mode in the settings cycle: yolo, ask, deny, yolo. The
+/// step from yolo (the default) is to ask, not past it to deny.
 pub fn approval_mode_next(mode: Option<ApprovalModeWire>) -> ApprovalModeWire {
     match mode.unwrap_or(ApprovalModeWire::Ask) {
-        ApprovalModeWire::Ask => ApprovalModeWire::ApproveAll,
-        ApprovalModeWire::ApproveAll => ApprovalModeWire::Deny,
-        ApprovalModeWire::Deny => ApprovalModeWire::Ask,
+        ApprovalModeWire::ApproveAll => ApprovalModeWire::Ask,
+        ApprovalModeWire::Ask => ApprovalModeWire::Deny,
+        ApprovalModeWire::Deny => ApprovalModeWire::ApproveAll,
     }
 }
 
@@ -4273,20 +4274,13 @@ mod copy_tests {
     }
 
     #[test]
-    fn approval_cycle_is_ask_yolo_deny() {
-        assert_eq!(
-            approval_mode_next(Some(ApprovalModeWire::Ask)),
-            ApprovalModeWire::ApproveAll
-        );
-        assert_eq!(
-            approval_mode_next(Some(ApprovalModeWire::ApproveAll)),
-            ApprovalModeWire::Deny
-        );
-        assert_eq!(
-            approval_mode_next(Some(ApprovalModeWire::Deny)),
-            ApprovalModeWire::Ask
-        );
-        assert_eq!(approval_mode_next(None), ApprovalModeWire::ApproveAll);
+    fn approval_cycle_is_yolo_ask_deny() {
+        use ApprovalModeWire::{ApproveAll, Ask, Deny};
+        for (from, to) in [(ApproveAll, Ask), (Ask, Deny), (Deny, ApproveAll)] {
+            assert_eq!(approval_mode_next(Some(from)), to);
+        }
+        // An older server that reports no mode starts in ask.
+        assert_eq!(approval_mode_next(None), Deny);
     }
 
     #[test]

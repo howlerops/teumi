@@ -115,6 +115,7 @@ async fn mutating_tool_gated_per_mode() {
             ApprovalPolicy {
                 rules: Default::default(),
                 mode,
+                mode_defaulted: false,
                 non_interactive: true,
                 allow: Vec::new(),
                 deny: Vec::new(),
@@ -171,6 +172,7 @@ async fn read_only_tool_unaffected_by_every_mode() {
             ApprovalPolicy {
                 rules: Default::default(),
                 mode,
+                mode_defaulted: false,
                 non_interactive: true,
                 allow: Vec::new(),
                 deny: Vec::new(),
@@ -354,6 +356,7 @@ fn policy(mode: ApprovalMode) -> ApprovalPolicy {
     ApprovalPolicy {
         rules: Default::default(),
         mode,
+        mode_defaulted: false,
         non_interactive: false,
         allow: Vec::new(),
         deny: Vec::new(),

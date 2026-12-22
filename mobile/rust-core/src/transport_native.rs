@@ -117,9 +117,11 @@ fn welcome_info(frame: Frame) -> Result<WelcomeInfo, ClientError> {
             server_version,
             protocol,
             commands,
+            approval_mode,
         } if protocol == PROTOCOL_VERSION => Ok(WelcomeInfo {
             server_version,
             commands,
+            approval_mode,
         }),
         Payload::Welcome { protocol, .. } => Err(ClientError::ProtocolMismatch {
             server: protocol,

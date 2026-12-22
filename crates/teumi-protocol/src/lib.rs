@@ -361,11 +361,17 @@ pub enum Payload {
     /// any other unknown `/word` is a local notice. Absent on servers that
     /// predate it, which reads as an empty list. The list is read once per
     /// connection: a command added later shows after a reconnect.
+    /// `approval_mode` is the mode a session this connection starts would
+    /// begin in. Clients show it on the status surface until a session is
+    /// attached (its snapshot then says). Absent on servers that predate it,
+    /// which start in `ask`.
     Welcome {
         server_version: String,
         protocol: u32,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         commands: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_mode: Option<ApprovalModeWire>,
     },
     /// Full or incremental catch-up state for an `attach`: replayable
     /// persisted events plus the live (non-persisted) view.
@@ -1814,6 +1820,7 @@ mod tests {
                 server_version: "0.1.2".into(),
                 protocol: PROTOCOL_VERSION,
                 commands: Vec::new(),
+                approval_mode: None,
             },
         );
         assert_roundtrip(&welcome);

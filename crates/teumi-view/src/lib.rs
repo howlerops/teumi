@@ -27,6 +27,15 @@ pub fn dirty_label(count: u32) -> String {
     format!("*{count}")
 }
 
+/// Shown once per session when yolo stops because somebody who is not at
+/// this machine started to use it (both targets).
+pub const GUEST_ASK_NOTE: &str =
+    "this session is in use from another device, so it asks before each step now; /mode yolo turns that off";
+
+/// Shown once per user, the first time Teumi runs in yolo mode.
+pub const YOLO_FIRST_RUN_NOTE: &str =
+    "Teumi runs commands and edits files without asking (yolo mode); /mode ask or --approval-mode ask changes that";
+
 /// The confirmation a `/model <name>` switch shows (both targets).
 pub fn model_pinned_note(model: &str) -> String {
     format!("model: {model} (pinned)")

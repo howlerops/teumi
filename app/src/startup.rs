@@ -32,15 +32,17 @@ pub const USAGE: &str =
     "usage: teumi-app-tui [--demo | --url <ws url> | --socket <path>] [--token <t>]
                  [--session <uuid> | --new | --continue] [--provider <p>] [--model <m>]
                  [--keep-server] [--insecure-lan]
-                 [--yolo] [--effort <low|medium|high|xhigh|max>] [--goal <text>]
+                 [--approval-mode <ask|yolo|deny>] [--effort <low|medium|high|xhigh|max>] [--goal <text>]
                  [--agent <name>] [--sandbox <off|seatbelt|bwrap>]
                  [--allow <tool>]... [--deny <tool>]...
                  [--working-dir <dir>] [--sessions-dir <dir>]
   no flags: the unix socket (~/.teumi/serve.sock) when it answers, else the
             server at TEUMI_URL or ws://127.0.0.1:7699; if nothing answers
             there, start `teumi serve` on that port
-  --resume <id> is --session; --approve-all is --yolo
-  --yolo, --effort, --goal, --agent, --sandbox, --allow and --deny set the
+  --resume <id> is --session; --yolo and --approve-all are --approval-mode yolo
+  yolo (run commands and edits without asking) is the default at this machine;
+            [permissions] mode in config.toml changes it
+  --approval-mode, --effort, --goal, --agent, --sandbox, --allow and --deny set the
             attached session's config (future turns only)
   --provider, --model, --working-dir and --sessions-dir go to a server the
             app starts; they are refused when attaching to a running one
@@ -64,7 +66,7 @@ pub struct Args {
     pub model: Option<String>,
     pub keep_server: bool,
     pub insecure_lan: bool,
-    pub yolo: bool,
+    pub approval_mode: Option<ApprovalModeWire>,
     pub effort: Option<Effort>,
     pub goal: Option<String>,
     pub agent: Option<String>,
@@ -74,6 +76,13 @@ pub struct Args {
     pub working_dir: Option<String>,
     pub sessions_dir: Option<String>,
     pub help: bool,
+}
+
+/// The approval mode a word names (the `--approval-mode` values).
+pub fn approval_word(word: &str) -> Option<ApprovalModeWire> {
+    [ApprovalModeWire::Ask, ApprovalModeWire::ApproveAll, ApprovalModeWire::Deny]
+        .into_iter()
+        .find(|mode| mode.label() == word)
 }
 
 /// The effort level a word names (the `--effort` values).
@@ -110,7 +119,14 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String
             "--continue" => out.cont = true,
             "--keep-server" => out.keep_server = true,
             "--insecure-lan" => out.insecure_lan = true,
-            "--yolo" | "--approve-all" => out.yolo = true,
+            "--yolo" | "--approve-all" => out.approval_mode = Some(ApprovalModeWire::ApproveAll),
+            "--approval-mode" => {
+                let word = value(&mut it, &flag)?;
+                out.approval_mode = Some(
+                    approval_word(&word)
+                        .ok_or_else(|| "--approval-mode: use ask, yolo or deny".to_string())?,
+                );
+            }
             "-h" | "--help" => out.help = true,
             "--url" => out.url = Some(value(&mut it, &flag)?),
             "--socket" => out.socket = Some(value(&mut it, &flag)?),
@@ -178,11 +194,8 @@ pub fn resume_of(args: &Args) -> Resume {
 /// approval, sandbox, effort, goal, persona, then the tool lists.
 pub fn startup_patches(args: &Args) -> Vec<ConfigPatch> {
     let mut out = Vec::new();
-    if args.yolo {
-        out.push(ConfigPatch {
-            approval_mode: Some(ApprovalModeWire::ApproveAll),
-            ..ConfigPatch::default()
-        });
+    if let Some(mode) = args.approval_mode {
+        out.push(ConfigPatch { approval_mode: Some(mode), ..ConfigPatch::default() });
     }
     if let Some(sandbox) = args.sandbox {
         out.push(ConfigPatch { sandbox: Some(sandbox), ..ConfigPatch::default() });
@@ -481,6 +494,8 @@ pub struct ServerSpec {
     pub listen: String,
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// `--approval-mode` of the server, so every session it starts has it.
+    pub approval_mode: Option<ApprovalModeWire>,
     pub log: PathBuf,
     pub dir: Option<PathBuf>,
     pub home: Option<PathBuf>,
@@ -520,6 +535,9 @@ impl ServerChild {
         }
         if let Some(model) = &spec.model {
             cmd.args(["--model", model]);
+        }
+        if let Some(mode) = spec.approval_mode {
+            cmd.args(["--approval-mode", mode.label()]);
         }
         if let Some(dir) = &spec.working_dir {
             cmd.args(["--working-dir", dir]);
@@ -869,8 +887,19 @@ mod tests {
         let id = Uuid::from_u128(7);
         type FlagCase = (Vec<&'static str>, Box<dyn Fn(&Args) -> bool>);
         let cases: Vec<FlagCase> = vec![
-            (vec!["--yolo"], Box::new(|a: &Args| a.yolo)),
-            (vec!["--approve-all"], Box::new(|a: &Args| a.yolo)),
+            (
+                vec!["--yolo"],
+                Box::new(|a: &Args| a.approval_mode == Some(ApprovalModeWire::ApproveAll)),
+            ),
+            (
+                vec!["--approve-all"],
+                Box::new(|a: &Args| a.approval_mode == Some(ApprovalModeWire::ApproveAll)),
+            ),
+            (
+                vec!["--approval-mode", "ask"],
+                Box::new(|a: &Args| a.approval_mode == Some(ApprovalModeWire::Ask)),
+            ),
+            (vec![], Box::new(|a: &Args| a.approval_mode.is_none())),
             (vec!["--effort", "max"], Box::new(|a: &Args| a.effort == Some(Effort::Max))),
             (
                 vec!["--sandbox", "bwrap"],
@@ -908,6 +937,7 @@ mod tests {
         for (flags, want) in [
             (vec!["--effort", "huge"], "--effort"),
             (vec!["--sandbox", "jail"], "--sandbox"),
+            (vec!["--approval-mode", "maybe"], "use ask, yolo or deny"),
             (vec!["--allow"], "needs a value"),
             (vec!["--frobnicate"], "unknown argument --frobnicate"),
         ] {
@@ -919,7 +949,7 @@ mod tests {
     #[test]
     fn startup_patches_follow_the_flag_order() {
         let a = Args {
-            yolo: true,
+            approval_mode: Some(ApprovalModeWire::Ask),
             sandbox: Some(SandboxPolicy::Off),
             effort: Some(Effort::High),
             goal: Some("g".into()),
@@ -929,7 +959,7 @@ mod tests {
         };
         let patches = startup_patches(&a);
         assert_eq!(patches.len(), 6);
-        assert_eq!(patches[0].approval_mode, Some(ApprovalModeWire::ApproveAll));
+        assert_eq!(patches[0].approval_mode, Some(ApprovalModeWire::Ask));
         assert_eq!(patches[1].sandbox, Some(SandboxPolicy::Off));
         assert_eq!(patches[2].effort, Some(Effort::High));
         assert_eq!(patches[3].goal.as_deref(), Some("g"));

@@ -80,6 +80,7 @@ async fn greet_with_version(ws: &mut Ws, version: &str) {
                 server_version: version.into(),
                 protocol: PROTOCOL_VERSION,
                 commands: Vec::new(),
+                approval_mode: None,
             },
         ),
     )
@@ -907,6 +908,7 @@ async fn protocol_mismatch_fails_the_handshake() {
                     server_version: "future".into(),
                     protocol: PROTOCOL_VERSION + 1,
                     commands: Vec::new(),
+                    approval_mode: None,
                 },
             ),
         )
@@ -1432,6 +1434,7 @@ async fn stale_handshake_cannot_replace_the_newer_connection() {
                     server_version: "stale".into(),
                     protocol: PROTOCOL_VERSION,
                     commands: Vec::new(),
+                    approval_mode: None,
                 },
             ),
         )
@@ -2437,6 +2440,7 @@ async fn token_in_the_url_is_dialed_away_and_sent_in_the_hello() {
                     server_version: "0.1.2".into(),
                     protocol: PROTOCOL_VERSION,
                     commands: Vec::new(),
+                    approval_mode: None,
                 },
             ),
         )
@@ -2491,6 +2495,7 @@ async fn unix_socket_target_speaks_the_line_framed_protocol() {
                 server_version: "0.1.2".into(),
                 protocol: PROTOCOL_VERSION,
                 commands: Vec::new(),
+                approval_mode: None,
             },
         );
         write

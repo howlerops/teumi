@@ -165,11 +165,13 @@ pub(crate) async fn handshake(
             server_version,
             protocol,
             commands,
+            approval_mode,
         } if protocol == PROTOCOL_VERSION => Ok((
             conn,
             WelcomeInfo {
                 server_version,
                 commands,
+                approval_mode,
             },
         )),
         Payload::Welcome { protocol, .. } => Err(ClientError::ProtocolMismatch {

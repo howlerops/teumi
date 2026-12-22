@@ -43,6 +43,11 @@ pub struct Automation {
     /// `now + interval` at serve start so nothing mass-fires on restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_due_epoch: Option<u64>,
+    /// Added by a client at this machine. Only then do its runs start in the
+    /// default yolo mode; an entry added from elsewhere, or by a version that
+    /// did not record this, asks (`SessionHandle::hold_for_guest`).
+    #[serde(default)]
+    pub added_here: bool,
 }
 
 /// The registry file for this server's working dir. The teumi home is the
@@ -288,6 +293,9 @@ async fn fire(state: &Arc<ServerState>, automation: &Automation) -> Result<Sessi
     // transcript (dispatch's adoption path never pre-appends either;
     // cycle-2 audit L3).
     let handle = state.hub.ensure_session(meta.id, Some(meta.id));
+    if !automation.added_here {
+        handle.hold_for_guest();
+    }
     let engine = handle.engine_cell().clone();
     // Scheduler runs carry no frame sinks; results persist in the store.
     let run: crate::hub::RunFuture = {
@@ -424,6 +432,7 @@ mod tests {
             interval_minutes: interval,
             last_run: String::new(),
             next_due_epoch: due,
+            added_here: true,
         }
     }
 
@@ -453,6 +462,14 @@ mod tests {
         for repo_file in &repo_files {
             assert_eq!(std::fs::read_to_string(repo_file).unwrap(), shipped);
         }
+    }
+
+    /// An entry on disk that does not say where it was added asks, as it did
+    /// before yolo was the default.
+    #[test]
+    fn an_older_entry_does_not_count_as_added_here() {
+        let old = r#"{"name":"n","prompt":"p","interval_minutes":5}"#;
+        assert!(!serde_json::from_str::<Automation>(old).unwrap().added_here);
     }
 
     #[tokio::test]
