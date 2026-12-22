@@ -603,7 +603,7 @@ impl ItemMerge {
                 tree.display()
             ),
             Self::Kept(tree) => format!(
-                "not merged (the item did not finish); worktree kept at {}",
+                "not merged (the item did not finish): do that item's work yourself in your tree; its partial worktree is kept at {}",
                 tree.display()
             ),
         }
