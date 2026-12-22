@@ -330,7 +330,9 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Steer { session_id, .. }
         | Payload::Enqueue { session_id, .. }
         | Payload::Dequeue { session_id, .. }
-        | Payload::Compact { session_id }
+        | Payload::Compact { session_id, .. }
+        | Payload::UpdateSession { session_id, .. }
+        | Payload::ExportSession { session_id }
         | Payload::Wake { session_id, .. }
         | Payload::CancelWake { session_id }
         | Payload::ExplainRule { session_id, .. }
@@ -382,6 +384,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::AgentFinished { .. }
         | Payload::JobsChanged { .. }
         | Payload::JobOutput { .. }
+        | Payload::SessionExport { .. }
         | Payload::ConfigChanged { .. }
         | Payload::PlanProposed { .. }
         | Payload::PlanDecided { .. }
@@ -641,6 +644,7 @@ async fn dispatch_frame(
                             task_branch: task.as_ref().map(|r| r.branch.clone()),
                             task_state,
                             working_dir,
+                            pinned: meta.pinned,
                             forked_from: meta.forked_from.map(|origin| ForkOriginWire {
                                 session_id: origin.parent,
                                 turn: origin.turn,
@@ -657,6 +661,16 @@ async fn dispatch_frame(
         },
         Payload::DeleteSession { session_id } => {
             handle_delete_session(state, ctx, request_id, session_id).await;
+        }
+        Payload::UpdateSession {
+            session_id,
+            title,
+            pinned,
+        } => {
+            update_session(state, ctx, request_id, session_id, title, pinned).await;
+        }
+        Payload::ExportSession { session_id } => {
+            export_session(state, ctx, request_id, session_id).await;
         }
         Payload::CreateTask { title, base } => {
             match crate::tasks::create_task(
@@ -884,7 +898,7 @@ async fn dispatch_frame(
         }
         Payload::NewSession { title } => match state
             .store
-            .create_session(title.as_deref().unwrap_or("remote session"))
+            .create_session(title.as_deref().unwrap_or(NEW_SESSION_TITLE))
             .await
         {
             Ok(meta) => {
@@ -1043,8 +1057,8 @@ async fn dispatch_frame(
                 Err(join) => send(ctx, error(request_id, join.to_string())),
             }
         }
-        Payload::Compact { session_id } => {
-            compact(state, ctx, request_id, session_id).await;
+        Payload::Compact { session_id, focus } => {
+            compact(state, ctx, request_id, session_id, focus).await;
         }
         Payload::Wake {
             session_id,
@@ -1233,6 +1247,7 @@ async fn compact(
     ctx: &mut ConnCtx,
     request_id: Option<u64>,
     session_id: SessionId,
+    focus: Option<String>,
 ) {
     let Some(handle) = state.hub.handle(&session_id) else {
         send(
@@ -1257,7 +1272,7 @@ async fn compact(
         return;
     }
     let engine = handle.engine_cell().clone();
-    match engine.compact_session(session_id).await {
+    match engine.compact_session(session_id, focus.as_deref()).await {
         Ok(outcome) => send(
             ctx,
             reply(
@@ -1640,6 +1655,83 @@ fn resume_run(
                 .await
         })
     }
+}
+
+/// The longest session title a rename keeps.
+const MAX_SESSION_TITLE: usize = 120;
+
+/// The title `new_session` gives a session until its first task names it.
+const NEW_SESSION_TITLE: &str = "remote session";
+
+/// Rename and/or pin a session (`update_session`).
+async fn update_session(
+    state: &Arc<ServerState>,
+    ctx: &mut ConnCtx,
+    request_id: Option<u64>,
+    session_id: SessionId,
+    title: Option<String>,
+    pinned: Option<bool>,
+) {
+    let title = title.map(|text| {
+        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        line.chars().take(MAX_SESSION_TITLE).collect::<String>()
+    });
+    if title.as_deref() == Some("") || (title.is_none() && pinned.is_none()) {
+        send(ctx, error(request_id, "a session needs a name"));
+        return;
+    }
+    match state
+        .store
+        .update_meta(session_id, title.clone(), pinned)
+        .await
+    {
+        Ok(meta) => {
+            let text = match (title, pinned) {
+                (Some(title), _) => format!("session renamed: {title}"),
+                (None, Some(true)) => format!("session pinned: {}", meta.title),
+                (None, _) => format!("session unpinned: {}", meta.title),
+            };
+            send(
+                ctx,
+                reply(request_id, Some(session_id), Payload::Note { text }),
+            );
+        }
+        Err(e) => send(ctx, error(request_id, e.to_string())),
+    }
+}
+
+/// Answer `export_session`: the whole log as Markdown, through the shared
+/// formatter.
+async fn export_session(
+    state: &Arc<ServerState>,
+    ctx: &mut ConnCtx,
+    request_id: Option<u64>,
+    session_id: SessionId,
+) {
+    let events = match state.store.load(session_id).await {
+        Ok(events) => events,
+        Err(e) => {
+            send(ctx, error(request_id, e.to_string()));
+            return;
+        }
+    };
+    let title = session_meta(state, session_id)
+        .await
+        .map(|meta| meta.title)
+        .unwrap_or_default();
+    let id = session_id.to_string();
+    let entries = teumi_view::replay_idle(&events);
+    let payload = Payload::SessionExport {
+        name: teumi_view::export::export_file_name(&title, &id),
+        markdown: teumi_view::export::export_markdown(&title, &id, &entries),
+    };
+    send(ctx, reply(request_id, Some(session_id), payload));
+}
+
+/// The stored meta of one session.
+async fn session_meta(state: &Arc<ServerState>, id: SessionId) -> Option<teumi_core::SessionMeta> {
+    let rows = state.store.list().await.ok()?;
+    rows.into_iter().find(|meta| meta.id == id)
 }
 
 async fn handle_delete_session(
@@ -2295,6 +2387,9 @@ async fn submit(
                 }
             };
             let handle = ensure_session_for(state, id);
+            if event_count == 0 {
+                name_new_session(state, id, &task).await;
+            }
             let run = resume_run(&handle, task, attachments, event_count > 0);
             (handle, run)
         }
@@ -2308,6 +2403,20 @@ async fn submit(
     // would never reach the submitter — there is no submit-ack frame).
     if ctx.subscription.is_none() {
         attach(state, ctx, None, handle.id).await;
+    }
+}
+
+/// A session made empty by `new_session` takes its first task as its title,
+/// as a session made by `submit` does. A title the client chose stays.
+async fn name_new_session(state: &Arc<ServerState>, id: SessionId, task: &str) {
+    let unnamed = session_meta(state, id)
+        .await
+        .is_some_and(|meta| meta.title == NEW_SESSION_TITLE);
+    if unnamed {
+        let title = session_title(task);
+        if let Err(e) = state.store.update_meta(id, Some(title), None).await {
+            tracing::warn!(session = %id, error = %e, "could not name the session");
+        }
     }
 }
 
@@ -2541,6 +2650,9 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::NewSession { .. } => "new_session",
         Payload::ListSessions {} => "list_sessions",
         Payload::DeleteSession { .. } => "delete_session",
+        Payload::UpdateSession { .. } => "update_session",
+        Payload::ExportSession { .. } => "export_session",
+        Payload::SessionExport { .. } => "session_export",
         Payload::AuthStart { .. } => "auth_start",
         Payload::RouterDefaultsReq { .. } => "router_defaults_req",
         Payload::RouterDefaults { .. } => "router_defaults",
@@ -3108,7 +3220,10 @@ mod tests {
             ),
             (
                 "compact own",
-                Payload::Compact { session_id: own },
+                Payload::Compact {
+                    session_id: own,
+                    focus: None,
+                },
                 [true, true, false, false],
             ),
             (
@@ -3172,6 +3287,20 @@ mod tests {
                 "delete_session own",
                 Payload::DeleteSession { session_id: own },
                 [false, false, false, false],
+            ),
+            (
+                "export_session own",
+                Payload::ExportSession { session_id: own },
+                [false, true, false, false],
+            ),
+            (
+                "update_session own",
+                Payload::UpdateSession {
+                    session_id: own,
+                    title: Some(text()),
+                    pinned: None,
+                },
+                [false, true, false, false],
             ),
             (
                 "create_task",
@@ -3331,6 +3460,8 @@ mod tests {
         "new_session",
         "list_sessions",
         "delete_session",
+        "update_session",
+        "export_session",
         "create_task",
         "get_task_status",
         "merge_task",
@@ -4039,7 +4170,13 @@ mod tests {
             &state,
             &mut ctx,
             true,
-            Frame::request(1, Payload::Compact { session_id: id }),
+            Frame::request(
+                1,
+                Payload::Compact {
+                    session_id: id,
+                    focus: None,
+                },
+            ),
         )
         .await;
         match next_outbound(&mut rx).await {
@@ -4189,7 +4326,13 @@ mod tests {
             &state,
             &mut ctx,
             true,
-            Frame::request(2, Payload::Compact { session_id: id }),
+            Frame::request(
+                2,
+                Payload::Compact {
+                    session_id: id,
+                    focus: None,
+                },
+            ),
         )
         .await;
         match next_outbound(&mut rx).await {

@@ -21,8 +21,9 @@ use teumi_mobile_core::view::{
     CLOUD_RUNS_EMPTY_LABEL, CLOUD_RUNS_LABEL, CLOUD_RUN_LABEL, CLOUD_START_LABEL, CLOUD_STOP_LABEL,
     CLOUD_TOKEN_HINT, CLOUD_TOKEN_PLACEHOLDER, CLOUD_WAKE_LABEL, CONFIRM_NO_LABEL,
     CONFIRM_YES_LABEL, COPIED_LABEL, COPY_LABEL, DELETE_LABEL, MODELS_EMPTY_LABEL,
-    NO_INVITES_LABEL, PUSH_LABEL, REMOVE_LABEL, REVOKE_LABEL, SAVE_DEFAULT_LABEL, SHARE_LABEL,
-    TASKS_EMPTY_LABEL, TASKS_NO_MATCH_LABEL, TASK_NEW_LABEL, VAULT_NOTE_LABEL, VIEWER_LABEL,
+    NO_INVITES_LABEL, PIN_LABEL, PUSH_LABEL, REMOVE_LABEL, REVOKE_LABEL, SAVE_DEFAULT_LABEL,
+    SHARE_LABEL, TASKS_EMPTY_LABEL, TASKS_NO_MATCH_LABEL, TASK_NEW_LABEL, UNPIN_LABEL,
+    VAULT_NOTE_LABEL, VIEWER_LABEL,
 };
 use teumi_mobile_core::{
     FILTER_LABEL, NEW_SESSION_LABEL, SESSIONS_EMPTY_LABEL, SESSIONS_NO_MATCH_LABEL,
@@ -611,7 +612,18 @@ fn session_row(
             let _ = actions.send(UiAction::Nav(NavStep::AskDelete(i)));
         }
     });
-    ui::row(view().flex_1().child(ui::body(line)), Some(ui::trailing(delete, true)), move || {
+    let pin_label = move || {
+        let pinned = nav.with(|n| n.sessions.get(i).is_some_and(|r| r.pinned));
+        SharedString::from(if pinned { UNPIN_LABEL } else { PIN_LABEL })
+    };
+    let pin = ui::button_text(pin_label, Variant::Outline, Size::Sm, {
+        let actions = actions.clone();
+        move || {
+            let _ = actions.send(UiAction::Nav(NavStep::TogglePin(i)));
+        }
+    });
+    let controls = view().flex_row().gap(px(8.0)).child(pin).child(delete);
+    ui::row(view().flex_1().child(ui::body(line)), Some(ui::trailing(controls, true)), move || {
         if let Some(id) = nav.with(|n| n.sessions.get(i).map(|r| r.id)) {
             let _ = actions.send(UiAction::Nav(NavStep::Attach(id)));
         }

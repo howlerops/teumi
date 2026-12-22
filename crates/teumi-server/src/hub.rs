@@ -163,6 +163,15 @@ impl SessionStore for BroadcastingStore {
         Ok((guard, events))
     }
 
+    async fn update_meta(
+        &self,
+        id: SessionId,
+        title: Option<String>,
+        pinned: Option<bool>,
+    ) -> teumi_core::Result<SessionMeta> {
+        self.inner.update_meta(id, title, pinned).await
+    }
+
     async fn list(&self) -> teumi_core::Result<Vec<SessionMeta>> {
         self.inner.list().await
     }
@@ -253,6 +262,15 @@ impl SessionStore for PinnedCreateStore {
 
     async fn load(&self, id: SessionId) -> teumi_core::Result<Vec<SessionEvent>> {
         self.inner.load(id).await
+    }
+
+    async fn update_meta(
+        &self,
+        id: SessionId,
+        title: Option<String>,
+        pinned: Option<bool>,
+    ) -> teumi_core::Result<SessionMeta> {
+        self.inner.update_meta(id, title, pinned).await
     }
 
     async fn list(&self) -> teumi_core::Result<Vec<SessionMeta>> {

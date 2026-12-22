@@ -220,7 +220,13 @@ pub enum Payload {
     /// (error "session busy - compact when idle"). Replies with a correlated
     /// `Note` (`compacted: N -> M tokens`, or the nothing-to-compact note),
     /// then `ContextChanged` with the refreshed gauge.
-    Compact { session_id: Uuid },
+    /// `focus` (additive) is what the summary must keep in detail, in the
+    /// user's words; absent on older clients.
+    Compact {
+        session_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<String>,
+    },
     /// Arm a scheduled wake for the session (H5a). One wake per session: a
     /// new one replaces the old. Exactly one of `after_minutes` (one-shot,
     /// 1..=10080) or `every_minutes` (recurring, 5..=10080) must be set, and
@@ -292,6 +298,21 @@ pub enum Payload {
     /// Permanently delete a session (store-level). Refused while the
     /// session's run is active; answered by a correlated `note`.
     DeleteSession { session_id: Uuid },
+    /// The session as a Markdown document (`/export`), built from its whole
+    /// log. Answered to the requester by `session_export`.
+    ExportSession { session_id: Uuid },
+    /// Rename and/or pin a session; an absent field stays as it is. The title
+    /// is trimmed to one line of at most 120 characters and may not be empty.
+    /// Works while a run is active. Answered by a correlated `note`; the
+    /// client lists the sessions again for the new row. UI effect: the
+    /// session's row (its title, and pinned rows first).
+    UpdateSession {
+        session_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned: Option<bool>,
+    },
     /// Create a task: a new session bound to a fresh git worktree and
     /// branch off `base` (default HEAD of the server's repo). Answered by
     /// a correlated `task_created`.
@@ -478,6 +499,10 @@ pub enum Payload {
     /// UI effect: SET the command rows of the tasks screen and the running
     /// count on the status surface. Snapshot's `LiveState.jobs` seeds them.
     JobsChanged { jobs: Vec<BackgroundJob> },
+    /// Answer to `export_session`: a suggested file name (a bare name, no
+    /// folder) and the whole session as Markdown. Private (`!!`) commands and
+    /// tool output are left out. UI effect: the client saves it as a file.
+    SessionExport { name: String, markdown: String },
     /// Answer to `get_job_output`: the last lines of the command's output,
     /// without terminal escapes. `cut` says earlier output was left out.
     /// UI effect: replaces the output shown under the selected command.
@@ -844,6 +869,9 @@ pub struct SessionMetaWire {
     /// older servers (pre-grouping wire snapshots).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
+    /// The user pinned the session (additive): clients list it first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 /// One configured persona on the wire (a `personas` row). The server sends
@@ -1553,6 +1581,7 @@ mod tests {
                 session_id: parent,
                 turn: 2,
             }),
+            pinned: false,
         };
         let back: SessionMetaWire =
             serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
@@ -1996,6 +2025,7 @@ mod tests {
             14,
             Payload::Compact {
                 session_id: session,
+                focus: None,
             },
         );
         assert_roundtrip(&compact);

@@ -16,9 +16,12 @@ pub mod help;
 pub mod mascot;
 pub mod md;
 pub mod nav;
+pub mod outbox;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plain;
 pub mod portal;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod prefs;
 pub mod push;
 pub mod screens;
 pub mod session;

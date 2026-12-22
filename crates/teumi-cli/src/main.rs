@@ -410,6 +410,14 @@ enum SessionsAction {
     /// Restart a session: same id, fresh context (history stays on disk but
     /// never re-enters context; the next --resume starts clean).
     Restart { id: SessionId },
+    /// Print a session as Markdown (what `/export` saves), or write it to a
+    /// new file.
+    Export {
+        id: SessionId,
+        /// The file to write; an existing one is not replaced.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Clone)]
@@ -818,6 +826,9 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             }
             Some(SessionsAction::Restart { id }) => {
                 return run_sessions_restart(&sessions_dir, *id).await;
+            }
+            Some(SessionsAction::Export { id, out }) => {
+                return run_sessions_export(&sessions_dir, *id, out.as_deref()).await;
             }
         }
     }
@@ -2991,7 +3002,8 @@ async fn run_sessions_vacuum(
         .map_err(|err| anyhow::anyhow!("cannot list sessions: {err}"))?;
     let expired: Vec<_> = sessions
         .into_iter()
-        .filter(|s| s.updated_at < cutoff)
+        // A pinned session is one the user wants to keep.
+        .filter(|s| s.updated_at < cutoff && !s.pinned)
         .collect();
     if expired.is_empty() {
         println!("nothing to vacuum (no sessions older than {older_than_days} days)");
@@ -3030,6 +3042,43 @@ pub async fn run_sessions_restart_for_test(
     id: SessionId,
 ) -> anyhow::Result<()> {
     run_sessions_restart(sessions_dir, id).await
+}
+
+/// `teumi sessions export <id>`: the same document as `/export`.
+async fn run_sessions_export(
+    sessions_dir: &Path,
+    id: SessionId,
+    out: Option<&Path>,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+    let store = JsonlSessionStore::new(sessions_dir);
+    let events = store
+        .load(id)
+        .await
+        .map_err(|err| anyhow::anyhow!("cannot load session: {err}"))?;
+    let title = store
+        .list()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .find(|meta| meta.id == id)
+        .map(|meta| meta.title)
+        .unwrap_or_default();
+    let entries = teumi_view::replay_idle(&events);
+    let text = teumi_view::export::export_markdown(&title, &id.to_string(), &entries);
+    match out {
+        None => std::io::stdout().write_all(text.as_bytes())?,
+        Some(path) => {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .map_err(|e| anyhow::anyhow!("could not write {}: {e}", path.display()))?;
+            println!("exported: {}", path.display());
+        }
+    }
+    Ok(())
 }
 
 async fn run_sessions_restart(sessions_dir: &Path, id: SessionId) -> anyhow::Result<()> {

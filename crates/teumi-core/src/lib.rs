@@ -379,6 +379,16 @@ pub trait SessionStore: Send + Sync {
         }
         Ok(new)
     }
+    /// Change what the user set about a session: its title and whether it is
+    /// pinned (`None` keeps the current value). Its last-update time stays,
+    /// so a rename does not reorder the list. Required, so a wrapping store
+    /// cannot forget to forward it.
+    async fn update_meta(
+        &self,
+        id: SessionId,
+        title: Option<String>,
+        pinned: Option<bool>,
+    ) -> Result<SessionMeta>;
     /// Append many events under ONE meta write (fork of a large session:
     /// per-event appends meant O(n) tiny meta rewrites - cycle-2 audit
     /// H5). Default: loop [`Self::append`].

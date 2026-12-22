@@ -553,3 +553,25 @@ one for it: its `Task` event begins with `[background command` and shows as a
 harness note. It does not start one after an interrupt, while a plan waits for
 its decision, or for a command a client stopped; the agent then hears of it
 with the next message.
+
+## 14. Session name, pin, export and compaction focus
+
+All additive. The two requests are session-scoped, Owner-only over a relayed
+tunnel, and refused on a share link.
+
+- `UpdateSession { session_id, title?, pinned? }` renames and/or pins; an
+  absent field stays. The title is folded to one line of at most 120
+  characters and may not be empty. Allowed during a run. Answered by a `Note`;
+  the client asks for the list again. `SessionMeta.pinned` (omitted when
+  false) reaches clients in `Sessions`: they list pinned rows first, and
+  `teumi sessions vacuum` keeps them. The last-update time does not change.
+- `ExportSession { session_id }` is answered to the requester by
+  `SessionExport { name, markdown }`: a bare file name and the whole log as
+  Markdown, without tool output and private (`!!`) commands. Effect: the
+  client saves it as a file. A client never uses `name` as a path.
+- `Compact { session_id, focus? }`: what the summary keeps in detail, at most
+  500 characters.
+- `Notify` on an attached client: an alert when the user is away (the
+  terminal), unless it is about a sub-agent. Clients on the web use push.
+- A `Task` event that begins with `[retry]` (`/retry`) shows as a harness
+  note, like `[background command`.

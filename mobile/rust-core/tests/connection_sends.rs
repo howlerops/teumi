@@ -174,7 +174,7 @@ async fn expect_commands_and_pings(ws: &mut Ws, session: Uuid, who: &str) {
             );
         };
         match frame.payload {
-            Payload::Compact { session_id } => {
+            Payload::Compact { session_id, .. } => {
                 assert_eq!(session_id, session);
                 saw_compact = true;
             }
@@ -217,7 +217,7 @@ async fn run_variant(who: &str, session: Uuid, snap: Frame, extra: Vec<Frame>) {
     client.attach(session, 0).expect("attach");
     tokio::time::sleep(Duration::from_millis(100)).await;
     client
-        .compact()
+        .compact("")
         .expect("compact returns Ok while connected");
     client.send_message("hello").expect("send_message");
     server.await.expect("server script");
@@ -296,7 +296,7 @@ async fn a_send_on_a_dead_connection_is_an_error_and_says_why() {
     wait_disconnected(&client).await;
 
     let err = client
-        .compact()
+        .compact("")
         .expect_err("a send on a dead connection must be an error");
     assert!(
         matches!(err, teumi_mobile_core::ClientError::Closed),
@@ -347,7 +347,7 @@ async fn a_send_after_reconnect_reaches_the_new_socket() {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    client.compact().expect("compact after reconnect");
+    client.compact("").expect("compact after reconnect");
     client
         .send_message("hello")
         .expect("send_message after reconnect");

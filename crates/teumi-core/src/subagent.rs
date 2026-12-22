@@ -191,6 +191,15 @@ impl SessionStore for MeteredStore {
         Ok(())
     }
 
+    async fn update_meta(
+        &self,
+        id: SessionId,
+        title: Option<String>,
+        pinned: Option<bool>,
+    ) -> Result<SessionMeta> {
+        self.inner.update_meta(id, title, pinned).await
+    }
+
     async fn append_batch(&self, id: SessionId, events: &[SessionEvent]) -> Result<()> {
         self.inner.append_batch(id, events).await?;
         self.observe(id, events);

@@ -135,7 +135,8 @@ pub const LOCAL: &[Entry] = &[
 ];
 
 /// The app's own commands for this target: [`LOCAL`], plus `/cloud` on the
-/// web (the owner's Cloud screen; the terminal has no bridge to show it).
+/// web (the owner's Cloud screen; the terminal has no bridge to show it), or
+/// `/alerts` on the terminal (the web has push notifications in Settings).
 pub fn local_entries() -> Vec<Entry> {
     let mut entries = LOCAL.to_vec();
     if WEB_CONTROLS {
@@ -143,6 +144,12 @@ pub fn local_entries() -> Vec<Entry> {
             name: Cow::Borrowed("cloud"),
             usage: Cow::Borrowed("/cloud"),
             about: "cloud runs: github accounts, runs",
+        });
+    } else {
+        entries.push(Entry {
+            name: Cow::Borrowed("alerts"),
+            usage: Cow::Borrowed("/alerts [on|off]"),
+            about: "notify or ring when a turn ends or needs you while you are in another window",
         });
     }
     entries
@@ -272,11 +279,26 @@ pub fn run_with(line: &str, commands: &[String]) -> UiAction {
     };
     match word.as_str() {
         "new" => UiAction::NewSession,
-        "compact" => UiAction::Compact,
+        "compact" | "compress" => UiAction::Compact(args.to_string()),
+        "retry" => UiAction::Retry,
+        "copy" => match args {
+            "" => UiAction::Copy { code: false },
+            "code" => UiAction::Copy { code: true },
+            _ => usage("copy"),
+        },
+        "export" => UiAction::Export(Some(args.to_string()).filter(|name| !name.is_empty())),
+        "rename" if args.is_empty() => usage("rename"),
+        "rename" => UiAction::Rename(args.to_string()),
+        "pin" => UiAction::TogglePin,
+        "alerts" if !WEB_CONTROLS => match args {
+            "" => UiAction::Alerts(None),
+            "on" => UiAction::Alerts(Some(true)),
+            "off" => UiAction::Alerts(Some(false)),
+            _ => usage("alerts"),
+        },
         "sessions" => UiAction::Nav(NavStep::Open(Screen::Sessions)),
         "settings" => UiAction::Nav(NavStep::Open(Screen::Settings)),
         "login" => UiAction::Nav(NavStep::Open(Screen::Auth)),
-        "compress" => UiAction::Compact,
         "auth" => match args {
             "" | "add" | "manage" => UiAction::Nav(NavStep::Open(Screen::Auth)),
             // `/auth <provider> ...`: the first word names the provider (the
@@ -291,7 +313,7 @@ pub fn run_with(line: &str, commands: &[String]) -> UiAction {
         },
         "help" => UiAction::Nav(NavStep::Open(Screen::Help)),
         "model" if args.is_empty() => UiAction::Nav(NavStep::Open(Screen::Models)),
-        "model" => UiAction::SelectModel(args.to_string()),
+        "model" => UiAction::Nav(NavStep::SwitchModel(args.to_string())),
         "mode" => match args {
             "" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Mode)),
             "ask" => UiAction::SetApprovalMode(ApprovalModeWire::Ask),
@@ -562,6 +584,23 @@ mod tests {
     }
 
     #[test]
+    fn everyday_commands_map_to_their_actions() {
+        assert_eq!(run("/compact the retry bug"), UiAction::Compact("the retry bug".into()));
+        assert_eq!(run("/compress"), UiAction::Compact(String::new()));
+        assert_eq!(run("/switch opus"), run("/model opus"));
+        assert_eq!(run("/copy"), UiAction::Copy { code: false });
+        assert_eq!(run("/copy code"), UiAction::Copy { code: true });
+        assert!(matches!(run("/copy all"), UiAction::Notice(s) if s.contains("/copy [code]")));
+        assert_eq!(run("/export"), UiAction::Export(None));
+        assert_eq!(run("/export my notes.md"), UiAction::Export(Some("my notes.md".into())));
+        assert_eq!(run("/rename  Release plan "), UiAction::Rename("Release plan".into()));
+        assert!(matches!(run("/rename"), UiAction::Notice(_)));
+        assert_eq!(run("/pin"), UiAction::TogglePin);
+        assert_eq!(run("/retry"), UiAction::Retry);
+        assert_eq!(run("/alerts off"), UiAction::Alerts(Some(false)));
+    }
+
+    #[test]
     fn team_is_a_server_task_and_bare_team_shows_usage() {
         assert_eq!(run("/team 4 refactor the parser"), sent("/team 4 refactor the parser"));
         assert_eq!(run("/team fix it"), sent("/team fix it"));
@@ -574,7 +613,7 @@ mod tests {
         assert_eq!(run("/model"), UiAction::Nav(NavStep::Open(Screen::Models)));
         assert_eq!(
             run("/model claude-haiku-5-5"),
-            UiAction::SelectModel("claude-haiku-5-5".into())
+            UiAction::Nav(NavStep::SwitchModel("claude-haiku-5-5".into()))
         );
     }
 
@@ -638,7 +677,7 @@ mod tests {
 
     #[test]
     fn local_commands_map_to_their_actions() {
-        assert_eq!(run("/compact"), UiAction::Compact);
+        assert_eq!(run("/compact"), UiAction::Compact(String::new()));
         assert_eq!(run("/new"), UiAction::NewSession);
         assert_eq!(run("/settings"), UiAction::Nav(NavStep::Open(Screen::Settings)));
         assert_eq!(run("/mode yolo"), UiAction::SetApprovalMode(ApprovalModeWire::ApproveAll));
@@ -681,7 +720,7 @@ mod tests {
     fn typing_co_suggests_compact_and_completion_keeps_the_word() {
         let names: Vec<String> =
             suggestions_for("/co").iter().map(|e| e.name.to_string()).collect();
-        assert_eq!(names, vec!["compact", "context"]);
+        assert_eq!(names, vec!["compact", "copy", "context"]);
         assert_eq!(complete_text("model"), "/model ");
         assert_eq!(complete_text("help"), "/help");
     }

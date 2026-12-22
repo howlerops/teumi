@@ -385,7 +385,14 @@ struct CoreState {
     /// that frame (an `Error` echoing the id) puts the request back, so the
     /// strip returns instead of the run hanging on an unanswered request.
     answered: Vec<(u64, crate::view::PendingApprovalView)>,
+    /// See [`RemoteClient::take_export`].
+    export: Option<(String, String)>,
+    /// See [`RemoteClient::take_alerts`].
+    alerts: Vec<String>,
 }
+
+/// How many undelivered alerts the client keeps (the newest ones).
+const ALERTS_KEEP: usize = 8;
 
 /// How many answered approvals the client remembers for a refusal.
 const ANSWERED_KEEP: usize = 16;
@@ -787,6 +794,15 @@ impl RemoteClient {
         self.shared.state.lock().unwrap().vm.last_error = Some(text.into());
     }
 
+    /// The outcome of something the client did itself (a copy, a saved file),
+    /// shown where the server's notes are, not as an error.
+    pub fn note_local(&self, text: impl Into<String>) {
+        let mut st = self.shared.state.lock().unwrap();
+        st.vm.last_note = Some(text.into());
+        st.vm.note_seq += 1;
+        st.vm.last_error = None;
+    }
+
     /// Clears a notice set with [`Self::note_local_error`] once it no
     /// longer applies (for example "attached ..." after the message it
     /// refers to has been sent). Server errors arriving later set it again.
@@ -832,6 +848,41 @@ impl RemoteClient {
             )),
             _ => self.submit_with(session_id, text, attachments),
         }
+    }
+
+    /// `/retry`: go on with the last request after a failed or interrupted
+    /// turn. `Ok(Some(reason))` says why there is nothing to do.
+    pub fn retry_last_turn(&self) -> Result<Option<&'static str>, ClientError> {
+        let request = {
+            let st = self.shared.state.lock().unwrap();
+            if st.vm.running {
+                return Ok(Some(teumi_view::slash::RETRY_RUNNING));
+            }
+            let request = st.vm.history.iter().rev().find_map(|row| match &row.entry {
+                TranscriptEntry::Task { text } => Some(text.clone()),
+                _ => None,
+            });
+            request.filter(|_| st.vm.turn_finished == Some(false))
+        };
+        match request {
+            Some(text) => self
+                .send_message(teumi_view::slash::retry_task(&text))
+                .map(|()| None),
+            None => Ok(Some(teumi_view::slash::RETRY_NOTHING)),
+        }
+    }
+
+    /// `/pin`: pin the attached session, or unpin it when it is pinned.
+    pub fn toggle_pin(&self) -> Result<(), ClientError> {
+        let session_id = self.require_session()?;
+        let pinned = {
+            let st = self.shared.state.lock().unwrap();
+            st.vm
+                .sessions
+                .iter()
+                .any(|meta| meta.id == session_id && meta.pinned)
+        };
+        self.update_session(session_id, None, Some(!pinned))
     }
 
     /// Steer a running session: the text joins the active run at the next
@@ -974,12 +1025,58 @@ impl RemoteClient {
 
     /// Compact the attached session now (idle sessions only; the server
     /// refuses while a run is active).
-    pub fn compact(&self) -> Result<(), ClientError> {
+    ///
+    /// `focus` is what the summary must keep in detail (empty: none).
+    pub fn compact(&self, focus: &str) -> Result<(), ClientError> {
+        let session_id = self.require_session()?;
+        let focus = Some(focus.trim())
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Compact { session_id, focus },
+        ))
+    }
+
+    /// Rename and/or pin a session (`None` keeps the value). The outcome
+    /// lands in `state().last_note`; the refreshed rows are asked for too.
+    pub fn update_session(
+        &self,
+        session_id: Uuid,
+        title: Option<String>,
+        pinned: Option<bool>,
+    ) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::UpdateSession {
+                session_id,
+                title,
+                pinned,
+            },
+        ))?;
+        self.list_sessions()
+    }
+
+    /// Ask for the attached session as Markdown; the answer waits in
+    /// [`Self::take_export`].
+    pub fn export_session(&self) -> Result<(), ClientError> {
         let session_id = self.require_session()?;
         self.send_frame(Frame::request(
             self.next_request_id(),
-            Payload::Compact { session_id },
+            Payload::ExportSession { session_id },
         ))
+    }
+
+    /// The export that arrived, once: `(suggested file name, markdown)`. It
+    /// stays out of the snapshot, which is copied on every poll.
+    pub fn take_export(&self) -> Option<(String, String)> {
+        self.shared.state.lock().unwrap().export.take()
+    }
+
+    /// The alerts that arrived since the last call, oldest first: what a
+    /// client tells a user who is looking elsewhere (its bell, a toast).
+    pub fn take_alerts(&self) -> Vec<String> {
+        std::mem::take(&mut self.shared.state.lock().unwrap().alerts)
     }
 
     /// Set the reasoning effort for future turns. `None` clears it back to
@@ -1682,6 +1779,8 @@ fn fold_frame(shared: &Shared, frame: Frame) {
         fold,
         adopted,
         answered,
+        export,
+        alerts,
         ..
     } = &mut *st;
 
@@ -1801,6 +1900,16 @@ fn fold_frame(shared: &Shared, frame: Frame) {
         Payload::JobsChanged { jobs } => vm.jobs = jobs,
         Payload::JobOutput { job, text, cut } => {
             vm.job_output = Some(JobOutputView::new(job, &text, cut));
+        }
+        Payload::SessionExport { name, markdown } => *export = Some((name, markdown)),
+        // An event worth looking up for. A sub-agent's end is not one: the
+        // run it belongs to goes on.
+        Payload::Notify { text, .. } => {
+            if !text.starts_with(teumi_view::AGENT_NOTIFY_PREFIX) {
+                alerts.push(text);
+                let extra = alerts.len().saturating_sub(ALERTS_KEEP);
+                alerts.drain(..extra);
+            }
         }
         Payload::ConfigChanged { patch } => apply_config(vm, &patch),
         Payload::Sessions { sessions } => vm.sessions = sessions,
@@ -2234,6 +2343,7 @@ mod tests {
             task_branch: branch.map(String::from),
             task_state: None,
             working_dir: None,
+            pinned: false,
         };
         let listed = Frame {
             id: Some(3),
@@ -2337,6 +2447,101 @@ mod tests {
         fold_frame(&shared, frame);
         let st = shared.state.lock().unwrap();
         ViewModelSnapshot::from_vm(&st.vm)
+    }
+
+    /// Alerts and an export wait outside the snapshot, each delivered once. A
+    /// sub-agent's end alerts nobody.
+    #[test]
+    fn alerts_and_an_export_are_taken_once() {
+        use teumi_protocol::NotifyKind;
+        let client = RemoteClient {
+            shared: Arc::new(Shared::new(ConnectOptions::default())),
+        };
+        let session = Uuid::new_v4();
+        let notify = |text: String| {
+            let kind = NotifyKind::Done;
+            Frame::event(Some(session), 1, Payload::Notify { kind, text })
+        };
+        fold_frame(
+            &client.shared,
+            notify(teumi_view::agent_finished_text("scan", true)),
+        );
+        for i in 0..10 {
+            fold_frame(&client.shared, notify(format!("done: {i}")));
+        }
+        let alerts = client.take_alerts();
+        assert_eq!(alerts.len(), ALERTS_KEEP);
+        assert_eq!(alerts.last().map(String::as_str), Some("done: 9"));
+        assert!(client.take_alerts().is_empty());
+
+        fold_frame(
+            &client.shared,
+            Frame::event(
+                Some(session),
+                0,
+                Payload::SessionExport {
+                    name: "a.md".into(),
+                    markdown: "# a".into(),
+                },
+            ),
+        );
+        assert_eq!(client.take_export(), Some(("a.md".into(), "# a".into())));
+        assert_eq!(client.take_export(), None);
+    }
+
+    /// `/retry` acts on a turn that failed, was interrupted, or was cut off
+    /// by a server stop, and on nothing else.
+    #[test]
+    fn retry_is_offered_only_for_an_unfinished_turn() {
+        use teumi_protocol::LiveState;
+        use teumi_types::Message;
+        let session = Uuid::new_v4();
+        let after = |frames: Vec<Payload>| {
+            let client = RemoteClient {
+                shared: Arc::new(Shared::new(ConnectOptions::default())),
+            };
+            for payload in frames {
+                fold_frame(&client.shared, Frame::event(Some(session), 1, payload));
+            }
+            client
+        };
+        let task = || SessionEvent::Task {
+            text: "fix it".into(),
+        };
+        let said = |text: &str| SessionEvent::Message {
+            parent_id: None,
+            message: Message::assistant(text),
+        };
+        let snapshot = |events: Vec<SessionEvent>, running| Payload::Snapshot {
+            session_id: session,
+            last_seq: 1,
+            events,
+            live: LiveState {
+                running,
+                ..LiveState::default()
+            },
+        };
+        let nothing = Ok(Some(teumi_view::slash::RETRY_NOTHING));
+        let answer = |client: &RemoteClient| client.retry_last_turn().map_err(|e| e.to_string());
+        assert_eq!(answer(&after(vec![])), nothing);
+        assert_eq!(
+            answer(&after(vec![snapshot(vec![task(), said("done")], false)])),
+            nothing
+        );
+        assert_eq!(
+            answer(&after(vec![snapshot(vec![task()], true)])),
+            Ok(Some(teumi_view::slash::RETRY_RUNNING))
+        );
+        // Not connected here, so an accepted retry fails to send.
+        let closed = Err(ClientError::Closed.to_string());
+        assert_eq!(answer(&after(vec![snapshot(vec![task()], false)])), closed);
+        let failed = after(vec![
+            Payload::Event { event: task() },
+            Payload::TurnFailed {
+                error: "boom".into(),
+            },
+        ]);
+        assert_eq!(answer(&failed), closed);
     }
 
     /// H3d: a background settlement folds into last_note with the shared

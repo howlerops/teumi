@@ -308,6 +308,10 @@ pub struct SessionMeta {
     /// and absent on every other session, including all older meta files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<ForkOrigin>,
+    /// The user pinned the session (additive): clients list it first and the
+    /// clean-up of old sessions leaves it alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 /// Where a forked session came from: the parent session and the number of
@@ -758,6 +762,10 @@ pub struct BackgroundJob {
 /// How every message the harness writes about a background command starts.
 /// Clients show such a message as a harness note, not as the user's words.
 pub const JOB_NOTICE_PREFIX: &str = "[background command";
+
+/// How the task that `/retry` sends begins. Clients show it as a harness
+/// note, not as the user's words.
+pub const RETRY_PREFIX: &str = "[retry]";
 
 #[derive(Clone, Debug)]
 pub struct RunSummary {

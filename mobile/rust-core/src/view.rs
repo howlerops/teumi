@@ -415,6 +415,11 @@ pub const SESSION_DETAIL_LABEL: &str = "session";
 /// The running/idle words, for a session row and the status surface.
 pub const RUNNING_LABEL: &str = "running";
 pub const IDLE_LABEL: &str = "idle";
+/// The word on a pinned session's row.
+pub const PINNED_LABEL: &str = "pinned";
+/// The pin control on a session row, by whether the session is pinned.
+pub const PIN_LABEL: &str = "pin";
+pub const UNPIN_LABEL: &str = "unpin";
 /// Lineage words on a forked session's row (Program V4): "forked from
 /// <short id> at turn <n>". Shared by the app targets and `teumi sessions`.
 pub const FORKED_FROM_LABEL: &str = "forked from";
@@ -1328,6 +1333,49 @@ pub struct ModelRowView {
     pub current: bool,
 }
 
+/// What `/model <text>` means against the picker's rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelMatch {
+    /// One model: its id.
+    One(String),
+    /// Several signed-in models match: the picker opens on them.
+    Many,
+    /// None does. The text goes to the server as typed: a local or custom
+    /// provider serves models the catalog does not list.
+    Unknown,
+}
+
+/// Whether a model matches the typed words: each of them is part of its name
+/// or its provider, in any order. No words match every model.
+pub fn model_matches(id: &str, provider: &str, words: &str) -> bool {
+    let text = format!("{id} {provider}").to_lowercase();
+    words
+        .to_lowercase()
+        .split_whitespace()
+        .all(|word| text.contains(word))
+}
+
+/// The model `/model <text>` names: an exact name, else the only signed-in
+/// model that matches the words. Each row is `(id, provider, signed in)`.
+pub fn find_model<'a>(
+    rows: impl Iterator<Item = (&'a str, &'a str, bool)> + Clone,
+    words: &str,
+) -> ModelMatch {
+    let exact = rows
+        .clone()
+        .find(|(id, ..)| id.eq_ignore_ascii_case(words.trim()));
+    if let Some((id, ..)) = exact {
+        return ModelMatch::One(id.to_string());
+    }
+    let mut hits =
+        rows.filter(|(id, provider, usable)| *usable && model_matches(id, provider, words));
+    match (hits.next(), hits.next()) {
+        (Some((only, ..)), None) => ModelMatch::One(only.to_string()),
+        (Some(_), Some(_)) => ModelMatch::Many,
+        (None, _) => ModelMatch::Unknown,
+    }
+}
+
 /// The picker's one-line text for a catalog model. The context window
 /// goes through the shared token formatter (`compact_tokens`).
 pub fn model_row_text(model: &ModelWire) -> String {
@@ -1366,6 +1414,10 @@ pub fn session_row(meta: &SessionMetaWire, running: bool) -> String {
         "{title} \u{b7} {state} \u{b7} {} messages",
         meta.message_count
     );
+    if meta.pinned {
+        row.push_str(" \u{b7} ");
+        row.push_str(PINNED_LABEL);
+    }
     if let Some(origin) = &meta.forked_from {
         row.push_str(" \u{b7} ");
         row.push_str(&fork_origin_text(origin.session_id, origin.turn));
@@ -2073,6 +2125,10 @@ pub struct SessionViewModel {
     /// The latest `task_status` answer per task session.
     #[serde(default)]
     pub task_statuses: BTreeMap<Uuid, TaskStatusRecord>,
+    /// Whether the last turn ran to its end; `None` while one runs or before
+    /// the first. `/retry` acts only on a turn that did not.
+    #[serde(default)]
+    pub turn_finished: Option<bool>,
     /// Last seen server seq for this session (reconnect resumes past it).
     pub last_seq: u64,
     pub turns_completed: u32,
@@ -2081,6 +2137,10 @@ pub struct SessionViewModel {
     pub last_error: Option<String>,
     /// Last `Note` frame text (slash-command results).
     pub last_note: Option<String>,
+    /// Counts the client's own notes, so the same words twice (two copies of
+    /// one answer) read as a new note.
+    #[serde(default)]
+    pub note_seq: u64,
     pub oauth: Option<OAuthProgressView>,
     /// Committed transcript, in order, pre-rendered: the shared strings
     /// are produced once at commit time ([`commit`]), so a snapshot
@@ -2332,6 +2392,9 @@ pub struct ViewModelSnapshot {
     pub last_seq: u64,
     pub last_error: Option<String>,
     pub last_note: Option<String>,
+    /// See [`SessionViewModel::note_seq`].
+    #[serde(default)]
+    pub note_seq: u64,
     pub oauth: Option<OAuthProgressView>,
     /// Committed transcript, rendered (`RenderedRow.lines` is display-
     /// ready; `entry` is the typed row for rich shells).
@@ -2574,6 +2637,7 @@ impl ViewModelSnapshot {
                 .as_deref()
                 .map(teumi_view::provider_error_line),
             last_note: vm.last_note.clone(),
+            note_seq: vm.note_seq,
             oauth: vm.oauth.clone(),
             // Rows are rendered at commit time (`commit`/`fold_snapshot`);
             // this is a plain clone per poll, never a re-render. (The one
@@ -2712,6 +2776,7 @@ impl FoldState {
                 // picked a model or called a tool yet.
                 vm.turn_model = None;
                 vm.tool_calls.clear();
+                vm.turn_finished = None;
                 self.turn_started_ms = teumi_view::now_epoch_ms();
                 new_run = true;
             }
@@ -2893,6 +2958,18 @@ pub(crate) fn fold_snapshot(
             }
             _ => {}
         }
+    }
+    // A turn that ended leaves an answer with no tool calls as the last
+    // message. A server that stopped mid-turn leaves something else.
+    vm.turn_finished = events.iter().rev().find_map(|event| match event {
+        SessionEvent::Task { .. } => Some(false),
+        SessionEvent::Message { message, .. } => {
+            Some(message.role == Role::Assistant && message.tool_calls.is_empty())
+        }
+        _ => None,
+    });
+    if live.running {
+        vm.turn_finished = None;
     }
     vm.history = rows;
     vm.new_entries = entries;
@@ -3083,6 +3160,7 @@ pub(crate) fn fold_turn_done(
     vm.running = false;
     vm.retry = None;
     vm.pending_approvals.clear();
+    vm.turn_finished = Some(true);
     vm.turns_completed += summary.turns;
     vm.tool_calls_total += summary.tool_calls;
 }
@@ -3120,6 +3198,7 @@ pub(crate) fn fold_turn_unfinished(
     vm.running = false;
     vm.retry = None;
     vm.pending_approvals.clear();
+    vm.turn_finished = Some(false);
     if let Some(error) = error {
         vm.last_error = Some(error);
     }
@@ -3890,6 +3969,26 @@ mod tests {
     }
 
     #[test]
+    fn a_model_is_found_by_any_part_of_its_name() {
+        let rows = [
+            ("claude-opus-5-5", "anthropic", true),
+            ("claude-haiku-5-5", "anthropic", true),
+            ("gpt-5.6-sol", "openai", true),
+            ("gpt-5.6-sol-mini", "openai", false),
+        ];
+        let find = |words: &str| find_model(rows.iter().copied(), words);
+        let one = |id: &str| ModelMatch::One(id.into());
+        assert_eq!(find("haiku"), one("claude-haiku-5-5"));
+        assert_eq!(find("5-5 Opus"), one("claude-opus-5-5"));
+        // An exact name wins, also over its longer siblings and signed out.
+        assert_eq!(find("GPT-5.6-sol"), one("gpt-5.6-sol"));
+        assert_eq!(find("gpt-5.6-sol-mini"), one("gpt-5.6-sol-mini"));
+        assert_eq!(find("openai"), one("gpt-5.6-sol"));
+        assert_eq!(find("claude"), ModelMatch::Many);
+        assert_eq!(find("qwen3:32b"), ModelMatch::Unknown);
+    }
+
+    #[test]
     fn model_rows_say_why_in_plain_words() {
         let line = |reason: &str| {
             entry_lines(&TranscriptEntry::Model {
@@ -4330,6 +4429,7 @@ mod copy_tests {
             task_state: state.map(String::from),
             working_dir: None,
             forked_from: None,
+            pinned: false,
         }
     }
 
@@ -4926,6 +5026,7 @@ mod app4_shared_copy_tests {
             task_branch: branch.map(String::from),
             task_state: None,
             working_dir: None,
+            pinned: false,
         }
     }
 
