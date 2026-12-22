@@ -352,6 +352,10 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         // personas).
         | Payload::PersonasReq {}
         | Payload::AuthProvidersReq {} => Ok(Owner),
+        Payload::SkillsReq { session_id } => match session_id {
+            Some(id) if own(id) => Ok(Owner),
+            _ => Err(OTHER_SESSION),
+        },
         Payload::NewSession { .. }
         | Payload::ListSessions {}
         | Payload::DeleteSession { .. }
@@ -367,7 +371,9 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::AuthRemove { .. }
         | Payload::AuthReuse { .. }
         | Payload::PersistRouter { .. }
-        | Payload::PersistDefaultModel { .. } => Err(SERVER_WIDE),
+        | Payload::PersistDefaultModel { .. }
+        | Payload::SetSkillHidden { .. }
+        | Payload::Reload {} => Err(SERVER_WIDE),
         Payload::Welcome { .. }
         | Payload::Snapshot { .. }
         | Payload::Event { .. }
@@ -403,6 +409,8 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::RouterDefaults { .. }
         | Payload::Models { .. }
         | Payload::Personas { .. }
+        | Payload::Skills { .. }
+        | Payload::Reloaded { .. }
         | Payload::Note { .. }
         | Payload::Pong {}
         | Payload::Error { .. } => Err("frames of this type are server-to-client"),
@@ -586,6 +594,10 @@ async fn dispatch_frame(
                         // The project commands of the served directory (the
                         // engine expands the same files on a run).
                         commands: teumi_core::context::project_command_names(&state.working_dir),
+                        command_rows: crate::workspace::command_rows(
+                            &state.working_dir,
+                            &state.hub.skills(),
+                        ),
                     },
                 ),
             );
@@ -807,6 +819,52 @@ async fn dispatch_frame(
         }
         Payload::PersonasReq {} => {
             handle_personas_req(state, ctx, request_id);
+        }
+        Payload::SkillsReq { session_id } => {
+            send_skills(state, ctx, request_id, session_id);
+        }
+        Payload::SetSkillHidden {
+            session_id,
+            name,
+            hidden,
+        } => {
+            let skills = state.hub.skills();
+            let dir = session_dir(state, session_id);
+            // A name left over from a skill that is gone can still be shown
+            // again, never hidden.
+            if hidden && !skills.list(&dir).iter().any(|s| s.name == name) {
+                send(ctx, error(request_id, format!("no skill named `{name}`")));
+                return Flow::Continue;
+            }
+            let was = skills.hidden().contains(&name);
+            skills.set_hidden(&name, hidden);
+            match crate::tasks::persist_hidden_skills(&skills.hidden()) {
+                Ok(()) => send_skills(state, ctx, request_id, session_id),
+                Err(e) => {
+                    skills.set_hidden(&name, was);
+                    send(ctx, error(request_id, format!("could not save it: {e:#}")));
+                }
+            }
+        }
+        Payload::Reload {} => {
+            // MCP servers can take seconds to start: this connection goes on
+            // meanwhile.
+            let (state, out, backlog) = (Arc::clone(state), ctx.out.clone(), ctx.backlog.clone());
+            tokio::spawn(async move {
+                let dir = state.working_dir.clone();
+                let payload = match crate::workspace::reload(&state.hub, &dir).await {
+                    Ok(text) => Payload::Reloaded {
+                        text,
+                        command_rows: crate::workspace::command_rows(&dir, &state.hub.skills()),
+                    },
+                    Err(e) => Payload::Error {
+                        message: format!("nothing reloaded: {e:#}"),
+                        kind: None,
+                    },
+                };
+                let frame = Outbound::Reply(Box::new(reply(request_id, None, payload)));
+                let _ = enqueue_on(&out, backlog.as_deref(), frame);
+            });
         }
         Payload::AuthProvidersReq {} | Payload::AuthProviders { .. } => {
             // AuthProvidersReq is the documented request shape; the
@@ -1310,7 +1368,34 @@ fn handle_models_req(_state: &Arc<ServerState>, ctx: &mut ConnCtx, request_id: O
 /// prompt never leaves the server.
 fn handle_personas_req(state: &Arc<ServerState>, ctx: &mut ConnCtx, request_id: Option<u64>) {
     let personas = persona_rows(&state.hub.personas());
-    send(ctx, reply(request_id, None, Payload::Personas { personas }));
+    let styles = crate::workspace::style_rows(&state.working_dir, &state.hub.skills());
+    send(
+        ctx,
+        reply(request_id, None, Payload::Personas { personas, styles }),
+    );
+}
+
+/// Where a session works; the server's own directory for an unknown one.
+fn session_dir(state: &ServerState, session_id: Option<SessionId>) -> std::path::PathBuf {
+    session_id
+        .and_then(|id| state.hub.handle(&id))
+        .map(|handle| handle.engine_cell().config.working_dir.clone())
+        .unwrap_or_else(|| state.working_dir.clone())
+}
+
+fn send_skills(
+    state: &ServerState,
+    ctx: &mut ConnCtx,
+    request_id: Option<u64>,
+    session_id: Option<SessionId>,
+) {
+    let dir = session_dir(state, session_id);
+    let settings = state.hub.skills();
+    let payload = Payload::Skills {
+        skills: crate::workspace::skill_rows(&dir, &settings),
+        command_rows: crate::workspace::command_rows(&dir, &settings),
+    };
+    send(ctx, reply(request_id, session_id, payload));
 }
 
 /// The wire rows for a persona map (the map is already sorted by name).
@@ -2660,6 +2745,11 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Models { .. } => "models",
         Payload::PersonasReq {} => "personas_req",
         Payload::Personas { .. } => "personas",
+        Payload::SkillsReq { .. } => "skills_req",
+        Payload::Skills { .. } => "skills",
+        Payload::SetSkillHidden { .. } => "set_skill_hidden",
+        Payload::Reload {} => "reload",
+        Payload::Reloaded { .. } => "reloaded",
         Payload::AuthSetKey { .. } => "auth_set_key",
         Payload::AuthRemove { .. } => "auth_remove",
         Payload::AuthReuse { .. } => "auth_reuse",
@@ -3430,6 +3520,23 @@ mod tests {
                 Payload::PersonasReq {},
                 [false, true, false, false],
             ),
+            (
+                "skills_req",
+                Payload::SkillsReq {
+                    session_id: Some(own),
+                },
+                [false, true, false, false],
+            ),
+            (
+                "set_skill_hidden",
+                Payload::SetSkillHidden {
+                    session_id: None,
+                    name: "s".into(),
+                    hidden: true,
+                },
+                [false, false, false, false],
+            ),
+            ("reload", Payload::Reload {}, [false, false, false, false]),
         ]
     }
 
@@ -3480,6 +3587,9 @@ mod tests {
         "router_defaults_req",
         "models_req",
         "personas_req",
+        "skills_req",
+        "set_skill_hidden",
+        "reload",
         "persist_default_model",
     ];
 

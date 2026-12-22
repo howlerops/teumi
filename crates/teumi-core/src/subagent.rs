@@ -1444,6 +1444,8 @@ pub(crate) fn child_config(
         role_prompt: persona
             .and_then(|p| p.instructions.clone())
             .unwrap_or_default(),
+        // The same skills, hidden ones included.
+        skills: parent.skills.clone(),
         default_model: String::new(),
         default_provider: String::new(),
         max_turns: crate::agents::subagent_max_turns(persona),

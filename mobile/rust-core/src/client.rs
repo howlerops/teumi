@@ -1446,6 +1446,49 @@ impl RemoteClient {
         ))
     }
 
+    /// Request the skills of this session's directory for the `/skills`
+    /// screen; the rows land in `state().skills`.
+    pub fn request_skills(&self) -> Result<(), ClientError> {
+        let session_id = self.shared.state.lock().unwrap().vm.session_id;
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::SkillsReq { session_id },
+        ))
+    }
+
+    /// Hide a skill from the model (every session, saved in config.toml), or
+    /// show it again. The reply refreshes `state().skills`.
+    pub fn set_skill_hidden(
+        &self,
+        name: impl Into<String>,
+        hidden: bool,
+    ) -> Result<(), ClientError> {
+        let session_id = self.shared.state.lock().unwrap().vm.session_id;
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::SetSkillHidden {
+                session_id,
+                name: name.into(),
+                hidden,
+            },
+        ))
+    }
+
+    /// Switch the session's output style; an empty name or `default` clears
+    /// it.
+    pub fn set_style(&self, style: impl Into<String>) -> Result<(), ClientError> {
+        self.set_config(ConfigPatch {
+            style: Some(style.into()),
+            ..ConfigPatch::default()
+        })
+    }
+
+    /// `/reload`: config.toml, agents and MCP servers read again. What is
+    /// loaded lands in `last_note`.
+    pub fn reload(&self) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(self.next_request_id(), Payload::Reload {}))
+    }
+
     /// Ask for the status of the task sessions, at most
     /// [`TASK_STATUS_REFRESH_BATCH`] per call: the next batch starts where
     /// the previous call stopped, so a long list is covered over several
@@ -1829,11 +1872,12 @@ fn fold_frame(shared: &Shared, frame: Frame) {
             server_version,
             protocol,
             commands,
+            command_rows,
         } => {
             if protocol == PROTOCOL_VERSION {
                 vm.connection = crate::view::ConnectionState::Connected;
                 vm.server_version = server_version;
-                vm.project_commands = commands;
+                vm.project_commands = teumi_protocol::client::command_list(commands, command_rows);
             }
         }
         Payload::Snapshot {
@@ -1936,7 +1980,22 @@ fn fold_frame(shared: &Shared, frame: Frame) {
         Payload::Models { models } => vm.models = models,
         // The persona picker's rows; the current marker comes from the
         // session's persona, not from this list.
-        Payload::Personas { personas } => vm.personas = personas,
+        Payload::Personas { personas, styles } => {
+            vm.personas = personas;
+            vm.styles = styles;
+        }
+        // The `/skills` screen's rows, and the slash popup with them.
+        Payload::Skills {
+            skills,
+            command_rows,
+        } => {
+            vm.skills = skills;
+            vm.project_commands = command_rows;
+        }
+        Payload::Reloaded { text, command_rows } => {
+            vm.project_commands = command_rows;
+            vm.last_note = Some(text);
+        }
         // A task creation adopts the fresh session (the desktop does the
         // same); status and merge answers land as scrollback notes.
         Payload::TaskCreated {
@@ -2068,6 +2127,13 @@ fn apply_config(vm: &mut SessionViewModel, patch: &ConfigPatch) {
         // An empty name is the clear: no persona, same as a fresh snapshot.
         vm.persona = Some(persona.clone()).filter(|p| !p.is_empty());
     }
+    if let Some(style) = &patch.style {
+        // The server takes any case and "" or "default" for none.
+        vm.style = Some(teumi_types::style_name(style))
+            .filter(|s| !s.is_empty() && s != crate::view::STYLE_DEFAULT);
+        // No status line shows the style, so the change says so itself.
+        vm.last_note = Some(crate::view::style_note(vm.style.as_deref()));
+    }
     if let Some(phase) = patch.phase {
         vm.phase = phase;
     }
@@ -2158,10 +2224,16 @@ mod tests {
                 server_version: "0.2.0".into(),
                 protocol: PROTOCOL_VERSION,
                 commands,
+                command_rows: Vec::new(),
             },
         };
         let snap = folded_all(vec![welcome(vec!["deploy".into(), "triage".into()])]);
-        assert_eq!(snap.project_commands, vec!["deploy", "triage"]);
+        let names: Vec<&str> = snap
+            .project_commands
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["deploy", "triage"]);
         assert_eq!(snap.server_version, "0.2.0");
         // A welcome from a server that predates the list reads as none.
         assert!(folded_all(vec![welcome(Vec::new())])
@@ -2208,6 +2280,7 @@ mod tests {
                         source: None,
                     },
                 ],
+                styles: Vec::new(),
             },
         };
         let snap = folded_all(vec![snapshot.clone(), catalog.clone()]);
@@ -2249,6 +2322,38 @@ mod tests {
         let snap = folded_all(vec![snapshot, catalog, switched, cleared]);
         assert!(snap.personas.iter().all(|p| !p.current));
         assert_eq!(snap.persona, None);
+    }
+
+    #[test]
+    fn a_style_change_marks_its_row_and_says_so() {
+        let style = |name: &str, summary: &str| teumi_protocol::StyleWire {
+            name: name.into(),
+            summary: summary.into(),
+            source: "built-in".into(),
+        };
+        let event = |payload| Frame::event(None, 0, payload);
+        let list = event(Payload::Personas {
+            personas: Vec::new(),
+            styles: vec![style("concise", "Short."), style("pirate-talk", "")],
+        });
+        let set = |name: &str| {
+            event(Payload::ConfigChanged {
+                patch: ConfigPatch {
+                    style: Some(name.into()),
+                    ..ConfigPatch::default()
+                },
+            })
+        };
+        let current = |snap: &ViewModelSnapshot| {
+            let row = snap.styles.iter().find(|s| s.current).unwrap();
+            row.name.clone()
+        };
+        let snap = folded_all(vec![list.clone(), set("Pirate Talk")]);
+        assert_eq!(current(&snap), "pirate-talk");
+        let note = snap.last_note.unwrap();
+        assert_eq!(note, "output style: pirate-talk, from the next message");
+        let snap = folded_all(vec![list, set("concise"), set("default")]);
+        assert_eq!(current(&snap), "default");
     }
 
     /// The batch helper asks for at most ten tasks per call, round robin:

@@ -226,6 +226,17 @@ pub enum UiAction {
     SetGoal(String),
     /// `/agent <name>`: switch persona for future turns.
     SetPersona(String),
+    /// Switch the output style; `default` clears it.
+    SetStyle(String),
+    /// Ask for the `/skills` rows.
+    ListSkills,
+    /// Hide a skill from the model, or show it again.
+    SetSkillHidden {
+        name: String,
+        hidden: bool,
+    },
+    /// `/reload`: config, agents and MCP servers, without a restart.
+    Reload,
     /// `/exit`, `/quit`, `/q`: leave the app. The host sets the quit flag
     /// ([`quit_requested`]) and the terminal loop exits; never sent on.
     Exit,

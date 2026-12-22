@@ -4,7 +4,7 @@
 //! platform (tungstenite sync/async, web-sys callbacks); the PROTOCOL
 //! pieces do not, and drifted copies of them are how surfaces desync.
 
-use crate::{Frame, Payload, PROTOCOL_VERSION};
+use crate::{CommandWire, Frame, Payload, PROTOCOL_VERSION};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The hello frame: id 0 is reserved for it (the server never correlates
@@ -23,12 +23,12 @@ pub fn hello_frame(client: &str, token: Option<String>) -> Frame {
 /// The handshake outcome: `Ok(server_version)` on a matching welcome.
 pub type HandshakeResult = Result<String, String>;
 
-/// What a matching welcome carries: the server's version and the project
-/// command names of its working directory (empty from older servers).
+/// What a matching welcome carries: the server's version and the `/name`
+/// commands it expands (empty from older servers).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WelcomeInfo {
     pub server_version: String,
-    pub commands: Vec<String>,
+    pub commands: Vec<CommandWire>,
 }
 
 /// Validate the first server frame. A matching `welcome` yields the
@@ -49,11 +49,12 @@ pub fn check_welcome_info(frame: Option<Frame>, target: &str) -> Result<WelcomeI
             server_version,
             protocol,
             commands,
+            command_rows,
         } => {
             if protocol == PROTOCOL_VERSION {
                 Ok(WelcomeInfo {
                     server_version,
-                    commands,
+                    commands: command_list(commands, command_rows),
                 })
             } else {
                 Err(format!(
@@ -65,6 +66,21 @@ pub fn check_welcome_info(frame: Option<Frame>, target: &str) -> Result<WelcomeI
         Payload::Error { message, .. } => Err(format!("server refused the connection: {message}")),
         _ => Err(format!("server did not answer the handshake ({target})")),
     }
+}
+
+/// The `/name` commands of a welcome: its rows, or the bare names an older
+/// server sends.
+pub fn command_list(names: Vec<String>, rows: Vec<CommandWire>) -> Vec<CommandWire> {
+    if !rows.is_empty() {
+        return rows;
+    }
+    names
+        .into_iter()
+        .map(|name| CommandWire {
+            name,
+            ..CommandWire::default()
+        })
+        .collect()
 }
 
 /// Monotonic request ids, never reused (the id the client assigns is how
@@ -127,10 +143,12 @@ mod tests {
                 server_version: "1".into(),
                 protocol: PROTOCOL_VERSION,
                 commands: vec!["deploy".into(), "review-pr".into()],
+                command_rows: Vec::new(),
             },
         );
         let info = check_welcome_info(Some(with), "t").unwrap();
-        assert_eq!(info.commands, vec!["deploy", "review-pr"]);
+        let names: Vec<&str> = info.commands.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["deploy", "review-pr"]);
         assert_eq!(info.server_version, "1");
         // An older server's welcome has no `commands` key at all: an empty
         // list is omitted on the wire, so that frame is what it sends.
@@ -141,6 +159,7 @@ mod tests {
                 server_version: "0.1.2".into(),
                 protocol: PROTOCOL_VERSION,
                 commands: Vec::new(),
+                command_rows: Vec::new(),
             },
         );
         let json = serde_json::to_string(&old).unwrap();
@@ -161,6 +180,7 @@ mod tests {
                 server_version: "9.9".into(),
                 protocol: PROTOCOL_VERSION,
                 commands: Vec::new(),
+                command_rows: Vec::new(),
             },
         );
         assert_eq!(check_welcome(Some(welcome), "t").unwrap(), "9.9");
@@ -172,6 +192,7 @@ mod tests {
                 server_version: "9.9".into(),
                 protocol: PROTOCOL_VERSION + 1,
                 commands: Vec::new(),
+                command_rows: Vec::new(),
             },
         );
         let err = check_welcome(Some(mismatch), "t").unwrap_err();

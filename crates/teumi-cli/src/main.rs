@@ -1006,12 +1006,15 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         if let Some(setup) = &provider_setup {
             eprintln!("note: {} (the app opens its setup)", setup.reason);
         }
-        let provider_reloader = serve_provider_reloader(&cli, Arc::new(mcp));
+        let mcp: SharedMcp = Arc::new(std::sync::Mutex::new(Arc::new(mcp)));
+        let provider_reloader = serve_provider_reloader(&cli, Arc::clone(&mcp));
+        let workspace_reloader = serve_workspace_reloader(&cli, mcp);
         return teumi_server::run_serve(
             agent.engine,
             &teumi_server::ServeOptions {
                 provider_setup,
                 provider_reloader: Some(provider_reloader),
+                workspace_reloader: Some(workspace_reloader),
                 listen: Some(listen.clone()),
                 bridge_base: bridge.clone(),
                 require_token: *require_token,
@@ -1684,6 +1687,11 @@ fn build_agent_opt(
         on_tool_event: sinks.on_tool_event,
         personas: Default::default(),
         role_prompt: String::new(),
+        style: None,
+        skills: teumi_core::skills::SkillSettings::new(
+            dirs::home_dir().as_deref(),
+            cfg.skills.clone().unwrap_or_default().hidden,
+        ),
         keep_warm: None,
         // The session's own budget counts raw tokens and never checks in;
         // its delegated children get both (see `subagent::child_config`).
@@ -1699,6 +1707,16 @@ fn build_agent_opt(
             "working directory `{}` does not exist — pass --working-dir <path>",
             engine_config.working_dir.display()
         );
+    }
+
+    if let Some(name) = cfg.output_style.as_deref() {
+        use teumi_core::output_styles::{resolve_styles, style_name, DEFAULT_STYLE};
+        let name = style_name(name);
+        let home = engine_config.skills.home().map(Path::to_path_buf);
+        engine_config.style = resolve_styles(&working_dir, home.as_deref()).remove(&name);
+        if engine_config.style.is_none() && !name.is_empty() && name != DEFAULT_STYLE {
+            eprintln!("note: output_style = \"{name}\" in config.toml names no style; using none");
+        }
     }
 
     let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
@@ -1792,8 +1810,9 @@ fn build_agent_opt(
     registry.register(Arc::new(teumi_tools::MergeWorktreeTool));
     // Built-in methodology skills ship with the binary, so the tool is
     // always registered (repo skills still add/override on top).
-    registry.register(Arc::new(teumi_tools::SkillTool::for_working_dir(
+    registry.register(Arc::new(teumi_tools::SkillTool::new(
         &working_dir,
+        engine_config.skills.clone(),
     )));
     // Tool tiering: only ESSENTIAL_TOOLS stay in the prompt schema; the
     // rest (explore, delegate_status, merge_worktree, memory pair,
@@ -2016,13 +2035,11 @@ const BUILDABLE_PROVIDER_IDS: [&str; 11] = [
 /// now (a key written in the first-run setup, a finished sign-in), reading
 /// config.toml again so a default model saved since start applies. The
 /// server registers the new providers without a restart.
-fn serve_provider_reloader(
-    cli: &Cli,
-    mcp: Arc<Vec<McpRegistration>>,
-) -> teumi_server::ProviderReloader {
+fn serve_provider_reloader(cli: &Cli, mcp: SharedMcp) -> teumi_server::ProviderReloader {
     let cli = cli.clone();
     teumi_server::ProviderReloader(Arc::new(move || {
         let cfg = config::load();
+        let mcp = Arc::clone(&mcp.lock().unwrap_or_else(|e| e.into_inner()));
         let agent = build_agent_opt(
             &cli,
             &cfg,
@@ -2032,6 +2049,44 @@ fn serve_provider_reloader(
             true,
         )?;
         Ok(agent.engine)
+    }))
+}
+
+/// The MCP servers a serving process uses now; `/reload` replaces the list.
+type SharedMcp = Arc<std::sync::Mutex<Arc<Vec<McpRegistration>>>>;
+
+/// `/reload`: config.toml and the agent files read again, and every MCP
+/// server started afresh (which also brings back one that hung). The old
+/// servers stop once no run uses them. Any failure leaves everything as it
+/// was.
+fn serve_workspace_reloader(cli: &Cli, mcp: SharedMcp) -> teumi_server::WorkspaceReloader {
+    let cli = cli.clone();
+    teumi_server::WorkspaceReloader(Arc::new(move || {
+        let (cli, mcp) = (cli.clone(), Arc::clone(&mcp));
+        Box::pin(async move {
+            if let Some(problem) = config::problem() {
+                anyhow::bail!("{problem}");
+            }
+            let cfg = config::load();
+            let fresh = Arc::new(spawn_mcp_servers(&cfg, &cli.working_dir).await?);
+            let agent = build_agent_opt(
+                &cli,
+                &cfg,
+                false,
+                AgentSinks::for_mode(RunMode::HEADLESS),
+                &fresh,
+                true,
+            )?;
+            let servers: std::collections::BTreeSet<&str> =
+                fresh.iter().map(|r| r.server.as_str()).collect();
+            let (mcp_servers, mcp_tools) = (servers.len(), fresh.len());
+            *mcp.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+            Ok(teumi_server::WorkspaceReload {
+                engine: agent.engine,
+                mcp_servers,
+                mcp_tools,
+            })
+        })
     }))
 }
 

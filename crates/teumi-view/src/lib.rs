@@ -1065,7 +1065,10 @@ impl ReplayFolder {
                     {
                         TranscriptEntry::User { text: text.clone() }
                     } else {
-                        TranscriptEntry::Task { text: text.clone() }
+                        // `/skill-name` shows as typed, without the skill.
+                        TranscriptEntry::Task {
+                            text: teumi_types::typed_task(text).to_string(),
+                        }
                     },
                 );
             }

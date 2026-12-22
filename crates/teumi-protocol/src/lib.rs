@@ -394,6 +394,11 @@ pub enum Payload {
         protocol: u32,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         commands: Vec<String>,
+        /// The same names with a line on what each does, and the skills a
+        /// user may start with `/name` (additive). Clients that read it use
+        /// it in place of `commands`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        command_rows: Vec<CommandWire>,
     },
     /// Full or incremental catch-up state for an `attach`: replayable
     /// persisted events plus the live (non-persisted) view.
@@ -648,7 +653,50 @@ pub enum Payload {
     /// empty name clears the persona (back to the default prompt and lists;
     /// a no-op when none is set).
     /// Each row carries a one-line summary, never the full system prompt.
-    Personas { personas: Vec<PersonaWire> },
+    /// `styles` (additive) are the output styles `/style` picks from, sorted
+    /// by name: switched with `ConfigPatch.style`, the current one marked
+    /// from `LiveState.style`.
+    Personas {
+        personas: Vec<PersonaWire>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        styles: Vec<StyleWire>,
+    },
+    /// Ask for the skills of a session's directory (the server's own when
+    /// `session_id` is absent), answered by `skills`. Clients send it when
+    /// the `/skills` screen opens.
+    SkillsReq {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+    },
+    /// The reply to `skills_req` and `set_skill_hidden`. UI effect (every
+    /// client): the `/skills` screen replaces its list, in the order given
+    /// (project, personal, built-in), and the slash popup takes
+    /// `command_rows` as `welcome` gives them.
+    Skills {
+        skills: Vec<SkillWire>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        command_rows: Vec<CommandWire>,
+    },
+    /// Hide a skill from the model, or show it again. Saved in config.toml
+    /// (`[skills] hidden`) and applied to every session's next run; `/name`
+    /// keeps working. Answered by `skills`.
+    SetSkillHidden {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        name: String,
+        hidden: bool,
+    },
+    /// `/reload`: read config.toml, agents and MCP servers again without a
+    /// restart. Answered by `reloaded` or `error` (nothing changed then).
+    Reload {},
+    /// The reply to `reload`. `text` says what is loaded now. UI effect
+    /// (every client): shows it as a note and takes `command_rows` as
+    /// `welcome` gives them.
+    Reloaded {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        command_rows: Vec<CommandWire>,
+    },
     /// An informational toast/scrollback note (slash-command results).
     Note { text: String },
     /// Answer to `ping`.
@@ -745,6 +793,11 @@ pub struct ConfigPatch {
     /// Persona switch (the /agent command).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persona: Option<String>,
+    /// Output style switch (the /style command): a style's name, or
+    /// `default` (or empty) for none. An unknown name rejects the patch.
+    /// Echoed in `ConfigChanged`; `LiveState.style` reports the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
     /// Standing goal prepended to submitted tasks (the /goal command).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<String>,
@@ -892,6 +945,50 @@ pub struct PersonaWire {
     /// `.teumi/agents`, `config.toml`, ...). Absent on older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+}
+
+/// One output style on the wire (a `personas` row for `/style`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyleWire {
+    pub name: String,
+    /// One line, sanitized for display. Empty when the style has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// Where it is defined (`built-in`, `.claude/output-styles`, ...).
+    pub source: String,
+}
+
+/// One `/name` the server expands: a project command or a skill.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandWire {
+    pub name: String,
+    /// One line, sanitized for display. Empty when the file has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+}
+
+/// One skill (a `skills` row).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillWire {
+    pub name: String,
+    /// One line, sanitized for display. Empty when the file has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// Where it was found (`.claude/skills`, `~/.teumi/skills`, `built-in`).
+    pub source: String,
+    /// Estimated tokens its line costs in every request, 0 while hidden.
+    pub prompt_tokens: u64,
+    /// Estimated tokens its instructions cost when it is used.
+    pub body_tokens: u64,
+    /// The model does not see it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// The skill file itself hides it: `set_skill_hidden` cannot show it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden_by_file: bool,
+    /// Whether `/name` runs it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command: bool,
 }
 
 /// One changed file in a task's diff (from `git diff --numstat`).
@@ -1117,6 +1214,10 @@ pub struct LiveState {
     /// row in the persona picker; a Snapshot replaces the client's value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persona: Option<String>,
+    /// The session's output style (`/style <name>`), absent when none is
+    /// set. UI effect: marks the current row in the style picker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
 }
 
 /// A scheduled wake on the wire (H5a): when it next fires and what it runs.
@@ -1747,12 +1848,20 @@ mod tests {
             role: None,
             payload: Payload::Personas {
                 personas: rows.clone(),
+                styles: vec![StyleWire {
+                    name: "concise".into(),
+                    summary: String::new(),
+                    source: "built-in".into(),
+                }],
             },
         };
         let tag = serde_json::to_value(&reply.payload).unwrap();
         assert_eq!(tag["type"], "personas");
         match roundtrip(&reply).payload {
-            Payload::Personas { personas } => assert_eq!(personas, rows),
+            Payload::Personas { personas, styles } => {
+                assert_eq!(personas, rows);
+                assert_eq!(styles[0].name, "concise");
+            }
             other => panic!("expected personas, got {other:?}"),
         }
         // An absent model and an empty summary stay off the wire.
@@ -1872,6 +1981,7 @@ mod tests {
                 server_version: "0.1.2".into(),
                 protocol: PROTOCOL_VERSION,
                 commands: Vec::new(),
+                command_rows: Vec::new(),
             },
         );
         assert_roundtrip(&welcome);

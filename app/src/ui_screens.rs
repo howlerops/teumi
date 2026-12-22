@@ -442,11 +442,12 @@ fn picker_row(
     ui::choice_row(
         PICKER_CURRENT.trim(),
         move || nav.with(|n| n.picker.get(i).is_some_and(|r| r.current)),
-        move || nav.with(|n| n.selected == i),
+        move || nav.with(|n| n.selected == n.picker_start + i),
         move || nav.with(|n| n.picker.get(i).is_some_and(|r| !r.enabled)),
         label,
         move || {
-            let _ = actions.send(UiAction::Nav(NavStep::PickRow(i)));
+            let row = nav.with_untracked(|n| n.picker_start) + i;
+            let _ = actions.send(UiAction::Nav(NavStep::PickRow(row)));
         },
     )
 }

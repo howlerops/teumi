@@ -429,6 +429,7 @@ pub struct SessionHandle {
 #[derive(Clone, Debug)]
 struct PersonaBase {
     system: String,
+    role_prompt: String,
     model: String,
     provider: String,
     allow: Vec<String>,
@@ -558,12 +559,13 @@ impl SessionHandle {
         };
         // The context cap and compaction knobs, read under one engine lock
         // that is dropped before the tracker lock (as above).
-        let (max_input_tokens, auto_compact, compact_threshold) = {
+        let (max_input_tokens, auto_compact, compact_threshold, style) = {
             let config = &self.engine_cell().config;
             (
                 config.max_input_tokens,
                 config.compaction.enabled,
                 config.compaction.threshold_frac,
+                config.style.as_ref().map(|s| s.name.clone()),
             )
         };
         let tracker = lock(&self.tracker);
@@ -609,6 +611,7 @@ impl SessionHandle {
             provider: self.provider_label(),
             goal: lock(&self.goal).clone(),
             persona: lock(&self.persona).clone(),
+            style,
             queued: lock(&self.queue).iter().cloned().collect(),
             context: lock(&self.context).map(|gauge| ContextGaugeWire {
                 used: gauge.used,
@@ -1467,6 +1470,7 @@ impl SessionHandle {
             // replaced comes back. With no persona set this is a no-op.
             if let Some(base) = lock(&self.persona_base).clone() {
                 config.system = base.system;
+                config.role_prompt = base.role_prompt;
                 config.default_model = base.model.clone();
                 model_label = Some(base.model);
                 config.default_provider = base.provider.clone();
@@ -1495,9 +1499,13 @@ impl SessionHandle {
             })?;
             // The first switch saves what it is about to replace; later
             // switches keep that original base.
+            let base_role = lock(&self.persona_base)
+                .as_ref()
+                .map_or_else(|| config.role_prompt.clone(), |b| b.role_prompt.clone());
             if lock(&self.persona_base).is_none() {
                 persona_base_commit = Some(Some(PersonaBase {
                     system: config.system.clone(),
+                    role_prompt: config.role_prompt.clone(),
                     model: config.default_model.clone(),
                     provider: config.default_provider.clone(),
                     allow: config.approvals.allow.clone(),
@@ -1507,6 +1515,13 @@ impl SessionHandle {
             if let Some(system) = spec.system {
                 config.system = system;
             }
+            // An agent file's body joins the session's own role (pair
+            // mode's lead instructions), replacing the last agent's.
+            config.role_prompt = match (base_role.trim(), spec.instructions) {
+                (_, None) => base_role,
+                ("", Some(role)) => role,
+                (base, Some(role)) => format!("{base}\n\n{role}"),
+            };
             if let Some(model) = spec.model {
                 config.default_model = model.clone();
                 model_label = Some(model);
@@ -1517,6 +1532,19 @@ impl SessionHandle {
             }
             config.approvals.allow.extend(spec.allow);
             config.approvals.deny.extend(spec.deny);
+        }
+        if let Some(name) = &patch.style {
+            use teumi_core::output_styles::{resolve_styles, style_name, DEFAULT_STYLE};
+            let name = style_name(name);
+            config.style = if name.is_empty() || name == DEFAULT_STYLE {
+                None
+            } else {
+                let mut styles = resolve_styles(&config.working_dir, config.skills.home());
+                let known = styles.keys().cloned().collect::<Vec<_>>().join(", ");
+                Some(styles.remove(&name).ok_or_else(|| {
+                    anyhow::anyhow!("no output style `{name}`; there are: default, {known}")
+                })?)
+            };
         }
         let goal_label = patch.goal.clone();
         let persona_label = patch.persona.clone();
@@ -1613,6 +1641,19 @@ fn adopt_reload(engine: &mut Engine, fresh: &Engine) -> bool {
     was_empty
 }
 
+/// See [`SessionHub::apply_workspace`]. `old_rules` are the rules sessions
+/// started with: one that set its own keeps them.
+fn adopt_workspace(engine: &mut Engine, fresh: &Engine, old_rules: &RuleSet) {
+    engine.tools = Arc::clone(&fresh.tools);
+    let (config, new) = (&mut engine.config, &fresh.config);
+    config.personas = new.personas.clone();
+    config.hooks = new.hooks.clone();
+    config.skills = new.skills.clone();
+    if config.approvals.rules == *old_rules {
+        config.approvals.rules = new.approvals.rules.clone();
+    }
+}
+
 /// Cheap-cloneable map of live sessions plus the engine template every
 /// per-session engine clones from.
 ///
@@ -1632,6 +1673,8 @@ struct HubInner {
     provider_setup: Mutex<Option<teumi_protocol::ProviderSetupWire>>,
     /// Rebuilds the engine from the saved credentials (set by `teumi serve`).
     reloader: OnceLock<ProviderReloader>,
+    /// `/reload` (set by `teumi serve`).
+    workspace_reloader: OnceLock<crate::workspace::WorkspaceReloader>,
 }
 
 /// Rebuilds an engine from the credentials saved now (the key file, the
@@ -1665,6 +1708,7 @@ impl SessionHub {
                 run_starter: OnceLock::new(),
                 provider_setup: Mutex::new(None),
                 reloader: OnceLock::new(),
+                workspace_reloader: OnceLock::new(),
             }),
         }
     }
@@ -1682,6 +1726,33 @@ impl SessionHub {
     /// Install the credential reloader (first one wins).
     pub fn set_provider_reloader(&self, reloader: ProviderReloader) {
         let _ = self.inner.reloader.set(reloader);
+    }
+
+    /// Install the `/reload` rebuilder (first one wins).
+    pub fn set_workspace_reloader(&self, reloader: crate::workspace::WorkspaceReloader) {
+        let _ = self.inner.workspace_reloader.set(reloader);
+    }
+
+    pub(crate) fn workspace_reloader(&self) -> Option<crate::workspace::WorkspaceReloader> {
+        self.inner.workspace_reloader.get().cloned()
+    }
+
+    /// Hand a rebuilt engine's tools (MCP servers included), agents, hooks,
+    /// skills and permission rules to the template and every live session.
+    /// The model, the mode and what a session changed for itself stay. A run
+    /// in progress ends with what it started with.
+    pub fn apply_workspace(&self, fresh: &Engine) {
+        let Some(mut template) = lock(&self.inner.template).clone() else {
+            return;
+        };
+        let old_rules = template.config.approvals.rules.clone();
+        let handles: Vec<Arc<SessionHandle>> =
+            lock(&self.inner.sessions).values().cloned().collect();
+        for handle in handles {
+            adopt_workspace(&mut handle.engine_cell(), fresh, &old_rules);
+        }
+        adopt_workspace(&mut template, fresh, &old_rules);
+        self.set_engine(template);
     }
 
     /// Rebuild the providers from the credentials saved now and register them
@@ -1793,6 +1864,14 @@ impl SessionHub {
         lock(&self.inner.template)
             .as_ref()
             .map(|engine| engine.config.personas.clone())
+            .unwrap_or_default()
+    }
+
+    /// The skill settings every session shares.
+    pub fn skills(&self) -> teumi_core::skills::SkillSettings {
+        lock(&self.inner.template)
+            .as_ref()
+            .map(|engine| engine.config.skills.clone())
             .unwrap_or_default()
     }
 
@@ -3147,6 +3226,45 @@ mod tests {
         let template = lock(&hub.inner.template).clone().expect("template");
         let choice = template.selector.select(&any_select_request());
         assert_eq!(choice.reason, teumi_core::PINNED_DEFAULT_REASON);
+    }
+
+    /// An agent file's instructions join the session's own role, the next
+    /// agent's replace them, and clearing brings the role back.
+    #[test]
+    fn an_agent_files_instructions_apply_to_the_session() {
+        let agent = |text: &str| teumi_core::PersonaSpec {
+            instructions: Some(text.into()),
+            ..Default::default()
+        };
+        let hub = SessionHub::empty();
+        hub.set_engine(Engine {
+            selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+            providers: Default::default(),
+            tools: Arc::new(ToolRegistry::new()),
+            store: Arc::new(InMemoryStore::new()),
+            config: EngineConfig {
+                role_prompt: "You lead.".into(),
+                personas: [
+                    ("a".to_string(), agent("Review.")),
+                    ("b".to_string(), agent("Plan.")),
+                ]
+                .into(),
+                ..EngineConfig::default()
+            },
+        });
+        let handle = hub.ensure_session(SessionId::new_v4(), None);
+        let role_after = |name: &str| {
+            handle
+                .apply_config(&ConfigPatch {
+                    persona: Some(name.into()),
+                    ..ConfigPatch::default()
+                })
+                .unwrap();
+            handle.engine_cell().config.role_prompt.clone()
+        };
+        assert_eq!(role_after("a"), "You lead.\n\nReview.");
+        assert_eq!(role_after("b"), "You lead.\n\nPlan.");
+        assert_eq!(role_after(""), "You lead.");
     }
 
     /// A persona switch is remembered for the live state (the picker's

@@ -480,6 +480,21 @@ pub fn doctor_lines(cfg: &config::Config, workspace: &Path) -> Vec<String> {
         let slashes: Vec<String> = commands.iter().map(|c| format!("/{c}")).collect();
         lines.push(format!("  ✓ commands: {}", slashes.join(", ")));
     }
+    let settings = teumi_core::skills::SkillSettings::new(
+        dirs::home_dir().as_deref(),
+        cfg.skills.clone().unwrap_or_default().hidden,
+    );
+    let own: Vec<String> = settings
+        .list(workspace)
+        .into_iter()
+        .filter(|s| s.dir.is_some())
+        .map(|s| format!("{}{}", s.name, if s.hidden { " (hidden)" } else { "" }))
+        .collect();
+    lines.push(if own.is_empty() {
+        "  · skills: only the built-in ones (.teumi/skills, .claude/skills, ~/.teumi/skills, ~/.claude/skills)".to_string()
+    } else {
+        format!("  ✓ skills: {}", own.join(", "))
+    });
     let store = match open_store() {
         Ok(store) => store,
         Err(err) => {

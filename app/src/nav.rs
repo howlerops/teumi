@@ -24,7 +24,7 @@ use teumi_mobile_core::view::{
 };
 use teumi_mobile_core::view::{
     cloud_account_remove_text, credential_remove_confirm_text, find_model, model_matches,
-    ModelMatch, PersonaRowView,
+    ModelMatch, PersonaRowView, SkillRowView, SKILLS_TITLE, STYLE_TITLE,
 };
 use teumi_mobile_core::{
     phase_next, ApprovalModeWire, Effort, SandboxPolicy, ViewModelSnapshot, EFFORT_UNSET_LABEL,
@@ -45,6 +45,7 @@ use crate::cloud::{self, AccountRow, CloudView, RepoRow, RunRow};
 use crate::help::{self, HelpTab, HELP_VISIBLE};
 use crate::portal::{self, PortalLine, PortalRow};
 use crate::push::PushView;
+use crate::screens::PICKER_SLOTS;
 use crate::slash;
 use crate::theme::{Choice, CHOICES};
 
@@ -239,6 +240,11 @@ pub enum PickerKind {
     Agent,
     /// Theme: oculus dark, oculus light, system.
     Theme,
+    /// Output styles (`/style <name>` applies directly).
+    Style,
+    /// Skills (`/skills`): a dot marks the ones the model sees, Enter turns
+    /// one over and the list stays open.
+    Skills,
 }
 
 /// One picker row: its label, whether it is the current value (drawn with a
@@ -262,6 +268,8 @@ pub struct PickerNow {
     pub personas: Vec<PersonaRowView>,
     /// The session's persona (`None` when none is set): the clear row's mark.
     pub persona: Option<String>,
+    pub styles: Vec<PersonaRowView>,
+    pub skills: Vec<SkillRowView>,
 }
 
 /// The theme change the view applies once: `seq` rises by one per change, and
@@ -281,6 +289,8 @@ pub fn picker_title(kind: PickerKind) -> &'static str {
         PickerKind::Effort => SETTING_EFFORT_LABEL,
         PickerKind::Agent => SETTING_AGENT_LABEL,
         PickerKind::Theme => SETTING_THEME_LABEL,
+        PickerKind::Style => STYLE_TITLE,
+        PickerKind::Skills => SKILLS_TITLE,
     }
 }
 
@@ -365,6 +375,26 @@ pub fn picker_rows(kind: PickerKind, now: &PickerNow) -> Vec<PickerRow> {
             };
             std::iter::once(clear).chain(rest).collect()
         }
+        PickerKind::Style => now
+            .styles
+            .iter()
+            .map(|style| {
+                row(style.text.clone(), style.current, UiAction::SetStyle(style.name.clone()))
+            })
+            .collect(),
+        PickerKind::Skills => now
+            .skills
+            .iter()
+            .map(|skill| PickerRow {
+                label: skill.text.clone(),
+                current: skill.shown,
+                enabled: skill.can_toggle,
+                action: Some(UiAction::SetSkillHidden {
+                    name: skill.name.clone(),
+                    hidden: skill.shown,
+                }),
+            })
+            .collect(),
         PickerKind::Theme => CHOICES
             .into_iter()
             .map(|choice| {
@@ -658,6 +688,9 @@ pub struct NavView {
     pub picker_title: String,
     /// A note under the picker's filter line (the agent picker's clear note).
     pub picker_note: String,
+    /// The first row on screen: a list longer than the window scrolls with
+    /// the selection.
+    pub picker_start: usize,
     pub picker: Vec<PickerRow>,
     /// The theme in use, and the change the view applies once.
     pub theme: Choice,
@@ -779,6 +812,10 @@ pub struct Nav {
     personas: Vec<PersonaRowView>,
     /// The session's persona (`None` when none is set).
     persona: Option<String>,
+    /// The `/style` and `/skills` rows, and the line above the skills.
+    styles: Vec<PersonaRowView>,
+    skills: Vec<SkillRowView>,
+    skills_note: String,
     /// When the last task status refresh was asked for (Tasks only).
     task_refresh_at: Option<Instant>,
     /// How many task rows the refreshes so far have been asked to cover.
@@ -1026,6 +1063,9 @@ impl Nav {
         self.last_note = snapshot.last_note.clone();
         self.personas = snapshot.personas.clone();
         self.persona = snapshot.persona.clone();
+        self.styles = snapshot.styles.clone();
+        self.skills = snapshot.skills.clone();
+        self.skills_note = snapshot.skills_note.clone();
         // The core's rows (text and summary): this session's background
         // commands, then the task sessions, whose branch comes from the
         // session list.
@@ -1877,13 +1917,24 @@ impl Nav {
                 self.picker = Some(kind);
                 let now = self.picker_now();
                 self.selected = picker_rows(kind, &now).iter().position(|r| r.current).unwrap_or(0);
-                if kind == PickerKind::Agent {
-                    return vec![UiAction::ListPersonas];
+                match kind {
+                    PickerKind::Agent | PickerKind::Style => return vec![UiAction::ListPersonas],
+                    PickerKind::Skills => {
+                        // Every skill the model sees is marked: start at the top.
+                        self.selected = 0;
+                        return vec![UiAction::ListSkills];
+                    }
+                    _ => {}
                 }
             }
             NavStep::PickRow(index) if self.top() == Screen::Picker => {
                 let rows = self.visible_picker();
                 let picked = rows.get(index).filter(|r| r.enabled).and_then(|r| r.action.clone());
+                if let (Some(action), Some(PickerKind::Skills)) = (&picked, self.picker) {
+                    // The list stays open: the server's answer turns the row.
+                    self.selected = index;
+                    return vec![action.clone()];
+                }
                 if let Some(action) = picked {
                     // The picker closes first: the screen beneath it (Chat or
                     // Settings) is on top when the choice takes effect.
@@ -1959,6 +2010,19 @@ impl Nav {
             .collect()
     }
 
+    /// The line above a picker's rows: what `/skills` costs, and that a long
+    /// list goes on past the rows on screen.
+    fn picker_note(&self, rows: usize) -> String {
+        let mut parts = Vec::new();
+        if self.picker == Some(PickerKind::Skills) && !self.skills_note.is_empty() {
+            parts.push(self.skills_note.clone());
+        }
+        if rows > PICKER_SLOTS {
+            parts.push(format!("{rows} rows: type to filter."));
+        }
+        parts.join(" ")
+    }
+
     /// The values the pickers mark as current.
     fn picker_now(&self) -> PickerNow {
         PickerNow {
@@ -1968,6 +2032,8 @@ impl Nav {
             theme: self.theme,
             personas: self.personas.clone(),
             persona: self.persona.clone(),
+            styles: self.styles.clone(),
+            skills: self.skills.clone(),
         }
     }
 
@@ -2005,6 +2071,10 @@ impl Nav {
     /// The state the view renders.
     pub fn view(&self) -> NavView {
         let agent_open = self.top() == Screen::Agent;
+        let picker_all =
+            if self.top() == Screen::Picker { self.visible_picker() } else { Vec::new() };
+        // The window of rows on screen follows the selection.
+        let picker_start = (self.selected + 1).saturating_sub(PICKER_SLOTS).min(picker_all.len());
         NavView {
             screen: self.top(),
             filter: self.filter.clone(),
@@ -2055,8 +2125,9 @@ impl Nav {
                 .picker
                 .map(|kind| picker_title(kind).to_string())
                 .unwrap_or_default(),
-            picker_note: String::new(),
-            picker: if self.top() == Screen::Picker { self.visible_picker() } else { Vec::new() },
+            picker_note: self.picker_note(picker_all.len()),
+            picker_start,
+            picker: picker_all.into_iter().skip(picker_start).take(PICKER_SLOTS).collect(),
             theme: self.theme,
             theme_change: self.theme_change,
             help_tab: self.help_tab,
@@ -3421,6 +3492,79 @@ mod picker_tests {
         assert!(!view.picker[1].enabled);
         assert!(nav.apply(NavStep::PickRow(1)).is_empty());
         assert_eq!(nav.top(), Screen::Picker);
+    }
+
+    #[test]
+    fn the_skills_list_stays_open_and_turns_each_skill_over() {
+        let skill = |name: &str, shown, can_toggle| SkillRowView {
+            name: name.into(),
+            text: format!("{name} - 20 tok each request"),
+            shown,
+            can_toggle,
+        };
+        let mut snap = base();
+        snap.skills = vec![skill("ship", true, true), skill("own", false, false)];
+        snap.skills_note = "2 skills".into();
+        let mut nav = Nav::default();
+        nav.observe(&snap);
+        let asked = nav.apply(NavStep::OpenPicker(PickerKind::Skills));
+        assert_eq!(asked, vec![UiAction::ListSkills]);
+        assert_eq!(nav.view().picker_title, SKILLS_TITLE);
+        assert_eq!(nav.view().picker_note, "2 skills");
+        let hide = |hidden| vec![UiAction::SetSkillHidden { name: "ship".into(), hidden }];
+        assert_eq!(nav.apply(NavStep::PickRow(0)), hide(true));
+        assert_eq!(nav.top(), Screen::Picker);
+        // A skill its own file keeps for the user cannot be turned over.
+        assert!(nav.apply(NavStep::PickRow(1)).is_empty());
+        snap.skills[0].shown = false;
+        nav.observe(&snap);
+        assert_eq!(nav.apply(NavStep::PickRow(0)), hide(false));
+    }
+
+    #[test]
+    fn a_long_picker_scrolls_with_the_selection() {
+        let mut snap = base();
+        snap.skills = (0..PICKER_SLOTS + 4)
+            .map(|i| SkillRowView {
+                name: format!("s{i}"),
+                text: format!("s{i}"),
+                shown: true,
+                can_toggle: true,
+            })
+            .collect();
+        let mut nav = Nav::default();
+        nav.observe(&snap);
+        nav.apply(NavStep::OpenPicker(PickerKind::Skills));
+        assert_eq!(nav.view().picker.len(), PICKER_SLOTS);
+        assert!(nav.view().picker_note.contains("type to filter"));
+        nav.apply(NavStep::Move(PICKER_SLOTS as isize + 1));
+        let view = nav.view();
+        assert_eq!(view.picker_start, 2);
+        assert_eq!(view.picker[view.selected - view.picker_start].label, "s17");
+        // Enter acts on the selected row, a tap on the row it shows.
+        let sent = nav.apply(NavStep::PickRow(view.selected));
+        assert_eq!(sent, vec![UiAction::SetSkillHidden { name: "s17".into(), hidden: true }]);
+    }
+
+    #[test]
+    fn the_style_picker_lists_default_first_and_applies_on_enter() {
+        let mut snap = base();
+        snap.styles = teumi_mobile_core::view::style_rows(
+            &[teumi_protocol::StyleWire {
+                name: "concise".into(),
+                summary: "Short.".into(),
+                source: "built-in".into(),
+            }],
+            Some("concise"),
+        );
+        let mut nav = Nav::default();
+        nav.observe(&snap);
+        let asked = nav.apply(NavStep::OpenPicker(PickerKind::Style));
+        assert_eq!(asked, vec![UiAction::ListPersonas]);
+        assert_eq!(nav.view().selected, 1, "the current style is preselected");
+        assert_eq!(labels(&nav)[1], "concise - Short.");
+        assert_eq!(nav.apply(NavStep::PickRow(0)), vec![UiAction::SetStyle("default".into())]);
+        assert_eq!(nav.top(), Screen::Chat);
     }
 
     #[test]

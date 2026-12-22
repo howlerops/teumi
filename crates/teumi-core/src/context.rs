@@ -5,7 +5,6 @@
 //! directory (size-capped). The prompt is kept terse on purpose: prompt
 //! weight is a tax on every turn (PLAN.md §3.1).
 
-use crate::brand;
 use crate::memory::MemoryStore;
 use crate::ToolSpec;
 use std::path::Path;
@@ -131,7 +130,7 @@ pub(crate) fn read_capped_file(path: &Path, root: &Path, cap: usize) -> Option<S
 ///   `~/.aws/credentials` or `/etc/...` is never sent to the model.
 /// - At most `cap` bytes are read (`take(cap + 1)` detects the oversize case);
 ///   the text is cut on a UTF-8 boundary at `cap`.
-fn read_context_file(path: &Path, root: &Path, cap: usize) -> Option<String> {
+pub(crate) fn read_context_file(path: &Path, root: &Path, cap: usize) -> Option<String> {
     use std::io::Read;
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
@@ -431,7 +430,7 @@ fn command_dir(dir: &Path) -> std::path::PathBuf {
 
 /// A command name is a file stem of letters, digits, `-` and `_`. Anything
 /// else (a slash, a dot, a space) never names a file.
-fn valid_command_name(name: &str) -> bool {
+pub(crate) fn valid_command_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()
@@ -472,7 +471,22 @@ pub fn expand_project_command(dir: &Path, task: &str) -> Option<String> {
     let path = commands.join(format!("{word}.md"));
     let template = read_context_file(&path, &commands, MAX_COMMAND_BYTES)?;
     tracing::debug!(command = word, "expanded project command");
-    Some(template.trim().replace("$ARGUMENTS", args))
+    // A Claude Code command file may open with frontmatter (description,
+    // allowed-tools): settings, not part of the task.
+    let (_, body) = crate::skills::split_frontmatter(&template);
+    Some(body.trim().replace("$ARGUMENTS", args))
+}
+
+/// The `description` of a project command's frontmatter.
+pub fn project_command_description(dir: &Path, name: &str) -> Option<String> {
+    let commands = command_dir(dir);
+    let text = read_context_file(
+        &commands.join(format!("{name}.md")),
+        &commands,
+        MAX_COMMAND_BYTES,
+    )?;
+    let (front, _) = crate::skills::split_frontmatter(&text);
+    crate::skills::frontmatter_field(&front, "description")
 }
 
 #[cfg(test)]
@@ -794,86 +808,6 @@ mod tests {
     }
 }
 
-/// Bytes read from each SKILL.md for the index (frontmatter only).
-const MAX_SKILL_INDEX_BYTES: usize = 64 * 1024;
-
-/// SKILL.md index (Phase 4): `- name: description` per skill found under
-/// `<dir>/.teumi/skills/*/SKILL.md`, the pre-rename
-/// `<dir>/.modron/skills/*/SKILL.md` and `<dir>/.claude/skills/*/SKILL.md`.
-/// The system prompt carries only this index; bodies load via the `skill`
-/// tool on demand. Byte-capped at 2KB.
-pub fn load_skills_index(working_dir: &std::path::Path) -> String {
-    let mut entries: Vec<(String, String)> = Vec::new();
-    for root in [
-        working_dir.join(brand::PROJECT_DIR_NAME).join("skills"),
-        working_dir
-            .join(brand::LEGACY_PROJECT_DIR_NAME)
-            .join("skills"),
-        working_dir.join(".claude").join("skills"),
-    ] {
-        let Ok(read_dir) = std::fs::read_dir(&root) else {
-            continue;
-        };
-        for entry in read_dir.flatten() {
-            // Only the frontmatter is indexed, so a small cap is enough.
-            let Some(text) =
-                read_context_file(&entry.path().join("SKILL.md"), &root, MAX_SKILL_INDEX_BYTES)
-            else {
-                continue;
-            };
-            let (name, description) = parse_skill_frontmatter(&text);
-            let name = name.unwrap_or_else(|| entry.file_name().to_string_lossy().to_string());
-            // The first root that defines a name wins (`.teumi` before the
-            // pre-rename `.modron`).
-            if entries.iter().any(|(n, _)| *n == name) {
-                continue;
-            }
-            entries.push((
-                name,
-                description.unwrap_or_else(|| "(no description)".to_string()),
-            ));
-        }
-    }
-    // Built-in methodology skills ship with the binary; a repo skill with
-    // the same name overrides its line (and its body, at load time).
-    for (name, description, _) in crate::builtin_skills::BUILTIN_SKILLS {
-        if !entries.iter().any(|(n, _)| n == name) {
-            entries.push((name.to_string(), description.to_string()));
-        }
-    }
-    let mut out = entries
-        .iter()
-        .map(|(name, description)| format!("- {name}: {description}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if out.len() > 3072 {
-        let cut: String = out.chars().take(3072).collect();
-        out = format!("{cut}…");
-    }
-    out
-}
-
-/// (name, description) from SKILL.md frontmatter.
-pub fn parse_skill_frontmatter(text: &str) -> (Option<String>, Option<String>) {
-    let mut lines = text.lines();
-    if lines.next() != Some("---") {
-        return (None, None);
-    }
-    let mut name = None;
-    let mut description = None;
-    for line in lines {
-        if line == "---" {
-            break;
-        }
-        if let Some(v) = line.strip_prefix("name:") {
-            name = Some(v.trim().to_string());
-        } else if let Some(v) = line.strip_prefix("description:") {
-            description = Some(v.trim().to_string());
-        }
-    }
-    (name, description)
-}
-
 #[cfg(test)]
 mod agents_section_tests {
     use super::agents_section;
@@ -917,23 +851,8 @@ mod agents_section_tests {
 mod skills_tests {
     use super::*;
 
-    #[test]
-    fn skills_index_lists_and_parses_frontmatter() {
-        let dir = tempfile::tempdir().unwrap();
-        let skill = dir.path().join(".claude").join("skills").join("deploy");
-        std::fs::create_dir_all(&skill).unwrap();
-        std::fs::write(
-            skill.join("SKILL.md"),
-            "---\nname: deploy\ndescription: Ship it safely.\n---\nbody",
-        )
-        .unwrap();
-        let index = load_skills_index(dir.path());
-        assert!(index.contains("- deploy: Ship it safely."), "{index}");
-        assert_eq!(
-            parse_skill_frontmatter("---\nname: a\n---\nrest"),
-            (Some("a".into()), None)
-        );
-        assert_eq!(parse_skill_frontmatter("no frontmatter"), (None, None));
+    fn load_skills_index(dir: &Path) -> String {
+        crate::skills::SkillSettings::default().index(dir)
     }
 
     #[test]
@@ -1174,6 +1093,24 @@ mod project_files_tests {
         write(dir.path(), "AGENTS.md", "agents rules");
         write(dir.path(), "GEMINI.md", "gemini rules");
         assert_eq!(load_memory(dir.path()), "agents rules");
+    }
+
+    #[test]
+    fn a_command_files_frontmatter_is_its_description_and_not_its_task() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            ".claude/commands/ship.md",
+            "---\ndescription: Ship it.\nallowed-tools: Bash\n---\nShip $ARGUMENTS.\n",
+        );
+        assert_eq!(
+            expand_project_command(dir.path(), "/ship v2").as_deref(),
+            Some("Ship v2.")
+        );
+        assert_eq!(
+            project_command_description(dir.path(), "ship").as_deref(),
+            Some("Ship it.")
+        );
     }
 
     #[test]

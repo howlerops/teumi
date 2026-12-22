@@ -434,7 +434,7 @@ Welcome { server_version, protocol, commands?: [name] }
   show them in the slash popup after the built-ins, send a `/name` line only
   for a listed name, and show the local unknown-command notice for any other
   `/word`. Absent (an older server) reads as none. The list is read once per
-  connection.
+  connection. `welcome.command_rows` (section 15) replaces it where present.
 
 Persisted meta (`SessionMeta.forked_from`, store `{id}.meta.json`): the
 parent id and the kept turn count. Absent on sessions that were not forked,
@@ -575,3 +575,32 @@ tunnel, and refused on a share link.
   terminal), unless it is about a sub-agent. Clients on the web use push.
 - A `Task` event that begins with `[retry]` (`/retry`) shows as a harness
   note, like `[background command`.
+
+## 15. Skills, output styles and reload
+
+All additive.
+
+- `welcome.command_rows`: the project commands, then the skills a user may
+  start with `/name`, each `{name, summary?}`. A client that reads it uses it
+  in place of `commands`.
+- `SkillsReq { session_id? }` is answered by `Skills { skills, command_rows }`.
+  A row has `name`, `summary`, `source`, `prompt_tokens` (its line in every
+  request, 0 while hidden), `body_tokens` (when used), `hidden`,
+  `hidden_by_file` and `command`. Effect: the `/skills` list.
+- `SetSkillHidden { session_id?, name, hidden }` saves `[skills] hidden` in
+  config.toml, applies to every session's next run and is answered by
+  `Skills`. A skill whose file hides it stays hidden.
+- A `Task` event for `/name args` holds the typed line, then
+  `<skill name="...">` and the instructions, then `</skill>` as its last line.
+  Clients show the typed line only (`teumi_types::typed_task`), and settle a
+  pending steer by it.
+- `Personas.styles`: `{name, summary?, source}` per output style.
+  `ConfigPatch.style` switches one (`default` or empty clears; an unknown name
+  rejects the patch) and `LiveState.style` names the current one.
+- `Reload {}` rebuilds agents, permissions, hooks, skills and MCP servers and
+  is answered by `Reloaded { text, command_rows }`, or by `Error` with nothing
+  changed. Effect: `text` as a note.
+
+`SkillsReq` is Owner-only for the tunnel's own session; `SetSkillHidden` and
+`Reload` act on the whole server and are refused through a tunnel. All three
+are refused on a share link.

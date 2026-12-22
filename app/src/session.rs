@@ -841,6 +841,10 @@ fn apply(client: &RemoteClient, action: UiAction) {
         },
         UiAction::SetGoal(goal) => client.set_goal(goal),
         UiAction::SetPersona(name) => client.set_persona(name),
+        UiAction::SetStyle(name) => client.set_style(name),
+        UiAction::ListSkills => client.request_skills(),
+        UiAction::SetSkillHidden { name, hidden } => client.set_skill_hidden(name, hidden),
+        UiAction::Reload => client.reload(),
         // The host sets the quit flag and never forwards it.
         UiAction::Exit => Ok(()),
         UiAction::AuthStart(provider) => with_session(client, |s| client.auth_start(s, &provider)),

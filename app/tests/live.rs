@@ -438,6 +438,7 @@ fn start_server(session: Uuid, script: Script) -> (String, mpsc::Receiver<Payloa
                         server_version: "0.1.3".into(),
                         protocol: PROTOCOL_VERSION + u32::from(script.protocol_skew),
                         commands: Vec::new(),
+                        command_rows: Vec::new(),
                     },
                 ),
             )
@@ -507,7 +508,7 @@ fn start_server(session: Uuid, script: Script) -> (String, mpsc::Receiver<Payloa
                         let personas = script.personas.clone().unwrap_or_default();
                         send_frame(
                             &mut ws,
-                            &Frame::event(Some(session), 4, Payload::Personas { personas }),
+                            &Frame::event(Some(session), 4, Payload::Personas { personas, styles: Vec::new() }),
                         )
                         .await;
                         report_tx.send(Payload::PersonasReq {}).expect("report request");

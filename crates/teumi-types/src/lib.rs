@@ -767,6 +767,30 @@ pub const JOB_NOTICE_PREFIX: &str = "[background command";
 /// note, not as the user's words.
 pub const RETRY_PREFIX: &str = "[retry]";
 
+/// An output style's name as `/style` takes it: lower case, spaces as dashes.
+pub fn style_name(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_lowercase()
+}
+
+/// The opening tag of a skill inside an expanded `/skill-name` task. Clients
+/// show the task up to it: the line the user typed (see [`typed_task`]).
+pub const SKILL_BLOCK_OPEN: &str = "\n\n<skill name=\"";
+/// What closes it; the expanded task ends here.
+pub const SKILL_BLOCK_CLOSE: &str = "\n</skill>";
+
+/// What a client shows of a task: the typed line of an expanded
+/// `/skill-name`, any other task unchanged.
+pub fn typed_task(text: &str) -> &str {
+    if !text.starts_with('/') || !text.trim_end().ends_with(SKILL_BLOCK_CLOSE) {
+        return text;
+    }
+    text.split_once(SKILL_BLOCK_OPEN)
+        .map_or(text, |(typed, _)| typed)
+}
+
 #[derive(Clone, Debug)]
 pub struct RunSummary {
     pub session_id: SessionId,

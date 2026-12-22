@@ -231,6 +231,27 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Session,
     },
     SlashSpec {
+        name: "style",
+        usage: "/style [name]",
+        about: "how answers are written: concise, explanatory, learning or your own (picker)",
+        aliases: &["output-style"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "skills",
+        usage: "/skills",
+        about: "what each skill costs, and which ones the model may use",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "reload",
+        usage: "/reload",
+        about: "read config, agents, skills and MCP servers again without a restart",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
         name: "allow",
         usage: "/allow [tool]",
         about: "allow a tool (picker)",
@@ -627,7 +648,7 @@ mod tests {
         // Shared prefixes keep canonical table order.
         assert_eq!(
             suggestions("/s"),
-            vec!["model", "sandbox", "sessions", "share", "settings"]
+            vec!["model", "sandbox", "sessions", "style", "skills", "share", "settings"]
         );
         assert!(suggestions("/zzz").is_empty());
         assert_eq!(suggestions("").len(), SLASH_COMMANDS.len());
