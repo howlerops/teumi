@@ -78,15 +78,6 @@ impl BudgetGovernor {
         self.cumulative = self.cumulative.saturating_add(counted);
     }
 
-    /// Fold usage a delegated child spent behind a tool call. It always
-    /// counts by price weight, also on the lead's raw governor: a partner
-    /// within its own weighted budget re-reads mostly cached context, and
-    /// counting that raw would stop the lead's run on cheap tokens. The
-    /// run's spend cap still prices every token.
-    pub fn feed_delegated(&mut self, usage: Usage) {
-        self.cumulative = self.cumulative.saturating_add(cost_weighted_tokens(&usage));
-    }
-
     /// Pre-flight check: reject a turn whose assembled-context estimate
     /// exceeds the per-turn input cap. The error names both numbers so the
     /// operator can act on it.
@@ -183,9 +174,6 @@ mod tests {
         let mut raw = BudgetGovernor::new(1_000_000);
         raw.feed_turn(usage);
         assert_eq!(raw.cumulative(), 101_000);
-        // A child's spend folded into the lead counts by weight.
-        raw.feed_delegated(usage);
-        assert_eq!(raw.cumulative(), 101_000 + 24_000);
         // Corrupt data (cached > input) never underflows.
         let odd = Usage {
             input_tokens: 10,

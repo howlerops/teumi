@@ -24,8 +24,8 @@ const MAX_BYTES: usize = 10 * 1024;
 const DEFAULT_BUDGET_TOKENS: u64 = teumi_core::agents::GENERAL_BUDGET_TOKENS;
 /// Highest budget a call or agent may ask for, in price-weighted tokens
 /// (`teumi_core::budget::cost_weighted_tokens`). A sanity bound, not a
-/// working limit: the run's spend cap and the child's turn cap stop a
-/// runaway child long before it.
+/// working limit: the child's turn cap stops a runaway child long before it
+/// (and `--max-cost`, when the user sets one; there is none by default).
 const MAX_BUDGET_TOKENS: u64 = 50_000_000;
 /// Process-wide cap on background delegates that are running at once.
 const MAX_BACKGROUND_DELEGATES: usize = 4;
@@ -135,15 +135,18 @@ struct Paused {
     merge: bool,
 }
 
-/// Paused children by check-in id. Process-wide like the persistent-session
+/// Paused children by check-in id, each with its insertion sequence number
+/// (eviction drops the oldest). Process-wide like the persistent-session
 /// map; entries are scoped by lead session on lookup.
-static PAUSED: Mutex<std::collections::BTreeMap<String, Paused>> =
-    Mutex::new(std::collections::BTreeMap::new());
+type PausedMap = std::collections::BTreeMap<String, (u64, Paused)>;
+
+static PAUSED: Mutex<PausedMap> = Mutex::new(std::collections::BTreeMap::new());
+static PAUSED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Entries kept before the oldest are dropped (a bound, not a policy).
 const MAX_PAUSED: usize = 256;
 
-fn paused() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, Paused>> {
+fn paused() -> std::sync::MutexGuard<'static, PausedMap> {
     PAUSED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -151,25 +154,57 @@ fn paused() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String,
 
 /// Records a paused child and returns its check-in id.
 fn remember_paused(entry: Paused, id: Option<String>) -> String {
-    let id = id.unwrap_or_else(|| format!("p-{}", teumi_core::subagent::new_worktree_id()));
-    let mut map = paused();
-    if map.len() >= MAX_PAUSED {
-        if let Some(first) = map.keys().next().cloned() {
-            map.remove(&first);
-        }
+    let seq = PAUSED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    insert_paused(&mut paused(), MAX_PAUSED, seq, entry, id)
+}
+
+/// Inserts `entry` under `id` (a fresh id when `None` or already taken:
+/// an existing entry is never overwritten), dropping the oldest entries
+/// first so at most `cap` remain.
+fn insert_paused(
+    map: &mut PausedMap,
+    cap: usize,
+    seq: u64,
+    entry: Paused,
+    id: Option<String>,
+) -> String {
+    let id = match id {
+        Some(id) if !map.contains_key(&id) => id,
+        _ => loop {
+            let fresh = format!("p-{}", teumi_core::subagent::new_worktree_id());
+            if !map.contains_key(&fresh) {
+                break fresh;
+            }
+        },
+    };
+    while map.len() >= cap.max(1) {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, (seq, _))| *seq)
+            .map(|(id, _)| id.clone());
+        match oldest {
+            Some(oldest) => map.remove(&oldest),
+            None => break,
+        };
     }
-    map.insert(id.clone(), entry);
+    map.insert(id.clone(), (seq, entry));
     id
 }
 
 /// Takes the paused child `id` of lead session `lead`.
 fn take_paused(id: &str, lead: Option<teumi_core::SessionId>) -> Option<Paused> {
     let mut map = paused();
-    if map.get(id).is_some_and(|p| p.lead == lead) {
-        map.remove(id)
+    if map.get(id).is_some_and(|(_, p)| p.lead == lead) {
+        map.remove(id).map(|(_, p)| p)
     } else {
         None
     }
+}
+
+/// Forgets `lead`'s paused entries for child session `child` (a persistent
+/// hand-off resumed that child, so its check-in no longer applies).
+fn drop_paused_child(lead: Option<teumi_core::SessionId>, child: teumi_core::SessionId) {
+    paused().retain(|_, (_, p)| !(p.lead == lead && p.child == child));
 }
 
 /// When `report` stopped at a limit, records the child as paused and
@@ -265,6 +300,8 @@ async fn continue_paused(
         .map(str::trim)
         .filter(|t| !t.is_empty());
     let task = continue_task(&entry, guidance);
+    // Kept to re-register under the same id when the continue fails.
+    let retry = entry.clone();
     let owner =
         teumi_core::subagent::ChildOwner::for_session(ctx.session_id).resuming(Some(entry.child));
     let report = teumi_core::subagent::delegate_labeled(
@@ -281,21 +318,30 @@ async fn continue_paused(
     let mut report = match report {
         Ok(report) => report,
         Err(e) => {
-            let kept = if entry.merge {
-                format!(
-                    "; its worktree is kept at {}: do that work yourself",
-                    entry.dir.display()
-                )
+            let kept = if retry.merge {
+                format!(" (its worktree is kept at {})", retry.dir.display())
             } else {
                 String::new()
             };
+            // Still paused under the same id: the lead may retry.
+            let id = remember_paused(retry, Some(id.to_string()));
             return tool_err(
                 NAME,
-                format!("continuing `{id}` failed: {e}{kept}"),
+                format!(
+                    "continuing `{id}` failed: {e}. It is still paused{kept}: retry with \
+                     `delegate {{\"continue\": \"{id}\"}}` or do the rest yourself"
+                ),
                 MAX_BYTES,
             );
         }
     };
+    if report.killed && entry.merge {
+        report.brief = format!(
+            "{}\nmerge: {}",
+            report.brief,
+            ItemMerge::Kept(entry.dir.clone()).line()
+        );
+    }
     let merge = entry.merge && !report.killed;
     let tree = entry.dir.clone();
     let paused = check_in(&report, entry, Some(id.to_string()));
@@ -1341,6 +1387,11 @@ impl Tool for DelegateTool {
         let earlier = keep
             .as_ref()
             .and_then(|(name, lead)| teumi_core::subagent::persistent_session(*lead, name));
+        // A new hand-off resumes the partner's session: a check-in it gave
+        // earlier (paused at its limit) no longer applies.
+        if let Some((child, _)) = earlier {
+            drop_paused_child(ctx.session_id, child);
+        }
         let lead_context = lead_context_for(
             engine,
             ctx,
@@ -3498,16 +3549,23 @@ mod check_in_tests {
     use teumi_core::testing::{InMemoryStore, MockProvider, StaticSelector};
 
     fn engine(mock: Arc<MockProvider>, max_turns: u32) -> Arc<teumi_core::Engine> {
-        let mut providers: HashMap<String, Arc<dyn teumi_core::ModelProvider>> = HashMap::new();
-        providers.insert("mock".into(), mock);
-        let mut personas = std::collections::BTreeMap::new();
-        personas.insert(
-            "partner".to_string(),
+        engine_with_partner(
+            mock,
             teumi_core::PersonaSpec {
                 max_turns: Some(max_turns),
                 ..Default::default()
             },
-        );
+        )
+    }
+
+    fn engine_with_partner(
+        mock: Arc<MockProvider>,
+        partner: teumi_core::PersonaSpec,
+    ) -> Arc<teumi_core::Engine> {
+        let mut providers: HashMap<String, Arc<dyn teumi_core::ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), mock);
+        let mut personas = std::collections::BTreeMap::new();
+        personas.insert("partner".to_string(), partner);
         Arc::new(teumi_core::Engine {
             selector: Arc::new(StaticSelector::new("mock-model", "mock")),
             providers,
@@ -3654,5 +3712,223 @@ mod check_in_tests {
             out.content
         );
         assert!(out.content.contains("Left: the other half."));
+    }
+
+    fn in_session(
+        engine: &Arc<teumi_core::Engine>,
+        dir: &std::path::Path,
+        lead: teumi_core::SessionId,
+    ) -> ToolCtx {
+        ToolCtx {
+            session_id: Some(lead),
+            ..ctx(engine, dir)
+        }
+    }
+
+    fn template(lead: Option<teumi_core::SessionId>) -> Paused {
+        Paused {
+            lead,
+            child: teumi_core::SessionId::new_v4(),
+            label: "partner".into(),
+            persona: None,
+            tool_filter: None,
+            budget: 1_000,
+            dir: std::path::PathBuf::from("."),
+            merge: false,
+        }
+    }
+
+    #[test]
+    fn a_killed_child_is_not_reported_as_paused() {
+        let report = teumi_core::subagent::ExploreReport {
+            brief: "stopped".into(),
+            usage: Default::default(),
+            turns: 3,
+            killed: true,
+            spend_usd: 0.0,
+            model: String::new(),
+            session: Some(teumi_core::SessionId::new_v4()),
+            limit: Some(teumi_core::subagent::ChildLimit::Turns),
+        };
+        assert!(check_in(&report, template(None), None).is_none());
+    }
+
+    #[test]
+    fn eviction_drops_the_oldest_and_ids_never_collide() {
+        let mut map = PausedMap::new();
+        // Ids sort opposite to their age, so key order is not age order.
+        for (seq, id) in [(1, "z"), (2, "m"), (3, "a")] {
+            insert_paused(&mut map, 3, seq, template(None), Some(id.into()));
+        }
+        insert_paused(&mut map, 3, 4, template(None), Some("q".into()));
+        let mut ids: Vec<&str> = map.keys().map(String::as_str).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["a", "m", "q"], "the oldest (z) went first");
+        // At the cap again, the next oldest (m) goes.
+        insert_paused(&mut map, 3, 5, template(None), None);
+        assert!(!map.contains_key("m"));
+        assert_eq!(map.len(), 3);
+        // A taken id is never overwritten: the entry gets a fresh one.
+        let kept_child = map["q"].1.child;
+        let fresh = insert_paused(&mut map, 10, 6, template(None), Some("q".into()));
+        assert_ne!(fresh, "q");
+        assert_eq!(map["q"].1.child, kept_child);
+        assert_eq!(map.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_continue_from_another_lead_session_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_tool_call("c1", "read", serde_json::json!({}))
+                .then_text("Done: half.")
+                .then_text("finished"),
+        );
+        let engine = engine(mock, 1);
+        let tool = DelegateTool::with_default_agent("partner", "m");
+        let lead_a = teumi_core::SessionId::new_v4();
+        let lead_b = teumi_core::SessionId::new_v4();
+        let first = tool
+            .execute(
+                serde_json::json!({"task": "work"}),
+                &in_session(&engine, dir.path(), lead_a),
+            )
+            .await
+            .unwrap();
+        let id = continue_id(&first.content);
+        let other = tool
+            .execute(
+                serde_json::json!({"continue": id}),
+                &in_session(&engine, dir.path(), lead_b),
+            )
+            .await
+            .unwrap();
+        assert!(other.is_error);
+        assert!(
+            other.content.contains("no paused subagent"),
+            "{}",
+            other.content
+        );
+        let own = tool
+            .execute(
+                serde_json::json!({"continue": id}),
+                &in_session(&engine, dir.path(), lead_a),
+            )
+            .await
+            .unwrap();
+        assert!(!own.is_error, "{}", own.content);
+        assert!(own.content.contains("finished"), "{}", own.content);
+    }
+
+    #[tokio::test]
+    async fn a_continued_child_that_pauses_again_keeps_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_tool_call("c1", "read", serde_json::json!({}))
+                .then_text("Done: a. Left: b, c.")
+                .then_tool_call("c2", "read", serde_json::json!({}))
+                .then_text("Done: b. Left: c.")
+                .then_text("c done"),
+        );
+        let engine = engine(mock, 1);
+        let tool = DelegateTool::with_default_agent("partner", "m");
+        let ctx = ctx(&engine, dir.path());
+        let first = tool
+            .execute(serde_json::json!({"task": "a, b, c"}), &ctx)
+            .await
+            .unwrap();
+        let id = continue_id(&first.content);
+        let second = tool
+            .execute(serde_json::json!({"continue": id}), &ctx)
+            .await
+            .unwrap();
+        assert!(second.content.contains("PAUSED"), "{}", second.content);
+        assert!(second.content.contains("Done: b. Left: c."));
+        assert_eq!(continue_id(&second.content), id);
+        let third = tool
+            .execute(serde_json::json!({"continue": id}), &ctx)
+            .await
+            .unwrap();
+        assert!(third.content.contains("c done"), "{}", third.content);
+    }
+
+    #[tokio::test]
+    async fn a_failed_continue_stays_paused_under_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        // The script runs dry on the continue: the child's run errors.
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_tool_call("c1", "read", serde_json::json!({}))
+                .then_text("Done: a. Left: b."),
+        );
+        let engine = engine(mock, 1);
+        let tool = DelegateTool::with_default_agent("partner", "m");
+        let ctx = ctx(&engine, dir.path());
+        let first = tool
+            .execute(serde_json::json!({"task": "a, b"}), &ctx)
+            .await
+            .unwrap();
+        let id = continue_id(&first.content);
+        for _ in 0..2 {
+            let failed = tool
+                .execute(serde_json::json!({"continue": id}), &ctx)
+                .await
+                .unwrap();
+            assert!(failed.is_error);
+            assert!(
+                failed.content.contains("It is still paused"),
+                "{}",
+                failed.content
+            );
+            assert_eq!(continue_id(&failed.content), id);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_hand_off_to_a_paused_persistent_partner_drops_its_check_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_tool_call("c1", "read", serde_json::json!({}))
+                .then_text("Done: a. Left: b.")
+                .then_text("did the new thing"),
+        );
+        let engine = engine_with_partner(
+            mock,
+            teumi_core::PersonaSpec {
+                max_turns: Some(1),
+                persistent: Some(true),
+                ..Default::default()
+            },
+        );
+        let tool = DelegateTool::with_default_agent("partner", "m");
+        let lead = teumi_core::SessionId::new_v4();
+        let ctx = in_session(&engine, dir.path(), lead);
+        let first = tool
+            .execute(serde_json::json!({"task": "a, b"}), &ctx)
+            .await
+            .unwrap();
+        let id = continue_id(&first.content);
+        let next = tool
+            .execute(serde_json::json!({"task": "something else"}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            next.content.contains("did the new thing"),
+            "{}",
+            next.content
+        );
+        let stale = tool
+            .execute(serde_json::json!({"continue": id}), &ctx)
+            .await
+            .unwrap();
+        assert!(stale.is_error);
+        assert!(
+            stale.content.contains("no paused subagent"),
+            "{}",
+            stale.content
+        );
     }
 }

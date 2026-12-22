@@ -827,6 +827,11 @@ struct RunLoopState {
     warm_request: Option<(Arc<dyn ModelProvider>, Arc<TurnRequest>)>,
 }
 
+/// How the ask of a delegated child's limit status turn begins
+/// ([`EngineConfig::limit_check_in`]). The ask followed by an assistant reply
+/// in the child's log means the child checked in with its lead.
+pub const LIMIT_CHECK_IN_ASK: &str = "[limit check-in] ";
+
 /// Who serves the prompt cache a keep-warm replay refreshes.
 const KEEP_WARM_PROVIDER: &str = "anthropic";
 
@@ -1383,24 +1388,30 @@ impl Engine {
         if self.config.limit_check_in
             && matches!(state.stop_label, "max_turns" | "budget_exhausted")
         {
-            self.limit_status_turn(session_id, task, &system, &mut state)
+            self.limit_status_turn(session_id, task, &system, &tool_specs, &mut state)
                 .await?;
         }
         self.finalize_run(session_id, &mut state).await
     }
 
     /// A delegated child stopped at its turn or token limit (see
-    /// [`EngineConfig::limit_check_in`]): one tool-less turn asks it for a
-    /// short status, which replaces the run's answer so the lead learns what
-    /// is done and what is left. The ask and the reply are logged like any
-    /// message, so a later resume of this session continues after them.
-    /// Best-effort: a provider failure keeps the last answer. Store errors
-    /// propagate.
+    /// [`EngineConfig::limit_check_in`]): one more turn asks it for a short
+    /// status, which replaces the run's answer so the lead learns what is
+    /// done and what is left. The request carries the run's own tool specs
+    /// (the transcript holds tool calls and results, and the specs are the
+    /// first prompt-cache segment); any tool call in the reply is dropped,
+    /// unrun. The ask and the reply are logged like any message, so a later
+    /// resume of this session continues after them; the ask starts with
+    /// [`LIMIT_CHECK_IN_ASK`], which marks that the check-in happened.
+    /// Best-effort: a provider failure keeps the last answer and writes no
+    /// marker. Store errors propagate. The spend cap is checked afterwards
+    /// as after any turn.
     async fn limit_status_turn(
         &self,
         session_id: SessionId,
         task: &str,
         system: &str,
+        tool_specs: &[ToolSpec],
         state: &mut RunLoopState,
     ) -> Result<()> {
         let limit = if state.stop_label == "max_turns" {
@@ -1412,7 +1423,7 @@ impl Engine {
             )
         };
         let ask = Message::user(format!(
-            "You reached {limit} and must stop now; your lead decides whether you continue. \
+            "{LIMIT_CHECK_IN_ASK}You reached {limit} and must stop now; your lead decides whether you continue. \
              Without calling tools, reply in under 120 words:\n\
              Done: what you finished (files, checks that pass).\n\
              Left: what remains, as concrete next steps.\n\
@@ -1446,8 +1457,11 @@ impl Engine {
             model: model.clone(),
             system: system.to_string(),
             messages,
-            // No tools: a call made here could not be serviced.
-            tools: Vec::new(),
+            // The run's own specs, unchanged: the request stays valid for a
+            // transcript with tool calls and reads the same cached prefix.
+            // The request type has no `tool_choice`, so a tool call in the
+            // reply is dropped below instead of prevented.
+            tools: tool_specs.to_vec(),
             max_tokens: MAX_OUTPUT_TOKENS,
             effort: self.config.effort,
             reasoning_summary: self.config.reasoning_summary,
@@ -1475,14 +1489,40 @@ impl Engine {
         if !state.models_used.contains(&model) {
             state.models_used.push(model.clone());
         }
-        state.spend_usd += self.turn_cost_usd(&model, &response.usage);
+        let turn_cost = self.turn_cost_usd(&model, &response.usage);
+        state.spend_usd += turn_cost;
+        self.store
+            .append(
+                session_id,
+                &SessionEvent::TurnTrace {
+                    turn: state.turns,
+                    harness_version: env!("CARGO_PKG_VERSION").to_string(),
+                    provider: provider.id().to_string(),
+                    model: model.clone(),
+                    prompt_hash: None,
+                    latency_ms: None,
+                    cost_usd: Some(turn_cost),
+                    usage: Some(response.usage),
+                    verifier: None,
+                    failure_label: None,
+                    tool_timings: Vec::new(),
+                },
+            )
+            .await?;
+        // A tool call in the reply is never run; its signed reasoning
+        // blocks go with it so the logged message stays replayable.
+        let dropped_calls = !response.tool_calls.is_empty();
         let assistant = Message {
             role: Role::Assistant,
             content: response.text.clone(),
             tool_calls: Vec::new(),
             tool_call_id: None,
             attachments: Vec::new(),
-            provider_blocks: response.provider_blocks.clone(),
+            provider_blocks: if dropped_calls {
+                Vec::new()
+            } else {
+                response.provider_blocks.clone()
+            },
         };
         self.store
             .append(
@@ -1496,6 +1536,18 @@ impl Engine {
         state.transcript.push(assistant);
         if !response.text.trim().is_empty() {
             state.answer = response.text;
+        }
+        // The same USD spend cap as after a main-loop turn.
+        if let Some(cap) = self.config.max_cost_usd {
+            if state.spend_usd > cap {
+                state.answer = format!(
+                    "{}\n\n[stopped: USD spend cap exceeded — spent ~${:.4} of ${cap:.4} cap]",
+                    state.answer, state.spend_usd
+                )
+                .trim()
+                .to_string();
+                state.stop_label = "spend_cap";
+            }
         }
         Ok(())
     }
@@ -2162,10 +2214,12 @@ impl Engine {
                     .extend(ids.iter().filter_map(|i| i.as_str().map(String::from)));
             }
             // Delegated spend (Phase 5c A2): usage spent behind a tool's
-            // interface joins the governor (by price weight, see
-            // `feed_delegated`) and the run totals at full count.
+            // interface (a `delegate` or `explore` child) joins the run
+            // totals, the event log and the USD spend, but NOT this run's
+            // token cap: each child is bounded by its own budget and turn
+            // cap, and a child's spend must never stop the lead before it
+            // reads that child's result (a paused partner's check-in).
             if let Some(usage) = outcome.usage {
-                state.governor.feed_delegated(usage);
                 // The child priced its own turns at its own models; only a
                 // tool that reports no spend is charged at this turn's model.
                 let meta = outcome.meta.as_ref();

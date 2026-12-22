@@ -765,9 +765,12 @@ async fn a_paused_branches_item_keeps_its_worktree_and_a_continue_merges_it() {
             .then_tool_call("w1", "write", json!({"path": "a.txt", "content": "a\n"}))
             .then_tool_call("w2", "write", json!({"path": "c.txt", "content": "c\n"}))
             .then_text("Done: a and c. Left: b.")
-            // The continue: the rest, then its report.
+            // The first continue: two more turns, the limit again.
             .then_tool_call("w3", "write", json!({"path": "b.txt", "content": "b\n"}))
-            .then_text("b written; all done"),
+            .then_tool_call("w4", "write", json!({"path": "d.txt", "content": "d\n"}))
+            .then_text("Done: b and d. Left: the report.")
+            // The second continue: its report.
+            .then_text("all done"),
     );
     let hub = Intercom::new(IntercomMode::Branches, Duration::from_millis(50));
     let engine = engine_with_partner(
@@ -807,14 +810,28 @@ async fn a_paused_branches_item_keeps_its_worktree_and_a_continue_merges_it() {
 
     let at = said.find("\"continue\": \"").unwrap() + 13;
     let id = said[at..].split('"').next().unwrap().to_string();
+    // Paused again: same id, same kept worktree, still nothing merged.
     let (err, said) = run(&batch(), &ctx, json!({"continue": id})).await;
     assert!(!err, "{said}");
-    assert!(said.contains("b written; all done"), "{said}");
+    assert!(said.contains("PAUSED at its turn limit"), "{said}");
+    assert!(said.contains(&format!("\"continue\": \"{id}\"")), "{said}");
+    assert!(said.contains("It keeps working in its worktree"), "{said}");
+    assert!(!dir.path().join("b.txt").exists(), "{said}");
+    assert_eq!(worktrees(dir.path()).len(), 1, "the worktree is still kept");
+
+    let (err, said) = run(&batch(), &ctx, json!({"continue": id})).await;
+    assert!(!err, "{said}");
+    assert!(said.contains("all done"), "{said}");
     assert!(
-        said.contains("merge: merged into your tree (3 files)"),
+        said.contains("merge: merged into your tree (4 files)"),
         "{said}"
     );
-    for (file, body) in [("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c\n")] {
+    for (file, body) in [
+        ("a.txt", "a\n"),
+        ("b.txt", "b\n"),
+        ("c.txt", "c\n"),
+        ("d.txt", "d\n"),
+    ] {
         assert_eq!(
             std::fs::read_to_string(dir.path().join(file)).unwrap(),
             body,

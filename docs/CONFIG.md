@@ -49,7 +49,7 @@ Sources of truth in the code:
 | `default_provider` | string | `anthropic` | Provider used when `--provider` is not given. Accepted ids: `anthropic`, `openai-compat`, `openai-responses`, `chatgpt`, `zai`, `mock`, and the free-tier ids in the environment section. Env: `TEUMI_DEFAULT_PROVIDER`. |
 | `default_model` | string | see note | Model used when `--model` is not given. Env: `TEUMI_DEFAULT_MODEL`. |
 | `max_input_tokens` | integer | `180000` | Per-turn cap on the assembled context (pre-flight estimate). Env: `TEUMI_MAX_INPUT_TOKENS`. `--max-input-tokens` overrides both. |
-| `max_total_tokens` | integer | `2000000` | Cumulative token cap for one run, from provider-reported usage. The lead's own turns count every token; usage a partner or sub-agent spent counts by price weight (cache reads ×0.1, output ×5), like their own budgets. `max_cost_usd` prices everything. Env: `TEUMI_MAX_TOTAL_TOKENS`. `--max-total-tokens` overrides both. |
+| `max_total_tokens` | integer | `2000000` | Cumulative token cap for one run, from provider-reported usage. It counts the lead's own turns (every token, cached included). Usage a partner or sub-agent spends is not counted here: each child is bounded by its own budget and turn cap (see `[pair]` and agent `budget_tokens`). Child usage still shows in the run's totals and in its USD spend, which the `--max-cost` flag caps when you set it (unset by default: no spend cap). Env: `TEUMI_MAX_TOTAL_TOKENS`. `--max-total-tokens` overrides both. |
 | `effort` | string | unset (provider default) | Reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. Sent on main-loop and escalation requests and inherited by sub-agents. Not sent on compaction, reviewer or router calls. `--effort` overrides it. |
 | `reasoning_summary` | boolean | `false` | Ask the provider for a readable summary of the model's reasoning on main-loop, self-check and escalation requests, and have sub-agents inherit it. Anthropic only, and only for models that accept adaptive thinking with `display: "summarized"`: `claude-fable-5*`, `claude-mythos-5*`, `claude-opus-5*`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-sonnet-5*`, `claude-sonnet-4-6` and `claude-haiku-5*` (an `anthropic.` or `anthropic/` namespace prefix is accepted). Other models, including Haiku 4.5, Sonnet 4.5 and Opus 4.5 and earlier, get no `thinking` field, as before. Other providers ignore it. This changes only whether the reasoning text is returned for display. It does not change billing, because the model thinks the same way either way. A session can switch it with a `ConfigPatch`; a client's reasoning display still needs its own opt-in. This has not been exercised against the live Anthropic API in this repository, so the exact response shape is unverified here. |
 | `escalate_on_check_failure` | string (model id) | unset (off) | When the finish gate runs out of rounds with verification still failing, one extra turn runs on this model. Its answer replaces the run answer if that turn succeeds. |
@@ -298,10 +298,13 @@ An agent named `partner` in your agent files or `[agents.partner]` replaces the
 built-in one.
 
 **When a partner (or any `delegate` subagent) reaches its turn limit or token
-budget with work left**, it does not just stop: it makes one tool-less turn
-reporting what it finished and what is left, and the `delegate` result is a
-check-in marked `PAUSED at its turn limit` (or `token budget`) with that status
-and an id. In a `tasks` batch the item shows as `paused at limit`, apart from
+budget with work left**, it does not just stop: it makes one more turn asking
+it what it finished and what is left (its tools are offered so the request
+matches its earlier turns, but any tool call in that reply is not run), and the
+`delegate` result is a check-in marked `PAUSED at its turn limit` (or `token
+budget`) with that status and an id. If that status turn fails, or pushes the
+run past `--max-cost`, the child reports as stopped, not paused. A new hand-off
+to a persistent partner that had paused replaces its check-in. In a `tasks` batch the item shows as `paused at limit`, apart from
 items that failed. The lead decides:
 
 - keep going: `delegate {"continue": "<id>"}` (optionally with `task` as extra
@@ -312,8 +315,11 @@ items that failed. The lead decides:
   limit again checks in again under the same id.
 - or do the rest itself, or drop it.
 
-The run's spend cap (`max_cost_usd`) and the lead's own `max_total_tokens`
-(which counts the partner's raw tokens) still apply as backstops.
+A partner's tokens do not count against the lead's `max_total_tokens`, so a
+partner that used its whole allowance never stops the lead before it reads the
+check-in. The partner is bounded by `partner_max_turns` and
+`partner_budget_tokens` on every hand-off and continue. The only run-wide cap on
+its spend is `--max-cost <usd>`, which is unset by default.
 
 ## [judge]
 
