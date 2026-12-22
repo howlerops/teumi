@@ -2,7 +2,7 @@
 
 Status: design, 2026-11-15. Plan: PLAN.md section 10. Ledger: LEDGER.md
 "Program U". This file is the contract both tracks (harness, NSH client)
-build against. Each addition lands in `crates/modron-protocol/src/lib.rs`
+build against. Each addition lands in `crates/teumi-protocol/src/lib.rs`
 with a doc comment stating its one UI effect before any client renders it
 (AGENTS.md process rule 4).
 
@@ -104,6 +104,25 @@ flips the phase to `build` and starts a run with the plan as the task.
 UI effect: `PlanProposed` blocks on a decision exactly like an approval
 (strip, buttons or sheet per target).
 
+## 3b. Approval deadline, per-tool allow, deny and steer (additive)
+
+- `ApprovalRequested` and the snapshot's `PendingApproval` gain
+  `deadline_ms: Option<u64>`: unix milliseconds after which the server
+  denies the request unanswered (default 10 minutes, `TEUMI_APPROVAL_TIMEOUT_SECS`,
+  `0` = never; then the field is absent). UI effect: a strip may show the
+  time left. A timeout publishes `ApprovalResolved { decision: deny }`, and
+  the model's tool result reads "approval request timed out (no answer from
+  the user)"; an explicit deny reads "denied by the user".
+
+- `Decision` gains `allow_tool`: execute this call and auto-approve every
+  later call of the SAME tool for the rest of the session (distinct from
+  `allow_all`, which covers every tool for the rest of the run). The
+  `ApprovalResolved` echo carries it. UI effect: label `allow <tool> for
+  session`, key `s` in the terminal. An older client that cannot decode the
+  variant fails on that frame, as with every additive enum value.
+- "Type to deny and steer" adds no frame: the client sends `Approve { deny }`
+  and then `Steer { text }` (the composer text).
+
 ## 4. Sub-agents (H3)
 
 - `ApprovalRequested` gains `agent: Option<String>` (the sub-agent label).
@@ -115,6 +134,15 @@ UI effect: `PlanProposed` blocks on a decision exactly like an approval
 - New: `SteerAgent { session_id, agent, text }`, `KillAgent { session_id,
   agent }`, and server -> client `AgentFinished { agent, ok, brief }` (a
   push; `delegate_status` polling stays for the model).
+
+- Additive (subagents round): `SubagentStarted` gains `agent` (the agent
+  it runs), `parent_id` (the subagent that started it; absent for a child
+  of the main run) and `task` (its task's first line, capped).
+  `SubagentProgress` and `SubagentFinished` gain `session_id`, the child's
+  own session, so a client can open its transcript. `WireSwarmRow` carries
+  the same four fields. A child's own tool starts and finishes arrive as
+  `SubagentProgress` heartbeats naming the tool, never as the parent's
+  `Start` / `Done`. Older peers ignore the new fields.
 
 UI effect: swarm rows update in place; a row opens the agent's own
 activity panel; `AgentFinished` raises a toast when the agent is not the
@@ -135,7 +163,7 @@ non-LLM claim checks (for example "N tests passed" with no test command
 run) produce `Finding`s with `model: "rules"`.
 
 UI effect: a transcript entry (`TranscriptEntry::Review`) with a one-line
-verdict and an expandable findings list; grouped in modron-view.
+verdict and an expandable findings list; grouped in teumi-view.
 
 ## 6. Pause, wake, notify (H5)
 
@@ -167,6 +195,15 @@ is never rendered in the transcript.
 - `Compact { session_id }` runs a real compaction between runs.
   `LiveState.context: Option<ContextGauge { used, window }>` is the true
   occupancy of the next request, not cumulative tokens.
+- `ConfigPatch.max_input_tokens: Option<u64>` sets the per-turn context cap
+  for future turns (below `MIN_CONTEXT_LIMIT`, 8000, the patch is
+  rejected); the server republishes the context gauge at once.
+  `ConfigPatch.auto_compact: Option<bool>` and
+  `ConfigPatch.compact_threshold: Option<f64>` (strictly between 0 and 1)
+  turn autocompaction on or off and move its trigger. `LiveState` reports all
+  three as `max_input_tokens`, `auto_compact` and `compact_threshold`. UI
+  effect: the status line says `auto-compact off` while it is off, and
+  `/context` names the limit, the trigger and the tokens left before it.
 
 ## 7a. Model catalog
 
@@ -190,7 +227,7 @@ It is answered by a correlated `note`, or by an `error` when:
   provider any catalog model uses (`unknown provider <name>`).
 
 What the save does: `default_model` and `default_provider` are written as
-top-level keys of the server's config.toml (`$MODRON_CONFIG` or the
+top-level keys of the server's config.toml (`$TEUMI_CONFIG` or the
 user config directory). The file is read, those two keys are set, and
 the rest of the file is kept. The result goes to a sibling temp file that
 is renamed over the original, so a crash never leaves a half-written
@@ -298,14 +335,14 @@ server -> client  auth_providers { rows }  (uncorrelated, to the same connection
 
 - `provider` must be an auth-registry id (`anthropic`, `openai-compat`,
   `zai`, `groq`, ...). Any other id gets `error` with kind `not_found`.
-- What is removed: the provider's `export <VAR>=` line in Modron's env
+- What is removed: the provider's `export <VAR>=` line in Teumi's env
   file (rewritten atomically at mode 0600 or the file's existing mode;
-  every other line is kept verbatim), and Modron's own stored sign-in
-  tokens for that provider (`~/.modron/auth/anthropic.json` or
-  `~/.modron/auth/openai.json`). Nothing else is touched.
+  every other line is kept verbatim), and Teumi's own stored sign-in
+  tokens for that provider (`~/.teumi/auth/anthropic.json` or
+  `~/.teumi/auth/openai.json`). Nothing else is touched.
 - Refused, nothing changed: a credential that only another tool holds
   (Codex CLI, Claude Code) gets an `error` naming the tool ("sign out
-  there"). An env-file line that names the variable in a shape Modron
+  there"). An env-file line that names the variable in a shape Teumi
   cannot parse also fails, and the file is left as it was.
 - Nothing stored is not an error: the note says "nothing saved for this
   provider".
@@ -318,6 +355,33 @@ server -> client  auth_providers { rows }  (uncorrelated, to the same connection
   with.
 - Local connections only. A relayed tunnel refuses `auth_remove` for every
   role (owner, approver, viewer), as it does for `auth_set_key`.
+
+## 7d. First-run setup (no usable provider)
+
+`teumi serve` starts even when no provider can be built (no key, no
+sign-in). It then runs in a "no provider" state:
+
+```
+server -> client  auth_providers { rows, setup: { provider, reason } }
+```
+
+- `setup` is additive and present only while no provider is usable.
+  `provider` is the provider the server tried to start (a pinned
+  `--provider`, the configured default, or the built-in default); `reason`
+  is one line for the setup screen, e.g. `anthropic: no API key - add one
+  below`.
+- UI effect (every client): open first-run setup. Step 1 lists the
+  providers (the `rows`), takes a key (`auth_set_key`) or starts a
+  sign-in (`auth_start`). Step 2 picks the default model for the
+  provider that became usable (`persist_default_model`). Then the chat.
+- After `auth_set_key` succeeds, or an `auth_start` sign-in finishes, the
+  server rebuilds its providers from the saved credentials, registers them
+  with the engine template and every live session, and sends
+  `auth_providers` without `setup`. No restart is needed. A session that was
+  started with no provider adopts the rebuilt default model, tiers and
+  fallbacks; a later `set_config` model pin still wins.
+- A submit while no provider is usable fails the turn with the same reason
+  line.
 
 ## 8. Host and handoff (C6)
 
@@ -332,18 +396,18 @@ One host owns the working directory at a time. During a handoff the
 session refuses submit/steer (queue is allowed) until the new host
 attaches as the agent side; every client stays attached throughout.
 
-Persisted event `handed_off` (C6c, `modron handoff export`, additive):
+Persisted event `handed_off` (C6c, `teumi handoff export`, additive):
 
 ```
 {"type":"handed_off","to":"laptop"|null,"at":"<RFC 3339>","carrier_ref":"refs/heads/modron/handoff/<id>"}
 ```
 
 Written only as the last line of the exporting host's log; the bundle
-never carries it. Effect: one transcript note (`modron_view::handoff_note`),
+never carries it. Effect: one transcript note (`teumi_view::handoff_note`),
 no other state. While it is the last line, the host refuses runs, compaction
 and `!` commands on the session (the refusal is an error reply that names
-`modron handoff import <ref>`). A longer log that continues past the line,
-imported by `modron handoff import`, clears it. Older clients skip the
+`teumi handoff import <ref>`). A longer log that continues past the line,
+imported by `teumi handoff import`, clears it. Older clients skip the
 unknown `type` only where they read logs; the live `Event` frame needs a
 client built with this variant, as with every additive event.
 
@@ -363,7 +427,7 @@ Welcome { server_version, protocol, commands?: [name] }
   (a user turn is one `task` event). `turn` 0 or past the last turn is an
   `error` frame with the plain message; nothing is copied.
 - `sessions` rows carry `forked_from` for a forked session; clients show it
-  as `forked from <short id> at turn <n>` (`modron_mobile_core::view`).
+  as `forked from <short id> at turn <n>` (`teumi_mobile_core::view`).
   Older servers send no key: the row is a plain row.
 - `welcome.commands` lists the project command names of the served
   directory (`.claude/commands/<name>.md`), sorted. Clients store them,
@@ -384,9 +448,9 @@ Persisted event `progress` (team mode, `SessionEvent::Progress`):
 {"type":"progress","text":"<one line, plain ASCII>"}
 ```
 
-Written by a team run (`/team`, `modron team`) at each stage boundary: the
+Written by a team run (`/team`, `teumi team`) at each stage boundary: the
 plan (`team plan: N item(s)`), each round's start, merge, verify, review and
-result. The words are the constants in `modron_core::team` (`progress`
+result. The words are the constants in `teumi_core::team` (`progress`
 module). It travels as the ordinary live `Event` frame, so no frame is new.
 
 Effect: one transcript note (`TranscriptEntry::Note`), in log order, and no
@@ -396,3 +460,64 @@ trailing `handed_off` line is). Old logs have none and load unchanged. An
 older binary reads a log that has these lines by skipping each as a corrupt
 line (the store's warn-and-skip); an older client that receives the live
 `Event` frame cannot decode the variant, as with every additive event.
+
+## 11. Changed-files count (additive)
+
+Server frame `WorkspaceChanged { dirty: u32 }`, and `LiveState.workspace_dirty:
+Option<u32>` on attach:
+
+```
+{"type":"workspace_changed","dirty":3}
+```
+
+After every run ends (the moment `ContextChanged` is sent), the server counts
+the lines of `git status --porcelain` in the session's working directory and
+publishes the count when it moved. A directory that is not a git repository,
+or a machine without git, sends nothing.
+
+Effect: SET the status surface's changed-files count; the status line shows
+`*3` after the folder, and nothing at 0 or before the first count. No other
+state. An older client ignores the frame; an older server never sends it.
+
+## 12. Rename compatibility (Modron -> Teumi, 2026-12)
+
+The product was renamed from Modron to Teumi. No frame, field, event type or
+close code changed, and no subprotocol name exists on the websocket (the
+handshake carries no `Sec-WebSocket-Protocol`). The rule for every identifier
+the other side parses or checks: keep emitting the old value, accept both on
+input. A name is only changed where it is purely cosmetic.
+
+Kept as they were (the peer parses or hashes them):
+
+| Identifier | Where | Rule |
+|---|---|---|
+| `refs/heads/modron/handoff/<id>` and `<id>-session` | git handoff carrier (section 8, `handed_off.carrier_ref`) | Emitted as before; `handoff import` also accepts `teumi/handoff/<id>`. An older importer only parses the old prefix. |
+| furrow workspace `modron-<id>`, bundle at `.modron/handoff/<id>.handoff.tar` inside the snapshot | furrow carrier | Emitted as before; import accepts `teumi-<id>` and `.teumi/handoff/`. |
+| `sha256("modron-viewer:" + agent_key)`, first 16 bytes hex | viewer key the host and the bridge both compute (remote control) | Unchanged: the bridge computes the same hash. |
+| cookie `modron_owner`, header `x-modron-grant` | bridge owner sign-in and grants | Unchanged (bridge Worker and browsers). |
+| HKDF salt/info `modron-portal-v1`, `modron-invite-sig-v1`, `modron-vault-v1`, `modron-vault-aes-gcm-v1` | bridge invite signatures and credential vault | Unchanged: they are key-derivation labels, changing one makes stored data unreadable. |
+| `modron-claude-device-id-v1`, `-v2` | hash input for the Claude Code device id | Unchanged: changing it changes the id the account sees. |
+| env names the cloud container Worker sets (`MODRON_RUN_ID`, `MODRON_BRIDGE_URL`, `MODRON_HOST_TOKEN`, `MODRON_REPO`, `MODRON_BRANCH`, `MODRON_GIT_TOKEN`, `MODRON_HANDOFF_REF`), the Worker names `modron-bridge` and `modron-container-<env>`, the Durable Object class `ModronAgent` and binding `MODRON_AGENT`, `MODRON_TEST_HOOKS` | deployed Cloudflare Workers | Unchanged: renaming a deployed Worker or Durable Object class creates a new one. `teumi serve` reads both prefixes, so the container entrypoint needs no change on the Worker side. |
+| provider-side labels: the `originator` header `modron`, the key name `modron` minted at z.ai | outgoing requests to model providers | Unchanged: providers key their behaviour or lookups on them. |
+
+Accepted in both spellings (new first):
+
+- Environment: `TEUMI_X`, then `MODRON_X`, for every variable.
+- Generative UI fence: the model writes ```` ```teumi-ui ````; ```` ```modron-ui ````
+  from an old prompt or an old transcript still renders.
+- Paths: `~/.teumi` / `~/.modron`, `~/.config/teumi` / `~/.config/modron`, state
+  `teumi` / `modron`, project `.teumi/` / `.modron/` (see the README, "Renamed
+  from Modron"). The unix socket is `~/.teumi/serve.sock`; `~/.modron` is a
+  symlink to `~/.teumi` after the first migration, so an old client dials the
+  same socket.
+
+Changed (cosmetic only): the `client` label in the `hello` frame
+(`teumi-mobile`, `teumi-remote-control`; nothing checks it), MCP `clientInfo`
+name, HTTP user agents of the web tools, git author name of handoff and task
+commits, temp file and tmux session names, task branch names (`teumi/<slug>-<id>`),
+the system prompt's product name.
+
+Release assets: `teumi-<target>.tar.gz` (`teumi`, `teumi-app-tui`) and, for the
+transition, `modron-<target>.tar.gz` (`modron`, `modron-app-tui`, copies of the
+new binaries) so that an installed `modron upgrade` keeps working;
+`SHA256SUMS` covers both.

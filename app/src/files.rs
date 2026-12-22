@@ -70,7 +70,7 @@ pub fn matches(fragment: &str) -> Vec<String> {
     let index = slot.get_or_insert_with(|| {
         let (tx, rx) = mpsc::channel();
         let root = std::env::current_dir().unwrap_or_else(|_| ".".into());
-        let started = std::thread::Builder::new().name("modron-files".into()).spawn(move || {
+        let started = std::thread::Builder::new().name("teumi-files".into()).spawn(move || {
             let _ = tx.send(walk(&root, FILE_CAP, WALK_BUDGET));
         });
         // A failed spawn drops the sender: the index stays empty.
@@ -101,7 +101,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!("modron-files-{name}-{stamp}"));
+        let root = std::env::temp_dir().join(format!("teumi-files-{name}-{stamp}"));
         for dir in ["src/lib", "build", "target/debug", ".hidden", "node_modules/pkg"] {
             fs::create_dir_all(root.join(dir)).expect("dir");
         }

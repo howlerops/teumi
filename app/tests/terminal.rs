@@ -1,5 +1,5 @@
 //! Terminal host startup and lifetime. The server tests run the real
-//! `modron serve` binary when it is present at [`BIN`] and skip otherwise;
+//! `teumi serve` binary when it is present at [`BIN`] and skip otherwise;
 //! the reconnect test uses an in-process scripted server.
 
 use std::{
@@ -11,19 +11,19 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use modron_app::{
+use teumi_app::{
     chat::UiAction,
     session::{self, LiveOptions, Resume},
     startup::{self, Args, Plan, ServerChild, ServerSpec, Source},
 };
-use modron_mobile_core::ConnectionState;
-use modron_protocol::{Frame, LiveState, Payload, PROTOCOL_VERSION};
+use teumi_mobile_core::ConnectionState;
+use teumi_protocol::{Frame, LiveState, Payload, PROTOCOL_VERSION};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{accept_async, WebSocketStream};
 use uuid::Uuid;
 
-const BIN: &str = "/tmp/claude-0/e2e/modron";
+const BIN: &str = "/tmp/claude-0/e2e/teumi";
 const HOME: &str = "/tmp/claude-0/c7/h";
 const REPO: &str = "/tmp/claude-0/c7/repo";
 const WAIT: Duration = Duration::from_secs(20);

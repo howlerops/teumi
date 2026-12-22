@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Tag to publish, e.g. v0.1.3. Must equal the workspace version in Cargo.toml."
+        description: "Tag to publish, e.g. v0.1.8. Must equal the workspace version in Cargo.toml."
         required: true
         type: string
       confirm:
@@ -35,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       # The tag must be a plain version, must equal the workspace version (so
-      # `modron --version` matches the release), and a manual run must be on
+      # `teumi --version` matches the release), and a manual run must be on
       # main with the confirmation word.
       - name: Check the release tag
         env:
@@ -74,8 +74,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # install.sh expects modron-<arch>-<os>.tar.gz archives containing
-          # `modron` and `modron-app-tui` — keep names in sync with install.sh.
+          # install.sh and `teumi upgrade` expect teumi-<arch>-<os>.tar.gz
+          # archives containing `teumi` and `teumi-app-tui`. For the rename
+          # transition the same release also carries modron-<arch>-<os>.tar.gz
+          # (`modron` and `modron-app-tui`, copies of the new binaries), which
+          # is what an already-installed `modron upgrade` downloads. Keep names
+          # in sync with install.sh and crates/teumi-cli/src/upgrade.rs.
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive_os: unknown-linux-gnu
@@ -98,27 +102,38 @@ jobs:
       - name: Build release binary
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo build --release --locked --target "$TARGET" -p modron-cli
+        run: cargo build --release --locked --target "$TARGET" -p teumi-cli
       # The terminal app is its own workspace (app/). Same pinned toolchain,
       # separate cache. A failure here fails the job before any archive.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: app
           key: release-app-${{ matrix.target }}
-      - name: Build terminal app (modron-app-tui)
-        run: cargo build --release --locked --manifest-path app/Cargo.toml --bin modron-app-tui
-      - name: Package (modron-<arch>-<os>.tar.gz with `modron` and `modron-app-tui`)
+      - name: Build terminal app (teumi-app-tui)
+        run: cargo build --release --locked --manifest-path app/Cargo.toml --bin teumi-app-tui
+      - name: Package (teumi-<arch>-<os>.tar.gz, and the transition modron-<arch>-<os>.tar.gz)
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          mkdir -p stage
-          cp "target/$TARGET/release/modron" stage/modron
-          cp app/target/release/modron-app-tui stage/modron-app-tui
-          ARCHIVE="modron-$TARGET.tar.gz"
-          tar -czf "$ARCHIVE" -C stage modron modron-app-tui
+          mkdir -p stage stage-legacy
+          cp "target/$TARGET/release/teumi" stage/teumi
+          cp app/target/release/teumi-app-tui stage/teumi-app-tui
+          ARCHIVE="teumi-$TARGET.tar.gz"
+          tar -czf "$ARCHIVE" -C stage teumi teumi-app-tui
           shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
           cat "$ARCHIVE.sha256"
+          # Transition archive for old installs: their `modron upgrade`
+          # extracts `modron` and `modron-app-tui` from modron-<target>.tar.gz
+          # and swaps both in. The files are the new binaries under the old
+          # names (the binary does not care what it is called).
+          cp stage/teumi stage-legacy/modron
+          cp stage/teumi-app-tui stage-legacy/modron-app-tui
+          LEGACY_ARCHIVE="modron-$TARGET.tar.gz"
+          tar -czf "$LEGACY_ARCHIVE" -C stage-legacy modron modron-app-tui
+          shasum -a 256 "$LEGACY_ARCHIVE" > "$LEGACY_ARCHIVE.sha256"
+          cat "$LEGACY_ARCHIVE.sha256"
           echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+          echo "LEGACY_ARCHIVE=$LEGACY_ARCHIVE" >> "$GITHUB_ENV"
       - name: Create release and upload archive + per-archive sha256
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
@@ -129,6 +144,8 @@ jobs:
           files: |
             ${{ env.ARCHIVE }}
             ${{ env.ARCHIVE }}.sha256
+            ${{ env.LEGACY_ARCHIVE }}
+            ${{ env.LEGACY_ARCHIVE }}.sha256
           generate_release_notes: true
 
   # Combined checksum manifest over the finished release's archives,
@@ -148,12 +165,14 @@ jobs:
           mkdir -p assets
           gh release download "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
+            --pattern 'teumi-*.tar.gz' \
             --pattern 'modron-*.tar.gz' \
             --dir assets
       - name: Generate SHA256SUMS
         run: |
           cd assets
-          shasum -a 256 modron-*.tar.gz > SHA256SUMS
+          # Both archive families: SHA256SUMS covers teumi-* and the transition modron-*.
+          shasum -a 256 teumi-*.tar.gz modron-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

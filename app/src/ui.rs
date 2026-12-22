@@ -26,10 +26,10 @@
 //! - [`separator`], [`badge`], [`alert`], [`skeleton`], [`caption`].
 //! - [`list_row`], [`status_dot`], [`empty_state`].
 
-use modron_mobile_core::view::BACK_LABEL;
 use nsh_base::dialog;
 use nsh_core::element::AnyElement;
 use nsh_core::prelude::*;
+use teumi_mobile_core::view::BACK_LABEL;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::chat::{token_ink, UiAction, WEB_CONTROLS};

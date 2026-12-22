@@ -1,12 +1,12 @@
-# Modron mini-SWE suite (Phase 6c): five tasks the agent must SOLVE in a
+# Teumi mini-SWE suite (Phase 6c): five tasks the agent must SOLVE in a
 # fresh workspace — verified objectively by shell exit codes, not by asking
 # the model whether it succeeded. Setup runs before the agent; verify runs
 # after; exit 0 = resolved.
 
 [[task]]
 id = "hello-script"
-prompt = "Create a shell script named greet.sh in the current directory that prints exactly: hello modron"
-verify = "[ \"$(bash greet.sh)\" = \"hello modron\" ]"
+prompt = "Create a shell script named greet.sh in the current directory that prints exactly: hello teumi"
+verify = "[ \"$(bash greet.sh)\" = \"hello teumi\" ]"
 
 [[task]]
 id = "fix-failing-check"

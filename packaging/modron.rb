@@ -1,28 +1,30 @@
-# Homebrew formula — source build. Bottles follow the first tagged release.
+# DEPRECATED alias formula: Modron was renamed to Teumi (2026-12). This
+# formula installs nothing of its own; it depends on `teumi`, whose formula
+# (packaging/teumi.rb) provides the `modron` command as a link to `teumi`.
+# Keep it in the tap for a transition period so `brew install modron` and
+# `brew upgrade` keep landing on the new tool, then delete it.
+#
+# In an official tap the rename belongs in formula_renames.json instead:
+#   { "modron": "teumi" }
 class Modron < Formula
-  desc "Token-efficient Rust AI coding agent harness"
-  homepage "https://github.com/jbeck018/modron"
-  url "https://github.com/jbeck018/modron.git",
-      tag:      "v0.1.1",
-      revision: "adecea0a9b066c3962ea85008f1ac58150bdb796"
-  version "0.1.1"
+  desc "Renamed to Teumi: install `teumi` (this formula only depends on it)"
+  homepage "https://github.com/jbeck018/teumi"
+  # Platform-neutral stub payload (nothing from it is installed).
+  url "https://github.com/jbeck018/teumi/archive/refs/tags/v0.1.8.tar.gz"
+  version "0.1.8"
+  sha256 "FILL_FROM_SHA256_OF_THE_v0.1.8_SOURCE_TARBALL"
   license "MIT"
 
-  depends_on "rust" => :build
+  deprecate! date: "2026-12-19", because: "was renamed to teumi (brew install teumi)"
+
+  depends_on "teumi"
 
   def install
-    # --root #{prefix}: without it cargo installs into $CARGO_HOME/bin and
-    # the formula's bin/modron (and the test block) never exists.
-    system "cargo", "install", "--locked", "--root", prefix, "--path", "crates/modron-cli"
-    # The terminal app (`modron app`) lives in app/ and needs a tag that has
-    # it; older tags have no app/ directory and install modron alone.
-    if (buildpath/"app/Cargo.toml").exist?
-      system "cargo", "install", "--locked", "--root", prefix, "--path", "app"
-    end
+    # Nothing to install: the dependency provides bin/teumi and bin/modron.
+    (prefix/"RENAMED").write "modron is now teumi; this formula only depends on it.\n"
   end
 
   test do
-    assert_match version.to_s, shell_output("#{bin}/modron --version")
-    system "#{bin}/modron", "smoke", "--provider", "mock"
+    assert_match version.to_s, shell_output("#{Formula["teumi"].opt_bin}/teumi --version")
   end
 end

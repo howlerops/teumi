@@ -8,8 +8,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use modron_mobile_core::view::{THEME_DARK_NAME, THEME_LIGHT_NAME, THEME_SYSTEM_NAME};
 use nsh_core::prelude::{set_color_scheme, Appearance};
+use teumi_mobile_core::view::{THEME_DARK_NAME, THEME_LIGHT_NAME, THEME_SYSTEM_NAME};
 
 /// What the user picked.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,6 +82,14 @@ pub fn saved_installed() -> Choice {
     store.map(|store| saved(store.as_ref())).unwrap_or_default()
 }
 
+/// True on a first run: a store is installed and holds no saved theme yet.
+/// The terminal's welcome then names `/theme` and `/help`; picking a theme
+/// saves it, so the hint shows only until then.
+pub fn first_run() -> bool {
+    let store = STORE.lock().ok().and_then(|slot| slot.clone());
+    store.is_some_and(|store| store.read().is_none())
+}
+
 /// Draws the app with `choice`, and saves it when `remember` is set (a
 /// choice the user made; a restore on startup is not saved). A failed save
 /// keeps the choice for this run only.
@@ -97,7 +105,7 @@ pub fn change(choice: Choice, remember: bool) {
 }
 
 /// The terminal's store: `theme = "<name>"` in `app.toml` under the user's
-/// config directory (`$XDG_CONFIG_HOME/modron`, else `~/.config/modron`).
+/// config directory (`$XDG_CONFIG_HOME/teumi`, else `~/.config/teumi`).
 /// The file is created only when the user picks a theme; other lines in it
 /// are kept.
 #[cfg(not(target_arch = "wasm32"))]
@@ -116,7 +124,8 @@ impl FileStore {
             .or_else(|| {
                 std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
             })?;
-        Some(base.join("modron").join("app.toml"))
+        // `<base>/teumi`, moved from `<base>/modron` on first use.
+        Some(teumi_types::brand::xdg_dir(&base).join("app.toml"))
     }
 }
 
@@ -149,18 +158,27 @@ impl Store for FileStore {
     }
 }
 
-/// The web's store: the page's localStorage (`modron.theme`). Every access
+/// The web's store: the page's localStorage (`teumi.theme`). Every access
 /// may fail (private windows, blocked storage): a failure reads as no value.
 #[cfg(target_arch = "wasm32")]
 pub struct LocalStore;
 
 #[cfg(target_arch = "wasm32")]
-const LOCAL_KEY: &str = "modron.theme";
+const LOCAL_KEY: &str = "teumi.theme";
+/// The key before the rename: read when the new one is absent, so a saved
+/// theme survives the upgrade. Writes go to [`LOCAL_KEY`] only.
+#[cfg(target_arch = "wasm32")]
+const LEGACY_LOCAL_KEY: &str = "modron.theme";
 
 #[cfg(target_arch = "wasm32")]
 impl Store for LocalStore {
     fn read(&self) -> Option<String> {
-        web_sys::window()?.local_storage().ok()??.get_item(LOCAL_KEY).ok()?
+        let storage = web_sys::window()?.local_storage().ok()??;
+        storage
+            .get_item(LOCAL_KEY)
+            .ok()
+            .flatten()
+            .or_else(|| storage.get_item(LEGACY_LOCAL_KEY).ok().flatten())
     }
 
     fn write(&self, name: &str) -> Result<(), String> {
@@ -222,7 +240,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn the_file_store_keeps_other_lines_and_reads_back_the_choice() {
-        let dir = std::env::temp_dir().join(format!("modron-theme-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("teumi-theme-test-{}", std::process::id()));
         let path = dir.join("app.toml");
         let _ = std::fs::remove_dir_all(&dir);
         let store = FileStore { path: path.clone() };

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Run the same terminal-bench tasks with modron and omp on one pinned model
+# Run the same terminal-bench tasks with teumi and omp on one pinned model
 # and print a side-by-side table. See README.md ("Agent comparison").
 #
 #   scripts/tb/compare.sh <dataset tasks dir> <output dir> [task ...]
 #
 # Env: MODEL (glm-5.3), ATTEMPTS (2), CONCURRENT (2, per agent),
-#      AGENTS ("modron omp"), RELAY_PORT (8787), RELAY_API_KEY, RELAY_UPSTREAM,
-#      MODRON_TB_BINARY, BENCH_OMP_BUNDLE, BENCH_CA_BUNDLE.
+#      AGENTS ("teumi omp"), RELAY_PORT (8787), RELAY_API_KEY, RELAY_UPSTREAM,
+#      TEUMI_TB_BINARY, BENCH_OMP_BUNDLE, BENCH_CA_BUNDLE.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -17,7 +17,7 @@ shift 2
 model="${MODEL:-glm-5.3}"
 attempts="${ATTEMPTS:-2}"
 concurrent="${CONCURRENT:-2}"
-agents="${AGENTS:-modron omp}"
+agents="${AGENTS:-teumi omp}"
 port="${RELAY_PORT:-8787}"
 mkdir -p "$out"
 
@@ -27,7 +27,7 @@ else
   mapfile -t tasks < <(grep -v '^#' "$here/compare-tasks.txt" | grep -v '^$')
 fi
 
-export MODRON_TB_BINARY="${MODRON_TB_BINARY:-$repo/target/x86_64-unknown-linux-musl/release/modron}"
+export TEUMI_TB_BINARY="${TEUMI_TB_BINARY:-$repo/target/x86_64-unknown-linux-musl/release/teumi}"
 export BENCH_OMP_BUNDLE="${BENCH_OMP_BUNDLE:-$out/omp-bundle.tar}"
 export BENCH_RELAY_HOST_URL="http://127.0.0.1:$port"
 export PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}"
@@ -57,7 +57,7 @@ for task in "${tasks[@]}"; do task_args+=(--task-id "$task"); done
 pids=()
 for agent in $agents; do
   case "$agent" in
-    modron) class=ModronAgent ;;
+    teumi) class=TeumiAgent ;;
     omp) class=OmpAgent ;;
     *) echo "unknown agent: $agent" >&2; exit 2 ;;
   esac

@@ -11,13 +11,13 @@
 
 use std::rc::Rc;
 
-use modron_mobile_core::view::{
+use nsh_core::prelude::*;
+use teumi_mobile_core::view::{
     connection_label, queue_chip, welcome_model_line, welcome_title, ConnectionState,
     CHAT_TITLE_LABEL, HELP_TITLE, RECONNECTING_LABEL, REMOVE_LABEL, RETRY_NOW_LABEL, SEND_LABEL,
     SESSIONS_LABEL, SESSION_DETAIL_LABEL, SETTINGS_LABEL, WELCOME_TAGLINE,
 };
-use modron_view::{QUEUE_LABEL, STOP_LABEL};
-use nsh_core::prelude::*;
+use teumi_view::{QUEUE_LABEL, STOP_LABEL};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::chat::{self, Model, Style, UiAction};
@@ -308,6 +308,7 @@ pub fn cell(model: Signal<Model>, at: nsh_core::element::Position) -> impl IntoE
         .child(when(move || is_style(model, at, Style::Meta), move || meta(model, at)))
         .child(when(move || is_style(model, at, Style::Tool), move || tool(model, at)))
         .child(when(move || is_style(model, at, Style::Dim), move || dim(model, at)))
+        .child(when(move || is_style(model, at, Style::Warning), move || warning(model, at)))
         .child(when(move || is_style(model, at, Style::Welcome), move || welcome(model, at)))
 }
 
@@ -474,6 +475,18 @@ pub fn summary_row(line: impl IntoReactive<SharedString>, press: impl Fn() + 'st
 }
 
 /// A tool detail or shell output row: mono, indented under its header.
+/// A route warning (web): the shared words in the warning colour, bold,
+/// on their own row.
+fn warning(model: Signal<Model>, at: nsh_core::element::Position) -> impl IntoElement {
+    view().py(px(4.0)).child(
+        text(move || line_text(model, at))
+            .text_size(px(14.0))
+            .line_height(px(20.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(ui::tok("warning")),
+    )
+}
+
 fn dim(model: Signal<Model>, at: nsh_core::element::Position) -> impl IntoElement {
     view().pl(px(16.0)).pb(px(2.0)).child(
         text(move || line_text(model, at))
@@ -589,7 +602,7 @@ fn status_strip(model: Signal<Model>) -> impl IntoElement {
             let run = format!("{} {}", m.running, m.spinner).trim().to_string();
             // The key hint for interrupting is the terminal's: here the
             // stop control says it (AGENTS.md divergence table, Input).
-            let hint = if m.hint == modron_mobile_core::view::RUNNING_HINT { "" } else { &m.hint };
+            let hint = if m.hint == teumi_mobile_core::view::RUNNING_HINT { "" } else { &m.hint };
             join_facts(&[&run, &m.provider, &m.status_line, &m.goal, hint])
         })
     })
@@ -741,15 +754,15 @@ fn suggestions(
     })
 }
 
-/// The approval sheet: the tool and its summary, then the three decisions in
-/// a row (allow once, allow all, deny). The type-ahead guard applies, as to
+/// The approval sheet: the tool and its summary, then the four decisions in
+/// a row (allow once, allow all, allow the tool for the session, deny). The type-ahead guard applies, as to
 /// the keys: a press in the first 300 ms of a prompt decides nothing.
 fn approval_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
     let option = move |i: usize| {
         let actions = actions.clone();
         let variant = match i {
             0 => Variant::Default,
-            1 => Variant::Secondary,
+            1 | 2 => Variant::Secondary,
             _ => Variant::Destructive,
         };
         ui::button_text(
@@ -781,10 +794,20 @@ fn approval_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
                 model.with(|m| {
                     m.approval.as_ref().map(|a| a.args_summary.clone()).unwrap_or_default()
                 })
+            }))
+            .child(ui::card_description(move || {
+                model.with(|m| m.approval.as_ref().map(|a| a.hint.clone()).unwrap_or_default())
             })),
     )
     .child(ui::card_footer(
-        view().flex_row().gap(px(8.0)).w_full().child(option(0)).child(option(1)).child(option(2)),
+        view()
+            .flex_row()
+            .gap(px(8.0))
+            .w_full()
+            .child(option(0))
+            .child(option(1))
+            .child(option(2))
+            .child(option(3)),
     ))
 }
 

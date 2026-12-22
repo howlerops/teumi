@@ -12,7 +12,7 @@ No multi-tenant concerns; every stored secret belongs to the owner.
 | Who | Credential | Can |
 |---|---|---|
 | Owner (browser, phone) | Session cookie from an owner sign-in | List sessions, open any, drive, approve, mint and revoke invite links, link GitHub accounts |
-| Host (`modron serve`, local or cloud) | `HOST_TOKEN` bearer on the agent tunnel | Register sessions, relay frames |
+| Host (`teumi serve`, local or cloud) | `HOST_TOKEN` bearer on the agent tunnel | Register sessions, relay frames |
 | Guest | Invite link (signed, scoped, expiring) | View, or view and approve, exactly one session |
 
 Today's share key (possession = full access to one session) stays as the
@@ -91,7 +91,7 @@ Secrets: the bridge holds `VAULT_KEY`, `CONTAINER_URL` (https) and
 `WAKE_TOKEN` as Worker secrets, next to `HOST_TOKEN`. Without them the run
 routes answer 503 "cloud runs are not configured". The container Worker holds
 only `WAKE_TOKEN`. The repository secrets `BRIDGE_URL`, `CLOUD_GITHUB_REPO`,
-`CLOUD_GITHUB_TOKEN` and `MODRON_HOST_TOKEN` are no longer used.
+`CLOUD_GITHUB_TOKEN` and `TEUMI_HOST_TOKEN` are no longer used.
 
 
 ## Provider keys (vault, C6d)
@@ -99,8 +99,8 @@ only `WAKE_TOKEN`. The repository secrets `BRIDGE_URL`, `CLOUD_GITHUB_REPO`,
 Owner-only routes in the bridge store provider API keys encrypted under a
 `VAULT_KEY` Worker secret (AES-256-GCM, HKDF-derived key, fresh nonce per
 write, provider id as AAD). `GET /api/host/credentials` with the `HOST_TOKEN`
-bearer returns the decrypted set to a host. `modron serve --remote-control
---portal-credentials` (env `MODRON_PORTAL_CREDENTIALS=1`, set by the cloud
+bearer returns the decrypted set to a host. `teumi serve --remote-control
+--portal-credentials` (env `TEUMI_PORTAL_CREDENTIALS=1`, set by the cloud
 container) fetches it at start and after each tunnel reconnect, keeps it in
 process memory only, and applies it to future turns. A key set locally in the
 environment or the env file wins over a vault key. Nothing is written to the
@@ -132,7 +132,7 @@ plan is deployed from CI or by an agent.
 ## Cloud runs (C6): status
 
 Status 2026-11-16: the bridge routes, the container worker and the serve side
-(`modron serve --run-id`) are built and tested locally (`cloud/bridge/test/cloud.mjs`;
+(`teumi serve --run-id`) are built and tested locally (`cloud/bridge/test/cloud.mjs`;
 the e2e scenario P6 runs a real serve against the bridge). The deploy workflow
 (`.github/workflows/cloud-deploy.yml`) is manual and builds the image as a gate.
 No cloud run has been deployed to a live Cloudflare Container yet.

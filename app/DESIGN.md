@@ -138,7 +138,7 @@ status line, strips and composer row). Words, roles, placeholders, keys and
 order are the shared ones. Layout, phone first:
 
 - Bar, 52 pt, border under it, inside the top safe area. Left: `sessions`
-  (compact ghost). Middle: `modron` over a status row (dot and connection
+  (compact ghost). Middle: `teumi` over a status row (dot and connection
   word). Right: `settings` and `help` (compact ghosts). The middle block is one
   44 pt press target: a tap opens a details row under the bar with the
   connection address and `session <id>`.
@@ -170,8 +170,9 @@ order are the shared ones. Layout, phone first:
   4. queued messages: a popover card, one 52 pt row each (a tap removes it);
   5. suggestions: a popover card, five rows, the selected one marked, a tap
      completes it;
-  6. the approval sheet: the tool, its summary, and `allow once` (default),
-     `allow all` (secondary), `deny` (destructive), full width in a row; the
+  6. the approval sheet: the tool, its summary, a `type to deny and steer`
+     hint, and `allow once` (default), `allow all` and `allow <tool> for
+     session` (secondary), `deny` (destructive), full width in a row; the
      plan sheet: its lines and `approve` (default) and `revise` (outline). Both
      use the shared guard (`chat::prompt_guard_open`, 300 ms);
   7. the composer: a bordered field, 16 pt, grows to six lines (24 pt each);

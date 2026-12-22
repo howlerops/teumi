@@ -4,12 +4,12 @@
 //! interrupt, disconnect/reconnect resume.
 
 use futures_util::{SinkExt, StreamExt};
-use modron_mobile_core::{ClientError, ConnectOptions, KeepaliveConfig, RemoteClient};
-use modron_protocol::{
+use teumi_mobile_core::{ClientError, ConnectOptions, KeepaliveConfig, RemoteClient};
+use teumi_protocol::{
     ConfigPatch, Decision, Frame, LiveState, Payload, PlanDecision, WireDelta, WireToolActivity,
     PROTOCOL_VERSION,
 };
-use modron_view::{ToolEvent, TranscriptEntry};
+use teumi_view::{ToolEvent, TranscriptEntry};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{accept_async, WebSocketStream};
@@ -65,7 +65,7 @@ async fn greet_with_version(ws: &mut Ws, version: &str) {
             protocol,
             token,
         } => {
-            assert_eq!(client, "modron-mobile");
+            assert_eq!(client, "teumi-mobile");
             assert_eq!(protocol, PROTOCOL_VERSION);
             assert_eq!(token, None);
         }
@@ -105,7 +105,7 @@ fn text_delta(text: &str, seq: u64, session: Uuid) -> Frame {
 fn snapshot_frame(
     session: Uuid,
     last_seq: u64,
-    events: Vec<modron_types::SessionEvent>,
+    events: Vec<teumi_types::SessionEvent>,
     live: LiveState,
 ) -> Frame {
     Frame::event(
@@ -131,7 +131,7 @@ fn entry_texts(client: &RemoteClient) -> Vec<String> {
 
 async fn wait_for(
     client: &RemoteClient,
-    cond: impl Fn(&modron_mobile_core::ViewModelSnapshot) -> bool,
+    cond: impl Fn(&teumi_mobile_core::ViewModelSnapshot) -> bool,
 ) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -180,7 +180,7 @@ async fn handshake_attach_snapshot_folds_the_full_state() {
     let listener = bind_server().await;
     let url = url_of(&listener).await;
     let session = session_id();
-    let events = vec![modron_types::SessionEvent::Task {
+    let events = vec![teumi_types::SessionEvent::Task {
         text: "read a.rs".into(),
     }];
 
@@ -311,7 +311,7 @@ async fn live_streaming_commits_on_turn_done() {
                 Some(session),
                 1,
                 Payload::Event {
-                    event: modron_types::SessionEvent::Task {
+                    event: teumi_types::SessionEvent::Task {
                         text: "count the files".into(),
                     },
                 },
@@ -356,9 +356,9 @@ async fn live_streaming_commits_on_turn_done() {
                 Some(session),
                 6,
                 Payload::Event {
-                    event: modron_types::SessionEvent::Usage {
+                    event: teumi_types::SessionEvent::Usage {
                         model: "m".into(),
-                        usage: modron_types::Usage {
+                        usage: teumi_types::Usage {
                             input_tokens: 75,
                             output_tokens: 25,
                             cached_input_tokens: 50,
@@ -377,12 +377,12 @@ async fn live_streaming_commits_on_turn_done() {
                 Some(session),
                 7,
                 Payload::TurnDone {
-                    summary: modron_protocol::WireRunSummary {
+                    summary: teumi_protocol::WireRunSummary {
                         session_id: session,
                         answer: "There are 42 files.".into(),
                         turns: 1,
                         tool_calls: 1,
-                        usage: modron_types::Usage::default(),
+                        usage: teumi_types::Usage::default(),
                         models_used: vec!["m".into()],
                     },
                 },
@@ -402,7 +402,8 @@ async fn live_streaming_commits_on_turn_done() {
     loop {
         let snap = client.state();
         if snap.streaming_text == "There are 42 files."
-            && snap.tool_lines == vec!["✓ glob — 2.1 KB"]
+            && snap.tool_lines.len() == 1
+            && snap.tool_lines[0].starts_with("✓ glob — 2.1 KB")
         {
             break;
         }
@@ -429,16 +430,21 @@ async fn live_streaming_commits_on_turn_done() {
         client.take_new_entries();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    let texts: Vec<String> = entry_texts(&client);
+    let mut texts: Vec<String> = entry_texts(&client);
+    // The turn footer closes the turn; its time is the live wall clock.
+    let footer = texts.pop().expect("a footer row");
+    assert!(
+        footer.ends_with("100 tok \u{b7} cache 67% this turn"),
+        "one footer per user turn: {footer}"
+    );
     assert_eq!(
         texts,
         vec![
             "❯ count the files",
-            "100 tok · cache 67%",
             "⏺ 1 tool · glob",
             "There are 42 files.",
         ],
-        "task echo, usage note, grouped tool strip at turn end, committed answer"
+        "task echo, grouped tool strip at turn end, committed answer"
     );
     let done = client.state();
     assert_eq!(done.streaming_text, "", "buffer cleared at commit");
@@ -474,12 +480,13 @@ async fn approval_pending_then_resolved() {
                 1,
                 Payload::ApprovalRequested {
                     request_id: "req-9".into(),
-                    call: modron_types::ToolCall {
+                    call: teumi_types::ToolCall {
                         id: "c1".into(),
                         name: "edit".into(),
                         arguments: serde_json::json!({"path": "a.rs", "change": "fix"}),
                     },
                     agent: None,
+                    deadline_ms: None,
                 },
             ),
         )
@@ -527,7 +534,10 @@ async fn approval_pending_then_resolved() {
     assert_eq!(approval.tool, "edit");
     assert!(approval.args_summary.contains("a.rs"));
     let labels: Vec<String> = approval.options.iter().map(|o| o.label.clone()).collect();
-    assert_eq!(labels, vec!["allow once", "allow all", "deny"]);
+    assert_eq!(
+        labels,
+        vec!["allow once", "allow all", "allow edit for session", "deny"]
+    );
 
     let taken = client.take_pending_approval().expect("take drains");
     assert_eq!(taken.request_id, "req-9");
@@ -575,12 +585,13 @@ async fn approval_wait_without_a_delta_still_steers() {
                 1,
                 Payload::ApprovalRequested {
                     request_id: "req-7".into(),
-                    call: modron_types::ToolCall {
+                    call: teumi_types::ToolCall {
                         id: "c7".into(),
                         name: "bash".into(),
                         arguments: serde_json::json!({"command": "ls"}),
                     },
                     agent: None,
+                    deadline_ms: None,
                 },
             ),
         )
@@ -614,6 +625,82 @@ async fn approval_wait_without_a_delta_still_steers() {
     tokio::time::timeout(std::time::Duration::from_secs(5), server)
         .await
         .expect("the server saw the frame")
+        .expect("server task");
+}
+
+/// "Type to deny and steer": the pending approval is denied, then the text
+/// goes to the model as a steer, in that order.
+#[tokio::test]
+async fn deny_and_steer_denies_the_pending_approval_then_steers() {
+    let listener = bind_server().await;
+    let url = url_of(&listener).await;
+    let session = session_id();
+
+    let server = tokio::spawn(async move {
+        let mut ws = accept_ws(&listener).await;
+        greet(&mut ws).await;
+        let _attach = read_frame(&mut ws).await;
+        send_frame(
+            &mut ws,
+            &snapshot_frame(session, 0, vec![], LiveState::default()),
+        )
+        .await;
+        send_frame(
+            &mut ws,
+            &Frame::event(
+                Some(session),
+                1,
+                Payload::ApprovalRequested {
+                    request_id: "req-5".into(),
+                    call: teumi_types::ToolCall {
+                        id: "c5".into(),
+                        name: "bash".into(),
+                        arguments: serde_json::json!({"command": "rm -rf build"}),
+                    },
+                    agent: None,
+                    deadline_ms: None,
+                },
+            ),
+        )
+        .await;
+        match read_frame(&mut ws).await.payload {
+            Payload::Approve {
+                request_id,
+                decision,
+            } => {
+                assert_eq!(request_id, "req-5");
+                assert_eq!(decision, Decision::Deny);
+            }
+            other => panic!("expected the deny first, got {other:?}"),
+        }
+        match read_frame(&mut ws).await.payload {
+            Payload::Steer { session_id, text } => {
+                assert_eq!(session_id, session);
+                assert_eq!(text, "keep build/, clean dist/ instead");
+            }
+            other => panic!("expected the steer second, got {other:?}"),
+        }
+    });
+
+    let client = connect_client(&url).await;
+    client.attach(session, 0).expect("attach");
+    wait_attached(&client, session).await;
+    loop {
+        if client.state().pending_approval.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    client
+        .deny_and_steer("keep build/, clean dist/ instead")
+        .expect("deny and steer");
+    assert!(
+        client.state().pending_approval.is_none(),
+        "the denial clears the strip at once"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("the server saw both frames")
         .expect("server task");
 }
 
@@ -691,12 +778,12 @@ async fn disconnect_then_reconnect_resumes_from_last_seq() {
     let url = url_of(&listener).await;
     let session = session_id();
     let persisted = vec![
-        modron_types::SessionEvent::Task {
+        teumi_types::SessionEvent::Task {
             text: "deploy the thing".into(),
         },
-        modron_types::SessionEvent::Usage {
+        teumi_types::SessionEvent::Usage {
             model: "m".into(),
-            usage: modron_types::Usage {
+            usage: teumi_types::Usage {
                 input_tokens: 1000,
                 output_tokens: 100,
                 cached_input_tokens: 500,
@@ -716,7 +803,7 @@ async fn disconnect_then_reconnect_resumes_from_last_seq() {
                 2,
                 persisted.clone(),
                 LiveState {
-                    cumulative_usage: modron_types::Usage {
+                    cumulative_usage: teumi_types::Usage {
                         input_tokens: 1000,
                         output_tokens: 100,
                         cached_input_tokens: 500,
@@ -741,9 +828,12 @@ async fn disconnect_then_reconnect_resumes_from_last_seq() {
             other => panic!("expected attach, got {other:?}"),
         }
         let mut full_log = persisted;
-        full_log.push(modron_types::SessionEvent::Usage {
+        full_log.push(teumi_types::SessionEvent::Task {
+            text: "again".into(),
+        });
+        full_log.push(teumi_types::SessionEvent::Usage {
             model: "m".into(),
-            usage: modron_types::Usage {
+            usage: teumi_types::Usage {
                 input_tokens: 10,
                 output_tokens: 5,
                 cached_input_tokens: 0,
@@ -756,7 +846,7 @@ async fn disconnect_then_reconnect_resumes_from_last_seq() {
                 5,
                 full_log,
                 LiveState {
-                    cumulative_usage: modron_types::Usage {
+                    cumulative_usage: teumi_types::Usage {
                         input_tokens: 1010,
                         output_tokens: 105,
                         cached_input_tokens: 500,
@@ -773,7 +863,11 @@ async fn disconnect_then_reconnect_resumes_from_last_seq() {
     client.attach(session, 0).expect("first attach");
     wait_attached(&client, session).await;
     assert_eq!(client.state().cumulative_tokens, 1100);
-    assert_eq!(client.take_new_entries().len(), 2, "task + usage rows");
+    assert_eq!(
+        client.take_new_entries().len(),
+        2,
+        "task + turn footer rows"
+    );
 
     client.disconnect();
     client.wait_closed().await;
@@ -787,10 +881,10 @@ async fn disconnect_then_reconnect_resumes_from_last_seq() {
     assert_eq!(client.state().connection_label, "connected");
     assert_eq!(client.state().cumulative_tokens, 1115, "no double count");
     let texts = entry_texts(&client);
-    assert_eq!(texts.len(), 3, "snapshot replay rebuilt the transcript");
-    assert_eq!(client.take_new_entries().len(), 3, "full replay batch");
+    assert_eq!(texts.len(), 4, "snapshot replay rebuilt the transcript");
+    assert_eq!(client.take_new_entries().len(), 4, "full replay batch");
     assert!(
-        texts[2].starts_with("15 tok"),
+        texts[3].starts_with("15 tok"),
         "missed usage note: {texts:?}"
     );
 
@@ -866,7 +960,7 @@ async fn config_changed_updates_labels_and_list_sessions_folds() {
             &Frame::request(
                 list.id.expect("correlated reply carries the id"),
                 Payload::Sessions {
-                    sessions: vec![modron_protocol::SessionMetaWire {
+                    sessions: vec![teumi_protocol::SessionMetaWire {
                         forked_from: None,
                         task_branch: None,
                         task_state: None,
@@ -903,7 +997,7 @@ async fn config_changed_updates_labels_and_list_sessions_folds() {
                     patch: ConfigPatch {
                         model: Some("claude-opus-5".into()),
                         provider: Some("anthropic".into()),
-                        approval_mode: Some(modron_protocol::ApprovalModeWire::ApproveAll),
+                        approval_mode: Some(teumi_protocol::ApprovalModeWire::ApproveAll),
                         ..ConfigPatch::default()
                     },
                 },
@@ -988,15 +1082,21 @@ async fn snapshot_seeds_live_tools_and_subagents() {
                         bytes: Some(64),
                         is_error: false,
                         done: true,
+                        call_id: None,
+                        ..Default::default()
                     }],
-                    subagents: vec![modron_protocol::WireSwarmRow {
+                    subagents: vec![teumi_protocol::WireSwarmRow {
                         id: "a1".into(),
                         label: "explore".into(),
                         turns: 2,
                         tokens: 500,
                         last_tool: Some("grep".into()),
                         done: None,
-                        state: modron_types::AgentState::Running,
+                        state: teumi_types::AgentState::Running,
+                        agent: None,
+                        parent_id: None,
+                        session_id: None,
+                        task: None,
                     }],
                     ..LiveState::default()
                 },
@@ -1013,7 +1113,7 @@ async fn snapshot_seeds_live_tools_and_subagents() {
     assert_eq!(snap.tool_lines, vec!["✓ read — 64 B"]);
     assert_eq!(
         snap.subagent_rows,
-        vec!["⏵ [explore] running · 2 turns · 500 tok · last: grep"]
+        vec!["⏵ explore · 2 turns · 500 tok · now grep"]
     );
     assert_eq!(snap.turn_summary_line.as_deref(), Some("⏺ 1 tool · read"));
 
@@ -1109,12 +1209,13 @@ async fn auth_remove_sends_the_provider_and_folds_the_refreshed_rows() {
                 seq: 0,
                 role: None,
                 payload: Payload::AuthProviders {
-                    rows: vec![modron_protocol::AuthProviderWire {
+                    rows: vec![teumi_protocol::AuthProviderWire {
                         id: "anthropic".into(),
                         label: "Anthropic (Claude)".into(),
                         status: "not configured".into(),
                         oauth_capable: true,
                     }],
+                    setup: None,
                 },
             },
         )
@@ -1374,8 +1475,8 @@ fn lj_options(connect_ms: u64, ping_ms: u64, idle_ms: u64) -> ConnectOptions {
     }
 }
 
-fn lj_call(id: &str, name: &str, path: &str) -> modron_types::ToolCall {
-    modron_types::ToolCall {
+fn lj_call(id: &str, name: &str, path: &str) -> teumi_types::ToolCall {
+    teumi_types::ToolCall {
         id: id.into(),
         name: name.into(),
         arguments: serde_json::json!({ "path": path }),
@@ -1506,7 +1607,7 @@ async fn snapshot_resets_turn_and_tool_counters_from_the_log() {
     let session = session_id();
 
     let trace = |verifier: Option<&str>, failure_label: Option<&str>| {
-        modron_types::SessionEvent::TurnTrace {
+        teumi_types::SessionEvent::TurnTrace {
             turn: 1,
             harness_version: "test".into(),
             provider: "p".into(),
@@ -1517,11 +1618,12 @@ async fn snapshot_resets_turn_and_tool_counters_from_the_log() {
             usage: None,
             verifier: verifier.map(Into::into),
             failure_label: failure_label.map(Into::into),
+            tool_timings: Vec::new(),
         }
     };
-    let tool_result = |id: &str| modron_types::SessionEvent::ToolResult {
+    let tool_result = |id: &str| teumi_types::SessionEvent::ToolResult {
         call_id: id.into(),
-        outcome: modron_types::ToolOutcome::ok("done"),
+        outcome: teumi_types::ToolOutcome::ok("done"),
     };
 
     let server = tokio::spawn(async move {
@@ -1540,12 +1642,12 @@ async fn snapshot_resets_turn_and_tool_counters_from_the_log() {
                 Some(session),
                 1,
                 Payload::TurnDone {
-                    summary: modron_protocol::WireRunSummary {
+                    summary: teumi_protocol::WireRunSummary {
                         session_id: session,
                         answer: String::new(),
                         turns: 5,
                         tool_calls: 7,
-                        usage: modron_types::Usage::default(),
+                        usage: teumi_types::Usage::default(),
                         models_used: vec![],
                     },
                 },
@@ -1584,7 +1686,7 @@ async fn snapshot_resets_turn_and_tool_counters_from_the_log() {
 }
 
 const LJ_UNDECODABLE_NOTE: &str =
-    "received a frame this client version cannot read - some updates may be missing; upgrade modron";
+    "received a frame this client version cannot read - some updates may be missing; upgrade teumi";
 
 #[tokio::test]
 async fn undecodable_frames_surface_one_note_per_connection() {
@@ -1692,6 +1794,7 @@ async fn approvals_queue_fifo_and_resolve_by_id() {
                         request_id: id.into(),
                         call: lj_call(id, "edit", "a.rs"),
                         agent: None,
+                        deadline_ms: None,
                     },
                 ),
             )
@@ -1787,6 +1890,7 @@ async fn snapshot_replaces_the_approval_queue_and_disconnect_clears_it() {
                         request_id: id.into(),
                         call: lj_call(id, "bash", "x"),
                         agent: None,
+                        deadline_ms: None,
                     },
                 ),
             )
@@ -1795,10 +1899,11 @@ async fn snapshot_replaces_the_approval_queue_and_disconnect_clears_it() {
         // A fresh snapshot carries exactly one pending approval: it replaces
         // the queue.
         let live = LiveState {
-            pending_approval: Some(modron_protocol::PendingApproval {
+            pending_approval: Some(teumi_protocol::PendingApproval {
                 request_id: "from-snapshot".into(),
                 call: lj_call("s", "edit", "b.rs"),
                 agent: None,
+                deadline_ms: None,
             }),
             ..LiveState::default()
         };
@@ -1937,7 +2042,7 @@ async fn queue_plan_and_compact_frames_carry_the_attached_session() {
         }
         match read_frame(&mut ws).await.payload {
             Payload::SetConfig { patch } => {
-                assert_eq!(patch.phase, Some(modron_types::Phase::Plan));
+                assert_eq!(patch.phase, Some(teumi_types::Phase::Plan));
                 assert_eq!(patch.model, None, "set_phase sends only the phase");
             }
             other => panic!("expected set_config, got {other:?}"),
@@ -1954,7 +2059,7 @@ async fn queue_plan_and_compact_frames_carry_the_attached_session() {
         .decide_plan(PlanDecision::Revise, Some("tighter".into()))
         .expect("decide plan");
     client.compact().expect("compact");
-    client.set_phase(modron_types::Phase::Plan).expect("phase");
+    client.set_phase(teumi_types::Phase::Plan).expect("phase");
     server.await.expect("server script ran to the end");
 }
 
@@ -2009,7 +2114,7 @@ async fn non_loopback_plain_ws_needs_the_insecure_opt_in() {
 
 #[tokio::test]
 async fn tool_detail_shows_the_live_turn_then_the_last_committed_group() {
-    use modron_protocol::WireRunSummary;
+    use teumi_protocol::WireRunSummary;
     let listener = bind_server().await;
     let url = url_of(&listener).await;
     let session = session_id();
@@ -2070,7 +2175,7 @@ async fn tool_detail_shows_the_live_turn_then_the_last_committed_group() {
                         answer: "done".into(),
                         turns: 1,
                         tool_calls: 2,
-                        usage: modron_types::Usage::default(),
+                        usage: teumi_types::Usage::default(),
                         models_used: vec!["m".into()],
                     },
                 },
@@ -2094,30 +2199,32 @@ async fn tool_detail_shows_the_live_turn_then_the_last_committed_group() {
         bytes: Some(2150),
         is_error: false,
         done: true,
+        call_id: None,
+        ..Default::default()
     };
     let read = ToolEvent {
         name: "read".into(),
         bytes: Some(10),
         is_error: true,
         done: true,
+        call_id: None,
+        ..Default::default()
     };
     // Live turn: every event row, in order, with the TUI panel's formatter.
     wait_for(&client, |snap| snap.tool_lines.len() == 2).await;
     let snap = client.state();
     assert_eq!(snap.tool_detail.len(), 2);
     client.list_sessions().expect("signal A");
-    assert_eq!(
-        snap.tool_detail,
-        vec![glob.summary(), read.summary()],
-        "rows are the modron-view ToolEvent::summary strings, in order"
-    );
-    // The shared formatter's own rows: the byte size and the mark come from
-    // modron-view, not from copies written here.
-    assert_eq!(snap.tool_detail[0], glob.summary());
-    assert_eq!(snap.tool_detail[1], read.summary());
+    // Rows open with the teumi-view summary strings, in order; a live
+    // call's measured time may follow (` \u{b7} 3ms`).
+    let timed = |row: &str, event: &ToolEvent| {
+        row == event.summary() || row.starts_with(&format!("{} \u{b7} ", event.summary()))
+    };
+    assert!(timed(&snap.tool_detail[0], &glob), "{:?}", snap.tool_detail);
+    assert!(timed(&snap.tool_detail[1], &read), "{:?}", snap.tool_detail);
     assert_eq!(
         snap.tool_detail_title,
-        modron_view::tool_summary_line(&[glob.clone(), read.clone()]),
+        teumi_view::tool_summary_line(&[glob.clone(), read.clone()]),
         "title is the turn's collapsed summary line"
     );
 
@@ -2127,9 +2234,10 @@ async fn tool_detail_shows_the_live_turn_then_the_last_committed_group() {
         snap.tool_lines.is_empty() && snap.tool_detail.len() == 2
     })
     .await;
-    assert_eq!(
-        client.state().tool_detail,
-        vec![glob.summary(), read.summary()]
+    let detail = client.state().tool_detail;
+    assert!(
+        timed(&detail[0], &glob) && timed(&detail[1], &read),
+        "{detail:?}"
     );
 
     // A new live turn with no finished group yet shows its own rows.
@@ -2139,6 +2247,8 @@ async fn tool_detail_shows_the_live_turn_then_the_last_committed_group() {
         bytes: None,
         is_error: false,
         done: false,
+        call_id: None,
+        ..Default::default()
     };
     wait_for(&client, |snap| {
         snap.tool_lines == vec![running_bash.summary()]
@@ -2148,11 +2258,13 @@ async fn tool_detail_shows_the_live_turn_then_the_last_committed_group() {
     assert_eq!(snap.tool_detail, vec![running_bash.summary()]);
     assert_eq!(
         snap.tool_detail_title,
-        modron_view::tool_summary_line(&[ToolEvent {
+        teumi_view::tool_summary_line(&[ToolEvent {
             name: "bash".into(),
             bytes: None,
             is_error: false,
             done: false,
+            call_id: None,
+            ..Default::default()
         }])
     );
 
@@ -2177,7 +2289,7 @@ fn tool_detail_is_empty_without_tool_activity() {
 
 #[tokio::test]
 async fn attachments_ride_submit_and_are_refused_while_a_run_is_active() {
-    use modron_mobile_core::{attachment_from_bytes, Attachment};
+    use teumi_mobile_core::{attachment_from_bytes, Attachment};
     let listener = bind_server().await;
     let url = url_of(&listener).await;
     let session = session_id();
@@ -2261,7 +2373,7 @@ async fn attachments_ride_submit_and_are_refused_while_a_run_is_active() {
 
 #[test]
 fn split_url_token_takes_the_token_out_of_ws_targets_only() {
-    use modron_mobile_core::split_url_token;
+    use teumi_mobile_core::split_url_token;
     assert_eq!(
         split_url_token("ws://10.0.0.5:7699/?token=abc&room=1"),
         (
@@ -2432,9 +2544,9 @@ fn unix_targets_need_a_path_and_insecure_lan_still_needs_the_flag() {
 
 #[cfg(unix)]
 #[test]
-fn default_socket_path_is_under_dot_modron() {
-    let path = modron_mobile_core::default_socket_path();
-    assert!(path.ends_with(".modron/serve.sock"), "{}", path.display());
+fn default_socket_path_is_under_dot_teumi() {
+    let path = teumi_mobile_core::default_socket_path();
+    assert!(path.ends_with(".teumi/serve.sock"), "{}", path.display());
 }
 
 // ---------------------------------------------------------------------------
@@ -2475,7 +2587,7 @@ async fn shell_needs_an_attached_session_and_surfaces_the_server_refusal() {
                 0,
                 Payload::Error {
                     message: "shell passthrough is not available yet".into(),
-                    kind: Some(modron_protocol::ErrorKind::Other),
+                    kind: Some(teumi_protocol::ErrorKind::Other),
                 },
             ),
         )
@@ -2501,8 +2613,8 @@ async fn shell_needs_an_attached_session_and_surfaces_the_server_refusal() {
 
 #[tokio::test]
 async fn startup_flags_send_their_config_patches() {
-    use modron_protocol::ApprovalModeWire;
-    use modron_types::SandboxPolicy;
+    use teumi_protocol::ApprovalModeWire;
+    use teumi_types::SandboxPolicy;
     let listener = bind_server().await;
     let url = url_of(&listener).await;
     let server = tokio::spawn(async move {
@@ -2587,4 +2699,75 @@ async fn shell_private_and_persist_default_model_send_their_frames() {
         .expect("persist frame");
     server.await.expect("server task");
     client.disconnect();
+}
+
+/// Drives one approval through a server that answers the decision with an
+/// `Error` echoing the Approve frame's id, of the given kind.
+async fn approval_refused_with(kind: teumi_protocol::ErrorKind) -> (bool, Option<String>) {
+    let listener = bind_server().await;
+    let url = url_of(&listener).await;
+    let session = session_id();
+
+    let server = tokio::spawn(async move {
+        let mut ws = accept_ws(&listener).await;
+        greet(&mut ws).await;
+        let _attach = read_frame(&mut ws).await;
+        send_frame(
+            &mut ws,
+            &snapshot_frame(session, 0, vec![], LiveState::default()),
+        )
+        .await;
+        send_frame(
+            &mut ws,
+            &Frame::event(
+                Some(session),
+                1,
+                Payload::ApprovalRequested {
+                    request_id: "req-1".into(),
+                    call: lj_call("req-1", "bash", "ls"),
+                    agent: None,
+                    deadline_ms: None,
+                },
+            ),
+        )
+        .await;
+        let approve = read_frame(&mut ws).await;
+        let mut refusal = Frame::event(
+            None,
+            0,
+            Payload::Error {
+                message: "refused".into(),
+                kind: Some(kind),
+            },
+        );
+        refusal.id = approve.id;
+        send_frame(&mut ws, &refusal).await;
+        let _ = ws.next().await;
+    });
+
+    let client = connect_client(&url).await;
+    client.attach(session, 0).expect("attach");
+    wait_for(&client, |snap| snap.pending_approval.is_some()).await;
+    client
+        .approve("req-1", Decision::AllowOnce)
+        .expect("approve");
+    // The strip goes at once, before any server word.
+    assert!(client.state().pending_approval.is_none());
+    wait_for(&client, |snap| snap.last_error.is_some()).await;
+    let state = client.state();
+    server.abort();
+    (state.pending_approval.is_some(), state.last_error)
+}
+
+#[tokio::test]
+async fn a_refused_approval_answer_puts_the_strip_back() {
+    let (shown, error) = approval_refused_with(teumi_protocol::ErrorKind::Forbidden).await;
+    assert!(shown, "the request is still open on the server");
+    assert_eq!(error.as_deref(), Some("refused"));
+}
+
+#[tokio::test]
+async fn an_approval_someone_else_answered_first_stays_gone() {
+    let (shown, _) = approval_refused_with(teumi_protocol::ErrorKind::NotFound).await;
+    assert!(!shown, "already resolved elsewhere: nothing to restore");
 }

@@ -1,24 +1,24 @@
-# Modron app
+# Teumi app
 
 The unified client: one NSH chat screen (`src/chat.rs`) over the shared
 client core (`mobile/rust-core`), with two hosts.
 
-- Terminal host: `src/bin/modron-app-tui.rs`, `src/session.rs`, `src/demo.rs`.
+- Terminal host: `src/bin/teumi-app-tui.rs`, `src/session.rs`, `src/demo.rs`.
 - Web host: `src/web.rs` (wasm32 only), the same link, driven by the page timer.
 
 ## Terminal
 
-    cargo run --bin modron-app-tui                     # the local server (see below)
-    cargo run --bin modron-app-tui -- --demo           # built-in demo script
-    cargo run --bin modron-app-tui -- --url ws://127.0.0.1:7000 [--token T]
+    cargo run --bin teumi-app-tui                     # the local server (see below)
+    cargo run --bin teumi-app-tui -- --demo           # built-in demo script
+    cargo run --bin teumi-app-tui -- --url ws://127.0.0.1:7000 [--token T]
 
 With no flags the app picks its server in this order:
 
-1. The default unix socket (`~/.modron/serve.sock`, the old terminal's
-   default) accepts a connection, when `MODRON_URL` is unset: connect to it.
-2. `MODRON_URL` (default `ws://127.0.0.1:7699`) answers a websocket
+1. The default unix socket (`~/.teumi/serve.sock`, the old terminal's
+   default) accepts a connection, when `TEUMI_URL` is unset: connect to it.
+2. `TEUMI_URL` (default `ws://127.0.0.1:7699`) answers a websocket
    handshake within 500 ms: connect to it.
-3. Nothing answers and the address is loopback: start `modron serve
+3. Nothing answers and the address is loopback: start `teumi serve
    --listen 127.0.0.1:<port>` as a child of the app, wait up to 5 s for the
    port, connect. The app stops that child on exit (SIGTERM, SIGKILL after
    2 s), also on Ctrl+C and on panic. A server that was already running is
@@ -35,7 +35,7 @@ Flags:
   non-loopback host is refused unless `--insecure-lan` is given (trusted LAN
   only); the reason is shown on the message screen.
 - `--token T`: device token for the server (any mode that connects). Without
-  it the token comes from a `?token=` in `--url`, else `MODRON_DEVICE_TOKEN`.
+  it the token comes from a `?token=` in `--url`, else `TEUMI_DEVICE_TOKEN`.
 - `--session UUID` (alias `--resume UUID`): attach to that session.
 - `--new`: attach to nothing; the first submit starts a new session.
 - Default (no session flag): the most recently updated session whose folder
@@ -44,7 +44,7 @@ Flags:
   a message screen that exits non-zero.
 - `--provider P`, `--model M`: passed to a server the app starts.
 - `--working-dir DIR`, `--sessions-dir DIR`: passed to a server the app
-  starts (`modron serve` takes both); refused when attaching to a server that
+  starts (`teumi serve` takes both); refused when attaching to a server that
   is already running.
 - `--keep-server`: leave a server the app started running after exit.
 - Config flags, sent to the attached session after attach (future turns
@@ -55,16 +55,16 @@ Flags:
 
 Environment:
 
-- `MODRON_URL`: the server address to probe, connect to, or start.
-- `MODRON_BIN`: the `modron` binary to start. When set it must be a file
-  (no fallback). Otherwise `modron` next to the app's executable, then `modron`
+- `TEUMI_URL`: the server address to probe, connect to, or start.
+- `TEUMI_BIN`: the `teumi` binary to start. When set it must be a file
+  (no fallback). Otherwise `teumi` next to the app's executable, then `teumi`
   on `PATH`.
 - `XDG_STATE_HOME`, `HOME`: the log of a server the app starts goes to
-  `$XDG_STATE_HOME/modron/app-serve.log`, or `~/.local/state/modron/app-serve.log`.
+  `$XDG_STATE_HOME/teumi/app-serve.log`, or `~/.local/state/teumi/app-serve.log`.
   Server output never reaches the terminal UI.
 
 Connection line: `connected` / `connecting` / `disconnected` (the core's
-words), then the address, then `started by modron-app` when the app started
+words), then the address, then `started by teumi-app` when the app started
 the server. If the connection drops, the app shows `disconnected`, retries
 every 2 s (doubling, capped at 30 s) and re-attaches to the same session.
 Esc or Ctrl+C leaves while it retries.
@@ -166,17 +166,24 @@ asks for the kitty keyboard flags and falls back silently). A pasted block
 arrives as one input and never submits. Alt+Enter queues. Esc takes the first
 of: deny a pending approval, keep a pending plan, close suggestions, interrupt
 a running turn, clear a non-empty draft, return a scrolled transcript to the
-live tail ("esc live"). y/a/n decide approvals and y/r a plan; the approval
-type-ahead guard (below) ignores them for 300 ms after the prompt first shows.
+live tail ("esc live"). y/a/s/n decide approvals (`y` allow once, `a` allow all
+for the run, `s` allow that tool for the session, `n` or Esc deny) and y/r a
+plan. With an approval pending, text typed in the composer is a steer: Enter
+denies the call and sends the text to the model (a slash command or `!` line
+keeps its own meaning, and y/a/s/n are plain letters once the composer has
+text). The approval type-ahead guard (below) ignores the decision keys for
+300 ms after the prompt first shows. The strip names the time left
+("auto-denies in 42s") in the last minute of an approval's wait (10 minutes by
+default, `TEUMI_APPROVAL_TIMEOUT_SECS`).
 Up/Down
 recall sent inputs (last 200) on an empty or recalled one-line composer.
 PageUp/PageDown page the transcript; Home/End jump when the composer is
 empty; a scrolled view stays put and shows "new output below". Shift+Tab
 flips the approval mode. Ctrl+C interrupts a running turn; a second press
 within two seconds, or Ctrl+C when idle, quits. On exit the app prints the
-session id and the `modron-app-tui --session` command to resume it. The
+session id and the `teumi-app-tui --session` command to resume it. The
 approval type-ahead guard (`chat::route_key`, `APPROVAL_KEY_GUARD`, the old
-terminal's lib.rs:962-973) ignores a decision key (y, a, n, Esc on an
+terminal's lib.rs:962-973) ignores a decision key (y, a, s, n, Esc on an
 approval; y, r on a plan) that arrives within 300 ms of a prompt first showing,
 measured on the app clock. The key is consumed, not sent to the composer, and
 the prompt stays. A new request id starts a new window; the web's option
@@ -202,7 +209,21 @@ the server-side browser sign-in and shows its progress (stage, the URL, the
 device code). Enter on a key-only provider opens a masked input; Enter saves
 the key through `auth_set_key` and closes the entry, Esc closes it unsent.
 The keys are never logged (`SecretKey` prints redacted) or kept. On the first
-snapshot after connect, the screen opens once when no provider is signed in.
+snapshot after connect, the screen opens once when no provider is signed in,
+or when the server says it has none (`auth_providers.setup`, see
+docs/PROTOCOL_V2.md section 7d).
+
+First-run setup (both targets, `Nav`): two steps over the same screens. Step 1
+is the credentials screen headed `set up teumi - step 1 of 2: choose a
+provider`, then the server's one-line reason (`anthropic: no API key - add one
+below`), then the keys (Esc skips setup). When a key is saved or a sign-in
+finishes, the server clears its no-provider mark and the app moves to step 2:
+the model picker headed `step 2 of 2: pick the default model for <provider>`,
+listing that provider's models only. Enter pins the model for the session
+(`select_model`) and saves it as the default (`persist_default_model`), then
+the chat shows. Esc at either step ends setup. `teumi serve` starts without a
+provider, so the app no longer ends on "could not reach a server" for a missing
+key; a submit before any provider is usable fails with the same reason line.
 Sign-in needs a session on the server: with none attached, the call is refused.
 `d` (or the web `remove` control beside a signed-in row) asks `remove <label>
 credentials? y / n` and then sends `auth_remove`; a row that is not signed in
@@ -224,9 +245,9 @@ the version the runtime links (0.2.130; the build prints the name it wants).
 
     rustup target add wasm32-unknown-unknown
     cargo install wasm-bindgen-cli --version 0.2.130 --locked
-    nsh package --target web -o dist        # writes dist/Modron/
+    nsh package --target web -o dist        # writes dist/Teumi/
 
-Serve `dist/Modron/` with any static server. The page address picks the mode:
+Serve `dist/Teumi/` with any static server. The page address picks the mode:
 
 - `index.html` with no query: the page asks its own origin for `/api/me`.
   200 shows the owner's session list (the portal), 401 the sign-in screen,
@@ -263,7 +284,7 @@ test may take the lock; releasing it earlier let a late mount take the next
 test's client and left that screen blank.
 
 `web-test.js` uses Playwright and headless Chromium (preinstalled). It serves
-`dist/Modron/` with `python3 -m http.server` and runs a scripted WebSocket
+`dist/Teumi/` with `python3 -m http.server` and runs a scripted WebSocket
 server in Node (RFC 6455 by hand). Set `WEB_TEST_DEBUG=1` to print the composer
 and page text after Enter.
 
@@ -272,7 +293,7 @@ and page text after Enter.
 - `src/chat.rs`: screen, model and key routing (target-neutral).
 - `src/push.rs`: web push row state, request bodies, base64url (target-neutral).
 - `src/session.rs`: the driver (`Driver::step`), target-neutral.
-- `nsh.json`: app id `dev.modron.app`, theme `theme/oculus.json`.
+- `nsh.json`: app id `dev.teumi.app`, theme `theme/oculus.json`.
 
 ## Status line, first screen and theme
 
@@ -295,8 +316,8 @@ and page text after Enter.
   the Oculus tokens carry both values, and the root paints the `background`
   token, so the whole page follows. "system" follows the terminal's or the
   browser's appearance. The choice is saved only when picked: the terminal
-  writes `theme = "..."` to `$XDG_CONFIG_HOME/modron/app.toml` (or
-  `~/.config/modron/app.toml`), the web to localStorage key `modron.theme`.
+  writes `theme = "..."` to `$XDG_CONFIG_HOME/teumi/app.toml` (or
+  `~/.config/teumi/app.toml`), the web to localStorage key `teumi.theme`.
   A missing or unknown saved value means system. Tests inject no store, so
   they touch no config.
 - The terminal loop wakes at the animation period while a turn runs

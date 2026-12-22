@@ -1,8 +1,8 @@
-//! The app's Rust code: what `App.tsx` imports from `modron-remote/native`.
+//! The app's Rust code: what `App.tsx` imports from `teumi-remote/native`.
 //! TypeScript declarations are generated from these types into
-//! `.nsh/types/modron-remote/native.d.ts`.
+//! `.nsh/types/teumi-remote/native.d.ts`.
 //!
-//! This module is the bridge to `modron-mobile-core` (the shared remote
+//! This module is the bridge to `teumi-mobile-core` (the shared remote
 //! client core): one `RemoteClient`, the folded `ViewModelSnapshot`
 //! handed to TSX as JSON so the shell renders the shared copy verbatim
 //! (AGENTS.md parity contract - no formatting in TSX).
@@ -17,12 +17,12 @@
 //! Exported fns stay thin: the `#[module]` macro rewrites their bodies,
 //! so all real work happens in the plain helpers below.
 
-use modron_mobile_core::{ClientError, RemoteClient};
+use teumi_mobile_core::{ClientError, RemoteClient};
 use nsh_core::prelude::*;
 use std::sync::Mutex;
 
 /// The crate's UI set (`nsh.json` `"rust"`).
-#[native_module("modron-remote/native")]
+#[native_module("teumi-remote/native")]
 fn native(registry: &mut Registry) {
     registry.module::<Remote>();
 }
@@ -47,11 +47,11 @@ fn parse_session(id: &str) -> Result<uuid::Uuid, String> {
     uuid::Uuid::parse_str(id).map_err(|e| format!("bad session id: {e}"))
 }
 
-fn parse_decision(decision: &str) -> Result<modron_protocol::Decision, String> {
+fn parse_decision(decision: &str) -> Result<teumi_protocol::Decision, String> {
     match decision {
-        "allow_once" => Ok(modron_protocol::Decision::AllowOnce),
-        "allow_all" | "allow_for_this_run" => Ok(modron_protocol::Decision::AllowAll),
-        "deny" => Ok(modron_protocol::Decision::Deny),
+        "allow_once" => Ok(teumi_protocol::Decision::AllowOnce),
+        "allow_all" | "allow_for_this_run" => Ok(teumi_protocol::Decision::AllowAll),
+        "deny" => Ok(teumi_protocol::Decision::Deny),
         other => Err(format!("unknown decision: {other}")),
     }
 }
@@ -61,7 +61,7 @@ fn parse_decision(decision: &str) -> Result<modron_protocol::Decision, String> {
 // ---------------------------------------------------------------------------
 
 fn do_connect(url: &str, token: Option<&str>, allow_insecure: bool) -> Result<(), String> {
-    let options = modron_mobile_core::ConnectOptions {
+    let options = teumi_mobile_core::ConnectOptions {
         allow_insecure,
         ..Default::default()
     };
@@ -221,7 +221,7 @@ fn do_auth_set_key(provider: &str, key: &str) -> Result<(), String> {
 }
 
 fn do_set_config_json(patch: &str) -> Result<(), String> {
-    let patch: modron_protocol::ConfigPatch =
+    let patch: teumi_protocol::ConfigPatch =
         serde_json::from_str(patch).map_err(|e| format!("bad patch: {e}"))?;
     let guard = lock_client()?;
     let client = guard.as_ref().ok_or_else(not_connected)?;
@@ -293,7 +293,7 @@ fn do_persist_router(
         .map_err(err_text)
 }
 
-/// The shared slash-command table (`modron_view::slash`), as JSON: the
+/// The shared slash-command table (`teumi_view::slash`), as JSON: the
 /// composer's autocomplete and /help render it verbatim, so a command
 /// typed on any client means the same thing.
 fn do_slash_commands_json() -> String {
@@ -303,9 +303,9 @@ fn do_slash_commands_json() -> String {
         name: &'static str,
         usage: &'static str,
         about: &'static str,
-        scope: modron_view::slash::Scope,
+        scope: teumi_view::slash::Scope,
     }
-    let rows: Vec<Row> = modron_view::slash::SLASH_COMMANDS
+    let rows: Vec<Row> = teumi_view::slash::SLASH_COMMANDS
         .iter()
         .map(|c| Row {
             name: c.name,
@@ -345,7 +345,7 @@ fn do_take_new_entries_json() -> String {
 // Exported module (thin bodies only)
 // ---------------------------------------------------------------------------
 
-/// The remote-control bridge: connect/attach to a modron server and poll
+/// The remote-control bridge: connect/attach to a teumi server and poll
 /// the folded view state as JSON.
 #[module]
 pub struct Remote;
@@ -354,7 +354,7 @@ pub struct Remote;
 impl Remote {
     /// Loopback URL of the default remote port.
     pub fn default_url() -> String {
-        modron_mobile_core::default_url()
+        teumi_mobile_core::default_url()
     }
 
     /// Connect and run the hello/welcome handshake. `allow_insecure` is
@@ -592,9 +592,9 @@ impl Remote {
 // The demo fixture: shared types only - the screen renders exactly what a
 // live session would hand it.
 fn demo_snapshot() -> String {
-    use modron_types::{ToolCall, Usage};
-    use modron_mobile_core::{ConnectionState, PendingApprovalView, ViewModelSnapshot};
-    use modron_protocol::{ApprovalModeWire, SessionMetaWire};
+    use teumi_types::{ToolCall, Usage};
+    use teumi_mobile_core::{ConnectionState, PendingApprovalView, ViewModelSnapshot};
+    use teumi_protocol::{ApprovalModeWire, SessionMetaWire};
 
     let snapshot = ViewModelSnapshot {
         connection: ConnectionState::Connected,
@@ -617,7 +617,7 @@ fn demo_snapshot() -> String {
             &ToolCall {
                 id: "c1".into(),
                 name: "edit".into(),
-                arguments: serde_json::json!({"path": "crates/modron-router/src/lib.rs"}),
+                arguments: serde_json::json!({"path": "crates/teumi-router/src/lib.rs"}),
             },
         )),
         approval_mode: Some(ApprovalModeWire::Ask),
@@ -637,32 +637,32 @@ fn demo_snapshot() -> String {
         sandbox: "off".into(),
         allow_tools: Vec::new(),
         deny_tools: Vec::new(),
-        automations: vec![modron_protocol::AutomationWire {
+        automations: vec![teumi_protocol::AutomationWire {
             name: "nightly repo audit".into(),
             prompt: "audit the repo for rot and open notes".into(),
             interval_minutes: 1440,
             last_run: None,
         }],
         providers: vec![
-            modron_protocol::AuthProviderWire {
+            teumi_protocol::AuthProviderWire {
                 id: "anthropic".into(),
                 label: "Anthropic (Claude)".into(),
                 status: "subscription (oauth)".into(),
                 oauth_capable: true,
             },
-            modron_protocol::AuthProviderWire {
+            teumi_protocol::AuthProviderWire {
                 id: "openai-compat".into(),
                 label: "OpenAI / ChatGPT".into(),
                 status: "api key".into(),
                 oauth_capable: true,
             },
-            modron_protocol::AuthProviderWire {
+            teumi_protocol::AuthProviderWire {
                 id: "zai".into(),
                 label: "Z.ai (GLM)".into(),
                 status: "not configured".into(),
                 oauth_capable: true,
             },
-            modron_protocol::AuthProviderWire {
+            teumi_protocol::AuthProviderWire {
                 id: "openrouter".into(),
                 label: "OpenRouter".into(),
                 status: "not configured".into(),
@@ -697,7 +697,7 @@ fn demo_snapshot() -> String {
         last_error: None,
         last_note: Some("switched to claude-opus-5 (takes effect on the next turn)".into()),
         oauth: None,
-        router_defaults: Some(modron_protocol::RouterDefaults {
+        router_defaults: Some(teumi_protocol::RouterDefaults {
             authed: vec!["anthropic".into(), "openai-compat".into()],
             recommended_cheap: Some("gpt-5.6-terra".into()),
             recommended_strong: Some("claude-opus-5-5".into()),
@@ -705,17 +705,17 @@ fn demo_snapshot() -> String {
             strong_fallback: vec!["gpt-6-astra".into()],
         }),
         history: vec![
-            row(modron_view::TranscriptEntry::Task {
+            row(teumi_view::TranscriptEntry::Task {
                 text: "migrate the router to the new hub".into(),
             }),
-            row(modron_view::TranscriptEntry::ToolSummary {
+            row(teumi_view::TranscriptEntry::ToolSummary {
                 line: "\u{23fa} 4 tools \u{b7} read \u{d7}2 \u{b7} glob \u{b7} bash".into(),
                 events: Vec::new(),
             }),
-            row(modron_view::TranscriptEntry::Assistant {
+            row(teumi_view::TranscriptEntry::Assistant {
                 text: "The hub owns fan-out now; moving the router's sinks over.".into(),
             }),
-            row(modron_view::TranscriptEntry::Usage {
+            row(teumi_view::TranscriptEntry::Usage {
                 model: "claude-opus-5".into(),
                 usage: Usage {
                     input_tokens: 4_100,
@@ -732,7 +732,7 @@ fn demo_snapshot() -> String {
 }
 
 /// One rendered transcript row: the typed entry plus its shared strings.
-fn row(entry: modron_view::TranscriptEntry) -> modron_mobile_core::RenderedRow {
-    let lines = modron_mobile_core::entry_lines(&entry);
-    modron_mobile_core::RenderedRow { entry, lines }
+fn row(entry: teumi_view::TranscriptEntry) -> teumi_mobile_core::RenderedRow {
+    let lines = teumi_mobile_core::entry_lines(&entry);
+    teumi_mobile_core::RenderedRow { entry, lines }
 }

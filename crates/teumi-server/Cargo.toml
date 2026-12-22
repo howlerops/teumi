@@ -1,0 +1,37 @@
+[package]
+name = "teumi-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Phase-2/3: the remote-control session server — SessionHub fan-out, WS +
+# Unix-socket listeners, approvals/interrupt/attach, device pairing.
+[dependencies]
+teumi-core = { path = "../teumi-core", version = "0.1.0" }
+teumi-protocol = { path = "../teumi-protocol", version = "0.1.0" }
+teumi-view = { path = "../teumi-view", version = "0.1.0" }
+teumi-store = { path = "../teumi-store", version = "0.1.0" }
+# Catalog lookups so `SetConfig { model }` follows the provider like the TUI.
+teumi-router = { path = "../teumi-router", version = "0.1.0" }
+# `SetConfig { trim_output }` flips bash output trimming (process-wide).
+teumi-tools = { path = "../teumi-tools", version = "0.1.0" }
+async-trait.workspace = true
+anyhow.workspace = true
+dirs.workspace = true
+# split()/next() on the tokio-tungstenite WebSocketStream.
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+reqwest.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+# automations.rs: RFC3339 last_run stamps for the scheduler.
+teumi-types = { path = "../teumi-types", version = "0.1.0" }
+# automations.rs: registry file name = sha256 prefix of the working dir.
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,6 +1,6 @@
 //! The chat screen: a thin render model over `ViewModelSnapshot`.
 //!
-//! Every string shown comes from the client core (`modron-mobile-core`),
+//! Every string shown comes from the client core (`teumi-mobile-core`),
 //! already formatted: this module only chooses which field goes where and
 //! splits multi-line transcript rows into one visual line each. Nothing is
 //! re-formatted here (AGENTS.md shared invariants).
@@ -22,18 +22,18 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use modron_mobile_core::view::{idle_hint, spinner_frame, RUNNING_HINT};
-use modron_mobile_core::view::{scrolled_up_hint, NEW_OUTPUT_BELOW_LABEL, NO_TOOLS_NOTE};
-use modron_mobile_core::Attachment;
-use modron_mobile_core::{
-    parse_shell_input, ApprovalModeWire, Effort, Phase, RenderedRow, SandboxPolicy,
-    ViewModelSnapshot,
-};
-use modron_view::{TranscriptEntry, COMPOSER_PLACEHOLDER, QUEUE_LABEL, STOP_LABEL};
 use nsh_core::element::{input, AdaptiveColor, AnyElement};
 use nsh_core::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
 use nsh_platform_tui::{Input, Modifiers};
+use teumi_mobile_core::view::{idle_hint, spinner_frame, RUNNING_HINT};
+use teumi_mobile_core::view::{scrolled_up_hint, NEW_OUTPUT_BELOW_LABEL, NO_TOOLS_NOTE};
+use teumi_mobile_core::Attachment;
+use teumi_mobile_core::{
+    parse_shell_input, ApprovalModeWire, Effort, Phase, RenderedRow, SandboxPolicy,
+    ViewModelSnapshot,
+};
+use teumi_view::{TranscriptEntry, COMPOSER_PLACEHOLDER, QUEUE_LABEL, STOP_LABEL};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
 
@@ -63,6 +63,9 @@ pub enum UiAction {
     Dequeue(usize),
     /// Index into the pending approval's `options` (protocol order).
     Decide(usize),
+    /// "Type to deny and steer": deny the pending approval and send the
+    /// composer text to the model as a steer.
+    DenySteer(String),
     /// Answer the proposed plan; `note` is the revise text (None when empty).
     DecidePlan {
         approve: bool,
@@ -85,7 +88,18 @@ pub enum UiAction {
     SetApprovalMode(ApprovalModeWire),
     SetPhase(Phase),
     SetEffort(Option<Effort>),
+    /// `/max-tokens <tokens>`: the context limit for future turns.
+    SetContextLimit(u64),
+    /// `/autocompact on|off|<percent>`: autocompaction on or off and/or its
+    /// trigger as a percent of the context window (1..=99).
+    SetAutoCompact {
+        on: Option<bool>,
+        percent: Option<u8>,
+    },
     SetSandbox(SandboxPolicy),
+    /// `/trim on|off`: trimming of noisy command output before the model
+    /// reads it (process-wide on the server).
+    SetTrimOutput(bool),
     /// A screen-navigation step: from a key (through `Host::route`) or a tap
     /// (the web header). The host applies it; it never reaches the driver.
     Nav(NavStep),
@@ -234,6 +248,9 @@ pub enum UiAction {
     ListPersonas,
     /// Credentials: remove a signed-in provider's saved credentials (`auth_remove`).
     AuthRemove(String),
+    /// Credentials: reuse a sign-in another tool on the server's machine
+    /// holds for this provider (`auth_reuse`).
+    AuthReuse(String),
     /// Settings: remove an allow (`allow`) or deny entry by its tool name.
     RemoveToolRule {
         allow: bool,
@@ -317,7 +334,7 @@ impl UiAction {
 
 /// Key hints for the approval options, in protocol order. Keys are TUI
 /// presentation (AGENTS.md divergence table); the labels are the core's.
-const DECISION_KEYS: [&str; 3] = ["y", "a", "n"];
+const DECISION_KEYS: [&str; 4] = ["y", "a", "s", "n"];
 
 /// Key hints for the plan options, in protocol order (approve, revise).
 const PLAN_KEYS: [&str; 2] = ["y", "r"];
@@ -397,8 +414,13 @@ const PLAN_LINE_SLOTS: usize = 12;
 pub(crate) const TOOL_SLOTS: usize = 6;
 const SWARM_SLOTS: usize = 4;
 /// Visible slots for the command suggestions (table rows, then local rows).
-const SLASH_SLOTS: usize = 16;
+const SLASH_SLOTS: usize = 8;
+/// The widest command column the terminal list pads to; longer usages
+/// push their description along rather than widening every row.
+const SLASH_USAGE_W: usize = 24;
 const NOTE_SLOTS: usize = 2;
+/// Diff rows an approval prompt shows (the last says how many more).
+const PREVIEW_SLOTS: usize = 6;
 /// Rows of the tool detail panel shown at once (its title is one more row).
 const TOOL_PANEL_SLOTS: usize = 12;
 /// The panel's height in logical pixels: its title and rows, at the row size.
@@ -568,6 +590,8 @@ pub struct KeyFacts {
     pub first_agent: Option<String>,
     /// Whether the open agent still takes a steer or a kill (Agent only).
     pub agent_live: bool,
+    /// The ended agent's own session `o` opens (Agent only).
+    pub agent_transcript: Option<Uuid>,
     /// Whether a confirmation waits for y or n.
     pub confirming: bool,
     /// Whether a turn is running (Esc interrupts it).
@@ -734,7 +758,11 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
     // Type-ahead guard (old TUI lib.rs:962-973): a decision key that arrives
     // while the prompt is fresh was typed before it was read. It is consumed,
     // not passed to the composer, and the prompt stays.
-    if facts.guarded && facts.screen == Screen::Chat && !chord && is_decision_key(key, &facts) {
+    if facts.guarded
+        && facts.screen == Screen::Chat
+        && !chord
+        && is_decision_key(key, &facts, draft)
+    {
         return Routed::Ignored;
     }
     match key {
@@ -825,6 +853,11 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
     let Key::Char(c) = key else { return composer };
     let name = c.to_string();
     if let Some(count) = facts.approval_options {
+        // Text already in the composer is a steer being typed: its letters
+        // are the composer's, not decisions (Enter then denies and steers).
+        if !draft.is_empty() {
+            return composer;
+        }
         return match DECISION_KEYS.iter().position(|k| *k == name) {
             Some(index) if index < count => Routed::Action(UiAction::Decide(index)),
             _ => composer,
@@ -846,12 +879,14 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
 
 /// Whether a key decides the pending approval (y, a, n, Esc = deny) or the
 /// pending plan (y, r). Only the keys the router would act on.
-fn is_decision_key(key: Key, facts: &KeyFacts) -> bool {
+fn is_decision_key(key: Key, facts: &KeyFacts, draft: &str) -> bool {
     match key {
         Key::Escape => facts.approval_options.is_some(),
         Key::Char(c) => {
             let name = c.to_string();
-            (facts.approval_options.is_some() && DECISION_KEYS.contains(&name.as_str()))
+            (facts.approval_options.is_some()
+                && draft.is_empty()
+                && DECISION_KEYS.contains(&name.as_str()))
                 || (facts.plan_pending && PLAN_KEYS.contains(&name.as_str()))
         }
         _ => false,
@@ -1007,6 +1042,11 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
         Screen::Agent => {
             return match key {
                 Key::Escape => Routed::Nav(NavStep::Back),
+                // `o` on an ended agent opens its own session (its transcript).
+                Key::Char('o') if !facts.agent_live => match facts.agent_transcript {
+                    Some(id) => Routed::Nav(NavStep::Attach(id)),
+                    None => Routed::Ignored,
+                },
                 // An ended agent takes no steer and no kill: its keys are consumed.
                 _ if !facts.agent_live => Routed::Ignored,
                 Key::Char('k') if draft.is_empty() => Routed::Nav(NavStep::AskKill),
@@ -1067,6 +1107,7 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
                 Key::Down => Routed::Nav(NavStep::Move(1)),
                 Key::Char('d') => Routed::Nav(NavStep::AskAuthRemove(facts.selected_index)),
                 Key::Char('k') => Routed::Nav(NavStep::KeyRow(facts.selected_index)),
+                Key::Char('u') => Routed::Nav(NavStep::ReuseRow(facts.selected_index)),
                 _ => Routed::Ignored,
             };
         }
@@ -1179,9 +1220,28 @@ pub enum Style {
     Tool,
     /// Shell output lines (dim; the command header is `Bold`).
     Dim,
+    /// A line of a fenced code block in assistant text (terminal).
+    Code,
+    /// A route warning (the shared `route_warning`): a model fell back
+    /// after a sign-in failure.
+    Warning,
+    /// The user's prompt in the terminal: bold on a shaded band, so each
+    /// turn starts at a line the eye can find.
+    Prompt,
+    /// Assistant text that came before tool calls in the same turn (the
+    /// model narrating its work): dim and italic, so the final answer
+    /// stands out.
+    Narration,
+    /// A removed line of a committed file change (terminal tool block).
+    Removed,
+    /// An added line of a committed file change (terminal tool block).
+    Added,
     /// The web's welcome for a blank session: one row (the model's name),
     /// drawn as the empty state. The terminal keeps its banner lines.
     Welcome,
+    /// A terminal welcome row with the mascot ([`crate::mascot`]) to its
+    /// left: row `i` of the transcript draws icon row `i`, then its text.
+    Mascot,
 }
 
 /// One visual line of the transcript.
@@ -1189,7 +1249,21 @@ pub enum Style {
 pub struct Line {
     pub style: Style,
     pub text: String,
+    /// Inline markdown runs (bold, italic, code) of a terminal assistant
+    /// line; `text` is then their plain text. Empty: the line is drawn as
+    /// `text` in its style.
+    pub spans: Vec<crate::md::Span>,
 }
+
+impl Line {
+    pub fn new(style: Style, text: impl Into<String>) -> Self {
+        Self { style, text: text.into(), spans: Vec::new() }
+    }
+}
+
+/// The most inline runs a terminal line draws as runs; the rest of the line
+/// is one plain run in the last slot.
+pub const MAX_SPANS: usize = 16;
 
 /// The pending approval as the screen shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1197,6 +1271,13 @@ pub struct Approval {
     pub tool: String,
     pub args_summary: String,
     pub labels: Vec<String>,
+    /// The change itself as diff rows (`- ` / `+ `), for file-changing
+    /// tools; empty otherwise. The terminal shows up to [`PREVIEW_SLOTS`].
+    pub preview: Vec<String>,
+    /// The line under the options: `type to deny and steer`, then
+    /// `auto-denies in 42s` in the last minute before the server's approval
+    /// deadline (`teumi_mobile_core::view::approval_deadline_note`).
+    pub hint: String,
 }
 
 /// The proposed plan as the screen shows it: its checkbox lines and the
@@ -1217,6 +1298,9 @@ pub struct Model {
     pub is_running: bool,
     /// The core's full status line (model, tokens, cache, mode, phase, context).
     pub status_line: String,
+    /// The status line's parts with their kinds (the terminal's segmented
+    /// bar colours them). Empty: the bar shows `status_line` as one part.
+    pub status_parts: Vec<teumi_mobile_core::view::StatusPart>,
     pub lines: Vec<Line>,
     pub streaming: String,
     pub approval: Option<Approval>,
@@ -1224,6 +1308,8 @@ pub struct Model {
     pub queued: Vec<String>,
     /// Steers accepted but not yet persisted as tasks (dim echoes).
     pub pending_steers: Vec<String>,
+    /// The live todo list over the composer (the shared `todo_rows`).
+    pub todo: Vec<String>,
     pub plan: Option<PlanBlock>,
     /// The live turn summary (`⏺ 21 tools · glob ×9 …`), when tools ran.
     pub turn_summary: Option<String>,
@@ -1250,6 +1336,8 @@ pub struct Model {
     pub goal: String,
     /// The running spinner frame (empty when idle, so it stops).
     pub spinner: String,
+    /// How long the current turn has run ("12s", "1m 05s"); empty when idle.
+    pub elapsed: String,
     /// The header hint: the interrupt hint while running, else the rotating
     /// idle hint while the composer is empty (empty otherwise).
     pub hint: String,
@@ -1259,27 +1347,32 @@ impl Model {
     pub fn from_snapshot(s: &ViewModelSnapshot) -> Self {
         Self {
             attachments: staged_labels(),
-            goal: modron_mobile_core::view::goal_label(&s.goal),
+            goal: teumi_mobile_core::view::goal_label(&s.goal),
             spinner: spinner_text(s.running, ANIM_TICK.load(Ordering::SeqCst)),
+            elapsed: run_elapsed(s.running, Instant::now()),
             hint: hint_text(
                 s.running,
                 composer_text().is_empty(),
                 ANIM_TICK.load(Ordering::SeqCst),
             ),
             connection: s.connection_label.clone(),
-            provider: s.provider.clone(),
+            provider: if s.shown_provider.is_empty() && s.running {
+                String::new()
+            } else if s.shown_provider.is_empty() {
+                s.provider.clone()
+            } else {
+                s.shown_provider.clone()
+            },
             running: s.running_label.clone(),
             is_running: s.running,
             status_line: s.status_line.clone(),
+            status_parts: s.status_parts.clone(),
             error: s.last_error.clone(),
             lines: if s.history.is_empty() && !s.running {
                 // A blank idle session shows the welcome banner; the first
                 // row (the task echo, a note) replaces it.
                 let welcome = vec![RenderedRow {
-                    lines: modron_mobile_core::view::welcome_lines(
-                        &s.model,
-                        env!("CARGO_PKG_VERSION"),
-                    ),
+                    lines: welcome_banner(s, crate::theme::first_run()),
                     entry: TranscriptEntry::Model {
                         model: s.model.clone(),
                         reason: "welcome".into(),
@@ -1288,21 +1381,35 @@ impl Model {
                 if WEB_CONTROLS {
                     // The web draws the welcome as one empty state (its model
                     // name is the row's text); the terminal's banner lines stay.
-                    vec![Line { style: Style::Welcome, text: s.model.clone() }]
+                    vec![Line::new(Style::Welcome, s.model.clone())]
+                } else if mascot_fits(&welcome[0].lines, term_cols()) {
+                    crate::mascot::welcome_rows(&welcome[0].lines)
+                        .into_iter()
+                        .map(|text| Line::new(Style::Mascot, text))
+                        .collect()
                 } else {
                     transcript_lines(&welcome)
                 }
-            } else {
+            } else if WEB_CONTROLS {
                 transcript_lines(&s.history)
+            } else {
+                terminal_turns(transcript_lines(&s.history), &s.history)
             },
             streaming: s.streaming_text.clone(),
             approval: s.pending_approval.as_ref().map(|p| Approval {
                 tool: p.tool.clone(),
                 args_summary: p.args_summary.clone(),
                 labels: p.options.iter().map(|o| o.label.clone()).collect(),
+                preview: teumi_mobile_core::view::approval_preview(
+                    &p.tool,
+                    &p.arguments,
+                    PREVIEW_SLOTS,
+                ),
+                hint: approval_hint(p.deadline_ms, unix_ms_now()),
             }),
             queued: s.queued.clone(),
             pending_steers: s.pending_steers.clone(),
+            todo: s.todo_rows.clone(),
             plan: s.plan_pending.as_ref().map(|p| PlanBlock {
                 lines: p.lines.clone(),
                 labels: p.options.iter().map(|o| o.label.clone()).collect(),
@@ -1326,6 +1433,79 @@ impl Model {
     }
 }
 
+/// The terminal's welcome rows: the shared banner, plus the first-run row
+/// (where to set the look and find the keys) above its closing blank line
+/// until a theme is saved.
+fn welcome_banner(s: &ViewModelSnapshot, first_run: bool) -> Vec<String> {
+    let folder = session_folder(s).map(|folder| {
+        let dir = s.session_id.and_then(|id| s.sessions.iter().find(|m| m.id == id));
+        match dir.and_then(|m| m.working_dir.as_deref()).and_then(git_branch) {
+            Some(branch) => format!("{folder} on {branch}"),
+            None => folder,
+        }
+    });
+    let mut lines = teumi_mobile_core::view::welcome_lines_in(
+        &s.model,
+        env!("CARGO_PKG_VERSION"),
+        folder.as_deref(),
+    );
+    if first_run {
+        let at = lines.len().saturating_sub(1);
+        lines.insert(at, format!("  {}", teumi_mobile_core::view::WELCOME_FIRST_RUN));
+    }
+    lines
+}
+
+/// Whether the terminal welcome draws the mascot: the terminal takes its
+/// colors (no `NO_COLOR`) and is wide enough for the icon beside the
+/// banner's widest row (an unknown width, 0, is too narrow).
+fn mascot_fits(banner: &[String], cols: usize) -> bool {
+    let widest = banner.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    crate::mascot::enabled() && cols >= crate::mascot::ICON_LEAD + widest
+}
+
+/// The git branch checked out in `dir` (or the nearest folder above it with
+/// a `.git`), read from `.git/HEAD`; a worktree's `.git` file points at its
+/// own HEAD. `None` outside a repository, on a detached HEAD, or for a folder
+/// this machine cannot see (a remote session's path).
+#[cfg(not(target_arch = "wasm32"))]
+fn git_branch(dir: &str) -> Option<String> {
+    let mut at = Some(std::path::Path::new(dir));
+    while let Some(folder) = at {
+        let dot_git = folder.join(".git");
+        let head = if dot_git.is_dir() {
+            Some(dot_git.join("HEAD"))
+        } else if dot_git.is_file() {
+            let text = std::fs::read_to_string(&dot_git).ok()?;
+            let gitdir = text.trim().strip_prefix("gitdir:")?.trim();
+            Some(folder.join(gitdir).join("HEAD"))
+        } else {
+            None
+        };
+        if let Some(head) = head {
+            let text = std::fs::read_to_string(head).ok()?;
+            let name = text.trim().strip_prefix("ref: refs/heads/")?;
+            return (!name.is_empty()).then(|| name.to_string());
+        }
+        at = folder.parent();
+    }
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+fn git_branch(_dir: &str) -> Option<String> {
+    None
+}
+
+/// The folder the current session runs in, from its row in the session
+/// list (the server's working dir), with the home directory as `~`.
+fn session_folder(s: &ViewModelSnapshot) -> Option<String> {
+    let id = s.session_id?;
+    let dir = s.sessions.iter().find(|m| m.id == id)?.working_dir.as_deref()?;
+    let home = std::env::var("HOME").ok();
+    Some(teumi_mobile_core::view::display_folder(dir, home.as_deref()))
+}
+
 /// The last `count` lines of `text` (the live reasoning tail).
 fn reasoning_tail(text: &str, count: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
@@ -1340,12 +1520,19 @@ pub fn style_of(entry: &TranscriptEntry) -> Style {
         // A shell row: the `$ command` line is prominent (see transcript_lines),
         // its output dim.
         TranscriptEntry::Shell { .. } => Style::Tool,
+        TranscriptEntry::Model { model, reason }
+            if teumi_mobile_core::view::route_warning(model, reason).is_some() =>
+        {
+            Style::Warning
+        }
         TranscriptEntry::Model { .. }
         | TranscriptEntry::Note { .. }
         | TranscriptEntry::Usage { .. }
         | TranscriptEntry::Compaction { .. } => Style::Meta,
-        TranscriptEntry::User { .. }
-        | TranscriptEntry::Assistant { .. }
+        // The harness talking to the model (self-check, verification
+        // feedback): a dim note, never read as the assistant's text.
+        TranscriptEntry::User { .. } => Style::Dim,
+        TranscriptEntry::Assistant { .. }
         | TranscriptEntry::Plan { .. }
         | TranscriptEntry::GenerativeUi { .. }
         | TranscriptEntry::Review { .. } => Style::Plain,
@@ -1367,10 +1554,224 @@ pub fn transcript_lines(history: &[RenderedRow]) -> Vec<Line> {
                     (true, _) => Style::Dim,
                     _ => style,
                 };
-                Line { style, text: text.clone() }
+                Line::new(style, text.clone())
             })
         })
         .collect()
+}
+
+/// The terminal's mark before assistant text (Claude Code's `●`).
+pub const ASSISTANT_MARK: &str = "\u{25cf} ";
+
+/// Terminal presentation of turns: assistant text opens with
+/// [`ASSISTANT_MARK`] (its later lines indented to match), and a blank line
+/// comes before every task row after the first, so each exchange stands
+/// apart. `lines` is `transcript_lines(history)`; the web draws its own
+/// cards and prose instead.
+pub fn terminal_turns(lines: Vec<Line>, history: &[RenderedRow]) -> Vec<Line> {
+    terminal_turns_at(lines, history, term_cols())
+}
+
+/// The terminal's width in columns, as the host last reported it (0 until it
+/// has): assistant text wraps to it, hanging under its mark.
+static TERM_COLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Records the terminal width; true when it changed (the host then
+/// republishes so the transcript wraps again).
+pub fn set_term_cols(cols: usize) -> bool {
+    TERM_COLS.swap(cols, Ordering::SeqCst) != cols
+}
+
+fn term_cols() -> usize {
+    TERM_COLS.load(Ordering::SeqCst)
+}
+
+/// Columns the transcript leaves to the text after the two-column lead
+/// (the `●` mark or its indent) and a one-column margin; `usize::MAX`
+/// while the width is unknown.
+fn text_width(cols: usize) -> usize {
+    if cols == 0 {
+        usize::MAX
+    } else {
+        cols.saturating_sub(ASSISTANT_MARK.chars().count() + 1).max(8)
+    }
+}
+
+/// [`terminal_turns`] for a terminal `cols` wide (0: unknown, no wrapping).
+pub fn terminal_turns_at(lines: Vec<Line>, history: &[RenderedRow], cols: usize) -> Vec<Line> {
+    let width = text_width(cols);
+    let mut out = Vec::with_capacity(lines.len() + history.len());
+    let mut source = lines.into_iter();
+    let newest_tools =
+        history.iter().rposition(|row| matches!(row.entry, TranscriptEntry::ToolSummary { .. }));
+    for (at, row) in history.iter().enumerate() {
+        if let TranscriptEntry::ToolSummary { events, .. } = &row.entry {
+            let summary: Vec<Line> = source.by_ref().take(row.lines.len()).collect();
+            if events.is_empty() {
+                out.extend(summary);
+            } else {
+                out.extend(tool_blocks(&summary, events, newest_tools == Some(at)));
+            }
+            continue;
+        }
+        let task = matches!(row.entry, TranscriptEntry::Task { .. });
+        let assistant = matches!(row.entry, TranscriptEntry::Assistant { .. });
+        if task && !out.is_empty() {
+            out.push(Line::new(Style::Plain, " "));
+        }
+        let narration = assistant && tools_follow(&history[at + 1..]);
+        for (index, line) in source.by_ref().take(row.lines.len()).enumerate() {
+            if narration {
+                let plain = [crate::md::Span::new(crate::md::SpanKind::Plain, line.text.as_str())];
+                for (n, part) in crate::md::wrap_spans(&plain, width).into_iter().enumerate() {
+                    let lead = if index == 0 && n == 0 { ASSISTANT_MARK } else { "  " };
+                    let text: String = part.iter().map(|s| s.text.as_str()).collect();
+                    out.push(Line::new(Style::Narration, format!("{lead}{text}")));
+                }
+            } else if assistant {
+                out.extend(markdown_lines_width(&line.text, index == 0, width));
+            } else if task {
+                out.push(Line::new(Style::Prompt, line.text));
+            } else {
+                out.push(line);
+            }
+        }
+    }
+    out
+}
+
+/// Groups with more calls than this show their summary line, then blocks
+/// for the failed calls and the last [`TOOL_BLOCKS_TAIL`] only.
+pub const TOOL_BLOCKS_MAX: usize = 8;
+
+/// How many of a large group's last calls get a block.
+pub const TOOL_BLOCKS_TAIL: usize = 3;
+
+/// How many output lines a block shows folded.
+pub const TOOL_PREVIEW_LINES: usize = 3;
+
+/// A committed tool group as titled blocks (terminal): each call's title
+/// row ([`teumi_view::tool_block_title`]: mark, tool, what it acted on,
+/// a nonzero exit code, the time), then its folded output in dim lines.
+/// A bash call or a failed one previews its first lines; any other call
+/// shows its one line of result or how many lines it returned. A large
+/// group keeps its summary line and shows blocks for the failures and the
+/// last few calls. `newest` adds the key that opens the full output.
+pub fn tool_blocks(summary: &[Line], events: &[teumi_view::ToolEvent], newest: bool) -> Vec<Line> {
+    let failed = |e: &teumi_view::ToolEvent| e.is_error || e.exit.is_some_and(|code| code != 0);
+    let mut out = Vec::new();
+    let shown: Vec<usize> = if events.len() > TOOL_BLOCKS_MAX {
+        out.extend(summary.iter().cloned());
+        let tail = events.len() - TOOL_BLOCKS_TAIL;
+        (0..events.len()).filter(|&i| i >= tail || failed(&events[i])).collect()
+    } else {
+        (0..events.len()).collect()
+    };
+    let last = events.len() - 1;
+    for index in shown {
+        let event = &events[index];
+        out.push(Line::new(Style::Tool, teumi_view::tool_block_title(event)));
+        // What an edit or write changed: a folded diff under its title.
+        for row in &event.changes {
+            let style = match row.get(..2) {
+                Some("- ") => Style::Removed,
+                Some("+ ") => Style::Added,
+                _ => Style::Dim,
+            };
+            out.push(Line::new(style, format!("    {row}")));
+        }
+        let preview = (event.name == "bash" || failed(event))
+            && (events.len() <= TOOL_BLOCKS_MAX || failed(event) || index == last);
+        let total = event.output_lines as usize;
+        if preview && !event.output.is_empty() {
+            let shown_lines = event.output.len().min(TOOL_PREVIEW_LINES);
+            for (n, text) in event.output.iter().take(shown_lines).enumerate() {
+                let lead = if n == 0 { "  \u{23bf} " } else { "    " };
+                out.push(Line::new(Style::Dim, format!("{lead}{text}")));
+            }
+            let hidden = total.saturating_sub(shown_lines);
+            if hidden > 0 {
+                let key = if newest { " \u{b7} ctrl+t to open" } else { "" };
+                out.push(Line::new(Style::Dim, format!("    \u{2026} {hidden} more lines{key}")));
+            }
+        } else if !preview && total == 1 && event.changes.is_empty() {
+            let only = event.output.first().map(String::as_str).unwrap_or_default();
+            out.push(Line::new(Style::Dim, format!("  \u{23bf} {only}")));
+        } else if !preview && total > 1 && event.changes.is_empty() {
+            out.push(Line::new(Style::Dim, format!("  \u{23bf} {total} lines")));
+        }
+    }
+    out
+}
+
+/// Whether tool activity follows in the same turn (before the next task):
+/// the assistant text before it is narration, not the turn's answer.
+fn tools_follow(rest: &[RenderedRow]) -> bool {
+    rest.iter().take_while(|row| !matches!(row.entry, TranscriptEntry::Task { .. })).any(|row| {
+        matches!(
+            row.entry,
+            TranscriptEntry::ToolSummary { .. }
+                | TranscriptEntry::Shell { .. }
+                | TranscriptEntry::Swarm { .. }
+        )
+    })
+}
+
+/// Committed assistant text as terminal lines, its markdown rendered
+/// ([`crate::md`]): headings bold in the primary colour, code lines in the
+/// info colour, rules dim, and body lines as inline runs. The first line
+/// opens with [`ASSISTANT_MARK`] when `marked`; every other line is indented
+/// under it.
+pub fn markdown_lines(text: &str, marked: bool) -> Vec<Line> {
+    markdown_lines_width(text, marked, usize::MAX)
+}
+
+/// [`markdown_lines`] with the text wrapped to `width` columns after the
+/// two-column lead (list items and quotes hang under their text).
+pub fn markdown_lines_width(text: &str, marked: bool, width: usize) -> Vec<Line> {
+    use crate::md::{LineKind, Span, SpanKind};
+    let rendered = crate::md::render_width(text, width);
+    let rendered = if rendered.is_empty() {
+        vec![crate::md::MdLine { kind: LineKind::Body, spans: Vec::new() }]
+    } else {
+        rendered
+    };
+    rendered
+        .into_iter()
+        .enumerate()
+        .map(|(index, md)| {
+            let lead = if index == 0 && marked { ASSISTANT_MARK } else { "  " };
+            let plain = md.text();
+            match md.kind {
+                LineKind::Heading => Line::new(Style::Bold, format!("{lead}{plain}")),
+                LineKind::Rule => Line::new(Style::Dim, format!("{lead}{plain}")),
+                LineKind::Code => Line::new(Style::Code, format!("{lead}{plain}")),
+                LineKind::Body => {
+                    let mut spans = vec![Span::new(SpanKind::Plain, lead)];
+                    spans.extend(md.spans);
+                    if spans.len() > MAX_SPANS {
+                        let rest: String =
+                            spans[MAX_SPANS - 1..].iter().map(|s| s.text.as_str()).collect();
+                        spans.truncate(MAX_SPANS - 1);
+                        spans.push(Span::new(SpanKind::Plain, rest));
+                    }
+                    let text = spans.iter().map(|s| s.text.as_str()).collect();
+                    if spans.iter().all(|s| s.kind == SpanKind::Plain) {
+                        Line::new(Style::Plain, text)
+                    } else {
+                        Line { style: Style::Plain, text, spans }
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+/// Assistant text as the terminal shows it: [`ASSISTANT_MARK`] first, later
+/// lines indented under the text (the live stream uses it too, so the text
+/// does not shift when the turn commits).
+pub fn assistant_marked(text: &str) -> String {
+    format!("{ASSISTANT_MARK}{}", text.replace('\n', "\n  "))
 }
 
 /// How long a note stays in the status area: the old terminal's toast
@@ -1430,6 +1831,12 @@ pub struct Host {
     navs: UnboundedSender<NavView>,
     /// Option count of the pending approval, when one is pending.
     pending: Option<usize>,
+    /// The approval the user just answered: its request id and the snapshot's
+    /// `last_error` at that moment. The strip stays hidden (and its keys
+    /// dead) until the core drops the request, a different request shows, or
+    /// a new error arrives (the server refused the answer and the core put
+    /// the request back).
+    answered: Option<(String, Option<String>)>,
     /// Whether a proposed plan waits for a decision.
     plan_pending: bool,
     /// Messages held for the next run (the queue chips).
@@ -1502,6 +1909,7 @@ pub fn link() -> (Host, Client) {
             note_text: None,
             note_since: Instant::now(),
             note_gone: false,
+            answered: None,
             local_note: None,
         },
         Client { snapshots: snap_rx, actions: act_tx, nav: nav_rx },
@@ -1519,7 +1927,8 @@ impl Host {
     /// type-ahead window when the prompt is new).
     pub fn push_at(&mut self, snapshot: &ViewModelSnapshot, now: Instant) {
         track_prompt(prompt_key(snapshot), now);
-        self.pending = snapshot.pending_approval.as_ref().map(|p| p.options.len());
+        self.settle_answered(snapshot);
+        self.pending = self.shown_approval(snapshot).map(|p| p.options.len());
         self.plan_pending = snapshot.plan_pending.is_some();
         self.queued = snapshot.queued.len();
         self.running = snapshot.running;
@@ -1549,7 +1958,7 @@ impl Host {
     /// clock when its text changes.
     fn bookkeeping(&mut self, raw: &ViewModelSnapshot) {
         if raw.session_id != self.view_session
-            || !matches!(raw.connection, modron_mobile_core::ConnectionState::Connected)
+            || !matches!(raw.connection, teumi_mobile_core::ConnectionState::Connected)
         {
             self.clear_floor = 0;
         }
@@ -1563,10 +1972,52 @@ impl Host {
 
     fn presented(&self, raw: &ViewModelSnapshot) -> ViewModelSnapshot {
         let mut shown = shown_copy(raw, self.clear_floor, self.note_gone);
+        if self.shown_approval(raw).is_none() {
+            shown.pending_approval = None;
+        }
         if let Some((text, _)) = &self.local_note {
             shown.last_note = Some(text.clone());
         }
         shown
+    }
+
+    /// The approval the strip shows for `raw`: the front one, unless the user
+    /// already answered that very request.
+    fn shown_approval<'a>(
+        &self,
+        raw: &'a ViewModelSnapshot,
+    ) -> Option<&'a teumi_mobile_core::PendingApprovalView> {
+        let pending = raw.pending_approval.as_ref()?;
+        match &self.answered {
+            Some((id, _)) if *id == pending.request_id => None,
+            _ => Some(pending),
+        }
+    }
+
+    /// Forgets the answered request once the core has moved on (it is gone
+    /// from the snapshot) or the server refused the answer (a new error).
+    fn settle_answered(&mut self, raw: &ViewModelSnapshot) {
+        let Some((id, error)) = &self.answered else {
+            return;
+        };
+        let still_there = raw.pending_approval.as_ref().is_some_and(|p| p.request_id == *id);
+        if !still_there || raw.last_error != *error {
+            self.answered = None;
+        }
+    }
+
+    /// Hides the front approval the moment its answer is sent: the strip
+    /// must not linger (nor take a second key) while the server catches up.
+    fn answer_approval(&mut self) {
+        let Some(raw) = self.raw.as_ref() else {
+            return;
+        };
+        let Some(front) = raw.pending_approval.as_ref() else {
+            return;
+        };
+        self.answered = Some((front.request_id.clone(), raw.last_error.clone()));
+        self.pending = None;
+        self.republish();
     }
 
     /// Sends the latest snapshot again (the note expired, or `/clear` ran).
@@ -1610,6 +2061,16 @@ impl Host {
         self.tick(Instant::now())
     }
 
+    /// The terminal is `cols` wide: the transcript wraps to it. Republishes
+    /// when the width changed; true when it did.
+    pub fn resized(&mut self, cols: usize) -> bool {
+        let changed = set_term_cols(cols);
+        if changed {
+            self.republish();
+        }
+        changed
+    }
+
     fn republish(&mut self) {
         let Some(raw) = self.raw.clone() else {
             return;
@@ -1650,12 +2111,13 @@ impl Host {
     /// as a local note for [`NOTE_TTL`].
     fn context_note(&mut self) {
         let text = match self.raw.as_ref() {
-            Some(raw) => modron_mobile_core::view::context_note(
+            Some(raw) => teumi_mobile_core::view::context_note(
                 &raw.context_label,
                 raw.cumulative_tokens,
                 raw.session_cache_pct,
+                &raw.compaction_note,
             ),
-            None => modron_mobile_core::view::context_note("", 0, None),
+            None => teumi_mobile_core::view::context_note("", 0, None, ""),
         };
         self.local_note = Some((text, Instant::now()));
         self.republish();
@@ -1687,7 +2149,12 @@ impl Host {
                 action if action.is_portal() || (self.vault_on && action.is_vault()) => {
                     self.portal.push_back(action)
                 }
-                action => return Some(action),
+                action => {
+                    if matches!(action, UiAction::Decide(_) | UiAction::DenySteer(_)) {
+                        self.answer_approval();
+                    }
+                    return Some(action);
+                }
             }
         }
     }
@@ -1883,6 +2350,7 @@ impl Host {
             selected_model: self.nav.selected_model(),
             first_agent: self.nav.first_agent(),
             agent_live: self.nav.agent_live(),
+            agent_transcript: self.nav.agent_transcript(),
             confirming: self.nav.confirming(),
             running: self.running,
             recalling: history_pos().is_some(),
@@ -2143,6 +2611,30 @@ pub fn hint_text(running: bool, composer_empty: bool, tick: u64) -> String {
     }
 }
 
+/// When the running turn started on the app clock (None while idle).
+static RUN_STARTED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How long the current turn has run, as [`elapsed_label`] words. The first
+/// running snapshot starts the clock and an idle one stops it.
+fn run_elapsed(running: bool, now: Instant) -> String {
+    let mut started = RUN_STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !running {
+        *started = None;
+        return String::new();
+    }
+    elapsed_label(now.since(*started.get_or_insert(now)))
+}
+
+/// A turn's running time in short words: "8s", then "1m 05s".
+pub fn elapsed_label(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
 /// The spinner glyph: the frame while a turn runs, nothing when idle.
 pub fn spinner_text(running: bool, tick: u64) -> String {
     if running {
@@ -2178,13 +2670,24 @@ pub(crate) fn style_token(style: Style) -> &'static str {
         Style::Meta => "muted-foreground",
         Style::Tool => "tool",
         Style::Dim => "dim",
+        Style::Code => "info",
+        Style::Warning => "warning",
         Style::Welcome => "muted-foreground",
+        Style::Mascot => "muted-foreground",
+        Style::Prompt => "primary",
+        Style::Narration => "dim",
+        Style::Removed => "destructive",
+        Style::Added => "success",
     }
 }
 
 /// The colour token of a tool row, by its shared status mark: `✓` success,
 /// `✗` destructive, anything else (`● name …`) the tool colour.
 pub(crate) fn tool_row_token(line: &str) -> &'static str {
+    // A change row under a tool (the shared preview, indented).
+    if let Some(change) = line.strip_prefix(teumi_mobile_core::view::TOOL_PREVIEW_INDENT) {
+        return preview_token(change);
+    }
     if line.starts_with('\u{2713}') {
         "success"
     } else if line.starts_with('\u{2717}') {
@@ -2208,8 +2711,115 @@ fn styled_line(model: Signal<Model>, at: Position, style: Style) -> impl IntoEle
     match style {
         Style::Bold => line.font_weight(FontWeight::BOLD),
         Style::Meta => line.italic(),
-        Style::Plain | Style::Tool | Style::Dim | Style::Welcome => line,
+        Style::Warning => line.font_weight(FontWeight::BOLD),
+        Style::Narration => line.italic(),
+        Style::Prompt => line.font_weight(FontWeight::BOLD),
+        Style::Plain
+        | Style::Tool
+        | Style::Dim
+        | Style::Code
+        | Style::Welcome
+        | Style::Mascot
+        | Style::Removed
+        | Style::Added => line,
     }
+}
+
+/// The user's prompt line: bold on the theme's `secondary` band across the
+/// whole row.
+fn prompt_line(model: Signal<Model>, at: Position) -> impl IntoElement {
+    view().bg(ui::tok("secondary")).child(styled_line(model, at, Style::Prompt))
+}
+
+/// The inline run in `slot` of the line at `at` (see [`MAX_SPANS`]).
+fn span_at(model: Signal<Model>, at: Position, slot: usize) -> Option<crate::md::Span> {
+    model.with(|m| m.lines.get(at.index()).and_then(|l| l.spans.get(slot).cloned()))
+}
+
+fn has_spans(model: Signal<Model>, at: Position) -> bool {
+    model.with(|m| m.lines.get(at.index()).is_some_and(|l| !l.spans.is_empty()))
+}
+
+/// The colour token of an inline run.
+fn span_token(kind: crate::md::SpanKind) -> &'static str {
+    use crate::md::SpanKind;
+    match kind {
+        SpanKind::Plain | SpanKind::Bold => "foreground",
+        SpanKind::Italic => "muted-foreground",
+        SpanKind::Code => "info",
+    }
+}
+
+/// A body line drawn as its inline runs: one paragraph whose children are
+/// the runs, two per slot (normal weight and bold; only one has text), so a
+/// recycled cell keeps its shape while the runs change.
+fn span_line(model: Signal<Model>, at: Position) -> impl IntoElement {
+    use crate::md::SpanKind;
+    let mut line = text("");
+    for slot in 0..MAX_SPANS {
+        let normal = text(move || {
+            span_at(model, at, slot)
+                .filter(|s| s.kind != SpanKind::Bold)
+                .map(|s| s.text)
+                .unwrap_or_default()
+        })
+        .text_color(move || {
+            token_ink(span_at(model, at, slot).map_or("foreground", |s| span_token(s.kind)))
+        });
+        let bold = text(move || {
+            span_at(model, at, slot)
+                .filter(|s| s.kind == SpanKind::Bold)
+                .map(|s| s.text)
+                .unwrap_or_default()
+        })
+        .font_weight(FontWeight::BOLD)
+        .text_color(move || token_ink("foreground"));
+        line = line.child(normal).child(bold);
+    }
+    line
+}
+
+/// A welcome row with its mascot row on the left ([`Style::Mascot`]): the
+/// native sprite view, one Cell of gap, then the banner text. Welcome rows
+/// are the whole transcript, so the row's position is its sprite row.
+fn mascot_line(model: Signal<Model>, at: Position) -> impl IntoElement {
+    let sprite = crate::mascot::Sprite::Icon;
+    view()
+        .flex_row()
+        .child(
+            native(crate::mascot::COMPONENT)
+                .prop("sprite", nsh_core::JsonValue::from("icon"))
+                .prop("row", move || nsh_core::JsonValue::from(at.index()))
+                .w(px(sprite.cols() as f32 * MASCOT_CELL_W))
+                .h(px(MASCOT_CELL_H))
+                .flex_shrink_0(),
+        )
+        .child(text(" "))
+        .child(styled_line(model, at, Style::Mascot))
+}
+
+/// One terminal Cell's size in points (NSH's default grid).
+pub(crate) const MASCOT_CELL_W: f32 = 8.0;
+pub(crate) const MASCOT_CELL_H: f32 = 16.0;
+
+/// Teumi's badge at the start of the openers row under the status bar,
+/// one row tall, with a Cell of gap after it; nothing under `NO_COLOR`.
+pub(crate) fn mascot_badge() -> impl IntoElement {
+    let sprite = crate::mascot::Sprite::Badge;
+    when(crate::mascot::enabled, move || {
+        view()
+            .flex_row()
+            .flex_shrink_0()
+            .child(
+                native(crate::mascot::COMPONENT)
+                    .prop("sprite", nsh_core::JsonValue::from("badge"))
+                    .prop("row", nsh_core::JsonValue::from(0))
+                    .w(px(sprite.cols() as f32 * MASCOT_CELL_W))
+                    .h(px(MASCOT_CELL_H))
+                    .flex_shrink_0(),
+            )
+            .child(text(" "))
+    })
 }
 
 /// One transcript cell. Cells are recycled, so each region reads the row
@@ -2225,8 +2835,20 @@ fn transcript_row(model: Signal<Model>, at: Position) -> impl IntoElement {
             move || styled_line(model, at, Style::Meta),
         ))
         .child(when(
-            move || is_style(model, at, Style::Plain),
+            move || is_style(model, at, Style::Plain) && !has_spans(model, at),
             move || styled_line(model, at, Style::Plain),
+        ))
+        .child(when(
+            move || is_style(model, at, Style::Plain) && has_spans(model, at),
+            move || span_line(model, at),
+        ))
+        .child(when(
+            move || is_style(model, at, Style::Code),
+            move || styled_line(model, at, Style::Code),
+        ))
+        .child(when(
+            move || is_style(model, at, Style::Warning),
+            move || styled_line(model, at, Style::Warning),
         ))
         .child(when(
             move || is_style(model, at, Style::Tool),
@@ -2236,40 +2858,141 @@ fn transcript_row(model: Signal<Model>, at: Position) -> impl IntoElement {
             move || is_style(model, at, Style::Dim),
             move || styled_line(model, at, Style::Dim),
         ))
+        .child(when(move || is_style(model, at, Style::Prompt), move || prompt_line(model, at)))
+        .child(when(
+            move || is_style(model, at, Style::Narration),
+            move || styled_line(model, at, Style::Narration),
+        ))
+        .child(when(
+            move || is_style(model, at, Style::Removed),
+            move || styled_line(model, at, Style::Removed),
+        ))
+        .child(when(
+            move || is_style(model, at, Style::Added),
+            move || styled_line(model, at, Style::Added),
+        ))
+        .child(when(move || is_style(model, at, Style::Mascot), move || mascot_line(model, at)))
 }
 
-pub(crate) fn header(model: Signal<Model>) -> View {
-    view()
-        .flex_row()
-        .when(WEB_CONTROLS, |v| v.flex_wrap())
-        .child(
-            text(move || model.with(|m| m.connection.clone()))
-                .text_color(move || token_ink("muted-foreground")),
-        )
-        .child(
-            text(move || model.with(|m| m.provider.clone()))
-                .text_color(move || token_ink("muted-foreground")),
-        )
-        .child(
-            text(move || model.with(|m| m.running.clone()))
-                .text_color(move || token_ink("muted-foreground")),
-        )
-        .child(
-            text(move || model.with(|m| m.spinner.clone()))
-                .text_color(move || token_ink("muted-foreground")),
-        )
-        .child(
-            text(move || model.with(|m| m.hint.clone()))
-                .text_color(move || token_ink("muted-foreground")),
-        )
-        .child(
-            text(move || model.with(|m| m.session.clone()))
-                .text_color(move || token_ink("muted-foreground")),
-        )
-        .child(
-            text(move || model.with(|m| m.goal.clone()))
-                .text_color(move || token_ink("muted-foreground")),
-        )
+/// The separator between the parts of one status bar group.
+pub const HEADER_SEPARATOR: &str = " \u{b7} ";
+
+/// One coloured run of the terminal's status bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BarSegment {
+    /// The theme token it is drawn in.
+    pub token: &'static str,
+    pub bold: bool,
+    pub text: String,
+}
+
+/// The most runs the status bar draws; the rest join the last one.
+pub const BAR_SLOTS: usize = 40;
+
+/// The separator between the status bar's groups.
+pub const BAR_SEPARATOR: &str = " \u{2502} ";
+
+/// The terminal's status bar as coloured runs, in groups split by
+/// [`BAR_SEPARATOR`]: the live run (spinner, running word, elapsed), the
+/// status parts (model bold, context coloured by how full it is, the
+/// folder), then the provider, the connection word (no address), the goal,
+/// and the key hint last. Empty groups are left out.
+pub fn status_bar(m: &Model) -> Vec<BarSegment> {
+    use teumi_mobile_core::view::StatusKind;
+    let seg = |token: &'static str, bold: bool, text: &str| BarSegment {
+        token,
+        bold,
+        text: text.to_string(),
+    };
+    let mut groups: Vec<Vec<BarSegment>> = Vec::new();
+    let live = [m.spinner.as_str(), m.running.as_str(), m.elapsed.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if m.is_running && !live.is_empty() {
+        groups.push(vec![seg("warning", true, &live)]);
+    }
+    let parts: Vec<BarSegment> = if m.status_parts.is_empty() {
+        (!m.status_line.is_empty())
+            .then(|| seg("foreground", false, &m.status_line))
+            .into_iter()
+            .collect()
+    } else {
+        m.status_parts
+            .iter()
+            .map(|p| match p.kind {
+                StatusKind::Model => seg("primary", true, &p.text),
+                StatusKind::Usage => seg("foreground", false, &p.text),
+                StatusKind::Setting => seg("muted-foreground", false, &p.text),
+                StatusKind::Context => seg("success", false, &p.text),
+                StatusKind::ContextHigh => seg("destructive", true, &p.text),
+                StatusKind::Warning => seg("warning", false, &p.text),
+                StatusKind::Folder => seg("info", false, &p.text),
+            })
+            .collect()
+    };
+    groups.push(parts);
+    let connection = m.connection.split(HEADER_SEPARATOR).next().unwrap_or("");
+    let mut about = Vec::new();
+    if !m.provider.is_empty() {
+        about.push(seg("muted-foreground", false, &m.provider));
+    }
+    if !connection.is_empty() {
+        let token = if connection == "connected" { "muted-foreground" } else { "warning" };
+        about.push(seg(token, false, connection));
+    }
+    if !m.goal.is_empty() {
+        about.push(seg("info", false, &m.goal));
+    }
+    groups.push(about);
+    if !m.is_running && !live.is_empty() {
+        groups.push(vec![seg("muted-foreground", false, &live)]);
+    }
+    if !m.hint.is_empty() {
+        groups.push(vec![seg("dim", false, &m.hint)]);
+    }
+    let mut out = Vec::new();
+    for group in groups.into_iter().filter(|g| !g.is_empty()) {
+        if !out.is_empty() {
+            out.push(seg("dim", false, BAR_SEPARATOR));
+        }
+        for (index, part) in group.into_iter().enumerate() {
+            if index > 0 {
+                out.push(seg("dim", false, HEADER_SEPARATOR));
+            }
+            out.push(part);
+        }
+    }
+    if out.len() > BAR_SLOTS {
+        let rest: String = out[BAR_SLOTS - 1..].iter().map(|s| s.text.as_str()).collect();
+        out.truncate(BAR_SLOTS - 1);
+        out.push(seg("muted-foreground", false, &rest));
+    }
+    out
+}
+
+fn bar_at(model: Signal<Model>, slot: usize) -> Option<BarSegment> {
+    model.with(|m| status_bar(m).into_iter().nth(slot))
+}
+
+/// The terminal's one-line status bar ([`status_bar`]): one paragraph of
+/// fixed run slots, two per slot (normal and bold; only one has text).
+pub(crate) fn status_bar_line(model: Signal<Model>) -> impl IntoElement {
+    let mut line = text("");
+    for slot in 0..BAR_SLOTS {
+        let normal = text(move || {
+            bar_at(model, slot).filter(|s| !s.bold).map(|s| s.text).unwrap_or_default()
+        })
+        .text_color(move || token_ink(bar_at(model, slot).map_or("foreground", |s| s.token)));
+        let bold = text(move || {
+            bar_at(model, slot).filter(|s| s.bold).map(|s| s.text).unwrap_or_default()
+        })
+        .font_weight(FontWeight::BOLD)
+        .text_color(move || token_ink(bar_at(model, slot).map_or("foreground", |s| s.token)));
+        line = line.child(normal).child(bold);
+    }
+    line
 }
 
 /// Up to `max` rows of `rows(model)`, one text element per slot. A slot
@@ -2325,7 +3048,7 @@ fn queue_rows(m: &Model) -> Vec<String> {
     m.queued
         .iter()
         .enumerate()
-        .map(|(i, q)| modron_mobile_core::view::queue_chip(i + 1, q))
+        .map(|(i, q)| teumi_mobile_core::view::queue_chip(i + 1, q))
         .collect()
 }
 
@@ -2357,8 +3080,29 @@ fn queue_chips(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl
     column
 }
 
+/// The live todo list's rows: the title and up to
+/// `teumi_mobile_core::view::TODO_MAX_ITEMS` items plus their fold rows.
+const TODO_SLOTS: usize = teumi_mobile_core::view::TODO_MAX_ITEMS + 2;
+
+fn todo_rows(m: &Model) -> Vec<String> {
+    m.todo.clone()
+}
+
+/// A todo row's colour by its mark: the title in the primary colour, the
+/// item in progress in the warning colour, finished items green, blocked
+/// ones red and waiting ones muted.
+fn todo_token(line: &str) -> &'static str {
+    match line.trim_start().chars().next() {
+        Some('\u{2713}') => "success",
+        Some('\u{25b8}') => "warning",
+        Some('\u{2717}') => "destructive",
+        Some('\u{25cb}') | Some('\u{2026}') => "muted-foreground",
+        _ => "primary",
+    }
+}
+
 fn steer_rows(m: &Model) -> Vec<String> {
-    m.pending_steers.iter().map(|s| modron_mobile_core::view::steer_echo(s)).collect()
+    m.pending_steers.iter().map(|s| teumi_mobile_core::view::steer_echo(s)).collect()
 }
 
 fn plan_line_rows(m: &Model) -> Vec<String> {
@@ -2371,8 +3115,31 @@ fn tool_rows(m: &Model) -> Vec<String> {
     m.tool_rows[start..].to_vec()
 }
 
+/// The mark that opens the terminal's error row, as on a failed tool row.
+pub const ERROR_MARK: &str = "\u{2717} ";
+
+/// The note rows: the core's last note, then its last error. The error row
+/// carries [`ERROR_MARK`] so it reads as an error, not as one more note.
 fn note_rows(m: &Model) -> Vec<String> {
-    m.notes.clone()
+    m.notes
+        .iter()
+        .map(|n| {
+            if m.error.as_deref() == Some(n.as_str()) {
+                format!("{ERROR_MARK}{n}")
+            } else {
+                n.clone()
+            }
+        })
+        .collect()
+}
+
+/// A note row's colour: an error row is destructive, other notes are dim.
+fn note_token(line: &str) -> &'static str {
+    if line.starts_with(ERROR_MARK) {
+        "destructive"
+    } else {
+        style_token(Style::Meta)
+    }
 }
 
 /// The live tool strip: the turn summary line, then the latest tool rows.
@@ -2557,10 +3324,10 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
                     .unwrap_or_default()
             })
         };
-        // Deny is the third option: the destructive token marks it.
+        // Deny is the last option: the destructive token marks it.
         let token = match i {
             0 => style_token(Style::Bold),
-            2 => "destructive",
+            3 => "destructive",
             _ => style_token(Style::Plain),
         };
         let actions = actions.clone();
@@ -2574,8 +3341,82 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
         .child(text(move || {
             model.with(|m| m.approval.as_ref().map(|a| a.args_summary.clone()).unwrap_or_default())
         }))
-        .child(view().flex_row().child(option(0)).child(option(1)).child(option(2)))
+        .child(preview_rows(model))
+        .child(
+            text(move || {
+                model.with(|m| m.approval.as_ref().map(|a| a.hint.clone()).unwrap_or_default())
+            })
+            .text_color(move || token_ink(style_token(Style::Meta))),
+        )
+        .child(if WEB_CONTROLS {
+            view().flex_row().child(option(0)).child(option(1)).child(option(2)).child(option(3))
+        } else {
+            // The terminal has no gap between flex children: a spacer keeps
+            // `y allow once`, `a allow all`, `s allow <tool> for session`
+            // and `n deny` apart.
+            view()
+                .flex_row()
+                .child(option(0))
+                .child(text(APPROVAL_OPTION_GAP))
+                .child(option(1))
+                .child(text(APPROVAL_OPTION_GAP))
+                .child(option(2))
+                .child(text(APPROVAL_OPTION_GAP))
+                .child(option(3))
+        })
 }
+
+/// The hint row of an approval: the steer hint, then the time left when the
+/// deadline is near.
+fn approval_hint(deadline_ms: Option<u64>, now_ms: u64) -> String {
+    match teumi_mobile_core::view::approval_deadline_note(deadline_ms, now_ms) {
+        Some(note) => format!("{} \u{b7} {note}", teumi_mobile_core::view::APPROVAL_STEER_HINT),
+        None => teumi_mobile_core::view::APPROVAL_STEER_HINT.to_string(),
+    }
+}
+
+/// Unix milliseconds now (the approval deadline's clock).
+/// Goes through `teumi_view::now_epoch_ms`, because `SystemTime::now`
+/// panics on wasm32-unknown-unknown (the web viewer).
+fn unix_ms_now() -> u64 {
+    teumi_view::now_epoch_ms().unwrap_or(0)
+}
+
+/// The approval's diff rows, one line each (clipped, never wrapped, so the
+/// strip keeps its height): removed text destructive, added text success,
+/// the "more lines" row dim.
+fn preview_rows(model: Signal<Model>) -> impl IntoElement {
+    let row = |m: &Model, i: usize| {
+        m.approval.as_ref().and_then(|a| a.preview.get(i).cloned()).unwrap_or_default()
+    };
+    let mut column = view().flex_col();
+    for i in 0..PREVIEW_SLOTS {
+        column = column.child(when(
+            move || model.with(|m| m.approval.as_ref().is_some_and(|a| a.preview.len() > i)),
+            move || {
+                text(move || model.with(|m| row(m, i)))
+                    .number_of_lines(1u32)
+                    .text_overflow(nsh_core::EllipsizeMode::Clip)
+                    .text_color(move || token_ink(preview_token(&model.with(|m| row(m, i)))))
+            },
+        ));
+    }
+    column
+}
+
+/// A diff row's colour token, by its mark.
+fn preview_token(line: &str) -> &'static str {
+    if line.starts_with("- ") {
+        "destructive"
+    } else if line.starts_with("+ ") {
+        "success"
+    } else {
+        style_token(Style::Meta)
+    }
+}
+
+/// The space between the terminal approval strip's options.
+const APPROVAL_OPTION_GAP: &str = "   ";
 
 /// The web-only composer controls: Queue beside the composer (queues the
 /// composer text, as Alt+Enter does), and Stop while a turn runs.
@@ -2728,7 +3569,17 @@ pub fn screen(
             if !task.is_empty() {
                 record_sent(&task);
             }
-            let action = submit_action(&task);
+            // A pending approval and plain text: deny the call and steer.
+            // Slash commands and `!` shell lines keep their own meaning.
+            let action = if model.with(|m| m.approval.is_some())
+                && !task.is_empty()
+                && !task.starts_with('/')
+                && parse_shell_input(&task).is_none()
+            {
+                UiAction::DenySteer(task.clone())
+            } else {
+                submit_action(&task)
+            };
             if !action_is_empty(&action) {
                 let _ = actions.send(action);
             }
@@ -2854,7 +3705,7 @@ pub fn screen(
         }))
         .child(swarm_slots(model, nav, actions.clone()))
         .child(row_slots(model, ATTACH_SLOTS, attachment_rows, dim_token, true))
-        .child(row_slots(model, NOTE_SLOTS, note_rows, dim_token, true))
+        .child(row_slots(model, NOTE_SLOTS, note_rows, note_token, true))
         .child(row_slots(model, STEER_SLOTS, steer_rows, dim_token, true))
         .child(when(
             move || model.with(|m| !m.reasoning.is_empty()),
@@ -2866,10 +3717,11 @@ pub fn screen(
         .child(when(
             move || model.with(|m| !m.streaming.is_empty()),
             move || {
-                text(move || model.with(|m| m.streaming.clone()))
+                text(move || model.with(|m| assistant_marked(&m.streaming)))
                     .text_color(move || token_ink("foreground"))
             },
         ))
+        .child(row_slots(model, TODO_SLOTS, todo_rows, todo_token, false))
         .child(when(move || model.with(|m| m.approval.is_some()), {
             let actions = actions.clone();
             move || approval_strip(model, actions.clone())
@@ -2880,10 +3732,43 @@ pub fn screen(
         }))
         .child(slash_list(draft, nav, actions.clone()))
         .child(queue_chips(model, actions.clone()))
-        .child(composer)
+        .child(composer_box(composer))
         .child(composer_controls(model, draft, actions))
         .into_element()
 }
+
+/// The terminal composer's prompt mark, before the first line.
+pub const PROMPT_GLYPH: &str = "\u{276f} ";
+
+/// The terminal composer: a rule above and below, the prompt mark, then the
+/// input. The status surface sits under it (`screens::chat_frame`), so what
+/// you type and what the session is doing are read in one place.
+fn composer_box(composer: impl IntoElement) -> impl IntoElement {
+    view()
+        .flex_col()
+        .w_full()
+        .child(rule())
+        .child(
+            view()
+                .flex_row()
+                .w_full()
+                .child(text(PROMPT_GLYPH).text_color(move || token_ink(style_token(Style::Bold))))
+                .child(view().flex_1().child(composer)),
+        )
+        .child(rule())
+}
+
+/// A horizontal rule across the terminal: one line of box drawing, clipped
+/// to the width (NSH's terminal draws no border on a small box).
+fn rule() -> impl IntoElement {
+    text(RULE_LINE.as_str())
+        .number_of_lines(1u32)
+        .text_overflow(nsh_core::EllipsizeMode::Clip)
+        .text_color(move || token_ink("muted-foreground"))
+}
+
+/// Wider than any terminal; `rule` clips it.
+static RULE_LINE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "\u{2500}".repeat(512));
 
 /// The live sub-agent rows. On the web each row is a button that opens its
 /// agent screen; the terminal opens the first agent with Ctrl+A.
@@ -2932,10 +3817,40 @@ pub(crate) fn slash_row_label(row: &str, selected: bool) -> String {
     format!("{}{row}", if selected { "> " } else { "  " })
 }
 
+/// The terminal's command rows: the usage padded to one column (the widest
+/// usage, at most [`SLASH_USAGE_W`]), two spaces, then the description.
+/// `@file` rows are shown as they are.
+pub fn slash_display_rows(items: &suggest::Items) -> Vec<String> {
+    if items.columns.is_empty() {
+        return items.rows.clone();
+    }
+    let width = items
+        .columns
+        .iter()
+        .map(|(usage, _)| usage.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(SLASH_USAGE_W);
+    items.columns.iter().map(|(usage, about)| format!("{usage:<width$}  {about}")).collect()
+}
+
+/// The footer under a list window: how many rows sit above and below it.
+pub fn slash_more_label(len: usize, start: usize, slots: usize) -> String {
+    let above = start;
+    let below = len.saturating_sub(start + slots);
+    match (above, below) {
+        (0, 0) => String::new(),
+        (0, b) => format!("\u{2193} {b} more"),
+        (a, 0) => format!("\u{2191} {a} more"),
+        (a, b) => format!("\u{2191} {a} \u{b7} \u{2193} {b} more"),
+    }
+}
+
 /// The suggestions above the composer: command suggestions (`usage - about`)
 /// or `@file` paths, the selected one marked with `> `, a window of
 /// SLASH_SLOTS rows around the selection. Esc hides them. On the web a tap
-/// completes a command.
+/// completes a command. The terminal aligns the command column, keeps each
+/// row to one line, colours the selection and counts the rows out of view.
 fn slash_list(
     draft: Signal<String>,
     nav: Signal<NavView>,
@@ -2956,6 +3871,35 @@ fn slash_list(
                     let selected = nav.with(|n| n.slash_selected) == at;
                     items().rows.get(at).map(|r| slash_row_label(r, selected)).unwrap_or_default()
                 };
+                if !WEB_CONTROLS {
+                    let shown = move || {
+                        let at = start() + i;
+                        let selected = nav.with(|n| n.slash_selected) == at;
+                        slash_display_rows(&items())
+                            .get(at)
+                            .map(|r| {
+                                if selected {
+                                    format!("{PROMPT_GLYPH}{r}")
+                                } else {
+                                    format!("  {r}")
+                                }
+                            })
+                            .unwrap_or_default()
+                    };
+                    let token = move || {
+                        if nav.with(|n| n.slash_selected) == start() + i {
+                            style_token(Style::Bold)
+                        } else {
+                            style_token(Style::Plain)
+                        }
+                    };
+                    return view().child(
+                        text(shown)
+                            .number_of_lines(1u32)
+                            .text_overflow(nsh_core::EllipsizeMode::Clip)
+                            .text_color(move || token_ink(token())),
+                    );
+                }
                 let row = view()
                     .child(text(label).text_color(move || token_ink(style_token(Style::Plain))));
                 if WEB_CONTROLS {
@@ -2970,7 +3914,13 @@ fn slash_list(
             },
         ));
     }
-    column
+    column.child(when(
+        move || !WEB_CONTROLS && !nav.with(|n| n.slash_hidden) && items().names.len() > SLASH_SLOTS,
+        move || {
+            text(move || slash_more_label(items().names.len(), start(), SLASH_SLOTS))
+                .text_color(move || token_ink(style_token(Style::Meta)))
+        },
+    ))
 }
 
 /// An empty send is dropped; every other action goes to the driver.
@@ -2982,6 +3932,163 @@ fn action_is_empty(action: &UiAction) -> bool {
 mod tests {
     use super::*;
     use crate::nav::Screen;
+
+    #[test]
+    fn a_committed_edit_shows_its_diff_under_the_title() {
+        let event = teumi_view::ToolEvent {
+            name: "edit".into(),
+            title: Some("src/cart.js".into()),
+            done: true,
+            output: vec!["edited".into()],
+            output_lines: 1,
+            changes: vec![
+                "- return a;".into(),
+                "+ return b;".into(),
+                "\u{2026} 5 more lines".into(),
+            ],
+            ..teumi_view::ToolEvent::default()
+        };
+        let lines = tool_blocks(&[], &[event], true);
+        let shown: Vec<(Style, &str)> = lines.iter().map(|l| (l.style, l.text.as_str())).collect();
+        assert_eq!(shown[1], (Style::Removed, "    - return a;"));
+        assert_eq!(shown[2], (Style::Added, "    + return b;"));
+        assert_eq!(shown[3], (Style::Dim, "    \u{2026} 5 more lines"));
+        assert_eq!(shown.len(), 4, "the one-line result gives way to the diff: {shown:?}");
+    }
+
+    #[test]
+    fn a_bash_call_that_changed_files_shows_a_diff_per_file_under_the_title() {
+        let event = teumi_view::ToolEvent {
+            name: "bash".into(),
+            title: Some("sed -i s/a/c/ a.js".into()),
+            done: true,
+            exit: Some(0),
+            output: vec!["done".into()],
+            output_lines: 1,
+            changes: vec!["a.js".into(), "- let a;".into(), "+ let c;".into()],
+            ..teumi_view::ToolEvent::default()
+        };
+        let lines = tool_blocks(&[], &[event], true);
+        let shown: Vec<(Style, &str)> = lines.iter().map(|l| (l.style, l.text.as_str())).collect();
+        assert_eq!(shown[1], (Style::Dim, "    a.js"));
+        assert_eq!(shown[2], (Style::Removed, "    - let a;"));
+        assert_eq!(shown[3], (Style::Added, "    + let c;"));
+        assert!(shown[4].1.contains("done"), "the output preview follows: {shown:?}");
+    }
+
+    fn assistant_rows(text: &str) -> Vec<RenderedRow> {
+        vec![RenderedRow {
+            entry: TranscriptEntry::Assistant { text: text.into() },
+            lines: vec![text.into()],
+        }]
+    }
+
+    #[test]
+    fn assistant_text_wraps_to_the_terminal_and_hangs_under_the_mark() {
+        let text = "A paragraph that is long enough to wrap around the edge.\n\n\
+                    - a bullet that is long enough to wrap around the edge too\n\
+                    | A | B |\n|---|---|\n| one fairly long cell of text | another long cell of text |";
+        let history = assistant_rows(text);
+        for cols in [40usize, 70, 120] {
+            let lines = terminal_turns_at(transcript_lines(&history), &history, cols);
+            for line in &lines {
+                assert!(line.text.chars().count() < cols, "{cols}: {:?}", line.text);
+            }
+        }
+        let lines = terminal_turns_at(transcript_lines(&history), &history, 30);
+        assert!(lines[0].text.starts_with(ASSISTANT_MARK));
+        assert!(lines[1].text.starts_with("  ") && !lines[1].text.starts_with(ASSISTANT_MARK));
+        let bullet = lines.iter().position(|l| l.text.contains('\u{2022}')).expect("bullet");
+        assert!(lines[bullet + 1].text.starts_with("    "), "{:?}", lines[bullet + 1].text);
+    }
+
+    #[test]
+    fn a_large_tool_group_keeps_its_summary_and_shows_failures_and_the_tail() {
+        use teumi_view::ToolEvent;
+        let mut events: Vec<ToolEvent> = (0..12)
+            .map(|i| ToolEvent {
+                name: "glob".into(),
+                done: true,
+                title: Some(format!("p{i}")),
+                ..ToolEvent::default()
+            })
+            .collect();
+        events[2].is_error = true;
+        events[2].output = vec!["no such directory".into()];
+        events[2].output_lines = 1;
+        let summary = vec![Line::new(Style::Tool, "\u{23fa} 12 tools \u{b7} glob \u{d7}12")];
+        let lines = tool_blocks(&summary, &events, false);
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "\u{23fa} 12 tools \u{b7} glob \u{d7}12",
+                "\u{2717} glob  p2",
+                "  \u{23bf} no such directory",
+                "\u{2713} glob  p9",
+                "\u{2713} glob  p10",
+                "\u{2713} glob  p11",
+            ]
+        );
+    }
+
+    fn bar_text(m: &Model) -> String {
+        status_bar(m).into_iter().map(|s| s.text).collect()
+    }
+
+    #[test]
+    fn the_status_bar_colours_each_part_and_keeps_the_address_out() {
+        use teumi_mobile_core::view::{StatusKind, StatusPart};
+        let m = Model {
+            is_running: true,
+            running: "running".into(),
+            elapsed: "4s".into(),
+            provider: "zai".into(),
+            connection: "connected \u{b7} ws://127.0.0.1:7699 \u{b7} started by teumi-app".into(),
+            hint: "esc to interrupt".into(),
+            status_parts: vec![
+                StatusPart { kind: StatusKind::Model, text: "glm-5.4".into() },
+                StatusPart { kind: StatusKind::Usage, text: "2k tok".into() },
+                StatusPart { kind: StatusKind::ContextHigh, text: "ctx 92%!".into() },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            bar_text(&m),
+            "running 4s \u{2502} glm-5.4 \u{b7} 2k tok \u{b7} ctx 92%! \u{2502} zai \u{b7} connected \u{2502} esc to interrupt"
+        );
+        let bar = status_bar(&m);
+        let find = |t: &str| bar.iter().find(|s| s.text == t).cloned().expect(t);
+        assert_eq!((find("glm-5.4").token, find("glm-5.4").bold), ("primary", true));
+        assert_eq!((find("ctx 92%!").token, find("ctx 92%!").bold), ("destructive", true));
+        assert_eq!(find("running 4s").token, "warning");
+        assert_eq!(find("connected").token, "muted-foreground");
+    }
+
+    #[test]
+    fn a_lost_connection_is_a_warning_and_idle_time_moves_to_the_end() {
+        let m = Model {
+            running: "idle".into(),
+            connection: "reconnecting".into(),
+            status_line: "claude-opus-5".into(),
+            ..Default::default()
+        };
+        assert_eq!(bar_text(&m), "claude-opus-5 \u{2502} reconnecting \u{2502} idle");
+        let bar = status_bar(&m);
+        assert_eq!(bar.iter().find(|s| s.text == "reconnecting").unwrap().token, "warning");
+    }
+
+    #[test]
+    fn the_status_bar_never_drops_text_past_its_slots() {
+        use teumi_mobile_core::view::{StatusKind, StatusPart};
+        let parts: Vec<StatusPart> = (0..60)
+            .map(|i| StatusPart { kind: StatusKind::Usage, text: format!("p{i}") })
+            .collect();
+        let m = Model { status_parts: parts, ..Default::default() };
+        let bar = status_bar(&m);
+        assert_eq!(bar.len(), BAR_SLOTS);
+        assert!(bar_text(&m).ends_with("p59"));
+    }
 
     /// Serializes the tests that touch this module's process-global state (the
     /// chat statics, the prompt guard, the clipboard offer, `link()`). Each such
@@ -3006,6 +4113,7 @@ mod tests {
         selected_model: None,
         first_agent: None,
         agent_live: false,
+        agent_transcript: None,
         confirming: false,
         running: false,
         recalling: false,
@@ -3068,10 +4176,10 @@ mod tests {
             Routed::Action(UiAction::Interrupt)
         );
         // A pending approval is denied first.
-        let pending = KeyFacts { approval_options: Some(3), ..scrolled.clone() };
+        let pending = KeyFacts { approval_options: Some(4), ..scrolled.clone() };
         assert_eq!(
             route_key(Key::Escape, false, false, pending, ""),
-            Routed::Action(UiAction::Decide(2))
+            Routed::Action(UiAction::Decide(3))
         );
         // Open suggestions close first.
         let suggesting = KeyFacts { slash_len: 4, ..scrolled };
@@ -3102,35 +4210,35 @@ mod tests {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         // Inside the window, y / a / n and Esc (deny) are consumed: Ignored,
         // never Composer and never an action.
-        for c in ['y', 'a', 'n'] {
+        for c in ['y', 'a', 's', 'n'] {
             assert_eq!(
-                route_key(Key::Char(c), false, false, guarded(approval(3)), ""),
+                route_key(Key::Char(c), false, false, guarded(approval(4)), ""),
                 Routed::Ignored,
                 "{c}"
             );
         }
-        assert_eq!(route_key(Key::Escape, false, false, guarded(approval(3)), ""), Routed::Ignored);
+        assert_eq!(route_key(Key::Escape, false, false, guarded(approval(4)), ""), Routed::Ignored);
         assert_eq!(route_key(Key::Char('r'), false, false, guarded(plan()), ""), Routed::Ignored);
         assert_eq!(route_key(Key::Char('y'), false, false, guarded(plan()), ""), Routed::Ignored);
         // Keys that are not decisions still reach the composer or their own use.
-        assert_eq!(route_key(Key::Char('x'), false, false, guarded(approval(3)), ""), composer());
-        assert_eq!(route_key(Key::Enter, false, false, guarded(approval(3)), "x"), composer());
-        assert_eq!(route_key(Key::Char('r'), false, false, guarded(approval(3)), ""), composer());
+        assert_eq!(route_key(Key::Char('x'), false, false, guarded(approval(4)), ""), composer());
+        assert_eq!(route_key(Key::Enter, false, false, guarded(approval(4)), "x"), composer());
+        assert_eq!(route_key(Key::Char('r'), false, false, guarded(approval(4)), ""), composer());
         assert_eq!(route_key(Key::Char('n'), false, false, guarded(plan()), ""), composer());
         // A chord is not a decision.
-        assert_eq!(route_key(Key::Char('a'), false, true, guarded(approval(3)), ""), composer());
+        assert_eq!(route_key(Key::Char('a'), false, true, guarded(approval(4)), ""), composer());
     }
 
     #[test]
     fn once_the_window_is_closed_the_same_keys_decide() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
-            route_key(Key::Char('y'), false, false, approval(3), ""),
+            route_key(Key::Char('y'), false, false, approval(4), ""),
             Routed::Action(UiAction::Decide(0))
         );
         assert_eq!(
-            route_key(Key::Escape, false, false, approval(3), ""),
-            Routed::Action(UiAction::Decide(2))
+            route_key(Key::Escape, false, false, approval(4), ""),
+            Routed::Action(UiAction::Decide(3))
         );
         assert_eq!(
             route_key(Key::Char('y'), false, false, plan(), ""),
@@ -3188,11 +4296,11 @@ mod tests {
     #[test]
     fn escape_with_an_approval_denies_it_before_anything_else() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        // Deny is the third decision ("n"), the last option in protocol order.
-        let deny = Routed::Action(UiAction::Decide(2));
-        assert_eq!(route_key(Key::Escape, false, false, approval(3), ""), deny);
+        // Deny is the fourth decision ("n"), the last option in protocol order.
+        let deny = Routed::Action(UiAction::Decide(3));
+        assert_eq!(route_key(Key::Escape, false, false, approval(4), ""), deny);
         assert_eq!(
-            route_key(Key::Escape, false, false, KeyFacts { running: true, ..approval(3) }, ""),
+            route_key(Key::Escape, false, false, KeyFacts { running: true, ..approval(4) }, ""),
             deny
         );
         let two = route_key(Key::Escape, false, false, approval(2), "");
@@ -3243,7 +4351,7 @@ mod tests {
     #[test]
     fn enter_reaches_the_composer_so_shift_enter_can_add_a_line() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(route_key(Key::Enter, false, false, approval(3), "x"), Routed::Composer);
+        assert_eq!(route_key(Key::Enter, false, false, approval(4), "x"), Routed::Composer);
         assert_eq!(route_key(Key::Enter, false, false, NONE, "a\nb"), Routed::Composer);
     }
 
@@ -3312,37 +4420,77 @@ mod tests {
     #[test]
     fn chords_pass_to_the_composer() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(route_key(Key::Char('a'), false, true, approval(3), ""), composer());
+        assert_eq!(route_key(Key::Char('a'), false, true, approval(4), ""), composer());
         assert_eq!(route_key(Key::Escape, false, true, NONE, ""), composer());
+    }
+
+    #[test]
+    fn the_approval_hint_says_how_to_steer_and_when_time_runs_out() {
+        assert_eq!(approval_hint(None, 0), "type to deny and steer");
+        assert_eq!(approval_hint(Some(600_000), 0), "type to deny and steer");
+        assert_eq!(
+            approval_hint(Some(20_000), 0),
+            "type to deny and steer \u{b7} auto-denies in 20s"
+        );
     }
 
     #[test]
     fn approval_keys_decide_their_options_in_order() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
-            route_key(Key::Char('y'), false, false, approval(3), ""),
+            route_key(Key::Char('y'), false, false, approval(4), ""),
             Routed::Action(UiAction::Decide(0))
         );
         assert_eq!(
-            route_key(Key::Char('a'), false, false, approval(3), ""),
+            route_key(Key::Char('a'), false, false, approval(4), ""),
             Routed::Action(UiAction::Decide(1))
         );
         assert_eq!(
-            route_key(Key::Char('n'), false, false, approval(3), ""),
+            route_key(Key::Char('s'), false, false, approval(4), ""),
             Routed::Action(UiAction::Decide(2))
+        );
+        assert_eq!(
+            route_key(Key::Char('n'), false, false, approval(4), ""),
+            Routed::Action(UiAction::Decide(3))
+        );
+    }
+
+    #[test]
+    fn typing_during_an_approval_is_a_steer_not_a_decision() {
+        let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // Once the composer holds text, y / a / s / n are letters.
+        for c in ['y', 'a', 's', 'n'] {
+            assert_eq!(
+                route_key(Key::Char(c), false, false, approval(4), "use"),
+                composer(),
+                "{c}"
+            );
+        }
+        // Even inside the type-ahead window a letter of a typed steer is the
+        // composer's, never swallowed.
+        assert_eq!(
+            route_key(Key::Char('a'), false, false, guarded(approval(4)), "use"),
+            composer()
+        );
+        // Enter reaches the composer, whose submit denies and steers.
+        assert_eq!(route_key(Key::Enter, false, false, approval(4), "use staging"), composer());
+        // Esc still denies, text or not.
+        assert_eq!(
+            route_key(Key::Escape, false, false, approval(4), "use staging"),
+            Routed::Action(UiAction::Decide(3))
         );
     }
 
     #[test]
     fn an_approval_key_beyond_the_option_count_is_the_composers() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(route_key(Key::Char('n'), false, false, approval(2), ""), composer());
+        assert_eq!(route_key(Key::Char('s'), false, false, approval(2), ""), composer());
     }
 
     #[test]
     fn an_approval_takes_precedence_over_a_plan() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let both = KeyFacts { approval_options: Some(3), plan_pending: true, ..NONE };
+        let both = KeyFacts { approval_options: Some(4), plan_pending: true, ..NONE };
         assert_eq!(
             route_key(Key::Char('y'), false, false, both.clone(), ""),
             Routed::Action(UiAction::Decide(0))
@@ -3439,9 +4587,44 @@ mod tests {
     }
 
     #[test]
+    fn a_first_run_welcome_names_theme_and_help_above_the_closing_blank() {
+        let s = ViewModelSnapshot { model: "m1".into(), ..Default::default() };
+        let plain = welcome_banner(&s, false);
+        let first = welcome_banner(&s, true);
+        assert_eq!(first.len(), plain.len() + 1);
+        let hint = &first[first.len() - 2];
+        assert!(hint.contains("/theme") && hint.contains("/help"), "{hint}");
+        assert_eq!(first.last().map(String::as_str), Some(""));
+        assert!(!plain.iter().any(|l| l.contains("new here")));
+    }
+
+    #[test]
+    fn git_branch_reads_head_from_the_repo_or_a_worktree() {
+        let root = std::env::temp_dir().join(format!("teumi-branch-{}", std::process::id()));
+        let repo = root.join("repo");
+        let nested = repo.join("src").join("deep");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature/x\n").unwrap();
+        assert_eq!(git_branch(nested.to_str().unwrap()).as_deref(), Some("feature/x"));
+
+        let tree = root.join("tree");
+        let meta = root.join("meta");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&meta).unwrap();
+        std::fs::write(meta.join("HEAD"), "ref: refs/heads/task-1\n").unwrap();
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", meta.display())).unwrap();
+        assert_eq!(git_branch(tree.to_str().unwrap()).as_deref(), Some("task-1"));
+
+        std::fs::write(repo.join(".git/HEAD"), "0123abcd\n").unwrap();
+        assert_eq!(git_branch(repo.to_str().unwrap()), None, "a detached HEAD names no branch");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_blank_idle_session_shows_the_welcome_banner() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let welcome = modron_mobile_core::view::welcome_lines("m1", env!("CARGO_PKG_VERSION"));
+        let welcome = teumi_mobile_core::view::welcome_lines("m1", env!("CARGO_PKG_VERSION"));
         let blank = ViewModelSnapshot { model: "m1".into(), ..Default::default() };
         assert_eq!(Model::from_snapshot(&blank).lines.len(), welcome.len());
         let running = ViewModelSnapshot { model: "m1".into(), running: true, ..Default::default() };
@@ -3449,6 +4632,49 @@ mod tests {
             Model::from_snapshot(&running).lines.is_empty(),
             "a running blank session shows nothing"
         );
+    }
+
+    #[test]
+    fn change_rows_in_the_tool_panel_take_the_diff_colours() {
+        assert_eq!(tool_row_token("\u{2713} edit \u{2014} 12 B"), "success");
+        assert_eq!(tool_row_token("    - old line"), "destructive");
+        assert_eq!(tool_row_token("    + new line"), "success");
+        assert_eq!(tool_row_token("    $ cargo test"), style_token(Style::Meta));
+        assert_eq!(tool_row_token("\u{25cf} bash \u{2026}"), "tool");
+    }
+
+    #[test]
+    fn slash_rows_align_the_command_column() {
+        let items = suggest::Items {
+            file: false,
+            names: vec!["help".into(), "model".into()],
+            rows: Vec::new(),
+            columns: vec![
+                ("/help".into(), "show help".into()),
+                ("/model <name>".into(), "switch model".into()),
+            ],
+        };
+        assert_eq!(
+            slash_display_rows(&items),
+            vec!["/help          show help", "/model <name>  switch model"]
+        );
+    }
+
+    #[test]
+    fn the_slash_footer_counts_rows_out_of_view() {
+        assert_eq!(slash_more_label(5, 0, 8), "");
+        assert_eq!(slash_more_label(20, 0, 8), "\u{2193} 12 more");
+        assert_eq!(slash_more_label(20, 12, 8), "\u{2191} 12 more");
+        assert_eq!(slash_more_label(20, 4, 8), "\u{2191} 4 \u{b7} \u{2193} 8 more");
+    }
+
+    #[test]
+    fn the_elapsed_label_counts_seconds_then_minutes() {
+        use std::time::Duration;
+        assert_eq!(elapsed_label(Duration::from_millis(900)), "0s");
+        assert_eq!(elapsed_label(Duration::from_secs(42)), "42s");
+        assert_eq!(elapsed_label(Duration::from_secs(65)), "1m 05s");
+        assert_eq!(elapsed_label(Duration::from_secs(600)), "10m 00s");
     }
 
     #[test]
@@ -3495,7 +4721,7 @@ mod tests {
     #[test]
     fn backspace_dequeues_while_an_approval_waits() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let both = KeyFacts { approval_options: Some(3), queued: 2, ..NONE };
+        let both = KeyFacts { approval_options: Some(4), queued: 2, ..NONE };
         assert_eq!(
             route_key(Key::Backspace, false, false, both.clone(), ""),
             Routed::Action(UiAction::Dequeue(1))
@@ -3531,7 +4757,7 @@ mod tests {
     #[test]
     fn f2_opens_settings_and_ctrl_o_opens_sessions_from_any_screen() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        for facts in [NONE, sessions(false), settings(None), approval(3)] {
+        for facts in [NONE, sessions(false), settings(None), approval(4)] {
             assert_eq!(
                 route_key(Key::F2, false, false, facts.clone(), ""),
                 Routed::Nav(NavStep::Open(Screen::Settings))
@@ -3709,6 +4935,17 @@ mod auth_key_tests {
     }
 
     #[test]
+    fn u_reuses_another_tool_s_sign_in_and_is_typed_once_the_key_entry_is_open() {
+        let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let on_row = KeyFacts { selected_index: 0, ..auth(false) };
+        assert_eq!(
+            route_key(Key::Char('u'), false, false, on_row, ""),
+            Routed::Nav(NavStep::ReuseRow(0))
+        );
+        assert_eq!(route_key(Key::Char('u'), false, false, auth(true), ""), Routed::Composer);
+    }
+
+    #[test]
     fn k_opens_the_key_entry_on_any_row_and_the_key_is_typed_once_open() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let on_row = KeyFacts { selected_index: 1, ..auth(false) };
@@ -3742,9 +4979,9 @@ mod auth_key_tests {
 #[cfg(test)]
 mod first_run_tests {
     use super::*;
-    use modron_mobile_core::view::AUTH_NOT_CONFIGURED;
-    use modron_mobile_core::ViewModelSnapshot;
-    use modron_protocol::AuthProviderWire;
+    use teumi_mobile_core::view::AUTH_NOT_CONFIGURED;
+    use teumi_mobile_core::ViewModelSnapshot;
+    use teumi_protocol::AuthProviderWire;
 
     /// The first-run screen opens over Chat on the first snapshot with rows,
     /// and Esc closes it on the terminal host's route (no connection needed).
@@ -3791,7 +5028,7 @@ mod wheel_tests {
 #[cfg(test)]
 mod shell_input_tests {
     use super::*;
-    use modron_mobile_core::view::entry_lines;
+    use teumi_mobile_core::view::entry_lines;
 
     #[test]
     fn bang_is_shared_and_double_bang_is_private() {
@@ -3847,7 +5084,7 @@ mod shell_input_tests {
             private: true,
         };
         let lines = entry_lines(&entry);
-        assert_eq!(lines[0], format!("$ env [{}]", modron_view::PRIVATE_SHELL_MARK));
+        assert_eq!(lines[0], format!("$ env [{}]", teumi_view::PRIVATE_SHELL_MARK));
     }
 }
 
@@ -3866,7 +5103,7 @@ static STAGED: Mutex<Vec<Staged>> = Mutex::new(Vec::new());
 
 /// The chip text: `[img name · size]`, the size through the shared formatter.
 pub fn chip_label(name: &str, bytes: u64) -> String {
-    format!("[img {name} \u{b7} {}]", modron_view::human_bytes(bytes))
+    format!("[img {name} \u{b7} {}]", teumi_view::human_bytes(bytes))
 }
 
 /// Stages an image for the next submit.
@@ -3993,8 +5230,8 @@ mod esc_tests {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         // A pending approval is denied first, even with text in the composer.
         assert_eq!(
-            esc(KeyFacts { approval_options: Some(3), ..idle() }, "hi"),
-            Routed::Action(UiAction::Decide(2))
+            esc(KeyFacts { approval_options: Some(4), ..idle() }, "hi"),
+            Routed::Action(UiAction::Decide(3))
         );
         // A pending plan takes nothing.
         assert_eq!(esc(KeyFacts { plan_pending: true, ..idle() }, "hi"), Routed::Ignored);

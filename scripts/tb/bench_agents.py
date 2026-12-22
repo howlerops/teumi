@@ -1,4 +1,4 @@
-"""Terminal-Bench adapters for an agent-vs-agent comparison (modron, omp).
+"""Terminal-Bench adapters for an agent-vs-agent comparison (teumi, omp).
 
 Both agents run the same way so the numbers are comparable:
 
@@ -19,7 +19,7 @@ Env (host side):
                         (default http://172.17.0.1:8787)
   BENCH_RELAY_HOST_URL  relay as seen from the host (default
                         http://127.0.0.1:8787)
-  MODRON_TB_BINARY      musl-static modron binary
+  TEUMI_TB_BINARY      musl-static teumi binary
   BENCH_OMP_BUNDLE      tar with bin/bun and node_modules/ (see compare.sh)
   BENCH_CA_BUNDLE       optional PEM bundle to trust inside task containers,
                         for hosts whose outbound HTTPS is re-signed by an
@@ -184,25 +184,25 @@ class RelayAgent(BaseAgent):
         )
 
 
-class ModronAgent(RelayAgent):
-    AGENT = "modron"
-    BINARY = "/usr/local/bin/modron"
-    HOME = "/tmp/modron-home"
+class TeumiAgent(RelayAgent):
+    AGENT = "teumi"
+    BINARY = "/usr/local/bin/teumi"
+    HOME = "/tmp/teumi-home"
 
     def install(self, session: TmuxSession) -> None:
         binary = Path(
             os.environ.get(
-                "MODRON_TB_BINARY",
-                "target/x86_64-unknown-linux-musl/release/modron",
+                "TEUMI_TB_BINARY",
+                "target/x86_64-unknown-linux-musl/release/teumi",
             )
         ).resolve()
         if not binary.is_file():
             raise FileNotFoundError(
-                f"modron Linux binary not found at {binary}; build it with "
-                "cargo build --release -p modron-cli --target x86_64-unknown-linux-musl"
+                f"teumi Linux binary not found at {binary}; build it with "
+                "cargo build --release -p teumi-cli --target x86_64-unknown-linux-musl"
             )
         session.copy_to_container(
-            [binary], container_dir="/usr/local/bin", container_filename="modron"
+            [binary], container_dir="/usr/local/bin", container_filename="teumi"
         )
 
     def command(self, tag: str) -> str:

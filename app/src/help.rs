@@ -2,8 +2,8 @@
 //! screen prints it, and the key-router test iterates it, so help cannot
 //! drift from behaviour. Slash commands come from [`crate::slash::all`].
 
-use modron_mobile_core::view::WELCOME_TAGLINE;
-use modron_view::slash::{slash_help_lines, slash_lookup};
+use teumi_mobile_core::view::WELCOME_TAGLINE;
+use teumi_view::slash::{slash_help_lines, slash_lookup};
 use uuid::Uuid;
 
 use crate::chat::{Key, KeyFacts, Routed, ScrollStep, ToolsStep, UiAction};
@@ -281,12 +281,12 @@ pub fn bindings() -> Vec<Binding> {
             expect: || Routed::Scroll(ScrollStep::Top),
         },
         Binding {
-            label: "y / a / n",
+            label: "y / a / s / n",
             what: "decide the pending approval",
             key: Key::Char('y'),
             chord: false,
             alt: false,
-            facts: || with(|f| f.approval_options = Some(3)),
+            facts: || with(|f| f.approval_options = Some(4)),
             draft: "",
             expect: || Routed::Action(UiAction::Decide(0)),
         },
@@ -461,6 +461,21 @@ pub fn bindings() -> Vec<Binding> {
             expect: || Routed::Nav(NavStep::AskKill),
         },
         Binding {
+            label: "o",
+            what: "open an ended sub-agent's own session (its transcript)",
+            key: Key::Char('o'),
+            chord: false,
+            alt: false,
+            facts: || {
+                with(|f| {
+                    f.screen = Screen::Agent;
+                    f.agent_transcript = Some(session_id());
+                })
+            },
+            draft: "",
+            expect: || Routed::Nav(NavStep::Attach(session_id())),
+        },
+        Binding {
             label: "y / n",
             what: "confirm or cancel the pending delete or kill",
             key: Key::Char('y'),
@@ -492,6 +507,16 @@ pub fn bindings() -> Vec<Binding> {
             }),
             draft: "",
             expect: || Routed::Nav(NavStep::AskSettingRemove(0)),
+        },
+        Binding {
+            label: "u (credentials)",
+            what: "reuses a sign-in another tool on this machine holds (Claude Code, Codex CLI) for the selected provider",
+            key: Key::Char('u'),
+            chord: false,
+            alt: false,
+            facts: || with(|f| f.screen = Screen::Auth),
+            draft: "",
+            expect: || Routed::Nav(NavStep::ReuseRow(0)),
         },
         Binding {
             label: "d (credentials)",

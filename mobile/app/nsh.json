@@ -1,6 +1,6 @@
 {
-  "name": "Modron Remote",
-  "id": "com.example.modronremote",
+  "name": "Teumi Remote",
+  "id": "com.example.teumiremote",
   "version": "0.1.2",
   "build": 1,
   "rust": "."

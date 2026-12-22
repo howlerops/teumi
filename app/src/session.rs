@@ -15,9 +15,6 @@
 //! the session it had. [`Status::reconnecting`] tells the terminal host that
 //! Esc may leave.
 
-use modron_mobile_core::view::{
-    connection_address_label, no_session_to_continue, NO_SESSION_LABEL,
-};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -25,12 +22,13 @@ use std::{
     },
     time::Duration,
 };
+use teumi_mobile_core::view::{connection_address_label, no_session_to_continue, NO_SESSION_LABEL};
 
-use modron_mobile_core::{
+use teumi_mobile_core::{
     approval_mode_next, connection_label, retrying_label, sandbox_next, ClientError, ConfigPatch,
     ConnectOptions, ConnectionState, Phase, RemoteClient, ViewModelSnapshot, PLAN_DECISION_LABELS,
 };
-use modron_protocol::SessionMetaWire;
+use teumi_protocol::SessionMetaWire;
 use tokio::sync::mpsc::{
     error::TryRecvError, unbounded_channel, UnboundedReceiver, UnboundedSender,
 };
@@ -53,10 +51,10 @@ pub const LIST_WAIT: Duration = Duration::from_secs(2);
 pub const CONNECT_STALL: Duration = Duration::from_secs(3);
 
 /// Debug trace for the driver (T1, FINDINGS F14): appends one line per call
-/// to the file named by `MODRON_APP_TRACE`. Off unless the variable is set.
+/// to the file named by `TEUMI_APP_TRACE`. Off unless the variable is set.
 pub fn trace(line: impl AsRef<str>) {
     use std::io::Write;
-    let Some(path) = std::env::var_os("MODRON_APP_TRACE") else {
+    let Some(path) = teumi_types::brand::env_var_os("TEUMI_APP_TRACE") else {
         return;
     };
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -273,7 +271,7 @@ impl Live {
 pub fn spawn(options: LiveOptions) -> std::io::Result<Live> {
     let (live, actions, out) = Live::channels();
     let status = Arc::clone(&live.status);
-    std::thread::Builder::new().name("modron-session".into()).spawn(move || {
+    std::thread::Builder::new().name("teumi-session".into()).spawn(move || {
         if let Some(mut driver) = Driver::start(options, status, actions, out) {
             while driver.step() {
                 std::thread::sleep(TICK);
@@ -338,6 +336,14 @@ pub struct Driver {
     staged: Vec<String>,
     /// The startup config went out for the current connection.
     startup_sent: bool,
+    /// Credentials actions waiting for a session (see [`needs_session`]):
+    /// they run, in order, once one is attached.
+    held: Vec<UiAction>,
+    /// The driver asked for a new session on this connection (for the
+    /// startup flags or for held actions). The server answers without
+    /// subscribing this connection, so the driver attaches once the id
+    /// arrives (see [`Driver::attach_asked`]).
+    session_asked: bool,
 }
 
 impl Driver {
@@ -371,6 +377,8 @@ impl Driver {
                 last: String::new(),
                 staged: Vec::new(),
                 startup_sent: false,
+                held: Vec::new(),
+                session_asked: false,
             }),
             Err(e) => {
                 let _ = out.send(ViewModelSnapshot {
@@ -393,6 +401,11 @@ impl Driver {
         loop {
             match self.actions.try_recv() {
                 Ok(UiAction::RetryConnection) => self.retry_now(),
+                Ok(action)
+                    if needs_session(&action) && self.client.state().session_id.is_none() =>
+                {
+                    self.held.push(action);
+                }
                 Ok(action) => apply(&self.client, action),
                 Err(TryRecvError::Empty) => break,
                 // The view is gone: nothing left to drive.
@@ -440,6 +453,7 @@ impl Driver {
             ConnectionState::Disconnected => {
                 self.linked = false;
                 self.startup_sent = false;
+                self.session_asked = false;
                 let ticketed = self.ticketed();
                 self.status.reconnecting.store(!ticketed, Ordering::SeqCst);
                 let due = *self
@@ -467,13 +481,13 @@ impl Driver {
                         self.status.fail(no_session_to_continue(&self.options.url));
                         return false;
                     }
-                    None if !self.options.startup.is_empty() => {
-                        let _ = self.client.new_session(None);
-                    }
+                    None if !self.options.startup.is_empty() => self.ask_session(),
                     None => {}
                 }
             }
         }
+        self.attach_asked(&state);
+        self.run_held(&state);
         // The startup config waits for a session: SetConfig needs one attached.
         if !self.startup_sent && state.session_id.is_some() {
             self.startup_sent = true;
@@ -501,6 +515,57 @@ impl Driver {
         true
     }
 
+    /// Runs the held credentials actions once a session is attached. With
+    /// none, and no session choice still pending, it asks for a new session
+    /// once per connection. The driver attaches to that session before the
+    /// held actions run ([`Driver::attach_asked`]): a sign-in's progress and
+    /// outcome are published to the session's subscribers.
+    fn run_held(&mut self, state: &ViewModelSnapshot) {
+        if self.held.is_empty() {
+            return;
+        }
+        match state.session_id {
+            Some(_) => {
+                for action in std::mem::take(&mut self.held) {
+                    apply(&self.client, action);
+                }
+            }
+            None if !self.session_asked
+                && self.linked
+                && state.connection == ConnectionState::Connected
+                && self.stage == Stage::Ready =>
+            {
+                self.ask_session();
+            }
+            None => {}
+        }
+    }
+
+    /// Asks the server for a new session on this connection.
+    fn ask_session(&mut self) {
+        self.session_asked = true;
+        if let Err(error) = self.client.new_session(None) {
+            self.session_asked = false;
+            self.client.note_local_error(error.to_string());
+        }
+    }
+
+    /// Attaches to the session the driver asked for, once its id arrives:
+    /// the server's new-session answer does not subscribe this connection,
+    /// and config changes (`/model`, the startup flags) and sign-in
+    /// progress need the connection attached.
+    fn attach_asked(&mut self, state: &ViewModelSnapshot) {
+        if !self.session_asked {
+            return;
+        }
+        if let Some(session) = state.session_id {
+            self.session_asked = false;
+            if let Err(error) = self.client.attach(session, 0) {
+                self.client.note_local_error(error.to_string());
+            }
+        }
+    }
+
     /// The connection label with the address (and the note, when set).
     fn label(&self, base: &str) -> String {
         let note = self.status.note();
@@ -525,7 +590,7 @@ impl Driver {
             self.stage = Stage::Listing(Instant::now() + LIST_WAIT);
         } else if !self.options.startup.is_empty() {
             // Startup flags need a session to configure: start one now.
-            let _ = self.client.new_session(None);
+            self.ask_session();
         }
     }
 
@@ -633,6 +698,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
                 None => Ok(()),
             }
         }
+        UiAction::DenySteer(text) => client.deny_and_steer(text),
         UiAction::DecidePlan { approve, note } => {
             // PLAN_DECISION_LABELS is in protocol order: approve, then revise.
             let index = if approve { 0 } else { 1 };
@@ -661,6 +727,11 @@ fn apply(client: &RemoteClient, action: UiAction) {
         }
         UiAction::SetPhase(phase) => client.set_phase(phase),
         UiAction::SetEffort(effort) => client.set_effort(effort),
+        UiAction::SetContextLimit(tokens) => client.set_context_limit(tokens),
+        UiAction::SetAutoCompact { on, percent } => {
+            client.set_auto_compact(on, percent.map(|p| f64::from(p) / 100.0))
+        }
+        UiAction::SetTrimOutput(on) => client.set_trim_output(on),
         UiAction::SetSandbox(policy) => {
             client.set_config(ConfigPatch { sandbox: Some(policy), ..Default::default() })
         }
@@ -733,6 +804,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
         // The host sets the quit flag and never forwards it.
         UiAction::Exit => Ok(()),
         UiAction::AuthStart(provider) => with_session(client, |s| client.auth_start(s, &provider)),
+        UiAction::AuthReuse(provider) => with_session(client, |s| client.auth_reuse(s, &provider)),
         UiAction::SetKey(secret) => {
             with_session(client, |s| client.auth_set_key(s, &secret.provider, &secret.key))
         }
@@ -744,7 +816,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::TaskStatusOf(session) => client.task_status(session),
         // The rules setter replaces the whole set, so the rest is sent.
         UiAction::RemoveRule(index) => {
-            match modron_mobile_core::view::rules_without(&client.state().rules, index) {
+            match teumi_mobile_core::view::rules_without(&client.state().rules, index) {
                 Some(rules) => {
                     client.set_config(ConfigPatch { rules: Some(rules), ..Default::default() })
                 }
@@ -754,10 +826,10 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::RemoveToolRule { allow, tool } => {
             let state = client.state();
             if allow {
-                let list = modron_mobile_core::view::tools_without(&state.allow_tools, &tool);
+                let list = teumi_mobile_core::view::tools_without(&state.allow_tools, &tool);
                 client.set_tool_lists(Some(list), None)
             } else {
-                let list = modron_mobile_core::view::tools_without(&state.deny_tools, &tool);
+                let list = teumi_mobile_core::view::tools_without(&state.deny_tools, &tool);
                 client.set_tool_lists(None, Some(list))
             }
         }
@@ -765,7 +837,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::AttachFile { name, mime, bytes } => {
             // The same chip as Ctrl+V; a refusal from the core's type check is
             // the note (the chip is not staged).
-            match modron_mobile_core::attachment_from_bytes(&name, &mime, &bytes) {
+            match teumi_mobile_core::attachment_from_bytes(&name, &mime, &bytes) {
                 Ok(wire) => {
                     let size = bytes.len() as u64;
                     let label = crate::chat::chip_label(&name, size);
@@ -815,10 +887,24 @@ fn connect_options(options: &LiveOptions) -> ConnectOptions {
 }
 
 /// The title of a shared transcript page (`/share`).
-const SHARE_TITLE: &str = "modron session";
+const SHARE_TITLE: &str = "teumi session";
 
 /// Runs a call that needs the attached session. With none, the shared
 /// no-session word is the snapshot's error (the call is refused locally).
+/// The credentials actions: sign in, save a key, remove a provider. The
+/// server takes them with a session id (a sign-in streams its progress to
+/// that session), and a fresh launch has none until the first message. The
+/// driver holds them and starts a session for them instead of refusing.
+fn needs_session(action: &UiAction) -> bool {
+    matches!(
+        action,
+        UiAction::AuthStart(_)
+            | UiAction::SetKey(_)
+            | UiAction::AuthRemove(_)
+            | UiAction::AuthReuse(_)
+    )
+}
+
 fn with_session(
     client: &RemoteClient,
     call: impl FnOnce(Uuid) -> Result<(), ClientError>,
@@ -954,7 +1040,7 @@ fn paste_clipboard() -> String {
         use crate::clipboard::{harvest, Harvest};
         match harvest() {
             Harvest::Image { name, mime, bytes } => {
-                match modron_mobile_core::attachment_from_bytes(&name, mime, &bytes) {
+                match teumi_mobile_core::attachment_from_bytes(&name, mime, &bytes) {
                     Ok(wire) => {
                         let size = bytes.len() as u64;
                         let label = crate::chat::chip_label(&name, size);

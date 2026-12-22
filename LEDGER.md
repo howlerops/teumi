@@ -1,4 +1,10 @@
-# Modron Work Ledger
+# Teumi Work Ledger
+
+> **Rename note (2026-12):** Modron is now Teumi. Entries below keep "modron"
+> (crates `modron-*`, binary `modron`, `MODRON_*`, `~/.modron`) where they
+> describe history; the code, docs and installers say Teumi, and the old names
+> still work as aliases (README, "Renamed from Modron"; PROTOCOL_V2.md
+> section 12).
 
 > **Rename note (2026-10-31):** this project was called "Kestrel" through
 > Phases 0–2a; entries below keep that name as history. The product, crates
@@ -1509,6 +1515,7 @@ clear it). A packet is DONE only with evidence (commit + gate result).
 | C8 | Phone packaging (iOS, Android) | BLOCKED | Needs macOS/Xcode and signing (owner) |
 | C9 | Delete modron-tui views, modron-desktop, mobile/app TSX, bridge inline viewer; rewrite the AGENTS.md parity contract | ACTIVE | C9a DONE (eedc245): modron-desktop removed, assets in app/assets. Open: TUI views, mobile/app TSX, bridge inline viewer, AGENTS.md contract rewrite - after C3/C7 |
 | C10 | CI: nsh check / nsh test; drop the gpui exclusion | ACTIVE | CI job `app` added: fmt, clippy, test and a wasm32 type-check in app/ (not yet seen green in CI). Open: build the web bundle and run web-test.js in CI (needs the nsh CLI and wasm-bindgen CLI), mobile/app |
+| UPGRADE-ALL | `modron upgrade` installs every binary in the archive as one unit; repairs a missing app | DONE | Found by a real upgrade 0.1.2 -> v0.1.3: 0.1.2's upgrade code predates the app and replaced only `modron`, so `modron` could not find modron-app-tui (the v0.1.3 archive does carry both). Now both binaries must be in the archive and the new modron must pass --version before anything is touched; both are swapped with `.bak` copies and a failed rename rolls back the ones already done. When the latest release equals the running version and the app cannot be found (same lookup as `modron app`), upgrade reinstalls that release; downgrades stay refused. The missing-app error now points at `modron upgrade`. README gives the one-time manual fix for installs already broken by 0.1.2. Install path checked against the real v0.1.3 linux archive; the download itself not exercised here (the container proxy CA is not in reqwest's bundled roots) |
 
 ## Log
 
@@ -1793,3 +1800,12 @@ clear it). A packet is DONE only with evidence (commit + gate result).
   presses Enter instead of typing the word; `write` counts as the read
   the read-before-edit gate asks for; `plan` infers a missing `op`.
   Gates: root fmt, clippy clean, 1529 tests.
+- 2026-12-15: UPGRADE-ALL: upgrade installs both binaries as one unit and repairs a missing app; see row.
+- 2026-12-15: release v0.1.4 (UPGRADE-ALL, dependency advisory bumps in both lockfiles).
+- 2026-12-15: Homebrew formula moves from a v0.1.1 source build to the v0.1.4 release binaries (modron and modron-app-tui).
+- 2026-12-16: release v0.1.5 (latest model catalog without GitHub Models, harness UX PRs #14-#17, /max-tokens and /autocompact from PR #18).
+- 2026-12-16: release v0.1.6 (UX round PRs #23, #25, #27, #29: markdown, tool blocks, status bar, fallback warning, todo list; subagent support PRs #20, #22, #24, #26, #28).
+- 2026-12-17: release v0.1.7 (clearer provider sign-in PR #32; /model pinned label and routed provider, new Anthropic sign-in used at once, retry reason, plain composer PR #33).
+- 2026-12-22: release v0.1.8 (rename to Teumi PR #56; gaps G1-G5/G7 PR #57: replace tool, parallel tool waves, tool-overhead guard, gated reviewer, auto delegation; G4 spec checks PR #58, now on by default; G8 hub-and-spoke intercom, cost-weighted partner budgets with check-in/continue, evals/PERFORMANCE.md PR #59).
+- 2026-12-16: Homebrew formula moves to the v0.1.6 release binaries.
+- 2026-12-17: Homebrew formula moves to the v0.1.7 release binaries.

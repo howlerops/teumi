@@ -29,7 +29,7 @@ const net = require('net');
 const path = require('path');
 const assert = require('assert');
 
-const DIST = path.join(__dirname, 'dist', 'Modron');
+const DIST = path.join(__dirname, 'dist', 'Teumi');
 const SESSION = '5b1e8f4a-2c3d-4e5f-8a9b-0c1d2e3f4a5b';
 const COOKIE = 'owner-cookie-for-tests';
 const TOKEN = 'correct-horse-token';
@@ -239,7 +239,7 @@ function textFrame(text) {
   return Buffer.concat([head, body]);
 }
 
-// Starts the scripted modron server. `submitted` resolves with the first
+// Starts the scripted teumi server. `submitted` resolves with the first
 // submit frame the client sends. `opts.live` is the attach snapshot's live
 // state (e.g. { running: true }); `opts.after` are frames sent after the
 // attach snapshot (e.g. an approval request). `opts.shareLink` sends the
@@ -327,8 +327,8 @@ function startWsServer(opts = {}) {
           send({ session: SESSION, seq: 7, type: 'o_auth_progress', provider: frame.provider, stage: 'waiting', message: 'enter the code in the browser window', url: 'https://auth.openai.com/codex/device', user_code: 'WXYZ-1234' });
           // The outcome: a `done` progress (shown on this screen) and a note (the transcript).
           setTimeout(() => {
-            send({ session: SESSION, seq: 8, type: 'o_auth_progress', provider: frame.provider, stage: 'done', message: 'chatgpt signed in (sk-...ab12)' });
-            send({ session: SESSION, seq: 9, type: 'note', text: 'openai-compat: chatgpt signed in (sk-...ab12)' });
+            send({ session: SESSION, seq: 8, type: 'o_auth_progress', provider: frame.provider, stage: 'done', message: 'signed in with your subscription' });
+            send({ session: SESSION, seq: 9, type: 'note', text: 'OpenAI / ChatGPT: signed in with your subscription' });
           }, 300);
         } else if (frame.type === 'list_sessions') {
           // The sessions screen's refresh: answer with the scripted rows.
@@ -1003,7 +1003,7 @@ async function testEscClearsDraft(browser, base) {
   }
 }
 
-// A pending approval shows its three options as buttons; "allow once"
+// A pending approval shows its four options as buttons; "allow once"
 // sends the approve frame with the core's decision name.
 async function testApprovalTap(browser, base) {
   const ws = await startWsServer({ after: [APPROVAL] });
@@ -1011,7 +1011,7 @@ async function testApprovalTap(browser, base) {
     const { page, errors } = await openLive(browser, base, ws);
     await page.waitForFunction(() => document.body.innerText.includes('allow once'), null, { timeout: TIMEOUT });
     const text = await page.evaluate(() => document.body.innerText);
-    for (const label of ['allow all', 'deny']) {
+    for (const label of ['allow all', 'for session', 'type to deny and steer', 'deny']) {
       if (!text.includes(label)) throw new Error(`approval option missing: ${label}`);
     }
     await waitPastPromptGuard(page);
@@ -1358,7 +1358,7 @@ async function testThemePicker(browser, base) {
   if (!painted.backgrounds.includes('rgb(0, 0, 0)')) throw new Error('dark theme paints ' + JSON.stringify(painted));
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => document.body.innerText.includes('fix the router crate'), null, { timeout: TIMEOUT });
-  const saved = await page.evaluate(() => localStorage.getItem('modron.theme'));
+  const saved = await page.evaluate(() => localStorage.getItem('teumi.theme'));
   if (saved !== 'oculus dark') throw new Error('saved theme is ' + saved);
   await page.waitForFunction(
     () => [...document.querySelectorAll('*')].some((e) => getComputedStyle(e).backgroundColor === 'rgb(0, 0, 0)'),
@@ -1587,7 +1587,7 @@ async function testWebWelcomeEmptyState(browser, base) {
       throw new Error('no welcome: ' + JSON.stringify(await page.evaluate(() => document.body.innerText)).slice(0, 700) + ' / ' + e.message);
     });
     const text = await page.evaluate(() => document.body.innerText);
-    if (!/modron v\S+/.test(text)) throw new Error('the welcome shows no title: ' + text.slice(0, 300));
+    if (!/teumi v\S+/.test(text)) throw new Error('the welcome shows no title: ' + text.slice(0, 300));
     if (!/\bmodel\b/.test(text)) throw new Error('the welcome shows no model line');
     if (/shift\+enter|pgup|esc interrupt/i.test(text)) throw new Error('terminal key hints on the web welcome');
     if (errors.length) throw new Error('page errors: ' + errors.join('; '));
@@ -1670,7 +1670,10 @@ async function testChatGptSignIn(browser, base) {
       throw new Error('no user code on the page: ' + (await page.evaluate(() => document.body.innerText)).slice(0, 600) + ' / ' + e.message);
     });
     if (!(await page.content()).includes('auth.openai.com/codex/device')) throw new Error('the sign-in URL is not shown');
-    await page.waitForFunction(() => document.body.innerText.includes('chatgpt signed in'), null, { timeout: TIMEOUT });
+    // The panel ends on its outcome, by the row's name.
+    await page.waitForFunction(() => document.body.innerText.includes('OpenAI / ChatGPT is ready to use'), null, { timeout: TIMEOUT }).catch(async (e) => {
+      throw new Error('no sign-in outcome on the page: ' + (await page.evaluate(() => document.body.innerText)).slice(0, 600) + ' / ' + e.message);
+    });
     if (ws.received.includes('auth_set_key')) throw new Error('ChatGPT sign-in sent a key');
     if (errors.length) throw new Error('page errors: ' + errors.join('; '));
     await page.close();
@@ -1866,8 +1869,9 @@ async function testAgentSteerAndKill(browser, base) {
   const ws = await startWsServer({ live: { running: true, subagents: [agent] } });
   try {
     const { page, errors } = await openLive(browser, base, ws);
-    await page.waitForFunction(() => document.body.innerText.includes('[reviewer] running'), null, { timeout: TIMEOUT });
-    await page.getByText('[reviewer] running', { exact: false }).first().click();
+    // The swarm row reads like the subagent tree: state glyph, agent, turns, tokens.
+    await page.waitForFunction(() => document.body.innerText.includes('\u23f5 reviewer \u00b7 2 turns'), null, { timeout: TIMEOUT });
+    await page.getByText('\u23f5 reviewer \u00b7 2 turns', { exact: false }).first().click();
     await page.waitForFunction(() => document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName), null, { timeout: TIMEOUT });
     await page.keyboard.type('focus tests');
     await page.waitForFunction(() => document.activeElement.value === 'focus tests', null, { timeout: TIMEOUT });

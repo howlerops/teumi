@@ -1,14 +1,14 @@
 //! The built-in demo script for the TUI host: snapshots built from the client
 //! core's own types (`entry_lines`, `DECISION_LABELS`), played over time.
 
-use modron_mobile_core::view::AgentRowView;
-use modron_mobile_core::{
+use teumi_mobile_core::view::AgentRowView;
+use teumi_mobile_core::{
     connection_label, entry_lines, session_row, ConnectionState, DecisionOption,
     PendingApprovalView, RenderedRow, SessionMetaWire, ViewModelSnapshot, DECISION_LABELS,
 };
-use modron_protocol::RouterDefaults;
-use modron_types::AgentState;
-use modron_view::{SwarmRow, TranscriptEntry};
+use teumi_protocol::RouterDefaults;
+use teumi_types::AgentState;
+use teumi_view::{SwarmRow, TranscriptEntry};
 use uuid::Uuid;
 
 use crate::chat::Host;
@@ -45,6 +45,7 @@ fn demo_agents() -> Vec<AgentRowView> {
             done: None,
             started_ms: None,
             state,
+            ..SwarmRow::default()
         })
     };
     vec![
@@ -79,13 +80,14 @@ fn snap(
     let approval = PendingApprovalView {
         request_id: "demo-1".into(),
         tool: "edit".into(),
-        args_summary: "crates/modron-router/src/lib.rs".into(),
+        args_summary: "crates/teumi-router/src/lib.rs".into(),
         arguments: serde_json::json!({}),
         arguments_text: String::new(),
         options: DECISION_LABELS
             .iter()
             .map(|(decision, label)| DecisionOption { decision: *decision, label: (*label).into() })
             .collect(),
+        deadline_ms: None,
     };
     let agents = demo_agents();
     let subagent_rows = agents.iter().map(|a| a.text.clone()).collect();

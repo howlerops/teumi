@@ -843,14 +843,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "modron-mobile-core"
+name = "teumi-mobile-core"
 version = "0.1.2"
 dependencies = [
  "futures-timer",
  "futures-util",
- "modron-protocol",
- "modron-types",
- "modron-view",
+ "teumi-protocol",
+ "teumi-types",
+ "teumi-view",
  "serde",
  "serde_json",
  "thiserror",
@@ -864,18 +864,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "modron-protocol"
+name = "teumi-protocol"
 version = "0.1.2"
 dependencies = [
- "modron-types",
- "modron-view",
+ "teumi-types",
+ "teumi-view",
  "serde",
  "serde_json",
  "uuid",
 ]
 
 [[package]]
-name = "modron-types"
+name = "teumi-types"
 version = "0.1.2"
 dependencies = [
  "chrono",
@@ -885,10 +885,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "modron-view"
+name = "teumi-view"
 version = "0.1.2"
 dependencies = [
- "modron-types",
+ "teumi-types",
  "serde",
  "serde_json",
 ]
@@ -925,13 +925,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
-name = "nsh-app-modron-remote"
+name = "nsh-app-teumi-remote"
 version = "0.1.0"
 dependencies = [
- "modron-mobile-core",
- "modron-protocol",
- "modron-types",
- "modron-view",
+ "teumi-mobile-core",
+ "teumi-protocol",
+ "teumi-types",
+ "teumi-view",
  "nsh-base",
  "nsh-core",
  "serde",

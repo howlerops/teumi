@@ -1,13 +1,13 @@
-// Packet E2E: real `modron serve` (mock provider) -> real bridge Worker
+// Packet E2E: real `teumi serve` (mock provider) -> real bridge Worker
 // (wrangler dev --local) -> real web app in headless Chromium.
-// Run:  node /home/user/modron/e2e/run.mjs      (see e2e/README.md)
+// Run:  node /home/user/teumi/e2e/run.mjs      (see e2e/README.md)
 import { createDecipheriv, createECDH, createVerify, generateKeyPairSync, hkdfSync, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  freePort, MODRON, REPO, Local, SCRATCH, api, bodyText, clickContains, clickText, copyApp, inviteUrlIn,
+  freePort, TEUMI, REPO, Local, SCRATCH, api, bodyText, clickContains, clickText, copyApp, inviteUrlIn,
   killEverything, taggedCount, launchBrowser, liveCount, newestMtime, openViewer, ownerCookie, ownerCookieFrom, refused, sleep,
   shot, snapshotViewer, startBridge, startFakeCloud, startFakeOpenAi, startServe, stopProc, tail, toHttp, typeAndSend, waitBody,
   waitPastPromptGuard, waitUntil, wsFrames,
@@ -168,7 +168,7 @@ await scenario('S3', 'approve from the browser: "allow once" resolves the approv
   const l2 = track(locals, new Local(p2));
   await l2.connect(); // approvals are NOT auto-answered here
   const sid2 = await l2.run('e2e approve task');
-  const req = await l2.waitFor((f) => f.type === 'approval_requested' && f.session === sid2, 60000, 'approval_requested');
+  const req = await l2.waitApproval(sid2, 60000, 'approval_requested');
   const share2 = await l2.rc(sid2, legacy.ws);
   const v3 = track(viewers, await openViewer(browser, toHttp(share2), 'viewer3-approve'));
   await soft(s, waitBody(v3, (t) => t.includes('allow once'), 30000, 'allow once button'), 'approval strip not shown');
@@ -186,7 +186,7 @@ await scenario('S4', 'stop from the browser aborts the active run', async (s) =>
   const l3 = track(locals, new Local(p3));
   await l3.connect();
   const sid3 = await l3.run('e2e stop task');
-  await l3.waitFor((f) => f.type === 'approval_requested' && f.session === sid3, 60000, 'approval_requested (run is active)');
+  await l3.waitApproval(sid3, 60000, 'approval_requested (run is active)');
   const share3 = await l3.rc(sid3, legacy.ws);
   const v4 = track(viewers, await openViewer(browser, toHttp(share3), 'viewer4-stop'));
   await soft(s, waitBody(v4, (t) => t.includes('stop') && t.includes('allow once'), 30000, 'stop control while running'),
@@ -207,7 +207,7 @@ await scenario('S5', 'two viewers: one answers an approval, the other sees it re
   const l5 = track(locals, new Local(p5));
   await l5.connect();
   const sid5 = await l5.run('e2e two viewers task');
-  const req5 = await l5.waitFor((f) => f.type === 'approval_requested' && f.session === sid5, 60000, 'approval_requested');
+  const req5 = await l5.waitApproval(sid5, 60000, 'approval_requested');
   const share5 = toHttp(await l5.rc(sid5, legacy.ws));
   const va = track(viewers, await openViewer(browser, share5, 'viewerA'));
   const vb = track(viewers, await openViewer(browser, share5, 'viewerB'));
@@ -279,7 +279,7 @@ if (portal) {
     console.log('note: POST /auth failed: ' + e.message);
   }
 
-  await scenario('S7a', 'portal: serve WITHOUT MODRON_HOST_TOKEN is refused by the bridge', async (s) => {
+  await scenario('S7a', 'portal: serve WITHOUT TEUMI_HOST_TOKEN is refused by the bridge', async (s) => {
     const p7n = track(serves, await startServe('p7-nohost', { bridgeWs: portal.ws }));
     const l7n = track(locals, new Local(p7n));
     await l7n.connect();
@@ -337,7 +337,7 @@ if (portal) {
     const l9 = track(locals, new Local(p9));
     await l9.connect(); // approvals are NOT auto-answered
     const sid9 = await l9.run('e2e approver task');
-    const req9 = await l9.waitFor((f) => f.type === 'approval_requested' && f.session === sid9, 60000, 'approval_requested');
+    const req9 = await l9.waitApproval(sid9, 60000, 'approval_requested');
     const share9 = await l9.rc(sid9, portal.ws);
     const vkey9 = share9.split('/s/')[1];
     await soft(s, waitUntil(async () => {
@@ -446,7 +446,7 @@ await scenario('P2', 'owner drives through the portal: typed task runs, approval
 
   const from = lB.frames.length;
   await typeAndSend(pOwner, 'e2e portal drive');
-  const req = await soft(s, lB.waitFor((f) => f.type === 'approval_requested' && f.session === sidB, 60000,
+  const req = await soft(s, lB.waitApproval(sidB, 60000,
     'approval_requested', from), 'the browser task never reached an approval');
   await soft(s, waitBody(pOwner, (t) => t.includes('allow once'), 30000, 'approval strip'), 'approval strip not shown in the browser');
   await clickText(pOwner, 'allow once');
@@ -702,7 +702,7 @@ await scenario('P5', 'web push: a serve approval request reaches the subscribed 
     const host5 = hex();
     const pushB = track(bridges, await startBridge('push', {
       OWNER_TOKEN: owner5, HOST_TOKEN: host5, VAPID_PUBLIC_KEY: vpub, VAPID_PRIVATE_KEY: vpriv,
-      VAPID_SUBJECT: 'https://modron.example.invalid', PUSH_TEST_ORIGIN: pushOrigin, MODRON_TEST_HOOKS: '1',
+      VAPID_SUBJECT: 'https://teumi.example.invalid', PUSH_TEST_ORIGIN: pushOrigin, MODRON_TEST_HOOKS: '1',
     }));
     const cookie5 = await ownerCookie(pushB.base, owner5);
     const key = await api(pushB.base, cookie5, 'GET', '/api/push/key');
@@ -724,7 +724,7 @@ await scenario('P5', 'web push: a serve approval request reaches the subscribed 
     await l5.rc(sid5, pushB.ws); // the tunnel carries the Notify frames to the bridge
     const from = l5.frames.length;
     await l5.run('e2e push task', sid5);
-    const req = await soft(s, l5.waitFor((f) => f.type === 'approval_requested' && f.session === sid5, 60000,
+    const req = await soft(s, l5.waitApproval(sid5, 60000,
       'approval_requested', from), 'the task never reached an approval');
     const pushed = await waitUntil(() => posts.length > 0, 30000, 'push POST').catch(() => false);
     s.check(Boolean(pushed), 'no push reached the subscribed endpoint through the bridge');
@@ -759,7 +759,7 @@ await scenario('W1', 'steer and queue from the browser while an approval waits',
   const { lx, sid, vw } = await sharedSession('w1', 'e2e w1');
   const from = lx.frames.length;
   await typeAndSend(vw, 'e2e steer task');
-  const req = await soft(s, lx.waitFor((f) => f.type === 'approval_requested' && f.session === sid, 60000,
+  const req = await soft(s, lx.waitApproval(sid, 60000,
     'approval_requested', from), 'no approval for the first run');
   if (!req) return;
   await soft(s, waitBody(vw, (t) => t.includes('allow once'), 20000, 'approval strip'), 'approval strip not shown');
@@ -924,13 +924,13 @@ await scenario('W7', 'agent picker: a persona is set from the picker and "no per
 });
 
 // ---- T1: terminal app under a pty (only with a fresh binary) -----------------
-const TUI_BIN = join(REPO, 'app/target/debug/modron-app-tui');
+const TUI_BIN = join(REPO, 'app/target/debug/teumi-app-tui');
 const tuiFresh = existsSync(TUI_BIN) && newestMtime(join(REPO, 'app/src')) < statSync(TUI_BIN).mtimeMs;
 if (!want('T1')) {
   // not selected: nothing to report
 } else if (!tuiFresh) {
   skipScenario('T1', 'terminal app under a pty',
-    existsSync(TUI_BIN) ? 'modron-app-tui is older than app/src (not built here; build is not allowed)' : 'modron-app-tui not built');
+    existsSync(TUI_BIN) ? 'teumi-app-tui is older than app/src (not built here; build is not allowed)' : 'teumi-app-tui not built');
 } else {
   await scenario('T1', 'terminal app under a pty: starts the server, approval, Esc denies, Ctrl+C twice exits', async (s) => {
     const port = await freePort();
@@ -939,7 +939,7 @@ if (!want('T1')) {
     mkdirSync(work, { recursive: true });
     const cfgPath = join(SCRATCH, 'tui-pty.cfg.json');
     const out = join(SCRATCH, 'tui-pty.json');
-    writeFileSync(cfgPath, JSON.stringify({ bin: TUI_BIN, serve_bin: MODRON, url: `ws://127.0.0.1:${port}`, home, cwd: work, out }));
+    writeFileSync(cfgPath, JSON.stringify({ bin: TUI_BIN, serve_bin: TEUMI, url: `ws://127.0.0.1:${port}`, home, cwd: work, out }));
     const run = spawnSync('python3', ['-I', join(REPO, 'e2e/tui_pty.py'), cfgPath], { timeout: 170000, encoding: 'utf8' });
     if (!existsSync(out)) throw new Error(`pty driver produced no output: ${run.stderr || run.error}`);
     const r = JSON.parse(readFileSync(out, 'utf8'));
@@ -966,7 +966,7 @@ function startPty(mode, port) {
   mkdirSync(marks, { recursive: true });
   const cfgPath = join(SCRATCH, `tui-pty-${mode}.cfg.json`);
   const out = join(SCRATCH, `tui-pty-${mode}.json`);
-  writeFileSync(cfgPath, JSON.stringify({ mode, marks, bin: TUI_BIN, serve_bin: MODRON, url: `ws://127.0.0.1:${port}`, home, cwd: work, out }));
+  writeFileSync(cfgPath, JSON.stringify({ mode, marks, bin: TUI_BIN, serve_bin: TEUMI, url: `ws://127.0.0.1:${port}`, home, cwd: work, out }));
   const child = spawn('python3', ['-I', join(REPO, 'e2e/tui_pty.py'), cfgPath], { stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
   child.stderr.on('data', (d) => { stderr += d; });
@@ -981,9 +981,9 @@ async function ptyResult(p, ms = 170000) {
   return JSON.parse(readFileSync(p.out, 'utf8'));
 }
 
-// The task's text in the serve's own session store (<home>/.modron/sessions).
+// The task's text in the serve's own session store (<home>/.teumi/sessions).
 function storedWithin(p, needle, ms = 30000) {
-  const store = join(p.home, '.modron', 'sessions');
+  const store = join(p.home, '.teumi', 'sessions');
   const stored = () => existsSync(store) && readdirSync(store)
     .filter((f) => f.endsWith('.jsonl'))
     .some((f) => readFileSync(join(store, f), 'utf8').includes(needle));
@@ -1025,7 +1025,7 @@ if (!want('T2') && !want('T3') && !want('T4')) {
   // not selected
 } else if (!tuiFresh) {
   for (const id of ['T2', 'T3', 'T4']) {
-    skipScenario(id, 'terminal app under a pty', existsSync(TUI_BIN) ? 'modron-app-tui is older than app/src' : 'modron-app-tui not built');
+    skipScenario(id, 'terminal app under a pty', existsSync(TUI_BIN) ? 'teumi-app-tui is older than app/src' : 'teumi-app-tui not built');
   }
 } else {
   await scenario('T2', 'terminal app: Esc inside the approval window is ignored; past it, Esc denies', async (s) => {
@@ -1052,7 +1052,7 @@ if (!want('T2') && !want('T3') && !want('T4')) {
     const p = startPty('t4', port);
     const r0 = await awaitMark(p, 'm1');
     if (!r0) throw new Error('no approval for the Ctrl+J task');
-    // The serve's side: it writes each session to <home>/.modron/sessions as
+    // The serve's side: it writes each session to <home>/.teumi/sessions as
     // JSON lines, and a task's newline is stored as the two characters \n.
     s.check(await storedWithin(p, 'line one\\nline two\\nline three'), 'the server did not store the Ctrl+J and Shift+Enter task as one three-line task');
     const r = await ptyResult(p);
@@ -1075,7 +1075,7 @@ if (!want('T2') && !want('T3') && !want('T4')) {
 // P6 -------------------------------------------------------------------------
 // Cloud run (PLAN 10.10). The owner links a GitHub account, starts a run; the
 // fake container records the wake body. This script then plays the container
-// entrypoint with the wake body's values: a real `modron serve --remote-control
+// entrypoint with the wake body's values: a real `teumi serve --remote-control
 // --run-id <id>` registers with the bridge, the run list shows it running with
 // a session_url, and that URL opens the session in the browser.
 await scenario('P6', 'cloud run: account, run start, a real serve registers the run, its session_url opens', async (s) => {
@@ -1101,9 +1101,9 @@ await scenario('P6', 'cloud run: account, run start, a real serve registers the 
   };
 
   const acct = await post('/api/github/accounts', { token: ghToken });
-  s.check(acct.status === 201 && acct.json && acct.json.login === 'modron-e2e', 'adding the GitHub account failed: ' + acct.status + ' ' + acct.text.slice(0, 120));
+  s.check(acct.status === 201 && acct.json && acct.json.login === 'teumi-e2e', 'adding the GitHub account failed: ' + acct.status + ' ' + acct.text.slice(0, 120));
   if (!acct.json) return;
-  const run = await post('/api/runs', { account: acct.json.id, repo: 'modron-e2e/app', branch: 'main' });
+  const run = await post('/api/runs', { account: acct.json.id, repo: 'teumi-e2e/app', branch: 'main' });
   s.check(run.status === 201 && run.json && run.json.state === 'starting', 'starting the run failed: ' + run.status + ' ' + run.text.slice(0, 120));
   s.check(!run.text.includes(ghToken), 'the run row carries the git token');
   const wake = fake.wakes.find((w) => w.path === '/wake');
@@ -1147,7 +1147,7 @@ await scenario('P6', 'cloud run: account, run start, a real serve registers the 
 // the handoff, serves, and resumes the same session: transcript and file
 // change present. Host A then refuses a new run on the handed-off session.
 function cli(home, work, args) {
-  const r = spawnSync(MODRON, [...args, '--working-dir', work], {
+  const r = spawnSync(TEUMI, [...args, '--working-dir', work], {
     env: { ...process.env, HOME: home }, encoding: 'utf8', timeout: 120000,
   });
   return { status: r.status, out: `${r.stdout || ''}${r.stderr || ''}` };
@@ -1194,7 +1194,7 @@ await scenario('H1', 'handoff: host A exports a session with a file change; host
 
   const exp = cli(homeA, workA, ['handoff', 'export', '--session', sid, '--remote', 'origin']);
   s.check(exp.status === 0, 'export on host A failed: ' + exp.out);
-  const ref = /modron handoff import (\S+)/.exec(exp.out)?.[1];
+  const ref = /teumi handoff import (\S+)/.exec(exp.out)?.[1];
   s.check(Boolean(ref), 'export printed no import command: ' + exp.out);
   if (!ref) return;
 

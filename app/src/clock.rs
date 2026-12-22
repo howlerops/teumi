@@ -14,6 +14,11 @@ impl Instant {
     pub fn now() -> Self {
         Self(now_ms())
     }
+
+    /// The time from `earlier` to this instant, zero if `earlier` is later.
+    pub fn since(self, earlier: Instant) -> Duration {
+        Duration::from_secs_f64(((self.0 - earlier.0) / 1000.0).max(0.0))
+    }
 }
 
 impl Add<Duration> for Instant {

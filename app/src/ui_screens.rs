@@ -9,24 +9,25 @@
 //! where a visible control does the same thing (the form hints, the key
 //! hints on the save controls); their constants stay in the shared table.
 
-use modron_mobile_core::view::{
-    AGENT_ENDED_LABEL, AGENT_KILL_LABEL, AGENT_NONE_LABEL, APPROVER_LABEL, AUTH_KEY_HINT,
-    AUTH_KEY_PLACEHOLDER, AUTH_NO_PROVIDERS_LABEL, AUTH_ROW_KEY_LABEL, AUTH_ROW_SIGN_IN_LABEL,
-    AUTOMATIONS_EMPTY_LABEL, AUTOMATIONS_NO_MATCH_LABEL, AUTOMATION_ADD_LABEL,
-    CLOUD_ACCOUNTS_EMPTY_LABEL, CLOUD_ACCOUNTS_LABEL, CLOUD_ACCOUNT_ADD_LABEL,
-    CLOUD_ACCOUNT_PICK_LABEL, CLOUD_BRANCH_LABEL, CLOUD_NO_ACCOUNT_LABEL, CLOUD_OPEN_LABEL,
-    CLOUD_REPOS_EMPTY_LABEL, CLOUD_REPO_PICK_LABEL, CLOUD_RUNS_EMPTY_LABEL, CLOUD_RUNS_LABEL,
-    CLOUD_RUN_LABEL, CLOUD_START_LABEL, CLOUD_STOP_LABEL, CLOUD_TOKEN_HINT,
-    CLOUD_TOKEN_PLACEHOLDER, CLOUD_WAKE_LABEL, CONFIRM_NO_LABEL, CONFIRM_YES_LABEL, COPIED_LABEL,
-    COPY_LABEL, DELETE_LABEL, MODELS_EMPTY_LABEL, NO_INVITES_LABEL, PUSH_LABEL, REMOVE_LABEL,
-    REVOKE_LABEL, SAVE_DEFAULT_LABEL, SHARE_LABEL, TASKS_EMPTY_LABEL, TASKS_NO_MATCH_LABEL,
-    TASK_MERGE_LABEL, TASK_NEW_LABEL, VAULT_NOTE_LABEL, VIEWER_LABEL,
-};
-use modron_mobile_core::{
-    FILTER_LABEL, NEW_SESSION_LABEL, SESSIONS_EMPTY_LABEL, SESSIONS_NO_MATCH_LABEL,
-};
 use nsh_core::element::input;
 use nsh_core::prelude::*;
+use teumi_mobile_core::view::{
+    AGENT_ENDED_LABEL, AGENT_KILL_LABEL, AGENT_NONE_LABEL, AGENT_OPEN_LABEL, APPROVER_LABEL,
+    AUTH_KEY_HINT, AUTH_KEY_PLACEHOLDER, AUTH_NO_PROVIDERS_LABEL, AUTH_ROW_KEY_LABEL,
+    AUTH_ROW_REUSE_LABEL, AUTH_ROW_SIGN_IN_LABEL, AUTOMATIONS_EMPTY_LABEL,
+    AUTOMATIONS_NO_MATCH_LABEL, AUTOMATION_ADD_LABEL, CLOUD_ACCOUNTS_EMPTY_LABEL,
+    CLOUD_ACCOUNTS_LABEL, CLOUD_ACCOUNT_ADD_LABEL, CLOUD_ACCOUNT_PICK_LABEL, CLOUD_BRANCH_LABEL,
+    CLOUD_NO_ACCOUNT_LABEL, CLOUD_OPEN_LABEL, CLOUD_REPOS_EMPTY_LABEL, CLOUD_REPO_PICK_LABEL,
+    CLOUD_RUNS_EMPTY_LABEL, CLOUD_RUNS_LABEL, CLOUD_RUN_LABEL, CLOUD_START_LABEL, CLOUD_STOP_LABEL,
+    CLOUD_TOKEN_HINT, CLOUD_TOKEN_PLACEHOLDER, CLOUD_WAKE_LABEL, CONFIRM_NO_LABEL,
+    CONFIRM_YES_LABEL, COPIED_LABEL, COPY_LABEL, DELETE_LABEL, MODELS_EMPTY_LABEL,
+    NO_INVITES_LABEL, PUSH_LABEL, REMOVE_LABEL, REVOKE_LABEL, SAVE_DEFAULT_LABEL, SHARE_LABEL,
+    TASKS_EMPTY_LABEL, TASKS_NO_MATCH_LABEL, TASK_MERGE_LABEL, TASK_NEW_LABEL, VAULT_NOTE_LABEL,
+    VIEWER_LABEL,
+};
+use teumi_mobile_core::{
+    FILTER_LABEL, NEW_SESSION_LABEL, SESSIONS_EMPTY_LABEL, SESSIONS_NO_MATCH_LABEL,
+};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::chat::UiAction;
@@ -242,6 +243,21 @@ fn invite_row(
     ui::static_row(view().flex_1().child(ui::caption(line)), Some(ui::trailing(revoke, true)))
 }
 
+/// The first-run setup heading (step, the server's reason, the keys) above
+/// the credentials and model screens; nothing outside setup.
+fn setup_heading(nav: Signal<NavView>) -> impl IntoElement {
+    let mut column = view().flex_col().gap(px(4.0));
+    for i in 0..crate::nav::SETUP_SLOTS {
+        column = column.child(when(
+            move || nav.with(|n| n.setup_lines.len() > i),
+            move || {
+                ui::caption(move || nav.with(|n| n.setup_lines.get(i).cloned().unwrap_or_default()))
+            },
+        ));
+    }
+    column
+}
+
 /// The credentials screen: the provider rows as one card, the browser sign-in
 /// progress, the vault notes, the masked key entry, and the removal confirmation.
 pub(crate) fn credentials(
@@ -253,6 +269,7 @@ pub(crate) fn credentials(
     view()
         .flex_col()
         .gap(px(24.0))
+        .child(setup_heading(nav))
         .child(when(
             move || nav.with(|n| n.auth.is_empty()),
             move || ui::caption(AUTH_NO_PROVIDERS_LABEL),
@@ -299,6 +316,7 @@ fn credential_row(
     let press = actions.clone();
     let sign_in = actions.clone();
     let key = actions.clone();
+    let reuse = actions.clone();
     let shown = move || nav.with(|n| n.auth.get(i).is_some_and(|r| r.signed_in()));
     let remove = when(shown, move || {
         let remove = actions.clone();
@@ -328,7 +346,21 @@ fn credential_row(
                 let _ = key.send(UiAction::Nav(NavStep::KeyRow(i)));
             }))
     });
-    view().flex_col().child(row).child(buttons)
+    // A sign-in another tool holds for this provider: reuse it.
+    let reusable =
+        move || nav.with(|n| n.auth.get(i).is_some_and(|r| r.reuse.is_some() && !r.signed_in()));
+    let reuse_button = when(reusable, move || {
+        let reuse = reuse.clone();
+        view().flex_row().px(px(ui::GUTTER)).py(px(8.0)).child(ui::button(
+            AUTH_ROW_REUSE_LABEL,
+            Variant::Default,
+            Size::Sm,
+            move || {
+                let _ = reuse.send(UiAction::Nav(NavStep::ReuseRow(i)));
+            },
+        ))
+    });
+    view().flex_col().child(row).child(reuse_button).child(buttons)
 }
 
 /// The masked key entry for the open provider. The field is a view signal that
@@ -438,6 +470,7 @@ pub(crate) fn models(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -
     view()
         .flex_col()
         .gap(px(16.0))
+        .child(setup_heading(nav))
         .child(ui::search_field(move || nav.with(|n| n.filter.clone()), FILTER_LABEL))
         .child(when(
             move || nav.with(|n| n.save_default.is_some()),
@@ -1168,6 +1201,19 @@ pub(crate) fn agent_panel(
             })
         },
     );
+    // An ended agent's own session opens like any session row.
+    let open_actions = actions.clone();
+    let open = when(
+        move || nav.with(|n| n.agent_transcript.is_some()),
+        move || {
+            let open_actions = open_actions.clone();
+            ui::button(AGENT_OPEN_LABEL, Variant::Outline, Size::Sm, move || {
+                if let Some(id) = nav.with(|n| n.agent_transcript) {
+                    let _ = open_actions.send(UiAction::Nav(NavStep::Attach(id)));
+                }
+            })
+        },
+    );
     ui::gutter(view().flex_col().gap(px(8.0)).py(px(8.0)).w_full())
         .child(ui::card_list(ui::static_row(
             view()
@@ -1176,7 +1222,7 @@ pub(crate) fn agent_panel(
                 .flex_1()
                 .child(ui::body(title).truncate())
                 .child(ui::caption(state)),
-            Some(kill.into_element()),
+            Some(view().flex_row().gap(px(8.0)).child(open).child(kill).into_element()),
         )))
         .child(confirm(nav, actions))
 }

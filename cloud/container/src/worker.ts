@@ -180,7 +180,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (request.method !== "POST" || !["/wake", "/stop", "/status"].includes(url.pathname)) {
-      return new Response("modron cloud container runtime", { status: 404 });
+      return new Response("teumi cloud container runtime", { status: 404 });
     }
     if (!env.WAKE_TOKEN) {
       return json({ error: "wake is disabled: WAKE_TOKEN is not set" }, 503);

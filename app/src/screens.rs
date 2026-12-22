@@ -4,27 +4,26 @@
 //! `chat::route_key`; taps send [`UiAction`]s. The words come from the core
 //! or the shared table.
 
-use modron_mobile_core::view::{
-    auth_row_hint, AGENT_ENDED_LABEL, AGENT_KILL_LABEL, AGENT_NONE_LABEL, APPROVER_LABEL,
-    AUTH_CODE_LABEL, AUTH_KEY_HINT, AUTH_KEY_PLACEHOLDER, AUTH_KEY_SAVE_HINT,
-    AUTH_NO_PROVIDERS_LABEL, AUTH_TITLE_LABEL, AUTH_VISIT_LABEL, AUTH_WAITING_LABEL,
-    CONFIRM_NO_LABEL, CONFIRM_YES_LABEL, COPIED_LABEL, COPY_LABEL, DELETE_LABEL, HELP_TITLE,
-    MODELS_EMPTY_LABEL, NO_INVITES_LABEL, REFRESH_LABEL, REVOKE_LABEL, SHARE_LABEL, SIGN_IN_LABEL,
-    SIGN_IN_PLACEHOLDER, SIGN_OUT_LABEL, VIEWER_LABEL,
+use nsh_core::element::{input, AdaptiveColor, AnyElement};
+use nsh_core::prelude::*;
+use teumi_mobile_core::view::{
+    auth_panel, auth_row_hint, AuthState, AGENT_ENDED_LABEL, AGENT_KILL_LABEL, AGENT_NONE_LABEL,
+    AGENT_OPEN_LABEL, APPROVER_LABEL, AUTH_KEY_HINT, AUTH_KEY_PLACEHOLDER, AUTH_KEY_SAVE_HINT,
+    AUTH_NO_PROVIDERS_LABEL, AUTH_TITLE_LABEL, CONFIRM_NO_LABEL, CONFIRM_YES_LABEL, COPIED_LABEL,
+    COPY_LABEL, DELETE_LABEL, HELP_TITLE, MODELS_EMPTY_LABEL, NO_INVITES_LABEL, REFRESH_LABEL,
+    REVOKE_LABEL, SHARE_LABEL, SIGN_IN_LABEL, SIGN_IN_PLACEHOLDER, SIGN_OUT_LABEL, VIEWER_LABEL,
 };
-use modron_mobile_core::{
+use teumi_mobile_core::{
     FILTER_LABEL, NEW_SESSION_LABEL, SESSIONS_EMPTY_LABEL, SESSIONS_LABEL, SESSIONS_NO_MATCH_LABEL,
     SETTINGS_LABEL,
 };
-use nsh_core::element::{input, AdaptiveColor, AnyElement};
-use nsh_core::prelude::*;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::chat::{self, style_token, token_ink, Model, SecretKey, Style, UiAction, WEB_CONTROLS};
 use crate::ui::{self, tok, Bar, Tone};
 use crate::ui_chat;
 use crate::ui_screens;
-use modron_mobile_core::view::{
+use teumi_mobile_core::view::{
     AUTOMATIONS_EMPTY_LABEL, AUTOMATIONS_NO_MATCH_LABEL, AUTOMATIONS_TITLE_LABEL,
     AUTOMATION_ADD_LABEL, AUTOMATION_FORM_HINT, SAVE_DEFAULT_HINT, SAVE_DEFAULT_LABEL,
     SIGN_IN_HINT, TASKS_EMPTY_LABEL, TASKS_NO_MATCH_LABEL, TASKS_TITLE_LABEL, TASK_FORM_HINT,
@@ -33,8 +32,9 @@ use modron_mobile_core::view::{
 
 use crate::help::{HELP_TABS, HELP_VISIBLE};
 use crate::nav::{FormKind, NavStep, NavView, PickerRow, Screen};
-use modron_mobile_core::view::REMOVE_LABEL;
-use modron_mobile_core::view::{
+use teumi_mobile_core::view::REMOVE_LABEL;
+use teumi_mobile_core::view::{auth_reuse_hint, AUTH_ROW_REUSE_LABEL};
+use teumi_mobile_core::view::{
     CLOUD_ACCOUNTS_EMPTY_LABEL, CLOUD_ACCOUNTS_LABEL, CLOUD_ACCOUNT_ADD_LABEL,
     CLOUD_ACCOUNT_PICK_LABEL, CLOUD_BRANCH_LABEL, CLOUD_LABEL, CLOUD_NO_ACCOUNT_LABEL,
     CLOUD_OPEN_LABEL, CLOUD_REPOS_EMPTY_LABEL, CLOUD_REPO_PICK_LABEL, CLOUD_RUNS_EMPTY_LABEL,
@@ -136,11 +136,6 @@ fn chat_frame(
             }))
     } else {
         frame
-            .child(web_gutter(chat::header(model)))
-            .child(web_gutter(
-                text(move || model.with(|m| m.status_line.clone())).text_color(muted()),
-            ))
-            .child(nav_bar(actions.clone()))
     };
     frame
         .child(when(move || nav.with(|n| matches!(n.screen, Screen::Chat | Screen::Agent)), {
@@ -278,6 +273,24 @@ fn chat_frame(
                 )
             }
         }))
+        .child(status_dock(model, actions))
+}
+
+/// The terminal's status surface, under the open screen (on the chat, right
+/// under the composer): the segmented status bar (`chat::status_bar`: live
+/// run, model and usage, provider and connection, the key hint) and the
+/// openers. Nothing on the web, which draws its own bar and strip.
+fn status_dock(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> AnyElement {
+    if WEB_CONTROLS {
+        return view().into_element();
+    }
+    view()
+        .flex_col()
+        .child(chat::status_bar_line(model))
+        // Teumi's badge leads the openers row, which has room to spare; the
+        // status bar above keeps the whole width.
+        .child(view().flex_row().child(chat::mascot_badge()).child(nav_bar(actions)))
+        .into_element()
 }
 
 /// The automations screen (`/automations`): the filter, the rows (the core's
@@ -518,12 +531,30 @@ fn form_field(nav: Signal<NavView>, i: usize) -> impl IntoElement {
     .text_color(move || token_ink(style_token(Style::Plain)))
 }
 
+/// The first-run setup heading (step, the server's reason, the keys) above
+/// the credentials and model screens; nothing outside setup.
+fn setup_heading(mut column: View, nav: Signal<NavView>) -> View {
+    for i in 0..crate::nav::SETUP_SLOTS {
+        column = column.child(when(
+            move || nav.with(|n| n.setup_lines.len() > i),
+            move || {
+                text(move || nav.with(|n| n.setup_lines.get(i).cloned().unwrap_or_default()))
+                    .text_color(move || {
+                        token_ink(style_token(if i == 0 { Style::Bold } else { Style::Plain }))
+                    })
+            },
+        ));
+    }
+    column
+}
+
 /// The credentials screen (parity D2): the core's provider rows (label and
 /// status verbatim), the browser sign-in progress, and the masked key
 /// entry for a key-only provider. Enter (terminal) or a tap (web) starts
 /// the sign-in or opens the entry.
 fn auth_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
     let mut column = view().flex_col();
+    column = setup_heading(column, nav);
     column = column.child(when(
         move || nav.with(|n| n.auth.is_empty()),
         move || text(AUTH_NO_PROVIDERS_LABEL).text_color(muted()),
@@ -557,38 +588,52 @@ fn auth_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl I
         .child(confirm_line(nav, confirm_actions))
 }
 
-/// One credentials row: `label: status`, marked when selected. Its hint
-/// (sign in or paste a key) shows on the selected row.
+/// One credentials row: a coloured state mark, the provider's name and
+/// its state in plain words, marked when selected. The selected row's keys
+/// (named for what each does on that row) show under it.
 fn auth_row(
     nav: Signal<NavView>,
     i: usize,
     actions: UnboundedSender<UiAction>,
 ) -> impl IntoElement {
     let selected = move || nav.with(|n| n.selected == i);
-    let line = move || {
-        nav.with(|n| {
-            let line = n.auth.get(i).map(|r| r.line()).unwrap_or_default();
-            if n.selected == i {
-                format!("> {line}")
-            } else {
-                line
-            }
-        })
+    let state = move || {
+        nav.with(|n| n.auth.get(i).map(|r| r.state(n.auth_progress.as_ref())))
+            .unwrap_or(AuthState::Other)
     };
-    let mut row = view().flex_col().child(text(line).text_color(move || {
-        token_ink(style_token(if selected() { Style::Bold } else { Style::Plain }))
-    }));
+    let prefix = move || if selected() { "> " } else { "  " };
+    let mark = move || state().mark().to_string();
+    let line = move || {
+        nav.with(|n| n.auth.get(i).map(|r| r.line(n.auth_progress.as_ref())).unwrap_or_default())
+    };
+    let head = view()
+        .flex_row()
+        .child(text(prefix).text_color(move || token_ink(style_token(Style::Plain))))
+        .child(text(mark).text_color(move || token_ink(state().token())))
+        .child(text(move || format!(" {}", line())).text_color(move || {
+            token_ink(style_token(if selected() { Style::Bold } else { Style::Plain }))
+        }));
+    let mut row = view().flex_col().child(head);
     if !WEB_CONTROLS {
         // The keys for the selected row (the web draws them as buttons).
         let hint = move || {
             nav.with(|n| {
-                n.auth.get(i).filter(|_| n.selected == i).map(|r| auth_row_hint(r.oauth_capable))
+                n.auth.get(i).filter(|_| n.selected == i).map(|r| {
+                    let keys = auth_row_hint(r.oauth_capable, r.state(n.auth_progress.as_ref()));
+                    match r.reuse.as_deref().filter(|_| !r.signed_in()) {
+                        Some(source) => format!("{} \u{00b7} {keys}", auth_reuse_hint(source)),
+                        None => keys,
+                    }
+                })
             })
             .unwrap_or_default()
         };
         row = row.child(when(
             move || nav.with(|n| n.selected == i && n.auth.get(i).is_some()),
-            move || text(hint).text_color(muted()),
+            move || {
+                text(move || format!("    {}", hint()))
+                    .text_color(move || token_ink(style_token(Style::Plain)))
+            },
         ));
     }
     if WEB_CONTROLS {
@@ -597,12 +642,33 @@ fn auth_row(
         let press = row.role(AccessibilityRole::Button).on_press(move || {
             let _ = actions.send(UiAction::Nav(NavStep::ActivateRow(i)));
         });
-        view().flex_row().child(press).child(when(
-            move || nav.with(|n| n.auth.get(i).is_some_and(|r| r.signed_in())),
-            move || {
-                tap(REMOVE_LABEL, remove_actions.clone(), UiAction::Nav(NavStep::AskAuthRemove(i)))
-            },
-        ))
+        // A row with a sign-in another tool holds offers to reuse it.
+        let reuse_actions = remove_actions.clone();
+        view()
+            .flex_row()
+            .child(press)
+            .child(when(
+                move || {
+                    nav.with(|n| n.auth.get(i).is_some_and(|r| r.reuse.is_some() && !r.signed_in()))
+                },
+                move || {
+                    tap(
+                        AUTH_ROW_REUSE_LABEL,
+                        reuse_actions.clone(),
+                        UiAction::Nav(NavStep::ReuseRow(i)),
+                    )
+                },
+            ))
+            .child(when(
+                move || nav.with(|n| n.auth.get(i).is_some_and(|r| r.signed_in())),
+                move || {
+                    tap(
+                        REMOVE_LABEL,
+                        remove_actions.clone(),
+                        UiAction::Nav(NavStep::AskAuthRemove(i)),
+                    )
+                },
+            ))
     } else {
         row
     }
@@ -900,49 +966,51 @@ fn cloud_repo_row(
         .child(text(line).text_color(move || token_ink(style_token(Style::Plain))))
 }
 
-/// The browser sign-in progress: the stage, the message, the URL to open
-/// and the device code, from the snapshot's `oauth` (the core's words).
+/// The browser sign-in panel under the rows: what to do while it waits
+/// (the browser, the address to open if no window came up, the device
+/// code), then one outcome line when it ends. The provider goes by its row
+/// name; no token or key is shown.
 pub(crate) fn auth_progress(nav: Signal<NavView>) -> impl IntoElement {
-    let head = move || {
+    let panel = move || {
         nav.with(|n| {
-            n.auth_progress
-                .as_ref()
-                .map(|p| format!("{}: {}", p.provider, p.stage))
-                .unwrap_or_default()
+            n.auth_progress.as_ref().map(|p| {
+                let label = n
+                    .auth
+                    .iter()
+                    .find(|r| r.id == p.provider)
+                    .map(|r| r.label.clone())
+                    .unwrap_or_else(|| p.provider.clone());
+                auth_panel(p, &label)
+            })
         })
-    };
-    let message = move || {
-        nav.with(|n| n.auth_progress.as_ref().map(|p| p.message.clone()).unwrap_or_default())
     };
     view()
         .flex_col()
-        .child(text(head).font_weight(FontWeight::BOLD))
-        .child(text(message))
+        .child(text(" "))
+        .child(
+            text(move || panel().map(|p| p.title).unwrap_or_default())
+                .font_weight(FontWeight::BOLD),
+        )
+        .child(
+            text(move || panel().map(|p| p.status).unwrap_or_default()).text_color(move || {
+                token_ink(panel().map(|p| p.status_token).unwrap_or("foreground"))
+            }),
+        )
         .child(when(
-            move || nav.with(|n| n.auth_progress.as_ref().and_then(|p| p.url.as_ref()).is_some()),
+            move || panel().is_some_and(|p| p.code.is_some()),
             move || {
-                text(move || {
-                    nav.with(|n| {
-                        let url = n.auth_progress.as_ref().and_then(|p| p.url.clone());
-                        format!("{AUTH_VISIT_LABEL}: {}", url.unwrap_or_default())
-                    })
-                })
+                text(move || panel().and_then(|p| p.code).unwrap_or_default())
+                    .font_weight(FontWeight::BOLD)
             },
         ))
         .child(when(
-            move || {
-                nav.with(|n| n.auth_progress.as_ref().and_then(|p| p.user_code.as_ref()).is_some())
-            },
-            move || {
-                text(move || {
-                    nav.with(|n| {
-                        let code = n.auth_progress.as_ref().and_then(|p| p.user_code.clone());
-                        format!("{AUTH_CODE_LABEL}: {}", code.unwrap_or_default())
-                    })
-                })
-            },
+            move || panel().is_some_and(|p| p.url.is_some()),
+            move || text(move || panel().and_then(|p| p.url).unwrap_or_default()),
         ))
-        .when(!WEB_CONTROLS, |v| v.child(text(AUTH_WAITING_LABEL).text_color(muted())))
+        .child(when(
+            move || !WEB_CONTROLS && panel().is_some_and(|p| !p.hint.is_empty()),
+            move || text(move || panel().map(|p| p.hint).unwrap_or_default()).text_color(muted()),
+        ))
 }
 
 /// The masked key entry for the open provider (`input().masked(true)`, the
@@ -1047,15 +1115,6 @@ fn portal_bar(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> Bar {
         .action(ui::action(REFRESH_LABEL, actions.clone(), UiAction::RefreshPortal))
         .action(cloud)
         .action(ui::action(SIGN_OUT_LABEL, actions, UiAction::SignOut))
-}
-
-/// The web's gutter around a chat-frame row (the terminal keeps its layout).
-fn web_gutter<V: Styled>(v: V) -> V {
-    if WEB_CONTROLS {
-        ui::gutter(v)
-    } else {
-        v
-    }
 }
 
 /// A pressable word (web): one button that sends `action`.
@@ -1272,6 +1331,7 @@ fn setting_row(
 /// empty state. Enter (terminal) or a tap (web) switches the model.
 fn models_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
     let mut column = view().flex_col();
+    column = setup_heading(column, nav);
     column = column.child(text(move || nav.with(|n| filter_line(&n.filter))).text_color(muted()));
     // The terminal's key is named; the web shows the control instead.
     if !WEB_CONTROLS {
@@ -1458,6 +1518,10 @@ pub(crate) fn agent_panel(nav: Signal<NavView>, actions: UnboundedSender<UiActio
     let state = move || {
         nav.with(|n| match &n.agent {
             Some(a) if a.running => a.state_word.clone(),
+            // The terminal names the key that opens the agent's own session.
+            Some(a) if n.agent_transcript.is_some() => {
+                format!("{} ({AGENT_ENDED_LABEL}) · o {AGENT_OPEN_LABEL}", a.state_word)
+            }
             Some(a) => format!("{} ({AGENT_ENDED_LABEL})", a.state_word),
             None => String::new(),
         })
@@ -1575,7 +1639,7 @@ fn sign_in_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> imp
         .child(ui::card(ui::card_content(form)).w_full())
 }
 
-/// The Modron wordmark for the sign-in card: a gold dot and the name.
+/// The Teumi wordmark for the sign-in card: a gold dot and the name.
 fn wordmark() -> impl IntoElement {
     view()
         .flex_row()
@@ -1584,7 +1648,7 @@ fn wordmark() -> impl IntoElement {
         .gap(px(8.0))
         .child(view().w(px(10.0)).h(px(10.0)).rounded_full().bg(tok("primary")))
         .child(
-            text("Modron")
+            text("Teumi")
                 .text_size(px(20.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(tok("foreground")),

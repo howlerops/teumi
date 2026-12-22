@@ -1,0 +1,121 @@
+# Teumi long suite: tasks that touch many files, where a strong lead can
+# hand broad or repetitive work to a cheap partner (`teumi eval --suite
+# long --arms single,routed,pair,pair-fresh`). Each is verified objectively
+# by its shell exit code; setup runs before the agent, verify after.
+
+[[task]]
+id = "rename-across-tree"
+max_turns = 40
+budget_tokens = 800000
+setup = '''
+mkdir -p tools
+cat > lib.sh << 'INNER'
+old_greet() { echo "hello, $1"; }
+INNER
+for i in $(seq 1 12); do
+cat > tools/t$i.sh << INNER
+#!/usr/bin/env bash
+source "\$(dirname "\$0")/../lib.sh"
+old_greet "tool $i"
+INNER
+done
+cat > run_all.sh << 'INNER'
+#!/usr/bin/env bash
+for i in $(seq 1 12); do bash tools/t$i.sh; done
+INNER
+chmod +x run_all.sh tools/*.sh
+'''
+prompt = "Rename the shell function old_greet to greet_user everywhere in this directory (lib.sh and every script under tools/). Nothing may still mention old_greet, and ./run_all.sh must print exactly what it printed before."
+verify = """
+! grep -rq old_greet . || exit 1
+grep -q 'greet_user()' lib.sh || exit 1
+expected=$(for i in $(seq 1 12); do echo "hello, tool $i"; done)
+[ "$(./run_all.sh)" = "$expected" ]
+"""
+
+[[task]]
+id = "todo-report"
+max_turns = 40
+budget_tokens = 800000
+setup = """
+owners="ana bo cy"
+n=0
+for dir in api web cli; do
+  mkdir -p src/$dir
+  for f in a b c d; do
+    n=$((n+1))
+    owner=$(echo $owners | cut -d' ' -f$(( (n % 3) + 1 )))
+    {
+      echo "line one of $dir/$f"
+      if [ $((n % 2)) -eq 0 ]; then echo "TODO($owner): tidy $dir $f"; else echo "plain line"; fi
+      echo "middle"
+      echo "TODO($owner): test $dir $f"
+    } > src/$dir/$f.txt
+  done
+done
+"""
+prompt = """Find every line containing TODO(owner): in the .txt files under src/. Write todo_report.tsv with one line per TODO, three tab-separated fields: the owner, then path:line (the path relative to this directory, like src/api/a.txt:2), then the text after "TODO(owner): ". Sort the lines by owner, then by path:line as plain text. No header line."""
+verify = '''
+expected=$(grep -rn --include='*.txt' 'TODO(' src | awk -F: '{
+  path = $1; line = $2; rest = substr($0, length(path) + length(line) + 3)
+  owner = rest; sub(/^TODO\(/, "", owner); sub(/\).*/, "", owner)
+  text = rest; sub(/^TODO\([a-z]+\): /, "", text)
+  printf "%s\t%s:%s\t%s\n", owner, path, line, text
+}' | LC_ALL=C sort -t "$(printf '\t')" -k1,1 -k2,2)
+[ "$(cat todo_report.tsv)" = "$expected" ]
+'''
+
+[[task]]
+id = "fix-three-bugs"
+max_turns = 40
+budget_tokens = 800000
+setup = """
+mkdir -p lib
+cat > lib/max.sh << 'INNER'
+max_of() { local m=$1; for x in "$@"; do [ "$x" -lt "$m" ] && m=$x; done; echo $m; }
+INNER
+cat > lib/join.sh << 'INNER'
+join_by() { local sep=$1; shift; local out=""; for x in "$@"; do out="$out$sep$x"; done; echo "$out"; }
+INNER
+cat > lib/words.sh << 'INNER'
+count_words() { echo "$1" | wc -c | tr -d ' '; }
+INNER
+cat > tests.sh << 'INNER'
+#!/usr/bin/env bash
+for f in lib/*.sh; do source "$f"; done
+fail=0
+[ "$(max_of 3 9 4)" = "9" ] || { echo "max_of 3 9 4: got $(max_of 3 9 4), want 9"; fail=1; }
+[ "$(join_by , a b c)" = "a,b,c" ] || { echo "join_by , a b c: got $(join_by , a b c), want a,b,c"; fail=1; }
+[ "$(count_words 'one two three')" = "3" ] || { echo "count_words: got $(count_words 'one two three'), want 3"; fail=1; }
+exit $fail
+INNER
+chmod +x tests.sh
+"""
+prompt = "./tests.sh fails. Fix the functions in lib/ so every test passes, without changing tests.sh. Run ./tests.sh to confirm."
+verify = """
+for f in lib/*.sh; do source "$f"; done
+[ "$(max_of 3 9 4)" = "9" ] && [ "$(max_of 7 2)" = "7" ] || exit 1
+[ "$(join_by , a b c)" = "a,b,c" ] && [ "$(join_by - x)" = "x" ] || exit 1
+[ "$(count_words 'one two three')" = "3" ] && [ "$(count_words 'solo')" = "1" ]
+"""
+
+[[task]]
+id = "docs-index"
+max_turns = 40
+budget_tokens = 800000
+setup = """
+titles="Zebra notes|Alpha guide|Install|Billing FAQ|Roadmap|Deploying|Errors|Glossary|Usage limits|Keys and tokens|Mobile app|Support"
+i=0
+IFS='|'
+for t in $titles; do
+  i=$((i+1))
+  d=docs/part$(( (i % 3) + 1 ))
+  mkdir -p $d
+  printf '# %s\\n\\nBody of page %s.\\n' "$t" "$i" > $d/page$i.md
+done
+"""
+prompt = """Write INDEX.md listing every Markdown page under docs/. Each page's title is its first line without the leading "# ". One line per page, in the form - [Title](path) with the path relative to this directory, like - [Install](docs/part1/page3.md). Sort the lines by title as plain text. No other lines."""
+verify = '''
+expected=$(for f in $(find docs -name '*.md'); do printf -- '- [%s](%s)\n' "$(head -n1 "$f" | sed 's/^# //')" "$f"; done | LC_ALL=C sort)
+[ "$(cat INDEX.md)" = "$expected" ]
+'''

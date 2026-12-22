@@ -3,10 +3,10 @@
 //! portal list's open rule. The HTTP calls and the page's timer live in
 //! `web.rs` (wasm32 only). The words come from the client core.
 
-use modron_mobile_core::view::{
+use serde::Deserialize;
+use teumi_mobile_core::view::{
     portal_session_parts, SIGN_IN_FAILED_LABEL, TOO_MANY_ATTEMPTS_LABEL, WRONG_TOKEN_LABEL,
 };
-use serde::Deserialize;
 
 /// What a page with no `url` parameter shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

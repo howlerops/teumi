@@ -1,6 +1,6 @@
-# Remote control - `modron serve`
+# Remote control - `teumi serve`
 
-The remote-control server (Phases 2+3) runs the Modron engine as a
+The remote-control server (Phases 2+3) runs the Teumi engine as a
 long-lived process so clients anywhere (desktop, phone, another machine)
 can submit tasks, watch the live stream, answer approvals, and interrupt
 runs. Sessions are server-owned: a client disconnecting never touches a
@@ -8,7 +8,7 @@ running task, and a run keeps going with zero clients attached.
 
 ```
 +----------------+        WebSocket (JSON frames)      +----------------------+
-| remote client  | <-----------------------------------> |    modron serve      |
+| remote client  | <-----------------------------------> |    teumi serve      |
 | (app/web)      |                                       |  SessionHub          |
 +----------------+                                       |  - broadcast/seq     |
                                                          |  - approvals         |
@@ -21,13 +21,13 @@ running task, and a run keeps going with zero clients attached.
 
 ## Wire protocol
 
-One vocabulary for both transports: `modron-protocol::Frame`, tagged
+One vocabulary for both transports: `teumi-protocol::Frame`, tagged
 `type` in snake_case, serialized as JSON.
 
 - WebSocket: one JSON `Frame` per text message (default
   `ws://127.0.0.1:7699`, override with `--listen <ADDR>` or disable with
   `--listen disabled`).
-- Unix socket: one JSON `Frame` per line (NDJSON) on `~/.modron/serve.sock`.
+- Unix socket: one JSON `Frame` per line (NDJSON) on `~/.teumi/serve.sock`.
 
 Every connection starts with a `hello` frame and gets `welcome`:
 
@@ -85,12 +85,12 @@ with 403 unless the origin was allowed with `--allow-origin <origin>`
 driving a local server. Native clients send no `Origin` and are unaffected.
 
 ```sh
-modron pair myphone     # mint + print a 32-char token (stored 0600)
-modron pair list        # paired devices
-modron pair revoke myphone
+teumi pair myphone     # mint + print a 32-char token (stored 0600)
+teumi pair list        # paired devices
+teumi pair revoke myphone
 ```
 
-The token lives in `~/.modron/clients/<name>.token` as
+The token lives in `~/.teumi/clients/<name>.token` as
 `{"name", "token", "created_at"}`. Send it with every remote hello:
 
 ```json
@@ -98,7 +98,7 @@ The token lives in `~/.modron/clients/<name>.token` as
 ```
 
 Tokens are shown once at mint time; revoke stops the device at the next
-hello. `modron serve` writes `~/.modron/serve.pid` and removes the socket
+hello. `teumi serve` writes `~/.teumi/serve.pid` and removes the socket
 + pid file on ctrl+c.
 
 ## Runbooks
@@ -110,8 +110,8 @@ so device tokens are required automatically, and WireGuard encrypts the
 link.
 
 ```sh
-modron serve --listen 100.101.102.103:7699   # your tailscale IPv4
-modron pair myphone                          # token for the hello frame
+teumi serve --listen 100.101.102.103:7699   # your tailscale IPv4
+teumi pair myphone                          # token for the hello frame
 ```
 
 Alternative: bind loopback and let `tailscale serve` terminate TLS in
@@ -119,8 +119,8 @@ front of it. The proxy makes every tailnet peer look like loopback, so
 `--require-token` is mandatory:
 
 ```sh
-modron serve --listen 127.0.0.1:7699 --require-token &
-modron pair myphone
+teumi serve --listen 127.0.0.1:7699 --require-token &
+teumi pair myphone
 tailscale serve --bg --https=443 http://127.0.0.1:7699
 ```
 
@@ -135,30 +135,30 @@ Without `--require-token` the tunnel hostname is an unauthenticated
 full-control endpoint for anyone who learns it.
 
 ```sh
-modron serve --listen 127.0.0.1:7699 --require-token &
-modron pair myphone
+teumi serve --listen 127.0.0.1:7699 --require-token &
+teumi pair myphone
 
 # quick tunnel (ephemeral URL, fine for trying it out):
 cloudflared tunnel --url http://127.0.0.1:7699
 
 # named tunnel (stable hostname):
-cloudflared tunnel create modron
-cloudflared tunnel route dns modron modron.example.com
+cloudflared tunnel create teumi
+cloudflared tunnel route dns teumi teumi.example.com
 cat > ~/.cloudflared/config.yml <<'YAML'
-tunnel: modron
+tunnel: teumi
 credentials-file: /Users/you/.cloudflared/<tunnel-id>.json
 ingress:
-  - hostname: modron.example.com
+  - hostname: teumi.example.com
     service: http://127.0.0.1:7699
   - service: http_status:404
 YAML
-cloudflared tunnel run modron
+cloudflared tunnel run teumi
 ```
 
-Clients connect to `wss://modron.example.com` with their device token.
+Clients connect to `wss://teumi.example.com` with their device token.
 For defense in depth, also put a Cloudflare Access application in front
 of the hostname; Access authenticates the person, the device token
-authenticates the client to modron.
+authenticates the client to teumi.
 
 ### Share links (/remote-control)
 
@@ -177,8 +177,8 @@ network in clear.
 
 ### Open at start (`serve --remote-control`)
 
-`modron serve --remote-control <bridge-url>` opens the tunnel itself, when
-the server starts, with no client attached. `MODRON_REMOTE_CONTROL` sets the
+`teumi serve --remote-control <bridge-url>` opens the tunnel itself, when
+the server starts, with no client attached. `TEUMI_REMOTE_CONTROL` sets the
 same thing from the environment; the flag wins when both are set. The bridge
 URL must be `ws://` or `wss://` (the same rule as `/remote-control`), and
 plaintext `ws://` only for a loopback host. A bad URL exits non-zero before
@@ -190,11 +190,11 @@ task's, or a new one when there is none. The store records no working
 directory, so "the session for this directory" means "the session in this
 server's store": run one serve per repository. The tunnel then starts through
 the same code the `remote_control` frame uses, with the same checks, the same
-`MODRON_HOST_TOKEN` and the same portal registration.
+`TEUMI_HOST_TOKEN` and the same portal registration.
 
 The project marker rule is the one `/remote-control` uses: the agent is handed
 its working directory, so that directory must be a project, not an empty one.
-A `.modron` directory marks it. With the flag, serve creates `.modron` when the
+A `.teumi` directory marks it. With the flag, serve creates `.teumi` when the
 working directory is a git repository (a `.git` directory or worktree file) and
 logs that it did; a directory that is neither, with no marker, is refused.
 
@@ -213,19 +213,19 @@ snapshot. The redials log at info, at most one line per attempt, and once a
 minute while they sit at the cap. Redialling stops when the tunnel is stopped,
 when its session is deleted, or when the server shuts down. A bridge that
 refuses the host token (401 or 403) ends the tunnel for good, logged once at
-error with the fix (set `MODRON_HOST_TOKEN` to the bridge's `HOST_TOKEN`); it is
+error with the fix (set `TEUMI_HOST_TOKEN` to the bridge's `HOST_TOKEN`); it is
 never retried. The server keeps running either way.
 
 ```sh
-MODRON_HOST_TOKEN=... modron serve --listen 127.0.0.1:7699 \
+TEUMI_HOST_TOKEN=... teumi serve --listen 127.0.0.1:7699 \
   --remote-control wss://modron-bridge.example.workers.dev \
-  --share-url-file ~/.modron/share-url
+  --share-url-file ~/.teumi/share-url
 ```
 
 ## Notes and limits
 
 - Sessions and transcripts are the shared JSONL store
-  (`~/.modron/sessions`): `modron sessions list`, `--resume`, and the
+  (`~/.teumi/sessions`): `teumi sessions list`, `--resume`, and the
   app see everything the server creates.
 - Attach snapshots carry the full persisted log plus the live view
   (streaming buffers, grouped tool activity, pending approval, cumulative
@@ -235,4 +235,4 @@ MODRON_HOST_TOKEN=... modron serve --listen 127.0.0.1:7699 \
 - A run whose task panics would leave the run slot occupied until restart;
   engine failures are reported as `turn_failed` frames, never slots.
 - v1 wire format is JSON over WS/NDJSON; a binary codec can replace the
-  framing later without touching `modron-protocol`.
+  framing later without touching `teumi-protocol`.

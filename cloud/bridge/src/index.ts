@@ -1,4 +1,4 @@
-// modron remote-control bridge - a transport-only relay.
+// teumi remote-control bridge - a transport-only relay.
 // One Durable Object instance per share key. Agent connects to
 // /agent/<key>; viewers open /s/<key> then /ws/<key>.
 // Pages: POST /pages/<key> with `Authorization: Bearer <PUBLISH_TOKEN>`
@@ -36,7 +36,7 @@ function isKeepalive(message: string): boolean {
 // a one-way hash of it. Both resolve to the same Durable Object (named by
 // the viewer key), but someone holding a share link cannot derive the agent
 // key and so cannot connect as the agent and impersonate it to other
-// viewers. Must match `viewer_key` in crates/modron-server/src/rc.rs.
+// viewers. Must match `viewer_key` in crates/teumi-server/src/rc.rs.
 async function viewerKeyOf(agentKey: string): Promise<string> {
   const bytes = new TextEncoder().encode("modron-viewer:" + agentKey);
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
@@ -357,7 +357,7 @@ export class SessionBridge extends DurableObject {
     const id = crypto.randomUUID();
     const ts = Date.now();
     await this.state.storage.put<StoredPage>("page:" + id, {
-      title: body.title || "modron page",
+      title: body.title || "teumi page",
       content_md: body.content_md || "",
       ts,
     });
@@ -407,7 +407,7 @@ export class SessionBridge extends DurableObject {
 <head>
 <meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
-<title>modron ${key}</title>
+<title>teumi ${key}</title>
 <style>
   body { background: #0d1117; color: #e6edf3; font: 14px/1.5 ui-monospace, monospace; margin: 0; padding: 1rem; }
   .agent { white-space: pre-wrap; }
@@ -511,7 +511,7 @@ export class SessionBridge extends DurableObject {
       this.state.acceptWebSocket(pair[1], tags);
       return new Response(null, { status: 101, webSocket: pair[0] });
     }
-    return new Response("modron bridge - see cloud/bridge/README.md", { status: 404 });
+    return new Response("teumi bridge - see cloud/bridge/README.md", { status: 404 });
   }
 
   // Agent frames land in per-frame storage keys (no whole-buffer
@@ -637,7 +637,7 @@ export class SessionBridge extends DurableObject {
       const url = targets.session
         ? sub.origin + sessionOpenUrl(sub.origin.replace(/^http/, "ws"), targets.session.viewer_key)
         : sub.origin + "/app/";
-      const payload = JSON.stringify({ title: targets.session?.title ?? "modron", body: note.text, data: { url } });
+      const payload = JSON.stringify({ title: targets.session?.title ?? "teumi", body: note.text, data: { url } });
       let status: number;
       try {
         status = await sendPush(sub.endpoint, sub, payload, keys, now);
@@ -915,7 +915,7 @@ async function handleInvites(request: Request, env: Env, path: string): Promise<
 // becomes a one-time ticket and a redirect to the app.
 async function handleInviteLink(request: Request, env: Env, token: string): Promise<Response> {
   const notValid = (status: number) => new Response(
-    "<!doctype html><meta charset=utf-8><title>modron</title><p>invite is not valid</p>",
+    "<!doctype html><meta charset=utf-8><title>teumi</title><p>invite is not valid</p>",
     {
       status,
       headers: {
@@ -1391,7 +1391,7 @@ const router: ExportedHandler<Env> = {
         return new Response(null, { status: 302, headers: { location: "/app/", "cache-control": "no-store" } });
       }
     }
-    if (path === "/") return new Response("modron remote-control bridge - open a /s/<key> share link from modron");
+    if (path === "/") return new Response("teumi remote-control bridge - open a /s/<key> share link from teumi");
     // The web push receiver (README "Web push"). Served here, not from the
     // bundle, so the bundle needs no extra file. Revalidated on every load.
     if (path === "/app/sw.js" && (request.method === "GET" || request.method === "HEAD")) {
@@ -1476,7 +1476,7 @@ const router: ExportedHandler<Env> = {
       if (grant instanceof Response) return grant;
       return env.BRIDGE.get(env.BRIDGE.idFromName(m[1])).fetch(withGrant(request, grant.role));
     }
-    return new Response("modron bridge - see cloud/bridge/README.md", { status: 404 });
+    return new Response("teumi bridge - see cloud/bridge/README.md", { status: 404 });
   },
 };
 

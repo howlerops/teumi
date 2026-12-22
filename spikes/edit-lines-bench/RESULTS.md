@@ -16,14 +16,14 @@ below: no, keep `edit` as the default and `edit_lines` opt-in.
   $TMPDIR; the verifier is a shell `cmp` against the exact expected bytes.
 - Runs: 3 rounds per arm, 12 tasks per round (72 task runs). Both arms ran
   concurrently (two processes), rounds sequential.
-- Binary: `cargo build -p modron-cli --bin modron` from this branch.
+- Binary: `cargo build -p teumi-cli --bin modron` from this branch.
 - Raw records: /tmp/claude-0/bench-results/raw/*.jsonl (6 files, 72 rows).
   Repo copies: per-task.tsv and summary.txt in this directory.
 
 ## The switch
 
 - `modron eval --edit-tool edit|edit_lines` (default `edit`).
-- `modron_tools::prefer_edit_lines` (copy of the registry: `edit` removed,
+- `teumi_tools::prefer_edit_lines` (copy of the registry: `edit` removed,
   `edit_lines` in the prompt schema, read ledger shared). Applied only when
   the arm is `edit_lines`. Production registries are untouched.
 - Per-row metrics: edit calls, edit errors, edit retries (edit calls made

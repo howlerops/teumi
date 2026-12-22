@@ -4,22 +4,22 @@
 //! AppView rendered into ratatui's TestBackend (120x40), keys through the
 //! host's filter first, as the terminal host sends them.
 
-use modron_mobile_core::view::AgentRowView;
 use std::{
     sync::{mpsc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
+use teumi_mobile_core::view::AgentRowView;
 
-use modron_app::{
+use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
+use ratatui::{backend::TestBackend, Terminal};
+use teumi_app::{
     chat::{link, Host, UiAction},
     App, CLIENT,
 };
-use modron_mobile_core::{session_row, ApprovalModeWire, SessionMetaWire, ViewModelSnapshot};
-use modron_protocol::RouterDefaults;
-use modron_types::AgentState;
-use modron_view::SwarmRow;
-use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
-use ratatui::{backend::TestBackend, Terminal};
+use teumi_mobile_core::{session_row, ApprovalModeWire, SessionMetaWire, ViewModelSnapshot};
+use teumi_protocol::RouterDefaults;
+use teumi_types::AgentState;
+use teumi_view::SwarmRow;
 use uuid::Uuid;
 
 const COLS: u16 = 120;
@@ -127,7 +127,7 @@ impl Harness {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             self.draw();
-            if modron_app::chat::composer_text() == want {
+            if teumi_app::chat::composer_text() == want {
                 return;
             }
             assert!(
@@ -143,7 +143,7 @@ impl Harness {
     /// engine has applied it, so Enter after the text reads the whole text.
     fn type_text(&mut self, text: &str) {
         for c in text.chars() {
-            let want = format!("{}{c}", modron_app::chat::composer_text());
+            let want = format!("{}{c}", teumi_app::chat::composer_text());
             if self.send(key(&c.to_string())) {
                 self.wait_draft(&want);
             }
@@ -218,6 +218,7 @@ fn agent(state: AgentState) -> AgentRowView {
         done: None,
         started_ms: None,
         state,
+        ..SwarmRow::default()
     })
 }
 
@@ -253,9 +254,9 @@ fn chat_with(agents: Vec<AgentRowView>) -> Harness {
 fn typing_a_slash_shows_suggestions_and_esc_hides_them_keeping_the_text() {
     let mut h = chat_with(vec![]);
     h.type_text("/co");
-    h.wait_for("compact suggestion", |s| s.contains("/compact - compact this session"));
+    h.wait_for("compact suggestion", compact_row);
     h.key("Escape");
-    h.wait_for("suggestions hidden", |s| !s.contains("/compact - compact this session"));
+    h.wait_for("suggestions hidden", |s| !compact_row(s));
     assert!(h.screen().contains("/co"), "the typed text stays\n{}", h.screen());
     // Esc hid the list, so it did not interrupt the run.
     assert_eq!(h.action(), None);
@@ -265,7 +266,7 @@ fn typing_a_slash_shows_suggestions_and_esc_hides_them_keeping_the_text() {
 fn enter_completes_a_partial_command_then_runs_the_complete_one() {
     let mut h = chat_with(vec![]);
     h.type_text("/co");
-    h.wait_for("compact suggestion", |s| s.contains("/compact - compact this session"));
+    h.wait_for("compact suggestion", compact_row);
     // Enter on a partial word completes it; nothing is sent yet.
     h.key("Enter");
     assert_eq!(h.action(), None);
@@ -382,9 +383,33 @@ fn an_ended_agent_keeps_its_row_and_offers_no_kill() {
 }
 
 #[test]
+fn o_opens_an_ended_agents_own_session() {
+    let child = Uuid::from_u128(0xc1);
+    let mut h = chat_with(vec![agent(AgentState::Running)]);
+    h.ctrl_key("a");
+    h.wait_for("agent screen", |s| s.contains("[reviewer] running"));
+    // While it runs, `o` is steer text, not the open control.
+    let running =
+        AgentRowView { session_id: Some(child.to_string()), ..agent(AgentState::Running) };
+    h.push(&fixture(vec![running]));
+    assert!(!h.screen().contains("open transcript"), "{}", h.screen());
+    let ended = AgentRowView { session_id: Some(child.to_string()), ..agent(AgentState::Done) };
+    h.push(&fixture(vec![ended]));
+    h.wait_for("open hint", |s| s.contains("o open transcript"));
+    h.key("o");
+    assert_eq!(h.action(), Some(UiAction::Attach(child)));
+}
+
+#[test]
 fn ctrl_a_without_agents_does_nothing() {
     let mut h = chat_with(vec![]);
     h.ctrl_key("a");
     assert_eq!(h.action(), None);
     assert!(h.screen().contains(CHAT_MARK));
+}
+
+/// The `/compact` suggestion row: its command and description on one line
+/// (the terminal aligns them in two columns).
+fn compact_row(screen: &str) -> bool {
+    screen.lines().any(|l| l.contains("/compact") && l.contains("compact this session"))
 }

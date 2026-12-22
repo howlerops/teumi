@@ -87,7 +87,7 @@ jobs:
       - name: Browser tests (web-test.js)
         run: node web-test.js
 
-  # End-to-end suite (e2e/README.md): real `modron serve` (mock provider) ->
+  # End-to-end suite (e2e/README.md): real `teumi serve` (mock provider) ->
   # real bridge Worker under `wrangler dev --local` -> the web bundle in
   # headless Chromium, plus the terminal app under a pty (T1-T4b).
   # Self-contained on purpose: the app job uploads no artifacts, so sharing
@@ -112,11 +112,11 @@ jobs:
             .
             app
       # Dev profile, like a local `cargo build`: the suite runs these binaries.
-      - name: Build modron (serve, CLI)
-        run: cargo build -p modron-cli --bin modron
-      - name: Build modron-app-tui (terminal target)
+      - name: Build teumi (serve, CLI)
+        run: cargo build -p teumi-cli --bin teumi
+      - name: Build teumi-app-tui (terminal target)
         working-directory: app
-        run: cargo build --bin modron-app-tui
+        run: cargo build --bin teumi-app-tui
       # Web bundle: the same steps as the app job, verbatim.
       - name: Install clang and llvm (wasm32 C toolchain)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang llvm
@@ -140,19 +140,19 @@ jobs:
       - name: Build web bundle (nsh package --target web)
         working-directory: app
         run: nsh package --target web -o dist < /dev/null
-      # Staging layout the suite reads (e2e/lib.mjs: E2E_MODRON and
-      # E2E_APP_SRC default to <E2E_SCRATCH>/modron and <E2E_SCRATCH>/app).
-      # The short root keeps the modron daemon socket path under 108 bytes:
+      # Staging layout the suite reads (e2e/lib.mjs: E2E_TEUMI and
+      # E2E_APP_SRC default to <E2E_SCRATCH>/teumi and <E2E_SCRATCH>/app).
+      # The short root keeps the teumi daemon socket path under 108 bytes:
       # $RUNNER_TEMP is /home/runner/work/_temp, so the longest socket
-      # (.../e2e/run-XXXXXX/h-p7-nohost/.modron/daemon.sock) is about 72 bytes.
-      - name: Stage modron binary and web bundle
+      # (.../e2e/run-XXXXXX/h-p7-nohost/.teumi/daemon.sock) is about 72 bytes.
+      - name: Stage teumi binary and web bundle
         run: |
           stage="$RUNNER_TEMP/e2e"
           rm -rf "$stage"
           mkdir -p "$stage/app"
-          cp target/debug/modron "$stage/modron"
-          cp -R app/dist/Modron/. "$stage/app/"
-          test -x "$stage/modron"
+          cp target/debug/teumi "$stage/teumi"
+          cp -R app/dist/Teumi/. "$stage/app/"
+          test -x "$stage/teumi"
           test -f "$stage/app/index.html"
       # Node 22: the suite uses its built-in WebSocket global (same pin as cloud-deploy.yml).
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -174,6 +174,8 @@ jobs:
       # the package sits directly in it (--target), not in a site-packages tree.
       - name: Install pyte 0.8.2 (terminal emulator for T1-T4b)
         run: python3 -m pip install --target "$RUNNER_TEMP/pyte" pyte==0.8.2
+      - name: Harness unit tests
+        run: node --test e2e/lib.test.mjs
       - name: Run end-to-end suite
         env:
           E2E_SCRATCH: ${{ runner.temp }}/e2e
@@ -220,13 +222,13 @@ jobs:
       - name: Startup performance gate (the ~6ms promise — fails above 50ms)
         if: matrix.os == 'macos-latest'
         run: |
-          cargo build --release -p modron-cli
+          cargo build --release -p teumi-cli
           cat > /tmp/startup_gate.py <<'PY'
           import subprocess, time
           times = []
           for _ in range(10):
               t0 = time.perf_counter()
-              subprocess.run(['target/release/modron', '--version'], capture_output=True)
+              subprocess.run(['target/release/teumi', '--version'], capture_output=True)
               times.append((time.perf_counter() - t0) * 1000)
           times.sort()
           print(f'{times[5]:.0f}')
@@ -237,6 +239,15 @@ jobs:
             echo "::error::startup regression: ${STARTUP}ms > 50ms budget"
             exit 1
           fi
+
+  install-script:
+    name: install.sh (repo and archive fallbacks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Offline install.sh checks (fake curl)
+        run: scripts/test-install.sh
 
   deny:
     name: supply chain (cargo-deny)
@@ -259,10 +270,13 @@ jobs:
     strategy:
       matrix:
         include:
+          # macOS is not built here: the macOS test job already compiles
+          # everything on macOS, and hosted macOS arm64 runners are often
+          # unavailable (jobs cancelled before starting). The release still
+          # builds macOS in release.yml; scripts/release-mac-local.sh is the
+          # fallback when that job cannot get a runner.
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -277,12 +291,12 @@ jobs:
       - name: Build release binary
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo build --release --locked --target "$TARGET" -p modron-cli
+        run: cargo build --release --locked --target "$TARGET" -p teumi-cli
       - name: Binary size (keep it honest — PLAN §"lightweight")
         env:
           TARGET: ${{ matrix.target }}
-        run: ls -lh "target/$TARGET/release/modron"
+        run: ls -lh "target/$TARGET/release/teumi"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: modron-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/modron
+          name: teumi-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/teumi

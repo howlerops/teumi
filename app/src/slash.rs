@@ -1,7 +1,7 @@
 //! Slash commands in the composer (Packet C3f). Target-neutral.
 //!
 //! The names, usage lines and descriptions come from the shared table
-//! (`modron_view::slash::SLASH_COMMANDS`). [`LOCAL`] lists the commands this
+//! (`teumi_view::slash::SLASH_COMMANDS`). [`LOCAL`] lists the commands this
 //! app serves beyond that table (the table has no `compact`, `effort`,
 //! `plan`, `build` or `sessions` yet); they appear in the suggestions and in
 //! help, after the table rows.
@@ -16,12 +16,13 @@
 use std::borrow::Cow;
 use std::sync::Mutex;
 
-use modron_mobile_core::view::{
+use teumi_mobile_core::view::{
     btw_task, learn_task, plan_task, BTW_USAGE, PROJECT_COMMAND_ABOUT, REVIEW_TASK,
     SLASH_NEEDS_ARG_PREFIX, SLASH_UNKNOWN_LABEL,
 };
-use modron_mobile_core::{ApprovalModeWire, Effort, Phase, SandboxPolicy};
-use modron_view::slash::{slash_lookup, SLASH_COMMANDS};
+use teumi_mobile_core::{ApprovalModeWire, Effort, Phase, SandboxPolicy};
+use teumi_protocol::MIN_CONTEXT_LIMIT;
+use teumi_view::slash::{slash_lookup, SLASH_COMMANDS};
 
 use crate::chat::{UiAction, WEB_CONTROLS};
 use crate::nav::{NavStep, PickerKind, Screen};
@@ -57,6 +58,22 @@ pub fn project_commands() -> Vec<String> {
     PROJECT_COMMANDS.lock().map(|known| known.clone()).unwrap_or_default()
 }
 
+/// A token count as typed: `500000`, `500_000`, `500k`, `1m` or `1.5m`
+/// (case-insensitive). `None` for anything else, zero included.
+pub fn parse_tokens(text: &str) -> Option<u64> {
+    let text = text.trim().to_ascii_lowercase().replace(['_', ','], "");
+    let (number, scale) = match text.strip_suffix('k') {
+        Some(rest) => (rest, 1_000.0),
+        None => match text.strip_suffix('m') {
+            Some(rest) => (rest, 1_000_000.0),
+            None => (text.as_str(), 1.0),
+        },
+    };
+    let value: f64 = number.trim().parse().ok()?;
+    let tokens = (value * scale).round();
+    (value.is_finite() && tokens >= 1.0 && tokens <= u64::MAX as f64).then_some(tokens as u64)
+}
+
 /// One popup row per project command, in the given order. Usage takes the
 /// command's arguments (`$ARGUMENTS` in the file), so completion adds a space.
 pub fn project_entries(names: &[String]) -> Vec<Entry> {
@@ -72,7 +89,7 @@ pub fn project_entries(names: &[String]) -> Vec<Entry> {
 
 /// Commands this app serves beyond the shared table. Empty: `/sessions`,
 /// `/compact`, `/effort`, `/plan` and `/build` moved into
-/// `modron_view::slash::SLASH_COMMANDS`, so every client lists them.
+/// `teumi_view::slash::SLASH_COMMANDS`, so every client lists them.
 pub const LOCAL: &[Entry] = &[
     Entry {
         name: Cow::Borrowed("review"),
@@ -266,7 +283,7 @@ pub fn run_with(line: &str, commands: &[String]) -> UiAction {
             // old terminal's `<provider> <key>` form pre-fills nothing here).
             rest => {
                 let provider = rest.split_whitespace().next().unwrap_or_default();
-                // `modron auth login --provider chatgpt` names the row the
+                // `teumi auth login --provider chatgpt` names the row the
                 // server lists as `openai-compat` ("OpenAI / ChatGPT").
                 let id = if provider == "chatgpt" { "openai-compat" } else { provider };
                 UiAction::Nav(NavStep::AuthFor(id.to_string()))
@@ -314,6 +331,37 @@ pub fn run_with(line: &str, commands: &[String]) -> UiAction {
         "exit" | "quit" | "q" => UiAction::Exit,
         "clear" => UiAction::Clear,
         "context" => UiAction::Context,
+        // Bare forms show the current settings through the /context note.
+        "max-tokens" => match args {
+            "" => UiAction::Context,
+            text => match parse_tokens(text) {
+                Some(tokens) if tokens >= MIN_CONTEXT_LIMIT => UiAction::SetContextLimit(tokens),
+                Some(_) => UiAction::Notice(format!(
+                    "the context limit must be at least {}",
+                    teumi_view::compact_tokens(MIN_CONTEXT_LIMIT)
+                )),
+                None => usage("max-tokens"),
+            },
+        },
+        "autocompact" => match args.to_ascii_lowercase().as_str() {
+            "" => UiAction::Context,
+            "on" => UiAction::SetAutoCompact { on: Some(true), percent: None },
+            "off" => UiAction::SetAutoCompact { on: Some(false), percent: None },
+            text => match text.trim_end_matches('%').trim().parse::<u8>() {
+                // A percent turns it on as well: setting a trigger means wanting it.
+                Ok(pct) if (1..=99).contains(&pct) => {
+                    UiAction::SetAutoCompact { on: Some(true), percent: Some(pct) }
+                }
+                _ => usage("autocompact"),
+            },
+        },
+        // Bare `/trim` shows the setting through the /context note.
+        "trim" => match args.to_ascii_lowercase().as_str() {
+            "" => UiAction::Context,
+            "on" => UiAction::SetTrimOutput(true),
+            "off" => UiAction::SetTrimOutput(false),
+            _ => usage("trim"),
+        },
         "theme" => match args {
             "" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Theme)),
             name => match Choice::parse(name) {
@@ -528,6 +576,38 @@ mod tests {
             run("/model claude-haiku-5-5"),
             UiAction::SelectModel("claude-haiku-5-5".into())
         );
+    }
+
+    #[test]
+    fn max_tokens_and_autocompact_parse_their_arguments() {
+        assert_eq!(run("/max-tokens 500k"), UiAction::SetContextLimit(500_000));
+        assert_eq!(run("/max-tokens 1M"), UiAction::SetContextLimit(1_000_000));
+        assert_eq!(run("/max-tokens 1.5m"), UiAction::SetContextLimit(1_500_000));
+        assert_eq!(run("/max-tokens 200_000"), UiAction::SetContextLimit(200_000));
+        assert_eq!(run("/max-tokens"), UiAction::Context);
+        assert!(matches!(run("/max-tokens 100"), UiAction::Notice(n) if n.contains("at least 8k")));
+        assert!(matches!(run("/max-tokens lots"), UiAction::Notice(_)));
+        assert_eq!(run("/autocompact"), UiAction::Context);
+        assert_eq!(
+            run("/autocompact off"),
+            UiAction::SetAutoCompact { on: Some(false), percent: None }
+        );
+        assert_eq!(
+            run("/autocompact ON"),
+            UiAction::SetAutoCompact { on: Some(true), percent: None }
+        );
+        assert_eq!(
+            run("/autocompact 90%"),
+            UiAction::SetAutoCompact { on: Some(true), percent: Some(90) }
+        );
+        assert!(matches!(run("/autocompact 100"), UiAction::Notice(_)));
+        assert_eq!(run("/trim"), UiAction::Context);
+        assert_eq!(run("/trim OFF"), UiAction::SetTrimOutput(false));
+        assert_eq!(run("/trim on"), UiAction::SetTrimOutput(true));
+        assert!(matches!(run("/trim maybe"), UiAction::Notice(_)));
+        assert!(matches!(run("/autocompact 0"), UiAction::Notice(_)));
+        assert_eq!(parse_tokens("0"), None);
+        assert_eq!(parse_tokens("-5k"), None);
     }
 
     #[test]

@@ -4,11 +4,11 @@
 //! Notification, fetch) live in `web.rs` (wasm32 only). The bridge's routes
 //! are in cloud/bridge/README.md ("Web push").
 
-use modron_mobile_core::view::{
+use serde_json::json;
+use teumi_mobile_core::view::{
     push_line, PUSH_BLOCKED_LABEL, PUSH_HOME_SCREEN_HINT, PUSH_LABEL, PUSH_OFF_LABEL,
     PUSH_ON_LABEL, PUSH_UNAVAILABLE_LABEL,
 };
-use serde_json::json;
 
 /// What `Notification.permission` says (`default` when the browser has none).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

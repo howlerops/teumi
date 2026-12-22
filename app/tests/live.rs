@@ -9,24 +9,24 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use modron_app::{
+use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
+use ratatui::{backend::TestBackend, Terminal};
+use teumi_app::{
     chat::{link, Host, UiAction},
     session::{self, Live, LiveOptions},
     App, CLIENT,
 };
-use modron_mobile_core::{
+use teumi_mobile_core::{
     entry_lines, ConnectionState, DecisionOption, PendingApprovalView, PendingPlanView,
     PlanDecisionOption, RenderedRow, ViewModelSnapshot, DECISION_LABELS, PLAN_DECISION_LABELS,
     UNDECODABLE_NOTE,
 };
-use modron_protocol::{
+use teumi_protocol::{
     AuthProviderWire, Frame, LiveState, Payload, PendingApproval, PersonaWire, SessionMetaWire,
     WireDelta, PROTOCOL_VERSION,
 };
-use modron_types::{ToolCall, Usage};
-use modron_view::{GenUi, TranscriptEntry};
-use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
-use ratatui::{backend::TestBackend, Terminal};
+use teumi_types::{ToolCall, Usage};
+use teumi_view::{GenUi, TranscriptEntry};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{accept_async, WebSocketStream};
@@ -118,7 +118,7 @@ impl Harness {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             self.draw();
-            if modron_app::chat::composer_text() == want {
+            if teumi_app::chat::composer_text() == want {
                 return;
             }
             assert!(
@@ -134,7 +134,7 @@ impl Harness {
     /// engine has applied it (Enter after the text reads the whole text).
     fn type_text(&mut self, text: &str) {
         for c in text.chars() {
-            let want = format!("{}{c}", modron_app::chat::composer_text());
+            let want = format!("{}{c}", teumi_app::chat::composer_text());
             if self.send(key(&c.to_string())) {
                 self.wait_draft(&want);
             }
@@ -145,7 +145,7 @@ impl Harness {
     /// approval type-ahead window (300 ms) is closed for the keys sent at
     /// once. The window has its own tests in tests/chat.rs.
     fn push(&mut self, snapshot: &ViewModelSnapshot) {
-        self.host.push_at(snapshot, modron_app::clock::Instant::now() - Duration::from_secs(1));
+        self.host.push_at(snapshot, teumi_app::clock::Instant::now() - Duration::from_secs(1));
     }
 
     /// The next action the view sent, waiting briefly for the engine.
@@ -178,7 +178,10 @@ fn alt_key(name: &str) -> Input {
 
 /// The composer shows its placeholder only when the draft is empty.
 fn composer_is_empty(screen: &str) -> bool {
-    screen.lines().any(|line| line.trim() == "Message")
+    // The composer row is the prompt mark, then the placeholder.
+    screen
+        .lines()
+        .any(|line| line.trim() == format!("{}Message", teumi_app::chat::PROMPT_GLYPH).trim())
 }
 
 fn row(entry: TranscriptEntry) -> RenderedRow {
@@ -459,6 +462,7 @@ fn start_server(session: Uuid, script: Script) -> (String, mpsc::Receiver<Payloa
                     arguments: serde_json::json!({ "command": "ls" }),
                 },
                 agent: None,
+                deadline_ms: None,
             });
             let live =
                 LiveState { running: script.running, pending_approval, ..LiveState::default() };
@@ -494,7 +498,7 @@ fn start_server(session: Uuid, script: Script) -> (String, mpsc::Receiver<Payloa
                         let rows = script.providers.clone();
                         send_frame(
                             &mut ws,
-                            &Frame::event(Some(session), 3, Payload::AuthProviders { rows }),
+                            &Frame::event(Some(session), 3, Payload::AuthProviders { rows, setup: None }),
                         )
                         .await;
                     }
@@ -536,7 +540,7 @@ fn start_server(session: Uuid, script: Script) -> (String, mpsc::Receiver<Payloa
 /// app clock; see `chat::prompt_guard_open`).
 fn wait_past_guard(h: &mut Harness, live: &mut Live) {
     let deadline = Instant::now() + TIMEOUT;
-    while modron_app::chat::prompt_guard_open(modron_app::clock::Instant::now()) {
+    while teumi_app::chat::prompt_guard_open(teumi_app::clock::Instant::now()) {
         live.pump(&mut h.host);
         h.draw();
         assert!(Instant::now() < deadline, "the type-ahead window never closed\n{}", h.screen());
@@ -670,13 +674,14 @@ fn pending_view() -> PendingApprovalView {
     PendingApprovalView {
         request_id: "req-1".into(),
         tool: "edit".into(),
-        args_summary: "crates/modron-router/src/lib.rs".into(),
+        args_summary: "crates/teumi-router/src/lib.rs".into(),
         arguments: serde_json::json!({}),
         arguments_text: "{}".into(),
         options: DECISION_LABELS
             .iter()
             .map(|(decision, label)| DecisionOption { decision: *decision, label: (*label).into() })
             .collect(),
+        deadline_ms: None,
     }
 }
 
@@ -696,6 +701,9 @@ fn turn_end_usage_swarm_and_generative_rows_render_from_the_core_entries() {
     snapshot.history.push(row(TranscriptEntry::Usage {
         model: "claude-opus-5".into(),
         usage: Usage { input_tokens: 1200, output_tokens: 300, cached_input_tokens: 600 },
+        elapsed_ms: Some(7300),
+        cost_usd: Some(0.08),
+        calls: Vec::new(),
     }));
     snapshot.history.push(row(TranscriptEntry::Swarm {
         lines: vec!["[scout] done - 3 turns - last: read".into()],
@@ -708,7 +716,9 @@ fn turn_end_usage_swarm_and_generative_rows_render_from_the_core_entries() {
         },
     }));
     h.push(&snapshot);
-    h.wait_for("usage row", None, |s| s.contains("1500 tok"));
+    h.wait_for("usage row", None, |s| {
+        s.contains("7.3s \u{b7} 1.5k tok \u{b7} cache 50% \u{b7} $0.08 this turn")
+    });
     let screen = h.screen();
     assert!(screen.contains("cache 50%"), "{screen}");
     assert!(screen.contains("[scout] done - 3 turns"), "{screen}");
@@ -866,8 +876,18 @@ fn agent_picker_asks_for_personas_and_enter_sends_the_chosen_one() {
     let session = Uuid::new_v4();
     let script = Script {
         personas: Some(vec![
-            PersonaWire { name: "planner".into(), model: None, summary: "plans the work".into() },
-            PersonaWire { name: "reviewer".into(), model: None, summary: String::new() },
+            PersonaWire {
+                name: "planner".into(),
+                model: None,
+                summary: "plans the work".into(),
+                source: None,
+            },
+            PersonaWire {
+                name: "reviewer".into(),
+                model: None,
+                summary: String::new(),
+                source: None,
+            },
         ]),
         ..Script::default()
     };
@@ -904,6 +924,7 @@ fn agent_picker_first_row_clears_the_persona_with_an_empty_name() {
             name: "planner".into(),
             model: None,
             summary: "plans the work".into(),
+            source: None,
         }]),
         ..Script::default()
     };
@@ -954,7 +975,7 @@ fn d_on_a_signed_in_provider_asks_then_y_sends_auth_remove() {
     h.type_text("/auth");
     h.wait_draft("/auth");
     h.send(key("Enter"));
-    h.wait_for("the signed-in row", Some(&mut live), |s| s.contains("Anthropic: configured"));
+    h.wait_for("the signed-in row", Some(&mut live), |s| s.contains("Anthropic  configured"));
     h.send(key("d"));
     h.wait_for("the removal question", Some(&mut live), |s| {
         s.contains("remove Anthropic credentials? y / n")
@@ -984,7 +1005,7 @@ fn the_tasks_screen_renders_the_core_summary_under_the_row() {
         task_branch: Some("task/fix".into()),
         task_state: Some("idle".into()),
     }];
-    snapshot.task_rows = vec![modron_mobile_core::view::TaskRowView {
+    snapshot.task_rows = vec![teumi_mobile_core::view::TaskRowView {
         session_id: Uuid::from_u128(1),
         text: "fix parser - task/fix - idle".into(),
         summary: "ahead 3 - 1 file (+120 -14)".into(),
@@ -1007,7 +1028,7 @@ fn the_agent_picker_renders_the_personas_the_snapshot_names() {
         connection_label: "connected".into(),
         ..Default::default()
     };
-    snapshot.personas = vec![modron_mobile_core::view::PersonaRowView {
+    snapshot.personas = vec![teumi_mobile_core::view::PersonaRowView {
         name: "reviewer".into(),
         text: "reviewer - reviews diffs".into(),
         current: true,
