@@ -10,20 +10,24 @@
   // UNVERIFIED against a live deploy: the Container class shape follows the
   // Containers docs (a Durable Object with ctx.container), but the image
   // build context (Dockerfile's directory vs. repo root) is not confirmed.
-  "name": "teumi-container",
+  // The Worker, Durable Object class and binding keep the names they were first
+  // deployed with (Nov 2026): renaming either makes a new Worker or class with
+  // empty Durable Objects and none of the secrets (the bridge's CONTAINER_URL
+  // names this Worker's address).
+  "name": "modron-container",
   "main": "src/worker.ts",
   "compatibility_date": "2026-11-01",
   "durable_objects": {
     "bindings": [
-      { "name": "TEUMI_AGENT", "class_name": "TeumiAgent" }
+      { "name": "MODRON_AGENT", "class_name": "ModronAgent" }
     ]
   },
   "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["TeumiAgent"] }
+    { "tag": "v1", "new_sqlite_classes": ["ModronAgent"] }
   ],
   "containers": [
     {
-      "class_name": "TeumiAgent",
+      "class_name": "ModronAgent",
       "image": "./Dockerfile",
       "max_instances": 5
     }

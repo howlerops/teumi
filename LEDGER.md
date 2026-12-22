@@ -1784,5 +1784,6 @@ clear it). A packet is DONE only with evidence (commit + gate result).
 - 2026-12-17: release v0.1.7 (clearer provider sign-in PR #32; /model pinned label and routed provider, new Anthropic sign-in used at once, retry reason, plain composer PR #33).
 - 2026-12-22: release v0.1.8 (rename to Teumi PR #56; gaps G1-G5/G7 PR #57: replace tool, parallel tool waves, tool-overhead guard, gated reviewer, auto delegation; G4 spec checks PR #58, now on by default; G8 hub-and-spoke intercom, cost-weighted partner budgets with check-in/continue, evals/PERFORMANCE.md PR #59).
 - 2026-12-22: repository moved from jbeck018/modron to howlerops/teumi (GitHub redirects the old name; installer and `teumi upgrade` use howlerops/teumi first, then jbeck018/modron). Homebrew formulas filled for v0.1.8.
+- 2026-12-22: Cloudflare names kept: the bridge stays the Worker modron-bridge, served at https://bridge.howlerops.com (production env); the container stays the Worker modron-container (ModronAgent / MODRON_AGENT), which the deploy workflow's default `production` now targets. Renaming a deployed Worker creates a new, empty one.
 - 2026-12-16: Homebrew formula moves to the v0.1.6 release binaries.
 - 2026-12-17: Homebrew formula moves to the v0.1.7 release binaries.
