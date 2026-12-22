@@ -694,6 +694,10 @@ pub struct Nav {
     last_error: Option<String>,
     filter: String,
     selected: usize,
+    /// The first row of the open list that is on screen: the list screens
+    /// draw a fixed number of rows, and this window follows the selection
+    /// (see [`Nav::window_first`]).
+    first: usize,
     all: Vec<SessionRow>,
     settings: Vec<SettingRow>,
     models: Vec<ModelRow>,
@@ -941,9 +945,75 @@ impl Nav {
         &self.filter
     }
 
-    /// The selected row index of the open list.
+    /// The selected row of the open list, as an index into the rows the
+    /// view shows (the window; the same as the list index until the list is
+    /// longer than its screen). The index steps ([`NavStep::AskDelete`] and
+    /// the like) take this form.
     pub fn selected(&self) -> usize {
-        self.selected
+        self.selected - self.window_first().min(self.selected)
+    }
+
+    /// How many rows the top screen's list draws at once: its slot count,
+    /// the same in both targets.
+    fn window_slots(&self) -> usize {
+        use crate::screens::{
+            AUTH_SLOTS, AUTOMATION_SLOTS, CLOUD_REPO_SLOTS, MODEL_SLOTS, PICKER_SLOTS,
+            PORTAL_SLOTS, SESSION_SLOTS, SETTING_SLOTS, TASK_SLOTS,
+        };
+        match self.top() {
+            Screen::Sessions => SESSION_SLOTS,
+            Screen::Models => MODEL_SLOTS,
+            Screen::Settings => SETTING_SLOTS,
+            Screen::Auth => AUTH_SLOTS,
+            Screen::Portal => PORTAL_SLOTS,
+            Screen::Automations => AUTOMATION_SLOTS,
+            Screen::Tasks => TASK_SLOTS,
+            Screen::Picker => PICKER_SLOTS,
+            Screen::CloudRepos => CLOUD_REPO_SLOTS,
+            Screen::Chat | Screen::Help | Screen::Agent | Screen::SignIn | Screen::Cloud => {
+                usize::MAX
+            }
+        }
+    }
+
+    /// The first list row on screen. The window stays where it is while the
+    /// selection is inside it, moves by as little as shows the selection
+    /// when it leaves, and never runs past the end of a list that shrank.
+    fn window_first(&self) -> usize {
+        let slots = self.window_slots();
+        let len = self.list_len();
+        if len <= slots {
+            return 0;
+        }
+        let first = self.first.min(len - slots);
+        if self.selected < first {
+            self.selected
+        } else if self.selected >= first + slots {
+            self.selected + 1 - slots
+        } else {
+            first
+        }
+    }
+
+    /// An index step from the view or the keys names a row of the window:
+    /// the list row it means is that many past the window's first row.
+    fn list_step(&self, step: NavStep) -> NavStep {
+        let first = self.window_first();
+        match step {
+            NavStep::AskRemove(i) => NavStep::AskRemove(i + first),
+            NavStep::AskMerge(i) => NavStep::AskMerge(i + first),
+            NavStep::AskDelete(i) => NavStep::AskDelete(i + first),
+            NavStep::AskSettingRemove(i) => NavStep::AskSettingRemove(i + first),
+            NavStep::AskAuthRemove(i) => NavStep::AskAuthRemove(i + first),
+            NavStep::ActivateRow(i) => NavStep::ActivateRow(i + first),
+            NavStep::KeyRow(i) => NavStep::KeyRow(i + first),
+            NavStep::SignInRow(i) => NavStep::SignInRow(i + first),
+            NavStep::ReuseRow(i) => NavStep::ReuseRow(i + first),
+            NavStep::PickRow(i) => NavStep::PickRow(i + first),
+            NavStep::PickRepo(i) => NavStep::PickRepo(i + first),
+            NavStep::OpenPortal(i) => NavStep::OpenPortal(i + first),
+            other => other,
+        }
     }
 
     /// Takes the latest snapshot's sessions, settings, models and agents,
@@ -1338,6 +1408,7 @@ impl Nav {
 
     fn clamp(&mut self) {
         self.selected = self.selected.min(self.list_len().saturating_sub(1));
+        self.first = self.window_first();
     }
 
     fn push(&mut self, screen: Screen) {
@@ -1416,8 +1487,18 @@ impl Nav {
     }
 
     /// Performs one step and returns the core calls it implies. The host
-    /// sends those and then sends the view its new [`NavView`].
+    /// sends those and then sends the view its new [`NavView`]. A row index
+    /// in the step is an index into the rows the view shows.
     pub fn apply(&mut self, step: NavStep) -> Vec<UiAction> {
+        let step = self.list_step(step);
+        let actions = self.step(step);
+        // The window follows wherever the step left the selection.
+        self.first = self.window_first();
+        actions
+    }
+
+    /// [`Nav::apply`] with list indices (not window rows) in the step.
+    fn step(&mut self, step: NavStep) -> Vec<UiAction> {
         match step {
             NavStep::Open(screen) => {
                 if self.top() == screen || screen == Screen::Chat || screen == Screen::Agent {
@@ -1549,7 +1630,7 @@ impl Nav {
             NavStep::FormEnter => {
                 let last = self.form.as_ref().map(|f| f.active + 1 >= f.values.len());
                 return match last {
-                    Some(false) => self.apply(NavStep::FormNext),
+                    Some(false) => self.step(NavStep::FormNext),
                     Some(true) => self.submit_form(),
                     None => Vec::new(),
                 };
@@ -1690,7 +1771,7 @@ impl Nav {
             }
             NavStep::AuthFor(provider) => {
                 self.auth_target = Some(provider);
-                let mut actions = self.apply(NavStep::Open(Screen::Auth));
+                let mut actions = self.step(NavStep::Open(Screen::Auth));
                 if let Some(resolved) = self.resolve_auth_target() {
                     actions.extend(resolved);
                 }
@@ -1698,7 +1779,7 @@ impl Nav {
             }
             NavStep::OpenToolList(allow) => {
                 let label = if allow { SETTING_ALLOW_LABEL } else { SETTING_DENY_LABEL };
-                let actions = self.apply(NavStep::Open(Screen::Settings));
+                let actions = self.step(NavStep::Open(Screen::Settings));
                 if let Some(index) = self.settings.iter().position(|row| row.label == label) {
                     self.selected = index;
                 }
@@ -1706,7 +1787,7 @@ impl Nav {
             }
             NavStep::ActivateRow(index) if self.top() == Screen::Auth => {
                 self.selected = index.min(self.auth.len().saturating_sub(1));
-                return self.apply(NavStep::Activate);
+                return self.step(NavStep::Activate);
             }
             NavStep::KeyRow(index) if self.top() == Screen::Auth && self.auth_key.is_none() => {
                 self.selected = index.min(self.auth.len().saturating_sub(1));
@@ -1747,7 +1828,7 @@ impl Nav {
                     self.filter.clear();
                     self.selected = 0;
                     return match action {
-                        UiAction::Nav(step) => self.apply(step),
+                        UiAction::Nav(step) => self.step(step),
                         other => vec![other],
                     };
                 }
@@ -1860,15 +1941,39 @@ impl Nav {
     /// The state the view renders.
     pub fn view(&self) -> NavView {
         let agent_open = self.top() == Screen::Agent;
+        // The top screen's list is cut to its window (the rows both targets
+        // draw); `selected` is the row inside it.
+        let top = self.top();
+        let (first, slots) = (self.window_first(), self.window_slots());
+        fn cut<T>(rows: Vec<T>, on_top: bool, first: usize, slots: usize) -> Vec<T> {
+            if on_top {
+                rows.into_iter().skip(first).take(slots).collect()
+            } else {
+                rows
+            }
+        }
+        let mut cloud = self.cloud.clone();
+        cloud.repos =
+            cut(std::mem::take(&mut cloud.repos), top == Screen::CloudRepos, first, slots);
         NavView {
-            screen: self.top(),
+            screen: top,
             filter: self.filter.clone(),
-            selected: self.selected,
+            selected: self.selected - first.min(self.selected),
             total: self.all.len(),
             sessions_note: if self.all.is_empty() { self.last_error.clone() } else { None },
-            sessions: self.visible().into_iter().cloned().collect(),
-            settings: self.settings.clone(),
-            models: self.visible_models().into_iter().cloned().collect(),
+            sessions: cut(
+                self.visible().into_iter().cloned().collect(),
+                top == Screen::Sessions,
+                first,
+                slots,
+            ),
+            settings: cut(self.settings.clone(), top == Screen::Settings, first, slots),
+            models: cut(
+                self.visible_models().into_iter().cloned().collect(),
+                top == Screen::Models,
+                first,
+                slots,
+            ),
             models_total: self.models.len(),
             save_default: self.save_default_action(),
             agents: self.agents.clone(),
@@ -1883,7 +1988,12 @@ impl Nav {
             scroll_seq: 0,
             scroll_offset: 0,
             new_below: false,
-            portal: self.visible_portal().into_iter().cloned().collect(),
+            portal: cut(
+                self.visible_portal().into_iter().cloned().collect(),
+                top == Screen::Portal,
+                first,
+                slots,
+            ),
             portal_total: self.portal.len(),
             signin_error: self.signin_error.clone(),
             share: self.share_active().then(|| ShareView {
@@ -1893,16 +2003,25 @@ impl Nav {
             }),
             push: self.push.clone(),
             setup_lines: self.setup_lines(),
-            auth: self.auth.clone(),
+            auth: cut(self.auth.clone(), top == Screen::Auth, first, slots),
             auth_key: self.auth_key.clone(),
             auth_progress: self.auth_progress.clone(),
-            automations: self
-                .visible_automations()
-                .into_iter()
-                .map(|(a, text)| AutomationRow { name: a.name.clone(), text })
-                .collect(),
+            automations: cut(
+                self.visible_automations()
+                    .into_iter()
+                    .map(|(a, text)| AutomationRow { name: a.name.clone(), text })
+                    .collect(),
+                top == Screen::Automations,
+                first,
+                slots,
+            ),
             automations_total: self.automations.len(),
-            tasks: self.visible_tasks().into_iter().cloned().collect(),
+            tasks: cut(
+                self.visible_tasks().into_iter().cloned().collect(),
+                top == Screen::Tasks,
+                first,
+                slots,
+            ),
             tasks_total: self.tasks.len(),
             note: self.last_note.clone(),
             picker_title: self
@@ -1910,13 +2029,17 @@ impl Nav {
                 .map(|kind| picker_title(kind).to_string())
                 .unwrap_or_default(),
             picker_note: String::new(),
-            picker: if self.top() == Screen::Picker { self.visible_picker() } else { Vec::new() },
+            picker: if top == Screen::Picker {
+                cut(self.visible_picker(), true, first, slots)
+            } else {
+                Vec::new()
+            },
             theme: self.theme,
             theme_change: self.theme_change,
             help_tab: self.help_tab,
             help_rows: help::rows_for(self.help_tab),
             help_scroll: self.help_scroll.min(self.help_max_scroll()),
-            cloud: self.cloud.clone(),
+            cloud,
             vault: self.vault.is_some(),
             vault_note: self.vault_note.clone(),
             portal_root: self.is_portal(),
@@ -2050,6 +2173,9 @@ pub fn settings_rows(s: &ViewModelSnapshot) -> Vec<SettingRow> {
             Some(UiAction::Nav(NavStep::OpenPicker(PickerKind::Agent))),
         ),
     ];
+    // The four model roles and their model ids (`router` when unset), as the
+    // protocol documents for every client (ConfigPatch.roles, LiveState.roles).
+    rows.extend(s.model_roles.iter().map(|(label, model)| row(label, model.clone(), None)));
     if s.rules.is_empty() {
         rows.push(row(SETTING_RULES_LABEL, RULES_NONE_LABEL.to_string(), None));
     } else {
