@@ -75,19 +75,18 @@ One line per feature. The detail is in the linked document.
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jbeck018/modron/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/howlerops/teumi/main/install.sh | bash
 # or from source:
-cargo install --locked --git https://github.com/jbeck018/modron teumi-cli
+cargo install --locked --git https://github.com/howlerops/teumi teumi-cli
 # Homebrew (a local tap for now, see packaging/teumi.rb):
 brew install jbeck018/local/teumi
 ```
 
 The installer puts `teumi` and `teumi-app-tui` in `~/.local/bin` (or
-`$TEUMI_INSTALL_DIR`) and a `modron` link to `teumi`. The GitHub repository is
-being renamed from `jbeck018/modron` to `jbeck018/teumi`; the installer and
-`teumi upgrade` try the new name first and fall back to the old one, and GitHub
-redirects the old URLs after the rename, so the commands above work before and
-after it.
+`$TEUMI_INSTALL_DIR`) and a `modron` link to `teumi`. The repository moved from
+`jbeck018/modron` to `howlerops/teumi`; GitHub redirects the old URLs, and the
+installer and `teumi upgrade` fall back to the old name, so older commands and
+installs keep working.
 
 ## First run & auth
 
@@ -199,7 +198,7 @@ install by hand, extract the app from the release archive next to `teumi`:
 
 ```sh
 # macOS (Apple silicon); use teumi-x86_64-unknown-linux-gnu.tar.gz on Linux
-curl -fsSL https://github.com/jbeck018/modron/releases/latest/download/teumi-aarch64-apple-darwin.tar.gz \
+curl -fsSL https://github.com/howlerops/teumi/releases/latest/download/teumi-aarch64-apple-darwin.tar.gz \
   | tar -xz -C ~/.local/bin teumi-app-tui
 ```
 `teumi chat` shows

@@ -6,13 +6,12 @@
 # Installs `teumi` and `teumi-app-tui`, and a `modron` symlink to `teumi` so
 # scripts and muscle memory written for the old name keep working.
 #
-# Repo: jbeck018/teumi, with an automatic fallback to jbeck018/modron while the
-# repository is being renamed (GitHub redirects after the rename, so both work
-# afterwards). Archive: teumi-<target>.tar.gz, with a fallback to the
+# Repo: howlerops/teumi, with an automatic fallback to jbeck018/modron, its name
+# before the move (GitHub redirects it, so both work). Archive: teumi-<target>.tar.gz, with a fallback to the
 # transition-period modron-<target>.tar.gz.
 set -euo pipefail
 
-REPO="jbeck018/teumi"
+REPO="howlerops/teumi"
 FALLBACK_REPO="jbeck018/modron"
 # TEUMI_* wins; the pre-rename MODRON_* names still work.
 INSTALL_DIR="${TEUMI_INSTALL_DIR:-${MODRON_INSTALL_DIR:-$HOME/.local/bin}}"
