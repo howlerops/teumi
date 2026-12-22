@@ -4,7 +4,7 @@
 use crate::reduce::reduce_output;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use teumi_core::{Error, ToolOutcome};
+use teumi_core::{Error, ToolCtx, ToolOutcome};
 
 /// Directories never descended into by `glob`/`grep` (on top of `.gitignore`
 /// and hidden entries).
@@ -121,6 +121,22 @@ pub(crate) fn is_protected_path(resolved: &Path, canonical_working_dir: &Path) -
             .iter()
             .any(|p| s.eq_ignore_ascii_case(p))
     })
+}
+
+/// G8 claims gate: a partner's write to `path` under `[pair] intercom =
+/// "claims"` claims the file, or is refused with the holder's name when
+/// another live partner holds it. The lead (no seat) and every other mode
+/// pass.
+pub(crate) fn claim_gate(ctx: &ToolCtx, path: &Path) -> std::result::Result<(), String> {
+    let Some(intercom) = ctx.engine.as_ref().and_then(|e| e.config.intercom.as_ref()) else {
+        return Ok(());
+    };
+    match (&intercom.seat, intercom.mode()) {
+        (Some(seat), teumi_core::board::IntercomMode::Claims) => {
+            seat.board.check_write(&seat.author, path)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Gate for `write` and `edit`: returns the resolved path to write, or the

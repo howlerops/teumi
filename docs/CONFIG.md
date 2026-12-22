@@ -49,7 +49,7 @@ Sources of truth in the code:
 | `default_provider` | string | `anthropic` | Provider used when `--provider` is not given. Accepted ids: `anthropic`, `openai-compat`, `openai-responses`, `chatgpt`, `zai`, `mock`, and the free-tier ids in the environment section. Env: `TEUMI_DEFAULT_PROVIDER`. |
 | `default_model` | string | see note | Model used when `--model` is not given. Env: `TEUMI_DEFAULT_MODEL`. |
 | `max_input_tokens` | integer | `180000` | Per-turn cap on the assembled context (pre-flight estimate). Env: `TEUMI_MAX_INPUT_TOKENS`. `--max-input-tokens` overrides both. |
-| `max_total_tokens` | integer | `2000000` | Cumulative token cap for one run, from provider-reported usage. Env: `TEUMI_MAX_TOTAL_TOKENS`. `--max-total-tokens` overrides both. |
+| `max_total_tokens` | integer | `2000000` | Cumulative token cap for one run, from provider-reported usage. It counts the lead's own turns (every token, cached included). Usage a partner or sub-agent spends is not counted here: each child is bounded by its own budget and turn cap (see `[pair]` and agent `budget_tokens`). Child usage still shows in the run's totals and in its USD spend, which the `--max-cost` flag caps when you set it (unset by default: no spend cap). Env: `TEUMI_MAX_TOTAL_TOKENS`. `--max-total-tokens` overrides both. |
 | `effort` | string | unset (provider default) | Reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. Sent on main-loop and escalation requests and inherited by sub-agents. Not sent on compaction, reviewer or router calls. `--effort` overrides it. |
 | `reasoning_summary` | boolean | `false` | Ask the provider for a readable summary of the model's reasoning on main-loop, self-check and escalation requests, and have sub-agents inherit it. Anthropic only, and only for models that accept adaptive thinking with `display: "summarized"`: `claude-fable-5*`, `claude-mythos-5*`, `claude-opus-5*`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-sonnet-5*`, `claude-sonnet-4-6` and `claude-haiku-5*` (an `anthropic.` or `anthropic/` namespace prefix is accepted). Other models, including Haiku 4.5, Sonnet 4.5 and Opus 4.5 and earlier, get no `thinking` field, as before. Other providers ignore it. This changes only whether the reasoning text is returned for display. It does not change billing, because the model thinks the same way either way. A session can switch it with a `ConfigPatch`; a client's reasoning display still needs its own opt-in. This has not been exercised against the live Anthropic API in this repository, so the exact response shape is unverified here. |
 | `escalate_on_check_failure` | string (model id) | unset (off) | When the finish gate runs out of rounds with verification still failing, one extra turn runs on this model. Its answer replaces the run answer if that turn succeeds. |
@@ -168,7 +168,7 @@ call on the diff.
 | Key | Type | Default | Effect |
 |---|---|---|---|
 | `command` | string | none | Shell command for the project's checks, for example `cargo test --quiet`. Registers the `verify` tool (not registered when empty or absent). After a run that changed files, the finish gate re-runs it and feeds failures back, for at most two rounds. |
-| `spec_checks` | `"off"`, `"auto"`, `"always"` | `"off"` | One extra turn on spec-driven runs. When a run that changed files is about to finish and the task cites a spec or contract, or a changed file's doc comment states rules, the model lists the spec rules the visible tests miss (at most 8), asserts them in a throwaway script under the OS temp dir (never in the repo), runs it, fixes any failure and replies in one line. It runs at most once per run, needs three turns and 10% of the token and spend budgets left, and does not count as a workspace change. `auto` skips it when an independent review runs anyway; `always` runs both. `true` means `auto`. |
+| `spec_checks` | `"off"`, `"auto"`, `"always"` | `"auto"` | One extra turn on spec-driven runs. When a run that changed files is about to finish and the task cites a spec or contract, or a changed file's doc comment states rules, the model lists the spec rules the visible tests miss (at most 8), asserts them in a throwaway script under the OS temp dir (never in the repo), runs it, fixes any failure and replies in one line. It runs at most once per run, needs three turns and 10% of the token and spend budgets left, and does not count as a workspace change. `auto` skips it when an independent review runs anyway; `always` runs both. `true` means `auto`. |
 
 ## [compaction]
 
@@ -284,16 +284,43 @@ Turn it off for one run with `--no-pair`, or for good with `enabled = false`.
 | `enabled` | bool | unset (automatic) | `true` always tries pair mode, `false` never does. |
 | `lead` | string (model id) | the run's model if you chose one (`--model`, `default_model`, `--provider`), else the strongest model you are signed in to | Lead model. |
 | `partner` | string (model id) | picked as above | Partner model. Must be a model your providers reach. |
-| `partner_max_turns` | integer | 80 | Model turns the partner may take per hand-off (at most 200). |
-| `partner_budget_tokens` | integer | 200000 | Token budget per hand-off (at most 200000). |
+| `partner_max_turns` | integer | 80 | Model turns the partner may take per hand-off (at most 200). At the limit the partner checks in (see below). |
+| `partner_budget_tokens` | integer | 1000000 | Token budget per hand-off, price-weighted: uncached input counts 1, cache reads 0.1, output 5 (cache writes count 1). A partner re-sending a large cached conversation each turn spends little of it. At most 50000000. At the limit the partner checks in (see below). |
 | `persistent` | bool | `true` | The partner keeps its session across hand-offs, so it remembers its own earlier work and gets only the lead's new messages. |
 | `policy` | string | `auto` | Delegation policy, in pair mode only (it does nothing when pair mode is off). `auto` (the default): after a lead turn whose test or build output shows at least `auto_min_units` separately failing test files or modules (cargo, pytest, jest, vitest, go, tsc), teumi sends the lead ONE short steer (once per run) suggesting a parallel `delegate` batch with a `tasks` list, one task per unit or small group, to the partner. The steer also tells the lead to keep items whose files carry explicit contracts (doc-comment rules, SPEC.md), names the contract-heavy files it found among the failing ones, and reminds the lead to review the partner's diffs against those contracts. A search that hits many files never triggers a delegation steer: evals showed that delegating many hits of one mechanical pattern cost about 4x what one pass does. When a search hits at least `auto_min_units` files and no test failures show, the one steer instead suggests doing a uniform edit in one pass (a short script, `sed`, or a bulk replace tool if one exists). Nothing is sent after the lead has delegated. `off`: the lead decides alone. |
 | `auto_min_units` | integer | `6` | Failing test files or modules (or, for the one-pass hint, files hit by a search) at which `policy = "auto"` steers. |
 | `keep_warm` | bool | `true` | When the lead is on Anthropic and a hand-off runs past 4 minutes, send the lead's last request again with `max_tokens: 1` every 4 minutes, so its prompt cache (5-minute lifetime) is still there when the partner reports. Each replay costs about a tenth of the conversation's input price, charged to the lead. |
 | `handoff_context` | `full` or `brief` | `full` | `full` sends the lead's conversation so far with each task (a cheap partner does better with it); `brief` sends only the lead's written brief. |
+| `intercom` | `off`, `claims` or `branches` | `off` | How partners coordinate (pair mode only). Both variants add a run board and a `board` tool; with `off` nothing changes. The board is `.teumi/run/<run-id>/board.jsonl`, one per lead run; the directory holds a `.gitignore` of `*`, so it is never a workspace change. A partner `post`s findings and decisions as proposals (the lead `publish`es or `drop`s them), claims, blockers and questions; it pulls the published board with `read` and a cursor it owns (same cursor, same entries); `ask` waits for the lead's answer and, after `ask_timeout_secs`, returns "no answer, proceed with your best reading". The lead gets one compact digest of new claims, blockers, questions and proposals before a turn, only when something is new. A partner's `ask` can be answered only while the lead is running a turn, so inside a foreground `tasks` call it times out. `claims`: partners share the lead's tree; a partner's `edit`, `write`, `edit_lines` or `replace` of a file another live partner holds is refused with the holder's id, an unclaimed file is claimed by the first edit, `bash` that writes a held file is flagged afterwards (it cannot be refused first) and posts a blocker, claims end with the item, and the lead is never blocked. `branches`: each item of a `tasks` batch runs in its own git worktree (from HEAD: the lead's uncommitted changes are not visible to it) and the engine merges finished items into the lead's tree one at a time with a three-way merge; a clean merge applies, a conflict is returned as a list (file, hunks, both sides) and nothing is overwritten, the item's worktree is kept for the lead to resolve or rerun. Needs a git repo with one commit. |
+| `ask_timeout_secs` | integer | `120` | Seconds a partner's `board ask` waits for the lead (1 to 3600). |
 
 An agent named `partner` in your agent files or `[agents.partner]` replaces the
 built-in one.
+
+**When a partner (or any `delegate` subagent) reaches its turn limit or token
+budget with work left**, it does not just stop: it makes one more turn asking
+it what it finished and what is left (its tools are offered so the request
+matches its earlier turns, but any tool call in that reply is not run), and the
+`delegate` result is a check-in marked `PAUSED at its turn limit` (or `token
+budget`) with that status and an id. If that status turn fails, the check-in still
+comes back (with the child's last answer as its status), so unfinished work is never reported as done. If
+the status turn pushes the run past `--max-cost`, the child reports as stopped at the cap, not paused. A new hand-off
+to a persistent partner that had paused replaces its check-in. In a `tasks` batch the item shows as `paused at limit`, apart from
+items that failed. The lead decides:
+
+- keep going: `delegate {"continue": "<id>"}` (optionally with `task` as extra
+  guidance) resumes the same child session where it stopped, in the same place,
+  with a fresh allowance of the same size. With `intercom = "branches"` the item's
+  worktree is kept while it is paused, and the continued item is merged into the
+  lead's tree when it finishes, like any batch item. A child that reaches the
+  limit again checks in again under the same id.
+- or do the rest itself, or drop it.
+
+A partner's tokens do not count against the lead's `max_total_tokens`, so a
+partner that used its whole allowance never stops the lead before it reads the
+check-in. The partner is bounded by `partner_max_turns` and
+`partner_budget_tokens` on every hand-off and continue. The only run-wide cap on
+its spend is `--max-cost <usd>`, which is unset by default.
 
 ## [judge]
 
@@ -332,7 +359,7 @@ persona name in its `persona` argument.
 | `allow` | list of tool names | `[]` | Added to the `--allow` list. |
 | `deny` | list of tool names | `[]` | Added to the `--deny` list. Deny wins. |
 | `tools` | list of tool names | every tool | As a subagent, the only tools it may use. A `delegate` call can narrow this. |
-| `budget_tokens` | integer | 100000 | As a subagent, the token budget when the call names none. |
+| `budget_tokens` | integer | 100000 | As a subagent, the token budget when the call names none (price-weighted: cache reads count 0.1, output 5; max 50000000). At the limit it checks in and can be continued (see `[pair]`). |
 | `max_turns` | integer | 24 | As a subagent, the model turns it may take per call (at most 200). |
 | `full_context` | bool | `false` | As a subagent, it gets the lead's conversation so far ahead of each task, not only the task. |
 | `persistent` | bool | `false` | As a subagent, it keeps one session per lead session: each single `delegate` call continues its earlier work (batch, background and isolated calls start fresh). |
@@ -362,7 +389,7 @@ You are a code reviewer. ...
 | `deny` | list | `[]` | Added to the deny list (`disallowed_tools` also works). |
 | `model` | model id, a family (`opus`, `sonnet`, `haiku`, `fable`) or `inherit` | routed as usual | Forces the agent's model. A family picks its newest catalog model. |
 | `provider` | string | the catalog provider of `model` | Provider for the model. |
-| `budget_tokens` | integer | 100000 | Token budget when the call names none (max 200000). |
+| `budget_tokens` | integer | 100000 | Token budget when the call names none, price-weighted like `partner_budget_tokens` (max 50000000). A subagent that reaches it, or `max_turns`, checks in and can be continued (see `[pair]`). |
 | `max_turns` | integer | 24 | Model turns per call (max 200). `maxTurns` also works. |
 | `full_context` | `true` or `false` | `false` | Send the lead's conversation so far with each task (newest 240k characters). |
 | `persistent` | `true` or `false` | `false` | Keep one session per lead session across calls; later calls get only the lead's new messages. |

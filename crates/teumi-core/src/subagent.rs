@@ -42,6 +42,13 @@ struct MeterState {
     /// Tokens per model the child's own turns used (delegated usage of its
     /// own children is left out).
     model_tokens: std::collections::BTreeMap<String, u64>,
+    /// The stop label of the child's last finished run (its terminal
+    /// `TurnTrace`): `max_turns` / `budget_exhausted` mean it hit a limit.
+    stop_label: Option<String>,
+    /// The limit status ask was logged ([`crate::engine::LIMIT_CHECK_IN_ASK`]).
+    check_in_asked: bool,
+    /// ... and the child answered it: it checked in.
+    checked_in: bool,
 }
 
 impl ChildMeter {
@@ -77,6 +84,22 @@ impl ChildMeter {
             .max_by_key(|(_, tokens)| **tokens)
             .map(|(model, _)| model.clone())
             .unwrap_or_default()
+    }
+
+    /// The limit the child's run stopped at, if it stopped at one after the
+    /// check-in was asked (only `limit_check_in` children ask). A status turn
+    /// that failed still reports the limit, so unfinished work is never
+    /// reported as done; the brief then falls back to the last answer.
+    fn limit(&self) -> Option<ChildLimit> {
+        let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !s.check_in_asked && !s.checked_in {
+            return None;
+        }
+        match s.stop_label.as_deref() {
+            Some("max_turns") => Some(ChildLimit::Turns),
+            Some("budget_exhausted") => Some(ChildLimit::Budget),
+            _ => None,
+        }
     }
 
     /// The child's priced spend so far.
@@ -125,7 +148,25 @@ impl MeteredStore {
                         *s.model_tokens.entry(model.clone()).or_default() += usage.total();
                     }
                 }
-                SessionEvent::TurnTrace { turn, .. } => s.turns = s.turns.max(*turn),
+                SessionEvent::Message { message, .. } => match message.role {
+                    crate::Role::User => {
+                        s.check_in_asked = message
+                            .content
+                            .starts_with(crate::engine::LIMIT_CHECK_IN_ASK);
+                    }
+                    crate::Role::Assistant if s.check_in_asked => s.checked_in = true,
+                    _ => {}
+                },
+                SessionEvent::TurnTrace {
+                    turn,
+                    failure_label,
+                    ..
+                } => {
+                    s.turns = s.turns.max(*turn);
+                    if let Some(label) = failure_label {
+                        s.stop_label = Some(label.clone());
+                    }
+                }
                 _ => {}
             }
         }
@@ -340,6 +381,30 @@ pub struct ExploreReport {
     /// The child's own session, when it got that far (a persistent agent's
     /// next hand-off continues it).
     pub session: Option<SessionId>,
+    /// The child stopped at its turn or token limit with its work unfinished
+    /// (`None` when it ended on its own). `brief` is then its check-in
+    /// status, and resuming `session` continues it.
+    pub limit: Option<ChildLimit>,
+}
+
+/// Which allowance a delegated child used up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildLimit {
+    /// Its `max_turns`.
+    Turns,
+    /// Its token budget (price-weighted, see
+    /// [`crate::budget::cost_weighted_tokens`]).
+    Budget,
+}
+
+impl ChildLimit {
+    /// `turn limit` / `token budget`, for messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Turns => "turn limit",
+            Self::Budget => "token budget",
+        }
+    }
 }
 
 /// The model inside a delegated usage label (`subagent (delegate:
@@ -1098,6 +1163,30 @@ async fn run_child(
         budget_tokens,
         progress_sink,
     );
+    // G8: a delegated child takes a seat on the run board; its claims end
+    // with it (the guard drops on every exit path, a kill included).
+    let seat = parent
+        .config
+        .intercom
+        .as_ref()
+        .filter(|i| {
+            i.mode() != crate::board::IntercomMode::Off && subagent_role && !owner.review_only
+        })
+        .map(|intercom| {
+            let board = intercom.board(owner.session, &parent.config.working_dir);
+            let author = board.register_partner(&label);
+            (
+                Arc::clone(&intercom.hub),
+                crate::board::Seat { board, author },
+            )
+        });
+    let _seat_guard = seat.as_ref().map(|(_, seat)| seat.guard());
+    if let Some((hub, seat)) = seat {
+        config.intercom = Some(crate::board::IntercomCtx {
+            hub,
+            seat: Some(seat),
+        });
+    }
     // H3b/H3c: the child asks through the parent's approver, tagged with the
     // child's label, and only while the owning run is live. H3d: each ask is
     // bracketed by `WaitingApproval` / `Running` state events.
@@ -1107,6 +1196,10 @@ async fn run_child(
         subagent_id.clone(),
         label.clone(),
     );
+    // A `delegate` child that runs out of turns or budget checks in with a
+    // short status instead of stopping silently (explore and reviewers
+    // just stop).
+    config.limit_check_in = subagent_role && !owner.review_only;
     if owner.review_only {
         // Pre-approved: the guard on `bash` is the restriction, and a review
         // must not stop to ask the user.
@@ -1172,6 +1265,7 @@ async fn run_child(
                 spend_usd: meter.spend_usd(),
                 model: meter.main_model(),
                 session: owner.resume.or_else(|| meter.session_id()),
+                limit: None,
             });
         }
     };
@@ -1204,6 +1298,7 @@ async fn run_child(
         spend_usd: meter.spend_usd(),
         model: meter.main_model(),
         session: Some(session_id),
+        limit: meter.limit(),
     })
 }
 
@@ -1345,6 +1440,9 @@ pub(crate) fn child_config(
         max_turns: crate::agents::subagent_max_turns(persona),
         max_input_tokens: parent.max_input_tokens,
         max_total_tokens: budget_tokens,
+        // A child's budget is counted by price weight: a long run re-sending
+        // a cached context is cheap and must not trip it early.
+        weighted_budget: true,
         approvals: crate::ApprovalPolicy {
             mode: parent.approvals.mode,
             non_interactive: parent.approvals.non_interactive,
@@ -1525,6 +1623,375 @@ mod tests {
             .unwrap();
         assert!(report.brief.contains("token counter"));
         assert_eq!(report.usage.total(), 940);
+    }
+
+    /// A tool named `name` that answers "ok" and reports `usage` as spent
+    /// behind its interface (as `delegate` does), when set.
+    struct UsageTool {
+        name: &'static str,
+        usage: Option<Usage>,
+    }
+
+    #[async_trait]
+    impl crate::Tool for UsageTool {
+        fn spec(&self) -> crate::ToolSpec {
+            crate::ToolSpec {
+                name: self.name.into(),
+                description: "stub".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            }
+        }
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &crate::ToolCtx,
+        ) -> Result<crate::ToolOutcome> {
+            Ok(crate::ToolOutcome {
+                usage: self.usage,
+                ..crate::ToolOutcome::ok("ok")
+            })
+        }
+    }
+
+    /// A parent engine on `mock` with a `read` tool (no spend).
+    fn engine_on(mock: &Arc<MockProvider>) -> Engine {
+        let mut providers: HashMap<String, Arc<dyn crate::ModelProvider>> = HashMap::new();
+        providers.insert(
+            "anthropic".into(),
+            Arc::clone(mock) as Arc<dyn crate::ModelProvider>,
+        );
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(UsageTool {
+            name: "read",
+            usage: None,
+        }));
+        Engine {
+            providers,
+            tools: Arc::new(tools),
+            ..parent_engine(MockProvider::new())
+        }
+    }
+
+    /// The text of every message of every request `mock` received.
+    fn all_texts(mock: &MockProvider) -> Vec<String> {
+        mock.requests()
+            .iter()
+            .flat_map(|r| r.messages.iter().map(|m| m.content.clone()))
+            .collect()
+    }
+
+    /// A tool-call turn that re-sends a mostly cached 50k-token context.
+    fn cached_tool_turn() -> crate::TurnResponse {
+        crate::TurnResponse {
+            text: String::new(),
+            tool_calls: vec![crate::ToolCall {
+                id: "c".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path": "x"}),
+            }],
+            usage: Usage {
+                input_tokens: 50_000,
+                output_tokens: 100,
+                cached_input_tokens: 49_000,
+            },
+            stop_reason: crate::StopReason::ToolUse,
+            provider_blocks: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_child_counts_cached_input_at_a_tenth_and_checks_in_at_its_budget() {
+        // Each turn: 1000 uncached + 49000 cached x0.1 + 100 output x5 =
+        // 6400 weighted (50100 raw). A 10k raw budget would stop after one
+        // turn; weighted, the child takes two before its budget is spent,
+        // then makes its tool-less status turn.
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_response(cached_tool_turn())
+                .then_response(cached_tool_turn())
+                .then_text("Done: read x. Left: write y."),
+        );
+        let parent = engine_on(&mock);
+        let report = delegate_labeled(
+            ChildOwner::default(),
+            "partner · work",
+            &parent,
+            "do the work",
+            None,
+            None,
+            10_000,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.limit, Some(ChildLimit::Budget));
+        assert_eq!(report.brief, "Done: read x. Left: write y.");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3, "two work turns, then the status turn");
+        let status = requests.last().unwrap();
+        let names = |r: &crate::TurnRequest| -> Vec<String> {
+            r.tools.iter().map(|t| t.name.clone()).collect()
+        };
+        assert_eq!(names(&requests[0]), vec!["read".to_string()]);
+        assert_eq!(
+            names(status),
+            names(&requests[0]),
+            "the status turn sends the same tool specs as the child's turns"
+        );
+        let ask = &status.messages.last().unwrap().content;
+        assert!(ask.starts_with(crate::engine::LIMIT_CHECK_IN_ASK), "{ask}");
+        assert!(
+            ask.contains("token budget (10000 weighted tokens)"),
+            "{ask}"
+        );
+    }
+
+    fn one_turn_partner() -> crate::PersonaSpec {
+        crate::PersonaSpec {
+            max_turns: Some(1),
+            ..Default::default()
+        }
+    }
+
+    async fn run_partner(parent: &Engine) -> ExploreReport {
+        delegate_labeled(
+            ChildOwner::default(),
+            "partner · work",
+            parent,
+            "do the work",
+            Some(&one_turn_partner()),
+            None,
+            1_000_000,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_failed_status_turn_still_reports_the_limit() {
+        // The script runs dry at the status turn: the provider errors and the
+        // last answer stays, but the child is still reported as paused at its
+        // limit, never as finished (a branches item must not merge).
+        let mock = Arc::new(MockProvider::new().then_response(crate::TurnResponse {
+            text: "working on it".into(),
+            ..cached_tool_turn()
+        }));
+        let report = run_partner(&engine_on(&mock)).await;
+        assert_eq!(mock.requests().len(), 2, "the status turn was tried");
+        assert_eq!(report.limit, Some(ChildLimit::Turns));
+        assert_eq!(report.brief, "working on it");
+    }
+
+    #[tokio::test]
+    async fn a_status_reply_calling_tools_runs_none_and_keeps_its_text() {
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_response(cached_tool_turn())
+                .then_response(crate::TurnResponse {
+                    text: "Done: x. Left: y.".into(),
+                    ..cached_tool_turn()
+                }),
+        );
+        let report = run_partner(&engine_on(&mock)).await;
+        assert_eq!(report.limit, Some(ChildLimit::Turns));
+        assert_eq!(report.brief, "Done: x. Left: y.");
+        assert_eq!(mock.requests().len(), 2, "no tool ran, no turn followed");
+    }
+
+    #[tokio::test]
+    async fn a_spend_cap_stop_gets_no_status_turn() {
+        // $1 per 1M tokens and a $0.01 cap: the first 50k-token turn is over
+        // the cap, so the run stops at `spend_cap`, never at a limit.
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_response(crate::TurnResponse {
+                    usage: Usage {
+                        input_tokens: 50_000,
+                        output_tokens: 0,
+                        cached_input_tokens: 0,
+                    },
+                    ..cached_tool_turn()
+                })
+                .then_text("must not be asked"),
+        );
+        let mut parent = engine_on(&mock);
+        parent.config.max_cost_usd = Some(0.01);
+        parent.config.price_lookup = Some(Arc::new(|_: &str| Some((1.0, 1.0))));
+        let report = run_partner(&parent).await;
+        assert_eq!(report.limit, None);
+        assert_eq!(
+            mock.requests().len(),
+            1,
+            "no status turn after a spend-cap stop"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_status_turn_past_the_spend_cap_stops_at_the_cap() {
+        // The work turn is free; the status turn (100k uncached tokens at
+        // $1/M = $0.10) passes the $0.05 cap: the child stopped at the cap,
+        // so it is not offered for a continue.
+        let expensive = crate::TurnResponse {
+            text: "Done: x. Left: y.".into(),
+            tool_calls: Vec::new(),
+            usage: Usage {
+                input_tokens: 100_000,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+            },
+            stop_reason: crate::StopReason::EndTurn,
+            provider_blocks: Vec::new(),
+        };
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_tool_call("c1", "read", serde_json::json!({}))
+                .then_response(expensive),
+        );
+        let mut parent = engine_on(&mock);
+        parent.config.max_cost_usd = Some(0.05);
+        parent.config.price_lookup = Some(Arc::new(|_: &str| Some((1.0, 1.0))));
+        let report = run_partner(&parent).await;
+        assert_eq!(report.limit, None);
+        assert!(
+            report.brief.contains("USD spend cap exceeded"),
+            "{}",
+            report.brief
+        );
+    }
+
+    #[tokio::test]
+    async fn explore_and_reviewers_at_their_limit_get_no_status_turn() {
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_repeat_last()
+                .then_response(cached_tool_turn()),
+        );
+        let parent = engine_on(&mock);
+        let report = explore(&parent, "keep reading", 8_000).await.unwrap();
+        assert_eq!(report.limit, None);
+        let review = review_child(&parent, "review it", &one_turn_partner(), 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(review.limit, None);
+        assert!(
+            !all_texts(&mock)
+                .iter()
+                .any(|t| t.starts_with(crate::engine::LIMIT_CHECK_IN_ASK)),
+            "neither child was asked for a status"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_childs_spend_never_stops_the_lead_before_it_reads_the_result() {
+        // The lead's own cap is 10k tokens; a delegated tool reports 5M
+        // tokens spent behind it. The lead still takes its next turn and
+        // reads the result; the spend still shows in the run totals.
+        let child_usage = Usage {
+            input_tokens: 5_000_000,
+            output_tokens: 10_000,
+            cached_input_tokens: 4_000_000,
+        };
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_tool_call("d1", "explore", serde_json::json!({}))
+                .then_text("read the partner's check-in"),
+        );
+        let mut providers: HashMap<String, Arc<dyn crate::ModelProvider>> = HashMap::new();
+        providers.insert("anthropic".into(), mock.clone());
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(UsageTool {
+            name: "explore",
+            usage: Some(child_usage),
+        }));
+        let mut lead = Engine {
+            providers,
+            tools: Arc::new(tools),
+            ..parent_engine(MockProvider::new())
+        };
+        lead.config.max_total_tokens = 10_000;
+        let summary = lead.run_task("hand it off").await.unwrap();
+        assert_eq!(summary.turns, 2);
+        assert_eq!(summary.answer, "read the partner's check-in");
+        assert_eq!(summary.usage.input_tokens, 5_000_000);
+    }
+
+    #[tokio::test]
+    async fn a_child_at_its_turn_limit_checks_in_and_a_resume_continues_it() {
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_tool_call("c1", "read", serde_json::json!({"path": "x"}))
+                .then_text("Done: read x. Left: the rest.")
+                .then_text("all finished"),
+        );
+        let parent = engine_on(&mock);
+        let persona = crate::PersonaSpec {
+            max_turns: Some(1),
+            ..Default::default()
+        };
+        let first = delegate_labeled(
+            ChildOwner::default(),
+            "partner · work",
+            &parent,
+            "do the work",
+            Some(&persona),
+            None,
+            100_000,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.limit, Some(ChildLimit::Turns));
+        assert_eq!(first.brief, "Done: read x. Left: the rest.");
+        // Resuming the same session gives a fresh allowance and the child
+        // sees its own earlier work, status included.
+        let second = delegate_labeled(
+            ChildOwner::default().resuming(first.session),
+            "partner · work",
+            &parent,
+            "keep going",
+            Some(&persona),
+            None,
+            100_000,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.limit, None);
+        assert_eq!(second.brief, "all finished");
+        assert_eq!(second.session, first.session);
+        let last = mock.requests().last().unwrap().clone();
+        let texts: Vec<&str> = last.messages.iter().map(|m| m.content.as_str()).collect();
+        assert!(
+            texts.contains(&"Done: read x. Left: the rest."),
+            "{texts:?}"
+        );
+        assert_eq!(texts.last(), Some(&"keep going"));
+    }
+
+    #[tokio::test]
+    async fn the_lead_keeps_raw_accounting_and_no_status_turn() {
+        // The same cached turns on a lead engine: its budget counts every
+        // raw token, so it stops after the first turn, with no check-in.
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_response(cached_tool_turn())
+                .then_response(cached_tool_turn())
+                .then_text("unused"),
+        );
+        let mut providers: HashMap<String, Arc<dyn crate::ModelProvider>> = HashMap::new();
+        providers.insert("anthropic".into(), mock.clone());
+        let mut lead = Engine {
+            providers,
+            ..parent_engine(MockProvider::new())
+        };
+        lead.config.max_total_tokens = 10_000;
+        assert!(!lead.config.weighted_budget && !lead.config.limit_check_in);
+        let summary = lead.run_task("do the work").await.unwrap();
+        assert_eq!(summary.turns, 1);
+        assert_eq!(mock.requests().len(), 1);
+        let child = child_config(&lead.config, None, None, 10_000, None);
+        assert!(child.weighted_budget, "children count by price weight");
     }
 
     #[tokio::test]

@@ -19,6 +19,7 @@
 //!   metadata calls is accepted for MVP.
 
 mod bash;
+mod board;
 mod common;
 pub mod compress;
 mod delegate;
@@ -31,6 +32,8 @@ pub mod file_output;
 mod glob;
 mod grep;
 mod interact;
+#[cfg(test)]
+mod intercom_tests;
 mod lsp;
 mod memory_search;
 mod minify;
@@ -49,6 +52,7 @@ mod webfetch;
 mod write;
 
 pub use bash::BashTool;
+pub use board::BoardTool;
 pub use delegate::{DelegateStatusTool, DelegateTool, MergeWorktreeTool};
 pub use edit::EditTool;
 pub use edit_lines::EditLinesTool;

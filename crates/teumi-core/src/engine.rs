@@ -298,16 +298,46 @@ fn approval_block_hint(mode: ApprovalMode) -> String {
 const SPEC_CHECK_MIN_TURNS: u32 = 3;
 
 /// The injected spec-check instruction (kept short: it is sent once).
-fn spec_check_message(dir: &std::path::Path) -> String {
-    format!(
+fn spec_check_message(dir: &std::path::Path, files: &[(String, String, bool)]) -> String {
+    let mut text = format!(
         "Spec check: list at most 8 concrete rules the spec or doc comment states that the \
          visible tests do not exercise (ordering, ties, error positions and types, limits, \
          round-trips, edge inputs). Assert each in a throwaway script written with bash into \
          {} (outside the repo; never in test dirs), run it, and fix the code for any \
          failure. Reply with ONE line: `spec checks: N rules, all pass`, or what you fixed.",
         dir.display()
-    )
+    );
+    // A checklist of the files whose doc comments state rules, delegated
+    // ones first: a checker given the spec as a checklist finds far more
+    // (arXiv 2607.06636), and a lead left to choose checks its own files
+    // and skips the partner's.
+    if !files.is_empty() {
+        let list: Vec<String> = files
+            .iter()
+            .take(SPEC_CHECK_MAX_FILES)
+            .map(|(path, why, delegated)| {
+                if *delegated {
+                    format!("{path} (partner's edit; {why})")
+                } else {
+                    format!("{path} ({why})")
+                }
+            })
+            .collect();
+        text.push_str(&format!(
+            " Spend those rules on these files, at least one each, the partner's first: {}.",
+            list.join(", ")
+        ));
+    }
+    text
 }
+
+/// Most files the spec check names in its checklist (one rule each, within
+/// the 8 rules the instruction asks for).
+const SPEC_CHECK_MAX_FILES: usize = 8;
+
+/// Files of each side (delegated, the lead's own) the spec check scans
+/// before the other side's remainder.
+const SPEC_SHARE: usize = 8;
 
 /// Whether a reply to the finish gate's self-check is only an
 /// acknowledgement: empty, or one short line. Such a reply must not replace
@@ -640,6 +670,35 @@ fn read_untracked(dir: &std::path::Path, path: String) -> review::UntrackedFile 
 /// directory is not a repository, or when the 15 s budget runs out. The
 /// combined text is capped at [`REVIEW_DIFF_MAX_BYTES`]; tracked changes come
 /// first, so a cut always falls in the new-file section.
+/// `git rev-parse HEAD` in `dir`, or `None` outside git or before the
+/// first commit.
+async fn git_head(dir: &std::path::Path) -> Option<String> {
+    let out = git_stdout(dir, &["rev-parse", "--verify", "-q", "HEAD"], 256).await?;
+    let head = String::from_utf8_lossy(&out).trim().to_string();
+    (!head.is_empty()).then_some(head)
+}
+
+/// Files the commits since `head` changed (empty when HEAD has not moved):
+/// how a branches-mode partner's merged work is seen.
+async fn committed_paths_since(dir: &std::path::Path, head: &str) -> Vec<String> {
+    match git_head(dir).await {
+        Some(now) if now != head => {}
+        _ => return Vec::new(),
+    }
+    let range = format!("{head}..HEAD");
+    git_stdout(dir, &["diff", "--name-only", &range], REVIEW_LIST_MAX_BYTES)
+        .await
+        .map(|out| {
+            String::from_utf8_lossy(&out)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 async fn git_diff_text(dir: &std::path::Path) -> Option<String> {
     let read = async {
         let tracked =
@@ -826,6 +885,11 @@ struct RunLoopState {
     /// keep-warm replays while that turn's tools run.
     warm_request: Option<(Arc<dyn ModelProvider>, Arc<TurnRequest>)>,
 }
+
+/// How the ask of a delegated child's limit status turn begins
+/// ([`EngineConfig::limit_check_in`]). The ask followed by an assistant reply
+/// in the child's log means the child checked in with its lead.
+pub const LIMIT_CHECK_IN_ASK: &str = "[limit check-in] ";
 
 /// Who serves the prompt cache a keep-warm replay refreshes.
 const KEEP_WARM_PROVIDER: &str = "anthropic";
@@ -1107,7 +1171,16 @@ impl Engine {
         // instability (cache busts), visible in TurnTrace records.
         let prompt_hash = prompt_wire_hash(&system, &tool_specs);
         let mut state = RunLoopState::new(transcript, self.config.max_total_tokens);
+        if self.config.weighted_budget {
+            state.governor = BudgetGovernor::new_weighted(self.config.max_total_tokens);
+        }
         state.current_plan = initial_plan;
+        // G8: a lead run starts a fresh board (a partner's run keeps its seat).
+        if let Some(intercom) = self.config.intercom.as_ref().filter(|i| i.seat.is_none()) {
+            intercom
+                .hub
+                .begin_run(Some(session_id), &self.config.working_dir);
+        }
         self.run_session_start_hook(session_id).await;
 
         loop {
@@ -1124,6 +1197,7 @@ impl Engine {
             // Steer inbox: messages typed while the run was active become
             // user messages between model turns, before the next route.
             self.drain_steer_inbox(session_id, &mut state).await?;
+            self.inject_board_digest(session_id, &mut state).await?;
 
             // Route FIRST (Phase 5i): the selected model's context window
             // (from ModelChoice) is the compaction trigger — a 128k-window
@@ -1370,7 +1444,171 @@ impl Engine {
             // remove it with the run.
             let _ = std::fs::remove_dir_all(Self::spec_scratch_dir(session_id));
         }
+        if self.config.limit_check_in
+            && matches!(state.stop_label, "max_turns" | "budget_exhausted")
+        {
+            self.limit_status_turn(session_id, task, &system, &tool_specs, &mut state)
+                .await?;
+        }
         self.finalize_run(session_id, &mut state).await
+    }
+
+    /// A delegated child stopped at its turn or token limit (see
+    /// [`EngineConfig::limit_check_in`]): one more turn asks it for a short
+    /// status, which replaces the run's answer so the lead learns what is
+    /// done and what is left. The request carries the run's own tool specs
+    /// (the transcript holds tool calls and results, and the specs are the
+    /// first prompt-cache segment); any tool call in the reply is dropped,
+    /// unrun. The ask and the reply are logged like any message, so a later
+    /// resume of this session continues after them; the ask starts with
+    /// [`LIMIT_CHECK_IN_ASK`], which marks that the check-in happened.
+    /// Best-effort: a provider failure keeps the last answer and writes no
+    /// marker. Store errors propagate. The spend cap is checked afterwards
+    /// as after any turn.
+    async fn limit_status_turn(
+        &self,
+        session_id: SessionId,
+        task: &str,
+        system: &str,
+        tool_specs: &[ToolSpec],
+        state: &mut RunLoopState,
+    ) -> Result<()> {
+        let limit = if state.stop_label == "max_turns" {
+            format!("your turn limit ({} turns)", self.config.max_turns)
+        } else {
+            format!(
+                "your token budget ({} weighted tokens)",
+                self.config.max_total_tokens
+            )
+        };
+        let ask = Message::user(format!(
+            "{LIMIT_CHECK_IN_ASK}You reached {limit} and must stop now; your lead decides whether you continue. \
+             Without calling tools, reply in under 120 words:\n\
+             Done: what you finished (files, checks that pass).\n\
+             Left: what remains, as concrete next steps.\n\
+             State: anything half-done the next step must know (a failing test, an edit in progress)."
+        ));
+        self.store
+            .append(
+                session_id,
+                &SessionEvent::Message {
+                    parent_id: None,
+                    message: ask.clone(),
+                },
+            )
+            .await?;
+        state.transcript.push(ask);
+        let context_tokens = estimate_context_tokens(system, &[], &state.transcript);
+        let choice = self.selector.select(&SelectRequest {
+            task: task.to_string(),
+            action: ActionKind::Chat,
+            context_tokens,
+            budget_remaining_usd: None,
+        });
+        // The run's model; an auth fallback the run switched to wins.
+        let choice = match state.run_tier_override.as_ref() {
+            Some((primary, fallback)) if *primary == choice.model => fallback.clone(),
+            _ => choice,
+        };
+        let (provider, model) = self.resolve_provider(&choice)?;
+        let (messages, uncached_tail) = self.turn_messages(state);
+        let request = Arc::new(TurnRequest {
+            model: model.clone(),
+            system: system.to_string(),
+            messages,
+            // The run's own specs, unchanged: the request stays valid for a
+            // transcript with tool calls and reads the same cached prefix.
+            // The request type has no `tool_choice`, so a tool call in the
+            // reply is dropped below instead of prevented.
+            tools: tool_specs.to_vec(),
+            max_tokens: MAX_OUTPUT_TOKENS,
+            effort: self.config.effort,
+            reasoning_summary: self.config.reasoning_summary,
+            uncached_tail,
+        });
+        let response = match provider.turn(request).await {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::warn!(error = %err, "limit status turn failed; keeping the last answer");
+                return Ok(());
+            }
+        };
+        state.turns += 1;
+        state.governor.feed_turn(response.usage);
+        add_usage(&mut state.total, &response.usage);
+        self.store
+            .append(
+                session_id,
+                &SessionEvent::Usage {
+                    model: model.clone(),
+                    usage: response.usage,
+                },
+            )
+            .await?;
+        if !state.models_used.contains(&model) {
+            state.models_used.push(model.clone());
+        }
+        let turn_cost = self.turn_cost_usd(&model, &response.usage);
+        state.spend_usd += turn_cost;
+        self.store
+            .append(
+                session_id,
+                &SessionEvent::TurnTrace {
+                    turn: state.turns,
+                    harness_version: env!("CARGO_PKG_VERSION").to_string(),
+                    provider: provider.id().to_string(),
+                    model: model.clone(),
+                    prompt_hash: None,
+                    latency_ms: None,
+                    cost_usd: Some(turn_cost),
+                    usage: Some(response.usage),
+                    verifier: None,
+                    failure_label: None,
+                    tool_timings: Vec::new(),
+                },
+            )
+            .await?;
+        // A tool call in the reply is never run; its signed reasoning
+        // blocks go with it so the logged message stays replayable.
+        let dropped_calls = !response.tool_calls.is_empty();
+        let assistant = Message {
+            role: Role::Assistant,
+            content: response.text.clone(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            attachments: Vec::new(),
+            provider_blocks: if dropped_calls {
+                Vec::new()
+            } else {
+                response.provider_blocks.clone()
+            },
+        };
+        self.store
+            .append(
+                session_id,
+                &SessionEvent::Message {
+                    parent_id: None,
+                    message: assistant.clone(),
+                },
+            )
+            .await?;
+        state.transcript.push(assistant);
+        if !response.text.trim().is_empty() {
+            state.answer = response.text;
+        }
+        // The same USD spend cap as after a main-loop turn.
+        if let Some(cap) = self.config.max_cost_usd {
+            if state.spend_usd > cap {
+                state.answer = format!(
+                    "{}\n\n[stopped: USD spend cap exceeded — spent ~${:.4} of ${cap:.4} cap]",
+                    state.answer, state.spend_usd
+                )
+                .trim()
+                .to_string();
+                state.stop_label = "spend_cap";
+            }
+        }
+        Ok(())
     }
 
     /// The session's current plan: the latest `Plan` event, `None` when no
@@ -1424,6 +1662,38 @@ impl Engine {
                 .await?;
             state.transcript.push(Message::user(text));
         }
+        Ok(())
+    }
+
+    /// G8: before a lead turn, one compact digest of what the partners put on
+    /// the run board since the last one (claims, blockers, questions and
+    /// proposals) becomes a user message. Nothing new, nothing sent.
+    async fn inject_board_digest(
+        &self,
+        session_id: SessionId,
+        state: &mut RunLoopState,
+    ) -> Result<()> {
+        let Some(intercom) = self.config.intercom.as_ref().filter(|i| i.seat.is_none()) else {
+            return Ok(());
+        };
+        let Some(text) = intercom
+            .hub
+            .existing(Some(session_id))
+            .and_then(|board| board.digest())
+        else {
+            return Ok(());
+        };
+        let message = Message::user(text);
+        self.store
+            .append(
+                session_id,
+                &SessionEvent::Message {
+                    parent_id: None,
+                    message: message.clone(),
+                },
+            )
+            .await?;
+        state.transcript.push(message);
         Ok(())
     }
 
@@ -1878,14 +2148,21 @@ impl Engine {
                 ok
             })
             .collect();
-        // `independent = "delegated"`: the diff before a delegate call, to
-        // tell afterwards which files that call changed.
-        let diff_before = if self.config.review_gate_active().is_some()
+        // `independent = "delegated"` and `spec_checks`: the diff before a
+        // delegate call, to tell afterwards which files that call changed.
+        let diff_before = if (self.config.review_gate_active().is_some()
+            || self.config.spec_checks != crate::SpecChecks::Off)
             && tool_calls.iter().any(|c| c.name == "delegate")
         {
             Some(self.raw_review_diff().await)
         } else {
             None
+        };
+        // `[pair] intercom = "branches"` merges a partner's work as a commit,
+        // which leaves the working-tree diff: note HEAD to see it.
+        let head_before = match diff_before {
+            Some(_) => git_head(&self.config.working_dir).await,
+            None => None,
         };
         // Waves (see `parallel`): neighbours that cannot affect each other
         // run concurrently, everything else runs in order. Results stay in
@@ -1968,7 +2245,11 @@ impl Engine {
         }
         if let (true, Some(before)) = (delegate_ran, diff_before.as_deref()) {
             let after = self.raw_review_diff().await;
-            for path in review::newly_changed_paths(before, &after) {
+            let mut changed = review::newly_changed_paths(before, &after);
+            if let Some(head) = head_before.as_deref() {
+                changed.extend(committed_paths_since(&self.config.working_dir, head).await);
+            }
+            for path in changed {
                 if !state.delegated_files.contains(&path) {
                     state.delegated_files.push(path);
                 }
@@ -2003,10 +2284,12 @@ impl Engine {
                     .extend(ids.iter().filter_map(|i| i.as_str().map(String::from)));
             }
             // Delegated spend (Phase 5c A2): usage spent behind a tool's
-            // interface joins the governor and the run totals — honest
-            // accounting to the token.
+            // interface (a `delegate` or `explore` child) joins the run
+            // totals, the event log and the USD spend, but NOT this run's
+            // token cap: each child is bounded by its own budget and turn
+            // cap, and a child's spend must never stop the lead before it
+            // reads that child's result (a paused partner's check-in).
             if let Some(usage) = outcome.usage {
-                state.governor.feed_turn(usage);
                 // The child priced its own turns at its own models; only a
                 // tool that reports no spend is charged at this turn's model.
                 let meta = outcome.meta.as_ref();
@@ -3357,10 +3640,15 @@ impl Engine {
         state: &mut RunLoopState,
     ) -> Result<bool> {
         let mode = self.config.spec_checks;
+        // The run changed files: its own tools did, or a delegate call did
+        // (a partner's edits never set `ran_file_mutation`, and delegated
+        // work is where a cheaper model most often misses a spec edge).
+        // Uncommitted changes that predate the run never count. Checked
+        // first: a run that changed nothing pays no git call.
         if mode == crate::SpecChecks::Off
             || state.spec_check_sent
             || self.config.phase != Phase::Build
-            || !state.ran_file_mutation
+            || (!state.ran_file_mutation && state.delegated_files.is_empty())
         {
             return Ok(false);
         }
@@ -3388,15 +3676,34 @@ impl Engine {
             }
         }
         let paths = review::changed_paths(&self.raw_review_diff().await);
-        let spec_driven = review::task_cites_spec(task)
-            || !crate::delegation::scan_contract_files(&self.config.working_dir, &paths).is_empty();
+        // Delegated files first, so the checklist reaches the partner's work
+        // before the lead's own; each side keeps a share of the scan's cap.
+        let delegated: Vec<String> = state.delegated_files.clone();
+        let lead: Vec<String> = paths
+            .iter()
+            .filter(|p| !delegated.contains(p))
+            .cloned()
+            .collect();
+        let mut ordered: Vec<String> = delegated.iter().take(SPEC_SHARE).cloned().collect();
+        ordered.extend(lead.iter().take(SPEC_SHARE).cloned());
+        ordered.extend(delegated.iter().skip(SPEC_SHARE).cloned());
+        ordered.extend(lead.iter().skip(SPEC_SHARE).cloned());
+        let flags = crate::delegation::scan_contract_files(&self.config.working_dir, &ordered);
+        let spec_driven = review::task_cites_spec(task) || !flags.is_empty();
         if !spec_driven {
             return Ok(false);
         }
         state.spec_check_sent = true;
         state.spec_check_open = true;
         let dir = Self::spec_scratch_dir(session_id);
-        let feedback = Message::user(spec_check_message(&dir));
+        let files: Vec<(String, String, bool)> = flags
+            .into_iter()
+            .map(|f| {
+                let delegated = state.delegated_files.contains(&f.path);
+                (f.path, f.why, delegated)
+            })
+            .collect();
+        let feedback = Message::user(spec_check_message(&dir, &files));
         self.store
             .append(
                 session_id,
@@ -8511,9 +8818,80 @@ mod review_pass_tests {
 
     #[tokio::test]
     async fn the_spec_check_instruction_is_short() {
-        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"));
+        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &[]);
         let words = text.split_whitespace().count();
         assert!(words < 90, "{words} words");
+    }
+
+    #[test]
+    fn a_full_spec_checklist_stays_bounded() {
+        let files: Vec<(String, String, bool)> = (0..20)
+            .map(|i| {
+                (
+                    format!("src/some/deeply/nested/module_number_{i}.ts"),
+                    "rules: order, ties, must".to_string(),
+                    i % 2 == 0,
+                )
+            })
+            .collect();
+        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &files);
+        assert_eq!(text.matches("module_number_").count(), SPEC_CHECK_MAX_FILES);
+        assert!(text.split_whitespace().count() < 160, "{text}");
+    }
+
+    #[tokio::test]
+    async fn committed_paths_since_sees_a_merged_partner_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(p)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(p.join("a.ts"), "a\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "start"]);
+        let head = git_head(p).await.unwrap();
+        assert!(
+            committed_paths_since(p, &head).await.is_empty(),
+            "HEAD has not moved"
+        );
+        std::fs::write(p.join("pqueue.ts"), "// ties are FIFO\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "merge delegated work"]);
+        assert_eq!(
+            committed_paths_since(p, &head).await,
+            vec!["pqueue.ts".to_string()]
+        );
+        let none = tempfile::tempdir().unwrap();
+        assert_eq!(git_head(none.path()).await, None, "outside git");
+    }
+
+    #[test]
+    fn the_spec_check_lists_rule_files_with_the_partners_first() {
+        let files = vec![
+            (
+                "src/pqueue.ts".to_string(),
+                "rules: order, fifo".to_string(),
+                true,
+            ),
+            ("src/dates.ts".to_string(), "rules: must".to_string(), false),
+        ];
+        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &files);
+        let pq = text
+            .find("src/pqueue.ts (partner's edit; rules: order, fifo)")
+            .expect("partner file listed");
+        let dates = text
+            .find("src/dates.ts (rules: must)")
+            .expect("lead file listed");
+        assert!(pq < dates, "{text}");
     }
 
     #[tokio::test]
@@ -8548,6 +8926,110 @@ mod review_pass_tests {
         .unwrap();
         i.h.engine.run_task("add a queue").await.unwrap();
         assert_eq!(i.h.mock.requests().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn delegated_edits_to_a_contract_heavy_file_get_the_spec_check() {
+        // The lead ran no file-changing tool itself: a delegate call changed
+        // a contract-heavy file (the diff grows across the call).
+        let after: &'static str = Box::leak(file_diff("src/pqueue.ts", 5).into_boxed_str());
+        let i = independent(
+            vec![
+                delegate_call(),
+                reply("done"),
+                bash_call("node /tmp/teumi-spec-x/spec_checks.mjs"),
+                reply("spec checks: 2 rules, all pass"),
+            ],
+            |c| {
+                c.review_independent = false;
+                c.self_check_on_finish = false;
+                c.spec_checks = crate::SpecChecks::Auto;
+                let calls = std::sync::atomic::AtomicUsize::new(0);
+                c.review_diff_source = Some(Arc::new(move || {
+                    let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Some(if n == 0 {
+                        String::new()
+                    } else {
+                        after.to_string()
+                    })
+                }) as Arc<ReviewDiffSource>);
+            },
+            None,
+        );
+        std::fs::create_dir_all(i.dir.path().join("src")).unwrap();
+        std::fs::write(
+            i.dir.path().join("src/pqueue.ts"),
+            "// Values with equal priority must come out in the order they were pushed (FIFO).\n\nexport {};\n",
+        )
+        .unwrap();
+        i.h.engine.run_task("fix the queue").await.unwrap();
+        assert!(
+            spec_check_requests(&i) >= 1,
+            "the spec check ran for delegated edits"
+        );
+        let asked =
+            i.h.mock
+                .requests()
+                .iter()
+                .flat_map(|r| r.messages.clone())
+                .find(|m| m.role == Role::User && m.content.starts_with("Spec check:"))
+                .map(|m| m.content)
+                .unwrap();
+        assert!(asked.contains("src/pqueue.ts (partner's edit;"), "{asked}");
+    }
+
+    #[tokio::test]
+    async fn a_delegate_that_changes_nothing_on_a_dirty_tree_gets_no_spec_check() {
+        // The tree already has an uncommitted contract-heavy file; the
+        // delegate call leaves the diff as it was.
+        let dirty: &'static str = Box::leak(file_diff("src/pqueue.ts", 5).into_boxed_str());
+        let i = independent(
+            vec![delegate_call(), reply("done")],
+            |c| {
+                c.review_independent = false;
+                c.self_check_on_finish = false;
+                c.spec_checks = crate::SpecChecks::Auto;
+                c.review_diff_source =
+                    Some(Arc::new(move || Some(dirty.to_string())) as Arc<ReviewDiffSource>);
+            },
+            None,
+        );
+        std::fs::create_dir_all(i.dir.path().join("src")).unwrap();
+        std::fs::write(
+            i.dir.path().join("src/pqueue.ts"),
+            "// Values with equal priority must come out in push order (FIFO).\n",
+        )
+        .unwrap();
+        i.h.engine.run_task("look at the queue").await.unwrap();
+        assert_eq!(spec_check_requests(&i), 0);
+    }
+
+    #[tokio::test]
+    async fn uncommitted_changes_from_before_the_run_do_not_trigger_the_spec_check() {
+        // A dirty tree with a contract-heavy file, but this run changed
+        // nothing (no tool of its own, no delegate call): no extra turn.
+        let diff = file_diff("src/pqueue.ts", 5);
+        let i = independent(
+            vec![reply("it is a min-priority queue")],
+            |c| {
+                c.review_independent = false;
+                c.self_check_on_finish = false;
+                c.spec_checks = crate::SpecChecks::Auto;
+            },
+            Some(&diff),
+        );
+        std::fs::create_dir_all(i.dir.path().join("src")).unwrap();
+        std::fs::write(
+            i.dir.path().join("src/pqueue.ts"),
+            "// Values with equal priority must come out in the order they were pushed (FIFO).\n",
+        )
+        .unwrap();
+        i.h.engine
+            .run_task("what does the queue do?")
+            .await
+            .unwrap();
+        assert_eq!(spec_check_requests(&i), 0);
+        assert_eq!(i.h.mock.requests().len(), 1);
     }
 
     #[tokio::test]

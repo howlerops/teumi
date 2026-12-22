@@ -22,7 +22,11 @@ const DEFAULT_AGENT: &str = "general";
 const MAX_BYTES: usize = 10 * 1024;
 /// Budget when neither the call nor the agent names one.
 const DEFAULT_BUDGET_TOKENS: u64 = teumi_core::agents::GENERAL_BUDGET_TOKENS;
-const MAX_BUDGET_TOKENS: u64 = 200_000;
+/// Highest budget a call or agent may ask for, in price-weighted tokens
+/// (`teumi_core::budget::cost_weighted_tokens`). A sanity bound, not a
+/// working limit: the child's turn cap stops a runaway child long before it
+/// (and `--max-cost`, when the user sets one; there is none by default).
+const MAX_BUDGET_TOKENS: u64 = 50_000_000;
 /// Process-wide cap on background delegates that are running at once.
 const MAX_BACKGROUND_DELEGATES: usize = 4;
 
@@ -109,6 +113,260 @@ fn narrow_tools(asked: Option<Vec<String>>, allowed: Option<Vec<String>>) -> Opt
         }
         (Some(asked), None) => Some(asked),
         (None, allowed) => allowed,
+    }
+}
+
+/// A child that stopped at its turn or token limit with work left, kept so
+/// the lead can continue it (`delegate {"continue": "<id>"}`).
+#[derive(Clone)]
+struct Paused {
+    /// The lead session it belongs to (`None` outside a session: tests).
+    lead: Option<teumi_core::SessionId>,
+    /// The child's own session, which a continue resumes.
+    child: teumi_core::SessionId,
+    label: String,
+    persona: Option<teumi_core::PersonaSpec>,
+    tool_filter: Option<Vec<String>>,
+    budget: u64,
+    /// Where it works: the lead's tree, or its own worktree.
+    dir: std::path::PathBuf,
+    /// Its worktree is a `[pair] intercom = "branches"` item: merge it into
+    /// the lead's tree once it finishes.
+    merge: bool,
+}
+
+/// Paused children by check-in id, each with its insertion sequence number
+/// (eviction drops the oldest). Process-wide like the persistent-session
+/// map; entries are scoped by lead session on lookup.
+type PausedMap = std::collections::BTreeMap<String, (u64, Paused)>;
+
+static PAUSED: Mutex<PausedMap> = Mutex::new(std::collections::BTreeMap::new());
+static PAUSED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Entries kept before the oldest are dropped (a bound, not a policy).
+const MAX_PAUSED: usize = 256;
+
+fn paused() -> std::sync::MutexGuard<'static, PausedMap> {
+    PAUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Records a paused child and returns its check-in id.
+fn remember_paused(entry: Paused, id: Option<String>) -> String {
+    let seq = PAUSED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    insert_paused(&mut paused(), MAX_PAUSED, seq, entry, id)
+}
+
+/// Inserts `entry` under `id` (a fresh id when `None` or already taken:
+/// an existing entry is never overwritten), dropping the oldest entries
+/// first so at most `cap` remain.
+fn insert_paused(
+    map: &mut PausedMap,
+    cap: usize,
+    seq: u64,
+    entry: Paused,
+    id: Option<String>,
+) -> String {
+    let id = match id {
+        Some(id) if !map.contains_key(&id) => id,
+        _ => loop {
+            let fresh = format!("p-{}", teumi_core::subagent::new_worktree_id());
+            if !map.contains_key(&fresh) {
+                break fresh;
+            }
+        },
+    };
+    while map.len() >= cap.max(1) {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, (seq, _))| *seq)
+            .map(|(id, _)| id.clone());
+        match oldest {
+            Some(oldest) => map.remove(&oldest),
+            None => break,
+        };
+    }
+    map.insert(id.clone(), (seq, entry));
+    id
+}
+
+/// Takes the paused child `id` of lead session `lead`.
+fn take_paused(id: &str, lead: Option<teumi_core::SessionId>) -> Option<Paused> {
+    let mut map = paused();
+    if map.get(id).is_some_and(|(_, p)| p.lead == lead) {
+        map.remove(id).map(|(_, p)| p)
+    } else {
+        None
+    }
+}
+
+/// Forgets `lead`'s paused entries for child session `child` (a persistent
+/// hand-off resumed that child, so its check-in no longer applies).
+fn drop_paused_child(lead: Option<teumi_core::SessionId>, child: teumi_core::SessionId) {
+    paused().retain(|_, (_, p)| !(p.lead == lead && p.child == child));
+}
+
+/// When `report` stopped at a limit, records the child as paused and
+/// returns its check-in: which limit, its own status, and the question.
+/// `None` when it ended on its own (or was stopped by the user).
+fn check_in(
+    report: &teumi_core::subagent::ExploreReport,
+    template: Paused,
+    reuse_id: Option<String>,
+) -> Option<String> {
+    let limit = report.limit.filter(|_| !report.killed)?;
+    let child = report.session?;
+    let detail = match limit {
+        teumi_core::subagent::ChildLimit::Turns => format!(
+            "{} turns",
+            teumi_core::agents::subagent_max_turns(template.persona.as_ref())
+        ),
+        teumi_core::subagent::ChildLimit::Budget => {
+            format!("{} weighted tokens", template.budget)
+        }
+    };
+    let merge = template.merge;
+    let dir = template.dir.clone();
+    let id = remember_paused(Paused { child, ..template }, reuse_id);
+    let status = match report.brief.trim() {
+        "" => "(it gave no status)",
+        text => text,
+    };
+    let place = if merge {
+        format!(
+            " It keeps working in its worktree {} and is merged into your tree when it finishes.",
+            dir.display()
+        )
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "PAUSED at its {} ({detail}), not finished. Its status:\n{status}\n\n\
+         Keep going? `delegate {{\"continue\": \"{id}\"}}` resumes it where it stopped with a \
+         fresh allowance of the same size (add `task` for guidance).{place} \
+         Or do the rest yourself.",
+        limit.name()
+    ))
+}
+
+/// The task a continued child gets.
+fn continue_task(entry: &Paused, guidance: Option<&str>) -> String {
+    let mut task = format!(
+        "Your lead asks you to keep going. Continue where you stopped and finish the remaining \
+         work, then give your normal final report. You have a fresh allowance ({} turns, {} \
+         weighted tokens).",
+        teumi_core::agents::subagent_max_turns(entry.persona.as_ref()),
+        entry.budget
+    );
+    if let Some(guidance) = guidance {
+        task.push_str(&format!("\n\nYour lead adds: {guidance}"));
+    }
+    task
+}
+
+/// `delegate {"continue": id}`: resumes the paused child `id` in its own
+/// session and place with a fresh allowance of the same size. A branches
+/// item is merged into the lead's tree when it finishes; one that pauses
+/// again checks in again under the same id.
+async fn continue_paused(
+    engine: &std::sync::Arc<teumi_core::Engine>,
+    ctx: &ToolCtx,
+    id: &str,
+    args: &serde_json::Value,
+) -> ToolOutcome {
+    for key in ["tasks", "background", "isolate", "output_schema"] {
+        if args.get(key).is_some_and(|v| !v.is_null() && v != false) {
+            return tool_err(
+                NAME,
+                format!("`continue` resumes one paused subagent; drop `{key}`"),
+                MAX_BYTES,
+            );
+        }
+    }
+    let Some(entry) = take_paused(id, ctx.session_id) else {
+        return tool_err(
+            NAME,
+            format!(
+                "no paused subagent `{id}` in this session (it may have been continued already); \
+                 start a new `task` instead"
+            ),
+            MAX_BYTES,
+        );
+    };
+    let guidance = args
+        .get("task")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let task = continue_task(&entry, guidance);
+    // Kept to re-register under the same id when the continue fails.
+    let retry = entry.clone();
+    let owner =
+        teumi_core::subagent::ChildOwner::for_session(ctx.session_id).resuming(Some(entry.child));
+    let report = teumi_core::subagent::delegate_labeled(
+        owner,
+        &entry.label,
+        engine,
+        &task,
+        entry.persona.as_ref(),
+        entry.tool_filter.as_deref(),
+        entry.budget,
+        Some(&entry.dir),
+    )
+    .await;
+    let mut report = match report {
+        Ok(report) => report,
+        Err(e) => {
+            let kept = if retry.merge {
+                format!(" (its worktree is kept at {})", retry.dir.display())
+            } else {
+                String::new()
+            };
+            // Still paused under the same id: the lead may retry.
+            let id = remember_paused(retry, Some(id.to_string()));
+            return tool_err(
+                NAME,
+                format!(
+                    "continuing `{id}` failed: {e}. It is still paused{kept}: retry with \
+                     `delegate {{\"continue\": \"{id}\"}}` or do the rest yourself"
+                ),
+                MAX_BYTES,
+            );
+        }
+    };
+    if report.killed && entry.merge {
+        report.brief = format!(
+            "{}\nmerge: {}",
+            report.brief,
+            ItemMerge::Kept(entry.dir.clone()).line()
+        );
+    }
+    let merge = entry.merge && !report.killed;
+    let tree = entry.dir.clone();
+    let paused = check_in(&report, entry, Some(id.to_string()));
+    let mut text = match &paused {
+        Some(check_in) => check_in.clone(),
+        None => std::mem::take(&mut report.brief),
+    };
+    let mut meta = teumi_core::subagent::spend_meta(&report);
+    if merge && paused.is_none() {
+        let merged = merge_item(&ctx.working_dir, &tree, &format!("{id} (continued)")).await;
+        text.push_str(&format!("\nmerge: {}", merged.line()));
+        meta["intercom_merges"] = merge_meta(&[Some(merged)]);
+    }
+    ToolOutcome {
+        content: reduce_output(
+            format!(
+                "{text}\n(delegate: {} tok, {} turns)",
+                report.usage.total(),
+                report.turns
+            ),
+            MAX_BYTES,
+        ),
+        is_error: report.killed || (paused.is_none() && text.trim().is_empty()),
+        usage: Some(report.usage),
+        meta: Some(meta),
     }
 }
 
@@ -333,16 +591,69 @@ async fn run_batch(
         }
     }
 
+    // G8 `[pair] intercom = "branches"`: every item works in its own git
+    // worktree and is merged back afterwards.
+    let branches = engine.config.subagent_depth == 0
+        && engine
+            .config
+            .intercom
+            .as_ref()
+            .is_some_and(|i| i.mode() == teumi_core::board::IntercomMode::Branches);
+    let mut trees: Vec<Option<std::path::PathBuf>> = vec![None; jobs.len()];
+    let mut lead_dirty = false;
+    if branches {
+        for slot in trees.iter_mut() {
+            let path = teumi_core::worktree::path_for(
+                &ctx.working_dir,
+                &teumi_core::subagent::new_worktree_id(),
+            );
+            if let Err(detail) = teumi_core::worktree::create(&ctx.working_dir, &path).await {
+                for made in trees.iter().flatten() {
+                    teumi_core::worktree::remove(&ctx.working_dir, made).await;
+                }
+                return tool_err(
+                    NAME,
+                    format!(
+                        "`[pair] intercom = \"branches\"` needs a git repo with at least one commit: {detail}"
+                    ),
+                    MAX_BYTES,
+                );
+            }
+            *slot = Some(path);
+        }
+        lead_dirty = teumi_core::worktree::is_dirty(&ctx.working_dir)
+            .await
+            .unwrap_or(false);
+    }
+
     let owner = teumi_core::subagent::ChildOwner::for_session(ctx.session_id);
     let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(parallel));
     // A JoinSet aborts its children when dropped, so a cancelled turn stops
     // the whole batch.
     let mut set = tokio::task::JoinSet::new();
     let labels: Vec<String> = jobs.iter().map(|job| job.label.clone()).collect();
+    let templates: Vec<Paused> = jobs
+        .iter()
+        .enumerate()
+        .map(|(index, job)| Paused {
+            lead: ctx.session_id,
+            child: teumi_core::SessionId::nil(),
+            label: job.label.clone(),
+            persona: job.persona.clone(),
+            tool_filter: job.tool_filter.clone(),
+            budget: job.budget,
+            dir: trees[index]
+                .clone()
+                .unwrap_or_else(|| ctx.working_dir.clone()),
+            merge: trees[index].is_some(),
+        })
+        .collect();
     for (index, job) in jobs.into_iter().enumerate() {
         let engine = std::sync::Arc::clone(engine);
         let slots = std::sync::Arc::clone(&slots);
-        let dir = ctx.working_dir.clone();
+        let dir = trees[index]
+            .clone()
+            .unwrap_or_else(|| ctx.working_dir.clone());
         let schema = schema.cloned();
         set.spawn(async move {
             let _slot = slots.acquire_owned().await;
@@ -358,7 +669,7 @@ async fn run_batch(
             )
             .await;
             let typed = match (report, schema) {
-                (Ok(mut report), Some(schema)) if !report.killed => {
+                (Ok(mut report), Some(schema)) if !report.killed && report.limit.is_none() => {
                     let typed =
                         finish_typed(owner, &job.label, &engine, &dir, &schema, &mut report).await;
                     (Ok(report), Some(typed))
@@ -380,12 +691,31 @@ async fn run_batch(
         }
     }
 
+    // G8 branches: merge the finished items into the lead's tree one at a
+    // time, in item order. A conflict is returned, never overwritten.
+    let mut merges: Vec<Option<ItemMerge>> = (0..labels.len()).map(|_| None).collect();
+    if branches {
+        for (index, tree) in trees.iter().enumerate() {
+            let Some(tree) = tree else { continue };
+            let finished = matches!(&reports[index], Some((Ok(r), _)) if !r.killed);
+            let paused = matches!(&reports[index], Some((Ok(r), _)) if r.limit.is_some());
+            merges[index] = Some(if paused {
+                ItemMerge::Paused(tree.clone())
+            } else if finished {
+                merge_item(&ctx.working_dir, tree, &labels[index]).await
+            } else {
+                ItemMerge::Kept(tree.clone())
+            });
+        }
+    }
+
     let share = MAX_BATCH_BYTES / labels.len();
     let mut usage = teumi_core::Usage::default();
     let mut spend_usd = 0.0;
     let mut model_tokens: std::collections::BTreeMap<String, u64> = Default::default();
     let mut ok = 0usize;
     let mut not_done: Vec<usize> = Vec::new();
+    let mut paused_items: Vec<usize> = Vec::new();
     let mut sections = Vec::with_capacity(labels.len());
     // Pair mode: the contract-heavy files each item named or reported on.
     let mut contract_items: Vec<(usize, Vec<teumi_core::delegation::ContractFlag>)> = Vec::new();
@@ -414,8 +744,13 @@ async fn run_batch(
                 if !report.model.is_empty() {
                     *model_tokens.entry(report.model.clone()).or_default() += report.usage.total();
                 }
+                let paused = check_in(&report, templates[index].clone(), None);
                 let (state, text) = match typed {
                     _ if report.killed => ("stopped", report.brief),
+                    _ if paused.is_some() => {
+                        paused_items.push(n);
+                        ("paused at limit", paused.unwrap_or_default())
+                    }
                     Some(Ok(value)) => {
                         ok += 1;
                         (
@@ -448,45 +783,282 @@ async fn run_batch(
             }
             None => format!("### {n}. {label} (failed)\nthe subagent ended without a result"),
         };
-        if ok == done_before {
+        if ok == done_before && paused_items.last() != Some(&n) {
             not_done.push(n);
         }
+        let section = match &merges[index] {
+            Some(merge) => format!("{section}\nmerge: {}", merge.line()),
+            None => section,
+        };
         sections.push(section);
     }
     let total = labels.len();
-    let failed = total - ok;
-    let head = if failed == 0 {
+    let list = |items: &[usize]| {
+        items
+            .iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut head = if not_done.is_empty() && paused_items.is_empty() {
         format!("{total} subagents finished.")
     } else {
-        let numbers: Vec<String> = not_done.iter().map(|n| n.to_string()).collect();
-        format!(
-            "{total} subagents finished: {ok} done, {failed} did not. \
-             Not done: item {}. Rerun only those in a new `tasks` call.",
-            numbers.join(", ")
-        )
+        format!("{total} subagents finished: {ok} done")
     };
+    if !paused_items.is_empty() {
+        head.push_str(&format!(
+            ", {} paused at a limit (item {}: each asks whether to keep going; continue it with \
+             its `continue` id or do the rest yourself)",
+            paused_items.len(),
+            list(&paused_items)
+        ));
+    }
+    if !not_done.is_empty() {
+        head.push_str(&format!(
+            ", {} did not. Not done: item {}. Rerun only those in a new `tasks` call.",
+            not_done.len(),
+            list(&not_done)
+        ));
+    } else if !paused_items.is_empty() {
+        head.push('.');
+    }
     // Pair mode: tell the lead which items touched files with contracts, so
     // it checks those against the contract and not just the visible tests.
     let head = match teumi_core::delegation::contract_reminder(&contract_items) {
         Some(reminder) => format!("{head}\n{reminder}"),
         None => head,
     };
+    // Branches: the merge summary goes in the header, the structured
+    // conflict list after the items.
+    let (head, conflicts) = if branches {
+        (
+            format!("{head}\n{}", merge_header(&merges, lead_dirty)),
+            conflict_list(&merges),
+        )
+    } else {
+        (head, String::new())
+    };
+    let mut meta = serde_json::json!({
+        "delegated_spend_usd": spend_usd,
+        "delegated_model": model_tokens
+            .into_iter()
+            .max_by_key(|(_, tokens)| *tokens)
+            .map(|(model, _)| model)
+            .unwrap_or_default(),
+    });
+    if branches {
+        meta["intercom_merges"] = merge_meta(&merges);
+    }
     ToolOutcome {
         content: reduce_output(
-            format!("{head}\n\n{}", sections.join("\n\n")),
-            MAX_BATCH_BYTES + 1024,
+            format!("{head}\n\n{}{conflicts}", sections.join("\n\n")),
+            MAX_BATCH_BYTES + 3 * 1024,
         ),
-        is_error: ok == 0,
+        is_error: ok == 0 && paused_items.is_empty(),
         usage: Some(usage),
-        meta: Some(serde_json::json!({
-            "delegated_spend_usd": spend_usd,
-            "delegated_model": model_tokens
-                .into_iter()
-                .max_by_key(|(_, tokens)| *tokens)
-                .map(|(model, _)| model)
-                .unwrap_or_default(),
-        })),
+        meta: Some(meta),
     }
+}
+
+/// What happened to one item's worktree when the batch ended
+/// (`[pair] intercom = "branches"`).
+enum ItemMerge {
+    /// Merged cleanly; this many files changed in the lead's tree.
+    Merged(usize),
+    /// The item changed nothing.
+    Same,
+    /// Conflicted; nothing was overwritten and the branch is kept.
+    Conflict {
+        files: Vec<teumi_core::worktree::ConflictFile>,
+        tree: std::path::PathBuf,
+        sha: String,
+    },
+    /// Git refused or the commit failed; the branch is kept.
+    Refused {
+        why: String,
+        tree: std::path::PathBuf,
+    },
+    /// The item did not finish; its worktree is kept as it is.
+    Kept(std::path::PathBuf),
+    /// The item paused at its turn or token limit and asked to continue;
+    /// its worktree is kept for the continue, which merges it.
+    Paused(std::path::PathBuf),
+}
+
+impl ItemMerge {
+    fn line(&self) -> String {
+        match self {
+            Self::Merged(files) => format!("merged into your tree ({files} files)"),
+            Self::Same => "no changes to merge".to_string(),
+            Self::Conflict { files, tree, sha } => format!(
+                "CONFLICT in {} ({} file{}); nothing overwritten; branch kept at {} (commit {sha:.8})",
+                files
+                    .iter()
+                    .map(|f| f.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                files.len(),
+                if files.len() == 1 { "" } else { "s" },
+                tree.display()
+            ),
+            Self::Refused { why, tree } => format!(
+                "NOT merged ({}); branch kept at {}",
+                why.lines().next().unwrap_or("git refused"),
+                tree.display()
+            ),
+            Self::Kept(tree) => format!(
+                "not merged (the item did not finish): do that item's work yourself in your tree; its partial worktree is kept at {}",
+                tree.display()
+            ),
+            Self::Paused(tree) => format!(
+                "not merged yet (paused at its limit): a `continue` finishes it in its worktree {} and merges it; or do that item's work yourself",
+                tree.display()
+            ),
+        }
+    }
+}
+
+/// Commits `tree`'s work and merges it into `main` with a three-way merge.
+/// A clean or empty merge removes the worktree; anything else keeps it.
+async fn merge_item(main: &std::path::Path, tree: &std::path::Path, label: &str) -> ItemMerge {
+    let sha = match teumi_core::worktree::commit_all(tree).await {
+        Ok(sha) => sha,
+        Err(why) => {
+            return ItemMerge::Refused {
+                why,
+                tree: tree.to_path_buf(),
+            }
+        }
+    };
+    let message = format!("merge delegated work: {label} ({sha:.8})");
+    use teumi_core::worktree::ThreeWay;
+    match teumi_core::worktree::merge_three_way(main, &sha, &message).await {
+        Ok(ThreeWay::Merged { files }) => {
+            teumi_core::worktree::remove(main, tree).await;
+            ItemMerge::Merged(files)
+        }
+        Ok(ThreeWay::UpToDate) => {
+            teumi_core::worktree::remove(main, tree).await;
+            ItemMerge::Same
+        }
+        Ok(ThreeWay::Conflict(files)) => ItemMerge::Conflict {
+            files,
+            tree: tree.to_path_buf(),
+            sha,
+        },
+        Ok(ThreeWay::Refused(why)) | Err(why) => ItemMerge::Refused {
+            why,
+            tree: tree.to_path_buf(),
+        },
+    }
+}
+
+/// The batch header's merge summary.
+fn merge_header(merges: &[Option<ItemMerge>], lead_dirty: bool) -> String {
+    let count = |f: fn(&ItemMerge) -> bool| merges.iter().flatten().filter(|m| f(m)).count();
+    let merged = count(|m| matches!(m, ItemMerge::Merged(_) | ItemMerge::Same));
+    let conflicted = count(|m| matches!(m, ItemMerge::Conflict { .. }));
+    let kept = count(|m| matches!(m, ItemMerge::Refused { .. } | ItemMerge::Kept(_)));
+    let paused = count(|m| matches!(m, ItemMerge::Paused(_)));
+    let mut head = format!(
+        "Merges (own worktrees): {merged} merged, {conflicted} conflicted, {kept} not merged"
+    );
+    if paused > 0 {
+        head.push_str(&format!(", {paused} paused"));
+    }
+    head.push('.');
+    if conflicted + kept > 0 {
+        head.push_str(
+            " Nothing was overwritten; resolve in your tree (the kept branch has their version) \
+             or rerun that item.",
+        );
+    }
+    if lead_dirty {
+        head.push_str(
+            " Items started from HEAD: your uncommitted changes were not visible to them.",
+        );
+    }
+    head
+}
+
+/// The structured conflict list: file, hunk count, and both sides in a line.
+fn conflict_list(merges: &[Option<ItemMerge>]) -> String {
+    let mut out = String::new();
+    for (index, merge) in merges.iter().enumerate() {
+        let Some(ItemMerge::Conflict { files, tree, sha }) = merge else {
+            continue;
+        };
+        if out.is_empty() {
+            out.push_str("\n\nMerge conflicts (nothing was overwritten):");
+        }
+        out.push_str(&format!(
+            "\nitem {} (branch {}, commit {sha:.8}):",
+            index + 1,
+            tree.display()
+        ));
+        for file in files.iter().take(8) {
+            out.push_str(&format!(
+                "\n  {}: {} conflicting hunk{}\n    ours (your tree): {}\n    theirs (item {}): {}",
+                file.path,
+                file.hunks,
+                if file.hunks == 1 { "" } else { "s" },
+                file.ours,
+                index + 1,
+                file.theirs
+            ));
+        }
+        if files.len() > 8 {
+            out.push_str(&format!("\n  ... {} more files", files.len() - 8));
+        }
+    }
+    out
+}
+
+/// The same merge facts as JSON for the call's `meta`.
+fn merge_meta(merges: &[Option<ItemMerge>]) -> serde_json::Value {
+    serde_json::Value::Array(
+        merges
+            .iter()
+            .enumerate()
+            .filter_map(|(index, merge)| {
+                let merge = merge.as_ref()?;
+                let item = index + 1;
+                Some(match merge {
+                    ItemMerge::Merged(files) => {
+                        serde_json::json!({"item": item, "state": "merged", "files": files})
+                    }
+                    ItemMerge::Same => serde_json::json!({"item": item, "state": "unchanged"}),
+                    ItemMerge::Conflict { files, tree, .. } => serde_json::json!({
+                        "item": item,
+                        "state": "conflict",
+                        "branch": tree.display().to_string(),
+                        "files": files.iter().map(|f| serde_json::json!({
+                            "path": f.path,
+                            "hunks": f.hunks,
+                            "ours": f.ours,
+                            "theirs": f.theirs,
+                        })).collect::<Vec<_>>(),
+                    }),
+                    ItemMerge::Refused { why, tree } => serde_json::json!({
+                        "item": item,
+                        "state": "not_merged",
+                        "reason": why.lines().next().unwrap_or(""),
+                        "branch": tree.display().to_string(),
+                    }),
+                    ItemMerge::Kept(tree) => serde_json::json!({
+                        "item": item,
+                        "state": "kept",
+                        "branch": tree.display().to_string(),
+                    }),
+                    ItemMerge::Paused(tree) => serde_json::json!({
+                        "item": item,
+                        "state": "paused",
+                        "branch": tree.display().to_string(),
+                    }),
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Tokens one repair run may spend turning an answer into the schema.
@@ -546,6 +1118,9 @@ pub struct DelegateTool {
     partner: Option<PartnerRoute>,
     /// Children of one batch that run at once; `None` = the default (4).
     max_parallel: Option<usize>,
+    /// `[pair] intercom`: only words in the description (the engine config
+    /// carries the real switch).
+    intercom: teumi_core::board::IntercomMode,
 }
 
 /// The default agent of a pair-mode `delegate` and the model it runs on.
@@ -566,7 +1141,15 @@ impl DelegateTool {
                 model: model.into(),
             }),
             max_parallel: None,
+            intercom: Default::default(),
         }
+    }
+
+    /// Mentions `[pair] intercom` in the description (pair mode with the run
+    /// board on).
+    pub fn with_intercom(mut self, mode: teumi_core::board::IntercomMode) -> Self {
+        self.intercom = mode;
+        self
     }
 
     /// Sets how many children of one batch run at once (1 to 8; the rest
@@ -592,6 +1175,24 @@ impl DelegateTool {
     }
 }
 
+/// What the `delegate` description adds for `[pair] intercom` (empty when off).
+pub(crate) fn intercom_note(mode: teumi_core::board::IntercomMode) -> &'static str {
+    use teumi_core::board::IntercomMode;
+    match mode {
+        IntercomMode::Off => "",
+        IntercomMode::Claims => {
+            " Partners share your tree and a `board` tool: a file one partner edits is its claim \
+             and another partner's edit of it is refused. Their proposals and questions reach you \
+             as a digest; publish, drop or answer with `board`."
+        }
+        IntercomMode::Branches => {
+            " Each `tasks` item works in its own git worktree and is merged into your tree one at a \
+             time; conflicts come back as a list and nothing is overwritten. Partners post \
+             proposals and questions to `board`; publish, drop or answer there."
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl Tool for DelegateTool {
     fn spec(&self) -> ToolSpec {
@@ -614,10 +1215,11 @@ impl Tool for DelegateTool {
                      each with a self-contained brief; use a single `task` only for work that is sequential. \
                      Keep items whose files carry explicit contracts (doc-comment rules, SPEC.md) yourself, \
                      or put the contract text in the brief; send mechanical items to the partner. \
-                     The parent context only sees the result.",
+                     The parent context only sees the result.{board}",
                     agent = p.agent,
                     model = p.model,
-                    par = self.parallel()
+                    par = self.parallel(),
+                    board = intercom_note(self.intercom)
                 ),
                 None => "Spawn a subagent in an isolated context to run a subtask end-to-end \
                          (its own budget and session; results come back as a summary). \
@@ -635,7 +1237,8 @@ impl Tool for DelegateTool {
                     "agent": {"type": "string", "description": default_note},
                     "persona": {"type": "string", "description": "Older name for `agent`."},
                     "tools": {"type": "array", "items": {"type": "string"}, "description": "Optional tool allow-list for the subagent."},
-                    "budget_tokens": {"type": "integer", "description": "Max tokens (default: the agent's budget, else 100000; max 200000)."},
+                    "budget_tokens": {"type": "integer", "description": "Token budget, price-weighted (cache reads count 0.1, output 5; default: the agent's budget, else 100000)."},
+                    "continue": {"type": "string", "description": "Resume a subagent that paused at its limit (the id from its check-in); `task` adds guidance."},
                     "context": {"type": "string", "description": "Background every subagent of this call gets before its task (files, decisions, constraints)."},
                     "tasks": {
                         "type": "array",
@@ -727,6 +1330,12 @@ impl Tool for DelegateTool {
             .map(str::trim)
             .filter(|c| !c.is_empty());
 
+        // Continue a child that paused at its limit: same session, same
+        // place, a fresh allowance of the same size.
+        if let Some(id) = args.get("continue").and_then(|v| v.as_str()) {
+            return Ok(continue_paused(engine, ctx, id.trim(), &args).await);
+        }
+
         // Batch form: `tasks` runs several children at once and returns one
         // combined result.
         if let Some(items) = args.get("tasks") {
@@ -778,6 +1387,11 @@ impl Tool for DelegateTool {
         let earlier = keep
             .as_ref()
             .and_then(|(name, lead)| teumi_core::subagent::persistent_session(*lead, name));
+        // A new hand-off resumes the partner's session: a check-in it gave
+        // earlier (paused at its limit) no longer applies.
+        if let Some((child, _)) = earlier {
+            drop_paused_child(ctx.session_id, child);
+        }
         let lead_context = lead_context_for(
             engine,
             ctx,
@@ -890,6 +1504,16 @@ impl Tool for DelegateTool {
             let registry = bg.clone();
             let task_id = id.clone();
             let label = row_label.clone();
+            let template = Paused {
+                lead: ctx.session_id,
+                child: teumi_core::SessionId::nil(),
+                label: row_label.clone(),
+                persona: persona.cloned(),
+                tool_filter: tool_filter.clone(),
+                budget,
+                dir: child_working_dir.clone(),
+                merge: false,
+            };
             let handle = tokio::spawn(async move {
                 let report = teumi_core::subagent::delegate_labeled(
                     owner.detached(),
@@ -911,7 +1535,7 @@ impl Tool for DelegateTool {
                             turns: report.turns,
                         },
                         Ok(report) => teumi_core::BackgroundStatus::Done {
-                            brief: report.brief,
+                            brief: check_in(&report, template, None).unwrap_or(report.brief),
                             tokens: report.usage.total(),
                             turns: report.turns,
                             is_error: false,
@@ -956,7 +1580,24 @@ impl Tool for DelegateTool {
                 // H3d: a user stop is a failed call; its spend still counts.
                 let killed = report.killed;
                 let mut mismatch = false;
-                if let (Some(schema), false) = (schema, killed) {
+                // A child that stopped at its limit checks in instead.
+                let paused = check_in(
+                    &report,
+                    Paused {
+                        lead: ctx.session_id,
+                        child: teumi_core::SessionId::nil(),
+                        label: row_label.clone(),
+                        persona: persona.cloned(),
+                        tool_filter: tool_filter.clone(),
+                        budget,
+                        dir: child_working_dir.clone(),
+                        merge: false,
+                    },
+                    None,
+                );
+                if let Some(text) = &paused {
+                    report.brief = text.clone();
+                } else if let (Some(schema), false) = (schema, killed) {
                     let dir = child_working_dir.clone();
                     match finish_typed(owner, &row_label, engine, &dir, schema, &mut report).await {
                         Ok(value) => {
@@ -2896,6 +3537,398 @@ mod merge_tests {
         assert!(
             !String::from_utf8_lossy(&status.stdout).contains("UU"),
             "no unresolved conflict state left behind"
+        );
+    }
+}
+
+#[cfg(test)]
+mod check_in_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use teumi_core::testing::{InMemoryStore, MockProvider, StaticSelector};
+
+    fn engine(mock: Arc<MockProvider>, max_turns: u32) -> Arc<teumi_core::Engine> {
+        engine_with_partner(
+            mock,
+            teumi_core::PersonaSpec {
+                max_turns: Some(max_turns),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn engine_with_partner(
+        mock: Arc<MockProvider>,
+        partner: teumi_core::PersonaSpec,
+    ) -> Arc<teumi_core::Engine> {
+        let mut providers: HashMap<String, Arc<dyn teumi_core::ModelProvider>> = HashMap::new();
+        providers.insert("mock".into(), mock);
+        let mut personas = std::collections::BTreeMap::new();
+        personas.insert("partner".to_string(), partner);
+        Arc::new(teumi_core::Engine {
+            selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+            providers,
+            tools: Arc::new(teumi_core::ToolRegistry::new()),
+            store: Arc::new(InMemoryStore::default()),
+            config: teumi_core::EngineConfig {
+                personas,
+                ..teumi_core::EngineConfig::default()
+            },
+        })
+    }
+
+    fn ctx(engine: &Arc<teumi_core::Engine>, dir: &std::path::Path) -> ToolCtx {
+        ToolCtx {
+            working_dir: dir.to_path_buf(),
+            sandbox: Default::default(),
+            engine: Some(Arc::clone(engine)),
+            session_id: None,
+        }
+    }
+
+    /// The check-in id in a `delegate` result.
+    fn continue_id(text: &str) -> String {
+        let at = text.find("\"continue\": \"").expect("a continue id") + 13;
+        text[at..].split('"').next().unwrap().to_string()
+    }
+
+    #[test]
+    fn budgets_are_no_longer_clamped_at_200k() {
+        let engine = engine(Arc::new(MockProvider::new()), 1);
+        let job = prepare_job(
+            &engine,
+            &serde_json::json!({"task": "x", "budget_tokens": 5_000_000}),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(job.budget, 5_000_000);
+        let job = prepare_job(
+            &engine,
+            &serde_json::json!({"task": "x", "budget_tokens": u64::MAX}),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(job.budget, MAX_BUDGET_TOKENS);
+    }
+
+    #[tokio::test]
+    async fn a_partner_at_its_limit_checks_in_and_continue_finishes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_tool_call("c1", "read", serde_json::json!({"path": "x"}))
+                .then_text("Done: read x. Left: fix y.")
+                .then_text("fixed y; all done"),
+        );
+        let engine = engine(mock.clone(), 1);
+        let tool = DelegateTool::with_default_agent("partner", "m");
+        let ctx = ctx(&engine, dir.path());
+        let first = tool
+            .execute(serde_json::json!({"task": "fix x and y"}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            !first.is_error,
+            "a pause is not a failure: {}",
+            first.content
+        );
+        assert!(
+            first.content.contains("PAUSED at its turn limit (1 turns)"),
+            "{}",
+            first.content
+        );
+        assert!(first.content.contains("Done: read x. Left: fix y."));
+        assert!(first.content.contains("Keep going?"));
+        let id = continue_id(&first.content);
+
+        let second = tool
+            .execute(
+                serde_json::json!({"continue": id, "task": "y is in lib.rs"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!second.is_error, "{}", second.content);
+        assert!(
+            second.content.contains("fixed y; all done"),
+            "{}",
+            second.content
+        );
+        // The same child session continued: it saw its own status and the
+        // lead's guidance.
+        let last = mock.requests().last().unwrap().clone();
+        let texts: Vec<&str> = last.messages.iter().map(|m| m.content.as_str()).collect();
+        assert!(texts.contains(&"Done: read x. Left: fix y."), "{texts:?}");
+        assert!(texts.last().unwrap().contains("y is in lib.rs"));
+        assert!(texts.last().unwrap().contains("fresh allowance (1 turns"));
+
+        // A continued child is no longer paused.
+        let again = tool
+            .execute(serde_json::json!({"continue": id}), &ctx)
+            .await
+            .unwrap();
+        assert!(again.is_error);
+        assert!(
+            again.content.contains("no paused subagent"),
+            "{}",
+            again.content
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_item_at_its_limit_is_paused_not_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_text("one done")
+                .then_tool_call("c1", "read", serde_json::json!({"path": "x"}))
+                .then_text("Done: half. Left: the other half."),
+        );
+        let engine = engine(mock, 1);
+        let tool = DelegateTool::with_default_agent("partner", "m").with_max_parallel(1);
+        let out = tool
+            .execute(
+                serde_json::json!({"tasks": [{"task": "one"}, {"task": "two"}]}),
+                &ctx(&engine, dir.path()),
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content
+                .contains("2 subagents finished: 1 done, 1 paused at a limit (item 2"),
+            "{}",
+            out.content
+        );
+        assert!(!out.content.contains("did not"), "{}", out.content);
+        assert!(
+            out.content.contains("(paused at limit ·"),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("Left: the other half."));
+    }
+
+    fn in_session(
+        engine: &Arc<teumi_core::Engine>,
+        dir: &std::path::Path,
+        lead: teumi_core::SessionId,
+    ) -> ToolCtx {
+        ToolCtx {
+            session_id: Some(lead),
+            ..ctx(engine, dir)
+        }
+    }
+
+    fn template(lead: Option<teumi_core::SessionId>) -> Paused {
+        Paused {
+            lead,
+            child: teumi_core::SessionId::new_v4(),
+            label: "partner".into(),
+            persona: None,
+            tool_filter: None,
+            budget: 1_000,
+            dir: std::path::PathBuf::from("."),
+            merge: false,
+        }
+    }
+
+    #[test]
+    fn a_killed_child_is_not_reported_as_paused() {
+        let report = teumi_core::subagent::ExploreReport {
+            brief: "stopped".into(),
+            usage: Default::default(),
+            turns: 3,
+            killed: true,
+            spend_usd: 0.0,
+            model: String::new(),
+            session: Some(teumi_core::SessionId::new_v4()),
+            limit: Some(teumi_core::subagent::ChildLimit::Turns),
+        };
+        assert!(check_in(&report, template(None), None).is_none());
+    }
+
+    #[test]
+    fn eviction_drops_the_oldest_and_ids_never_collide() {
+        let mut map = PausedMap::new();
+        // Ids sort opposite to their age, so key order is not age order.
+        for (seq, id) in [(1, "z"), (2, "m"), (3, "a")] {
+            insert_paused(&mut map, 3, seq, template(None), Some(id.into()));
+        }
+        insert_paused(&mut map, 3, 4, template(None), Some("q".into()));
+        let mut ids: Vec<&str> = map.keys().map(String::as_str).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["a", "m", "q"], "the oldest (z) went first");
+        // At the cap again, the next oldest (m) goes.
+        insert_paused(&mut map, 3, 5, template(None), None);
+        assert!(!map.contains_key("m"));
+        assert_eq!(map.len(), 3);
+        // A taken id is never overwritten: the entry gets a fresh one.
+        let kept_child = map["q"].1.child;
+        let fresh = insert_paused(&mut map, 10, 6, template(None), Some("q".into()));
+        assert_ne!(fresh, "q");
+        assert_eq!(map["q"].1.child, kept_child);
+        assert_eq!(map.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_continue_from_another_lead_session_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_tool_call("c1", "read", serde_json::json!({}))
+                .then_text("Done: half.")
+                .then_text("finished"),
+        );
+        let engine = engine(mock, 1);
+        let tool = DelegateTool::with_default_agent("partner", "m");
+        let lead_a = teumi_core::SessionId::new_v4();
+        let lead_b = teumi_core::SessionId::new_v4();
+        let first = tool
+            .execute(
+                serde_json::json!({"task": "work"}),
+                &in_session(&engine, dir.path(), lead_a),
+            )
+            .await
+            .unwrap();
+        let id = continue_id(&first.content);
+        let other = tool
+            .execute(
+                serde_json::json!({"continue": id}),
+                &in_session(&engine, dir.path(), lead_b),
+            )
+            .await
+            .unwrap();
+        assert!(other.is_error);
+        assert!(
+            other.content.contains("no paused subagent"),
+            "{}",
+            other.content
+        );
+        let own = tool
+            .execute(
+                serde_json::json!({"continue": id}),
+                &in_session(&engine, dir.path(), lead_a),
+            )
+            .await
+            .unwrap();
+        assert!(!own.is_error, "{}", own.content);
+        assert!(own.content.contains("finished"), "{}", own.content);
+    }
+
+    #[tokio::test]
+    async fn a_continued_child_that_pauses_again_keeps_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_tool_call("c1", "read", serde_json::json!({}))
+                .then_text("Done: a. Left: b, c.")
+                .then_tool_call("c2", "read", serde_json::json!({}))
+                .then_text("Done: b. Left: c.")
+                .then_text("c done"),
+        );
+        let engine = engine(mock, 1);
+        let tool = DelegateTool::with_default_agent("partner", "m");
+        let ctx = ctx(&engine, dir.path());
+        let first = tool
+            .execute(serde_json::json!({"task": "a, b, c"}), &ctx)
+            .await
+            .unwrap();
+        let id = continue_id(&first.content);
+        let second = tool
+            .execute(serde_json::json!({"continue": id}), &ctx)
+            .await
+            .unwrap();
+        assert!(second.content.contains("PAUSED"), "{}", second.content);
+        assert!(second.content.contains("Done: b. Left: c."));
+        assert_eq!(continue_id(&second.content), id);
+        let third = tool
+            .execute(serde_json::json!({"continue": id}), &ctx)
+            .await
+            .unwrap();
+        assert!(third.content.contains("c done"), "{}", third.content);
+    }
+
+    #[tokio::test]
+    async fn a_failed_continue_stays_paused_under_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        // The script runs dry on the continue: the child's run errors.
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_tool_call("c1", "read", serde_json::json!({}))
+                .then_text("Done: a. Left: b."),
+        );
+        let engine = engine(mock, 1);
+        let tool = DelegateTool::with_default_agent("partner", "m");
+        let ctx = ctx(&engine, dir.path());
+        let first = tool
+            .execute(serde_json::json!({"task": "a, b"}), &ctx)
+            .await
+            .unwrap();
+        let id = continue_id(&first.content);
+        for _ in 0..2 {
+            let failed = tool
+                .execute(serde_json::json!({"continue": id}), &ctx)
+                .await
+                .unwrap();
+            assert!(failed.is_error);
+            assert!(
+                failed.content.contains("It is still paused"),
+                "{}",
+                failed.content
+            );
+            assert_eq!(continue_id(&failed.content), id);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_hand_off_to_a_paused_persistent_partner_drops_its_check_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(
+            MockProvider::new()
+                .then_tool_call("c1", "read", serde_json::json!({}))
+                .then_text("Done: a. Left: b.")
+                .then_text("did the new thing"),
+        );
+        let engine = engine_with_partner(
+            mock,
+            teumi_core::PersonaSpec {
+                max_turns: Some(1),
+                persistent: Some(true),
+                ..Default::default()
+            },
+        );
+        let tool = DelegateTool::with_default_agent("partner", "m");
+        let lead = teumi_core::SessionId::new_v4();
+        let ctx = in_session(&engine, dir.path(), lead);
+        let first = tool
+            .execute(serde_json::json!({"task": "a, b"}), &ctx)
+            .await
+            .unwrap();
+        let id = continue_id(&first.content);
+        let next = tool
+            .execute(serde_json::json!({"task": "something else"}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            next.content.contains("did the new thing"),
+            "{}",
+            next.content
+        );
+        let stale = tool
+            .execute(serde_json::json!({"continue": id}), &ctx)
+            .await
+            .unwrap();
+        assert!(stale.is_error);
+        assert!(
+            stale.content.contains("no paused subagent"),
+            "{}",
+            stale.content
         );
     }
 }

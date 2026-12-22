@@ -608,6 +608,10 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
 
 ## Benchmarks
 
+**Results and methodology:** [evals/PERFORMANCE.md](evals/PERFORMANCE.md) covers the head-to-head eval against
+oh-my-pi (same model, 42 tasks across JS/TS/Rust/Go, hidden tests, ×3 repeats), the feature ablations, and per-tool
+harness overhead on a 50k-file repo. The runner and task generators are in `evals/cross-harness/`.
+
 `teumi bench` compares models on a fixed task suite. `--list` prints the curated free-tier
 model list. `teumi eval` scores verifier-checked mini-swe tasks (see `evals/mini_swe.toml`).
 `--suite long` runs many-file tasks (`evals/long_suite.toml`), and `--arms` compares the same
@@ -681,7 +685,7 @@ cloud/                    Cloudflare bridge (Worker and Durable Objects), and th
 e2e/                      local end-to-end chain: serve, bridge, web app
 spikes/                   measurements behind the client decisions (nsh-tui, nsh-web)
 docs/                     PROTOCOL_V2.md, PORTAL.md, CONFIG.md, SECURITY_PLAN.md, remote-control.md
-evals/                    mini-swe eval task suite
+evals/                    mini-swe eval suite; cross-harness/ runner; PERFORMANCE.md results
 scripts/                  Terminal-Bench adapter (tb), dev helpers
 packaging/                Homebrew formula
 ```

@@ -168,7 +168,7 @@ await scenario('S3', 'approve from the browser: "allow once" resolves the approv
   const l2 = track(locals, new Local(p2));
   await l2.connect(); // approvals are NOT auto-answered here
   const sid2 = await l2.run('e2e approve task');
-  const req = await l2.waitFor((f) => f.type === 'approval_requested' && f.session === sid2, 60000, 'approval_requested');
+  const req = await l2.waitApproval(sid2, 60000, 'approval_requested');
   const share2 = await l2.rc(sid2, legacy.ws);
   const v3 = track(viewers, await openViewer(browser, toHttp(share2), 'viewer3-approve'));
   await soft(s, waitBody(v3, (t) => t.includes('allow once'), 30000, 'allow once button'), 'approval strip not shown');
@@ -186,7 +186,7 @@ await scenario('S4', 'stop from the browser aborts the active run', async (s) =>
   const l3 = track(locals, new Local(p3));
   await l3.connect();
   const sid3 = await l3.run('e2e stop task');
-  await l3.waitFor((f) => f.type === 'approval_requested' && f.session === sid3, 60000, 'approval_requested (run is active)');
+  await l3.waitApproval(sid3, 60000, 'approval_requested (run is active)');
   const share3 = await l3.rc(sid3, legacy.ws);
   const v4 = track(viewers, await openViewer(browser, toHttp(share3), 'viewer4-stop'));
   await soft(s, waitBody(v4, (t) => t.includes('stop') && t.includes('allow once'), 30000, 'stop control while running'),
@@ -207,7 +207,7 @@ await scenario('S5', 'two viewers: one answers an approval, the other sees it re
   const l5 = track(locals, new Local(p5));
   await l5.connect();
   const sid5 = await l5.run('e2e two viewers task');
-  const req5 = await l5.waitFor((f) => f.type === 'approval_requested' && f.session === sid5, 60000, 'approval_requested');
+  const req5 = await l5.waitApproval(sid5, 60000, 'approval_requested');
   const share5 = toHttp(await l5.rc(sid5, legacy.ws));
   const va = track(viewers, await openViewer(browser, share5, 'viewerA'));
   const vb = track(viewers, await openViewer(browser, share5, 'viewerB'));
@@ -337,7 +337,7 @@ if (portal) {
     const l9 = track(locals, new Local(p9));
     await l9.connect(); // approvals are NOT auto-answered
     const sid9 = await l9.run('e2e approver task');
-    const req9 = await l9.waitFor((f) => f.type === 'approval_requested' && f.session === sid9, 60000, 'approval_requested');
+    const req9 = await l9.waitApproval(sid9, 60000, 'approval_requested');
     const share9 = await l9.rc(sid9, portal.ws);
     const vkey9 = share9.split('/s/')[1];
     await soft(s, waitUntil(async () => {
@@ -446,7 +446,7 @@ await scenario('P2', 'owner drives through the portal: typed task runs, approval
 
   const from = lB.frames.length;
   await typeAndSend(pOwner, 'e2e portal drive');
-  const req = await soft(s, lB.waitFor((f) => f.type === 'approval_requested' && f.session === sidB, 60000,
+  const req = await soft(s, lB.waitApproval(sidB, 60000,
     'approval_requested', from), 'the browser task never reached an approval');
   await soft(s, waitBody(pOwner, (t) => t.includes('allow once'), 30000, 'approval strip'), 'approval strip not shown in the browser');
   await clickText(pOwner, 'allow once');
@@ -724,7 +724,7 @@ await scenario('P5', 'web push: a serve approval request reaches the subscribed 
     await l5.rc(sid5, pushB.ws); // the tunnel carries the Notify frames to the bridge
     const from = l5.frames.length;
     await l5.run('e2e push task', sid5);
-    const req = await soft(s, l5.waitFor((f) => f.type === 'approval_requested' && f.session === sid5, 60000,
+    const req = await soft(s, l5.waitApproval(sid5, 60000,
       'approval_requested', from), 'the task never reached an approval');
     const pushed = await waitUntil(() => posts.length > 0, 30000, 'push POST').catch(() => false);
     s.check(Boolean(pushed), 'no push reached the subscribed endpoint through the bridge');
@@ -759,7 +759,7 @@ await scenario('W1', 'steer and queue from the browser while an approval waits',
   const { lx, sid, vw } = await sharedSession('w1', 'e2e w1');
   const from = lx.frames.length;
   await typeAndSend(vw, 'e2e steer task');
-  const req = await soft(s, lx.waitFor((f) => f.type === 'approval_requested' && f.session === sid, 60000,
+  const req = await soft(s, lx.waitApproval(sid, 60000,
     'approval_requested', from), 'no approval for the first run');
   if (!req) return;
   await soft(s, waitBody(vw, (t) => t.includes('allow once'), 20000, 'approval strip'), 'approval strip not shown');

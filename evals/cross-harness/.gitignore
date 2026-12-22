@@ -1,0 +1,7 @@
+tasks/
+refs/
+mutants/
+results/
+runs/
+bin/
+__pycache__/

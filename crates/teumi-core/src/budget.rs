@@ -18,6 +18,31 @@ use crate::{Error, Result, Usage};
 pub struct BudgetGovernor {
     max_total_tokens: u64,
     cumulative: u64,
+    /// Count usage by price weight ([`cost_weighted_tokens`]) instead of
+    /// [`Usage::total`]. Delegated children only; the lead counts raw tokens.
+    weighted: bool,
+}
+
+/// Weight of a cache-read input token against an uncached one (providers
+/// bill cache reads at about a tenth of the input price).
+pub const CACHE_READ_WEIGHT_TENTHS: u64 = 1;
+/// Weight of an output token against an uncached input token: the
+/// output/input list-price ratio of every current Anthropic model (OpenAI and
+/// Google models sit between 4 and 8).
+pub const OUTPUT_WEIGHT: u64 = 5;
+
+/// One turn's usage in uncached-input-token equivalents, the unit a
+/// delegated child's budget is counted in: uncached input x1 (cache writes
+/// are folded into `input_tokens` by the providers and count x1, a little
+/// under their 1.25x price), cache reads x0.1, output x[`OUTPUT_WEIGHT`].
+/// A turn that re-sends a large cached context therefore costs about a tenth
+/// of its raw size, which is what it costs in money.
+pub fn cost_weighted_tokens(usage: &Usage) -> u64 {
+    let cached = usage.cached_input_tokens.min(usage.input_tokens);
+    let uncached = usage.input_tokens - cached;
+    uncached
+        .saturating_add(cached.saturating_mul(CACHE_READ_WEIGHT_TENTHS) / 10)
+        .saturating_add(usage.output_tokens.saturating_mul(OUTPUT_WEIGHT))
 }
 
 impl BudgetGovernor {
@@ -28,13 +53,29 @@ impl BudgetGovernor {
         Self {
             max_total_tokens,
             cumulative: 0,
+            weighted: false,
+        }
+    }
+
+    /// A governor that counts usage by price weight
+    /// ([`cost_weighted_tokens`]): a delegated child's budget.
+    pub fn new_weighted(max_total_tokens: u64) -> Self {
+        Self {
+            weighted: true,
+            ..Self::new(max_total_tokens)
         }
     }
 
     /// Fold one provider-reported turn usage into the cumulative total.
-    /// Counts [`Usage::total`] (input + output as reported).
+    /// Counts [`Usage::total`] (input + output as reported), or the
+    /// price-weighted equivalent for a weighted governor.
     pub fn feed_turn(&mut self, usage: Usage) {
-        self.cumulative = self.cumulative.saturating_add(usage.total());
+        let counted = if self.weighted {
+            cost_weighted_tokens(&usage)
+        } else {
+            usage.total()
+        };
+        self.cumulative = self.cumulative.saturating_add(counted);
     }
 
     /// Pre-flight check: reject a turn whose assembled-context estimate
@@ -115,6 +156,31 @@ mod tests {
             }
             other => panic!("expected Error::Budget, got: {other}"),
         }
+    }
+
+    #[test]
+    fn weighted_governor_counts_cache_reads_at_a_tenth() {
+        // 100k prompt tokens of which 90k are cache reads, 1k output.
+        let usage = Usage {
+            input_tokens: 100_000,
+            output_tokens: 1_000,
+            cached_input_tokens: 90_000,
+        };
+        assert_eq!(cost_weighted_tokens(&usage), 10_000 + 9_000 + 5_000);
+        let mut weighted = BudgetGovernor::new_weighted(1_000_000);
+        weighted.feed_turn(usage);
+        assert_eq!(weighted.cumulative(), 24_000);
+        // The lead's governor still counts every raw token.
+        let mut raw = BudgetGovernor::new(1_000_000);
+        raw.feed_turn(usage);
+        assert_eq!(raw.cumulative(), 101_000);
+        // Corrupt data (cached > input) never underflows.
+        let odd = Usage {
+            input_tokens: 10,
+            output_tokens: 0,
+            cached_input_tokens: 50,
+        };
+        assert_eq!(cost_weighted_tokens(&odd), 1);
     }
 
     #[test]
