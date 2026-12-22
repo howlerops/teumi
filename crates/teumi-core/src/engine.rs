@@ -324,16 +324,20 @@ fn spec_check_message(dir: &std::path::Path, files: &[(String, String, bool)]) -
             })
             .collect();
         text.push_str(&format!(
-            " Cover at least one rule from each of these files, the partner's first (up to 8 \
-             rules more if needed): {}.",
+            " Spend those rules on these files, at least one each, the partner's first: {}.",
             list.join(", ")
         ));
     }
     text
 }
 
-/// Most files the spec check names in its checklist.
-const SPEC_CHECK_MAX_FILES: usize = 12;
+/// Most files the spec check names in its checklist (one rule each, within
+/// the 8 rules the instruction asks for).
+const SPEC_CHECK_MAX_FILES: usize = 8;
+
+/// Files of each side (delegated, the lead's own) the spec check scans
+/// before the other side's remainder.
+const SPEC_SHARE: usize = 8;
 
 /// Whether a reply to the finish gate's self-check is only an
 /// acknowledgement: empty, or one short line. Such a reply must not replace
@@ -666,6 +670,35 @@ fn read_untracked(dir: &std::path::Path, path: String) -> review::UntrackedFile 
 /// directory is not a repository, or when the 15 s budget runs out. The
 /// combined text is capped at [`REVIEW_DIFF_MAX_BYTES`]; tracked changes come
 /// first, so a cut always falls in the new-file section.
+/// `git rev-parse HEAD` in `dir`, or `None` outside git or before the
+/// first commit.
+async fn git_head(dir: &std::path::Path) -> Option<String> {
+    let out = git_stdout(dir, &["rev-parse", "--verify", "-q", "HEAD"], 256).await?;
+    let head = String::from_utf8_lossy(&out).trim().to_string();
+    (!head.is_empty()).then_some(head)
+}
+
+/// Files the commits since `head` changed (empty when HEAD has not moved):
+/// how a branches-mode partner's merged work is seen.
+async fn committed_paths_since(dir: &std::path::Path, head: &str) -> Vec<String> {
+    match git_head(dir).await {
+        Some(now) if now != head => {}
+        _ => return Vec::new(),
+    }
+    let range = format!("{head}..HEAD");
+    git_stdout(dir, &["diff", "--name-only", &range], REVIEW_LIST_MAX_BYTES)
+        .await
+        .map(|out| {
+            String::from_utf8_lossy(&out)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 async fn git_diff_text(dir: &std::path::Path) -> Option<String> {
     let read = async {
         let tracked =
@@ -2125,6 +2158,12 @@ impl Engine {
         } else {
             None
         };
+        // `[pair] intercom = "branches"` merges a partner's work as a commit,
+        // which leaves the working-tree diff: note HEAD to see it.
+        let head_before = match diff_before {
+            Some(_) => git_head(&self.config.working_dir).await,
+            None => None,
+        };
         // Waves (see `parallel`): neighbours that cannot affect each other
         // run concurrently, everything else runs in order. Results stay in
         // call order either way.
@@ -2206,7 +2245,11 @@ impl Engine {
         }
         if let (true, Some(before)) = (delegate_ran, diff_before.as_deref()) {
             let after = self.raw_review_diff().await;
-            for path in review::newly_changed_paths(before, &after) {
+            let mut changed = review::newly_changed_paths(before, &after);
+            if let Some(head) = head_before.as_deref() {
+                changed.extend(committed_paths_since(&self.config.working_dir, head).await);
+            }
+            for path in changed {
                 if !state.delegated_files.contains(&path) {
                     state.delegated_files.push(path);
                 }
@@ -3597,9 +3640,15 @@ impl Engine {
         state: &mut RunLoopState,
     ) -> Result<bool> {
         let mode = self.config.spec_checks;
+        // The run changed files: its own tools did, or a delegate call did
+        // (a partner's edits never set `ran_file_mutation`, and delegated
+        // work is where a cheaper model most often misses a spec edge).
+        // Uncommitted changes that predate the run never count. Checked
+        // first: a run that changed nothing pays no git call.
         if mode == crate::SpecChecks::Off
             || state.spec_check_sent
             || self.config.phase != Phase::Build
+            || (!state.ran_file_mutation && state.delegated_files.is_empty())
         {
             return Ok(false);
         }
@@ -3627,21 +3676,18 @@ impl Engine {
             }
         }
         let paths = review::changed_paths(&self.raw_review_diff().await);
-        // The run changed files: its own tools did, or a delegate call did
-        // (a partner's edits never set `ran_file_mutation`, and delegated
-        // work is where a cheaper model most often misses a spec edge).
-        // Uncommitted changes that predate the run never count.
-        if !state.ran_file_mutation && state.delegated_files.is_empty() {
-            return Ok(false);
-        }
-        // Delegated files first, so the checklist (and the scan's file cap)
-        // reaches the partner's work before the lead's own.
-        let mut ordered: Vec<String> = state.delegated_files.clone();
-        for path in &paths {
-            if !ordered.contains(path) {
-                ordered.push(path.clone());
-            }
-        }
+        // Delegated files first, so the checklist reaches the partner's work
+        // before the lead's own; each side keeps a share of the scan's cap.
+        let delegated: Vec<String> = state.delegated_files.clone();
+        let lead: Vec<String> = paths
+            .iter()
+            .filter(|p| !delegated.contains(p))
+            .cloned()
+            .collect();
+        let mut ordered: Vec<String> = delegated.iter().take(SPEC_SHARE).cloned().collect();
+        ordered.extend(lead.iter().take(SPEC_SHARE).cloned());
+        ordered.extend(delegated.iter().skip(SPEC_SHARE).cloned());
+        ordered.extend(lead.iter().skip(SPEC_SHARE).cloned());
         let flags = crate::delegation::scan_contract_files(&self.config.working_dir, &ordered);
         let spec_driven = review::task_cites_spec(task) || !flags.is_empty();
         if !spec_driven {
@@ -8778,6 +8824,57 @@ mod review_pass_tests {
     }
 
     #[test]
+    fn a_full_spec_checklist_stays_bounded() {
+        let files: Vec<(String, String, bool)> = (0..20)
+            .map(|i| {
+                (
+                    format!("src/some/deeply/nested/module_number_{i}.ts"),
+                    "rules: order, ties, must".to_string(),
+                    i % 2 == 0,
+                )
+            })
+            .collect();
+        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &files);
+        assert_eq!(text.matches("module_number_").count(), SPEC_CHECK_MAX_FILES);
+        assert!(text.split_whitespace().count() < 160, "{text}");
+    }
+
+    #[tokio::test]
+    async fn committed_paths_since_sees_a_merged_partner_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(p)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(p.join("a.ts"), "a\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "start"]);
+        let head = git_head(p).await.unwrap();
+        assert!(
+            committed_paths_since(p, &head).await.is_empty(),
+            "HEAD has not moved"
+        );
+        std::fs::write(p.join("pqueue.ts"), "// ties are FIFO\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "merge delegated work"]);
+        assert_eq!(
+            committed_paths_since(p, &head).await,
+            vec!["pqueue.ts".to_string()]
+        );
+        let none = tempfile::tempdir().unwrap();
+        assert_eq!(git_head(none.path()).await, None, "outside git");
+    }
+
+    #[test]
     fn the_spec_check_lists_rule_files_with_the_partners_first() {
         let files = vec![
             (
@@ -8879,6 +8976,32 @@ mod review_pass_tests {
                 .map(|m| m.content)
                 .unwrap();
         assert!(asked.contains("src/pqueue.ts (partner's edit;"), "{asked}");
+    }
+
+    #[tokio::test]
+    async fn a_delegate_that_changes_nothing_on_a_dirty_tree_gets_no_spec_check() {
+        // The tree already has an uncommitted contract-heavy file; the
+        // delegate call leaves the diff as it was.
+        let dirty: &'static str = Box::leak(file_diff("src/pqueue.ts", 5).into_boxed_str());
+        let i = independent(
+            vec![delegate_call(), reply("done")],
+            |c| {
+                c.review_independent = false;
+                c.self_check_on_finish = false;
+                c.spec_checks = crate::SpecChecks::Auto;
+                c.review_diff_source =
+                    Some(Arc::new(move || Some(dirty.to_string())) as Arc<ReviewDiffSource>);
+            },
+            None,
+        );
+        std::fs::create_dir_all(i.dir.path().join("src")).unwrap();
+        std::fs::write(
+            i.dir.path().join("src/pqueue.ts"),
+            "// Values with equal priority must come out in push order (FIFO).\n",
+        )
+        .unwrap();
+        i.h.engine.run_task("look at the queue").await.unwrap();
+        assert_eq!(spec_check_requests(&i), 0);
     }
 
     #[tokio::test]
