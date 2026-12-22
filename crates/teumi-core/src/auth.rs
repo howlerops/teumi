@@ -1656,58 +1656,66 @@ pub mod oauth {
         }
     }
 
-    /// Branded HTML success page (omp/OpenCode loopback pattern): short
-    /// confirmation, Close button, auto-close after a few seconds.
-    const SUCCESS_PAGE: &str = r#"<!DOCTYPE html>
-<html lang="en"><head>
-<meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Teumi · signed in</title>
-<style>
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
-font-family:ui-sans-serif,system-ui,sans-serif;background:#0c0c0e;color:#f2f2f3}
-.card{text-align:center;padding:2rem 1.5rem;max-width:22rem}
-.mark{font-size:.75rem;letter-spacing:.12em;text-transform:uppercase;color:#8b8b93;margin:0 0 .75rem}
-h1{font-size:1.35rem;font-weight:600;margin:0 0 .5rem}
-p{margin:0 0 1.25rem;color:#a8a8b0;line-height:1.45}
-button{appearance:none;border:0;border-radius:8px;padding:.65rem 1.1rem;font:inherit;
-background:#f2f2f3;color:#0c0c0e;cursor:pointer}
-@media (prefers-color-scheme:light){
-body{background:#f7f7f8;color:#121214}
-.mark,.card p{color:#5c5c66}
-button{background:#121214;color:#f7f7f8}
-}
-</style></head><body><div class="card">
-<p class="mark">Teumi</p>
-<h1>Signed in</h1>
-<p>You can close this window and return to the terminal.</p>
-<button type="button" onclick="window.close()">Close</button>
-</div><script>setTimeout(function(){window.close()},2500)</script>
-</body></html>"#;
+    /// The Teumi fox, drawn inline: the callback listener is one-shot, so a
+    /// page it serves cannot load a second file. The 32 x 32 sprite of the
+    /// mascot canvas as one path per colour (the terminal's own sprites are
+    /// in app/src/mascot.rs).
+    const FOX_SVG: &str = include_str!("../assets/teumi-fox.svg");
 
-    const FAILURE_PAGE: &str = r#"<!DOCTYPE html>
+    /// The page the browser lands on after sign-in. It has no close button:
+    /// a browser lets a script close only a tab a script opened (or one with
+    /// no history behind it), and this tab came from the terminal and went
+    /// through the provider's pages, so `window.close()` is ignored. `script`
+    /// is the page's trailing script, if any.
+    fn callback_page(title: &str, heading: &str, message: &str, script: &str) -> String {
+        format!(
+            r#"<!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Teumi · sign-in not completed</title>
-<style>
+<meta name="color-scheme" content="dark light"/>
+<title>Teumi · {title}</title>
+<style>{PAGE_STYLE}</style></head><body><div class="card">
+{FOX_SVG}<p class="mark">Teumi</p>
+<h1>{heading}</h1>
+<p>{message}</p>
+</div>{script}</body></html>"#
+        )
+    }
+
+    const PAGE_STYLE: &str = r#"
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
 font-family:ui-sans-serif,system-ui,sans-serif;background:#0c0c0e;color:#f2f2f3}
 .card{text-align:center;padding:2rem 1.5rem;max-width:22rem}
+.fox{display:block;margin:0 auto 1.25rem}
 .mark{font-size:.75rem;letter-spacing:.12em;text-transform:uppercase;color:#8b8b93;margin:0 0 .75rem}
 h1{font-size:1.35rem;font-weight:600;margin:0 0 .5rem}
-p{margin:0 0 1.25rem;color:#a8a8b0;line-height:1.45}
-button{appearance:none;border:0;border-radius:8px;padding:.65rem 1.1rem;font:inherit;
-background:#f2f2f3;color:#0c0c0e;cursor:pointer}
+p{margin:0;color:#a8a8b0;line-height:1.45;text-wrap:balance}
 @media (prefers-color-scheme:light){
 body{background:#f7f7f8;color:#121214}
 .mark,.card p{color:#5c5c66}
-button{background:#121214;color:#f7f7f8}
 }
-</style></head><body><div class="card">
-<p class="mark">Teumi</p>
-<h1>Sign-in not completed</h1>
-<p>Return to the terminal and try again.</p>
-<button type="button" onclick="window.close()">Close</button>
-</div></body></html>"#;
+"#;
+
+    /// Signed in. The timer closes the tab in the case where the browser
+    /// allows it (nothing in its history); otherwise it has no effect, and
+    /// the words already say what to do.
+    fn success_page() -> String {
+        callback_page(
+            "signed in",
+            "Signed in",
+            "You can close this tab and return to the terminal.",
+            "<script>setTimeout(function(){window.close()},2500)</script>",
+        )
+    }
+
+    fn failure_page() -> String {
+        callback_page(
+            "sign-in not completed",
+            "Sign-in not completed",
+            "Close this tab, return to the terminal and try again.",
+            "",
+        )
+    }
 
     /// Answer one callback connection. Only a request that validates
     /// (right path, matching state, a code or an authorization error) gets
@@ -1739,9 +1747,9 @@ button{background:#121214;color:#f7f7f8}
         };
         let verdict = classify_request_head(&head, &expected_state);
         let (status, page) = match &verdict {
-            CallbackVerdict::Code(_) => ("200 OK", SUCCESS_PAGE),
+            CallbackVerdict::Code(_) => ("200 OK", success_page()),
             CallbackVerdict::Failed(_) | CallbackVerdict::Stray => {
-                ("400 Bad Request", FAILURE_PAGE)
+                ("400 Bad Request", failure_page())
             }
         };
         let response = format!(
@@ -3773,6 +3781,23 @@ button{background:#121214;color:#f7f7f8}
                 .unwrap();
             assert_eq!(code, "the+code=");
             client.join().unwrap();
+        }
+
+        #[test]
+        fn callback_pages_carry_the_fox_and_no_dead_control() {
+            assert!(FOX_SVG.starts_with("<svg") && FOX_SVG.trim_end().ends_with("</svg>"));
+            for page in [success_page(), failure_page()] {
+                assert!(page.contains(FOX_SVG), "{page}");
+                // The listener serves one page: nothing may load from it.
+                assert!(!page.contains("src=") && !page.contains("href="), "{page}");
+                // A browser ignores window.close() on this tab, so nothing
+                // to press may promise it.
+                assert!(
+                    !page.contains("<button") && !page.contains("onclick"),
+                    "{page}"
+                );
+                assert!(page.contains("lose this tab"), "{page}");
+            }
         }
 
         #[tokio::test]
