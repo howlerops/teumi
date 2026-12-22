@@ -1022,10 +1022,10 @@ function ptyChecks(s, r) {
   s.check(r.mouse_left_on.length === 0, `the mouse was left on: ${r.mouse_left_on.join(' ')}`);
 }
 
-if (!want('T2') && !want('T3') && !want('T4') && !want('T5')) {
+if (!want('T2') && !want('T3') && !want('T4') && !want('T5') && !want('T6') && !want('T7')) {
   // not selected
 } else if (!tuiFresh) {
-  for (const id of ['T2', 'T3', 'T4', 'T5']) {
+  for (const id of ['T2', 'T3', 'T4', 'T5', 'T6', 'T7']) {
     skipScenario(id, 'terminal app under a pty', existsSync(TUI_BIN) ? 'teumi-app-tui is older than app/src' : 'teumi-app-tui not built');
   }
 } else {
@@ -1072,8 +1072,29 @@ if (!want('T2') && !want('T3') && !want('T4') && !want('T5')) {
     ptyChecks(s, r);
   });
 
-  await scenario('T5', 'terminal app: the wheel never recalls a message, the Up key does, and a drag copies', async (s) => {
-    const r = await ptyResult(startPty('t5', await freePort()));
+  await scenario('T5', 'terminal app: text another process writes to the terminal, and tabs, do not stay on the screen', async (s) => {
+    const port = await freePort();
+    const r = await ptyResult(startPty('t5', port));
+    s.check(r.serve_sessions?.length === 1 && r.serve_sessions[0][0] === r.serve_sessions[0][1], `the app's server shares its terminal session (${JSON.stringify(r.serve_sessions)})`);
+    s.check(r.outside_idle && r.outside_running, 'the outside text never showed (the check would prove nothing)');
+    s.check(r.idle_clean, 'idle: the outside text stayed after a key');
+    s.check(r.approval, 'the pasted task never reached an approval prompt');
+    s.check(r.tab_row?.length > 0 && r.tab_row.every((row) => /e2e\s+tab\s+crates\/k\/src\/lib\.rs task$/.test(row)), `the pasted task's row is not whole (${JSON.stringify(r.tab_row)})`);
+    s.check(r.running_clean, `running: the outside text stayed (${JSON.stringify(r.composer)})`);
+    ptyChecks(s, r);
+  });
+
+  await scenario('T6', 'terminal app: closing the terminal ends the app and the server it started', async (s) => {
+    const port = await freePort();
+    const r = await ptyResult(startPty('t6', port));
+    s.check(r.connected, 'the app never showed "connected"');
+    s.check(r.serve_before === 1, `expected one server while the app ran, saw ${r.serve_before}`);
+    s.check(r.app_gone, 'the app still ran 10 s after its terminal closed');
+    s.check(r.serve_left.length === 0, `server process left behind: ${r.serve_left.join(' | ')}`);
+  });
+
+  await scenario('T7', 'terminal app: the wheel never recalls a message, the Up key does, and a drag copies', async (s) => {
+    const r = await ptyResult(startPty('t7', await freePort()));
     s.check(r.mouse_on, 'the app did not ask the terminal for the mouse');
     s.check(r.approval, 'the typed task never reached an approval prompt');
     s.check(r.after_wheel === 'Message', `the wheel changed the message box to: ${r.after_wheel}`);
@@ -1084,13 +1105,13 @@ if (!want('T2') && !want('T3') && !want('T4') && !want('T5')) {
     ptyChecks(s, r);
   });
 
-  await scenario('T5b', 'terminal app: a suspend and a SIGTERM give the mouse back to the shell', async (s) => {
-    const r = await ptyResult(startPty('t5b', await freePort()));
+  await scenario('T7b', 'terminal app: a suspend and a SIGTERM give the mouse back to the shell', async (s) => {
+    const r = await ptyResult(startPty('t7b', await freePort()));
     s.check(r.stopped, 'SIGTSTP did not stop the app');
     s.check(r.off_on_stop, 'the mouse stayed on while the app was suspended');
     s.check(r.redrawn && r.on_again, 'the app did not take the screen and the mouse again on SIGCONT');
     s.check(r.off_on_term, 'the mouse stayed on after SIGTERM');
-    s.check(r.exit_code === 0 && r.serve_left.length === 0 && !r.still_running,
+    s.check(r.exit_code === 143 && r.serve_left.length === 0 && !r.still_running,
       `SIGTERM did not end the app and its server (exit ${r.exit_code}, left: ${r.serve_left.join(' | ')})`);
     s.check(r.mouse_left_on.length === 0, `the mouse was left on: ${r.mouse_left_on.join(' ')}`);
   });

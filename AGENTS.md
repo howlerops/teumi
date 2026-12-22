@@ -73,7 +73,7 @@ rule, not by memory.
 
 | Concern | Terminal target (`teumi-app-tui`) | Web target (`app/src/web.rs`) |
 |---|---|---|
-| Input | Terminal keys (Esc, Ctrl+T, Shift+Tab, Ctrl+J newline, Ctrl+V image paste, `!` and `!!` shell passthrough) | Mouse and native shortcuts; a stop control instead of Esc; an attach control for images |
+| Input | Terminal keys (Esc, Ctrl+T, Shift+Tab, Ctrl+J newline, Ctrl+V image paste, Ctrl+L full redraw, `!` and `!!` shell passthrough) | Mouse and native shortcuts; a stop control instead of Esc; an attach control for images |
 | Scrollback and selection | Alt screen; the wheel and PgUp/PgDn/Home/End scroll; the app takes the mouse, so a drag or a double-click selects and copies in the app (`app/src/mouse.rs`; `mouse = false` in `app.toml` gives it back to the terminal); wraps at terminal width | Wheel and native scrolling; reflows with the window (content model stays width-independent) |
 | Approval surface | Inline status strip, y / a / s / n keys; typing text and Enter denies and steers | Strip with buttons; the composer steers the same way |
 | Live todo list | The newest plan sits over the composer as "Plan n/m" and its items with coloured marks; past six items it folds finished ones into one row and the tail into "N more" (`teumi_mobile_core::view::todo_rows`, `app/src/chat.rs` `todo_token`); hidden once every item is done and the run has ended | Not shown; the plan stays in the transcript |

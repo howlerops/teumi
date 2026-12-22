@@ -48,6 +48,7 @@ mod terminal {
         clipboard,
         demo::Player,
         mouse::{self, Capture, Select, Selected},
+        painter::{rewrite, CellBackend, Repair, Rows},
         session::{self, Live, LiveOptions, Status},
         startup::{self, Args, Plan, ServerChild, ServerSpec},
         App,
@@ -227,59 +228,29 @@ mod terminal {
         let _ = run_steps(&restore_steps(keyboard, capture));
     }
 
-    /// The signals that end or stop the app from outside. Without a handler
-    /// they would leave the shell with the mouse still reporting, which types
-    /// junk into it at every move.
-    #[cfg(unix)]
-    struct Signals {
-        end: Arc<std::sync::atomic::AtomicBool>,
-        stop: Arc<std::sync::atomic::AtomicBool>,
-    }
+    /// A suspend from outside (SIGTSTP). Without a handler it would leave the
+    /// shell with the mouse still reporting, which types junk into it at
+    /// every press. SIGTERM and SIGHUP are `startup::stop_on_signal`'s.
+    #[derive(Default)]
+    struct Suspend(Arc<std::sync::atomic::AtomicBool>);
 
-    #[cfg(unix)]
-    impl Signals {
+    impl Suspend {
         fn install() -> io::Result<Self> {
-            use signal_hook::{consts, flag};
-            let this = Self { end: Arc::default(), stop: Arc::default() };
-            for signal in [consts::SIGTERM, consts::SIGHUP, consts::SIGINT] {
-                // A second one ends the app at once, should the loop hang.
-                flag::register_conditional_shutdown(signal, 1, Arc::clone(&this.end))?;
-                flag::register(signal, Arc::clone(&this.end))?;
-            }
-            flag::register(consts::SIGTSTP, Arc::clone(&this.stop))?;
+            let this = Self::default();
+            signal_hook::flag::register(signal_hook::consts::SIGTSTP, Arc::clone(&this.0))?;
             Ok(this)
-        }
-
-        fn end(&self) -> bool {
-            self.end.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         /// Stops when asked to, with the shell's terminal back, and takes the
         /// terminal again on the way back. True when it did.
         fn stopped(&self, capture: Capture) -> io::Result<bool> {
-            if !self.stop.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            if !self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 return Ok(false);
             }
             restore_terminal();
             signal_hook::low_level::emulate_default_handler(signal_hook::consts::SIGTSTP)?;
             enter_terminal(capture)?;
             Ok(true)
-        }
-    }
-
-    #[cfg(not(unix))]
-    struct Signals;
-
-    #[cfg(not(unix))]
-    impl Signals {
-        fn install() -> io::Result<Self> {
-            Ok(Self)
-        }
-        fn end(&self) -> bool {
-            false
-        }
-        fn stopped(&self, _: Capture) -> io::Result<bool> {
-            Ok(false)
         }
     }
 
@@ -393,9 +364,11 @@ mod terminal {
             device.as_deref(),
         );
         install_panic_hook();
+        // With a server of its own or not: the shell gets its terminal back.
+        startup::stop_on_signal(restore_terminal);
         let log = log_path();
         session::trace(format!("plan {plan:?}"));
-        let (live, mut server) = match plan {
+        let (live, server) = match plan {
             Plan::Demo => (None, None),
             Plan::Connect { url, .. } => (Some(connect(&args, url, token)), None),
             Plan::Spawn { url, listen, bin } => {
@@ -411,7 +384,13 @@ mod terminal {
                     sessions_dir: args.sessions_dir.clone(),
                 };
                 match ServerChild::start(&spec, startup::START_TIMEOUT) {
-                    Ok(child) => (Some(connect(&args, url, token)), Some(child)),
+                    Ok(mut child) => {
+                        // Before anything can end the app: it stays up then too.
+                        if args.keep_server {
+                            child.detach();
+                        }
+                        (Some(connect(&args, url, token)), Some(child))
+                    }
                     Err(reason) => return fatal(&reason, &log),
                 }
             }
@@ -421,11 +400,6 @@ mod terminal {
             live.status.set_note(teumi_mobile_core::view::OWN_SERVER_NOTE);
         }
         let outcome = run(live);
-        if args.keep_server {
-            if let Some(child) = server.as_mut() {
-                child.detach();
-            }
-        }
         // The app's own server stops here (unless --keep-server).
         drop(server);
         let (outcome, session) = match outcome {
@@ -502,7 +476,7 @@ mod terminal {
         let mut live = live;
         let settings = mouse::Settings::load();
         let capture = settings.capture();
-        let signals = Signals::install()?;
+        let suspend = Suspend::install()?;
         enter_terminal(capture)?;
         if let Ok((cols, _)) = crossterm::terminal::size() {
             teumi_app::chat::set_term_cols(usize::from(cols));
@@ -513,18 +487,19 @@ mod terminal {
         // Shared by the draw (the highlight) and the events (the drag).
         let select = std::cell::RefCell::new(Select::default());
         let mut copying: Option<(mpsc::Receiver<bool>, String)> = None;
+        let mut repair = Repair::default();
         let result = (|| -> io::Result<()> {
-            let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+            let mut term = Terminal::new(CellBackend(CrosstermBackend::new(io::stdout())))?;
             let paint = |frame: &mut ratatui::buffer::Buffer| select.borrow_mut().paint(frame);
             teumi_app::plain::run_app(&mut term, &mut view, paint, |wait| {
-                if status.fatal().is_some() || teumi_app::chat::quit_requested() || signals.end() {
+                if status.fatal().is_some() || teumi_app::chat::quit_requested() {
                     return Ok(RunEvent::Exit);
                 }
-                if signals.stopped(capture)? {
-                    // A focus report repaints every cell: the shell drew over them.
+                if suspend.stopped(capture)? {
+                    // The screen is a new one, and empty.
                     select.borrow_mut().cancel();
-                    kept = Some(Event::FocusGained);
-                    return Ok(RunEvent::Input(Input::Focus(false)));
+                    rewrite(Rows::All);
+                    return Ok(RunEvent::Redraw);
                 }
                 let mut redraw = wake_rx.try_iter().count() > 0;
                 redraw |= host.tick_now();
@@ -543,6 +518,9 @@ mod terminal {
                     None => {
                         redraw |= demo.pump(&mut host, start.elapsed().as_millis() as u64);
                     }
+                }
+                if let Some(rows) = repair.tick(host.running(), Instant::now()) {
+                    rewrite(rows);
                 }
                 // A running turn wakes at the animation period, so the spinner moves
                 // during silent waits; an idle app waits for input (no deadline).
@@ -582,7 +560,6 @@ mod terminal {
                                 }
                             }
                         }
-                        Event::FocusGained => RunEvent::Input(Input::Focus(true)),
                         Event::Key(k)
                             if k.kind == KeyEventKind::Press
                                 && k.code == K::Char('c')
@@ -608,7 +585,19 @@ mod terminal {
                         {
                             RunEvent::Exit
                         }
+                        // Ctrl+L: the shell's "clean up the screen" key.
+                        Event::Key(k)
+                            if k.kind == KeyEventKind::Press
+                                && k.code == K::Char('l')
+                                && k.modifiers == M::CONTROL =>
+                        {
+                            rewrite(Rows::All);
+                            RunEvent::Redraw
+                        }
                         Event::Key(k) if k.kind == KeyEventKind::Press => {
+                            if let Some(rows) = repair.key(Instant::now()) {
+                                rewrite(rows);
+                            }
                             host.filter(key_input(k)).map_or(RunEvent::Redraw, RunEvent::Input)
                         }
                         Event::Paste(text) => RunEvent::Input(Input::Paste(text)),

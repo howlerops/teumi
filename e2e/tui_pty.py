@@ -2,7 +2,7 @@
 """Drive the terminal app under a pty for e2e T1 (run by run.mjs, python3 -I).
 
 Config (JSON file path in argv[1]): bin, serve_bin, url, home, cwd, out,
-mode (t1 default, t2, t3, t4, t5, t5b) and marks (a directory for progress markers the
+mode (t1 default, t2, t3, t4, t4b, t5, t6, t7, t7b) and marks (a directory for progress markers the
 Node side waits on in t4).
 Starts `teumi-app-tui --provider mock` with TEUMI_BIN and TEUMI_URL set and
 HOME private, then: waits for "connected", types a task, waits for the
@@ -101,6 +101,23 @@ def wait_approval(timeout):
 def mark(name):
     if cfg.get("marks"):
         open(os.path.join(cfg["marks"], name), "w").close()
+
+
+def serve_left():
+    """The app's server processes that still run."""
+    ps = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
+    return [line.strip() for line in ps.splitlines() if "serve" in line and f"127.0.0.1:{port}" in line]
+
+
+def finish():
+    """Stops what is left of the server, so the run leaves nothing behind, and writes the result."""
+    for line in res["serve_left"]:
+        try:
+            os.kill(int(line.split()[0]), signal.SIGKILL)
+        except (ValueError, OSError):
+            pass
+    with open(cfg["out"], "w") as f:
+        json.dump(res, f, indent=2)
 
 
 def denied_text():
@@ -225,6 +242,63 @@ if mode == "t4b" and res["connected"]:
     if res["approval"]:
         mark("m1")
 
+if mode == "t5" and res["connected"]:
+    # Text the app did not draw must not stay on its screen. Another process
+    # writes to the app's terminal, as the macOS kernel does for a process
+    # that waits on a stalled mount: the row the cursor is in shows it.
+    def composer_row():
+        rows = [r.rstrip() for r in screen.display]
+        at = [i for i, r in enumerate(rows) if r.startswith("\u276f") and rows[i - 1].startswith("\u2500" * 20)]
+        return rows[at[-1]] if at else ""
+
+    def outside():
+        # Seen at once or not at all: the app may clean it up right after.
+        for _ in range(5):
+            tty = os.open(os.ptsname(fd), os.O_WRONLY | os.O_NOCTTY)
+            os.write(tty, b"nfs server </Users/me/files/nfs.sock>:/: is alive again\n")
+            os.close(tty)
+            pump(0.05)
+            if "is alive again" in text():
+                return True
+        return False
+
+    # The app's server has no terminal, so nothing is written for its sake.
+    ps = subprocess.run(["ps", "-eo", "pid,sid,args"], capture_output=True, text=True).stdout
+    res["serve_sessions"] = [line.split()[:2] for line in ps.splitlines() if "serve" in line and f"127.0.0.1:{port}" in line]
+    empty = composer_row()
+    # Idle: the next key draws the screen again (the key goes away after).
+    res["outside_idle"] = outside()
+    pump(1.2)
+    os.write(fd, b"x\x7f")
+    res["idle_clean"] = wait_for(lambda: composer_row() == empty and "alive" not in text(), 5)
+    # A pasted tab: the task's row is drawn without it (tabs move the cursor).
+    os.write(fd, b"\x1b[200~e2e\ttab\tcrates/k/src/lib.rs task\x1b[201~")
+    pump(0.5)
+    os.write(fd, b"\r")
+    res["sent"].append("task")
+    res["approval"] = wait_approval(60)
+    res["tab_row"] = [r.rstrip() for r in screen.display if "crates/k" in r]
+    # A turn that waits (the prompt is up): clean again with no key at all.
+    running = composer_row()
+    res["outside_running"] = outside()
+    res["running_clean"] = wait_for(lambda: composer_row() == running and "alive" not in text(), 5)
+    res["composer"] = [empty, running, composer_row()]
+
+if mode == "t6" and res["connected"]:
+    # The terminal closes: the app and the server it started must both go.
+    res["serve_before"] = len(serve_left())
+    os.close(fd)
+    end = time.time() + 10
+    while time.time() < end and not res.get("app_gone"):
+        time.sleep(0.2)
+        res["app_gone"] = os.waitpid(pid, os.WNOHANG)[0] == pid
+    if not res["app_gone"]:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+    res["serve_left"] = serve_left()
+    finish()
+    sys.exit(0)
+
 MOUSE_ON = (b"\x1b[?1000h", b"\x1b[?1002h", b"\x1b[?1006h")
 MOUSE_OFF = (b"\x1b[?1000l", b"\x1b[?1002l", b"\x1b[?1006l")
 
@@ -243,7 +317,7 @@ def stopped():
         return False
 
 
-if mode == "t5" and res["connected"]:
+if mode == "t7" and res["connected"]:
     # The wheel scrolls and never recalls a message; the Up key recalls it.
     # A terminal that has mouse reporting on sends the wheel as SGR 64 and 65.
     res["mouse_on"] = all(m in buf for m in MOUSE_ON)
@@ -267,7 +341,7 @@ if mode == "t5" and res["connected"]:
     os.write(fd, b"\x1b[<0;3;%dM\x1b[<32;9;%dM\x1b[<0;9;%dm" % (row, row, row))
     res["copied"] = wait_for(lambda: b"\x1b]52;c;TWVzc2FnZQ==\x07" in buf, 5)
 
-if mode == "t5b" and res["connected"]:
+if mode == "t7b" and res["connected"]:
     # Suspended and ended from outside: each gives the mouse back.
     at = len(buf)
     os.kill(pid, signal.SIGTSTP)
@@ -320,14 +394,5 @@ res["resume_line"] = "--session" in text()
 res["tail"] = text()[-2500:]
 
 time.sleep(2.5)  # the app stops its own server child on exit (SIGTERM, then SIGKILL after 2 s)
-ps = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
-left = [line.strip() for line in ps.splitlines() if "serve" in line and f"127.0.0.1:{port}" in line]
-res["serve_left"] = left
-for line in left:  # clean up so the run leaves nothing behind
-    try:
-        os.kill(int(line.split()[0]), signal.SIGKILL)
-    except (ValueError, OSError):
-        pass
-
-with open(cfg["out"], "w") as f:
-    json.dump(res, f, indent=2)
+res["serve_left"] = serve_left()
+finish()

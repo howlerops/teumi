@@ -19,6 +19,8 @@ pub mod md;
 pub mod mouse;
 pub mod nav;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod painter;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod plain;
 pub mod portal;
 pub mod push;

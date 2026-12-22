@@ -561,6 +561,7 @@ pub fn bindings() -> Vec<Binding> {
 /// the routing test does not (it cannot name a key event the router sees).
 pub const HOST_BINDINGS: &[(&str, &str)] = &[
     ("ctrl+c", "interrupt the running turn; a second press within 2 s, or when idle, quits"),
+    ("ctrl+l", "draw the whole screen again"),
     ("wheel", "scrolls the chat, the tool panel or the help; it never recalls a message"),
     ("drag", "selects text and copies it; a double-click copies the word"),
     (

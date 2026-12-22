@@ -4288,6 +4288,7 @@ dependencies = [
  "futures-util",
  "ignore",
  "js-sys",
+ "libc",
  "nsh-base",
  "nsh-core",
  "nsh-platform-tui",
