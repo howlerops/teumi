@@ -173,7 +173,7 @@ optional for the rest of the portal; without them the run routes answer 503
 `VAULT_KEY`.
 
 - `CONTAINER_URL`: the container worker's public https URL (for example
-  `https://teumi-container-preview.<you>.workers.dev`). Plain http is accepted
+  `https://modron-container.<you>.workers.dev`). Plain http is accepted
   only for a loopback address under `MODRON_TEST_HOOKS`.
 - `WAKE_TOKEN`: bearer the bridge sends to the container worker's `/wake` and
   `/stop`. Set the same value on the container worker (the deploy workflow

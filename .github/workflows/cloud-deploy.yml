@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       environment:
-        description: "Deployment name. Deploys the Worker teumi-container-<name> (a-z, 0-9, dashes; max 32)."
+        description: "Deployment name. production deploys the existing Worker modron-container; any other name deploys modron-container-<name> (a-z, 0-9, dashes; max 32)."
         required: true
-        default: preview
+        default: production
         type: string
       confirm:
         description: "Type the word deploy to confirm."
@@ -61,7 +61,9 @@ jobs:
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      WORKER_NAME: teumi-container-${{ inputs.environment }}
+      # production is the existing Worker (named before the rename; renaming
+      # would create a second, empty one). Other names get their own Worker.
+      WORKER_NAME: ${{ inputs.environment == 'production' && 'modron-container' || format('modron-container-{0}', inputs.environment) }}
       # The one runtime secret, read by the step below. An unset repository
       # secret is skipped with a notice (wake then answers 503).
       SECRET_WAKE_TOKEN: ${{ secrets.WAKE_TOKEN }}
