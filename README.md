@@ -78,8 +78,10 @@ One line per feature. The detail is in the linked document.
 curl -fsSL https://raw.githubusercontent.com/howlerops/teumi/main/install.sh | bash
 # or from source:
 cargo install --locked --git https://github.com/howlerops/teumi teumi-cli
-# Homebrew (a local tap for now, see packaging/teumi.rb):
-brew install jbeck018/local/teumi
+# Homebrew (Apple silicon macOS, x86_64 Linux):
+brew tap howlerops/tap
+brew trust --formula howlerops/tap/teumi   # Homebrew 7+ asks once before loading a third-party tap's formula
+brew install howlerops/tap/teumi
 ```
 
 The installer puts `teumi` and `teumi-app-tui` in `~/.local/bin` (or
