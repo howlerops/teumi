@@ -186,6 +186,21 @@ async fn wait_for_app_exit() {
     wait_for_stop().await;
 }
 
+/// How long a window's own server may take to end after its cleanup: as long
+/// as the app gives it before a kill.
+const APP_EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// End the process after `grace` if it has not ended by itself: a tool stuck
+/// in a system call (a dead network mount) would keep a server alive that no
+/// window belongs to.
+fn exit_after(grace: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(grace);
+        teumi_core::jobs::stop_all_now();
+        std::process::exit(0);
+    });
+}
+
 /// The addresses a server actually bound (returned by [`bind_server`]).
 pub struct BoundServer {
     /// The session remote control was started for (`--remote-control`).
@@ -435,6 +450,7 @@ pub async fn run_serve(engine: Engine, options: &ServeOptions) -> anyhow::Result
     // Give in-flight frames a beat, then clean up.
     tokio::time::sleep(Duration::from_millis(50)).await;
     server.shutdown();
+    server.state.hub.interrupt_all();
     server.state.hub.release_sessions();
     if let Some(path) = &server.unix_path {
         let _ = std::fs::remove_file(path);
@@ -444,6 +460,9 @@ pub async fn run_serve(engine: Engine, options: &ServeOptions) -> anyhow::Result
         let _ = std::fs::remove_file(path);
     }
     println!("teumi serve stopped");
+    if options.for_app {
+        exit_after(APP_EXIT_GRACE);
+    }
     Ok(())
 }
 

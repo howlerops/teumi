@@ -699,7 +699,7 @@ impl ActivityTracker {
                 }
             }
             // Background settlement is a push (AgentFinished), not a row change.
-            ToolActivity::BackgroundFinished { .. } => {}
+            ToolActivity::BackgroundFinished { .. } | ToolActivity::Job { .. } => {}
         }
     }
 
@@ -1050,8 +1050,14 @@ impl ReplayFolder {
             SessionEvent::Task { text } => {
                 self.flush_tools();
                 self.flush_turn();
+                // A background command woke the session: the harness speaks,
+                // not the user.
                 self.entries
-                    .push(TranscriptEntry::Task { text: text.clone() });
+                    .push(if text.starts_with(teumi_types::JOB_NOTICE_PREFIX) {
+                        TranscriptEntry::User { text: text.clone() }
+                    } else {
+                        TranscriptEntry::Task { text: text.clone() }
+                    });
             }
             SessionEvent::UserShell {
                 command,
@@ -2317,6 +2323,13 @@ mod shell_tests {
         let text = "Shell command run by the user with `!` (not a model tool call):\n$ ls\nx";
         let entries = replay(&[SessionEvent::Task { text: text.into() }]);
         assert!(matches!(&entries[..], [TranscriptEntry::Task { .. }]));
+    }
+
+    #[test]
+    fn a_background_command_that_wakes_the_session_is_not_the_users_words() {
+        let text = format!("{} finished] Go on.", teumi_types::JOB_NOTICE_PREFIX);
+        let entries = replay(&[SessionEvent::Task { text: text.clone() }]);
+        assert!(matches!(&entries[..], [TranscriptEntry::User { text: t }] if *t == text));
     }
 }
 

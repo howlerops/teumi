@@ -7,7 +7,8 @@ Config (JSON file path in argv[1]): teumi (the CLI), app (teumi-app-tui), home
 `teumi` with no server named, as a user types it, all started together. Each
 gets a task; all must reach their approval prompt while the others wait on
 theirs. The first window is then closed, and the others must go on: they deny
-their call and still answer. Writes a JSON result to cfg["out"].
+their call and still answer. The last one's terminal is then closed under it.
+No server may be left. Writes a JSON result to cfg["out"].
 """
 import fcntl
 import json
@@ -56,6 +57,10 @@ class Window:
 
     def send(self, data):
         os.write(self.fd, data)
+
+    def hang_up(self):
+        os.close(self.fd)
+        self.exit = "hung up"
 
 
 windows = [Window(cwd) for cwd in cfg["cwds"]]
@@ -126,14 +131,18 @@ for w in rest:
 # The next prompt (the mock's write) shows that the run went on.
 res["others_went_on"] = wait_all(rest, lambda w: "demooutput" in w.flat(), 30)
 res["others_connected"] = ["reconnecting" not in w.flat() for w in rest]
+# The last window's terminal goes away while its prompt waits (a closed pane):
+# nobody quits the app, and its server must still end.
+rest[-1].hang_up()
+quit_by_key = rest[:-1]
 for _ in range(2):
-    for w in rest:
+    for w in quit_by_key:
         if w.exit is None:
             w.send(b"\x03")
     pump(0.4)
-wait_all(rest, lambda w: w.exit is not None, 15)
-res["exits"] = [w.exit for w in rest]
-pump(2.5)
+wait_all(quit_by_key, lambda w: w.exit is not None, 15)
+res["exits"] = [w.exit for w in quit_by_key]
+pump(5)
 res["serve_left"] = [l for l in servers() if l not in before]
 for w in windows:
     if w.exit is None:

@@ -97,6 +97,20 @@ pub fn bindings() -> Vec<Binding> {
             expect: || Routed::Nav(NavStep::AskMerge(0)),
         },
         Binding {
+            label: "x (tasks)",
+            what: "asks to stop the selected background command (y stops, n keeps it)",
+            key: Key::Char('x'),
+            chord: false,
+            alt: false,
+            facts: || {
+                with(|f| {
+                    f.screen = Screen::Tasks;
+                })
+            },
+            draft: "",
+            expect: || Routed::Nav(NavStep::AskStopJob(0)),
+        },
+        Binding {
             label: "enter (tasks)",
             what: "attaches the selected task's session and returns to chat",
             key: Key::Enter,

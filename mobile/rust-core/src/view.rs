@@ -910,7 +910,7 @@ pub fn automation_interval_error(text: &str) -> Option<String> {
 }
 
 pub const TASKS_TITLE_LABEL: &str = "tasks";
-pub const TASKS_EMPTY_LABEL: &str = "no tasks yet";
+pub const TASKS_EMPTY_LABEL: &str = "no tasks or background commands yet";
 pub const TASKS_NO_MATCH_LABEL: &str = "no tasks match";
 pub const TASK_NEW_LABEL: &str = "new task";
 pub const TASK_TITLE_LABEL: &str = "title";
@@ -934,6 +934,120 @@ pub fn task_row(meta: &SessionMetaWire, running: bool) -> String {
         .unwrap_or(TASK_NO_BRANCH_LABEL);
     let state = if running { RUNNING_LABEL } else { IDLE_LABEL };
     format!("{title} \u{b7} {branch} \u{b7} {state}")
+}
+
+pub const JOB_STOP_LABEL: &str = "stop";
+pub const JOB_NO_OUTPUT_LABEL: &str = "no output yet";
+/// The first line of a job's output when earlier output was left out.
+pub const JOB_OUTPUT_CUT_LABEL: &str = "... earlier output is in the log";
+/// Characters of a command line a job row shows.
+const JOB_COMMAND_CHARS: usize = 80;
+/// Settled commands the tasks screen lists.
+const JOB_SETTLED_ROWS: usize = 3;
+/// Lines of a job's output the tasks screen shows.
+pub const JOB_OUTPUT_LINES: usize = 12;
+
+/// One background-command row of the tasks screen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRowView {
+    /// What `stop_job` and `job_output` name.
+    pub id: String,
+    /// The command line, cut, for the stop confirmation.
+    pub command: String,
+    /// `$ cargo test - running` ([`job_row`]).
+    pub text: String,
+    pub running: bool,
+}
+
+/// The end of a background command's output, ready to draw.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobOutputView {
+    pub id: String,
+    pub lines: Vec<String>,
+}
+
+impl JobOutputView {
+    pub fn new(id: String, text: &str, cut: bool) -> Self {
+        let all: Vec<String> = text
+            .trim_end()
+            .lines()
+            // A progress bar redraws its line: only the last state counts.
+            .map(|line| line.rsplit('\r').find(|s| !s.is_empty()).unwrap_or(""))
+            .map(teumi_view::sanitize_display)
+            .collect();
+        let skip = all.len().saturating_sub(JOB_OUTPUT_LINES);
+        let mut lines = Vec::new();
+        if cut || skip > 0 {
+            lines.push(JOB_OUTPUT_CUT_LABEL.to_string());
+        }
+        lines.extend(all.into_iter().skip(skip));
+        if lines.is_empty() {
+            lines.push(JOB_NO_OUTPUT_LABEL.to_string());
+        }
+        Self { id, lines }
+    }
+}
+
+fn job_runs(job: &teumi_types::BackgroundJob) -> bool {
+    job.state == teumi_types::JobState::Running
+}
+
+/// The status line's count of running commands: `2 in background`.
+pub fn jobs_running_label(running: usize) -> String {
+    format!("{running} in background")
+}
+
+fn job_command(job: &teumi_types::BackgroundJob) -> String {
+    let line = teumi_view::sanitize_display(&job.command.trim().replace('\n', " "));
+    if line.chars().count() <= JOB_COMMAND_CHARS {
+        return line;
+    }
+    let cut: String = line.chars().take(JOB_COMMAND_CHARS).collect();
+    format!("{cut}...")
+}
+
+/// One background command: `$ command - running`, `- exit 1 after 42s`,
+/// `- stopped after 42s`, `- ended by a signal after 42s`.
+pub fn job_row(job: &teumi_types::BackgroundJob) -> String {
+    use teumi_types::JobState;
+    let how = match job.state {
+        JobState::Running => None,
+        JobState::Exited { code: Some(code) } => Some(format!("exit {code}")),
+        JobState::Exited { code: None } => Some("ended by a signal".to_string()),
+        JobState::Stopped => Some("stopped".to_string()),
+    };
+    let state = match how {
+        None => RUNNING_LABEL.to_string(),
+        Some(how) => {
+            let ended = job.ended_unix.unwrap_or(job.started_unix);
+            format!("{how} after {}s", ended.saturating_sub(job.started_unix))
+        }
+    };
+    format!("$ {} \u{b7} {state}", job_command(job))
+}
+
+fn job_rows(jobs: &[teumi_types::BackgroundJob]) -> Vec<JobRowView> {
+    let mut rows: Vec<JobRowView> = jobs
+        .iter()
+        .rev()
+        .map(|job| JobRowView {
+            id: job.id.clone(),
+            command: job_command(job),
+            text: job_row(job),
+            running: job_runs(job),
+        })
+        .collect();
+    // Stable: newest first within each half. Every running one, and the
+    // last few that ended, so they never crowd out the task sessions.
+    rows.sort_by_key(|row| !row.running);
+    let running = rows.iter().filter(|row| row.running).count();
+    rows.truncate(running + JOB_SETTLED_ROWS);
+    rows
+}
+
+/// The stop confirmation of a background command.
+pub fn stop_job_confirm_text(command: &str) -> String {
+    format!("{JOB_STOP_LABEL} `{command}`? {CONFIRM_YES_LABEL} / {CONFIRM_NO_LABEL}")
 }
 
 /// The latest `task_status` answer kept per task session: what the task
@@ -1904,6 +2018,10 @@ pub struct SessionViewModel {
     /// `None` until counted, and for a directory that is not a git repo.
     #[serde(default)]
     pub workspace_dirty: Option<u32>,
+    /// Background shell commands (`JobsChanged`, snapshot), oldest first.
+    pub jobs: Vec<teumi_types::BackgroundJob>,
+    /// The last `JobOutput` answer.
+    pub job_output: Option<JobOutputView>,
     /// The per-turn context cap (`max_input_tokens`), the autocompaction
     /// switch and its trigger fraction (snapshot, `ConfigChanged`). `None`
     /// until the server reports them (an older server never does).
@@ -2206,6 +2324,11 @@ pub struct ViewModelSnapshot {
     /// its summary ([`TaskRowView`]).
     #[serde(default)]
     pub task_rows: Vec<TaskRowView>,
+    /// Background shell commands for the same screen, newest first, running
+    /// ones before settled ones.
+    pub job_rows: Vec<JobRowView>,
+    /// The output last asked for (`job_output`).
+    pub job_output: Option<JobOutputView>,
     pub last_seq: u64,
     pub last_error: Option<String>,
     pub last_note: Option<String>,
@@ -2282,6 +2405,11 @@ impl ViewModelSnapshot {
         }
         if let Some(folder) = session_folder_name(vm) {
             part(StatusKind::Folder, format!("in {folder}"));
+        }
+        // Commands still running in the background, hidden at zero.
+        let running = vm.jobs.iter().filter(|j| job_runs(j)).count();
+        if running > 0 {
+            part(StatusKind::Setting, jobs_running_label(running));
         }
         // How many files the run left changed (`*3`), hidden at zero.
         if let Some(dirty) = vm.workspace_dirty.filter(|n| *n > 0) {
@@ -2438,6 +2566,8 @@ impl ViewModelSnapshot {
                     }
                 })
                 .collect(),
+            job_rows: job_rows(&vm.jobs),
+            job_output: vm.job_output.clone(),
             last_seq: vm.last_seq,
             last_error: vm
                 .last_error
@@ -2813,6 +2943,8 @@ pub(crate) fn fold_snapshot(
         .then(|| PendingPlanView::new(&[] as &[PlanItem]));
     vm.context = live.context;
     vm.workspace_dirty = live.workspace_dirty;
+    vm.jobs = live.jobs.clone();
+    vm.job_output = None;
     vm.context_limit = live.max_input_tokens;
     vm.auto_compact = live.auto_compact;
     vm.compact_threshold = live.compact_threshold;

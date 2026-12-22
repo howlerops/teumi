@@ -723,7 +723,42 @@ pub enum ToolActivity {
         ok: bool,
         brief: String,
     },
+    /// A background shell command started or settled (see
+    /// [`BackgroundJob`]). Not a swarm-row or tool-strip change.
+    Job { job: BackgroundJob },
 }
+
+/// How a background shell command stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JobState {
+    Running,
+    /// It ended by itself; `code` is `None` when a signal ended it.
+    Exited {
+        code: Option<i32>,
+    },
+    /// The user, or the end of the session, stopped it.
+    Stopped,
+}
+
+/// One shell command that runs beside the agent: started with `background`,
+/// or moved there when it outlived its `timeout_ms`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundJob {
+    /// `bg1`, `bg2`, ... per session.
+    pub id: String,
+    pub command: String,
+    pub started_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_unix: Option<u64>,
+    /// The file on the server's machine that holds its output.
+    pub log: String,
+    pub state: JobState,
+}
+
+/// How every message the harness writes about a background command starts.
+/// Clients show such a message as a harness note, not as the user's words.
+pub const JOB_NOTICE_PREFIX: &str = "[background command";
 
 #[derive(Clone, Debug)]
 pub struct RunSummary {
