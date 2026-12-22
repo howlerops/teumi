@@ -2830,15 +2830,21 @@ pub(crate) fn fold_snapshot(
     vm.allow_tools = live.allow.clone();
     vm.deny_tools = live.deny.clone();
     vm.cumulative_usage = live.cumulative_usage;
-    // The snapshot is the whole truth for approvals: its one pending
-    // request (if any) replaces whatever was queued before the reattach.
+    // The snapshot is the whole truth for approvals: its pending requests
+    // replace whatever was queued before the reattach. `pending_approvals`
+    // lists every queued request when more than one is waiting; the single
+    // field is the front one, and all an older server sends. Both are
+    // queued (front first): a repeated id replaces its entry in place.
     vm.pending_approvals.clear();
-    if let Some(PendingApproval {
+    for PendingApproval {
         request_id,
         call,
         agent,
         deadline_ms,
-    }) = &live.pending_approval
+    } in live
+        .pending_approval
+        .iter()
+        .chain(live.pending_approvals.iter())
     {
         enqueue_approval(vm, request_id.clone(), call, agent.as_deref(), *deadline_ms);
     }
@@ -3155,6 +3161,48 @@ mod tests {
             approval_mode_label(Some(ApprovalModeWire::ApproveAll)),
             "yolo"
         );
+    }
+
+    /// S6: a snapshot taken while two approvals are queued shows both, in
+    /// order; resolving the first leaves the second. A snapshot from an
+    /// older server (single field only) still queues its one request.
+    #[test]
+    fn snapshot_queues_every_pending_approval() {
+        let ask = |id: &str| PendingApproval {
+            request_id: id.into(),
+            call: ToolCall {
+                id: format!("call-{id}"),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "ls"}),
+            },
+            agent: None,
+            deadline_ms: None,
+        };
+        let live = LiveState {
+            pending_approval: Some(ask("a")),
+            pending_approvals: vec![ask("a"), ask("b")],
+            ..LiveState::default()
+        };
+        let mut vm = SessionViewModel::default();
+        let mut fold = FoldState::default();
+        fold_snapshot(&mut vm, &mut fold, Uuid::nil(), 1, &[], &live);
+        let ids: Vec<&str> = vm
+            .pending_approvals
+            .iter()
+            .map(|p| p.request_id.as_str())
+            .collect();
+        assert_eq!(ids, ["a", "b"]);
+        resolve_approval(&mut vm, "a");
+        let front = ViewModelSnapshot::from_vm(&vm).pending_approval;
+        assert_eq!(front.map(|p| p.request_id), Some("b".to_string()));
+
+        let old = LiveState {
+            pending_approval: Some(ask("only")),
+            ..LiveState::default()
+        };
+        fold_snapshot(&mut vm, &mut fold, Uuid::nil(), 2, &[], &old);
+        assert_eq!(vm.pending_approvals.len(), 1);
+        assert_eq!(vm.pending_approvals[0].request_id, "only");
     }
 
     #[test]

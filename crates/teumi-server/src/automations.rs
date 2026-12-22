@@ -117,23 +117,43 @@ fn private_file_options() -> std::fs::OpenOptions {
 /// Write-then-rename: a torn truncate-in-place write would be silently
 /// swallowed by the loader's unwrap_or_default and PERMANENTLY wipe the
 /// registry (cycle-2 audit L3). The temp file is created 0600 so the
-/// registry is never readable by other local users.
+/// registry is never readable by other local users. Its name is unique per
+/// write (process id plus a counter): two writers sharing one fixed name
+/// could remove or rename each other's half-written file (S9).
 pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         private_dir_builder().create(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    {
+    let unique = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{unique}.tmp", std::process::id()));
+    let written = (|| -> Result<()> {
         let mut file = private_file_options()
             .write(true)
             .create_new(true)
             .open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        // Unique names are never reused, so a failed write cleans up here.
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    written
+}
+
+/// Serializes every load-modify-save of the automations registry in this
+/// process (add, remove, the scheduler's last-run stamp, startup
+/// normalization), so two of them cannot both read the old file and then
+/// overwrite each other's change (S9). One server process owns the user
+/// data dir's registry; a second process writing the same file is not
+/// covered. Never held across an await.
+fn registry_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn read_registry(path: &Path) -> Vec<Automation> {
@@ -181,6 +201,7 @@ pub async fn add(state: &ServerState, automation: Automation) -> Result<()> {
             automation.interval_minutes
         ));
     }
+    let _guard = registry_lock();
     let mut all = load(state);
     if all.iter().any(|a| a.name == automation.name) {
         return Err(anyhow!("automation '{}' already exists", automation.name));
@@ -190,6 +211,7 @@ pub async fn add(state: &ServerState, automation: Automation) -> Result<()> {
 }
 
 pub async fn remove(state: &ServerState, name: &str) -> Result<bool> {
+    let _guard = registry_lock();
     let mut all = load(state);
     let before = all.len();
     all.retain(|a| a.name != name);
@@ -299,6 +321,7 @@ async fn fire(state: &Arc<ServerState>, automation: &Automation) -> Result<Sessi
     }
 
     // Update the registry: last_run stamp + next due.
+    let _guard = registry_lock();
     let mut all = load(state);
     if let Some(entry) = all.iter_mut().find(|a| a.name == automation.name) {
         entry.last_run = teumi_types::Timestamp::now().to_rfc3339();
@@ -335,6 +358,7 @@ fn warn_in_repo_registry_at(in_repo: &Path) {
 }
 
 fn normalize_registry(path: &Path) {
+    let _guard = registry_lock();
     let mut all: Vec<Automation> = match std::fs::read(path) {
         Ok(data) => match serde_json::from_slice(&data) {
             Ok(all) => all,
@@ -361,6 +385,38 @@ fn normalize_registry(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// S9: concurrent writers of one registry never see each other's temp
+    /// file, every write succeeds, the file is always whole, and no temp
+    /// file is left behind.
+    #[test]
+    fn concurrent_atomic_writes_do_not_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("automations.json");
+        let threads: Vec<_> = (0..8)
+            .map(|n| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        let body = format!("[\"{n}-{i}\"]");
+                        write_private_atomic(&path, body.as_bytes()).expect("write");
+                        let read = std::fs::read(&path).expect("read");
+                        let parsed: Vec<String> =
+                            serde_json::from_slice(&read).expect("whole file");
+                        assert_eq!(parsed.len(), 1);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("automations.json")]);
+    }
 
     #[test]
     fn normalize_stamps_unstamped_entries_and_keeps_stamped_ones() {
