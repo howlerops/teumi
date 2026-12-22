@@ -586,6 +586,12 @@ pub fn bindings() -> Vec<Binding> {
 pub const HOST_BINDINGS: &[(&str, &str)] = &[
     ("ctrl+c", "interrupt the running turn; a second press within 2 s, or when idle, quits"),
     ("ctrl+l", "draw the whole screen again"),
+    ("wheel", "scrolls the chat, the tool panel or the help; it never recalls a message"),
+    ("drag", "selects text and copies it; a double-click copies the word"),
+    (
+        "shift+drag",
+        "the terminal's own selection (option in iTerm2, fn in Terminal.app); mouse = false in app.toml makes it the plain drag",
+    ),
 ];
 
 /// The help tabs, in order: the old terminal's General, Commands and
@@ -655,7 +661,7 @@ pub fn tab_lines(tab: HelpTab) -> Vec<String> {
             "Enter sends a task; Alt+Enter queues it behind the running turn.".to_string(),
             "Esc interrupts a running turn. Shift+Tab flips the approval mode.".to_string(),
             "/mode, /sandbox, /effort, /agent and /theme open a list: type to filter, Enter applies, Esc closes.".to_string(),
-            "Tab or Right and Shift+Tab or Left switch tabs; Up and Down, PgUp and PgDn, Home and End scroll.".to_string(),
+            "Tab or Right and Shift+Tab or Left switch tabs; the wheel, Up and Down, PgUp and PgDn, Home and End scroll.".to_string(),
         ],
         HelpTab::Commands => {
             let mut lines: Vec<String> = Vec::new();

@@ -14,16 +14,21 @@ client core (`mobile/rust-core`), with two hosts.
 
 With no flags the app picks its server in this order:
 
-1. The default unix socket (`~/.teumi/serve.sock`, the old terminal's
-   default) accepts a connection, when `TEUMI_URL` is unset: connect to it.
-2. `TEUMI_URL` (default `ws://127.0.0.1:7699`) answers a websocket
-   handshake within 500 ms: connect to it.
-3. Nothing answers and the address is loopback: start `teumi serve
-   --listen 127.0.0.1:<port>` as a child of the app, wait up to 5 s for the
-   port, connect. The app stops that child on exit (SIGTERM, SIGKILL after
-   2 s), also on Ctrl+C and on panic. A server that was already running is
+1. `TEUMI_URL` is set: connect to it when it answers a websocket handshake
+   within 500 ms, else start a server there (loopback only).
+2. `--session` names a session open in another window: join it there.
+3. A server the user started (`teumi serve`) answers on
+   `~/.teumi/serve.sock` and serves this folder: use it. With `--provider`,
+   `--model` or `--sessions-dir` the app starts its own instead.
+4. Start `teumi serve` as a child of the app, wait up to 5 s for it, connect:
+   on `127.0.0.1:7699` and `~/.teumi/serve.sock` when they are free, else on
+   a socket of this window's own (`~/.teumi/run/app-<pid>.sock`, no port).
+   So every window has its own server and folder, and none depends on
+   another. The app stops that child on exit (SIGTERM, SIGKILL after 2 s),
+   also on Ctrl+C and on panic, and the child stops by itself when the app is
+   gone without a word (`--for-app`). A server that was already running is
    never touched.
-4. Otherwise (remote address, or no binary): a full-screen message with the
+5. Otherwise (remote address, or no binary): a full-screen message with the
    reason and the two ways out. Any key exits non-zero.
 
 `--url` connects to that server without probing; `--socket PATH` connects to
@@ -41,11 +46,12 @@ Flags:
 - Default (no session flag): the most recently updated session whose folder
   is the current directory; with none, a new session on the first submit.
 - `--continue`: the most recently updated session of any folder; with none,
-  a message screen that exits non-zero.
+  a message screen that exits non-zero. Both pass over sessions that are open
+  in another window; `--session` joins one of those.
 - `--provider P`, `--model M`: passed to a server the app starts.
 - `--working-dir DIR`, `--sessions-dir DIR`: passed to a server the app
-  starts (`teumi serve` takes both); refused when attaching to a server that
-  is already running.
+  starts (`teumi serve` takes both); refused with `--url`, `--socket`, or a
+  `TEUMI_URL` server that is already running.
 - `--keep-server`: leave a server the app started running after exit.
 - Config flags, sent to the attached session after attach (future turns
   only): `--yolo` (alias `--approve-all`), `--effort low|medium|high|xhigh|max`,
@@ -62,6 +68,25 @@ Environment:
 - `XDG_STATE_HOME`, `HOME`: the log of a server the app starts goes to
   `$XDG_STATE_HOME/teumi/app-serve.log`, or `~/.local/state/teumi/app-serve.log`.
   Server output never reaches the terminal UI.
+
+- `TEUMI_MOUSE`: `0` leaves the mouse to the terminal, `1` takes it, over the
+  `mouse` line of `app.toml` (below).
+
+Mouse (`src/mouse.rs`): the wheel scrolls what is on screen (the transcript,
+the tool panel, the help rows; on a list it moves the selection). Drag to
+select, or double-click a word: the text is on the clipboard when the button
+comes up (`pbcopy`, `wl-copy` or `xclip`; over SSH, or without one of them,
+the terminal is asked with OSC 52, which some terminals refuse). The screen
+holds still while the button is down. For the terminal's own selection hold
+its modifier while dragging: Shift in most, Option in iTerm2, Fn in
+Terminal.app. Two lines in `$XDG_CONFIG_HOME/teumi/app.toml` (or
+`~/.config/teumi/app.toml`) change this, from the next start:
+
+```toml
+mouse = false      # the terminal keeps the mouse: plain drags select there,
+                   # and the wheel does nothing here
+scroll_lines = 3   # rows a wheel step scrolls, 1 to 20
+```
 
 Connection line: `connected` / `connecting` / `disconnected` (the core's
 words), then the address, then `started by teumi-app` when the app started
@@ -185,8 +210,9 @@ text). The approval type-ahead guard (below) ignores the decision keys for
 default, `TEUMI_APPROVAL_TIMEOUT_SECS`).
 Up/Down
 recall sent inputs (last 200) on an empty or recalled one-line composer.
-PageUp/PageDown page the transcript; Home/End jump when the composer is
-empty; a scrolled view stays put and shows "new output below". Shift+Tab
+The wheel, PageUp and PageDown scroll the transcript; Home/End jump when the
+composer is empty; a scrolled view stays put and shows "new output below".
+The wheel never reaches the composer: only the Up and Down keys recall. Shift+Tab
 flips the approval mode. Ctrl+C interrupts a running turn; a second press
 within two seconds, or Ctrl+C when idle, quits. On exit the app prints the
 session id and the `teumi-app-tui --session` command to resume it. The
@@ -206,8 +232,8 @@ The agent picker says there is no row that clears a persona (the server refuses
 an empty name). The
 help screen (F1, `?`, `/help`) has three tabs, General, Commands and
 Shortcuts (the old terminal's tabs). Tab and Shift+Tab, or Left and Right,
-switch tabs; Up and Down, PgUp and PgDn, Home and End scroll (the wheel on
-the web); Esc closes. Shortcut rows come from the key table in `src/help.rs`,
+switch tabs; the wheel, Up and Down, PgUp and PgDn, Home and End scroll; Esc
+closes. Shortcut rows come from the key table in `src/help.rs`,
 command rows from the shared slash table. `/reasoning` shows the live
 reasoning tail.
 

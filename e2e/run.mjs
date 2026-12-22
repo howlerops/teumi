@@ -1019,12 +1019,13 @@ function ptyChecks(s, r) {
   s.check(r.resume_line, 'the resume line (--session) was not printed');
   s.check(r.serve_left.length === 0, `server process left behind: ${r.serve_left.join(' | ')}`);
   s.check(!r.still_running, 'the app was still running after Ctrl+C twice');
+  s.check(r.mouse_left_on.length === 0, `the mouse was left on: ${r.mouse_left_on.join(' ')}`);
 }
 
-if (!want('T2') && !want('T3') && !want('T4') && !want('T5') && !want('T6')) {
+if (!want('T2') && !want('T3') && !want('T4') && !want('T5') && !want('T6') && !want('T7')) {
   // not selected
 } else if (!tuiFresh) {
-  for (const id of ['T2', 'T3', 'T4', 'T5', 'T6']) {
+  for (const id of ['T2', 'T3', 'T4', 'T5', 'T6', 'T7']) {
     skipScenario(id, 'terminal app under a pty', existsSync(TUI_BIN) ? 'teumi-app-tui is older than app/src' : 'teumi-app-tui not built');
   }
 } else {
@@ -1090,6 +1091,62 @@ if (!want('T2') && !want('T3') && !want('T4') && !want('T5') && !want('T6')) {
     s.check(r.serve_before === 1, `expected one server while the app ran, saw ${r.serve_before}`);
     s.check(r.app_gone, 'the app still ran 10 s after its terminal closed');
     s.check(r.serve_left.length === 0, `server process left behind: ${r.serve_left.join(' | ')}`);
+  });
+
+  await scenario('T7', 'terminal app: the wheel never recalls a message, the Up key does, and a drag copies', async (s) => {
+    const r = await ptyResult(startPty('t7', await freePort()));
+    s.check(r.mouse_on, 'the app did not ask the terminal for the mouse');
+    s.check(r.approval, 'the typed task never reached an approval prompt');
+    s.check(r.after_wheel === 'Message', `the wheel changed the message box to: ${r.after_wheel}`);
+    s.check(r.recalled, 'the Up key did not recall the sent task');
+    s.check(r.after_burst === 'wheel task', `the wheel changed the recalled task to: ${r.after_burst}`);
+    s.check(r.draft_back, 'the Down key did not bring the empty box back');
+    s.check(r.copied, 'the dragged text was not copied');
+    ptyChecks(s, r);
+  });
+
+  await scenario('T7b', 'terminal app: a suspend and a SIGTERM give the mouse back to the shell', async (s) => {
+    const r = await ptyResult(startPty('t7b', await freePort()));
+    s.check(r.stopped, 'SIGTSTP did not stop the app');
+    s.check(r.off_on_stop, 'the mouse stayed on while the app was suspended');
+    s.check(r.redrawn && r.on_again, 'the app did not take the screen and the mouse again on SIGCONT');
+    s.check(r.off_on_term, 'the mouse stayed on after SIGTERM');
+    s.check(r.exit_code === 143 && r.serve_left.length === 0 && !r.still_running,
+      `SIGTERM did not end the app and its server (exit ${r.exit_code}, left: ${r.serve_left.join(' | ')})`);
+    s.check(r.mouse_left_on.length === 0, `the mouse was left on: ${r.mouse_left_on.join(' ')}`);
+  });
+}
+
+// ---- WIN: several windows of plain `teumi` side by side ----------------------
+if (!want('WIN')) {
+  // not selected
+} else if (!tuiFresh) {
+  skipScenario('WIN', 'terminal windows side by side', existsSync(TUI_BIN) ? 'teumi-app-tui is older than app/src' : 'teumi-app-tui not built');
+} else {
+  await scenario('WIN', 'three terminal windows opened together (two in one folder) run at once; closing one leaves the others working', async (s) => {
+    const home = join(SCRATCH, 'h-win');
+    const [shared, other] = ['shared', 'other'].map((d) => join(home, d));
+    for (const d of [shared, other]) mkdirSync(d, { recursive: true });
+    const cfgPath = join(SCRATCH, 'tui-windows.cfg.json');
+    const out = join(SCRATCH, 'tui-windows.json');
+    writeFileSync(cfgPath, JSON.stringify({ teumi: TEUMI, app: TUI_BIN, home, cwds: [shared, shared, other], out }));
+    const run = spawnSync('python3', ['-I', join(REPO, 'e2e/tui_windows.py'), cfgPath], { timeout: 170000, encoding: 'utf8' });
+    if (!existsSync(out)) throw new Error(`pty driver produced no output: ${run.stderr || run.error}`);
+    const r = JSON.parse(readFileSync(out, 'utf8'));
+    const all = (list) => list.every(Boolean);
+    s.check(all(r.connected), `a window never connected: ${JSON.stringify(r.connected)} ${JSON.stringify(r.screens)}`);
+    s.check(all(r.approval), `not every window ran its task at once: ${JSON.stringify(r.approval)} ${JSON.stringify(r.screens)}`);
+    s.check(r.first_exit === 0, `the first window did not exit 0 (${r.first_exit})`);
+    s.check(all(r.others_connected) && all(r.others_went_on), 'the other windows stopped with the first one');
+    s.check(r.exits.every((e) => e === 0), `exit codes of the other windows: ${JSON.stringify(r.exits)}`);
+    s.check(r.serve_left.length === 0, `server process left behind: ${r.serve_left.join(' | ')}`);
+    // One transcript per window, each with its own task only.
+    const store = join(home, '.teumi', 'sessions');
+    const logs = readdirSync(store).filter((f) => f.endsWith('.jsonl')).map((f) => readFileSync(join(store, f), 'utf8'));
+    for (let n = 0; n < 3; n++) {
+      s.check(logs.filter((l) => l.includes(`task of window ${n}`)).length === 1, `window ${n}'s task is not in exactly one transcript`);
+    }
+    s.check(logs.length === 3, `${logs.length} transcripts for 3 windows`);
   });
 }
 

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod branch;
 pub mod brand;
+pub mod instances;
 pub mod remember;
 pub mod secret;
 mod timestamp;
