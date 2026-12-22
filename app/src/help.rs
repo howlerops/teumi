@@ -288,7 +288,7 @@ pub fn bindings() -> Vec<Binding> {
             alt: false,
             facts: || with(|f| f.approval_options = Some(4)),
             draft: "",
-            expect: || Routed::Action(UiAction::Decide(0)),
+            expect: || Routed::Decide(0),
         },
         Binding {
             label: "y / r",
@@ -302,7 +302,7 @@ pub fn bindings() -> Vec<Binding> {
         },
         Binding {
             label: "Enter",
-            what: "with a plan proposed and a note typed: revise the plan with the note",
+            what: "with a plan proposed and a note typed: revise the plan with the note (y and r decide only on an empty composer; start a note that begins with y or r with a space)",
             key: Key::Enter,
             chord: false,
             alt: false,

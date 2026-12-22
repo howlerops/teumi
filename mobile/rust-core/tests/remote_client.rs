@@ -258,7 +258,10 @@ async fn handshake_attach_snapshot_folds_the_full_state() {
     assert_eq!(snap.streaming_reasoning, "");
     assert_eq!(snap.model, "gpt-5.6-sol");
     assert_eq!(snap.provider, "openai-compat");
-    assert_eq!(snap.status_line, "gpt-5.6-sol · 0 tok · ask");
+    assert_eq!(
+        snap.status_line,
+        "gpt-5.6-sol · 0 tok · 0 turns · 0 tools · ask"
+    );
     // Snapshot replay became history + one drained batch.
     let entries = client.take_new_entries();
     assert_eq!(entries.len(), 1, "the task echo row");
@@ -2770,4 +2773,70 @@ async fn a_refused_approval_answer_puts_the_strip_back() {
 async fn an_approval_someone_else_answered_first_stays_gone() {
     let (shown, _) = approval_refused_with(teumi_protocol::ErrorKind::NotFound).await;
     assert!(!shown, "already resolved elsewhere: nothing to restore");
+}
+
+// A12: the server ends a lagged subscription with an uncorrelated conflict
+// error. The client attaches again from the start, and the snapshot that
+// answers replaces the view.
+#[tokio::test]
+async fn a_lagged_stream_is_re_attached_from_the_start() {
+    let listener = bind_server().await;
+    let url = url_of(&listener).await;
+    let session = session_id();
+    let server = tokio::spawn(async move {
+        let mut ws = accept_ws(&listener).await;
+        greet(&mut ws).await;
+        let _attach = read_frame(&mut ws).await;
+        send_frame(
+            &mut ws,
+            &snapshot_frame(session, 5, vec![], LiveState::default()),
+        )
+        .await;
+        send_frame(
+            &mut ws,
+            &Frame::event(
+                None,
+                0,
+                Payload::Error {
+                    message: "live stream lagged - re-attach to resync".into(),
+                    kind: Some(teumi_protocol::ErrorKind::Conflict),
+                },
+            ),
+        )
+        .await;
+        let again = read_frame(&mut ws).await;
+        match again.payload {
+            Payload::Attach {
+                session_id,
+                last_seq,
+            } => {
+                assert_eq!(session_id, session);
+                assert_eq!(last_seq, 0, "frames were skipped: replay in full");
+            }
+            other => panic!("expected a re-attach, got {other:?}"),
+        }
+        send_frame(
+            &mut ws,
+            &snapshot_frame(
+                session,
+                9,
+                vec![teumi_types::SessionEvent::Task {
+                    text: "resynced".into(),
+                }],
+                LiveState::default(),
+            ),
+        )
+        .await;
+        let _ = ws.next().await;
+    });
+
+    let client = connect_client(&url).await;
+    client.attach(session, 0).expect("attach");
+    wait_for(&client, |snap| !snap.history.is_empty()).await;
+    let snap = client.state();
+    assert_eq!(snap.last_error, None, "the lag notice is not shown");
+    assert_eq!(entry_texts(&client).len(), 1);
+    assert_eq!(snap.last_seq, 9);
+
+    server.abort();
 }

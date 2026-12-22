@@ -87,77 +87,22 @@ pub fn project_entries(names: &[String]) -> Vec<Entry> {
         .collect()
 }
 
-/// Commands this app serves beyond the shared table. Empty: `/sessions`,
-/// `/compact`, `/effort`, `/plan` and `/build` moved into
-/// `teumi_view::slash::SLASH_COMMANDS`, so every client lists them.
-pub const LOCAL: &[Entry] = &[
-    Entry {
-        name: Cow::Borrowed("review"),
-        usage: Cow::Borrowed("/review"),
-        about: "review the working diff",
-    },
-    Entry {
-        name: Cow::Borrowed("btw"),
-        usage: Cow::Borrowed("/btw <quick question>"),
-        about: "quick side question, no tools",
-    },
-    Entry {
-        name: Cow::Borrowed("learn"),
-        usage: Cow::Borrowed("/learn [title]"),
-        about: "distill this session into a SKILL.md",
-    },
-    Entry {
-        name: Cow::Borrowed("goal"),
-        usage: Cow::Borrowed("/goal [condition]"),
-        about: "stop condition for long runs",
-    },
-    Entry {
-        name: Cow::Borrowed("agent"),
-        usage: Cow::Borrowed("/agent [name]"),
-        about: "switch persona (bare: pick one)",
-    },
-    Entry { name: Cow::Borrowed("exit"), usage: Cow::Borrowed("/exit"), about: "leave the app" },
-    Entry {
-        name: Cow::Borrowed("clear"),
-        usage: Cow::Borrowed("/clear"),
-        about: "clear the transcript view (nothing is sent)",
-    },
-    Entry {
-        name: Cow::Borrowed("context"),
-        usage: Cow::Borrowed("/context"),
-        about: "context window, tokens and cache use",
-    },
-    Entry {
-        name: Cow::Borrowed("theme"),
-        usage: Cow::Borrowed("/theme [name]"),
-        about: "pick a theme: oculus dark, oculus light or system",
-    },
-];
-
-/// The app's own commands for this target: [`LOCAL`], plus `/cloud` on the
-/// web (the owner's Cloud screen; the terminal has no bridge to show it).
+/// The app's own commands for this target: the shared crate's
+/// `APP_COMMANDS` (`/clear`, `/context`, `/theme`), plus `/cloud` on the web
+/// (the owner's Cloud screen; the terminal has no bridge to show it). The
+/// copy is teumi-view's; nothing is typed here.
 pub fn local_entries() -> Vec<Entry> {
-    let mut entries = LOCAL.to_vec();
-    if WEB_CONTROLS {
-        entries.push(Entry {
-            name: Cow::Borrowed("cloud"),
-            usage: Cow::Borrowed("/cloud"),
-            about: "cloud runs: github accounts, runs",
-        });
-    }
-    entries
+    let cloud = WEB_CONTROLS.then_some(&teumi_view::slash::CLOUD_COMMAND);
+    teumi_view::slash::APP_COMMANDS.iter().chain(cloud).map(spec_entry).collect()
+}
+
+fn spec_entry(c: &teumi_view::slash::SlashSpec) -> Entry {
+    Entry { name: Cow::Borrowed(c.name), usage: Cow::Borrowed(c.usage), about: c.about }
 }
 
 /// The shared table as entries, in its order.
 fn table_entries() -> Vec<Entry> {
-    SLASH_COMMANDS
-        .iter()
-        .map(|c| Entry {
-            name: Cow::Borrowed(c.name),
-            usage: Cow::Borrowed(c.usage),
-            about: c.about,
-        })
-        .collect()
+    SLASH_COMMANDS.iter().map(spec_entry).collect()
 }
 
 /// Merge the shared table with the app's own list, de-duplicated by name.

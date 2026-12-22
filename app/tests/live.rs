@@ -1042,3 +1042,30 @@ fn the_agent_picker_renders_the_personas_the_snapshot_names() {
     assert_eq!(h.action(), Some(UiAction::ListPersonas));
     h.wait_for("the persona row", None, |s| s.contains("reviewer - reviews diffs"));
 }
+
+/// Review A1 and A9d (terminal view): the plan block says how to send a
+/// note, a long plan ends with the shared "N more" row, and a note that
+/// begins with a plan key is typed after a space.
+#[test]
+fn a_long_plan_shows_the_more_row_the_hint_and_takes_a_note_that_starts_with_y() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    plan(&mut snapshot);
+    snapshot.plan_pending.as_mut().expect("plan").lines =
+        (0..15).map(|i| format!("[ ] step {i:02}")).collect();
+    h.push(&snapshot);
+    h.wait_for("plan", None, |s| s.contains("r revise"));
+    let screen = h.screen();
+    assert!(screen.contains("[ ] step 10"), "{screen}");
+    assert!(!screen.contains("[ ] step 11"), "the twelfth row is the more row\n{screen}");
+    assert!(screen.contains("\u{2026} 4 more"), "{screen}");
+    assert!(screen.contains(teumi_mobile_core::view::PLAN_NOTE_HINT), "{screen}");
+    h.type_text(" yes, but split step 02");
+    h.wait_for("typed note", None, |s| s.contains("yes, but split step 02"));
+    assert_eq!(h.action(), None, "y after a space is a letter of the note");
+    h.send(key("Enter"));
+    assert_eq!(
+        h.action(),
+        Some(UiAction::DecidePlan { approve: false, note: Some("yes, but split step 02".into()) })
+    );
+}

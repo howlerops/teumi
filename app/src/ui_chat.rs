@@ -300,13 +300,36 @@ fn banner(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl Into
 /// block that scrolls sideways, a tool summary is a compact bordered row,
 /// model and usage notes are centred captions, shell output is mono, and the
 /// in-flight text carries an accent rule.
-pub fn cell(model: Signal<Model>, at: nsh_core::element::Position) -> impl IntoElement {
+pub fn cell(
+    model: Signal<Model>,
+    at: nsh_core::element::Position,
+    actions: UnboundedSender<UiAction>,
+) -> impl IntoElement {
+    // The newest committed tool summary toggles the tool detail panel (its
+    // rows are that group's once the turn has ended); the other tool rows
+    // are plain.
+    let is_toggle = move || model.with(|m| m.summary_line == Some(at.index()));
     ui::gutter(view().flex_col().w_full().max_w(px(ui::LIST_WIDTH)).self_center())
         .style_when(move || at.index() == 0, |s| s.pt(px(ROW_GAP + 4.0)))
         .child(when(move || is_style(model, at, Style::Bold), move || task(model, at)))
         .child(when(move || is_style(model, at, Style::Plain), move || prose_row(model, at)))
         .child(when(move || is_style(model, at, Style::Meta), move || meta(model, at)))
-        .child(when(move || is_style(model, at, Style::Tool), move || tool(model, at)))
+        .child(when(
+            move || is_style(model, at, Style::Tool) && !is_toggle(),
+            move || tool(model, at),
+        ))
+        .child(when(
+            move || is_style(model, at, Style::Tool) && is_toggle(),
+            move || {
+                let actions = actions.clone();
+                summary_row(
+                    move || line_text(model, at),
+                    move || {
+                        let _ = actions.send(UiAction::Tools(chat::ToolsStep::Toggle));
+                    },
+                )
+            },
+        ))
         .child(when(move || is_style(model, at, Style::Dim), move || dim(model, at)))
         .child(when(move || is_style(model, at, Style::Warning), move || warning(model, at)))
         .child(when(move || is_style(model, at, Style::Welcome), move || welcome(model, at)))
@@ -777,7 +800,10 @@ fn approval_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
                 if chat::prompt_guard_open(Instant::now()) {
                     return;
                 }
-                let _ = actions.send(UiAction::Decide(i));
+                if let Some(action) = model.with(|m| m.approval.as_ref().and_then(|a| a.decide(i)))
+                {
+                    let _ = actions.send(action);
+                }
             },
         )
         .flex_1()
@@ -847,7 +873,20 @@ fn plan_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl 
         ),
     )
     .child(ui::card_footer(
-        view().flex_row().gap(px(8.0)).w_full().child(option(0)).child(option(1)),
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .w_full()
+            .child(view().flex_row().gap(px(8.0)).w_full().child(option(0)).child(option(1)))
+            // How to answer with a note: the shared words, as on the terminal.
+            .child(
+                text(move || {
+                    model.with(|m| m.plan.as_ref().map(|p| p.hint.clone()).unwrap_or_default())
+                })
+                .text_size(px(13.0))
+                .line_height(px(18.2))
+                .text_color(ui::tok("muted-foreground")),
+            ),
     ))
 }
 

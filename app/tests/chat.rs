@@ -431,7 +431,7 @@ fn a_during_pending_approval_decides_option_one() {
         h.push(&approval_named(&format!("req-{id}")));
         h.wait_for("approval", |s| s.contains("allow all"));
         h.send(key(name));
-        assert_eq!(h.action(), Some(UiAction::Decide(option)));
+        assert_eq!(h.action(), Some(decide(&format!("req-{id}"), option)));
     }
 }
 
@@ -462,7 +462,10 @@ fn typing_text_during_an_approval_and_enter_denies_and_steers() {
         h.wait_for("the letter applied", |_| teumi_app::chat::composer_text() == typed);
     }
     h.send(key("Enter"));
-    assert_eq!(h.action(), Some(UiAction::DenySteer("use a sandbox".into())));
+    assert_eq!(
+        h.action(),
+        Some(UiAction::DenySteer { request_id: "req-1".into(), text: "use a sandbox".into() })
+    );
 }
 
 #[test]
@@ -479,7 +482,7 @@ fn a_slash_command_during_an_approval_is_still_a_command() {
         h.wait_for("the letter applied", |_| teumi_app::chat::composer_text() == typed);
     }
     h.send(key("Enter"));
-    assert!(!matches!(h.action(), Some(UiAction::DenySteer(_))));
+    assert!(!matches!(h.action(), Some(UiAction::DenySteer { .. })));
 }
 
 #[test]
@@ -733,7 +736,7 @@ fn esc_denies_a_pending_approval_instead_of_interrupting() {
     h.push(&snapshot);
     h.wait_for("approval", |s| s.contains("allow all"));
     h.send(key("Escape"));
-    assert_eq!(h.action(), Some(UiAction::Decide(3)));
+    assert_eq!(h.action(), Some(decide("req-1", 3)));
 }
 
 #[test]
@@ -754,6 +757,11 @@ fn paging_keys_scroll_without_touching_the_composer() {
 
 /// A fixture with one pending approval, named `id` (a queued second approval
 /// is the same prompt with another request id).
+/// The decision action for option `index` (protocol order) of request `id`.
+fn decide(id: &str, index: usize) -> UiAction {
+    UiAction::Decide { request_id: id.into(), decision: DECISION_LABELS[index].0 }
+}
+
 fn approval_named(id: &str) -> ViewModelSnapshot {
     let mut snapshot = fixture();
     pending(&mut snapshot);
@@ -777,7 +785,7 @@ fn a_decision_key_inside_the_window_is_ignored_and_the_same_key_after_it_decides
     assert_eq!(h.host.try_action(), None);
     // The prompt is still up, and the key pressed again decides it.
     assert!(!h.send_at(key("a"), shown + Duration::from_millis(GUARD_MS)));
-    assert_eq!(h.action(), Some(UiAction::Decide(1)));
+    assert_eq!(h.action(), Some(decide("req-1", 1)));
 }
 
 #[test]
@@ -794,7 +802,7 @@ fn a_queued_approval_gets_its_own_window_and_a_repush_does_not_restart_it() {
     // the window still closes 300 ms after req-2 first showed.
     h.host.push_at(&approval_named("req-2"), second + Duration::from_millis(200));
     assert!(!h.send_at(key("y"), second + Duration::from_millis(GUARD_MS)));
-    assert_eq!(h.action(), Some(UiAction::Decide(0)));
+    assert_eq!(h.action(), Some(decide("req-2", 0)));
 }
 
 #[test]
@@ -804,7 +812,7 @@ fn a_new_prompt_restarts_the_window_even_when_the_last_one_was_old() {
     h.host.push_at(&approval_named("req-1"), first);
     h.wait_for("first approval", |s| s.contains("allow all"));
     assert!(!h.send_at(key("n"), first + Duration::from_secs(5)));
-    assert_eq!(h.action(), Some(UiAction::Decide(3)));
+    assert_eq!(h.action(), Some(decide("req-1", 3)));
     // A later prompt with a fresh id, shown at 10 s: a key at 10.1 s is ignored.
     let later = first + Duration::from_secs(10);
     h.host.push_at(&approval_named("req-3"), later);
@@ -1228,7 +1236,7 @@ fn the_approval_strip_goes_the_moment_the_decision_is_sent() {
     h.push(&snapshot);
     h.wait_for("approval", |s| s.contains("allow once"));
     h.send(key("y"));
-    assert_eq!(h.action(), Some(UiAction::Decide(0)));
+    assert_eq!(h.action(), Some(decide("req-1", 0)));
     // No snapshot has arrived since the answer: the strip is already gone.
     h.wait_for("strip gone", |s| !s.contains("allow once"));
     // A second press is dead (the same approval is never counted twice).
@@ -1251,7 +1259,7 @@ fn the_next_queued_approval_shows_after_the_first_is_answered() {
     h.push(&approval_named("req-1"));
     h.wait_for("first", |s| s.contains("allow once"));
     h.send(key("y"));
-    assert_eq!(h.action(), Some(UiAction::Decide(0)));
+    assert_eq!(h.action(), Some(decide("req-1", 0)));
     h.wait_for("strip gone", |s| !s.contains("allow once"));
     h.push(&approval_named("req-2"));
     h.wait_for("second", |s| s.contains("allow once"));

@@ -278,3 +278,27 @@ fn esc_closes_settings() {
     h.key("Escape");
     h.wait_for("chat again", |s| s.contains(CHAT_MARK) && !s.contains("approval mode"));
 }
+
+/// Review A5 (terminal view): a list longer than its screen scrolls with the
+/// selection, and Enter acts on the row the cursor is on.
+#[test]
+fn a_long_session_list_scrolls_with_the_selection() {
+    let mut h = Harness::new();
+    let mut snap = fixture();
+    let sessions: Vec<SessionMetaWire> =
+        (0..30u128).map(|n| meta(1000 + n, &format!("session {n:02}"), false)).collect();
+    snap.session_rows = sessions.iter().map(|m| session_row(m, false)).collect();
+    snap.sessions = sessions;
+    h.push(&snap);
+    h.wait_for("chat", |s| s.contains(CHAT_MARK));
+    h.send(ctrl("o"));
+    h.wait_for("first rows", |s| s.contains("session 00"));
+    assert_eq!(h.action(), Some(UiAction::ListSessions));
+    assert!(!h.screen().contains("session 20"), "row 20 starts off screen");
+    for _ in 0..20 {
+        h.send(key("ArrowDown"));
+    }
+    h.wait_for("scrolled", |s| s.contains("session 20") && !s.contains("session 00"));
+    h.send(key("Enter"));
+    assert_eq!(h.action(), Some(UiAction::Attach(Uuid::from_u128(1020))));
+}
