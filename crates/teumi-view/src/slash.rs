@@ -98,6 +98,13 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Session,
     },
     SlashSpec {
+        name: "rewind",
+        usage: "/rewind",
+        about: "go back to before one of your messages (conversation, files or both), or to a branch you left",
+        aliases: &["undo", "tree"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
         name: "fork",
         usage: "/fork [turn]",
         about: "branch the session log after a turn (default: the tip); the original is untouched",

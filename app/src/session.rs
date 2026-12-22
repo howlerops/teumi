@@ -100,6 +100,9 @@ pub struct LiveOptions {
     /// The folder `Resume::Latest` matches against (the session's
     /// `working_dir`).
     pub cwd: Option<String>,
+    /// Sessions open in other windows: `Latest` and `Continue` pass over
+    /// them (an exact `session` joins one).
+    pub held: Vec<Uuid>,
     /// The LAN `ws://` opt-in (`--insecure-lan`).
     pub insecure_lan: bool,
     /// The config the startup flags ask for, sent in order once a session is
@@ -287,14 +290,21 @@ pub fn spawn(options: LiveOptions) -> std::io::Result<Live> {
 
 /// Picks the session a connection resumes: the most recently updated row
 /// (`updated_at` is RFC 3339 from the server, so text order is time order),
-/// among the rows in `cwd` for [`Resume::Latest`]. `None` for `New`.
-pub fn pick_session(rows: &[SessionMetaWire], resume: Resume, cwd: Option<&str>) -> Option<Uuid> {
+/// among the rows in `cwd` for [`Resume::Latest`], without the `held` ones
+/// (open in another window). `None` for `New`.
+pub fn pick_session(
+    rows: &[SessionMetaWire],
+    resume: Resume,
+    cwd: Option<&str>,
+    held: &[Uuid],
+) -> Option<Uuid> {
     let folder = match resume {
         Resume::New => return None,
         Resume::Latest => cwd,
         Resume::Continue => None,
     };
     rows.iter()
+        .filter(|row| !held.contains(&row.id))
         .filter(|row| folder.is_none_or(|dir| row.working_dir.as_deref() == Some(dir)))
         .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
         .map(|row| row.id)
@@ -426,6 +436,13 @@ impl Driver {
                 Err(reason) => self.client.note_local_error(reason),
             }
         }
+        // The message a rewind went back before is the user's to change and
+        // send again, unless they have typed something else.
+        if let Some(prompt) = self.client.take_rewind_prompt() {
+            if crate::chat::composer_text().trim().is_empty() {
+                crate::chat::offer_text(prompt);
+            }
+        }
         for alert in self.client.take_alerts() {
             push_alert(alert);
         }
@@ -490,6 +507,7 @@ impl Driver {
                     &state.sessions,
                     self.options.resume,
                     self.options.cwd.as_deref(),
+                    &self.options.held,
                 ) {
                     Some(session) => {
                         let _ = self.client.attach(session, 0);
@@ -882,6 +900,8 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::SetPersona(name) => client.set_persona(name),
         UiAction::SetStyle(name) => client.set_style(name),
         UiAction::ListSkills => client.request_skills(),
+        UiAction::ListRewinds => client.request_rewind_points(),
+        UiAction::Rewind { at, conversation, files } => client.rewind(at, conversation, files),
         UiAction::SetSkillHidden { name, hidden } => client.set_skill_hidden(name, hidden),
         UiAction::Reload => client.reload(),
         // The host sets the quit flag and never forwards it.
@@ -1145,8 +1165,11 @@ mod tests {
             row(2, "2026-11-15T09:00:00+00:00", Some("/work/b")),
             row(3, "2026-11-15T08:00:00+00:00", Some("/work/a")),
         ];
-        assert_eq!(pick_session(&rows, Resume::Latest, Some("/work/a")), Some(Uuid::from_u128(3)));
-        assert_eq!(pick_session(&rows, Resume::Latest, Some("/work/c")), None);
+        assert_eq!(
+            pick_session(&rows, Resume::Latest, Some("/work/a"), &[]),
+            Some(Uuid::from_u128(3))
+        );
+        assert_eq!(pick_session(&rows, Resume::Latest, Some("/work/c"), &[]), None);
     }
 
     #[test]
@@ -1156,12 +1179,15 @@ mod tests {
             row(2, "2026-11-15T09:00:00+00:00", Some("/work/b")),
         ];
         assert_eq!(
-            pick_session(&rows, Resume::Continue, Some("/work/a")),
+            pick_session(&rows, Resume::Continue, Some("/work/a"), &[]),
             Some(Uuid::from_u128(2))
         );
-        assert_eq!(pick_session(&rows, Resume::Continue, None), Some(Uuid::from_u128(2)));
-        assert_eq!(pick_session(&rows, Resume::New, None), None);
-        assert_eq!(pick_session(&[], Resume::Continue, None), None);
+        assert_eq!(pick_session(&rows, Resume::Continue, None, &[]), Some(Uuid::from_u128(2)));
+        assert_eq!(pick_session(&rows, Resume::New, None, &[]), None);
+        assert_eq!(pick_session(&[], Resume::Continue, None, &[]), None);
+        // Open in another window: the next newest one.
+        let held = [Uuid::from_u128(2)];
+        assert_eq!(pick_session(&rows, Resume::Continue, None, &held), Some(Uuid::from_u128(1)));
     }
 
     #[test]

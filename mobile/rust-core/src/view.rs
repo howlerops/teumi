@@ -455,6 +455,17 @@ const STYLE_DEFAULT_SUMMARY: &str = "Teumi's own way of answering.";
 /// The titles of the `/style` and `/skills` pickers.
 pub const STYLE_TITLE: &str = "output style";
 pub const SKILLS_TITLE: &str = "skills";
+/// The titles of the two `/rewind` pickers.
+pub const REWIND_TITLE: &str = "rewind to before";
+pub const REWIND_WHAT_TITLE: &str = "what goes back";
+/// The line above the `/rewind` rows.
+const REWIND_HINT: &str =
+    "Newest first. A rewind can be undone: what you leave stays in this list.";
+const REWIND_EMPTY: &str = "nothing to go back to yet";
+/// The rows of the second picker, after the first one's row was picked.
+pub const REWIND_BOTH_LABEL: &str = "conversation and files";
+pub const REWIND_TALK_LABEL: &str = "conversation only, keep the files as they are";
+pub const REWIND_FILES_LABEL: &str = "files only, keep the conversation";
 /// What Enter does in `/skills` (the picker's note, after the totals).
 const SKILLS_HINT: &str =
     "Enter hides one from the model or shows it again; /name runs it either way.";
@@ -1196,6 +1207,44 @@ pub fn skill_row(skill: &teumi_protocol::SkillWire) -> SkillRowView {
         text,
         shown: !skill.hidden,
         can_toggle: !skill.hidden_by_file,
+    }
+}
+
+/// One `/rewind` row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindRowView {
+    /// What `RemoteClient::rewind` takes.
+    pub at: u64,
+    /// `the message - 2 files changed since`, or `left: ... (3 messages)`.
+    pub text: String,
+    /// Files changed since then: with none there is nothing to choose.
+    pub files: u32,
+}
+
+pub fn rewind_row(point: &teumi_protocol::RewindPointWire) -> RewindRowView {
+    let mut text = match point.branch {
+        None => point.text.clone(),
+        Some(1) => format!("left: {} (1 message)", point.text),
+        Some(n) => format!("left: {} ({n} messages)", point.text),
+    };
+    match point.files {
+        0 => {}
+        1 => text.push_str(" - 1 file changed since"),
+        n => text.push_str(&format!(" - {n} files changed since")),
+    }
+    RewindRowView {
+        at: point.at,
+        text,
+        files: point.files,
+    }
+}
+
+/// The line above the `/rewind` rows; empty until the server answers.
+pub fn rewind_note(points: Option<&[teumi_protocol::RewindPointWire]>) -> String {
+    match points {
+        None => String::new(),
+        Some([]) => REWIND_EMPTY.to_string(),
+        Some(_) => REWIND_HINT.to_string(),
     }
 }
 
@@ -2223,6 +2272,10 @@ pub struct SessionViewModel {
     /// The skills (answers to `skills_req`), in server order.
     #[serde(default)]
     pub skills: Vec<teumi_protocol::SkillWire>,
+    /// Where the session can go back to (answers to `rewind_points_req`);
+    /// `None` until the answer to the latest request arrives.
+    #[serde(default)]
+    pub rewind_points: Option<Vec<teumi_protocol::RewindPointWire>>,
     /// The session's current persona (`LiveState.persona`, `ConfigPatch`).
     #[serde(default)]
     pub persona: Option<String>,
@@ -2488,6 +2541,11 @@ pub struct ViewModelSnapshot {
     pub skills: Vec<SkillRowView>,
     #[serde(default)]
     pub skills_note: String,
+    /// The `/rewind` rows, and the line above them ([`rewind_note`]).
+    #[serde(default)]
+    pub rewinds: Vec<RewindRowView>,
+    #[serde(default)]
+    pub rewind_note: String,
     /// The session's persona (`None` when none is set): the agent picker's
     /// clear row is marked current then ([`PERSONA_CLEAR_LABEL`]).
     #[serde(default)]
@@ -2726,6 +2784,8 @@ impl ViewModelSnapshot {
             styles: style_rows(&vm.styles, vm.style.as_deref()),
             skills: vm.skills.iter().map(skill_row).collect(),
             skills_note: skills_note(&vm.skills),
+            rewinds: vm.rewind_points.iter().flatten().map(rewind_row).collect(),
+            rewind_note: rewind_note(vm.rewind_points.as_deref()),
             task_rows: vm
                 .sessions
                 .iter()
@@ -5091,6 +5151,27 @@ mod app4_shared_copy_tests {
             "ahead 1 - 1 file (+5 -0)"
         );
         assert_eq!(task_status_summary(0, &[]), "ahead 0 - 0 files (+0 -0)");
+    }
+
+    #[test]
+    fn rewind_rows_name_the_message_the_branch_and_the_files() {
+        let point = |branch, files| teumi_protocol::RewindPointWire {
+            at: 4,
+            text: "fix it".into(),
+            turn: 1,
+            branch,
+            files,
+        };
+        let text = |branch, files| rewind_row(&point(branch, files)).text;
+        assert_eq!(text(None, 0), "fix it");
+        assert_eq!(text(None, 1), "fix it - 1 file changed since");
+        assert_eq!(
+            text(Some(3), 2),
+            "left: fix it (3 messages) - 2 files changed since"
+        );
+        assert_eq!(rewind_note(None), "");
+        assert_eq!(rewind_note(Some(&[])), REWIND_EMPTY);
+        assert_eq!(rewind_note(Some(&[point(None, 0)])), REWIND_HINT);
     }
 
     #[test]

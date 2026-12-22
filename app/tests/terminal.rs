@@ -121,6 +121,8 @@ fn spec(bin: PathBuf, listen: &str) -> ServerSpec {
     ServerSpec {
         bin,
         listen: listen.into(),
+        socket: None,
+        for_app: true,
         provider: Some("mock".into()),
         model: None,
         approval_mode: None,
@@ -183,7 +185,11 @@ fn a_running_server_is_reused_and_not_stopped() {
         .expect("external server starts");
     let pid = external.pid();
 
-    let env = startup::Env { url: Some(url.clone()), socket: PathBuf::from(HOME).join("no.sock") };
+    let env = startup::Env {
+        url: Some(url.clone()),
+        socket: PathBuf::from(HOME).join("no.sock"),
+        ..Default::default()
+    };
     let plan = startup::decide(
         &Args::default(),
         &env,

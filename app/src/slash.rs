@@ -364,6 +364,7 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "style" => UiAction::SetStyle(args.to_string()),
         "skills" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Skills)),
         "reload" => UiAction::Reload,
+        "rewind" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Rewind)),
         "exit" | "quit" | "q" => UiAction::Exit,
         "clear" => UiAction::Clear,
         "context" => UiAction::Context,

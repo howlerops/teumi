@@ -718,7 +718,9 @@ impl SessionStore for JsonlSessionStore {
     /// its lineage in meta, then copy the kept prefix in one batch. The
     /// trait default appends without creating, which a file store refuses.
     async fn fork_at(&self, from: SessionId, turn: Option<u32>) -> Result<SessionId> {
+        // The conversation as it stands: what a rewind left stays behind.
         let events = self.load(from).await?;
+        let events = teumi_core::branch::live_events(&events);
         let (cut, kept) = teumi_core::rewind::fork_cut(&events, turn)
             .map_err(|e| Error::Session(format!("fork of {from}: {e}")))?;
         let meta = self.create_session(&format!("fork of {from}")).await?;

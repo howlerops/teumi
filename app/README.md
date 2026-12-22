@@ -14,16 +14,21 @@ client core (`mobile/rust-core`), with two hosts.
 
 With no flags the app picks its server in this order:
 
-1. The default unix socket (`~/.teumi/serve.sock`, the old terminal's
-   default) accepts a connection, when `TEUMI_URL` is unset: connect to it.
-2. `TEUMI_URL` (default `ws://127.0.0.1:7699`) answers a websocket
-   handshake within 500 ms: connect to it.
-3. Nothing answers and the address is loopback: start `teumi serve
-   --listen 127.0.0.1:<port>` as a child of the app, wait up to 5 s for the
-   port, connect. The app stops that child on exit (SIGTERM, SIGKILL after
-   2 s), also on Ctrl+C and on panic. A server that was already running is
+1. `TEUMI_URL` is set: connect to it when it answers a websocket handshake
+   within 500 ms, else start a server there (loopback only).
+2. `--session` names a session open in another window: join it there.
+3. A server the user started (`teumi serve`) answers on
+   `~/.teumi/serve.sock` and serves this folder: use it. With `--provider`,
+   `--model` or `--sessions-dir` the app starts its own instead.
+4. Start `teumi serve` as a child of the app, wait up to 5 s for it, connect:
+   on `127.0.0.1:7699` and `~/.teumi/serve.sock` when they are free, else on
+   a socket of this window's own (`~/.teumi/run/app-<pid>.sock`, no port).
+   So every window has its own server and folder, and none depends on
+   another. The app stops that child on exit (SIGTERM, SIGKILL after 2 s),
+   also on Ctrl+C and on panic, and the child stops by itself when the app is
+   gone without a word (`--for-app`). A server that was already running is
    never touched.
-4. Otherwise (remote address, or no binary): a full-screen message with the
+5. Otherwise (remote address, or no binary): a full-screen message with the
    reason and the two ways out. Any key exits non-zero.
 
 `--url` connects to that server without probing; `--socket PATH` connects to
@@ -41,11 +46,12 @@ Flags:
 - Default (no session flag): the most recently updated session whose folder
   is the current directory; with none, a new session on the first submit.
 - `--continue`: the most recently updated session of any folder; with none,
-  a message screen that exits non-zero.
+  a message screen that exits non-zero. Both pass over sessions that are open
+  in another window; `--session` joins one of those.
 - `--provider P`, `--model M`: passed to a server the app starts.
 - `--working-dir DIR`, `--sessions-dir DIR`: passed to a server the app
-  starts (`teumi serve` takes both); refused when attaching to a server that
-  is already running.
+  starts (`teumi serve` takes both); refused with `--url`, `--socket`, or a
+  `TEUMI_URL` server that is already running.
 - `--keep-server`: leave a server the app started running after exit.
 - Config flags, sent to the attached session after attach (future turns
   only): `--approval-mode ask|yolo|deny` (also passed to a server the app starts),
@@ -112,7 +118,9 @@ through the status line's error.
 Pickers: `/mode`, `/sandbox`, `/effort`, `/agent`, `/style` and `/theme` with no argument
 open one list screen (`nav.rs` `Screen::Picker`, `picker_rows`). The current
 value carries a dot. Type to filter, Up/Down move, Enter applies and closes,
-Esc clears the filter, then closes. `/skills` is the same list with a dot on
+Esc clears the filter, then closes. `/rewind` lists your messages and the
+branches you left; if files changed since, a second list asks whether the
+conversation, the files or both go back. `/skills` is the same list with a dot on
 each skill the model sees; Enter turns one over and the list stays open. A list
 longer than the screen scrolls with the selection. The Settings rows for approval mode,
 effort, sandbox, theme and agent open the same pickers on Enter (the old

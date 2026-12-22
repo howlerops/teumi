@@ -747,6 +747,7 @@ refuse to run while any sandbox is active.
 | `~/.teumi/memory/` | Workspace memory. Sits beside the sessions directory. |
 | `~/.teumi/daemon.sock` | Daemon socket. |
 | `~/.teumi/serve.sock` | Unix socket of `teumi serve`. |
+| `~/.teumi/run/` | Sockets of further servers: one per extra terminal window. |
 | `~/.teumi/bench/*.jsonl` | `teumi bench` baselines. |
 | `~/.teumi/evals/*.jsonl` | `teumi eval` records, one row per task run (`edit_tool`, edit calls, edit errors and retries, `arm`, `repeat`, `cost_usd`, `partner_cost_usd` and `handoffs` per row). |
 | `~/.teumi/logs/teumi.log` | Log file for interactive `teumi` runs, which keeps stderr clear. |

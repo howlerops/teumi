@@ -1282,6 +1282,13 @@ impl ReplayFolder {
                 self.entries
                     .push(TranscriptEntry::Note { text: text.clone() });
             }
+            SessionEvent::Rewound { files, .. } => {
+                self.flush_tools();
+                self.flush_turn();
+                self.entries.push(TranscriptEntry::Note {
+                    text: rewound_note(files),
+                });
+            }
             // A per-call trace prices and times the call just counted; the
             // run's terminal record closes the turn's footer.
             SessionEvent::TurnTrace {
@@ -1369,7 +1376,7 @@ impl ReplayFolder {
 /// (moved doc: see [`ReplayFolder`] for the incremental form)
 pub fn replay(events: &[SessionEvent]) -> Vec<TranscriptEntry> {
     let mut folder = ReplayFolder::new();
-    for event in events {
+    for event in teumi_types::branch::live_events(events).iter() {
         folder.push(event);
     }
     folder.into_entries()
@@ -1380,11 +1387,27 @@ pub fn replay(events: &[SessionEvent]) -> Vec<TranscriptEntry> {
 /// log) still gets its footer.
 pub fn replay_idle(events: &[SessionEvent]) -> Vec<TranscriptEntry> {
     let mut folder = ReplayFolder::new();
-    for event in events {
+    for event in teumi_types::branch::live_events(events).iter() {
         folder.push(event);
     }
     folder.finish_turn();
     folder.into_entries()
+}
+
+/// The transcript row of a rewind: where the conversation goes on from is
+/// plain from the rows above it, so it names the files.
+pub fn rewound_note(files: &[String]) -> String {
+    const SHOWN: usize = 5;
+    match files.len() {
+        0 => "rewound".to_string(),
+        n => {
+            let mut names = files[..n.min(SHOWN)].join(", ");
+            if n > SHOWN {
+                names.push_str(&format!(" and {} more", n - SHOWN));
+            }
+            format!("rewound; files put back: {names}")
+        }
+    }
 }
 
 /// Sum every `Usage` event in a log (the cumulative token total a resumed
@@ -1457,6 +1480,35 @@ mod trim_stat_tests {
             call_id: "c".into(),
             outcome,
         }
+    }
+
+    #[test]
+    fn a_replay_leaves_out_what_a_rewind_left() {
+        let task = |text: &str| SessionEvent::Task { text: text.into() };
+        let events = vec![
+            task("one"),
+            task("two"),
+            SessionEvent::Rewound {
+                at: Some(1),
+                files: vec!["a.rs".into()],
+                note: String::new(),
+            },
+            task("three"),
+        ];
+        let rows: Vec<String> = replay(&events)
+            .iter()
+            .map(|entry| match entry {
+                TranscriptEntry::Task { text } | TranscriptEntry::Note { text } => text.clone(),
+                other => panic!("unexpected row {other:?}"),
+            })
+            .collect();
+        assert_eq!(rows, ["one", "rewound; files put back: a.rs", "three"]);
+        let many: Vec<String> = (0..7).map(|n| format!("f{n}")).collect();
+        assert_eq!(
+            rewound_note(&many),
+            "rewound; files put back: f0, f1, f2, f3, f4 and 2 more"
+        );
+        assert_eq!(rewound_note(&[]), "rewound");
     }
 
     #[test]

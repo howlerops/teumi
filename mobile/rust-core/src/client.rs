@@ -387,6 +387,8 @@ struct CoreState {
     answered: Vec<(u64, crate::view::PendingApprovalView)>,
     /// See [`RemoteClient::take_export`].
     export: Option<(String, String)>,
+    /// See [`RemoteClient::take_rewind_prompt`].
+    rewind_prompt: Option<String>,
     /// See [`RemoteClient::take_alerts`].
     alerts: Vec<String>,
 }
@@ -1456,6 +1458,49 @@ impl RemoteClient {
         ))
     }
 
+    /// Ask where this session can go back to, for the `/rewind` screen; the
+    /// rows land in `state().rewinds`.
+    pub fn request_rewind_points(&self) -> Result<(), ClientError> {
+        let session_id = {
+            let mut st = self.shared.state.lock().unwrap();
+            // Old rows name places in a log that has moved on.
+            st.vm.rewind_points = None;
+            let Some(id) = st.vm.session_id else {
+                st.vm.rewind_points = Some(Vec::new());
+                return Ok(());
+            };
+            id
+        };
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::RewindPointsReq { session_id },
+        ))
+    }
+
+    /// Go back to a `state().rewinds` row: the conversation, the files, or
+    /// both. The answer is a note, a fresh snapshot, and the message that is
+    /// back in the user's hands ([`Self::take_rewind_prompt`]).
+    pub fn rewind(&self, at: u64, conversation: bool, files: bool) -> Result<(), ClientError> {
+        let Some(session_id) = self.shared.state.lock().unwrap().vm.session_id else {
+            return Ok(());
+        };
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Rewind {
+                session_id,
+                at,
+                conversation,
+                files,
+            },
+        ))
+    }
+
+    /// The message a rewind of this client went back before, once: a client
+    /// puts it into an empty composer.
+    pub fn take_rewind_prompt(&self) -> Option<String> {
+        self.shared.state.lock().unwrap().rewind_prompt.take()
+    }
+
     /// Hide a skill from the model (every session, saved in config.toml), or
     /// show it again. The reply refreshes `state().skills`.
     pub fn set_skill_hidden(
@@ -1824,6 +1869,7 @@ fn fold_frame(shared: &Shared, frame: Frame) {
         adopted,
         answered,
         export,
+        rewind_prompt,
         alerts,
         ..
     } = &mut *st;
@@ -1994,6 +2040,21 @@ fn fold_frame(shared: &Shared, frame: Frame) {
         } => {
             vm.skills = skills;
             vm.project_commands = command_rows;
+        }
+        Payload::RewindPoints { session_id, points } => {
+            if vm.session_id == Some(session_id) {
+                vm.rewind_points = Some(points);
+            }
+        }
+        Payload::Rewound {
+            session_id,
+            text,
+            prompt,
+        } => {
+            if vm.session_id == Some(session_id) {
+                vm.last_note = Some(text);
+                *rewind_prompt = prompt;
+            }
         }
         Payload::Reloaded { text, command_rows } => {
             vm.project_commands = command_rows;
@@ -2659,6 +2720,49 @@ mod tests {
             },
         ]);
         assert_eq!(answer(&failed), closed);
+    }
+
+    /// A rewind's snapshot takes away what was left, and its message is
+    /// handed out once.
+    #[test]
+    fn a_rewind_replaces_the_transcript_and_hands_the_message_back() {
+        let session = Uuid::new_v4();
+        let client = RemoteClient {
+            shared: Arc::new(Shared::new(ConnectOptions::default())),
+        };
+        let task = |text: &str| SessionEvent::Task { text: text.into() };
+        let snapshot = |events: Vec<SessionEvent>, seq| {
+            Frame::event(
+                Some(session),
+                seq,
+                Payload::Snapshot {
+                    session_id: session,
+                    last_seq: seq,
+                    events,
+                    live: Default::default(),
+                },
+            )
+        };
+        fold_frame(&client.shared, snapshot(vec![task("one"), task("two")], 1));
+        assert_eq!(client.state().history.len(), 2);
+        fold_frame(&client.shared, snapshot(vec![task("one")], 5));
+        fold_frame(
+            &client.shared,
+            Frame::event(
+                Some(session),
+                0,
+                Payload::Rewound {
+                    session_id: session,
+                    text: "conversation rewound".into(),
+                    prompt: Some("two".into()),
+                },
+            ),
+        );
+        let state = client.state();
+        assert_eq!(state.history.len(), 1);
+        assert_eq!(state.last_note.as_deref(), Some("conversation rewound"));
+        assert_eq!(client.take_rewind_prompt().as_deref(), Some("two"));
+        assert_eq!(client.take_rewind_prompt(), None);
     }
 
     /// H3d: a background settlement folds into last_note with the shared

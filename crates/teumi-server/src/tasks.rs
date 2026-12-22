@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
+use teumi_core::instances::FileLock;
 use teumi_protocol::TaskFileStat;
 use tokio::process::Command;
 use uuid::Uuid;
@@ -50,14 +51,42 @@ struct PersistedTask {
 /// each task's worktree; without that a re-attached task would run in the
 /// base checkout. Worktrees themselves are on disk; `task_status` re-derives
 /// state from git.
+///
+/// Several servers share the file (one per terminal window). A change is
+/// merged into the file as it is now, under a lock, and a lookup reads the
+/// file again when another server changed it, so no window drops another's
+/// record and a task opened in a later window still runs in its worktree.
 #[derive(Clone, Default)]
 pub struct TaskRegistry {
-    tasks: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, TaskRecord>>>,
+    tasks: Arc<std::sync::Mutex<TaskMap>>,
     /// Where records are saved; `None` keeps the registry in memory only.
     file: Option<Arc<PathBuf>>,
-    /// Serializes saves so two writers cannot interleave their snapshots.
+    /// The file as last read or written here.
+    seen: Arc<std::sync::Mutex<Option<FileStamp>>>,
+    /// Serializes changes so two writers cannot interleave their snapshots.
     save_lock: Arc<std::sync::Mutex<()>>,
 }
+
+type TaskMap = std::collections::HashMap<Uuid, TaskRecord>;
+
+/// What tells one version of the file from the next: a save replaces the
+/// file, so its length or its modification time moves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+fn stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+/// How long a change waits for another server's.
+const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl TaskRegistry {
     /// An in-memory registry (nothing is persisted).
@@ -70,8 +99,19 @@ impl TaskRegistry {
     /// unreadable file starts empty (an unreadable one is logged, and the
     /// next save replaces it).
     pub fn load(path: PathBuf) -> Self {
-        let mut map = std::collections::HashMap::new();
-        match std::fs::read(&path) {
+        let seen = stamp(&path);
+        let map = Self::read(&path);
+        Self {
+            tasks: Arc::new(std::sync::Mutex::new(map)),
+            file: Some(Arc::new(path)),
+            seen: Arc::new(std::sync::Mutex::new(seen)),
+            save_lock: Arc::new(std::sync::Mutex::new(())),
+        }
+    }
+
+    fn read(path: &Path) -> TaskMap {
+        let mut map = TaskMap::new();
+        match std::fs::read(path) {
             Ok(data) => match serde_json::from_slice::<Vec<PersistedTask>>(&data) {
                 Ok(records) => {
                     for rec in records {
@@ -110,41 +150,60 @@ impl TaskRegistry {
                 "could not read task records; starting with no tasks"
             ),
         }
-        Self {
-            tasks: Arc::new(std::sync::Mutex::new(map)),
-            file: Some(Arc::new(path)),
-            save_lock: Arc::new(std::sync::Mutex::new(())),
-        }
+        map
     }
 
     pub fn insert(&self, record: TaskRecord) {
-        self.tasks.lock().unwrap().insert(record.session_id, record);
-        self.persist();
+        self.change(|tasks| {
+            tasks.insert(record.session_id, record);
+        });
     }
 
     pub fn get(&self, id: &Uuid) -> Option<TaskRecord> {
+        self.refresh();
         self.tasks.lock().unwrap().get(id).cloned()
     }
 
     pub fn remove(&self, id: &Uuid) -> Option<TaskRecord> {
-        let removed = self.tasks.lock().unwrap().remove(id);
-        self.persist();
-        removed
+        self.change(|tasks| tasks.remove(id))
     }
 
-    /// Save the current records; a failed save is logged, never fatal (the
-    /// in-memory registry stays authoritative for this process).
-    fn persist(&self) {
+    /// Reads the file again when it is not the version last seen here. A
+    /// missing file leaves the records as they are.
+    fn refresh(&self) {
+        let Some(path) = &self.file else {
+            return;
+        };
+        let now = stamp(path);
+        let mut seen = self.seen.lock().unwrap();
+        if now.is_some() && now != *seen {
+            *self.tasks.lock().unwrap() = Self::read(path);
+            *seen = now;
+        }
+    }
+
+    /// Applies a change to the newest records and saves them. A failed save
+    /// is logged, never fatal: the change stands in this process.
+    fn change<T>(&self, apply: impl FnOnce(&mut TaskMap) -> T) -> T {
+        let _guard = self.save_lock.lock().unwrap();
+        let _file_lock = self.file.as_ref().and_then(|path| {
+            if let Some(dir) = path.parent() {
+                let _ = crate::pairing::create_private_dir(dir);
+            }
+            FileLock::take(&path.with_extension("lock"), SAVE_WAIT)
+        });
+        self.refresh();
+        let out = apply(&mut self.tasks.lock().unwrap());
         if let Err(e) = self.save() {
             tracing::warn!(error = %e, "could not persist task records");
         }
+        out
     }
 
     fn save(&self) -> Result<()> {
         let Some(path) = &self.file else {
             return Ok(());
         };
-        let _guard = self.save_lock.lock().unwrap();
         let mut records: Vec<PersistedTask> = self
             .tasks
             .lock()
@@ -160,7 +219,9 @@ impl TaskRegistry {
             .collect();
         records.sort_by(|a, b| a.session_id.cmp(&b.session_id));
         let bytes = serde_json::to_vec_pretty(&records)?;
-        crate::pairing::write_private_atomic(path, &bytes)
+        crate::pairing::write_private_atomic(path, &bytes)?;
+        *self.seen.lock().unwrap() = stamp(path);
+        Ok(())
     }
 }
 
@@ -382,6 +443,11 @@ pub async fn merge_task(
             record.base
         ));
     }
+    // One merge at a time in this checkout, and never on top of a merge
+    // someone else has open there: the abort below would throw it away.
+    let _turn = teumi_core::worktree::begin_merge(cwd)
+        .await
+        .map_err(|reason| anyhow!("cannot merge task {session_id}: {reason}"))?;
     let message = message
         .map(|m| m.to_string())
         .unwrap_or_else(|| format!("Merge task '{}'", record.title));
@@ -572,6 +638,35 @@ mod tests {
     }
 
     #[test]
+    fn servers_sharing_the_file_keep_each_other_s_records() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(TASKS_FILE);
+        let wt = root.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        // Both windows are open before either makes a task.
+        let one = TaskRegistry::load(path.clone());
+        let two = TaskRegistry::load(path.clone());
+        let (a, b) = (record(wt.clone()), record(wt.clone()));
+        one.insert(a.clone());
+        two.insert(b.clone());
+        for registry in [&one, &two, &TaskRegistry::load(path.clone())] {
+            assert!(registry.get(&a.session_id).is_some());
+            assert!(registry.get(&b.session_id).is_some());
+        }
+        two.remove(&a.session_id);
+        assert!(one.get(&a.session_id).is_none());
+        assert!(one.get(&b.session_id).is_some());
+
+        // Many at once: none is lost.
+        std::thread::scope(|scope| {
+            for registry in [&one, &two] {
+                scope.spawn(|| (0..20).for_each(|_| registry.insert(record(wt.clone()))));
+            }
+        });
+        assert_eq!(TaskRegistry::read(&path).len(), 41);
+    }
+
+    #[test]
     fn task_records_survive_a_reload() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join(TASKS_FILE);
@@ -621,11 +716,13 @@ mod tests {
         TaskRegistry::load(path.clone()).insert(record(wt));
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        let names: Vec<String> = std::fs::read_dir(root.path())
+        let mut names: Vec<String> = std::fs::read_dir(root.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names.len(), 2, "unexpected files: {names:?}");
+        names.sort();
+        // The lock file stays: it is what the next change locks.
+        assert_eq!(names, [TASKS_FILE, "tasks.lock", "wt"]);
     }
 
     #[test]

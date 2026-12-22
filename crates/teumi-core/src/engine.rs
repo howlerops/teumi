@@ -347,12 +347,15 @@ fn is_short_ack(text: &str) -> bool {
     text.lines().count() <= 1 && text.chars().count() <= 200
 }
 
+/// Held while a checkpoint reads the log length and appends.
+static CHECKPOINT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Largest file whose prior bytes a checkpoint captures (D8).
 const SNAPSHOT_CAP: u64 = 256 * 1024;
 
 /// The state of a file before a checkpointed mutation (D8).
 #[derive(Debug, PartialEq, Eq)]
-enum PriorState {
+pub(crate) enum PriorState {
     /// The file did not exist: rewind deletes what the tool creates.
     Absent,
     /// The file's bytes, base64-encoded: rewind restores them.
@@ -365,7 +368,7 @@ enum PriorState {
 /// Decide a file's prior state. The file type and size are checked with
 /// `symlink_metadata` BEFORE any read, so a FIFO, device or huge file is
 /// never opened for content.
-fn prior_state(path: &std::path::Path) -> PriorState {
+pub(crate) fn prior_state(path: &std::path::Path) -> PriorState {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PriorState::Absent,
@@ -403,7 +406,10 @@ fn prior_state(path: &std::path::Path) -> PriorState {
 /// location is inside `working_dir` (A3). The `..` components are resolved
 /// by the kernel through the existing prefix, never folded lexically, so a
 /// symlink followed by `..` cannot make a path look inside.
-fn resolve_inside(working_dir: &std::path::Path, path: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn resolve_inside(
+    working_dir: &std::path::Path,
+    path: &str,
+) -> Option<std::path::PathBuf> {
     use std::path::{Component, Path, PathBuf};
     let base = std::fs::canonicalize(working_dir).ok()?;
     let raw = Path::new(path);
@@ -453,6 +459,13 @@ fn rewind_view<'a>(
         ranges.push((start, end.map_or(len, clamp).max(start)));
     }
     ranges.retain(|&(start, end)| start < end);
+    // `/rewind`s are in the log itself (see `teumi_types::branch`).
+    if let Some(mut on) = teumi_types::branch::live_flags(events) {
+        for (start, end) in ranges {
+            on[start..end].fill(false);
+        }
+        return Cow::Owned(teumi_types::branch::keep(events, &on));
+    }
     match ranges.as_slice() {
         [] => Cow::Borrowed(events),
         // One range reaching the log end: a plain prefix, no copy.
@@ -1632,7 +1645,7 @@ impl Engine {
         &self,
         session_id: SessionId,
     ) -> Result<Option<Vec<teumi_types::PlanItem>>> {
-        let events = self.store.load(session_id).await?;
+        let events = self.rewound_events(session_id).await?;
         Ok(latest_plan(&events).filter(|items| !items.is_empty()))
     }
 
@@ -2867,8 +2880,8 @@ impl Engine {
     /// approval gate first (A1): anything short of `ApproveAll` blocks the
     /// execution and hands the model an error outcome it can adapt to.
     /// Build the pre-mutation `Checkpoint` event for a tool call (C1): only
-    /// `write`/`edit` are checkpointed in v1 (bash mutations are a documented
-    /// limitation — use git). `event_index` is the log position the following
+    /// `write`/`edit` are checkpointed here (`bash` and merges record theirs
+    /// when they end, see [`Self::record_prior_files`]). `event_index` is the log position the following
     /// `ToolResult` will occupy, computed from a fresh store load so the
     /// count stays correct across compactions and resumes.
     async fn checkpoint_for(
@@ -2929,7 +2942,6 @@ impl Engine {
         call: &ToolCall,
         ctx: &ToolCtx,
     ) -> Result<()> {
-        static CHECKPOINT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _guard = CHECKPOINT_LOCK.lock().await;
         if call.name == "replace" {
             let paths = match self.tools.get("replace") {
@@ -2945,6 +2957,55 @@ impl Engine {
         }
         if let Some(checkpoint) = self.checkpoint_for(session_id, call).await? {
             self.store.append(session_id, &checkpoint).await?;
+        }
+        Ok(())
+    }
+
+    /// Record what files held before a step that is already done: a shell
+    /// command or a merge, whose files are known only afterwards. All of
+    /// them carry the log position of the step's `ToolResult`, so `teumi
+    /// rewind` puts them back together. Best effort: a file outside the
+    /// working dir is left out, one whose content is not known is recorded
+    /// as such.
+    pub async fn record_prior_files(
+        &self,
+        session_id: SessionId,
+        files: Vec<crate::rewind::PriorFile>,
+    ) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let _guard = CHECKPOINT_LOCK.lock().await;
+        let base = std::fs::canonicalize(&self.config.working_dir)
+            .map_err(|e| Error::Session(format!("the project folder is not readable: {e}")))?;
+        let mut events: Vec<(String, Option<String>, bool)> = Vec::new();
+        for file in files {
+            let Some(path) = resolve_inside(&base, &file.path.to_string_lossy()) else {
+                continue;
+            };
+            let path = path.strip_prefix(&base).unwrap_or(&path);
+            let (prior, uncaptured) = match file.before {
+                crate::rewind::Before::Absent => (None, false),
+                crate::rewind::Before::Content(bytes) if bytes.len() as u64 <= SNAPSHOT_CAP => {
+                    (Some(crate::b64::encode(&bytes)), false)
+                }
+                crate::rewind::Before::Content(_) | crate::rewind::Before::Unknown => (None, true),
+            };
+            events.push((path.to_string_lossy().into_owned(), prior, uncaptured));
+        }
+        let event_index = self.store.event_count(session_id).await? + events.len() as u64;
+        for (path, prior_content_b64, uncaptured) in events {
+            self.store
+                .append(
+                    session_id,
+                    &SessionEvent::Checkpoint {
+                        path,
+                        prior_content_b64,
+                        event_index,
+                        uncaptured,
+                    },
+                )
+                .await?;
         }
         Ok(())
     }
@@ -5031,6 +5092,11 @@ fn events_to_messages<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
             SessionEvent::Plan { .. } => {}
             // A team stage note is for the transcript only (never a message).
             SessionEvent::Progress { .. } => {}
+            SessionEvent::Rewound { note, .. } => {
+                if !note.is_empty() {
+                    messages.push(Message::user(note.clone()));
+                }
+            }
         }
     }
     messages

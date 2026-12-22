@@ -235,6 +235,14 @@ pub enum UiAction {
         name: String,
         hidden: bool,
     },
+    /// Ask for the `/rewind` rows.
+    ListRewinds,
+    /// Go back to before the log event `at`.
+    Rewind {
+        at: u64,
+        conversation: bool,
+        files: bool,
+    },
     /// `/reload`: config, agents and MCP servers, without a restart.
     Reload,
     /// `/exit`, `/quit`, `/q`: leave the app. The host sets the quit flag
@@ -1850,7 +1858,8 @@ pub fn shown_copy(raw: &ViewModelSnapshot, cleared: usize, note_gone: bool) -> V
 
 /// Clipboard text for the composer (Ctrl+V with no image): the driver reads
 /// the clipboard and offers the text here; the host appends it on its next
-/// pass (see `Host::try_action`).
+/// pass (see `Host::try_action`). A rewind offers the message it went back
+/// before the same way.
 static OFFERED_TEXT: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn offer_text(text: String) {

@@ -17,6 +17,7 @@ use std::{
 
 use teumi_mobile_core::{split_url_token, ConfigPatch, Effort, SandboxPolicy};
 use teumi_protocol::{ApprovalModeWire, DEFAULT_PORT};
+use teumi_types::instances::ServerRecord;
 use uuid::Uuid;
 
 use crate::session::Resume;
@@ -37,16 +38,18 @@ pub const USAGE: &str =
                  [--agent <name>] [--sandbox <off|seatbelt|bwrap>]
                  [--allow <tool>]... [--deny <tool>]...
                  [--working-dir <dir>] [--sessions-dir <dir>]
-  no flags: the unix socket (~/.teumi/serve.sock) when it answers, else the
-            server at TEUMI_URL or ws://127.0.0.1:7699; if nothing answers
-            there, start `teumi serve` on that port
+  no flags: start `teumi serve` for this window, or use one you started
+            yourself in this folder (~/.teumi/serve.sock); each window has
+            its own server, so windows run side by side
+  --session joins a session that is open in another window
+  TEUMI_URL connects to that server, or starts one there
   --resume <id> is --session; --yolo and --approve-all are --approval-mode yolo
   yolo (run commands and edits without asking) is the default at this machine;
             [permissions] mode in config.toml changes it
   --approval-mode, --effort, --goal, --agent, --sandbox, --allow and --deny set the
             attached session's config (future turns only)
   --provider, --model, --working-dir and --sessions-dir go to a server the
-            app starts; they are refused when attaching to a running one
+            app starts; the last two are refused with --url and --socket
   --insecure-lan allows plain ws:// to a non-loopback host (trusted LAN only)
   env: TEUMI_URL (server url), TEUMI_BIN (the teumi binary),
        TEUMI_DEVICE_TOKEN (device token, when --token is not given)
@@ -241,6 +244,17 @@ pub struct Env {
     pub url: Option<String>,
     /// The default unix socket (`~/.teumi/serve.sock`).
     pub socket: PathBuf,
+    /// The record next to the default socket: which folder the server there
+    /// serves, and whether it is another window's own.
+    pub running: Option<ServerRecord>,
+    /// Another window is starting a server on the default address right now.
+    pub starting: bool,
+    /// The server that has the `--session` session open, if any.
+    pub holder: Option<ServerRecord>,
+    /// The socket for a server of this window's own.
+    pub own_socket: PathBuf,
+    /// The folder this window works in.
+    pub folder: PathBuf,
 }
 
 /// Where the connection's server came from.
@@ -261,7 +275,8 @@ pub enum Plan {
     /// ws(s) address with any `?token=` removed, or `unix:<path>`.
     Connect { url: String, source: Source },
     /// Start `teumi serve --listen <listen>` as our child, then connect.
-    Spawn { url: String, listen: String, bin: PathBuf },
+    /// With `socket` the server takes no port and listens there only.
+    Spawn { url: String, listen: String, socket: Option<PathBuf>, bin: PathBuf },
     /// Nothing to connect to and no way to start it. `reason` is shown.
     Fail { reason: String },
 }
@@ -272,11 +287,17 @@ pub fn default_url() -> String {
 }
 
 /// The startup order: `--demo`; `--socket` and `--url` (connect, no probe);
-/// the default unix socket when `TEUMI_URL` is unset and it answers; the
-/// websocket address (`TEUMI_URL`, else the default) when it answers;
-/// otherwise start a server on that port, when the address is local and a
-/// binary exists. Flags that only a started server can take (`--working-dir`,
-/// `--sessions-dir`) refuse every connect plan.
+/// `TEUMI_URL` (connect when it answers, else start a server there). With
+/// none of these, every window gets a server of its own, so windows run side
+/// by side, each in its own folder and none stopping with another:
+///
+/// 1. `--session` of a session open in another window: join it there.
+/// 2. A server the user started (`teumi serve`) for this folder: use it.
+/// 3. The default address is free: start a server there.
+/// 4. It is taken: start a server on this window's own socket.
+///
+/// Flags that only a started server can take (`--working-dir`,
+/// `--sessions-dir`) refuse a named server.
 pub fn decide(
     args: &Args,
     env: &Env,
@@ -293,12 +314,10 @@ pub fn decide(
     if let Some(url) = &args.url {
         return connect_plan(args, url.clone(), Source::Given);
     }
-    if env.url.is_none() && probe_unix(&env.socket) {
-        let url = format!("unix:{}", env.socket.display());
-        return connect_plan(args, url, Source::Running);
-    }
-    let raw = env.url.clone().unwrap_or_else(default_url);
-    let (url, _) = split_url_token(&raw);
+    let Some(raw) = &env.url else {
+        return own_plan(args, env, probe_ws, probe_unix, find_bin);
+    };
+    let (url, _) = split_url_token(raw);
     if probe_ws(&url) {
         return connect_plan(args, url, Source::Running);
     }
@@ -313,14 +332,78 @@ pub fn decide(
         };
     }
     match find_bin() {
-        Some(bin) => Plan::Spawn { listen: endpoint.listen_addr(), url, bin },
-        None => Plan::Fail {
-            reason: format!(
-                "nothing answers at {url}, and no teumi binary was found \
-                 (looked at TEUMI_BIN, next to this app, and on PATH)"
-            ),
-        },
+        Some(bin) => Plan::Spawn { listen: endpoint.listen_addr(), url, socket: None, bin },
+        None => no_binary(&url),
     }
+}
+
+/// [`decide`] when no server is named.
+fn own_plan(
+    args: &Args,
+    env: &Env,
+    probe_ws: impl Fn(&str) -> bool,
+    probe_unix: impl Fn(&Path) -> bool,
+    find_bin: impl FnOnce() -> Option<PathBuf>,
+) -> Plan {
+    // A one-shot run holds a session but answers nowhere (no address): the
+    // attach on this window's own server then says where it is open.
+    if let Some(holder) = env.holder.as_ref().filter(|h| !h.address.is_empty()) {
+        return Plan::Connect { url: holder.address.clone(), source: Source::Running };
+    }
+    let answers = probe_unix(&env.socket);
+    // A flag for the server asks for one started with it.
+    let server_flags =
+        args.provider.is_some() || args.model.is_some() || args.sessions_dir.is_some();
+    let usable = env.running.as_ref().is_some_and(|r| !r.for_app && r.serves(&env.folder));
+    if answers && usable && !server_flags {
+        let url = format!("unix:{}", env.socket.display());
+        return Plan::Connect { url, source: Source::Running };
+    }
+    let url = default_url();
+    let taken = answers || env.starting || probe_ws(&url);
+    match find_bin() {
+        Some(bin) if taken => own_socket_plan(env, bin),
+        Some(bin) => {
+            Plan::Spawn { listen: format!("127.0.0.1:{DEFAULT_PORT}"), url, socket: None, bin }
+        }
+        None => no_binary(&url),
+    }
+}
+
+/// A server on this window's own socket, with no port.
+pub fn own_socket_plan(env: &Env, bin: PathBuf) -> Plan {
+    Plan::Spawn {
+        url: format!("unix:{}", env.own_socket.display()),
+        listen: "disabled".into(),
+        socket: Some(env.own_socket.clone()),
+        bin,
+    }
+}
+
+fn no_binary(url: &str) -> Plan {
+    Plan::Fail {
+        reason: format!(
+            "no server to use at {url}, and no teumi binary was found to start one \
+             (looked at TEUMI_BIN, next to this app, and on PATH)"
+        ),
+    }
+}
+
+/// The longest socket path every supported system takes (macOS: 104 bytes
+/// with the final NUL).
+const SOCKET_PATH_MAX: usize = 103;
+
+/// The socket of a server window `pid` starts for itself:
+/// `<data dir>/run/app-<pid>.sock`, or one in the temp dir when that path is
+/// too long for a socket.
+pub fn own_socket(data_dir: &Path, pid: u32) -> PathBuf {
+    let path = data_dir.join("run").join(format!("app-{pid}.sock"));
+    if path.as_os_str().len() <= SOCKET_PATH_MAX {
+        return path;
+    }
+    // A directory of its own: the server creates it owner-only.
+    // The name cannot be guessed, so nobody else prepares it.
+    std::env::temp_dir().join(format!("teumi-{}", Uuid::new_v4().simple())).join("app.sock")
 }
 
 /// A connect plan, or the reason it is refused: a flag that needs a started
@@ -330,7 +413,8 @@ fn connect_plan(args: &Args, url: String, source: Source) -> Plan {
         return Plan::Fail {
             reason: format!(
                 "--working-dir and --sessions-dir apply only when teumi-app starts the \
-                 server; this run would attach to the server at {url}"
+                 server, and {url} is already running; leave them out, or leave out \
+                 the server's address"
             ),
         };
     }
@@ -493,6 +577,11 @@ pub fn log_path(xdg_state_home: Option<&str>, home: Option<&str>) -> PathBuf {
 pub struct ServerSpec {
     pub bin: PathBuf,
     pub listen: String,
+    /// Listen on this unix socket and wait for it, not for the port.
+    pub socket: Option<PathBuf>,
+    /// The server stops when this process is gone, however it ends. Off for
+    /// a server that outlives the app (`--keep-server`).
+    pub for_app: bool,
     pub provider: Option<String>,
     pub model: Option<String>,
     /// `--approval-mode` of the server, so every session it starts has it.
@@ -515,7 +604,7 @@ pub struct ServerChild {
 
 impl ServerChild {
     /// Spawns the server with stdout and stderr in the log file, then waits
-    /// up to `timeout` for the port to accept connections. A server that
+    /// up to `timeout` for its address to accept connections. A server that
     /// exits first, or never listens, is an error (the child is stopped).
     pub fn start(spec: &ServerSpec, timeout: Duration) -> Result<Self, String> {
         if let Some(dir) = spec.log.parent() {
@@ -531,6 +620,12 @@ impl ServerChild {
         let (out, err) = (open()?, open()?);
         let mut cmd = Command::new(&spec.bin);
         cmd.arg("serve").args(["--listen", &spec.listen]);
+        if let Some(socket) = &spec.socket {
+            cmd.arg("--socket").arg(socket);
+        }
+        if spec.for_app {
+            cmd.arg("--for-app");
+        }
         if let Some(provider) = &spec.provider {
             cmd.args(["--provider", provider]);
         }
@@ -557,20 +652,35 @@ impl ServerChild {
         let child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", spec.bin.display()))?;
         OWNED_SERVER.store(child.id() as i32, Ordering::SeqCst);
         let mut server = Self { child, keep: false };
-        let addr: SocketAddr =
-            spec.listen.parse().map_err(|e| format!("bad listen address {}: {e}", spec.listen))?;
+        let addr: Option<SocketAddr> = match &spec.socket {
+            Some(_) => None,
+            None => Some(
+                spec.listen
+                    .parse()
+                    .map_err(|e| format!("bad listen address {}: {e}", spec.listen))?,
+            ),
+        };
+        let answers = || match (&spec.socket, &addr) {
+            (Some(socket), _) => probe_unix(socket),
+            (None, Some(addr)) => {
+                TcpStream::connect_timeout(addr, Duration::from_millis(100)).is_ok()
+            }
+            (None, None) => false,
+        };
         let deadline = Instant::now() + timeout;
         loop {
             if let Ok(Some(status)) = server.child.try_wait() {
                 return Err(format!("teumi serve exited ({status}); see {}", spec.log.display()));
             }
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+            if answers() {
                 return Ok(server);
             }
             if Instant::now() >= deadline {
                 return Err(format!(
                     "teumi serve did not listen on {} within {}s; see {}",
-                    spec.listen,
+                    spec.socket
+                        .as_ref()
+                        .map_or_else(|| spec.listen.clone(), |s| s.display().to_string()),
                     timeout.as_secs(),
                     spec.log.display()
                 ));
@@ -695,7 +805,32 @@ mod tests {
     }
 
     fn env(url: Option<&str>) -> Env {
-        Env { url: url.map(str::to_string), socket: PathBuf::from("/home/u/.teumi/serve.sock") }
+        Env {
+            url: url.map(str::to_string),
+            socket: PathBuf::from("/home/u/.teumi/serve.sock"),
+            own_socket: PathBuf::from("/home/u/.teumi/run/app-7.sock"),
+            folder: PathBuf::from("/work/a"),
+            ..Env::default()
+        }
+    }
+
+    /// The record of a server in `folder`; `for_app`: another window's own.
+    fn server(folder: &str, for_app: bool) -> ServerRecord {
+        ServerRecord {
+            pid: 1,
+            address: "unix:/home/u/.teumi/run/app-1.sock".into(),
+            working_dir: folder.into(),
+            for_app,
+        }
+    }
+
+    fn bin() -> Option<PathBuf> {
+        Some(PathBuf::from("/opt/teumi"))
+    }
+
+    /// The plan for a server on this window's own socket.
+    fn own() -> Plan {
+        own_socket_plan(&env(None), PathBuf::from("/opt/teumi"))
     }
 
     fn no_probe(_: &str) -> bool {
@@ -756,13 +891,63 @@ mod tests {
     }
 
     #[test]
-    fn a_running_unix_socket_is_preferred_when_no_url_is_set() {
-        let socket = PathBuf::from("/home/u/.teumi/serve.sock");
-        let plan = decide(&args(), &env(None), no_probe, |p| p == socket, no_bin);
+    fn a_server_the_user_started_in_this_folder_is_used() {
+        let env = Env { running: Some(server("/work/a", false)), ..env(None) };
+        let socket = env.socket.clone();
         assert_eq!(
-            plan,
+            decide(&args(), &env, no_probe, |p| p == socket, no_bin),
             Plan::Connect { url: "unix:/home/u/.teumi/serve.sock".into(), source: Source::Running }
         );
+        // `teumi --working-dir <this folder>` is the same folder, not an error.
+        let typed = Args { working_dir: Some("/work/a".into()), ..args() };
+        assert!(matches!(decide(&typed, &env, no_probe, |_| true, no_bin), Plan::Connect { .. }));
+        // A model for the server needs a server started with it.
+        let model = Args { model: Some("m".into()), ..args() };
+        assert_eq!(decide(&model, &env, |_| true, |_| true, bin), own());
+    }
+
+    #[test]
+    fn a_second_window_starts_its_own_server() {
+        for running in [
+            // Another window's own server, in this folder or in another.
+            Some(server("/work/a", true)),
+            Some(server("/work/b", true)),
+            // The user's server for another folder.
+            Some(server("/work/b", false)),
+            // A server from before the record existed.
+            None,
+        ] {
+            let env = Env { running, ..env(None) };
+            let typed = Args { working_dir: Some("/work/a".into()), ..args() };
+            assert_eq!(decide(&args(), &env, |_| true, |_| true, bin), own(), "{env:?}");
+            assert_eq!(decide(&typed, &env, |_| true, |_| true, bin), own(), "{env:?}");
+        }
+    }
+
+    #[test]
+    fn windows_opened_together_do_not_both_take_the_default_address() {
+        let free = decide(&args(), &env(None), |_| false, |_| false, bin);
+        assert!(matches!(&free, Plan::Spawn { socket: None, url, .. } if *url == default_url()));
+        let late = Env { starting: true, ..env(None) };
+        assert_eq!(decide(&args(), &late, |_| false, |_| false, bin), own());
+    }
+
+    #[test]
+    fn a_session_open_in_another_window_is_joined_there() {
+        let holder = server("/work/b", true);
+        let env = Env { holder: Some(holder.clone()), ..env(None) };
+        assert_eq!(
+            decide(&args(), &env, no_probe, no_socket, no_bin),
+            Plan::Connect { url: holder.address, source: Source::Running }
+        );
+    }
+
+    #[test]
+    fn an_own_socket_path_fits_the_system_limit() {
+        let short = own_socket(Path::new("/Users/me/.teumi"), 42);
+        assert_eq!(short, PathBuf::from("/Users/me/.teumi/run/app-42.sock"));
+        let deep = own_socket(&Path::new("/").join("d".repeat(120)), 42);
+        assert!(deep.starts_with(std::env::temp_dir()), "{}", deep.display());
     }
 
     #[test]
@@ -781,9 +966,9 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_socket_falls_back_to_the_websocket_probe() {
-        let plan = decide(&args(), &env(None), |u| u == default_url(), |_| false, no_bin);
-        assert_eq!(plan, Plan::Connect { url: default_url(), source: Source::Running });
+    fn a_taken_port_without_the_socket_is_not_ours() {
+        // Another program, or another user's server, has the default port.
+        assert_eq!(decide(&args(), &env(None), |u| u == default_url(), |_| false, bin), own());
     }
 
     #[test]
@@ -813,7 +998,12 @@ mod tests {
         );
         assert_eq!(
             plan,
-            Plan::Spawn { url: "ws://localhost:7124".into(), listen: "127.0.0.1:7124".into(), bin }
+            Plan::Spawn {
+                url: "ws://localhost:7124".into(),
+                listen: "127.0.0.1:7124".into(),
+                socket: None,
+                bin
+            }
         );
     }
 
@@ -842,9 +1032,9 @@ mod tests {
     }
 
     #[test]
-    fn working_and_sessions_dirs_are_refused_when_attaching() {
+    fn working_and_sessions_dirs_are_refused_with_a_named_server() {
         let a = Args { working_dir: Some("/w".into()), ..args() };
-        match decide(&a, &env(None), |_| true, |_| false, no_bin) {
+        match decide(&a, &env(Some("ws://127.0.0.1:7126")), |_| true, |_| false, no_bin) {
             Plan::Fail { reason } => assert!(reason.contains("--working-dir"), "{reason}"),
             other => panic!("expected a refusal, got {other:?}"),
         }
@@ -1095,7 +1285,7 @@ mod stale_socket_tests {
         assert!(socket.exists(), "the stale file is on disk");
         assert!(!probe_unix(&socket), "a stale socket must not count as running");
 
-        let env = Env { socket: socket.clone(), url: None };
+        let env = Env { socket: socket.clone(), ..Env::default() };
         let plan = decide(
             &parse_args(Vec::<String>::new()).expect("args"),
             &env,

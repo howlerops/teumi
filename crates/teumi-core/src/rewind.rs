@@ -1,105 +1,502 @@
-//! Rewind (Phase-1b C2): restore workspace files from the last checkpoint
-//! and compute where transcript reconstruction should restart. The session
-//! log stays append-only — "abandoned" events remain on disk for audit but
-//! never re-enter context (via `EngineConfig::resume_from_event`).
+//! Going back in a session: its files, its conversation, or both.
+//!
+//! The session log stays append-only. [`rewind_to`] (the app's `/rewind`,
+//! `teumi rewind --turn`) records a [`SessionEvent::Rewound`], so the log
+//! becomes a tree whose left branches stay reachable
+//! (see [`teumi_types::branch`]). [`rewind_last_checkpoint`] (plain `teumi
+//! rewind`, Phase-1b C2) undoes the last tool call that changed files and
+//! computes where the next `--resume` restarts
+//! (`EngineConfig::resume_from_event`).
 
+use crate::engine::{prior_state, resolve_inside, PriorState};
 use crate::{b64, SessionEvent, SessionId, SessionStore};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// A file a finished step changed, with what it held before
+/// ([`crate::Engine::record_prior_files`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PriorFile {
+    /// Absolute, or relative to the working dir.
+    pub path: PathBuf,
+    pub before: Before,
+}
+
+/// What a file held before a step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Before {
+    /// It did not exist.
+    Absent,
+    Content(Vec<u8>),
+    /// It changed, and what it held is not known.
+    Unknown,
+}
+
+/// A place the user can go back to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RewindPoint {
+    /// What [`rewind_to`] takes.
+    pub at: u64,
+    /// The prompt: the conversation goes on from just before it. For a
+    /// branch, the last prompt in it.
+    pub text: String,
+    /// The user turn (1-based), as `/fork` counts them; 0 for a branch.
+    pub turn: u32,
+    /// How many prompts a branch the conversation left holds; `None` for a
+    /// turn of the conversation.
+    pub branch: Option<u32>,
+    /// Files that differ now from how they stood then.
+    pub files: u32,
+}
+
+/// For every place in the log (and its end), how many files stood otherwise
+/// there than they do on disk now.
+fn changed_since(events: &[SessionEvent], working_dir: &Path) -> Vec<u32> {
+    let mut now: BTreeMap<&str, PriorState> = BTreeMap::new();
+    // Files that differ, seen from the place reached so far.
+    let mut differ: BTreeSet<&str> = BTreeSet::new();
+    let mut out = vec![0u32; events.len() + 1];
+    for (i, event) in events.iter().enumerate().rev() {
+        if let SessionEvent::Checkpoint {
+            path,
+            prior_content_b64,
+            uncaptured,
+            ..
+        } = event
+        {
+            let now = now.entry(path).or_insert_with(|| {
+                resolve_inside(working_dir, path)
+                    .map_or(PriorState::Uncaptured, |target| prior_state(&target))
+            });
+            let same = !uncaptured
+                && match (now, prior_content_b64) {
+                    (PriorState::Absent, None) => true,
+                    (PriorState::Captured(now), Some(then)) => now == then,
+                    _ => false,
+                };
+            if same {
+                differ.remove(path.as_str());
+            } else {
+                differ.insert(path);
+            }
+        }
+        out[i] = u32::try_from(differ.len()).unwrap_or(u32::MAX);
+    }
+    out
+}
+
+/// Every place to go back to: the conversation's prompts, newest first, then
+/// the branches earlier rewinds left, newest first.
+/// Reads the files the log names, to say how many differ.
+pub fn rewind_points(events: &[SessionEvent], working_dir: &Path) -> Vec<RewindPoint> {
+    let changed = changed_since(events, working_dir);
+    let live = teumi_types::branch::live_flags(events);
+    let mut points = Vec::new();
+    let mut turn = 0;
+    for (i, event) in events.iter().enumerate() {
+        let SessionEvent::Task { text } = event else {
+            continue;
+        };
+        if live.as_ref().is_some_and(|on| !on[i]) {
+            continue;
+        }
+        turn += 1;
+        if !is_typed(text) {
+            continue;
+        }
+        points.push(RewindPoint {
+            at: i as u64,
+            text: teumi_types::typed_task(text).to_string(),
+            turn,
+            branch: None,
+            files: changed[i],
+        });
+    }
+    points.reverse();
+    for left in teumi_types::branch::left_branches(events) {
+        let prompts: Vec<&str> = left
+            .events
+            .iter()
+            .filter_map(|&i| match &events[i] {
+                SessionEvent::Task { text } if is_typed(text) => {
+                    Some(teumi_types::typed_task(text))
+                }
+                _ => None,
+            })
+            .collect();
+        let Some(last) = prompts.last() else {
+            continue;
+        };
+        points.push(RewindPoint {
+            at: left.at,
+            text: last.to_string(),
+            turn: 0,
+            branch: Some(u32::try_from(prompts.len()).unwrap_or(u32::MAX)),
+            files: changed
+                [usize::try_from(left.at).map_or(events.len(), |at| at.min(events.len()))],
+        });
+    }
+    points
+}
+
+/// Whether a run's first message is the user's: a run Teumi started itself
+/// (a background command ended, a retry) opens with a bracketed note.
+fn is_typed(task: &str) -> bool {
+    !(task.starts_with(teumi_types::JOB_NOTICE_PREFIX)
+        || task.starts_with(teumi_types::RETRY_PREFIX))
+}
+
+/// What to put back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RewindScope {
+    pub conversation: bool,
+    pub files: bool,
+}
+
+/// What [`rewind_to`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rewind {
+    /// The prompt the conversation is back before (it is the user's to send
+    /// again or change); `None` for files only, or for a branch.
+    pub prompt: Option<String>,
+    /// Files put back.
+    pub files: Vec<String>,
+    /// Files that changed since then and stay as they are, with the reason.
+    pub kept: Vec<String>,
+}
+
+/// One file to put back.
+struct Restore {
+    path: String,
+    target: PathBuf,
+    /// `None` deletes the file.
+    content: Option<Vec<u8>>,
+    /// What it holds now, base64; `None` when it does not exist.
+    now: Option<String>,
+}
+
+/// Go back to just before event `at` of the log (an `at` of
+/// [`rewind_points`]): the conversation, the files, or both.
+///
+/// Files go back to what the first checkpoint from `at` on recorded, and
+/// what they hold now is recorded first, so this can be undone the same way.
+/// A file whose earlier or present content was not kept is left alone and
+/// named. When a file cannot be written, the ones before it are put back as
+/// they were and nothing is rewound.
+///
+/// The caller makes sure that no run is writing to the session.
+pub async fn rewind_to(
+    store: &dyn SessionStore,
+    session_id: SessionId,
+    working_dir: &Path,
+    at: u64,
+    scope: RewindScope,
+) -> crate::Result<Rewind> {
+    let refuse = |text: String| crate::Error::Session(text);
+    let events = store.load(session_id).await?;
+    let index = usize::try_from(at)
+        .ok()
+        .filter(|at| *at < events.len())
+        .ok_or_else(|| refuse("that place is not in this session; open the list again".into()))?;
+    if !scope.conversation && !scope.files {
+        return Err(refuse("choose the conversation, the files, or both".into()));
+    }
+    if let Some(text) = crate::handoff::run_refusal(session_id, &events) {
+        return Err(refuse(text));
+    }
+
+    let (restores, kept) = plan_restores(&events[index..], working_dir)?;
+    let changed: Vec<String> = restores.iter().map(|r| r.path.clone()).collect();
+    let mut out = Rewind {
+        prompt: match &events[index] {
+            SessionEvent::Task { text } if scope.conversation => {
+                Some(teumi_types::typed_task(text).to_string())
+            }
+            _ => None,
+        },
+        files: Vec::new(),
+        kept,
+    };
+    if scope.files {
+        if restores.is_empty() && !scope.conversation {
+            return Err(refuse(match out.kept.as_slice() {
+                [] => "no file has changed since then".into(),
+                kept => format!("nothing could be put back: {}", kept.join("; ")),
+            }));
+        }
+        let event_index = store.event_count(session_id).await? + restores.len() as u64;
+        let backups: Vec<SessionEvent> = restores
+            .iter()
+            .map(|r| SessionEvent::Checkpoint {
+                path: r.path.clone(),
+                prior_content_b64: r.now.clone(),
+                event_index,
+                uncaptured: false,
+            })
+            .collect();
+        if !backups.is_empty() {
+            store.append_batch(session_id, &backups).await?;
+        }
+        write_all(&restores)?;
+        out.files = changed.clone();
+    }
+    let note = model_note(&events[index], scope, &changed, &out.kept);
+    store
+        .append(
+            session_id,
+            &SessionEvent::Rewound {
+                at: scope.conversation.then_some(at),
+                files: out.files.clone(),
+                note,
+            },
+        )
+        .await?;
+    Ok(out)
+}
+
+/// The files that differ from how they stood before `since`, and those that
+/// changed but cannot go back.
+fn plan_restores(
+    since: &[SessionEvent],
+    working_dir: &Path,
+) -> crate::Result<(Vec<Restore>, Vec<String>)> {
+    // The first checkpoint of a file says what it held then. One file can be
+    // recorded under two spellings, so files are told apart by location.
+    let mut first: BTreeMap<PathBuf, (&str, Option<&str>, bool)> = BTreeMap::new();
+    let mut kept = Vec::new();
+    for event in since {
+        let SessionEvent::Checkpoint {
+            path,
+            prior_content_b64,
+            uncaptured,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        let Some(target) = resolve_inside(working_dir, path) else {
+            let line = format!("{path} (outside the project folder)");
+            if !kept.contains(&line) {
+                kept.push(line);
+            }
+            continue;
+        };
+        first.entry(target).or_insert((
+            path.as_str(),
+            prior_content_b64.as_deref(),
+            *uncaptured && prior_content_b64.is_none(),
+        ));
+    }
+    let mut restores = Vec::new();
+    for (target, (path, before, unknown)) in first {
+        if unknown {
+            kept.push(format!("{path} (its earlier content was not kept)"));
+            continue;
+        }
+        let now = match prior_state(&target) {
+            PriorState::Absent => None,
+            PriorState::Captured(now) => Some(now),
+            PriorState::Uncaptured => {
+                kept.push(format!("{path} (what it holds now cannot be kept)"));
+                continue;
+            }
+        };
+        if now.as_deref() == before {
+            continue;
+        }
+        let content = match before {
+            None => None,
+            Some(encoded) => Some(b64::decode(encoded).map_err(|e| {
+                crate::Error::Session(format!("checkpoint content undecodable: {e}"))
+            })?),
+        };
+        restores.push(Restore {
+            path: path.to_string(),
+            target,
+            content,
+            now,
+        });
+    }
+    Ok((restores, kept))
+}
+
+/// Write every file, or none: a failure puts back the ones already written.
+fn write_all(restores: &[Restore]) -> crate::Result<()> {
+    for (done, restore) in restores.iter().enumerate() {
+        let Err(e) = put(&restore.target, restore.content.as_deref()) else {
+            continue;
+        };
+        for earlier in &restores[..done] {
+            let now = earlier.now.as_deref().and_then(|now| b64::decode(now).ok());
+            if let Err(e) = put(&earlier.target, now.as_deref()) {
+                tracing::warn!(path = %earlier.path, error = %e, "cannot undo a failed rewind");
+            }
+        }
+        return Err(crate::Error::Session(format!(
+            "cannot put {} back: {e}; nothing was rewound",
+            restore.path
+        )));
+    }
+    Ok(())
+}
+
+/// Give the file this content; `None` deletes it.
+fn put(target: &Path, content: Option<&[u8]>) -> std::io::Result<()> {
+    match content {
+        Some(bytes) => {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(target, bytes)
+        }
+        None => match std::fs::remove_file(target) {
+            // Gone already is what was asked for.
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// What the model has to know: where the files and the conversation it sees
+/// no longer match.
+fn model_note(
+    event: &SessionEvent,
+    scope: RewindScope,
+    changed: &[String],
+    kept: &[String],
+) -> String {
+    const NAMED: usize = 30;
+    let list = |files: &[String]| {
+        let mut names = files[..files.len().min(NAMED)].join(", ");
+        if files.len() > NAMED {
+            names.push_str(&format!(" and {} more", files.len() - NAMED));
+        }
+        names
+    };
+    match (scope.conversation, scope.files) {
+        (true, false) if changed.len() + kept.len() > 0 => {
+            let mut all = changed.to_vec();
+            all.extend_from_slice(kept);
+            format!(
+                "[The user rewound the conversation to this point but kept the files. These \
+                 files hold later changes you no longer see: {}. Read them before you rely on \
+                 or edit them.]",
+                list(&all)
+            )
+        }
+        (false, _) => {
+            let place = match event {
+                SessionEvent::Task { text } => {
+                    let line = teumi_types::typed_task(text).lines().next().unwrap_or("");
+                    let short: String = line.chars().take(80).collect();
+                    format!("before the message \"{short}\"")
+                }
+                _ => "at an earlier point".to_string(),
+            };
+            let mut note = format!(
+                "[The user put these files back to how they were {place}: {}. Read them again \
+                 before you rely on or edit them.",
+                list(changed)
+            );
+            if !kept.is_empty() {
+                note.push_str(&format!(" Not put back: {}.", list(kept)));
+            }
+            note.push(']');
+            note
+        }
+        (true, true) if !kept.is_empty() => format!(
+            "[The user rewound to this point, with the files. These could not be put back and \
+             hold later changes: {}.]",
+            list(kept)
+        ),
+        _ => String::new(),
+    }
+}
 
 /// What a rewind changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RewindOutcome {
-    /// File the checkpoint protected (as recorded in the checkpoint).
-    pub restored_path: String,
+    /// Files put back (as recorded in the checkpoints), deleted ones
+    /// included.
+    pub restored: Vec<String>,
+    /// The ones among them that were deleted: the undone call made them.
+    pub deleted: Vec<String>,
     /// Events from this index onward are abandoned (never re-enter context).
     /// This is the index of the `ToolResult` the checkpoint preceded.
     pub truncated_at_event: u64,
     /// How many events after the truncation point stay in the log unused.
     pub abandoned_events: usize,
-    /// Whether the file was deleted (it did not exist before the checkpointed
-    /// tool ran) rather than rewritten.
-    pub deleted: bool,
 }
 
-/// Find the last `Checkpoint` event in the session, restore the file it
-/// protects (delete it if the checkpoint says the file was new), and return
-/// the truncation point for the next resume.
+/// Undo the last tool call that changed files: restore every file its
+/// checkpoints protect (delete the ones it made), and return the truncation
+/// point for the next resume.
 pub async fn rewind_last_checkpoint(
     store: &dyn SessionStore,
     session_id: SessionId,
     working_dir: &Path,
 ) -> crate::Result<RewindOutcome> {
     let events = store.load(session_id).await?;
-    let Some((_idx, checkpoint)) = events.iter().enumerate().rev().find_map(|(i, e)| match e {
-        SessionEvent::Checkpoint {
-            path,
-            prior_content_b64,
-            event_index,
-            uncaptured,
-        } => Some((
-            i,
-            (
-                path.clone(),
-                prior_content_b64.clone(),
-                *event_index,
-                *uncaptured,
-            ),
-        )),
+    let Some((last, event_index)) = events.iter().enumerate().rev().find_map(|(i, e)| match e {
+        SessionEvent::Checkpoint { event_index, .. } => Some((i, *event_index)),
         _ => None,
     }) else {
         return Err(crate::Error::Session(format!(
             "session {session_id} has no checkpoints — nothing to rewind; \
-             checkpoints are captured before write/edit tools run"
+             checkpoints are captured when a tool changes files"
         )));
     };
-    let (path, prior_b64, event_index, uncaptured) = checkpoint;
+    // One call that changed several files recorded them in a row, all with
+    // the same position.
+    let group: Vec<(&str, Option<&str>, bool)> = events[..=last]
+        .iter()
+        .rev()
+        .map_while(|e| match e {
+            SessionEvent::Checkpoint {
+                path,
+                prior_content_b64,
+                event_index: index,
+                uncaptured,
+            } if *index == event_index => {
+                Some((path.as_str(), prior_content_b64.as_deref(), *uncaptured))
+            }
+            _ => None,
+        })
+        .collect();
 
     // D8: an uncaptured original is neither restorable nor known to be new.
     // Refuse before touching the disk so nothing is lost.
-    if uncaptured && prior_b64.is_none() {
+    if let Some((path, ..)) = group
+        .iter()
+        .find(|(_, prior, uncaptured)| *uncaptured && prior.is_none())
+    {
         return Err(crate::Error::Session(format!(
             "cannot rewind {path}: the original was not captured (too large or \
              unreadable); restore it from git"
         )));
     }
 
-    let target = resolve_under(working_dir, &path)?;
-    let deleted = match prior_b64.as_deref() {
-        Some(b64_body) => {
-            let bytes = b64::decode(b64_body).map_err(|e| {
-                crate::Error::Session(format!("checkpoint content undecodable: {e}"))
-            })?;
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    crate::Error::Session(format!("cannot recreate parent dir: {e}"))
-                })?;
-            }
-            std::fs::write(&target, bytes)
-                .map_err(|e| crate::Error::Session(format!("cannot restore {path}: {e}")))?;
-            false
-        }
-        None => {
-            // The checkpointed tool created this file — rewind deletes it.
-            // Missing-already is fine (user may have removed it since).
-            match std::fs::remove_file(&target) {
-                Ok(()) => true,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                Err(e) => {
-                    return Err(crate::Error::Session(format!(
-                        "cannot delete created file {path}: {e}"
-                    )))
-                }
-            }
-        }
-    };
-
-    let abandoned = events.len().saturating_sub(event_index as usize + 1);
-    Ok(RewindOutcome {
-        restored_path: path,
+    let mut outcome = RewindOutcome {
+        restored: Vec::new(),
+        deleted: Vec::new(),
         truncated_at_event: event_index,
-        abandoned_events: abandoned,
-        deleted,
-    })
+        abandoned_events: events.len().saturating_sub(event_index as usize + 1),
+    };
+    for (path, prior, _) in group {
+        let target = resolve_under(working_dir, path)?;
+        let content = prior
+            .map(b64::decode)
+            .transpose()
+            .map_err(|e| crate::Error::Session(format!("checkpoint content undecodable: {e}")))?;
+        // Missing already is fine (the user may have removed it since).
+        if content.is_none() && target.exists() {
+            outcome.deleted.push(path.to_string());
+        }
+        put(&target, content.as_deref())
+            .map_err(|e| crate::Error::Session(format!("cannot restore {path}: {e}")))?;
+        outcome.restored.push(path.to_string());
+    }
+    Ok(outcome)
 }
 
 /// Where a fork at user turn `turn` cuts a session log (Program V4). A user
@@ -275,9 +672,9 @@ mod tests {
         let outcome = rewind_last_checkpoint(&store, meta.id, dir.path())
             .await
             .unwrap();
-        assert_eq!(outcome.restored_path, "cfg.txt");
+        assert_eq!(outcome.restored, ["cfg.txt"]);
         assert_eq!(outcome.truncated_at_event, 1);
-        assert!(!outcome.deleted);
+        assert!(outcome.deleted.is_empty());
         assert_eq!(std::fs::read(&file).unwrap(), b"original");
     }
 
@@ -315,7 +712,7 @@ mod tests {
         let outcome = rewind_last_checkpoint(&store, meta.id, dir.path())
             .await
             .unwrap();
-        assert!(outcome.deleted);
+        assert_eq!(outcome.deleted, ["created.txt"]);
         assert_eq!(outcome.truncated_at_event, 1);
         assert_eq!(outcome.abandoned_events, 4);
         assert!(!file.exists());
@@ -329,6 +726,224 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no checkpoints"));
+    }
+}
+
+#[cfg(test)]
+mod rewind_to_tests {
+    use super::*;
+    use crate::testing::InMemoryStore;
+
+    const BOTH: RewindScope = RewindScope {
+        conversation: true,
+        files: true,
+    };
+    const TALK: RewindScope = RewindScope {
+        conversation: true,
+        files: false,
+    };
+    const FILES: RewindScope = RewindScope {
+        conversation: false,
+        files: true,
+    };
+
+    struct Session {
+        dir: tempfile::TempDir,
+        store: InMemoryStore,
+        id: SessionId,
+    }
+
+    impl Session {
+        async fn new() -> Self {
+            let store = InMemoryStore::default();
+            let id = store.create_session("t").await.unwrap().id;
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                store,
+                id,
+            }
+        }
+
+        async fn say(&self, text: &str) {
+            let event = SessionEvent::Task { text: text.into() };
+            self.store.append(self.id, &event).await.unwrap();
+        }
+
+        /// The agent writes `text` to `path`, checkpoint first.
+        async fn write(&self, path: &str, text: &str) {
+            let target = self.dir.path().join(path);
+            let event = SessionEvent::Checkpoint {
+                path: path.into(),
+                prior_content_b64: std::fs::read(&target).ok().map(|b| b64::encode(&b)),
+                event_index: self.store.event_count(self.id).await.unwrap() + 1,
+                uncaptured: false,
+            };
+            self.store.append(self.id, &event).await.unwrap();
+            std::fs::write(target, text).unwrap();
+        }
+
+        fn read(&self, path: &str) -> Option<String> {
+            std::fs::read_to_string(self.dir.path().join(path)).ok()
+        }
+
+        async fn points(&self) -> Vec<RewindPoint> {
+            rewind_points(&self.store.load(self.id).await.unwrap(), self.dir.path())
+        }
+
+        async fn at(&self, text: &str) -> u64 {
+            self.points()
+                .await
+                .into_iter()
+                .find(|p| p.text == text)
+                .unwrap()
+                .at
+        }
+
+        async fn rewind(&self, at: u64, scope: RewindScope) -> crate::Result<Rewind> {
+            rewind_to(&self.store, self.id, self.dir.path(), at, scope).await
+        }
+
+        async fn talk(&self) -> Vec<String> {
+            let events = self.store.load(self.id).await.unwrap();
+            teumi_types::branch::live_events(&events)
+                .iter()
+                .filter_map(|e| match e {
+                    SessionEvent::Task { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        async fn note(&self) -> String {
+            match self.store.load(self.id).await.unwrap().last() {
+                Some(SessionEvent::Rewound { note, .. }) => note.clone(),
+                other => panic!("no rewind at the end: {other:?}"),
+            }
+        }
+    }
+
+    async fn two_edits() -> Session {
+        let s = Session::new().await;
+        std::fs::write(s.dir.path().join("a.txt"), "zero").unwrap();
+        s.say("first").await;
+        s.write("a.txt", "one").await;
+        s.say("second").await;
+        s.write("a.txt", "two").await;
+        s.write("new.txt", "made").await;
+        s.write("a.txt", "three").await;
+        s
+    }
+
+    #[tokio::test]
+    async fn both_go_back_and_the_branch_brings_both_forward_again() {
+        let s = two_edits().await;
+        let points = s.points().await;
+        assert_eq!(
+            points
+                .iter()
+                .map(|p| (p.text.as_str(), p.turn, p.files, p.branch))
+                .collect::<Vec<_>>(),
+            [("second", 2, 2, None), ("first", 1, 2, None)]
+        );
+        let done = s.rewind(points[0].at, BOTH).await.unwrap();
+        assert_eq!(done.prompt.as_deref(), Some("second"));
+        assert_eq!(done.files, ["a.txt", "new.txt"]);
+        assert_eq!(s.read("a.txt").as_deref(), Some("one"));
+        assert_eq!(s.read("new.txt"), None);
+        assert_eq!(s.talk().await, ["first"]);
+        assert_eq!(s.note().await, "", "files and conversation agree");
+
+        s.say("other way").await;
+        s.write("a.txt", "four").await;
+        let points = s.points().await;
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[2].text, "second");
+        assert_eq!(points[2].branch, Some(1));
+        assert_eq!(points[2].files, 2);
+        // Back to the end of the branch that was left.
+        let done = s.rewind(points[2].at, BOTH).await.unwrap();
+        assert_eq!(done.prompt, None);
+        assert_eq!(s.read("a.txt").as_deref(), Some("three"));
+        assert_eq!(s.read("new.txt").as_deref(), Some("made"));
+        assert_eq!(s.talk().await, ["first", "second"]);
+        // The left turn stands where these files do: nothing differs.
+        let points = s.points().await;
+        assert_eq!(points[0].files, 2, "{points:?}");
+        // And to the start of everything from there.
+        s.rewind(s.at("first").await, BOTH).await.unwrap();
+        assert_eq!(s.read("a.txt").as_deref(), Some("zero"));
+        assert!(s.talk().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_without_the_other_tells_the_model() {
+        let s = two_edits().await;
+        let at = s.at("second").await;
+        let done = s.rewind(at, TALK).await.unwrap();
+        assert!(done.files.is_empty());
+        assert_eq!(s.read("a.txt").as_deref(), Some("three"));
+        assert_eq!(s.talk().await, ["first"]);
+        let note = s.note().await;
+        assert!(note.contains("a.txt, new.txt"), "{note}");
+
+        let s = two_edits().await;
+        let at = s.at("second").await;
+        let done = s.rewind(at, FILES).await.unwrap();
+        assert_eq!(done.prompt, None);
+        assert_eq!(s.read("a.txt").as_deref(), Some("one"));
+        assert_eq!(s.talk().await, ["first", "second"]);
+        let note = s.note().await;
+        assert!(note.contains("before the message \"second\""), "{note}");
+        // Nothing is left to put back.
+        let err = s.rewind(at, FILES).await.unwrap_err().to_string();
+        assert!(err.contains("no file has changed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_file_whose_earlier_content_is_unknown_stays_and_is_named() {
+        let s = two_edits().await;
+        let event = SessionEvent::Checkpoint {
+            path: "big.bin".into(),
+            prior_content_b64: None,
+            event_index: 9,
+            uncaptured: true,
+        };
+        s.store.append(s.id, &event).await.unwrap();
+        std::fs::write(s.dir.path().join("big.bin"), "kept").unwrap();
+        let done = s.rewind(s.at("second").await, BOTH).await.unwrap();
+        assert_eq!(done.kept, ["big.bin (its earlier content was not kept)"]);
+        assert_eq!(s.read("big.bin").as_deref(), Some("kept"));
+        assert_eq!(s.read("a.txt").as_deref(), Some("one"));
+        assert!(s.note().await.contains("big.bin"));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_puts_the_earlier_ones_back() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "now").unwrap();
+        std::fs::create_dir(dir.path().join("b")).unwrap();
+        let restore = |path: &str, now: Option<String>| Restore {
+            path: path.into(),
+            target: dir.path().join(path),
+            content: Some(b"then".to_vec()),
+            now,
+        };
+        let restores = [restore("a", Some(b64::encode(b"now"))), restore("b", None)];
+        let err = write_all(&restores).unwrap_err().to_string();
+        assert!(err.contains("cannot put b back"), "{err}");
+        assert_eq!(std::fs::read(dir.path().join("a")).unwrap(), b"now");
+    }
+
+    #[tokio::test]
+    async fn runs_teumi_started_are_no_places_but_count_as_turns() {
+        let s = Session::new().await;
+        s.say("[background command bg1 finished, exit code: 0]")
+            .await;
+        s.say("mine").await;
+        let points = s.points().await;
+        assert_eq!(points.len(), 1);
+        assert_eq!((points[0].text.as_str(), points[0].turn), ("mine", 2));
+        assert!(s.rewind(99, BOTH).await.is_err());
     }
 }
 

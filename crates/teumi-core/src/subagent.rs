@@ -118,9 +118,42 @@ impl ChildMeter {
 struct MeteredStore {
     inner: Arc<dyn SessionStore>,
     meter: Arc<ChildMeter>,
+    /// The session that started this child, when both work in one directory:
+    /// a rewind of that session must know what the child's edits replaced.
+    lead: Option<SessionId>,
 }
 
 impl MeteredStore {
+    async fn mirror_checkpoints(&self, id: SessionId, events: &[SessionEvent]) {
+        let Some(lead) = self.lead.filter(|lead| *lead != id) else {
+            return;
+        };
+        for event in events {
+            let SessionEvent::Checkpoint {
+                path,
+                prior_content_b64,
+                uncaptured,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            let mirrored = async {
+                let event = SessionEvent::Checkpoint {
+                    path: path.clone(),
+                    prior_content_b64: prior_content_b64.clone(),
+                    event_index: self.inner.event_count(lead).await? + 1,
+                    uncaptured: *uncaptured,
+                };
+                self.inner.append(lead, &event).await
+            };
+            // The child keeps its own checkpoint, so the edit may go on.
+            if let Err(e) = mirrored.await {
+                tracing::warn!(%path, error = %e, "cannot record a child's edit for /rewind");
+            }
+        }
+    }
+
     fn observe(&self, id: SessionId, events: &[SessionEvent]) {
         let mut s = self.meter.state.lock().unwrap_or_else(|p| p.into_inner());
         if s.session != Some(id) {
@@ -187,6 +220,8 @@ impl SessionStore for MeteredStore {
 
     async fn append(&self, id: SessionId, event: &SessionEvent) -> Result<()> {
         self.inner.append(id, event).await?;
+        self.mirror_checkpoints(id, std::slice::from_ref(event))
+            .await;
         self.observe(id, std::slice::from_ref(event));
         Ok(())
     }
@@ -202,6 +237,7 @@ impl SessionStore for MeteredStore {
 
     async fn append_batch(&self, id: SessionId, events: &[SessionEvent]) -> Result<()> {
         self.inner.append_batch(id, events).await?;
+        self.mirror_checkpoints(id, events).await;
         self.observe(id, events);
         Ok(())
     }
@@ -1218,6 +1254,9 @@ async fn run_child(
     // `steer_agent` pushes into it; the run loop drains it between turns.
     let steer = Arc::new(crate::SteerInbox::new());
     config.steer = Some(Arc::clone(&steer));
+    let lead = owner
+        .session
+        .filter(|_| config.working_dir == parent.config.working_dir);
     let child = Engine {
         selector,
         providers: parent.providers.clone(),
@@ -1225,6 +1264,7 @@ async fn run_child(
         store: Arc::new(MeteredStore {
             inner: Arc::clone(&parent.store),
             meter: Arc::clone(&meter),
+            lead,
         }),
         config,
     };
@@ -3092,6 +3132,35 @@ mod forward_tests {
             Some("reviewer")
         );
         assert_eq!(label_agent("").as_deref(), None);
+    }
+
+    /// A child that edits the lead's own files leaves the lead's session
+    /// what a rewind of it needs.
+    #[tokio::test]
+    async fn a_childs_checkpoints_reach_the_session_that_started_it() {
+        let store = Arc::new(InMemoryStore::default());
+        let lead = store.create_session("lead").await.unwrap().id;
+        let child = MeteredStore {
+            inner: store.clone(),
+            meter: Arc::default(),
+            lead: Some(lead),
+        };
+        let id = child.create_session("child").await.unwrap().id;
+        let task = SessionEvent::Task { text: "t".into() };
+        let edit = SessionEvent::Checkpoint {
+            path: "a.txt".into(),
+            prior_content_b64: Some("b25l".into()),
+            event_index: 7,
+            uncaptured: false,
+        };
+        child.append(id, &task).await.unwrap();
+        child.append(id, &edit).await.unwrap();
+        assert_eq!(store.load(id).await.unwrap().len(), 2);
+        let seen = store.load(lead).await.unwrap();
+        assert!(
+            matches!(&seen[..], [SessionEvent::Checkpoint { path, event_index: 1, .. }] if path == "a.txt"),
+            "{seen:?}"
+        );
     }
 
     /// A child's start names its agent and task, and its finish names the

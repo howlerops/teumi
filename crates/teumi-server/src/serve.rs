@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use teumi_core::instances::ServerRecord;
 use teumi_core::{Engine, SessionId};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -26,8 +27,16 @@ pub struct ServeOptions {
     /// WebSocket bind address, or `Some("disabled")` to run with the Unix
     /// socket only. `None` = the default `127.0.0.1:7699`.
     pub listen: Option<String>,
-    /// Unix-socket path; `None` = `~/.teumi/serve.sock`.
+    /// Unix-socket path; `None` = `~/.teumi/serve.sock`, or a socket of its
+    /// own under `~/.teumi/run/` when another server answers there.
     pub socket: Option<PathBuf>,
+    /// The sessions directory, when other servers may use it too (one per
+    /// terminal window): the server then claims each session it opens.
+    /// `None` = no claims (the engine's store is not shared).
+    pub sessions_dir: Option<PathBuf>,
+    /// A terminal window started this server for itself: it exits when that
+    /// window is gone, and other windows do not attach to it by default.
+    pub for_app: bool,
     /// Device-token directory; `None` = `~/.teumi/clients`.
     pub clients_dir: Option<PathBuf>,
     /// Remote-control bridge base (scheme + host) used by /publish; the
@@ -152,6 +161,49 @@ async fn wait_for_stop() {
     tokio::signal::ctrl_c().await.ok();
 }
 
+/// How often a window's own server checks that the window is still there.
+const PARENT_CHECK: Duration = Duration::from_secs(1);
+
+/// [`wait_for_stop`] for a window's own server, which must not outlive the
+/// window: it also stops on a closed terminal (SIGHUP) and when its parent
+/// process is gone (a killed window cannot stop it).
+async fn wait_for_app_exit() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let parent = std::os::unix::process::parent_id();
+        let orphaned = async {
+            while std::os::unix::process::parent_id() == parent {
+                tokio::time::sleep(PARENT_CHECK).await;
+            }
+        };
+        if let Ok(mut hangup) = signal(SignalKind::hangup()) {
+            tokio::select! {
+                _ = wait_for_stop() => {}
+                _ = hangup.recv() => {}
+                _ = orphaned => {}
+            }
+            return;
+        }
+    }
+    wait_for_stop().await;
+}
+
+/// How long a window's own server may take to end after its cleanup: as long
+/// as the app gives it before a kill.
+const APP_EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// End the process after `grace` if it has not ended by itself: a tool stuck
+/// in a system call (a dead network mount) would keep a server alive that no
+/// window belongs to.
+fn exit_after(grace: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(grace);
+        teumi_core::jobs::stop_all_now();
+        std::process::exit(0);
+    });
+}
+
 /// The addresses a server actually bound (returned by [`bind_server`]).
 pub struct BoundServer {
     /// The session remote control was started for (`--remote-control`).
@@ -197,6 +249,19 @@ impl Drop for BoundServer {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// `~/.teumi/serve.sock`, unless a server already answers there: then a
+/// socket of this process's own, so the running server keeps its address.
+fn default_socket() -> anyhow::Result<PathBuf> {
+    let data_dir = pairing::default_data_dir()?;
+    let path = data_dir.join("serve.sock");
+    if !unix::answers(&path) {
+        return Ok(path);
+    }
+    Ok(data_dir
+        .join("run")
+        .join(format!("serve-{}.sock", std::process::id())))
 }
 
 /// Build the hub over the engine and bind all requested listeners. The
@@ -261,6 +326,21 @@ pub async fn bind_server(engine: Engine, options: &ServeOptions) -> anyhow::Resu
 
     let mut tasks = Vec::new();
 
+    let unix_path = match &options.socket {
+        Some(path) => path.clone(),
+        None => default_socket()?,
+    };
+    let record = ServerRecord {
+        pid: std::process::id(),
+        address: format!("unix:{}", unix_path.display()),
+        working_dir: state.working_dir.clone(),
+        for_app: options.for_app,
+    };
+    // Before the scheduler: it re-arms wakes, and each one needs its session.
+    if let Some(dir) = &options.sessions_dir {
+        state.hub.share_sessions(dir.clone(), record.clone());
+    }
+
     // The automations scheduler (2026-11-11 audit fix): the CRUD path
     // (add/remove/list frames) worked, but this loop - the thing that
     // actually FIRES due automations into fresh sessions - was never
@@ -293,16 +373,13 @@ pub async fn bind_server(engine: Engine, options: &ServeOptions) -> anyhow::Resu
     };
 
     // Unix-socket listener (always on: same frames over NDJSON lines).
-    let unix_path = match &options.socket {
-        Some(path) => Some(path.clone()),
-        None => Some(pairing::default_data_dir()?.join("serve.sock")),
-    };
-    if let Some(path) = &unix_path {
-        let listener = unix::bind_private_socket(path)?;
-        tasks.push(tokio::spawn(unix::run_unix_listener(
-            listener,
-            Arc::clone(&state),
-        )));
+    let listener = unix::bind_private_socket(&unix_path)?;
+    tasks.push(tokio::spawn(unix::run_unix_listener(
+        listener,
+        Arc::clone(&state),
+    )));
+    if let Err(error) = record.write(&unix_path) {
+        tracing::warn!(%error, "server record not written; new windows start their own server");
     }
 
     // Remote control at start, once the listeners are up (same tunnel path
@@ -333,7 +410,7 @@ pub async fn bind_server(engine: Engine, options: &ServeOptions) -> anyhow::Resu
     Ok(BoundServer {
         serve_session,
         ws_addr,
-        unix_path,
+        unix_path: Some(unix_path),
         tasks,
         state,
     })
@@ -343,16 +420,14 @@ pub async fn bind_server(engine: Engine, options: &ServeOptions) -> anyhow::Resu
 pub async fn run_serve(engine: Engine, options: &ServeOptions) -> anyhow::Result<()> {
     let data_dir = pairing::default_data_dir()?;
     pairing::create_private_dir(&data_dir)?;
-    let pid_path = data_dir.join("serve.pid");
-    std::fs::write(&pid_path, std::process::id().to_string())?;
-
-    let server = match bind_server(engine, options).await {
-        Ok(server) => server,
-        Err(e) => {
-            let _ = std::fs::remove_file(&pid_path);
-            return Err(e);
-        }
-    };
+    let server = bind_server(engine, options).await?;
+    // The pid file belongs to the server on the default socket: a second
+    // server neither replaces nor removes it.
+    let pid_path = (server.unix_path.as_deref() == Some(data_dir.join("serve.sock").as_path()))
+        .then(|| data_dir.join("serve.pid"));
+    if let Some(path) = &pid_path {
+        std::fs::write(path, std::process::id().to_string())?;
+    }
 
     let ws_part = server
         .ws_addr
@@ -368,7 +443,11 @@ pub async fn run_serve(engine: Engine, options: &ServeOptions) -> anyhow::Result
         std::process::id()
     );
 
-    wait_for_stop().await;
+    if options.for_app {
+        wait_for_app_exit().await;
+    } else {
+        wait_for_stop().await;
+    }
     server.begin_exit();
     if let Some(hook) = &options.handoff_on_exit {
         let timeout = options.handoff_timeout.unwrap_or(DEFAULT_HANDOFF_TIMEOUT);
@@ -377,11 +456,19 @@ pub async fn run_serve(engine: Engine, options: &ServeOptions) -> anyhow::Result
     // Give in-flight frames a beat, then clean up.
     tokio::time::sleep(Duration::from_millis(50)).await;
     server.shutdown();
+    server.state.hub.interrupt_all();
+    server.state.hub.release_sessions();
     if let Some(path) = &server.unix_path {
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(ServerRecord::path_for(path));
     }
-    let _ = std::fs::remove_file(&pid_path);
+    if let Some(path) = &pid_path {
+        let _ = std::fs::remove_file(path);
+    }
     println!("teumi serve stopped");
+    if options.for_app {
+        exit_after(APP_EXIT_GRACE);
+    }
     Ok(())
 }
 

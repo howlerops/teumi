@@ -27,7 +27,10 @@ One vocabulary for both transports: `teumi-protocol::Frame`, tagged
 - WebSocket: one JSON `Frame` per text message (default
   `ws://127.0.0.1:7699`, override with `--listen <ADDR>` or disable with
   `--listen disabled`).
-- Unix socket: one JSON `Frame` per line (NDJSON) on `~/.teumi/serve.sock`.
+- Unix socket: one JSON `Frame` per line (NDJSON) on `~/.teumi/serve.sock`
+  (`--socket <PATH>` picks another). When a server already answers there, the
+  next one listens on `~/.teumi/run/serve-<pid>.sock` instead. The `.json`
+  file next to a socket names the server's process and folder.
 
 Every connection starts with a `hello` frame and gets `welcome`:
 
@@ -98,8 +101,12 @@ The token lives in `~/.teumi/clients/<name>.token` as
 ```
 
 Tokens are shown once at mint time; revoke stops the device at the next
-hello. `teumi serve` writes `~/.teumi/serve.pid` and removes the socket
-+ pid file on ctrl+c.
+hello. `teumi serve` on the default socket writes `~/.teumi/serve.pid`, and
+removes the socket + pid file on ctrl+c.
+
+Servers share the sessions directory. The one a session is open in holds
+`<sessions dir>/<id>.lock`; another refuses to attach to or run it (error kind
+`conflict`) until that server stops or deletes the session.
 
 ## Runbooks
 
