@@ -1619,10 +1619,12 @@ fn build_agent_opt(
         })),
         // Set below, once the providers that built are known (see `authed`).
         provider_lookup: None,
-        // No output cap is configured yet and the catalog carries no
-        // per-model output limit: every turn keeps the engine's default.
-        max_output_tokens: None,
-        output_limit_lookup: None,
+        // Output cap: config `max_output_tokens`, else the catalog's limit
+        // for the model (none is listed today), else the engine's 8192.
+        max_output_tokens: cfg.max_output_tokens,
+        output_limit_lookup: Some(Arc::new(|model: &str| {
+            teumi_router::lookup(model).and_then(|info| info.max_output_tokens)
+        })),
         // The run loop fills this on the handle it gives to tools.
         spent_usd: 0.0,
         // Honors a prior `teumi rewind` of this session (C2): the

@@ -56,6 +56,10 @@ pub struct Config {
     /// reasoning display can show, not billing. See docs/CONFIG.md.
     #[serde(default)]
     pub reasoning_summary: bool,
+    /// Output-token cap per model response (reasoning included). Unset =
+    /// the catalog's `max_output_tokens` for the model, else 8192.
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
     /// Fix rounds the reviewer may request per run (default 1).
     #[serde(default)]
     pub review_max_rounds: Option<u32>,
