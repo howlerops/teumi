@@ -230,8 +230,8 @@ try {
   check("the filter reads GitHub pages of 100, at most three", ghPaths.some((r) => r.query.includes("per_page=100"))
     && ghPaths.filter((r) => r.query.includes("per_page=100")).length === 3 * 2 /* two filtered requests, three pages each */,
     String(ghPaths.filter((r) => r.query.includes("per_page=100")).length));
-  check("every GitHub call carries the modron-bridge user agent and the GitHub accept type",
-    ghRequests.every((r) => r.ua === "modron-bridge" && r.accept === "application/vnd.github+json"));
+  check("every GitHub call carries the teumi-bridge user agent and the GitHub accept type",
+    ghRequests.every((r) => r.ua === "teumi-bridge" && r.accept === "application/vnd.github+json"));
   const badAccount = await call(A.base, `/api/github/repos?account=zz`, { cookie });
   check("a malformed account id is 400", badAccount.status === 400, String(badAccount.status));
   const missingAccount = await call(A.base, `/api/github/repos?account=${"0".repeat(32)}`, { cookie });

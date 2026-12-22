@@ -17,21 +17,21 @@
 # deprecated formula that only depends on this one.
 class Teumi < Formula
   desc "Token-efficient Rust AI coding agent harness"
-  homepage "https://github.com/jbeck018/teumi"
+  homepage "https://github.com/howlerops/teumi"
   version "0.1.8"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/jbeck018/teumi/releases/download/v0.1.8/teumi-aarch64-apple-darwin.tar.gz"
-      sha256 "FILL_FROM_SHA256SUMS_teumi-aarch64-apple-darwin"
+      url "https://github.com/howlerops/teumi/releases/download/v0.1.8/teumi-aarch64-apple-darwin.tar.gz"
+      sha256 "b2fb078ba39fb12afcfc792fd4a5602a6d85cc40a40b81b51a9a90a66af56ecf"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/jbeck018/teumi/releases/download/v0.1.8/teumi-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "FILL_FROM_SHA256SUMS_teumi-x86_64-unknown-linux-gnu"
+      url "https://github.com/howlerops/teumi/releases/download/v0.1.8/teumi-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "8a65947c689e107ea232aa803182f3c66bb7e408169364b5dfb2ec4183f89193"
     end
   end
 

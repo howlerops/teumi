@@ -1,5 +1,5 @@
 {
-  // modron cloud container: a Worker that wakes one `modron serve`
+  // Teumi cloud container: a Worker that wakes one `teumi serve`
   // Container per cloud run and lets it sleep when idle. Requires Cloudflare
   // Containers. Deployed by .github/workflows/cloud-deploy.yml (manual).
   // Its one secret, set by the workflow from the repository secret WAKE_TOKEN
@@ -10,20 +10,20 @@
   // UNVERIFIED against a live deploy: the Container class shape follows the
   // Containers docs (a Durable Object with ctx.container), but the image
   // build context (Dockerfile's directory vs. repo root) is not confirmed.
-  "name": "modron-container",
+  "name": "teumi-container",
   "main": "src/worker.ts",
   "compatibility_date": "2026-11-01",
   "durable_objects": {
     "bindings": [
-      { "name": "MODRON_AGENT", "class_name": "ModronAgent" }
+      { "name": "TEUMI_AGENT", "class_name": "TeumiAgent" }
     ]
   },
   "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["ModronAgent"] }
+    { "tag": "v1", "new_sqlite_classes": ["TeumiAgent"] }
   ],
   "containers": [
     {
-      "class_name": "ModronAgent",
+      "class_name": "TeumiAgent",
       "image": "./Dockerfile",
       "max_instances": 5
     }

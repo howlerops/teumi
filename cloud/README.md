@@ -9,7 +9,7 @@ teumi protocol between `teumi serve` (any machine) and any browser.
 ```sh
 cd cloud/bridge
 npx wrangler login    # once
-npx wrangler deploy   # prints https://modron-bridge.<you>.workers.dev
+npx wrangler deploy --env production   # https://bridge.howlerops.com (also https://modron-bridge.<you>.workers.dev)
 ```
 
 ## Open a session from anywhere
@@ -17,7 +17,7 @@ npx wrangler deploy   # prints https://modron-bridge.<you>.workers.dev
 On the machine running `teumi serve` (TUI or `teumi chat`):
 
 ```
-/remote-control wss://modron-bridge.<you>.workers.dev
+/remote-control wss://bridge.howlerops.com
 ```
 
 Open the printed URL on any device. `/s/<key>` redirects to the unified web

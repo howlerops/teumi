@@ -82,7 +82,7 @@ hand-off has a 30 second limit.
 
 Actions > "Cloud container deploy" > Run workflow. Inputs:
 
-- `environment`: default `preview`. Deploys the Worker `modron-container-<environment>`.
+- `environment`: default `preview`. Deploys the Worker `teumi-container-<environment>`.
 - `confirm`: must be exactly `deploy`.
 
 The run builds the server binary, copies it to `cloud/container/.build/`,
@@ -91,8 +91,8 @@ and sets `WAKE_TOKEN`. Nothing runs on push.
 
 ## What gets created in the Cloudflare account
 
-- A Worker `modron-container-<environment>` with a Durable Object class
-  `ModronAgent` (SQLite, one per run id) and a container image built from
+- A Worker `teumi-container-<environment>` with a Durable Object class
+  `TeumiAgent` (SQLite, one per run id) and a container image built from
   `Dockerfile`.
 - The Worker secret `WAKE_TOKEN`. Container image storage in the account's
   Cloudflare registry, which Wrangler manages.
@@ -106,7 +106,7 @@ Check current Containers pricing before deploying.
 ## Remove it
 
     cd cloud/container
-    npx wrangler@4.160.0 delete --name modron-container-<environment>
+    npx wrangler@4.160.0 delete --name teumi-container-<environment>
 
 Then remove the bridge's `CONTAINER_URL` and `WAKE_TOKEN` secrets (cloud runs
 answer 503 without them). The image and any Durable Object storage are removed

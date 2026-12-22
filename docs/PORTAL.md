@@ -73,7 +73,7 @@ invited approvers get 403. Routes: `GET`/`POST /api/github/accounts`,
 by 50). GitHub OAuth (needs an OAuth app's client id) is later.
 
 Tokens never reach a browser. GitHub is called only at `https://api.github.com`
-with a 10 second timeout and the `modron-bridge` user agent.
+with a 10 second timeout and the `teumi-bridge` user agent.
 
 ## Cloud runs and secrets (PLAN 10.10)
 

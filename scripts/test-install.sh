@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Offline test of install.sh: a fake `curl` serves release assets from a
-# fixture directory, so the repo fallback (jbeck018/teumi -> jbeck018/modron)
+# fixture directory, so the repo fallback (howlerops/teumi -> jbeck018/modron)
 # and the archive fallback (teumi-<target> -> modron-<target>) can be checked
 # without a network. Run: scripts/test-install.sh
 set -euo pipefail
@@ -62,7 +62,7 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 run_install() { PATH="$ROOT/bin:$PATH" FIXTURES="$FIXTURES" TEUMI_INSTALL_DIR="$INSTALL" bash "$INSTALL_SH" >"$ROOT/out.txt" 2>&1 || { cat "$ROOT/out.txt" >&2; fail "install.sh exited non-zero ($1)"; }; }
 
 # 1. New repo, teumi archive: teumi + teumi-app-tui + a modron link.
-FIXTURES="$ROOT/f1"; INSTALL="$ROOT/i1"; make_release jbeck018_teumi teumi
+FIXTURES="$ROOT/f1"; INSTALL="$ROOT/i1"; make_release howlerops_teumi teumi
 run_install "new repo"
 [ "$("$INSTALL/teumi")" = "teumi 9.9.9" ] || fail "teumi not installed"
 [ -x "$INSTALL/teumi-app-tui" ] || fail "teumi-app-tui not installed"
@@ -73,7 +73,7 @@ echo "ok: new repo, teumi archive"
 FIXTURES="$ROOT/f2"; INSTALL="$ROOT/i2"; make_release jbeck018_modron teumi
 run_install "old repo"
 [ "$("$INSTALL/teumi")" = "teumi 9.9.9" ] || fail "fallback repo not used"
-grep -q "no teumi-$TARGET.tar.gz in jbeck018/teumi" "$ROOT/out.txt" || fail "no note about the missing first repo"
+grep -q "no teumi-$TARGET.tar.gz in howlerops/teumi" "$ROOT/out.txt" || fail "no note about the missing first repo"
 echo "ok: fallback to jbeck018/modron"
 
 # 3. A release from before the rename (modron archive only): installed as-is.
@@ -85,15 +85,15 @@ run_install "pre-rename release"
 echo "ok: pre-rename release installed under its own names"
 
 # 4. A plain old `modron` file is replaced by the link.
-FIXTURES="$ROOT/f4"; INSTALL="$ROOT/i4"; make_release jbeck018_teumi teumi
+FIXTURES="$ROOT/f4"; INSTALL="$ROOT/i4"; make_release howlerops_teumi teumi
 mkdir -p "$INSTALL"; printf 'old' > "$INSTALL/modron"
 run_install "replace old file"
 [ "$(readlink "$INSTALL/modron")" = "teumi" ] || fail "old modron file not replaced by the link"
 echo "ok: old modron file replaced by the link"
 
 # 5. A tampered archive is fatal, never skipped.
-FIXTURES="$ROOT/f5"; INSTALL="$ROOT/i5"; make_release jbeck018_teumi teumi
-printf 'tamper' >> "$FIXTURES/jbeck018_teumi/teumi-$TARGET.tar.gz"
+FIXTURES="$ROOT/f5"; INSTALL="$ROOT/i5"; make_release howlerops_teumi teumi
+printf 'tamper' >> "$FIXTURES/howlerops_teumi/teumi-$TARGET.tar.gz"
 if PATH="$ROOT/bin:$PATH" FIXTURES="$FIXTURES" TEUMI_INSTALL_DIR="$INSTALL" bash "$INSTALL_SH" >"$ROOT/out.txt" 2>&1; then
   fail "a checksum mismatch must fail the install"
 fi
