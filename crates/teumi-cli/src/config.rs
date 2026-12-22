@@ -344,7 +344,8 @@ pub struct PairConfig {
     pub partner: Option<String>,
     /// Model turns the partner may take per hand-off (default 80).
     pub partner_max_turns: Option<u32>,
-    /// Token budget per hand-off (default 200000, the delegate maximum).
+    /// Price-weighted token budget per hand-off (default 1000000; cache
+    /// reads count 0.1, output 5). At the limit the partner checks in.
     pub partner_budget_tokens: Option<u64>,
     /// What the partner gets with a task: `full` (default) sends the lead's
     /// conversation so far; `brief` sends only the lead's written brief.

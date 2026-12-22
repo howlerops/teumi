@@ -1671,6 +1671,10 @@ fn build_agent_opt(
         personas: Default::default(),
         role_prompt: String::new(),
         keep_warm: None,
+        // The session's own budget counts raw tokens and never checks in;
+        // its delegated children get both (see `subagent::child_config`).
+        weighted_budget: false,
+        limit_check_in: false,
         subagent_depth: 0,
         background_subagents: Default::default(),
         roles: config::model_roles(cfg),

@@ -1108,6 +1108,16 @@ pub struct EngineConfig {
     /// providers keep no cache this would refresh. Sub-agents never
     /// inherit it.
     pub keep_warm: Option<std::time::Duration>,
+    /// Count `max_total_tokens` by price weight (cache reads x0.1, output
+    /// x5; see [`budget::cost_weighted_tokens`]) instead of raw tokens.
+    /// Set for delegated children only (default `false`: the lead counts
+    /// every raw token).
+    pub weighted_budget: bool,
+    /// When the run stops at `max_turns` or `max_total_tokens`, make one
+    /// tool-less turn asking the model for a short status (what is done,
+    /// what is left), which becomes the run's answer. Set for `delegate`
+    /// children so a paused child checks in with its lead (default `false`).
+    pub limit_check_in: bool,
 }
 
 /// Per-tier ordered fallback candidates for [`EngineConfig::tier_fallbacks`].
@@ -1231,6 +1241,8 @@ impl Default for EngineConfig {
             roles: ModelRoles::default(),
             reasoning_summary: false,
             keep_warm: None,
+            weighted_budget: false,
+            limit_check_in: false,
         }
     }
 }

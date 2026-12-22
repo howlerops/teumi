@@ -1107,6 +1107,9 @@ impl Engine {
         // instability (cache busts), visible in TurnTrace records.
         let prompt_hash = prompt_wire_hash(&system, &tool_specs);
         let mut state = RunLoopState::new(transcript, self.config.max_total_tokens);
+        if self.config.weighted_budget {
+            state.governor = BudgetGovernor::new_weighted(self.config.max_total_tokens);
+        }
         state.current_plan = initial_plan;
         // G8: a lead run starts a fresh board (a partner's run keeps its seat).
         if let Some(intercom) = self.config.intercom.as_ref().filter(|i| i.seat.is_none()) {
@@ -1377,7 +1380,124 @@ impl Engine {
             // remove it with the run.
             let _ = std::fs::remove_dir_all(Self::spec_scratch_dir(session_id));
         }
+        if self.config.limit_check_in
+            && matches!(state.stop_label, "max_turns" | "budget_exhausted")
+        {
+            self.limit_status_turn(session_id, task, &system, &mut state)
+                .await?;
+        }
         self.finalize_run(session_id, &mut state).await
+    }
+
+    /// A delegated child stopped at its turn or token limit (see
+    /// [`EngineConfig::limit_check_in`]): one tool-less turn asks it for a
+    /// short status, which replaces the run's answer so the lead learns what
+    /// is done and what is left. The ask and the reply are logged like any
+    /// message, so a later resume of this session continues after them.
+    /// Best-effort: a provider failure keeps the last answer. Store errors
+    /// propagate.
+    async fn limit_status_turn(
+        &self,
+        session_id: SessionId,
+        task: &str,
+        system: &str,
+        state: &mut RunLoopState,
+    ) -> Result<()> {
+        let limit = if state.stop_label == "max_turns" {
+            format!("your turn limit ({} turns)", self.config.max_turns)
+        } else {
+            format!(
+                "your token budget ({} weighted tokens)",
+                self.config.max_total_tokens
+            )
+        };
+        let ask = Message::user(format!(
+            "You reached {limit} and must stop now; your lead decides whether you continue. \
+             Without calling tools, reply in under 120 words:\n\
+             Done: what you finished (files, checks that pass).\n\
+             Left: what remains, as concrete next steps.\n\
+             State: anything half-done the next step must know (a failing test, an edit in progress)."
+        ));
+        self.store
+            .append(
+                session_id,
+                &SessionEvent::Message {
+                    parent_id: None,
+                    message: ask.clone(),
+                },
+            )
+            .await?;
+        state.transcript.push(ask);
+        let context_tokens = estimate_context_tokens(system, &[], &state.transcript);
+        let choice = self.selector.select(&SelectRequest {
+            task: task.to_string(),
+            action: ActionKind::Chat,
+            context_tokens,
+            budget_remaining_usd: None,
+        });
+        // The run's model; an auth fallback the run switched to wins.
+        let choice = match state.run_tier_override.as_ref() {
+            Some((primary, fallback)) if *primary == choice.model => fallback.clone(),
+            _ => choice,
+        };
+        let (provider, model) = self.resolve_provider(&choice)?;
+        let (messages, uncached_tail) = self.turn_messages(state);
+        let request = Arc::new(TurnRequest {
+            model: model.clone(),
+            system: system.to_string(),
+            messages,
+            // No tools: a call made here could not be serviced.
+            tools: Vec::new(),
+            max_tokens: MAX_OUTPUT_TOKENS,
+            effort: self.config.effort,
+            reasoning_summary: self.config.reasoning_summary,
+            uncached_tail,
+        });
+        let response = match provider.turn(request).await {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::warn!(error = %err, "limit status turn failed; keeping the last answer");
+                return Ok(());
+            }
+        };
+        state.turns += 1;
+        state.governor.feed_turn(response.usage);
+        add_usage(&mut state.total, &response.usage);
+        self.store
+            .append(
+                session_id,
+                &SessionEvent::Usage {
+                    model: model.clone(),
+                    usage: response.usage,
+                },
+            )
+            .await?;
+        if !state.models_used.contains(&model) {
+            state.models_used.push(model.clone());
+        }
+        state.spend_usd += self.turn_cost_usd(&model, &response.usage);
+        let assistant = Message {
+            role: Role::Assistant,
+            content: response.text.clone(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            attachments: Vec::new(),
+            provider_blocks: response.provider_blocks.clone(),
+        };
+        self.store
+            .append(
+                session_id,
+                &SessionEvent::Message {
+                    parent_id: None,
+                    message: assistant.clone(),
+                },
+            )
+            .await?;
+        state.transcript.push(assistant);
+        if !response.text.trim().is_empty() {
+            state.answer = response.text;
+        }
+        Ok(())
     }
 
     /// The session's current plan: the latest `Plan` event, `None` when no

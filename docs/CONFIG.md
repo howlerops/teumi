@@ -284,8 +284,8 @@ Turn it off for one run with `--no-pair`, or for good with `enabled = false`.
 | `enabled` | bool | unset (automatic) | `true` always tries pair mode, `false` never does. |
 | `lead` | string (model id) | the run's model if you chose one (`--model`, `default_model`, `--provider`), else the strongest model you are signed in to | Lead model. |
 | `partner` | string (model id) | picked as above | Partner model. Must be a model your providers reach. |
-| `partner_max_turns` | integer | 80 | Model turns the partner may take per hand-off (at most 200). |
-| `partner_budget_tokens` | integer | 200000 | Token budget per hand-off (at most 200000). |
+| `partner_max_turns` | integer | 80 | Model turns the partner may take per hand-off (at most 200). At the limit the partner checks in (see below). |
+| `partner_budget_tokens` | integer | 1000000 | Token budget per hand-off, price-weighted: uncached input counts 1, cache reads 0.1, output 5 (cache writes count 1). A partner re-sending a large cached conversation each turn spends little of it. At most 50000000. At the limit the partner checks in (see below). |
 | `persistent` | bool | `true` | The partner keeps its session across hand-offs, so it remembers its own earlier work and gets only the lead's new messages. |
 | `policy` | string | `auto` | Delegation policy, in pair mode only (it does nothing when pair mode is off). `auto` (the default): after a lead turn whose test or build output shows at least `auto_min_units` separately failing test files or modules (cargo, pytest, jest, vitest, go, tsc), teumi sends the lead ONE short steer (once per run) suggesting a parallel `delegate` batch with a `tasks` list, one task per unit or small group, to the partner. The steer also tells the lead to keep items whose files carry explicit contracts (doc-comment rules, SPEC.md), names the contract-heavy files it found among the failing ones, and reminds the lead to review the partner's diffs against those contracts. A search that hits many files never triggers a delegation steer: evals showed that delegating many hits of one mechanical pattern cost about 4x what one pass does. When a search hits at least `auto_min_units` files and no test failures show, the one steer instead suggests doing a uniform edit in one pass (a short script, `sed`, or a bulk replace tool if one exists). Nothing is sent after the lead has delegated. `off`: the lead decides alone. |
 | `auto_min_units` | integer | `6` | Failing test files or modules (or, for the one-pass hint, files hit by a search) at which `policy = "auto"` steers. |
@@ -296,6 +296,24 @@ Turn it off for one run with `--no-pair`, or for good with `enabled = false`.
 
 An agent named `partner` in your agent files or `[agents.partner]` replaces the
 built-in one.
+
+**When a partner (or any `delegate` subagent) reaches its turn limit or token
+budget with work left**, it does not just stop: it makes one tool-less turn
+reporting what it finished and what is left, and the `delegate` result is a
+check-in marked `PAUSED at its turn limit` (or `token budget`) with that status
+and an id. In a `tasks` batch the item shows as `paused at limit`, apart from
+items that failed. The lead decides:
+
+- keep going: `delegate {"continue": "<id>"}` (optionally with `task` as extra
+  guidance) resumes the same child session where it stopped, in the same place,
+  with a fresh allowance of the same size. With `intercom = "branches"` the item's
+  worktree is kept while it is paused, and the continued item is merged into the
+  lead's tree when it finishes, like any batch item. A child that reaches the
+  limit again checks in again under the same id.
+- or do the rest itself, or drop it.
+
+The run's spend cap (`max_cost_usd`) and the lead's own `max_total_tokens`
+(which counts the partner's raw tokens) still apply as backstops.
 
 ## [judge]
 
@@ -334,7 +352,7 @@ persona name in its `persona` argument.
 | `allow` | list of tool names | `[]` | Added to the `--allow` list. |
 | `deny` | list of tool names | `[]` | Added to the `--deny` list. Deny wins. |
 | `tools` | list of tool names | every tool | As a subagent, the only tools it may use. A `delegate` call can narrow this. |
-| `budget_tokens` | integer | 100000 | As a subagent, the token budget when the call names none. |
+| `budget_tokens` | integer | 100000 | As a subagent, the token budget when the call names none (price-weighted: cache reads count 0.1, output 5; max 50000000). At the limit it checks in and can be continued (see `[pair]`). |
 | `max_turns` | integer | 24 | As a subagent, the model turns it may take per call (at most 200). |
 | `full_context` | bool | `false` | As a subagent, it gets the lead's conversation so far ahead of each task, not only the task. |
 | `persistent` | bool | `false` | As a subagent, it keeps one session per lead session: each single `delegate` call continues its earlier work (batch, background and isolated calls start fresh). |
@@ -364,7 +382,7 @@ You are a code reviewer. ...
 | `deny` | list | `[]` | Added to the deny list (`disallowed_tools` also works). |
 | `model` | model id, a family (`opus`, `sonnet`, `haiku`, `fable`) or `inherit` | routed as usual | Forces the agent's model. A family picks its newest catalog model. |
 | `provider` | string | the catalog provider of `model` | Provider for the model. |
-| `budget_tokens` | integer | 100000 | Token budget when the call names none (max 200000). |
+| `budget_tokens` | integer | 100000 | Token budget when the call names none, price-weighted like `partner_budget_tokens` (max 50000000). A subagent that reaches it, or `max_turns`, checks in and can be continued (see `[pair]`). |
 | `max_turns` | integer | 24 | Model turns per call (max 200). `maxTurns` also works. |
 | `full_context` | `true` or `false` | `false` | Send the lead's conversation so far with each task (newest 240k characters). |
 | `persistent` | `true` or `false` | `false` | Keep one session per lead session across calls; later calls get only the lead's new messages. |

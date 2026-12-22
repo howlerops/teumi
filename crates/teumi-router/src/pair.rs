@@ -24,8 +24,11 @@ pub const PARTNER_AGENT: &str = "partner";
 /// Model turns the partner may take per hand-off, by default.
 pub const DEFAULT_PARTNER_MAX_TURNS: u32 = 80;
 
-/// Token budget per hand-off, by default (the `delegate` maximum).
-pub const DEFAULT_PARTNER_BUDGET_TOKENS: u64 = 200_000;
+/// Token budget per hand-off, by default, in price-weighted tokens (cache
+/// reads count a tenth, output five times; see
+/// `teumi_core::budget::cost_weighted_tokens`). A partner that reaches it
+/// pauses and asks the lead whether to keep going.
+pub const DEFAULT_PARTNER_BUDGET_TOKENS: u64 = 1_000_000;
 
 /// Smallest context window a partner may have, in tokens.
 pub const MIN_PARTNER_WINDOW: u64 = 100_000;

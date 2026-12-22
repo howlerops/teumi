@@ -19,6 +19,16 @@ fn engine_with(
     dir: &Path,
     intercom: Option<IntercomCtx>,
 ) -> Arc<Engine> {
+    engine_with_partner(mock, tools, dir, intercom, Default::default())
+}
+
+fn engine_with_partner(
+    mock: Arc<MockProvider>,
+    tools: Vec<Arc<dyn Tool>>,
+    dir: &Path,
+    intercom: Option<IntercomCtx>,
+    partner: teumi_core::PersonaSpec,
+) -> Arc<Engine> {
     let mut providers: HashMap<String, Arc<dyn teumi_core::ModelProvider>> = HashMap::new();
     providers.insert("mock".into(), mock);
     let mut registry = ToolRegistry::new();
@@ -26,7 +36,7 @@ fn engine_with(
         registry.register(tool);
     }
     let mut personas = std::collections::BTreeMap::new();
-    personas.insert("partner".to_string(), teumi_core::PersonaSpec::default());
+    personas.insert("partner".to_string(), partner);
     Arc::new(Engine {
         selector: Arc::new(StaticSelector::new("mock-model", "mock")),
         providers,
@@ -744,4 +754,72 @@ fn the_added_prompt_text_stays_small() {
     );
     assert!(board_tool < 420, "board tool schema is {board_tool} tokens");
     assert!(note(IntercomMode::Branches) < 90);
+}
+
+#[tokio::test]
+async fn a_paused_branches_item_keeps_its_worktree_and_a_continue_merges_it() {
+    let dir = repo();
+    let mock = Arc::new(
+        MockProvider::new()
+            // The item: two turns of work, then its limit and a status.
+            .then_tool_call("w1", "write", json!({"path": "a.txt", "content": "a\n"}))
+            .then_tool_call("w2", "write", json!({"path": "c.txt", "content": "c\n"}))
+            .then_text("Done: a and c. Left: b.")
+            // The continue: the rest, then its report.
+            .then_tool_call("w3", "write", json!({"path": "b.txt", "content": "b\n"}))
+            .then_text("b written; all done"),
+    );
+    let hub = Intercom::new(IntercomMode::Branches, Duration::from_millis(50));
+    let engine = engine_with_partner(
+        mock,
+        vec![Arc::new(WriteTool), Arc::new(BoardTool)],
+        dir.path(),
+        Some(IntercomCtx::lead(Arc::clone(&hub))),
+        teumi_core::PersonaSpec {
+            max_turns: Some(2),
+            ..Default::default()
+        },
+    );
+    let ctx = ToolCtx {
+        working_dir: dir.path().to_path_buf(),
+        sandbox: Default::default(),
+        engine: Some(Arc::clone(&engine)),
+        session_id: None,
+    };
+    let (err, said) = run(
+        &batch(),
+        &ctx,
+        json!({"tasks": [{"task": "write a, b and c"}]}),
+    )
+    .await;
+    assert!(!err, "a pause is not a failure: {said}");
+    assert!(said.contains("1 paused at a limit (item 1"), "{said}");
+    assert!(said.contains("0 not merged, 1 paused."), "{said}");
+    assert!(
+        said.contains("not merged yet (paused at its limit)"),
+        "{said}"
+    );
+    assert!(
+        !dir.path().join("a.txt").exists(),
+        "nothing merged while paused"
+    );
+    assert_eq!(worktrees(dir.path()).len(), 1, "the worktree is kept");
+
+    let at = said.find("\"continue\": \"").unwrap() + 13;
+    let id = said[at..].split('"').next().unwrap().to_string();
+    let (err, said) = run(&batch(), &ctx, json!({"continue": id})).await;
+    assert!(!err, "{said}");
+    assert!(said.contains("b written; all done"), "{said}");
+    assert!(
+        said.contains("merge: merged into your tree (3 files)"),
+        "{said}"
+    );
+    for (file, body) in [("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c\n")] {
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(file)).unwrap(),
+            body,
+            "{file}"
+        );
+    }
+    assert!(worktrees(dir.path()).is_empty(), "merged worktree removed");
 }
