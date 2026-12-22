@@ -298,16 +298,42 @@ fn approval_block_hint(mode: ApprovalMode) -> String {
 const SPEC_CHECK_MIN_TURNS: u32 = 3;
 
 /// The injected spec-check instruction (kept short: it is sent once).
-fn spec_check_message(dir: &std::path::Path) -> String {
-    format!(
+fn spec_check_message(dir: &std::path::Path, files: &[(String, String, bool)]) -> String {
+    let mut text = format!(
         "Spec check: list at most 8 concrete rules the spec or doc comment states that the \
          visible tests do not exercise (ordering, ties, error positions and types, limits, \
          round-trips, edge inputs). Assert each in a throwaway script written with bash into \
          {} (outside the repo; never in test dirs), run it, and fix the code for any \
          failure. Reply with ONE line: `spec checks: N rules, all pass`, or what you fixed.",
         dir.display()
-    )
+    );
+    // A checklist of the files whose doc comments state rules, delegated
+    // ones first: a checker given the spec as a checklist finds far more
+    // (arXiv 2607.06636), and a lead left to choose checks its own files
+    // and skips the partner's.
+    if !files.is_empty() {
+        let list: Vec<String> = files
+            .iter()
+            .take(SPEC_CHECK_MAX_FILES)
+            .map(|(path, why, delegated)| {
+                if *delegated {
+                    format!("{path} (partner's edit; {why})")
+                } else {
+                    format!("{path} ({why})")
+                }
+            })
+            .collect();
+        text.push_str(&format!(
+            " Cover at least one rule from each of these files, the partner's first (up to 8 \
+             rules more if needed): {}.",
+            list.join(", ")
+        ));
+    }
+    text
 }
+
+/// Most files the spec check names in its checklist.
+const SPEC_CHECK_MAX_FILES: usize = 12;
 
 /// Whether a reply to the finish gate's self-check is only an
 /// acknowledgement: empty, or one short line. Such a reply must not replace
@@ -3608,15 +3634,30 @@ impl Engine {
         if !state.ran_file_mutation && state.delegated_files.is_empty() {
             return Ok(false);
         }
-        let spec_driven = review::task_cites_spec(task)
-            || !crate::delegation::scan_contract_files(&self.config.working_dir, &paths).is_empty();
+        // Delegated files first, so the checklist (and the scan's file cap)
+        // reaches the partner's work before the lead's own.
+        let mut ordered: Vec<String> = state.delegated_files.clone();
+        for path in &paths {
+            if !ordered.contains(path) {
+                ordered.push(path.clone());
+            }
+        }
+        let flags = crate::delegation::scan_contract_files(&self.config.working_dir, &ordered);
+        let spec_driven = review::task_cites_spec(task) || !flags.is_empty();
         if !spec_driven {
             return Ok(false);
         }
         state.spec_check_sent = true;
         state.spec_check_open = true;
         let dir = Self::spec_scratch_dir(session_id);
-        let feedback = Message::user(spec_check_message(&dir));
+        let files: Vec<(String, String, bool)> = flags
+            .into_iter()
+            .map(|f| {
+                let delegated = state.delegated_files.contains(&f.path);
+                (f.path, f.why, delegated)
+            })
+            .collect();
+        let feedback = Message::user(spec_check_message(&dir, &files));
         self.store
             .append(
                 session_id,
@@ -8731,9 +8772,29 @@ mod review_pass_tests {
 
     #[tokio::test]
     async fn the_spec_check_instruction_is_short() {
-        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"));
+        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &[]);
         let words = text.split_whitespace().count();
         assert!(words < 90, "{words} words");
+    }
+
+    #[test]
+    fn the_spec_check_lists_rule_files_with_the_partners_first() {
+        let files = vec![
+            (
+                "src/pqueue.ts".to_string(),
+                "rules: order, fifo".to_string(),
+                true,
+            ),
+            ("src/dates.ts".to_string(), "rules: must".to_string(), false),
+        ];
+        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &files);
+        let pq = text
+            .find("src/pqueue.ts (partner's edit; rules: order, fifo)")
+            .expect("partner file listed");
+        let dates = text
+            .find("src/dates.ts (rules: must)")
+            .expect("lead file listed");
+        assert!(pq < dates, "{text}");
     }
 
     #[tokio::test]
@@ -8809,6 +8870,15 @@ mod review_pass_tests {
             spec_check_requests(&i) >= 1,
             "the spec check ran for delegated edits"
         );
+        let asked =
+            i.h.mock
+                .requests()
+                .iter()
+                .flat_map(|r| r.messages.clone())
+                .find(|m| m.role == Role::User && m.content.starts_with("Spec check:"))
+                .map(|m| m.content)
+                .unwrap();
+        assert!(asked.contains("src/pqueue.ts (partner's edit;"), "{asked}");
     }
 
     #[tokio::test]
