@@ -4,7 +4,7 @@
 Config (JSON file path in argv[1]): bin, serve_bin, url, home, cwd, out,
 mode (t1 default, t2, t3, t4) and marks (a directory for progress markers the
 Node side waits on in t4).
-Starts `teumi-app-tui --provider mock` with TEUMI_BIN and TEUMI_URL set and
+Starts `teumi-app-tui --provider mock --approval-mode ask` with TEUMI_BIN and TEUMI_URL set and
 HOME private, then: waits for "connected", types a task, waits for the
 approval prompt, presses Esc, presses Ctrl+C twice, and records what it saw.
 Writes a JSON result to cfg["out"]. Kills anything it left running.
@@ -116,7 +116,7 @@ if pid == 0:
         "TEUMI_URL": cfg["url"],
         "XDG_STATE_HOME": os.path.join(cfg["home"], "state"),
     }
-    os.execve(cfg["bin"], [cfg["bin"], "--provider", "mock"], env)
+    os.execve(cfg["bin"], [cfg["bin"], "--provider", "mock", "--approval-mode", "ask"], env)
 
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
 

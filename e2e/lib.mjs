@@ -188,7 +188,8 @@ export async function startServe(name, { bridgeWs, hostToken, config, remoteCont
   if (provider !== 'mock') delete env.OPENAI_API_KEY;
   Object.assign(env, extraEnv);
   const log = join(SCRATCH, `serve-${name}.log`);
-  const args = ['serve', '--listen', `127.0.0.1:${port}`, '--provider', provider, '--working-dir', work];
+  // The built-in default is yolo; the scenarios here are about being asked.
+  const args = ['serve', '--listen', `127.0.0.1:${port}`, '--provider', provider, '--working-dir', work, '--approval-mode', 'ask'];
   if (bridgeWs) args.push('--bridge', bridgeWs);
   const shareUrlFile = remoteControl ? join(home, 'share-url') : null;
   if (remoteControl) args.push('--remote-control', remoteControl, '--share-url-file', shareUrlFile);

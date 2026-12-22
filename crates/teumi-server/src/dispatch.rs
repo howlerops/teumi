@@ -3965,6 +3965,8 @@ mod tests {
                 "approve",
                 "interrupt own",
                 "kill_agent own",
+                "stop_job own",
+                "get_job_output own",
                 "dequeue own",
                 "compact own",
                 "cancel_wake own",

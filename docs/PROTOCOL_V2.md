@@ -440,6 +440,21 @@ Persisted meta (`SessionMeta.forked_from`, store `{id}.meta.json`): the
 parent id and the kept turn count. Absent on sessions that were not forked,
 so older meta files load unchanged.
 
+Approval mode (additive):
+
+```
+Welcome { approval_mode?: "ask" | "yolo" | "deny" }
+SessionMeta.approval_mode?: "ask" | "deny"          // store only
+```
+
+- `welcome.approval_mode` is the mode a session this client creates starts in, so a
+  client can show it before the first session exists. For a remote client it is `ask`
+  when yolo is only the default. Absent on older servers: show nothing.
+- The meta key keeps a stricter mode across resume, fork and handoff. It is absent in
+  yolo, and an unknown word reads as `ask`.
+- A session put back to `ask` because a remote client acted in it sends the usual
+  `config_changed` frame and a `note`.
+
 ## 10. Team stage notes (F1, additive)
 
 Persisted event `progress` (team mode, `SessionEvent::Progress`):

@@ -48,7 +48,8 @@ Flags:
   is already running.
 - `--keep-server`: leave a server the app started running after exit.
 - Config flags, sent to the attached session after attach (future turns
-  only): `--yolo` (alias `--approve-all`), `--effort low|medium|high|xhigh|max`,
+  only): `--approval-mode ask|yolo|deny` (also passed to a server the app starts),
+  `--yolo` (alias `--approve-all`, short for `--approval-mode yolo`), `--effort low|medium|high|xhigh|max`,
   `--goal TEXT`, `--agent NAME`, `--sandbox off|seatbelt|bwrap`, `--allow TOOL`
   and `--deny TOOL` (both repeatable). With no session attached yet, the app
   starts a new one so the config has a session to apply to.
@@ -95,7 +96,8 @@ value carries a dot. Type to filter, Up/Down move, Enter applies and closes,
 Esc clears the filter, then closes. The Settings rows for approval mode,
 effort, sandbox, theme and agent open the same pickers on Enter (the old
 terminal's bare commands opened the same menus). `/mode yolo` and the other
-arguments still apply directly. Shift+Tab still flips the approval mode.
+arguments still apply directly. Shift+Tab steps the approval mode: yolo
+(the default), ask, deny, then yolo again.
 Agent lists the server's personas: the picker opens with `personas_req`, and each
 row is the core's `name - summary` text verbatim, the current one marked. Enter
 sends `set_config` with that persona. Until the list arrives, or when the server
@@ -179,7 +181,7 @@ Up/Down
 recall sent inputs (last 200) on an empty or recalled one-line composer.
 PageUp/PageDown page the transcript; Home/End jump when the composer is
 empty; a scrolled view stays put and shows "new output below". Shift+Tab
-flips the approval mode. Ctrl+C interrupts a running turn; a second press
+steps the approval mode. Ctrl+C interrupts a running turn; a second press
 within two seconds, or Ctrl+C when idle, quits. On exit the app prints the
 session id and the `teumi-app-tui --session` command to resume it. The
 approval type-ahead guard (`chat::route_key`, `APPROVAL_KEY_GUARD`, the old

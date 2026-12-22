@@ -692,10 +692,17 @@ fn apply(client: &RemoteClient, action: UiAction) {
             // when the core accepts it (a refusal keeps the chips).
             let staged = crate::chat::staged_wire();
             let had_images = !staged.is_empty();
+            // The one-time yolo notice stays through the first message (it may
+            // have been typed before the notice came) and leaves with the next.
+            let before = client.state();
+            let notice_read = !before.history.is_empty()
+                && before.last_error.as_deref() == Some(teumi_view::YOLO_FIRST_RUN_NOTE);
             let result = client.send_message_with(text, staged);
             if result.is_ok() && had_images {
                 crate::chat::clear_staged();
-                // The "attached ..." notice referred to this message.
+            }
+            // The "attached ..." notice referred to this message.
+            if result.is_ok() && (had_images || notice_read) {
                 client.clear_local_error();
             }
             result

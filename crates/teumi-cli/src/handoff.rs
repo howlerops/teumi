@@ -761,6 +761,7 @@ mod reference_tests {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use teumi_core::ApprovalMode;
 
     fn git_ok(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
@@ -927,6 +928,9 @@ mod tests {
         std::fs::write(a.join("debug.log"), "ignored\n").unwrap();
 
         let id = seed_session(&fx.store_a, &["fix the readme"]).await;
+        JsonlSessionStore::new(&fx.store_a)
+            .save_approval_mode(id, ApprovalMode::Ask)
+            .unwrap();
         let before = (
             git_ok(a, &["status", "--porcelain"]),
             git_ok(a, &["rev-parse", "HEAD"]),
@@ -970,6 +974,11 @@ mod tests {
         assert!(!import_report.still_handed_off);
         assert_eq!(git_ok(b, &["symbolic-ref", "HEAD"]), "refs/heads/main");
 
+        assert_eq!(
+            JsonlSessionStore::new(&fx.store_b).saved_approval_mode(id),
+            Some(ApprovalMode::Ask),
+            "a session that asks still asks after a handoff"
+        );
         assert_eq!(snapshot(a), snapshot(b), "working trees must match");
         assert!(
             !b.join("target/build.bin").exists(),
