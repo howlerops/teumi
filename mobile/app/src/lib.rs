@@ -680,6 +680,7 @@ fn demo_snapshot() -> String {
                 task_branch: None,
                 task_state: None,
                 working_dir: None,
+pinned: false,
             },
             SessionMetaWire {
                 forked_from: None,
@@ -691,6 +692,7 @@ fn demo_snapshot() -> String {
                 task_branch: None,
                 task_state: None,
                 working_dir: None,
+pinned: false,
             },
         ],
         last_seq: 42,

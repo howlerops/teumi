@@ -867,6 +867,53 @@ fn copy_text(url: String, tx: UnboundedSender<Reply>) {
     });
 }
 
+/// `/copy`: puts `text` on the clipboard and shows `done`, or why not.
+pub fn copy_with_note(text: String, client: teumi_mobile_core::RemoteClient, done: String) {
+    const REFUSED: &str = "the browser refused the clipboard: select the text and copy it";
+    let clipboard = web_sys::window()
+        .map(|w| JsValue::from(w.navigator()))
+        .and_then(|n| js_sys::Reflect::get(&n, &JsValue::from_str("clipboard")).ok())
+        .filter(|c| !c.is_undefined() && !c.is_null());
+    let Some(clipboard) = clipboard else {
+        client.note_local_error(REFUSED);
+        return;
+    };
+    let clipboard: web_sys::Clipboard = clipboard.unchecked_into();
+    let promise = clipboard.write_text(&text);
+    spawn_local(async move {
+        let ok = JsFuture::from(promise).await.is_ok();
+        if ok {
+            client.note_local(done);
+        } else {
+            client.note_local_error(REFUSED);
+        }
+    });
+}
+
+/// `/export`: hands `text` to the browser as a download named `name`.
+/// Returns the name it was given.
+pub fn download(name: &str, text: &str) -> Result<String, String> {
+    // A path makes no sense to a browser: keep its last part.
+    let name = name.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or("teumi.md");
+    let start = || -> Result<(), JsValue> {
+        let window = web_sys::window().ok_or(JsValue::NULL)?;
+        let document = window.document().ok_or(JsValue::NULL)?;
+        let href = format!(
+            "data:text/markdown;charset=utf-8,{}",
+            String::from(js_sys::encode_uri_component(text))
+        );
+        let link: web_sys::HtmlElement = document.create_element("a")?.unchecked_into();
+        link.set_attribute("href", &href)?;
+        link.set_attribute("download", name)?;
+        link.click();
+        Ok(())
+    };
+    match start() {
+        Ok(()) => Ok(name.to_string()),
+        Err(_) => Err("the browser refused the download".to_string()),
+    }
+}
+
 /// Selects the text of the one leaf element whose text is `text`.
 fn select_text(text: &str) {
     let Some(window) = web_sys::window() else { return };

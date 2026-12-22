@@ -21,7 +21,7 @@ use teumi_mobile_core::view::{
     SLASH_NEEDS_ARG_PREFIX, SLASH_UNKNOWN_LABEL,
 };
 use teumi_mobile_core::{ApprovalModeWire, Effort, Phase, SandboxPolicy};
-use teumi_protocol::MIN_CONTEXT_LIMIT;
+use teumi_protocol::{CommandWire, MIN_CONTEXT_LIMIT};
 use teumi_view::slash::{slash_lookup, SLASH_COMMANDS};
 
 use crate::chat::{UiAction, WEB_CONTROLS};
@@ -34,18 +34,18 @@ use crate::theme::Choice;
 pub struct Entry {
     pub name: Cow<'static, str>,
     pub usage: Cow<'static, str>,
-    pub about: &'static str,
+    pub about: Cow<'static, str>,
 }
 
-/// The project command names the server listed in its last welcome
-/// (`.claude/commands`). Set from each snapshot; read by [`run`],
-/// [`is_exact`] and the list functions. Empty until a welcome lists some,
-/// so a `/word` is then a local notice (the safe default).
-static PROJECT_COMMANDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The commands the server expands, from its last welcome: the project's
+/// (`.claude/commands`) and the skills. Set from each snapshot; read by
+/// [`run`], [`is_exact`] and the list functions. Empty until a welcome lists
+/// some, so a `/word` is then a local notice (the safe default).
+static PROJECT_COMMANDS: Mutex<Vec<CommandWire>> = Mutex::new(Vec::new());
 
-/// Record the project command names of the current server (a snapshot's
+/// Record the project commands and skills of the current server (a snapshot's
 /// `project_commands`). An empty list clears them.
-pub fn set_project_commands(names: &[String]) {
+pub fn set_project_commands(names: &[CommandWire]) {
     if let Ok(mut known) = PROJECT_COMMANDS.lock() {
         if known.as_slice() != names {
             *known = names.to_vec();
@@ -53,8 +53,8 @@ pub fn set_project_commands(names: &[String]) {
     }
 }
 
-/// The project command names last recorded by [`set_project_commands`].
-pub fn project_commands() -> Vec<String> {
+/// The project commands and skills last recorded by [`set_project_commands`].
+pub fn project_commands() -> Vec<CommandWire> {
     PROJECT_COMMANDS.lock().map(|known| known.clone()).unwrap_or_default()
 }
 
@@ -76,13 +76,17 @@ pub fn parse_tokens(text: &str) -> Option<u64> {
 
 /// One popup row per project command, in the given order. Usage takes the
 /// command's arguments (`$ARGUMENTS` in the file), so completion adds a space.
-pub fn project_entries(names: &[String]) -> Vec<Entry> {
+pub fn project_entries(names: &[CommandWire]) -> Vec<Entry> {
     names
         .iter()
-        .map(|name| Entry {
-            name: Cow::Owned(name.clone()),
-            usage: Cow::Owned(format!("/{name} [args]")),
-            about: PROJECT_COMMAND_ABOUT,
+        .map(|command| Entry {
+            name: Cow::Owned(command.name.clone()),
+            usage: Cow::Owned(format!("/{} [args]", command.name)),
+            about: if command.summary.is_empty() {
+                Cow::Borrowed(PROJECT_COMMAND_ABOUT)
+            } else {
+                Cow::Owned(command.summary.clone())
+            },
         })
         .collect()
 }
@@ -94,55 +98,68 @@ pub const LOCAL: &[Entry] = &[
     Entry {
         name: Cow::Borrowed("review"),
         usage: Cow::Borrowed("/review"),
-        about: "review the working diff",
+        about: Cow::Borrowed("review the working diff"),
     },
     Entry {
         name: Cow::Borrowed("btw"),
         usage: Cow::Borrowed("/btw <quick question>"),
-        about: "quick side question, no tools",
+        about: Cow::Borrowed("quick side question, no tools"),
     },
     Entry {
         name: Cow::Borrowed("learn"),
         usage: Cow::Borrowed("/learn [title]"),
-        about: "distill this session into a SKILL.md",
+        about: Cow::Borrowed("distill this session into a SKILL.md"),
     },
     Entry {
         name: Cow::Borrowed("goal"),
         usage: Cow::Borrowed("/goal [condition]"),
-        about: "stop condition for long runs",
+        about: Cow::Borrowed("stop condition for long runs"),
     },
     Entry {
         name: Cow::Borrowed("agent"),
         usage: Cow::Borrowed("/agent [name]"),
-        about: "switch persona (bare: pick one)",
+        about: Cow::Borrowed("switch persona (bare: pick one)"),
     },
-    Entry { name: Cow::Borrowed("exit"), usage: Cow::Borrowed("/exit"), about: "leave the app" },
+    Entry {
+        name: Cow::Borrowed("exit"),
+        usage: Cow::Borrowed("/exit"),
+        about: Cow::Borrowed("leave the app"),
+    },
     Entry {
         name: Cow::Borrowed("clear"),
         usage: Cow::Borrowed("/clear"),
-        about: "clear the transcript view (nothing is sent)",
+        about: Cow::Borrowed("clear the transcript view (nothing is sent)"),
     },
     Entry {
         name: Cow::Borrowed("context"),
         usage: Cow::Borrowed("/context"),
-        about: "context window, tokens and cache use",
+        about: Cow::Borrowed("context window, tokens and cache use"),
     },
     Entry {
         name: Cow::Borrowed("theme"),
         usage: Cow::Borrowed("/theme [name]"),
-        about: "pick a theme: oculus dark, oculus light or system",
+        about: Cow::Borrowed("pick a theme: oculus dark, oculus light or system"),
     },
 ];
 
 /// The app's own commands for this target: [`LOCAL`], plus `/cloud` on the
-/// web (the owner's Cloud screen; the terminal has no bridge to show it).
+/// web (the owner's Cloud screen; the terminal has no bridge to show it), or
+/// `/alerts` on the terminal (the web has push notifications in Settings).
 pub fn local_entries() -> Vec<Entry> {
     let mut entries = LOCAL.to_vec();
     if WEB_CONTROLS {
         entries.push(Entry {
             name: Cow::Borrowed("cloud"),
             usage: Cow::Borrowed("/cloud"),
-            about: "cloud runs: github accounts, runs",
+            about: Cow::Borrowed("cloud runs: github accounts, runs"),
+        });
+    } else {
+        entries.push(Entry {
+            name: Cow::Borrowed("alerts"),
+            usage: Cow::Borrowed("/alerts [on|off]"),
+            about: Cow::Borrowed(
+                "notify or ring when a turn ends or needs you while you are in another window",
+            ),
         });
     }
     entries
@@ -155,7 +172,7 @@ fn table_entries() -> Vec<Entry> {
         .map(|c| Entry {
             name: Cow::Borrowed(c.name),
             usage: Cow::Borrowed(c.usage),
-            about: c.about,
+            about: Cow::Borrowed(c.about),
         })
         .collect()
 }
@@ -182,7 +199,7 @@ pub fn all() -> Vec<Entry> {
 }
 
 /// [`all`] for an explicit project command list (the tests use this form).
-pub fn all_with(commands: &[String]) -> Vec<Entry> {
+pub fn all_with(commands: &[CommandWire]) -> Vec<Entry> {
     let mut out = merge(&table_entries(), &local_entries());
     for entry in project_entries(commands) {
         if !out.iter().any(|e| e.name == entry.name) {
@@ -199,7 +216,7 @@ pub fn suggestions_for(text: &str) -> Vec<Entry> {
 }
 
 /// [`suggestions_for`] for an explicit project command list.
-pub fn suggestions_with(text: &str, commands: &[String]) -> Vec<Entry> {
+pub fn suggestions_with(text: &str, commands: &[CommandWire]) -> Vec<Entry> {
     let Some(rest) = text.strip_prefix('/') else {
         return Vec::new();
     };
@@ -219,11 +236,11 @@ pub fn is_exact(text: &str) -> bool {
 
 /// [`is_exact`] for an explicit project command list (a project command's
 /// name is matched as written: file names are case-sensitive).
-pub fn is_exact_with(text: &str, commands: &[String]) -> bool {
+pub fn is_exact_with(text: &str, commands: &[CommandWire]) -> bool {
     let Some(word) = text.strip_prefix('/') else {
         return false;
     };
-    let is_project = commands.iter().any(|name| name == word);
+    let is_project = commands.iter().any(|c| c.name == word);
     let word = word.to_lowercase();
     slash_lookup(&word).is_some() || local_entries().iter().any(|l| l.name == word) || is_project
 }
@@ -250,7 +267,7 @@ pub fn run(line: &str) -> UiAction {
 /// [`run`] for an explicit project command list. A built-in word always wins;
 /// a listed project command is sent as the task (the engine expands it); any
 /// other word is the local unknown-command notice, not a model turn.
-pub fn run_with(line: &str, commands: &[String]) -> UiAction {
+pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
     let body = line.trim().strip_prefix('/').unwrap_or(line.trim());
     let (word, args) = match body.split_once(char::is_whitespace) {
         Some((word, args)) => (word, args.trim()),
@@ -272,11 +289,26 @@ pub fn run_with(line: &str, commands: &[String]) -> UiAction {
     };
     match word.as_str() {
         "new" => UiAction::NewSession,
-        "compact" => UiAction::Compact,
+        "compact" | "compress" => UiAction::Compact(args.to_string()),
+        "retry" => UiAction::Retry,
+        "copy" => match args {
+            "" => UiAction::Copy { code: false },
+            "code" => UiAction::Copy { code: true },
+            _ => usage("copy"),
+        },
+        "export" => UiAction::Export(Some(args.to_string()).filter(|name| !name.is_empty())),
+        "rename" if args.is_empty() => usage("rename"),
+        "rename" => UiAction::Rename(args.to_string()),
+        "pin" => UiAction::TogglePin,
+        "alerts" if !WEB_CONTROLS => match args {
+            "" => UiAction::Alerts(None),
+            "on" => UiAction::Alerts(Some(true)),
+            "off" => UiAction::Alerts(Some(false)),
+            _ => usage("alerts"),
+        },
         "sessions" => UiAction::Nav(NavStep::Open(Screen::Sessions)),
         "settings" => UiAction::Nav(NavStep::Open(Screen::Settings)),
         "login" => UiAction::Nav(NavStep::Open(Screen::Auth)),
-        "compress" => UiAction::Compact,
         "auth" => match args {
             "" | "add" | "manage" => UiAction::Nav(NavStep::Open(Screen::Auth)),
             // `/auth <provider> ...`: the first word names the provider (the
@@ -291,7 +323,7 @@ pub fn run_with(line: &str, commands: &[String]) -> UiAction {
         },
         "help" => UiAction::Nav(NavStep::Open(Screen::Help)),
         "model" if args.is_empty() => UiAction::Nav(NavStep::Open(Screen::Models)),
-        "model" => UiAction::SelectModel(args.to_string()),
+        "model" => UiAction::Nav(NavStep::SwitchModel(args.to_string())),
         "mode" => match args {
             "" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Mode)),
             "ask" => UiAction::SetApprovalMode(ApprovalModeWire::Ask),
@@ -328,6 +360,10 @@ pub fn run_with(line: &str, commands: &[String]) -> UiAction {
             UiAction::Nav(NavStep::OpenPicker(PickerKind::Agent))
         }
         "agent" | "persona" => UiAction::SetPersona(args.to_string()),
+        "style" if args.is_empty() => UiAction::Nav(NavStep::OpenPicker(PickerKind::Style)),
+        "style" => UiAction::SetStyle(args.to_string()),
+        "skills" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Skills)),
+        "reload" => UiAction::Reload,
         "exit" | "quit" | "q" => UiAction::Exit,
         "clear" => UiAction::Clear,
         "context" => UiAction::Context,
@@ -395,10 +431,9 @@ pub fn run_with(line: &str, commands: &[String]) -> UiAction {
         "share" | "publish" => UiAction::Share,
         "remote-control" | "rc" if args.is_empty() => usage("remote-control"),
         "remote-control" | "rc" => UiAction::RemoteControl(args.to_string()),
-        // Not a built-in. A project command the server listed is a task (the
-        // engine expands `.claude/commands/<word>.md`); any other word is a
-        // typo, so it gets the local notice rather than a model turn.
-        _ if commands.contains(&raw_word) => UiAction::Send(line.trim().to_string()),
+        // Not a built-in. A project command or skill the server listed is a
+        // task (the engine expands it); any other word is a typo, so it gets the local notice rather than a model turn.
+        _ if commands.iter().any(|c| c.name == raw_word) => UiAction::Send(line.trim().to_string()),
         _ => UiAction::Notice(SLASH_UNKNOWN_LABEL.to_string()),
     }
 }
@@ -456,8 +491,8 @@ mod tests {
         assert!(!local_entries().iter().any(|e| e.name == "cloud"));
     }
 
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
+    fn names(list: &[&str]) -> Vec<CommandWire> {
+        list.iter().map(|s| CommandWire { name: s.to_string(), ..Default::default() }).collect()
     }
 
     #[test]
@@ -503,6 +538,16 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_shows_its_own_description_and_the_new_commands_run() {
+        let skill = CommandWire { name: "ship".into(), summary: "Ships it.".into() };
+        assert_eq!(all_with(&[skill]).last().unwrap().about, "Ships it.");
+        assert_eq!(run("/style"), UiAction::Nav(NavStep::OpenPicker(PickerKind::Style)));
+        assert_eq!(run("/style Concise"), UiAction::SetStyle("Concise".into()));
+        assert_eq!(run("/skills"), UiAction::Nav(NavStep::OpenPicker(PickerKind::Skills)));
+        assert_eq!(run("/reload"), UiAction::Reload);
+    }
+
+    #[test]
     fn the_recorded_list_is_set_and_cleared_as_one_snapshot_changes() {
         set_project_commands(&names(&["deploy"]));
         assert_eq!(project_commands(), names(&["deploy"]));
@@ -524,15 +569,19 @@ mod tests {
         let shared = [Entry {
             name: Cow::Borrowed("review"),
             usage: Cow::Borrowed("/review [focus]"),
-            about: "shared",
+            about: Cow::Borrowed("shared"),
         }];
         let local = [
             Entry {
                 name: Cow::Borrowed("review"),
                 usage: Cow::Borrowed("/review"),
-                about: "local",
+                about: Cow::Borrowed("local"),
             },
-            Entry { name: Cow::Borrowed("exit"), usage: Cow::Borrowed("/exit"), about: "leave" },
+            Entry {
+                name: Cow::Borrowed("exit"),
+                usage: Cow::Borrowed("/exit"),
+                about: Cow::Borrowed("leave"),
+            },
         ];
         let merged = merge(&shared, &local);
         let names: Vec<&str> = merged.iter().map(|e| e.name.as_ref()).collect();
@@ -562,6 +611,23 @@ mod tests {
     }
 
     #[test]
+    fn everyday_commands_map_to_their_actions() {
+        assert_eq!(run("/compact the retry bug"), UiAction::Compact("the retry bug".into()));
+        assert_eq!(run("/compress"), UiAction::Compact(String::new()));
+        assert_eq!(run("/switch opus"), run("/model opus"));
+        assert_eq!(run("/copy"), UiAction::Copy { code: false });
+        assert_eq!(run("/copy code"), UiAction::Copy { code: true });
+        assert!(matches!(run("/copy all"), UiAction::Notice(s) if s.contains("/copy [code]")));
+        assert_eq!(run("/export"), UiAction::Export(None));
+        assert_eq!(run("/export my notes.md"), UiAction::Export(Some("my notes.md".into())));
+        assert_eq!(run("/rename  Release plan "), UiAction::Rename("Release plan".into()));
+        assert!(matches!(run("/rename"), UiAction::Notice(_)));
+        assert_eq!(run("/pin"), UiAction::TogglePin);
+        assert_eq!(run("/retry"), UiAction::Retry);
+        assert_eq!(run("/alerts off"), UiAction::Alerts(Some(false)));
+    }
+
+    #[test]
     fn team_is_a_server_task_and_bare_team_shows_usage() {
         assert_eq!(run("/team 4 refactor the parser"), sent("/team 4 refactor the parser"));
         assert_eq!(run("/team fix it"), sent("/team fix it"));
@@ -574,7 +640,7 @@ mod tests {
         assert_eq!(run("/model"), UiAction::Nav(NavStep::Open(Screen::Models)));
         assert_eq!(
             run("/model claude-haiku-5-5"),
-            UiAction::SelectModel("claude-haiku-5-5".into())
+            UiAction::Nav(NavStep::SwitchModel("claude-haiku-5-5".into()))
         );
     }
 
@@ -638,7 +704,7 @@ mod tests {
 
     #[test]
     fn local_commands_map_to_their_actions() {
-        assert_eq!(run("/compact"), UiAction::Compact);
+        assert_eq!(run("/compact"), UiAction::Compact(String::new()));
         assert_eq!(run("/new"), UiAction::NewSession);
         assert_eq!(run("/settings"), UiAction::Nav(NavStep::Open(Screen::Settings)));
         assert_eq!(run("/mode yolo"), UiAction::SetApprovalMode(ApprovalModeWire::ApproveAll));
@@ -681,7 +747,7 @@ mod tests {
     fn typing_co_suggests_compact_and_completion_keeps_the_word() {
         let names: Vec<String> =
             suggestions_for("/co").iter().map(|e| e.name.to_string()).collect();
-        assert_eq!(names, vec!["compact", "context"]);
+        assert_eq!(names, vec!["compact", "copy", "context"]);
         assert_eq!(complete_text("model"), "/model ");
         assert_eq!(complete_text("help"), "/help");
     }

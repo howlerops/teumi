@@ -251,6 +251,7 @@ impl SessionStore for InMemoryStore {
             updated_at: now,
             message_count: 0,
             forked_from: None,
+            pinned: false,
         };
         sessions.insert(
             meta.id,
@@ -260,6 +261,21 @@ impl SessionStore for InMemoryStore {
             },
         );
         Ok(meta)
+    }
+
+    async fn update_meta(
+        &self,
+        id: SessionId,
+        title: Option<String>,
+        pinned: Option<bool>,
+    ) -> Result<SessionMeta> {
+        let mut sessions = lock(&self.sessions);
+        let record = sessions
+            .get_mut(&id)
+            .ok_or_else(|| Error::Session(format!("unknown session {id}")))?;
+        record.meta.title = title.unwrap_or_else(|| record.meta.title.clone());
+        record.meta.pinned = pinned.unwrap_or(record.meta.pinned);
+        Ok(record.meta.clone())
     }
 
     async fn fork_at(&self, from: SessionId, turn: Option<u32>) -> Result<SessionId> {

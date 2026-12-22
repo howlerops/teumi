@@ -34,20 +34,19 @@ mod terminal {
     use crossterm::{
         event::{self, Event, KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as M},
         event::{
-            DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-            PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+            DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+            KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
         },
         execute,
-        style::Print,
         terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
     };
     use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root, RunEvent};
     use ratatui::{backend::CrosstermBackend, widgets::Paragraph, Terminal};
     use teumi_app::{
         chat::link,
-        clipboard,
         demo::Player,
         mouse::{self, Capture, Select, Selected},
+        outbox,
         painter::{rewrite, CellBackend, Repair, Rows},
         session::{self, Live, LiveOptions, Status},
         startup::{self, Args, Plan, ServerChild, ServerSpec},
@@ -144,10 +143,12 @@ mod terminal {
         RawOn,
         AltOn,
         PasteOn,
+        FocusOn,
         MouseOn(Capture),
         KeysOn,
         KeysOff,
         MouseOff(Capture),
+        FocusOff,
         PasteOff,
         AltOff,
         RawOff,
@@ -157,7 +158,7 @@ mod terminal {
     /// the keyboard query reads the terminal's reply; the enhancement flags
     /// only when the terminal reports it can take them.
     fn setup_steps(keyboard: bool, capture: Capture) -> Vec<Step> {
-        let mut steps = vec![Step::AltOn, Step::PasteOn, Step::MouseOn(capture)];
+        let mut steps = vec![Step::AltOn, Step::PasteOn, Step::FocusOn, Step::MouseOn(capture)];
         if keyboard {
             steps.push(Step::KeysOn);
         }
@@ -173,7 +174,7 @@ mod terminal {
             steps.push(Step::KeysOff);
         }
         steps.extend(capture.map(Step::MouseOff));
-        steps.extend([Step::PasteOff, Step::AltOff, Step::RawOff]);
+        steps.extend([Step::FocusOff, Step::PasteOff, Step::AltOff, Step::RawOff]);
         steps
     }
 
@@ -198,6 +199,8 @@ mod terminal {
                 Step::KeysOff => execute!(out, PopKeyboardEnhancementFlags)?,
                 Step::MouseOn(capture) => execute!(out, mouse::Start(*capture))?,
                 Step::MouseOff(capture) => execute!(out, mouse::Stop(*capture))?,
+                Step::FocusOn => execute!(out, EnableFocusChange)?,
+                Step::FocusOff => execute!(out, DisableFocusChange)?,
                 Step::PasteOff => execute!(out, DisableBracketedPaste)?,
                 Step::AltOff => execute!(out, LeaveAlternateScreen)?,
                 Step::RawOff => terminal::disable_raw_mode()?,
@@ -252,6 +255,16 @@ mod terminal {
             enter_terminal(capture)?;
             Ok(true)
         }
+    }
+
+    /// Copies a selection (`outbox::copy`, as `/copy` does) on a thread of its
+    /// own: a clipboard tool that hangs must not hold the screen.
+    fn copy_aside(text: String) -> mpsc::Receiver<Result<(), String>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(outbox::copy(&text));
+        });
+        rx
     }
 
     /// The next event: the one kept from the last round, else what arrives
@@ -441,6 +454,27 @@ mod terminal {
         .unwrap_or_else(|e| panic!("cannot start the session driver: {e}"))
     }
 
+    /// Writes what waits for the terminal, between two frames: clipboard text
+    /// (`/copy`), and an alert when the user is away. `focused` is what the
+    /// terminal last reported.
+    fn write_outbox(focused: Option<bool>, since_key: Duration) -> io::Result<()> {
+        use std::io::Write;
+        let mut text = outbox::take_terminal().concat();
+        // One alert is enough for several events at once: the newest.
+        if let Some(alert) = outbox::take_alerts().pop() {
+            let config = teumi_app::theme::FileStore::default_path();
+            if outbox::away(focused, since_key) && outbox::alerts_on(config.as_deref()) {
+                text.push_str(&outbox::alert_sequence(&alert, |name| std::env::var(name).ok()));
+            }
+        }
+        if !text.is_empty() {
+            let mut out = io::stdout();
+            out.write_all(text.as_bytes())?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
     /// Runs the UI until Ctrl+C, Esc during a reconnect, or the driver's own
     /// stop. `Ok(Some(reason))` when the driver stopped with a reason; the
     /// session the app was on, for the resume hint.
@@ -486,7 +520,10 @@ mod terminal {
         let mut kept: Option<Event> = None;
         // Shared by the draw (the highlight) and the events (the drag).
         let select = std::cell::RefCell::new(Select::default());
-        let mut copying: Option<(mpsc::Receiver<bool>, String)> = None;
+        let mut copying: Option<mpsc::Receiver<Result<(), String>>> = None;
+        // For alerts: what the terminal says of its focus, and the last key.
+        let mut focused: Option<bool> = None;
+        let mut last_key = Instant::now();
         let mut repair = Repair::default();
         let result = (|| -> io::Result<()> {
             let mut term = Terminal::new(CellBackend(CrosstermBackend::new(io::stdout())))?;
@@ -504,12 +541,12 @@ mod terminal {
                 let mut redraw = wake_rx.try_iter().count() > 0;
                 redraw |= host.tick_now();
                 redraw |= select.borrow_mut().expire(Instant::now());
-                match copying.as_ref().map(|(done, _)| done.try_recv()) {
+                match copying.as_ref().map(|done| done.try_recv()) {
                     None | Some(Err(mpsc::TryRecvError::Empty)) => {}
                     Some(done) => {
-                        if let (Some((_, text)), false) = (copying.take(), done.unwrap_or(false)) {
-                            // No tool here can: the terminal may.
-                            execute!(io::stdout(), Print(clipboard::osc52(&text)))?;
+                        copying = None;
+                        if let Ok(Err(reason)) = done {
+                            host.note(&reason);
                         }
                     }
                 }
@@ -519,6 +556,7 @@ mod terminal {
                         redraw |= demo.pump(&mut host, start.elapsed().as_millis() as u64);
                     }
                 }
+                write_outbox(focused, last_key.elapsed())?;
                 if let Some(rows) = repair.tick(host.running(), Instant::now()) {
                     rewrite(rows);
                 }
@@ -537,6 +575,7 @@ mod terminal {
                     // The wheel, and all of a flick at once. It has its own
                     // way to the host and never passes for an arrow key.
                     if let Some(step) = mouse::wheel_step(&event) {
+                        last_key = Instant::now();
                         let (steps, rest) =
                             mouse::drain_wheel(step, || next_event(&mut None, Duration::ZERO))?;
                         kept = rest;
@@ -544,8 +583,15 @@ mod terminal {
                         host.wheel_steps(steps, settings.scroll_lines);
                         return Ok(RunEvent::Redraw);
                     }
-                    if matches!(event, Event::Key(_) | Event::Paste(_)) {
-                        select.borrow_mut().cancel();
+                    match event {
+                        Event::FocusGained => focused = Some(true),
+                        Event::FocusLost => focused = Some(false),
+                        Event::Key(_) | Event::Paste(_) => {
+                            last_key = Instant::now();
+                            select.borrow_mut().cancel();
+                        }
+                        Event::Mouse(_) => last_key = Instant::now(),
+                        _ => {}
                     }
                     return Ok(match event {
                         Event::Mouse(m) => {
@@ -555,7 +601,7 @@ mod terminal {
                                 Selected::Changed => RunEvent::Redraw,
                                 Selected::Copy(text) => {
                                     host.note(&mouse::copied_note(&text));
-                                    copying = Some((clipboard::copy(text.clone()), text));
+                                    copying = Some(copy_aside(text));
                                     RunEvent::Redraw
                                 }
                             }
@@ -686,6 +732,7 @@ mod terminal {
                         Step::AltOn => Step::AltOff,
                         Step::PasteOn => Step::PasteOff,
                         Step::MouseOn(capture) => Step::MouseOff(*capture),
+                        Step::FocusOn => Step::FocusOff,
                         Step::KeysOn => Step::KeysOff,
                         other => panic!("setup has a restore step: {other:?}"),
                     })

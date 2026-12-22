@@ -330,7 +330,9 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Steer { session_id, .. }
         | Payload::Enqueue { session_id, .. }
         | Payload::Dequeue { session_id, .. }
-        | Payload::Compact { session_id }
+        | Payload::Compact { session_id, .. }
+        | Payload::UpdateSession { session_id, .. }
+        | Payload::ExportSession { session_id }
         | Payload::Wake { session_id, .. }
         | Payload::CancelWake { session_id }
         | Payload::ExplainRule { session_id, .. }
@@ -350,6 +352,10 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         // personas).
         | Payload::PersonasReq {}
         | Payload::AuthProvidersReq {} => Ok(Owner),
+        Payload::SkillsReq { session_id } => match session_id {
+            Some(id) if own(id) => Ok(Owner),
+            _ => Err(OTHER_SESSION),
+        },
         Payload::NewSession { .. }
         | Payload::ListSessions {}
         | Payload::DeleteSession { .. }
@@ -365,7 +371,9 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::AuthRemove { .. }
         | Payload::AuthReuse { .. }
         | Payload::PersistRouter { .. }
-        | Payload::PersistDefaultModel { .. } => Err(SERVER_WIDE),
+        | Payload::PersistDefaultModel { .. }
+        | Payload::SetSkillHidden { .. }
+        | Payload::Reload {} => Err(SERVER_WIDE),
         Payload::Welcome { .. }
         | Payload::Snapshot { .. }
         | Payload::Event { .. }
@@ -382,6 +390,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::AgentFinished { .. }
         | Payload::JobsChanged { .. }
         | Payload::JobOutput { .. }
+        | Payload::SessionExport { .. }
         | Payload::ConfigChanged { .. }
         | Payload::PlanProposed { .. }
         | Payload::PlanDecided { .. }
@@ -400,6 +409,8 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::RouterDefaults { .. }
         | Payload::Models { .. }
         | Payload::Personas { .. }
+        | Payload::Skills { .. }
+        | Payload::Reloaded { .. }
         | Payload::Note { .. }
         | Payload::Pong {}
         | Payload::Error { .. } => Err("frames of this type are server-to-client"),
@@ -583,6 +594,10 @@ async fn dispatch_frame(
                         // The project commands of the served directory (the
                         // engine expands the same files on a run).
                         commands: teumi_core::context::project_command_names(&state.working_dir),
+                        command_rows: crate::workspace::command_rows(
+                            &state.working_dir,
+                            &state.hub.skills(),
+                        ),
                     },
                 ),
             );
@@ -641,6 +656,7 @@ async fn dispatch_frame(
                             task_branch: task.as_ref().map(|r| r.branch.clone()),
                             task_state,
                             working_dir,
+                            pinned: meta.pinned,
                             forked_from: meta.forked_from.map(|origin| ForkOriginWire {
                                 session_id: origin.parent,
                                 turn: origin.turn,
@@ -657,6 +673,16 @@ async fn dispatch_frame(
         },
         Payload::DeleteSession { session_id } => {
             handle_delete_session(state, ctx, request_id, session_id).await;
+        }
+        Payload::UpdateSession {
+            session_id,
+            title,
+            pinned,
+        } => {
+            update_session(state, ctx, request_id, session_id, title, pinned).await;
+        }
+        Payload::ExportSession { session_id } => {
+            export_session(state, ctx, request_id, session_id).await;
         }
         Payload::CreateTask { title, base } => {
             match crate::tasks::create_task(
@@ -794,6 +820,52 @@ async fn dispatch_frame(
         Payload::PersonasReq {} => {
             handle_personas_req(state, ctx, request_id);
         }
+        Payload::SkillsReq { session_id } => {
+            send_skills(state, ctx, request_id, session_id);
+        }
+        Payload::SetSkillHidden {
+            session_id,
+            name,
+            hidden,
+        } => {
+            let skills = state.hub.skills();
+            let dir = session_dir(state, session_id);
+            // A name left over from a skill that is gone can still be shown
+            // again, never hidden.
+            if hidden && !skills.list(&dir).iter().any(|s| s.name == name) {
+                send(ctx, error(request_id, format!("no skill named `{name}`")));
+                return Flow::Continue;
+            }
+            let was = skills.hidden().contains(&name);
+            skills.set_hidden(&name, hidden);
+            match crate::tasks::persist_hidden_skills(&skills.hidden()) {
+                Ok(()) => send_skills(state, ctx, request_id, session_id),
+                Err(e) => {
+                    skills.set_hidden(&name, was);
+                    send(ctx, error(request_id, format!("could not save it: {e:#}")));
+                }
+            }
+        }
+        Payload::Reload {} => {
+            // MCP servers can take seconds to start: this connection goes on
+            // meanwhile.
+            let (state, out, backlog) = (Arc::clone(state), ctx.out.clone(), ctx.backlog.clone());
+            tokio::spawn(async move {
+                let dir = state.working_dir.clone();
+                let payload = match crate::workspace::reload(&state.hub, &dir).await {
+                    Ok(text) => Payload::Reloaded {
+                        text,
+                        command_rows: crate::workspace::command_rows(&dir, &state.hub.skills()),
+                    },
+                    Err(e) => Payload::Error {
+                        message: format!("nothing reloaded: {e:#}"),
+                        kind: None,
+                    },
+                };
+                let frame = Outbound::Reply(Box::new(reply(request_id, None, payload)));
+                let _ = enqueue_on(&out, backlog.as_deref(), frame);
+            });
+        }
         Payload::AuthProvidersReq {} | Payload::AuthProviders { .. } => {
             // AuthProvidersReq is the documented request shape; the
             // reply-shaped frame still works for older clients.
@@ -884,7 +956,7 @@ async fn dispatch_frame(
         }
         Payload::NewSession { title } => match state
             .store
-            .create_session(title.as_deref().unwrap_or("remote session"))
+            .create_session(title.as_deref().unwrap_or(NEW_SESSION_TITLE))
             .await
         {
             Ok(meta) => {
@@ -1043,8 +1115,8 @@ async fn dispatch_frame(
                 Err(join) => send(ctx, error(request_id, join.to_string())),
             }
         }
-        Payload::Compact { session_id } => {
-            compact(state, ctx, request_id, session_id).await;
+        Payload::Compact { session_id, focus } => {
+            compact(state, ctx, request_id, session_id, focus).await;
         }
         Payload::Wake {
             session_id,
@@ -1233,6 +1305,7 @@ async fn compact(
     ctx: &mut ConnCtx,
     request_id: Option<u64>,
     session_id: SessionId,
+    focus: Option<String>,
 ) {
     let Some(handle) = state.hub.handle(&session_id) else {
         send(
@@ -1257,7 +1330,7 @@ async fn compact(
         return;
     }
     let engine = handle.engine_cell().clone();
-    match engine.compact_session(session_id).await {
+    match engine.compact_session(session_id, focus.as_deref()).await {
         Ok(outcome) => send(
             ctx,
             reply(
@@ -1295,7 +1368,34 @@ fn handle_models_req(_state: &Arc<ServerState>, ctx: &mut ConnCtx, request_id: O
 /// prompt never leaves the server.
 fn handle_personas_req(state: &Arc<ServerState>, ctx: &mut ConnCtx, request_id: Option<u64>) {
     let personas = persona_rows(&state.hub.personas());
-    send(ctx, reply(request_id, None, Payload::Personas { personas }));
+    let styles = crate::workspace::style_rows(&state.working_dir, &state.hub.skills());
+    send(
+        ctx,
+        reply(request_id, None, Payload::Personas { personas, styles }),
+    );
+}
+
+/// Where a session works; the server's own directory for an unknown one.
+fn session_dir(state: &ServerState, session_id: Option<SessionId>) -> std::path::PathBuf {
+    session_id
+        .and_then(|id| state.hub.handle(&id))
+        .map(|handle| handle.engine_cell().config.working_dir.clone())
+        .unwrap_or_else(|| state.working_dir.clone())
+}
+
+fn send_skills(
+    state: &ServerState,
+    ctx: &mut ConnCtx,
+    request_id: Option<u64>,
+    session_id: Option<SessionId>,
+) {
+    let dir = session_dir(state, session_id);
+    let settings = state.hub.skills();
+    let payload = Payload::Skills {
+        skills: crate::workspace::skill_rows(&dir, &settings),
+        command_rows: crate::workspace::command_rows(&dir, &settings),
+    };
+    send(ctx, reply(request_id, session_id, payload));
 }
 
 /// The wire rows for a persona map (the map is already sorted by name).
@@ -1640,6 +1740,83 @@ fn resume_run(
                 .await
         })
     }
+}
+
+/// The longest session title a rename keeps.
+const MAX_SESSION_TITLE: usize = 120;
+
+/// The title `new_session` gives a session until its first task names it.
+const NEW_SESSION_TITLE: &str = "remote session";
+
+/// Rename and/or pin a session (`update_session`).
+async fn update_session(
+    state: &Arc<ServerState>,
+    ctx: &mut ConnCtx,
+    request_id: Option<u64>,
+    session_id: SessionId,
+    title: Option<String>,
+    pinned: Option<bool>,
+) {
+    let title = title.map(|text| {
+        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        line.chars().take(MAX_SESSION_TITLE).collect::<String>()
+    });
+    if title.as_deref() == Some("") || (title.is_none() && pinned.is_none()) {
+        send(ctx, error(request_id, "a session needs a name"));
+        return;
+    }
+    match state
+        .store
+        .update_meta(session_id, title.clone(), pinned)
+        .await
+    {
+        Ok(meta) => {
+            let text = match (title, pinned) {
+                (Some(title), _) => format!("session renamed: {title}"),
+                (None, Some(true)) => format!("session pinned: {}", meta.title),
+                (None, _) => format!("session unpinned: {}", meta.title),
+            };
+            send(
+                ctx,
+                reply(request_id, Some(session_id), Payload::Note { text }),
+            );
+        }
+        Err(e) => send(ctx, error(request_id, e.to_string())),
+    }
+}
+
+/// Answer `export_session`: the whole log as Markdown, through the shared
+/// formatter.
+async fn export_session(
+    state: &Arc<ServerState>,
+    ctx: &mut ConnCtx,
+    request_id: Option<u64>,
+    session_id: SessionId,
+) {
+    let events = match state.store.load(session_id).await {
+        Ok(events) => events,
+        Err(e) => {
+            send(ctx, error(request_id, e.to_string()));
+            return;
+        }
+    };
+    let title = session_meta(state, session_id)
+        .await
+        .map(|meta| meta.title)
+        .unwrap_or_default();
+    let id = session_id.to_string();
+    let entries = teumi_view::replay_idle(&events);
+    let payload = Payload::SessionExport {
+        name: teumi_view::export::export_file_name(&title, &id),
+        markdown: teumi_view::export::export_markdown(&title, &id, &entries),
+    };
+    send(ctx, reply(request_id, Some(session_id), payload));
+}
+
+/// The stored meta of one session.
+async fn session_meta(state: &Arc<ServerState>, id: SessionId) -> Option<teumi_core::SessionMeta> {
+    let rows = state.store.list().await.ok()?;
+    rows.into_iter().find(|meta| meta.id == id)
 }
 
 async fn handle_delete_session(
@@ -2295,6 +2472,9 @@ async fn submit(
                 }
             };
             let handle = ensure_session_for(state, id);
+            if event_count == 0 {
+                name_new_session(state, id, &task).await;
+            }
             let run = resume_run(&handle, task, attachments, event_count > 0);
             (handle, run)
         }
@@ -2308,6 +2488,20 @@ async fn submit(
     // would never reach the submitter — there is no submit-ack frame).
     if ctx.subscription.is_none() {
         attach(state, ctx, None, handle.id).await;
+    }
+}
+
+/// A session made empty by `new_session` takes its first task as its title,
+/// as a session made by `submit` does. A title the client chose stays.
+async fn name_new_session(state: &Arc<ServerState>, id: SessionId, task: &str) {
+    let unnamed = session_meta(state, id)
+        .await
+        .is_some_and(|meta| meta.title == NEW_SESSION_TITLE);
+    if unnamed {
+        let title = session_title(task);
+        if let Err(e) = state.store.update_meta(id, Some(title), None).await {
+            tracing::warn!(session = %id, error = %e, "could not name the session");
+        }
     }
 }
 
@@ -2541,6 +2735,9 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::NewSession { .. } => "new_session",
         Payload::ListSessions {} => "list_sessions",
         Payload::DeleteSession { .. } => "delete_session",
+        Payload::UpdateSession { .. } => "update_session",
+        Payload::ExportSession { .. } => "export_session",
+        Payload::SessionExport { .. } => "session_export",
         Payload::AuthStart { .. } => "auth_start",
         Payload::RouterDefaultsReq { .. } => "router_defaults_req",
         Payload::RouterDefaults { .. } => "router_defaults",
@@ -2548,6 +2745,11 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Models { .. } => "models",
         Payload::PersonasReq {} => "personas_req",
         Payload::Personas { .. } => "personas",
+        Payload::SkillsReq { .. } => "skills_req",
+        Payload::Skills { .. } => "skills",
+        Payload::SetSkillHidden { .. } => "set_skill_hidden",
+        Payload::Reload {} => "reload",
+        Payload::Reloaded { .. } => "reloaded",
         Payload::AuthSetKey { .. } => "auth_set_key",
         Payload::AuthRemove { .. } => "auth_remove",
         Payload::AuthReuse { .. } => "auth_reuse",
@@ -3108,7 +3310,10 @@ mod tests {
             ),
             (
                 "compact own",
-                Payload::Compact { session_id: own },
+                Payload::Compact {
+                    session_id: own,
+                    focus: None,
+                },
                 [true, true, false, false],
             ),
             (
@@ -3172,6 +3377,20 @@ mod tests {
                 "delete_session own",
                 Payload::DeleteSession { session_id: own },
                 [false, false, false, false],
+            ),
+            (
+                "export_session own",
+                Payload::ExportSession { session_id: own },
+                [false, true, false, false],
+            ),
+            (
+                "update_session own",
+                Payload::UpdateSession {
+                    session_id: own,
+                    title: Some(text()),
+                    pinned: None,
+                },
+                [false, true, false, false],
             ),
             (
                 "create_task",
@@ -3301,6 +3520,23 @@ mod tests {
                 Payload::PersonasReq {},
                 [false, true, false, false],
             ),
+            (
+                "skills_req",
+                Payload::SkillsReq {
+                    session_id: Some(own),
+                },
+                [false, true, false, false],
+            ),
+            (
+                "set_skill_hidden",
+                Payload::SetSkillHidden {
+                    session_id: None,
+                    name: "s".into(),
+                    hidden: true,
+                },
+                [false, false, false, false],
+            ),
+            ("reload", Payload::Reload {}, [false, false, false, false]),
         ]
     }
 
@@ -3331,6 +3567,8 @@ mod tests {
         "new_session",
         "list_sessions",
         "delete_session",
+        "update_session",
+        "export_session",
         "create_task",
         "get_task_status",
         "merge_task",
@@ -3349,6 +3587,9 @@ mod tests {
         "router_defaults_req",
         "models_req",
         "personas_req",
+        "skills_req",
+        "set_skill_hidden",
+        "reload",
         "persist_default_model",
     ];
 
@@ -4039,7 +4280,13 @@ mod tests {
             &state,
             &mut ctx,
             true,
-            Frame::request(1, Payload::Compact { session_id: id }),
+            Frame::request(
+                1,
+                Payload::Compact {
+                    session_id: id,
+                    focus: None,
+                },
+            ),
         )
         .await;
         match next_outbound(&mut rx).await {
@@ -4189,7 +4436,13 @@ mod tests {
             &state,
             &mut ctx,
             true,
-            Frame::request(2, Payload::Compact { session_id: id }),
+            Frame::request(
+                2,
+                Payload::Compact {
+                    session_id: id,
+                    focus: None,
+                },
+            ),
         )
         .await;
         match next_outbound(&mut rx).await {

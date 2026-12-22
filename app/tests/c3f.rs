@@ -195,6 +195,7 @@ fn meta(n: u128, title: &str, running: bool) -> SessionMetaWire {
         task_branch: None,
         task_state: running.then(|| "running".to_string()),
         working_dir: None,
+        pinned: false,
     }
 }
 
@@ -271,10 +272,10 @@ fn enter_completes_a_partial_command_then_runs_the_complete_one() {
     h.key("Enter");
     assert_eq!(h.action(), None);
     // The completion reaches the composer on the next engine turn.
-    h.wait_draft("/compact");
+    h.wait_draft("/compact ");
     // Enter on the complete word runs it.
     h.key("Enter");
-    assert_eq!(h.action(), Some(UiAction::Compact));
+    assert_eq!(h.action(), Some(UiAction::Compact(String::new())));
 }
 
 #[test]

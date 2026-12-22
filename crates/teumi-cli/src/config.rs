@@ -111,10 +111,39 @@ pub struct Config {
     /// startup error rather than a silently ignored file.
     #[serde(default)]
     pub permissions: Option<PermissionsConfig>,
+    /// `[skills]`: which skills the model does not see. `/skills` writes it.
+    #[serde(default)]
+    pub skills: Option<SkillsConfig>,
+    /// The output style every session starts with (`/style` changes one
+    /// session's). Unset or `default` = none.
+    #[serde(default)]
+    pub output_style: Option<String>,
     /// `[handoff]`: how a session moves between hosts (C6c). See
     /// docs/HANDOFF.md.
     #[serde(default)]
     pub handoff: Option<HandoffConfig>,
+}
+
+/// `[skills]` section.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+pub struct SkillsConfig {
+    /// Names the model does not see; `/name` still runs them.
+    #[serde(default)]
+    pub hidden: Vec<String>,
+}
+
+/// What stops a config file from being read, for `/reload`: [`load`] itself
+/// warns and falls back to defaults, which would silently drop the user's
+/// settings from a running server.
+pub fn problem() -> Option<String> {
+    let mut files: Vec<PathBuf> = config_path().into_iter().collect();
+    files.extend(CLI_OVERLAY.get().cloned());
+    files.iter().find_map(|path| {
+        let src = read_config_file(path)?;
+        toml::from_str::<Config>(&src)
+            .err()
+            .map(|e| format!("{}: {}", path.display(), e.message()))
+    })
 }
 
 /// Resolve the reasoning effort: the `--effort` flag wins over the config
