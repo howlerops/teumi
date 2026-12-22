@@ -1585,6 +1585,12 @@ fn build_agent_opt(
         })),
         // Set below, once the providers that built are known (see `authed`).
         provider_lookup: None,
+        // No output cap is configured yet and the catalog carries no
+        // per-model output limit: every turn keeps the engine's default.
+        max_output_tokens: None,
+        output_limit_lookup: None,
+        // The run loop fills this on the handle it gives to tools.
+        spent_usd: 0.0,
         // Honors a prior `teumi rewind` of this session (C2): the
         // abandoned range `[cut, end)` stays in the log but never re-enters
         // context; events appended after the rewind (index >= end) do.

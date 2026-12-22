@@ -24,9 +24,10 @@ use crate::{
 use std::sync::Arc;
 use teumi_types::ReviewVerdict;
 
-/// Output-token ask sent with every provider turn (`EngineConfig` has no
-/// output cap; this is a sane non-streaming default).
-const MAX_OUTPUT_TOKENS: u32 = 8192;
+/// Output-token ask for a provider turn when neither
+/// `EngineConfig::max_output_tokens` nor `EngineConfig::output_limit_lookup`
+/// names one for the model (see [`Engine::output_cap`]).
+const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
 
 /// One provider turn with nobody watching the deltas (a headless run, the
 /// reviewer, an escalation, a compaction summary).
@@ -106,6 +107,142 @@ fn call_mutates_files(call: &ToolCall, outcome: &ToolOutcome) -> bool {
         }
         _ => false,
     }
+}
+
+/// Tools known to leave workspace files alone. A speculative read computed
+/// mid-stream stays valid only while every call before it in the turn is one
+/// of these: `mcp__*`, `interact`, `delegate`, `merge_worktree` and any tool
+/// added later may write files, so an unknown tool invalidates (the cost is
+/// one re-run of a cheap read, never a stale result).
+const WORKSPACE_READ_ONLY_TOOLS: [&str; 6] = [
+    "read",
+    "grep",
+    "glob",
+    "plan",
+    "memory_search",
+    "tool_search",
+];
+
+/// For each call of a turn, whether a speculative result computed
+/// mid-stream (before any of the turn's calls ran) may still stand in for
+/// it: only while every call before it is known to leave files alone.
+/// Otherwise `[edit X, read X]`, or an MCP tool, `interact`, `delegate` or
+/// `merge_worktree` followed by a read, would reuse the old content.
+fn speculation_validity(tool_calls: &[ToolCall]) -> Vec<bool> {
+    let mut may_have_written = false;
+    tool_calls
+        .iter()
+        .map(|call| {
+            let ok = !may_have_written;
+            if !WORKSPACE_READ_ONLY_TOOLS.contains(&call.name.as_str()) {
+                may_have_written = true;
+            }
+            ok
+        })
+        .collect()
+}
+
+/// Largest single write the finish gate calls small (see
+/// [`is_small_file_write`]).
+const SMALL_WRITE_MAX_LINES: usize = 40;
+const SMALL_WRITE_MAX_BYTES: usize = 2000;
+
+/// Whether a mutating call is one small file write: a `write` of the whole
+/// file or a single-site `edit`, whose new text is at most
+/// [`SMALL_WRITE_MAX_LINES`] lines and [`SMALL_WRITE_MAX_BYTES`] bytes.
+/// `bash`, `replace`, `edit_lines` and a `replace_all` edit never count: what
+/// they changed is not bounded by their arguments.
+fn is_small_file_write(call: &ToolCall) -> bool {
+    let text = match call.name.as_str() {
+        "write" => call.arguments.get("content"),
+        "edit" if call.arguments.get("replace_all").and_then(|v| v.as_bool()) != Some(true) => {
+            call.arguments.get("new_string")
+        }
+        _ => None,
+    };
+    text.and_then(|v| v.as_str()).is_some_and(|text| {
+        text.len() <= SMALL_WRITE_MAX_BYTES && text.lines().count() <= SMALL_WRITE_MAX_LINES
+    })
+}
+
+/// Whether the task text asks for a check of the work (run the tests, make
+/// sure it builds, verify the port). Substring match on purpose: a false hit
+/// only keeps the self-check turn.
+fn task_names_a_check(task: &str) -> bool {
+    const CHECK_WORDS: [&str; 13] = [
+        "test",
+        "verif",
+        "check",
+        "build",
+        "compile",
+        "lint",
+        "run",
+        "make sure",
+        "ensure",
+        "confirm",
+        "validate",
+        "pass",
+        "work",
+    ];
+    let lower = task.to_lowercase();
+    CHECK_WORDS.iter().any(|word| lower.contains(word))
+}
+
+/// Plan-only turns in a row (every tool call of the turn is `plan`) before
+/// the plan result carries [`PLAN_CHURN_NUDGE`].
+const PLAN_ONLY_TURNS_BEFORE_NUDGE: u32 = 2;
+/// Most nudges one run appends: a model that ignores three is not helped by
+/// a fourth.
+const MAX_PLAN_NUDGES: u32 = 3;
+/// Appended to the last `plan` result of a plan-only turn once the streak
+/// reaches [`PLAN_ONLY_TURNS_BEFORE_NUDGE`].
+const PLAN_CHURN_NUDGE: &str = "\n[harness] The last turns only edited the plan. Do the work now, \
+and send plan updates in the same turn as the tool calls that do it.";
+
+/// Restore attachments an in-run compaction would drop. The rebuilt
+/// transcript comes from the event log, and a `Task` event stores text only,
+/// so the user's images and documents live on the in-memory messages alone.
+/// A user message that survived in the verbatim tail gets its attachments
+/// back in place (matched by text, newest first). Images of a user message
+/// that was summarized are returned for the compact-state message, so the
+/// picture the task is about stays in context; summarized documents are
+/// dropped with their message (their text is unbounded, and shrinking the
+/// context is the point of the compaction).
+fn carry_attachments(old: &[Message], rebuilt: &mut [Message]) -> Vec<crate::Attachment> {
+    let mut summarized = Vec::new();
+    // Rebuilt messages before this index are still unclaimed.
+    let mut unclaimed = rebuilt.len();
+    for message in old.iter().rev() {
+        if message.role != Role::User
+            || message.attachments.is_empty()
+            // An earlier compact state: its bitmap is stale, and the images
+            // it carried are tracked by the run state.
+            || message.content.starts_with(COMPACT_STATE_PREFIX)
+        {
+            continue;
+        }
+        let found = rebuilt[..unclaimed].iter().rposition(|candidate| {
+            candidate.role == Role::User
+                && candidate.attachments.is_empty()
+                && candidate.content == message.content
+        });
+        match found {
+            Some(index) => {
+                rebuilt[index].attachments = message.attachments.clone();
+                unclaimed = index;
+            }
+            None => summarized.extend(
+                message
+                    .attachments
+                    .iter()
+                    .filter(|a| matches!(a, crate::Attachment::Image { .. }))
+                    .cloned(),
+            ),
+        }
+    }
+    // Collected newest first; hand them back in conversation order.
+    summarized.reverse();
+    summarized
 }
 
 /// The `timing` object the engine stamps into a tool outcome's `meta`
@@ -904,6 +1041,19 @@ struct RunLoopState {
     /// file mutation this run. The self-check turn is skipped then: the
     /// model already showed its evidence.
     passing_check_since_mutation: bool,
+    /// File-mutating calls that ran this run, and whether every one of them
+    /// was a small file write ([`is_small_file_write`]). One small write
+    /// with no check named in the task skips the self-check turn.
+    file_mutations: u32,
+    only_small_writes: bool,
+    /// Turns in a row whose tool calls were all `plan`, and how many churn
+    /// nudges this run has appended (see [`PLAN_CHURN_NUDGE`]).
+    plan_only_turns: u32,
+    plan_nudges: u32,
+    /// Images of user messages this run's compactions summarized. They ride
+    /// on the compact-state message from then on (see
+    /// [`carry_attachments`]).
+    summarized_images: Vec<crate::Attachment>,
     /// Facts for the cheap claim checks on the final answer (H4b): bash
     /// commands that ran and the outcome of the last verify run.
     run_facts: review::RunFacts,
@@ -1031,6 +1181,11 @@ impl RunLoopState {
             delegation_steered: false,
             run_facts: review::RunFacts::default(),
             passing_check_since_mutation: false,
+            file_mutations: 0,
+            only_small_writes: true,
+            plan_only_turns: 0,
+            plan_nudges: 0,
+            summarized_images: Vec::new(),
             review_feedback_rounds: 0,
             stop_label: "end_turn",
             tool_timings: Vec::new(),
@@ -1168,11 +1323,10 @@ impl Engine {
         // the log, and both provider APIs reject that (cycle-2 audit H1).
         // The cut (if any) lands before abandoned results, so the same
         // rewrite also trims a rewind tail.
-        let pruned = prune_unanswered_tool_calls(sliced);
-        let mut transcript = reconstruct_transcript(&pruned, self.config.compaction.tail_messages);
+        let mut transcript = resumed_transcript(sliced, self.config.compaction.tail_messages);
         // The run's starting plan comes from the same (rewound) events the
-        // transcript was rebuilt from.
-        let initial_plan = latest_plan(&pruned).filter(|items| !items.is_empty());
+        // transcript was rebuilt from (the prune never touches a plan).
+        let initial_plan = latest_plan(sliced).filter(|items| !items.is_empty());
         self.store
             .append(
                 session_id,
@@ -1602,7 +1756,7 @@ impl Engine {
             // The request type has no `tool_choice`, so a tool call in the
             // reply is dropped below instead of prevented.
             tools: tool_specs.to_vec(),
-            max_tokens: MAX_OUTPUT_TOKENS,
+            max_tokens: self.output_cap(&model),
             effort: self.config.effort,
             reasoning_summary: self.config.reasoning_summary,
             uncached_tail,
@@ -1833,7 +1987,16 @@ impl Engine {
                 if !state.models_used.contains(&outcome.model) {
                     state.models_used.push(outcome.model);
                 }
-                state.transcript = outcome.transcript;
+                let mut rebuilt = outcome.transcript;
+                let summarized = carry_attachments(&state.transcript, &mut rebuilt);
+                state.summarized_images.extend(summarized);
+                if let Some(compact_state) = rebuilt.first_mut() {
+                    // Before the bitmap, in conversation order.
+                    compact_state
+                        .attachments
+                        .splice(0..0, state.summarized_images.iter().cloned());
+                }
+                state.transcript = rebuilt;
                 state.turns_since_compaction = 0;
                 context_tokens = estimate_context_tokens(system, tool_specs, &state.transcript);
                 // The context changed materially: re-route once.
@@ -1951,7 +2114,7 @@ impl Engine {
                 system: system.to_string(),
                 messages,
                 tools: tool_specs.to_vec(),
-                max_tokens: MAX_OUTPUT_TOKENS,
+                max_tokens: self.output_cap(&model),
                 effort: self.config.effort,
                 reasoning_summary: self.config.reasoning_summary,
                 uncached_tail,
@@ -2120,6 +2283,15 @@ impl Engine {
         Ok(())
     }
 
+    /// The engine handle a tool (or a review) spawns children through: this
+    /// engine, with the run's spend so far recorded, so a child's USD cap is
+    /// what is left of the run's cap (see [`EngineConfig::spent_usd`]).
+    fn spawn_handle(&self, state: &RunLoopState) -> Engine {
+        let mut handle = self.clone();
+        handle.config.spent_usd = state.spend_usd;
+        handle
+    }
+
     /// How a call may overlap with its neighbours (see [`parallel`]).
     /// Read-only calls overlap freely; `write`/`edit`/`edit_lines`, and a
     /// `replace` aimed at one file, overlap with calls on OTHER files.
@@ -2174,7 +2346,7 @@ impl Engine {
         let ctx = ToolCtx {
             sandbox: self.config.sandbox,
             working_dir: self.config.working_dir.clone(),
-            engine: Some(Arc::new(self.clone())),
+            engine: Some(Arc::new(self.spawn_handle(state))),
             session_id: Some(session_id),
         };
         // Phase 4: when every call in the turn is read-only, they run
@@ -2214,21 +2386,7 @@ impl Engine {
                 && self.config.approvals.mode != ApprovalMode::ApproveAll
                 && !self.config.approvals.allow.iter().any(|a| a == &call.name)
         };
-        // A speculative result was computed mid-stream, before this turn's
-        // calls ran. It is only valid for a call when no file-mutating call
-        // precedes it in this turn; otherwise `[edit X, read X]` would reuse
-        // the pre-edit content of X.
-        let mut mutated_earlier_in_turn = false;
-        let speculation_ok: Vec<bool> = tool_calls
-            .iter()
-            .map(|call| {
-                let ok = !mutated_earlier_in_turn;
-                if FILE_MUTATING_TOOLS.contains(&call.name.as_str()) {
-                    mutated_earlier_in_turn = true;
-                }
-                ok
-            })
-            .collect();
+        let speculation_ok = speculation_validity(tool_calls);
         // `independent = "delegated"` and `spec_checks`: the diff before a
         // delegate call, to tell afterwards which files that call changed.
         let diff_before = if (self.config.review_gate_active().is_some()
@@ -2303,6 +2461,8 @@ impl Engine {
             }
             if call_mutates_files(call, outcome) && !self.spec_scratch_only(state, call, outcome) {
                 state.passing_check_since_mutation = false;
+                state.file_mutations += 1;
+                state.only_small_writes &= is_small_file_write(call);
             }
             match call.name.as_str() {
                 "bash" => {
@@ -2336,8 +2496,28 @@ impl Engine {
                 }
             }
         }
-        let outcomes: Vec<ToolOutcome> =
+        let mut outcomes: Vec<ToolOutcome> =
             dispatched.into_iter().map(|(outcome, _)| outcome).collect();
+        // Plan upkeep guard: a turn that only edited the plan did no work.
+        // After a short streak of them the plan result says so, a bounded
+        // number of times per run. Not in the plan phase, where writing the
+        // plan is the work.
+        if self.config.phase != Phase::Plan
+            && !tool_calls.is_empty()
+            && tool_calls.iter().all(|call| call.name == "plan")
+        {
+            state.plan_only_turns += 1;
+            if state.plan_only_turns >= PLAN_ONLY_TURNS_BEFORE_NUDGE
+                && state.plan_nudges < MAX_PLAN_NUDGES
+            {
+                if let Some(last) = outcomes.last_mut() {
+                    last.content.push_str(PLAN_CHURN_NUDGE);
+                    state.plan_nudges += 1;
+                }
+            }
+        } else {
+            state.plan_only_turns = 0;
+        }
         state.last_dispatch_ended_with_passing_verify = tool_calls
             .last()
             .map(|c| c.name == "verify")
@@ -2528,6 +2708,25 @@ impl Engine {
             usage: std::mem::take(&mut state.total),
             models_used: std::mem::take(&mut state.models_used),
         })
+    }
+
+    /// Output-token cap for a turn on `model`: the config override when
+    /// set, else the model's own limit from the injected
+    /// [`OutputLimitLookup`](crate::OutputLimitLookup), else
+    /// [`DEFAULT_MAX_OUTPUT_TOKENS`]. A zero from either source is ignored
+    /// (providers reject a zero cap).
+    pub(crate) fn output_cap(&self, model: &str) -> u32 {
+        self.config
+            .max_output_tokens
+            .filter(|cap| *cap > 0)
+            .or_else(|| {
+                self.config
+                    .output_limit_lookup
+                    .as_ref()
+                    .and_then(|lookup| lookup(model))
+                    .filter(|cap| *cap > 0)
+            })
+            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
     }
 
     /// Cost of one turn in USD from provider-reported usage and the injected
@@ -3575,6 +3774,17 @@ impl Engine {
                 state.mutated_this_run = false;
                 return Ok(false);
             }
+            // One small file write, nothing delegated, and a task that names
+            // no check: there is nothing to re-check that the model did not
+            // just type, so the forced turn would only re-read the file.
+            if state.file_mutations == 1
+                && state.only_small_writes
+                && !state.delegated_work
+                && !task_names_a_check(task)
+            {
+                state.mutated_this_run = false;
+                return Ok(false);
+            }
             state.self_check_sent = true;
             state.self_check_turn_pending = true;
             state.self_check_reply_open = true;
@@ -3935,7 +4145,7 @@ impl Engine {
             system: system.to_string(),
             messages: vec![Message::user(prompt)],
             tools: Vec::new(),
-            max_tokens: MAX_OUTPUT_TOKENS,
+            max_tokens: self.output_cap(&model),
             effort: None,
             reasoning_summary: false,
             uncached_tail: 0,
@@ -4039,7 +4249,7 @@ impl Engine {
             system: review::REVIEWER_SYSTEM.to_string(),
             messages: vec![Message::user(prompt)],
             tools: Vec::new(),
-            max_tokens: MAX_OUTPUT_TOKENS,
+            max_tokens: self.output_cap(&model),
             // Reviewer stays on the provider default (H7a): an independent
             // check must not inherit the main run's thinking budget.
             effort: None,
@@ -4182,13 +4392,38 @@ impl Engine {
         };
         tracing::info!(model = %label_model, "review turn: independent reviewer (fresh context)");
         // Boxed: the review child runs a whole engine loop (a recursive future).
+        let handle = self.spawn_handle(state);
         let child = Box::pin(crate::subagent::review_child(
-            self, &prompt, &persona, budget,
+            &handle, &prompt, &persona, budget,
         ));
         let report = match child.await {
             Ok(report) if !report.killed => report,
-            Ok(_) | Err(_) => {
+            failed => {
                 tracing::warn!("independent review failed; review skipped");
+                // A reviewer that was stopped, or failed mid-run, still
+                // spent tokens: charge them like a finished review's.
+                let spent = match &failed {
+                    Ok(report) => Some(crate::subagent::ChildSpend::of(report)),
+                    Err(error) => crate::subagent::failed_spend(error),
+                };
+                if let Some(spent) = spent.filter(|s| s.usage.total() > 0) {
+                    add_usage(&mut state.total, &spent.usage);
+                    state.spend_usd += spent.spend_usd;
+                    let model = if spent.model.is_empty() {
+                        label_model.clone()
+                    } else {
+                        spent.model
+                    };
+                    self.store
+                        .append(
+                            session_id,
+                            &SessionEvent::Usage {
+                                model: format!("review ({model})"),
+                                usage: spent.usage,
+                            },
+                        )
+                        .await?;
+                }
                 return Ok(Some(ReviewedDiff::skipped(label_model)));
             }
         };
@@ -4469,7 +4704,7 @@ impl Engine {
             // No tools: see the doc comment — a tool call the harness
             // cannot service must not be provoked.
             tools: Vec::new(),
-            max_tokens: MAX_OUTPUT_TOKENS,
+            max_tokens: self.output_cap(&model),
             effort: self.config.effort,
             reasoning_summary: self.config.reasoning_summary,
             uncached_tail,
@@ -4659,7 +4894,7 @@ impl Engine {
         events: &[SessionEvent],
         next_model: &str,
     ) -> Result<Option<CompactionOutcome>> {
-        let (older, tail) = compact::split_older_tail(events, self.config.compaction.tail_messages);
+        let (older, _) = compact::split_older_tail(events, self.config.compaction.tail_messages);
         let summarized_count = older
             .iter()
             .filter(|event| is_transcript_item(event))
@@ -4735,9 +4970,15 @@ impl Engine {
         if let Some(bitmap) = self.compaction_bitmap(&older_text, next_model) {
             compact_message.attachments.push(bitmap);
         }
+        // The kept tail goes through the same prune a resume applies: a
+        // tool call an earlier interrupt left unanswered is still in the
+        // log, and a rebuilt transcript that carries it is rejected by the
+        // provider. No call of THIS run is unanswered here: compaction runs
+        // between turns, after every result of the last turn was logged.
+        let tail = prune_unanswered_tool_calls(&events[older.len()..]);
         let mut transcript = Vec::with_capacity(tail.len() + 1);
         transcript.push(compact_message);
-        transcript.extend(events_to_messages(tail));
+        transcript.extend(events_to_messages(tail.iter()));
 
         // Debug-level: the CLI surfaces the user-facing `compacted: …
         // (est. saved ~… tok)` line itself (X3); this is the verbose detail.
@@ -4851,8 +5092,52 @@ impl Engine {
 /// tool calls pruned, then the compaction-aware reconstruction. Shared by
 /// [`Engine::compact_session`] and [`Engine::context_gauge`].
 fn resumed_transcript(events: &[SessionEvent], tail_messages: usize) -> Vec<Message> {
-    let pruned = prune_unanswered_tool_calls(events);
-    reconstruct_transcript(&pruned, tail_messages)
+    let (summary, tail, after) = context_parts(events, tail_messages);
+    let mut messages: Vec<Message> = summary.map(compact_state_message).into_iter().collect();
+    // Pruned per part: a call and its result are always on the same side of
+    // a compaction (it runs between turns), and the boundary is counted on
+    // the unpruned log, exactly as the compaction recorded it.
+    messages.extend(events_to_messages(prune_unanswered_tool_calls(tail).iter()));
+    messages.extend(events_to_messages(
+        prune_unanswered_tool_calls(after).iter(),
+    ));
+    messages
+}
+
+/// The events a rebuilt context is made of: the last compaction's summary
+/// (if any), the verbatim tail that compaction kept, and everything after
+/// it. The tail starts where the `Compaction` event's `summarized_events`
+/// count says it did when the compaction ran; only a count that does not fit
+/// the log falls back to the `tail_messages` rule
+/// ([`compact::compaction_boundary`]). Without a compaction all events are
+/// "after".
+fn context_parts(
+    events: &[SessionEvent],
+    tail_messages: usize,
+) -> (Option<&str>, &[SessionEvent], &[SessionEvent]) {
+    let last_compaction = events
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, event)| match event {
+            SessionEvent::Compaction {
+                summary,
+                summarized_events,
+            } => Some((idx, summary, *summarized_events)),
+            _ => None,
+        });
+    match last_compaction {
+        None => (None, &[], events),
+        Some((idx, summary, summarized_events)) => {
+            let before = &events[..idx];
+            let boundary = compact::compaction_boundary(before, summarized_events, tail_messages);
+            (
+                Some(summary.as_str()),
+                &before[boundary..],
+                &events[idx + 1..],
+            )
+        }
+    }
 }
 
 /// Result of one compaction pass: the rebuilt in-memory transcript plus the
@@ -4866,10 +5151,11 @@ struct CompactionOutcome {
 /// The user-role message that replaces the summarized older transcript. The
 /// label is byte-stable: resumed sessions and tests match on it.
 fn compact_state_message(summary: &str) -> Message {
-    Message::user(format!(
-        "Conversation compacted; summary of earlier work:\n{summary}"
-    ))
+    Message::user(format!("{COMPACT_STATE_PREFIX}\n{summary}"))
 }
+
+/// How every compact-state message begins.
+const COMPACT_STATE_PREFIX: &str = "Conversation compacted; summary of earlier work:";
 
 /// Whether the event carries transcript content (counts toward the tail).
 fn is_transcript_item(event: &SessionEvent) -> bool {
@@ -5018,34 +5304,22 @@ fn events_to_messages<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
 ///
 /// Compaction-aware: everything before the LAST `Compaction` event collapses
 /// into that event's compact-state message, plus the verbatim tail that was
-/// never summarized — recomputed with the same boundary rule the compaction
-/// step used ([`compact::split_older_tail`]), so items the orphan fold moved
-/// into the summary are not replayed — followed by every event after the
-/// compaction. Sessions without compaction replay exactly as before.
+/// never summarized (from the boundary the compaction recorded, see
+/// [`context_parts`]), followed by every event after the compaction.
+/// Sessions without compaction replay exactly as before. Nothing is pruned
+/// here: a resume uses [`resumed_transcript`], which drops tool calls left
+/// unanswered.
 pub(crate) fn reconstruct_transcript(
     events: &[SessionEvent],
     tail_messages: usize,
 ) -> Vec<Message> {
-    let last_compaction = events
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(idx, event)| match event {
-            SessionEvent::Compaction { summary, .. } => Some((idx, summary)),
-            _ => None,
-        });
     // The standing plan is not replayed here: `run_loop` re-injects the
     // current plan as a transient tail on every model turn (H2a).
-    match last_compaction {
-        None => events_to_messages(events),
-        Some((idx, summary)) => {
-            let mut messages = vec![compact_state_message(summary)];
-            let (_, tail) = compact::split_older_tail(&events[..idx], tail_messages);
-            messages.extend(events_to_messages(tail));
-            messages.extend(events_to_messages(&events[idx + 1..]));
-            messages
-        }
-    }
+    let (summary, tail, after) = context_parts(events, tail_messages);
+    let mut messages: Vec<Message> = summary.map(compact_state_message).into_iter().collect();
+    messages.extend(events_to_messages(tail));
+    messages.extend(events_to_messages(after));
+    messages
 }
 
 /// The most recent plan in the log, if any.
@@ -6239,7 +6513,7 @@ mod tests {
         assert!(replays >= 1, "replays every 40ms for 150ms: {calls:?}");
         assert_eq!(
             calls.last(),
-            Some(&MAX_OUTPUT_TOKENS),
+            Some(&DEFAULT_MAX_OUTPUT_TOKENS),
             "no replay after the tool"
         );
         let charged = events
@@ -7921,6 +8195,257 @@ mod tests {
         assert!(messages
             .iter()
             .all(|m| !m.content.contains("standing plan")));
+    }
+
+    // ---- review 2026-11-23 fixes ----
+
+    /// B5: the output cap of a turn request is the config override, else the
+    /// model's own limit from the lookup, else 8192.
+    #[tokio::test]
+    async fn the_output_cap_follows_the_override_then_the_model_limit_then_8192() {
+        let lookup: Arc<crate::OutputLimitLookup> =
+            Arc::new(|model: &str| (model == "m").then_some(32_000));
+        let max_tokens = |config: EngineConfig| async move {
+            let (engine, _verify, mock) = finish_engine(vec![text("hi")], config, false);
+            engine.run_task("say hi").await.unwrap();
+            mock.requests()[0].max_tokens
+        };
+        assert_eq!(max_tokens(approve_all_config()).await, 8192);
+        let with_lookup = EngineConfig {
+            output_limit_lookup: Some(Arc::clone(&lookup)),
+            ..approve_all_config()
+        };
+        assert_eq!(max_tokens(with_lookup.clone()).await, 32_000);
+        let overridden = EngineConfig {
+            max_output_tokens: Some(4096),
+            ..with_lookup.clone()
+        };
+        assert_eq!(max_tokens(overridden).await, 4096);
+        // A model the lookup does not know, and a zero, keep the default.
+        let engine = engine_over(Vec::new(), with_lookup, Vec::new());
+        assert_eq!(engine.output_cap("other"), 8192);
+        let zero = EngineConfig {
+            max_output_tokens: Some(0),
+            ..approve_all_config()
+        };
+        assert_eq!(
+            engine_over(Vec::new(), zero, Vec::new()).output_cap("m"),
+            8192
+        );
+    }
+
+    /// Requests the mock saw for `task` over the write tool, self-check on.
+    async fn self_check_requests_for(task: &str, script: Vec<TurnResponse>) -> usize {
+        let config = EngineConfig {
+            self_check_on_finish: true,
+            ..approve_all_config()
+        };
+        let (engine, _verify, mock) = finish_engine(script, config, false);
+        engine.run_task(task).await.unwrap();
+        mock.requests().len()
+    }
+
+    fn small_write() -> TurnResponse {
+        call_with("write", json!({"path": "note.txt", "content": "hello\n"}))
+    }
+
+    /// B6: one small file write, and a task that names no check, ends
+    /// without the forced self-check turn.
+    #[tokio::test]
+    async fn one_small_write_with_no_check_named_skips_the_self_check() {
+        let requests = self_check_requests_for(
+            "put a greeting in note.txt",
+            vec![small_write(), text("done")],
+        )
+        .await;
+        assert_eq!(requests, 2, "write, answer: no self-check turn");
+    }
+
+    /// B6: the skip is narrow. A task that names a check, a second write, a
+    /// large write and an edit of unknown size all keep the self-check.
+    #[tokio::test]
+    async fn the_self_check_skip_is_limited_to_one_small_write() {
+        let named = self_check_requests_for(
+            "put a greeting in note.txt and make sure it is valid",
+            vec![small_write(), text("done"), text("ok")],
+        )
+        .await;
+        assert_eq!(named, 3, "the task names a check");
+        let two = self_check_requests_for(
+            "put a greeting in note.txt",
+            vec![small_write(), small_write(), text("done"), text("ok")],
+        )
+        .await;
+        assert_eq!(two, 4, "two writes");
+        let big = "line\n".repeat(SMALL_WRITE_MAX_LINES + 1);
+        let large = self_check_requests_for(
+            "put a greeting in note.txt",
+            vec![
+                call_with("write", json!({"path": "note.txt", "content": big})),
+                text("done"),
+                text("ok"),
+            ],
+        )
+        .await;
+        assert_eq!(large, 3, "a write over the line bound");
+        assert!(is_small_file_write(&small_write().tool_calls[0]));
+        let sweep = call_with(
+            "edit",
+            json!({"path": "a", "old_string": "x", "new_string": "y", "replace_all": true}),
+        );
+        assert!(!is_small_file_write(&sweep.tool_calls[0]));
+        assert!(!is_small_file_write(
+            &bash_call("b", "echo hi > a").tool_calls[0]
+        ));
+        assert!(!task_names_a_check("put a greeting in note.txt"));
+        assert!(task_names_a_check("fix it and run the tests"));
+    }
+
+    /// A `plan` stand-in: the real tool lives in teumi-tools.
+    struct PlanStub;
+    #[async_trait]
+    impl Tool for PlanStub {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "plan".into(),
+                description: "test plan".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        async fn execute(&self, _args: serde_json::Value, _ctx: &ToolCtx) -> Result<ToolOutcome> {
+            Ok(ToolOutcome::ok("plan updated"))
+        }
+    }
+
+    /// B12: the second plan-only turn in a row gets the nudge, a turn that
+    /// does real work resets the streak, and a run appends at most
+    /// `MAX_PLAN_NUDGES`.
+    #[tokio::test]
+    async fn plan_only_turns_in_a_row_get_a_bounded_nudge() {
+        let mut script = vec![call("plan"), call("plan"), call("write"), call("plan")];
+        script.extend((0..5).map(|_| call("plan")));
+        script.push(text("done"));
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(PlanStub), Arc::new(GateWriteTool)];
+        let engine = engine_over(script, approve_all_config(), tools);
+        let summary = engine.run_task("ship it").await.unwrap();
+        let events = engine.store.load(summary.session_id).await.unwrap();
+        let nudged: Vec<bool> = events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::ToolResult { outcome, .. } => {
+                    Some(outcome.content.ends_with(PLAN_CHURN_NUDGE))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            nudged,
+            vec![
+                false, true,  // second plan-only turn in a row
+                false, // the write
+                false, true, true, // streak restarted; nudges two and three
+                false, false, false, // the run's bound is spent
+            ]
+        );
+        // The model sees the nudge on the tool result of that turn.
+        let seen = match &events
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::ToolResult { .. }))
+            .nth(1)
+        {
+            Some(SessionEvent::ToolResult { outcome, .. }) => outcome.content.clone(),
+            _ => String::new(),
+        };
+        assert!(seen.starts_with("plan updated\n[harness]"), "{seen}");
+    }
+
+    /// C8: a speculative read stays valid only while every earlier call of
+    /// the turn is known to leave files alone.
+    #[test]
+    fn speculative_reads_are_invalid_after_any_call_that_may_write() {
+        let calls = |names: &[&str]| -> Vec<ToolCall> {
+            names
+                .iter()
+                .map(|name| ToolCall {
+                    id: format!("c-{name}"),
+                    name: (*name).into(),
+                    arguments: json!({}),
+                })
+                .collect()
+        };
+        assert_eq!(
+            speculation_validity(&calls(&["read", "grep", "plan", "glob", "read"])),
+            vec![true; 5],
+            "reads and the plan write no files"
+        );
+        for writer in [
+            "edit",
+            "bash",
+            "mcp__files__write_file",
+            "interact",
+            "delegate",
+            "merge_worktree",
+            "some_future_tool",
+        ] {
+            assert_eq!(
+                speculation_validity(&calls(&["read", writer, "read", "read"])),
+                vec![true, true, false, false],
+                "{writer} may write: later reads re-run"
+            );
+        }
+    }
+
+    /// A tool that records the spend its engine handle carries.
+    struct SpentProbe(Arc<std::sync::Mutex<Vec<f64>>>);
+    #[async_trait]
+    impl Tool for SpentProbe {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "probe".into(),
+                description: "test probe".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        async fn execute(&self, _args: serde_json::Value, ctx: &ToolCtx) -> Result<ToolOutcome> {
+            let engine = ctx.engine.as_ref().expect("engine handle");
+            self.0.lock().unwrap().push(engine.config.spent_usd);
+            Ok(ToolOutcome::ok("probed"))
+        }
+    }
+
+    /// C5: the engine handle a tool spawns children through carries the
+    /// run's spend so far, so `child_config` hands out the remaining cap.
+    #[tokio::test]
+    async fn the_tool_engine_handle_carries_the_spend_so_far() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let million_in = |mut turn: TurnResponse| {
+            turn.usage = Usage {
+                input_tokens: 1_000_000,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+            };
+            turn
+        };
+        let config = EngineConfig {
+            max_cost_usd: Some(10.0),
+            price_lookup: Some(Arc::new(|_: &str| Some((1.0, 0.0)))),
+            ..approve_all_config()
+        };
+        let engine = engine_over(
+            vec![
+                million_in(call("probe")),
+                million_in(call("probe")),
+                text("done"),
+            ],
+            config,
+            vec![Arc::new(SpentProbe(Arc::clone(&seen)))],
+        );
+        engine.run_task("probe twice").await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![1.0, 2.0]);
+        assert_eq!(
+            engine.config.spent_usd, 0.0,
+            "the run's own engine is untouched"
+        );
     }
 }
 

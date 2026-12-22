@@ -325,13 +325,16 @@ async fn continue_paused(
             };
             // Still paused under the same id: the lead may retry.
             let id = remember_paused(retry, Some(id.to_string()));
-            return tool_err(
-                NAME,
-                format!(
-                    "continuing `{id}` failed: {e}. It is still paused{kept}: retry with \
-                     `delegate {{\"continue\": \"{id}\"}}` or do the rest yourself"
+            return charged(
+                tool_err(
+                    NAME,
+                    format!(
+                        "continuing `{id}` failed: {e}. It is still paused{kept}: retry with \
+                         `delegate {{\"continue\": \"{id}\"}}` or do the rest yourself"
+                    ),
+                    MAX_BYTES,
                 ),
-                MAX_BYTES,
+                teumi_core::subagent::failed_spend(&e),
             );
         }
     };
@@ -682,9 +685,16 @@ async fn run_batch(
     type Typed = Option<Result<serde_json::Value, String>>;
     let mut reports: Vec<Option<(Result<teumi_core::subagent::ExploreReport, String>, Typed)>> =
         (0..labels.len()).map(|_| None).collect();
+    // What the items that failed mid-run had spent: charged with the rest.
+    let mut failed_spend = teumi_core::subagent::ChildSpend::default();
     while let Some(joined) = set.join_next().await {
         match joined {
             Ok((index, (report, typed))) => {
+                if let Err(e) = &report {
+                    if let Some(spent) = teumi_core::subagent::failed_spend(e) {
+                        failed_spend.add(&spent);
+                    }
+                }
                 reports[index] = Some((report.map_err(|e| e.to_string()), typed));
             }
             Err(e) => tracing::warn!(error = %e, "batch subagent task ended abnormally"),
@@ -710,9 +720,12 @@ async fn run_batch(
     }
 
     let share = MAX_BATCH_BYTES / labels.len();
-    let mut usage = teumi_core::Usage::default();
-    let mut spend_usd = 0.0;
+    let mut usage = failed_spend.usage;
+    let mut spend_usd = failed_spend.spend_usd;
     let mut model_tokens: std::collections::BTreeMap<String, u64> = Default::default();
+    if !failed_spend.model.is_empty() {
+        model_tokens.insert(failed_spend.model.clone(), failed_spend.usage.total());
+    }
     let mut ok = 0usize;
     let mut not_done: Vec<usize> = Vec::new();
     let mut paused_items: Vec<usize> = Vec::new();
@@ -1072,6 +1085,20 @@ fn add_usage(total: &mut teumi_core::Usage, more: &teumi_core::Usage) {
         .saturating_add(more.cached_input_tokens);
 }
 
+/// `outcome` with a child's spend attached, so the engine charges it to the
+/// run like the spend of a child that finished (C4: a failed child is not
+/// free). `None` leaves the outcome as it is.
+fn charged(
+    mut outcome: ToolOutcome,
+    spend: Option<teumi_core::subagent::ChildSpend>,
+) -> ToolOutcome {
+    if let Some(spend) = spend {
+        outcome.meta = Some(spend.meta());
+        outcome.usage = Some(spend.usage);
+    }
+    outcome
+}
+
 /// Reads a child's answer as the typed result `schema` asks for. When it
 /// does not match, one tool-less repair run rewrites it; its spend is added
 /// to `report`. The error says what was still wrong.
@@ -1105,7 +1132,15 @@ async fn finish_typed(
             report.spend_usd += fixed.spend_usd;
             subagent_output::typed_result(schema, &fixed.brief)
         }
-        Err(e) => Err(format!("{problem} (repair failed: {e})")),
+        Err(e) => {
+            // A repair run that failed mid-way still spent tokens.
+            if let Some(spent) = teumi_core::subagent::failed_spend(&e) {
+                add_usage(&mut report.usage, &spent.usage);
+                report.turns = report.turns.saturating_add(spent.turns);
+                report.spend_usd += spent.spend_usd;
+            }
+            Err(format!("{problem} (repair failed: {e})"))
+        }
     }
 }
 
@@ -1499,6 +1534,7 @@ impl Tool for DelegateTool {
                 teumi_core::BackgroundDelegate {
                     label: row_label.clone(),
                     status: teumi_core::BackgroundStatus::Running,
+                    uncharged: None,
                 },
             );
             let registry = bg.clone();
@@ -1528,6 +1564,13 @@ impl Tool for DelegateTool {
                 .await;
                 let mut guard = registry.lock().unwrap();
                 if let Some(entry) = guard.get_mut(&task_id) {
+                    // The lead's run charges this when `delegate_status`
+                    // next reports the entry (once: the report takes it).
+                    entry.uncharged = match &report {
+                        Ok(report) => Some(teumi_core::subagent::ChildSpend::of(report)),
+                        Err(e) => teumi_core::subagent::failed_spend(e),
+                    };
+                    let failed = entry.uncharged.clone().unwrap_or_default();
                     entry.status = match report {
                         Ok(report) if report.killed => teumi_core::BackgroundStatus::Killed {
                             brief: report.brief,
@@ -1542,8 +1585,8 @@ impl Tool for DelegateTool {
                         },
                         Err(e) => teumi_core::BackgroundStatus::Done {
                             brief: e.to_string(),
-                            tokens: 0,
-                            turns: 0,
+                            tokens: failed.usage.total(),
+                            turns: failed.turns,
                             is_error: true,
                         },
                     };
@@ -1642,7 +1685,13 @@ impl Tool for DelegateTool {
                 if let Some((name, lead)) = &keep {
                     teumi_core::subagent::remember_persistent_session(*lead, name, None);
                 }
-                Err(internal_tool_error(NAME, e.to_string()))
+                let error = internal_tool_error(NAME, e.to_string());
+                match teumi_core::subagent::failed_spend(&e) {
+                    // The child was billed for turns before it failed: the
+                    // same error text, as an outcome that carries the spend.
+                    Some(spent) => Ok(charged(ToolOutcome::err(error.to_string()), Some(spent))),
+                    None => Err(error),
+                }
             }
         }
     }
@@ -1681,10 +1730,15 @@ impl Tool for DelegateStatusTool {
             return Ok(tool_err(NAME, "no engine attached", MAX_BYTES));
         };
         let registry = engine.config.background_subagents.clone();
-        let guard = registry.lock().unwrap();
+        let mut guard = registry.lock().unwrap();
+        // A settled child's spend is charged to the run that reads its
+        // status, once: taking it here leaves nothing for the next call.
         if let Some(id) = args.get("id").and_then(|v| v.as_str()) {
-            return match guard.get(id) {
-                Some(entry) => Ok(ToolOutcome::ok(format_status(id, entry))),
+            return match guard.get_mut(id) {
+                Some(entry) => {
+                    let spend = entry.uncharged.take();
+                    Ok(charged(ToolOutcome::ok(format_status(id, entry)), spend))
+                }
                 None => Ok(tool_err(
                     NAME,
                     format!(
@@ -1698,10 +1752,14 @@ impl Tool for DelegateStatusTool {
             return Ok(ToolOutcome::ok("no background subagents"));
         }
         let mut lines = Vec::new();
-        for (id, entry) in guard.iter() {
+        let mut spend: Option<teumi_core::subagent::ChildSpend> = None;
+        for (id, entry) in guard.iter_mut() {
             lines.push(format_status(id, entry));
+            if let Some(spent) = entry.uncharged.take() {
+                spend.get_or_insert_with(Default::default).add(&spent);
+            }
         }
-        Ok(ToolOutcome::ok(lines.join("\n")))
+        Ok(charged(ToolOutcome::ok(lines.join("\n")), spend))
     }
 }
 
@@ -2507,6 +2565,129 @@ mod phase5i_tests {
         assert!(saw_done, "background child must complete: {status:?}");
     }
 
+    /// A turn that reports 150 tokens of usage.
+    fn billed(text: &str, tool_call: bool) -> teumi_core::TurnResponse {
+        teumi_core::TurnResponse {
+            text: text.into(),
+            tool_calls: if tool_call {
+                vec![teumi_core::ToolCall {
+                    id: "c1".into(),
+                    name: "missing_tool".into(),
+                    arguments: serde_json::json!({}),
+                }]
+            } else {
+                Vec::new()
+            },
+            usage: teumi_core::Usage {
+                input_tokens: 100,
+                output_tokens: 50,
+                cached_input_tokens: 0,
+            },
+            stop_reason: if tool_call {
+                teumi_core::StopReason::ToolUse
+            } else {
+                teumi_core::StopReason::EndTurn
+            },
+            provider_blocks: Vec::new(),
+        }
+    }
+
+    /// C4: a child that fails after a billed turn is an error outcome that
+    /// still carries its usage, so the parent run charges it.
+    #[tokio::test]
+    async fn a_child_that_fails_mid_run_still_charges_the_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        // One billed tool turn, then the script is dry: the next turn errors.
+        let engine = engine_with(MockProvider::new().then_response(billed("", true)), None);
+        let ctx = ctx_with(&engine, dir.path());
+        let out = DelegateTool::default()
+            .execute(serde_json::json!({"task": "work"}), &ctx)
+            .await
+            .unwrap();
+        assert!(out.is_error, "{out:?}");
+        assert!(out.content.contains("mock script exhausted"), "{out:?}");
+        assert_eq!(out.usage.map(|u| u.total()), Some(150));
+        let meta = out.meta.expect("spend meta");
+        assert_eq!(meta["delegated_model"], "mock-model");
+        assert!(meta["delegated_spend_usd"].is_number());
+
+        // Same in a batch: the failed item's spend joins the batch total.
+        let engine = engine_with(
+            MockProvider::new()
+                .then_response(billed("", true))
+                .then_response(billed("", true)),
+            None,
+        );
+        let ctx = ctx_with(&engine, dir.path());
+        let out = DelegateTool::default()
+            .with_max_parallel(1)
+            .execute(
+                serde_json::json!({"tasks": [{"task": "a"}, {"task": "b"}]}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error, "{}", out.content);
+        // Item a: two billed turns, then the dry script. Item b: none.
+        assert_eq!(out.usage.map(|u| u.total()), Some(300), "{}", out.content);
+    }
+
+    /// C4: a background child's spend reaches the run through the
+    /// `delegate_status` call that reports it, exactly once.
+    #[tokio::test]
+    async fn a_settled_background_child_is_charged_once_by_delegate_status() {
+        let _guard = BG_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_with(
+            MockProvider::new().then_response(billed("background result", false)),
+            None,
+        );
+        let ctx = ctx_with(&engine, dir.path());
+        let started = DelegateTool::default()
+            .execute(
+                serde_json::json!({"task": "work", "background": true}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!started.is_error, "{started:?}");
+        assert!(started.usage.is_none(), "nothing spent yet");
+
+        let mut charged_total = 0;
+        let mut done = false;
+        for _ in 0..100 {
+            let status = DelegateStatusTool
+                .execute(serde_json::json!({}), &ctx)
+                .await
+                .unwrap();
+            charged_total += status.usage.map_or(0, |u| u.total());
+            if status.content.contains("done") {
+                done = true;
+                break;
+            }
+            assert!(status.usage.is_none(), "a running child charges nothing");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(done, "the background child must settle");
+        assert_eq!(charged_total, 150, "charged by the call that saw it done");
+        // Later reads, by id or as a list, charge nothing more.
+        let id = engine
+            .config
+            .background_subagents
+            .lock()
+            .unwrap()
+            .keys()
+            .next()
+            .cloned()
+            .unwrap();
+        for args in [serde_json::json!({}), serde_json::json!({"id": id})] {
+            let again = DelegateStatusTool.execute(args, &ctx).await.unwrap();
+            assert!(again.content.contains("done (150 tok"), "{again:?}");
+            assert!(again.usage.is_none(), "{again:?}");
+            assert!(again.meta.is_none(), "{again:?}");
+        }
+    }
+
     #[tokio::test]
     async fn background_cap_refuses_fifth_and_abort_marks_status() {
         let _guard = BG_TEST_LOCK.lock().await;
@@ -2522,6 +2703,7 @@ mod phase5i_tests {
                 teumi_core::BackgroundDelegate {
                     label: "delegate".into(),
                     status: teumi_core::BackgroundStatus::Running,
+                    uncharged: None,
                 },
             );
             let handle = tokio::spawn(std::future::pending::<()>());
