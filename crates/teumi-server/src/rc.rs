@@ -1108,9 +1108,15 @@ async fn dial_once(
         // A resync reloads the whole log, so hellos are coalesced by
         // `ResyncLimiter`: a flood of them costs one resync per interval.
         let joined = matches!(frame.payload, teumi_protocol::Payload::Hello { .. });
-        if handle_relayed_frame(state, &mut ctx, frame).await == Flow::Close {
-            break;
+        // Every remote client shares this one connection context, so a
+        // frame that acts on "this connection" acts on all of them. A
+        // remote detach is therefore dropped (it would unsubscribe every
+        // viewer), and a remote frame never closes the tunnel (a hello with
+        // the wrong protocol version gets its error and nothing else).
+        if matches!(frame.payload, teumi_protocol::Payload::Detach {}) {
+            continue;
         }
+        let _ = handle_relayed_frame(state, &mut ctx, frame).await;
         if joined
             && resyncs.request(Instant::now(), backlog.queued())
             && handle_frame(state, &mut ctx, true, resync_frame(session)).await == Flow::Close
