@@ -339,6 +339,20 @@ export class Local {
     return frame.id;
   }
 
+  // An approval asked for `session`, whether it came as a live
+  // approval_requested frame or inside a snapshot (live.pending_approval;
+  // see onFrame). Resolves to the approval_requested-shaped ask.
+  waitApproval(session, ms = 60000, label = 'approval_requested') {
+    return waitUntil(() => {
+      for (const f of this.frames) if (f.type === 'approval_requested' && f.session === session) return f;
+      for (const ask of this.pending.values()) if (ask.session === session) return ask;
+      return null;
+    }, ms, label).catch((e) => {
+      const recent = this.frames.slice(-8).map((f) => f.type).join(',');
+      throw new Error(`${e.message}; recent frames: ${recent}`);
+    });
+  }
+
   waitFor(pred, ms = 60000, label = 'frame', from = 0) {
     return waitUntil(() => {
       for (let i = from; i < this.frames.length; i++) if (pred(this.frames[i])) return this.frames[i];
