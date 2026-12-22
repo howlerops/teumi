@@ -77,10 +77,12 @@ pub fn finish_frame(buffer: &mut Buffer, empty: bool) {
     painter::mark_rewrite(buffer, composer);
 }
 
-/// NSH's `run_app` loop, with [`finish_frame`] on each frame.
+/// NSH's `run_app` loop, with [`finish_frame`] on each frame and `paint` run
+/// last over it (the mouse selection, `crate::mouse`).
 pub fn run_app<B: Backend>(
     terminal: &mut Terminal<B>,
     view: &mut AppView,
+    mut paint: impl FnMut(&mut Buffer),
     mut poll: impl FnMut(Duration) -> Result<RunEvent, B::Error>,
 ) -> Result<(), B::Error> {
     const POLL_INTERVAL: Duration = Duration::from_millis(16);
@@ -101,6 +103,7 @@ pub fn run_app<B: Backend>(
                     let area = frame.area();
                     view.render(frame, area);
                     finish_frame(frame.buffer_mut(), composer_text().is_empty());
+                    paint(frame.buffer_mut());
                 })?;
                 redraw = false;
             }
