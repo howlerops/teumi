@@ -1,24 +1,16 @@
-# Homebrew formula: installs the prebuilt release binaries. Each release
-# archive (.github/workflows/release.yml) carries `teumi` and `teumi-app-tui`;
-# both are installed, plus a `modron` link to `teumi` for scripts written
-# before the rename (Teumi was called Modron until 2026-12). The sha256
-# values are the release's SHA256SUMS entries for teumi-<target>.tar.gz.
-# Release archives exist for Apple silicon macOS and x86_64 Linux only.
+# Teumi (https://github.com/howlerops/teumi): prebuilt release binaries.
+# brew install howlerops/tap/teumi
 #
-# On each release: set `version`, the two urls follow it, and paste the two
-# teumi-* lines of the release's SHA256SUMS into the sha256 fields. The first
-# release that carries teumi archives is the one after v0.1.7.
-#
-# There is no tap yet. To install from this file, put it in a local tap:
-#   brew tap-new jbeck018/local
-#   cp packaging/teumi.rb "$(brew --repository jbeck018/local)/Formula/"
-#   brew install jbeck018/local/teumi
-# `brew install modron` keeps working through packaging/modron.rb, a
-# deprecated formula that only depends on this one.
+# Each release archive carries `teumi` and `teumi-app-tui`; both are installed,
+# plus a `modron` link to `teumi` for scripts written before the rename (Teumi
+# was called Modron until 2026-12). Archives exist for Apple silicon macOS and
+# x86_64 Linux. On each release: bump the version in the two urls and paste
+# the two teumi-* lines of the release's SHA256SUMS into the sha256 fields.
+# Published as teumi.rb in howlerops/homebrew-tap (brew install
+# howlerops/tap/teumi); copy this file there on each release.
 class Teumi < Formula
   desc "Token-efficient Rust AI coding agent harness"
   homepage "https://github.com/howlerops/teumi"
-  version "0.1.8"
   license "MIT"
 
   on_macos do
@@ -51,6 +43,8 @@ class Teumi < Formula
     assert_match version.to_s, shell_output("#{bin}/teumi --version")
     assert_predicate bin/"teumi-app-tui", :executable?
     assert_predicate bin/"modron", :symlink?
-    system bin/"teumi", "smoke", "--provider", "mock"
+    # --approve-all: brew test attaches a terminal, where smoke would
+    # otherwise ask before its sandboxed bash/write steps.
+    system bin/"teumi", "--approve-all", "smoke", "--provider", "mock"
   end
 end
