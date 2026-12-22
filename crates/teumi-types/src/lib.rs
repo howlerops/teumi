@@ -308,6 +308,10 @@ pub struct SessionMeta {
     /// and absent on every other session, including all older meta files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<ForkOrigin>,
+    /// The user pinned the session (additive): clients list it first and the
+    /// clean-up of old sessions leaves it alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 /// Where a forked session came from: the parent session and the number of
@@ -758,6 +762,34 @@ pub struct BackgroundJob {
 /// How every message the harness writes about a background command starts.
 /// Clients show such a message as a harness note, not as the user's words.
 pub const JOB_NOTICE_PREFIX: &str = "[background command";
+
+/// How the task that `/retry` sends begins. Clients show it as a harness
+/// note, not as the user's words.
+pub const RETRY_PREFIX: &str = "[retry]";
+
+/// An output style's name as `/style` takes it: lower case, spaces as dashes.
+pub fn style_name(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_lowercase()
+}
+
+/// The opening tag of a skill inside an expanded `/skill-name` task. Clients
+/// show the task up to it: the line the user typed (see [`typed_task`]).
+pub const SKILL_BLOCK_OPEN: &str = "\n\n<skill name=\"";
+/// What closes it; the expanded task ends here.
+pub const SKILL_BLOCK_CLOSE: &str = "\n</skill>";
+
+/// What a client shows of a task: the typed line of an expanded
+/// `/skill-name`, any other task unchanged.
+pub fn typed_task(text: &str) -> &str {
+    if !text.starts_with('/') || !text.trim_end().ends_with(SKILL_BLOCK_CLOSE) {
+        return text;
+    }
+    text.split_once(SKILL_BLOCK_OPEN)
+        .map_or(text, |(typed, _)| typed)
+}
 
 #[derive(Clone, Debug)]
 pub struct RunSummary {

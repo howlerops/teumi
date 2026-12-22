@@ -434,7 +434,7 @@ Welcome { server_version, protocol, commands?: [name] }
   show them in the slash popup after the built-ins, send a `/name` line only
   for a listed name, and show the local unknown-command notice for any other
   `/word`. Absent (an older server) reads as none. The list is read once per
-  connection.
+  connection. `welcome.command_rows` (section 15) replaces it where present.
 
 Persisted meta (`SessionMeta.forked_from`, store `{id}.meta.json`): the
 parent id and the kept turn count. Absent on sessions that were not forked,
@@ -553,3 +553,54 @@ one for it: its `Task` event begins with `[background command` and shows as a
 harness note. It does not start one after an interrupt, while a plan waits for
 its decision, or for a command a client stopped; the agent then hears of it
 with the next message.
+
+## 14. Session name, pin, export and compaction focus
+
+All additive. The two requests are session-scoped, Owner-only over a relayed
+tunnel, and refused on a share link.
+
+- `UpdateSession { session_id, title?, pinned? }` renames and/or pins; an
+  absent field stays. The title is folded to one line of at most 120
+  characters and may not be empty. Allowed during a run. Answered by a `Note`;
+  the client asks for the list again. `SessionMeta.pinned` (omitted when
+  false) reaches clients in `Sessions`: they list pinned rows first, and
+  `teumi sessions vacuum` keeps them. The last-update time does not change.
+- `ExportSession { session_id }` is answered to the requester by
+  `SessionExport { name, markdown }`: a bare file name and the whole log as
+  Markdown, without tool output and private (`!!`) commands. Effect: the
+  client saves it as a file. A client never uses `name` as a path.
+- `Compact { session_id, focus? }`: what the summary keeps in detail, at most
+  500 characters.
+- `Notify` on an attached client: an alert when the user is away (the
+  terminal), unless it is about a sub-agent. Clients on the web use push.
+- A `Task` event that begins with `[retry]` (`/retry`) shows as a harness
+  note, like `[background command`.
+
+## 15. Skills, output styles and reload
+
+All additive.
+
+- `welcome.command_rows`: the project commands, then the skills a user may
+  start with `/name`, each `{name, summary?}`. A client that reads it uses it
+  in place of `commands`.
+- `SkillsReq { session_id? }` is answered by `Skills { skills, command_rows }`.
+  A row has `name`, `summary`, `source`, `prompt_tokens` (its line in every
+  request, 0 while hidden), `body_tokens` (when used), `hidden`,
+  `hidden_by_file` and `command`. Effect: the `/skills` list.
+- `SetSkillHidden { session_id?, name, hidden }` saves `[skills] hidden` in
+  config.toml, applies to every session's next run and is answered by
+  `Skills`. A skill whose file hides it stays hidden.
+- A `Task` event for `/name args` holds the typed line, then
+  `<skill name="...">` and the instructions, then `</skill>` as its last line.
+  Clients show the typed line only (`teumi_types::typed_task`), and settle a
+  pending steer by it.
+- `Personas.styles`: `{name, summary?, source}` per output style.
+  `ConfigPatch.style` switches one (`default` or empty clears; an unknown name
+  rejects the patch) and `LiveState.style` names the current one.
+- `Reload {}` rebuilds agents, permissions, hooks, skills and MCP servers and
+  is answered by `Reloaded { text, command_rows }`, or by `Error` with nothing
+  changed. Effect: `text` as a note.
+
+`SkillsReq` is Owner-only for the tunnel's own session; `SetSkillHidden` and
+`Reload` act on the whole server and are refused through a tunnel. All three
+are refused on a share link.

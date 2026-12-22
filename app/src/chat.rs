@@ -75,8 +75,24 @@ pub enum UiAction {
     /// The banner's `retry now` (web): try a dropped link again at once,
     /// instead of at the driver's next backoff step.
     RetryConnection,
-    /// `/compact` in the composer.
-    Compact,
+    /// `/compact [focus]`: what the summary keeps in detail (empty: none).
+    Compact(String),
+    /// `/retry`: go on after a failed or interrupted turn.
+    Retry,
+    /// `/copy [code]`: the last answer, or its last code block.
+    Copy {
+        code: bool,
+    },
+    /// `/export [file]`: save the session as Markdown.
+    Export(Option<String>),
+    /// `/rename <title>`: the attached session.
+    Rename(String),
+    /// `/pin`: pin the attached session, or unpin it.
+    TogglePin,
+    /// The pin control or key on a sessions row.
+    PinSession(Uuid, bool),
+    /// `/alerts [on|off]` (terminal): None shows the setting.
+    Alerts(Option<bool>),
     /// Sessions screen: refresh the list (the core's `list_sessions`).
     ListSessions,
     /// Attach to a session from its start (the core's `attach`).
@@ -210,6 +226,17 @@ pub enum UiAction {
     SetGoal(String),
     /// `/agent <name>`: switch persona for future turns.
     SetPersona(String),
+    /// Switch the output style; `default` clears it.
+    SetStyle(String),
+    /// Ask for the `/skills` rows.
+    ListSkills,
+    /// Hide a skill from the model, or show it again.
+    SetSkillHidden {
+        name: String,
+        hidden: bool,
+    },
+    /// `/reload`: config, agents and MCP servers, without a restart.
+    Reload,
     /// `/exit`, `/quit`, `/q`: leave the app. The host sets the quit flag
     /// ([`quit_requested`]) and the terminal loop exits; never sent on.
     Exit,
@@ -499,6 +526,8 @@ pub enum Key {
     F2,
     /// F1: help from any screen.
     F1,
+    /// F3: the model picker (Alt+P, for a terminal whose Alt types letters).
+    F3,
     /// Tab: completes the selected command suggestion.
     Tab,
     /// Shift+Tab: flips the approval mode.
@@ -515,7 +544,7 @@ pub enum Key {
     /// PageUp and PageDown: page the transcript.
     PageUp,
     PageDown,
-    /// Any other key (dead keys, F-keys other than F1 and F2): always the
+    /// Any other key (dead keys, F-keys other than F1 to F3): always the
     /// composer's.
     Other,
 }
@@ -547,6 +576,7 @@ pub fn host_key(name: &str) -> Key {
         "ArrowDown" => Key::Down,
         "F2" => Key::F2,
         "F1" => Key::F1,
+        "F3" => Key::F3,
         "Tab" => Key::Tab,
         "BackTab" => Key::BackTab,
         "ArrowLeft" => Key::Left,
@@ -767,6 +797,15 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
     {
         return Routed::Ignored;
     }
+    // The quick model switch: Alt+P or F3 opens the picker from the chat and
+    // closes it again. A Mac's Option+P arrives as the letter it types.
+    let switch = key == Key::F3 || (alt && matches!(key, Key::Char('p' | '\u{3c0}')));
+    if switch && matches!(facts.screen, Screen::Chat | Screen::Models) {
+        return Routed::Nav(match facts.screen {
+            Screen::Models => NavStep::Back,
+            _ => NavStep::Open(Screen::Models),
+        });
+    }
     match key {
         Key::F2 => return Routed::Nav(NavStep::Open(Screen::Settings)),
         Key::F1 => return Routed::Nav(NavStep::Open(Screen::Help)),
@@ -832,6 +871,7 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
         | Key::Tab
         | Key::F1
         | Key::F2
+        | Key::F3
         | Key::Left
         | Key::Right
         | Key::Delete
@@ -1123,6 +1163,9 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
         Key::Char('n') if sessions && !facts.filter_active => Routed::Nav(NavStep::NewSession),
         Key::Char('d') if sessions && !facts.filter_active => {
             Routed::Nav(NavStep::AskDelete(facts.selected_index))
+        }
+        Key::Char('p') if sessions && !facts.filter_active => {
+            Routed::Nav(NavStep::TogglePin(facts.selected_index))
         }
         Key::Char('j') if sessions && !facts.filter_active => Routed::Nav(NavStep::Move(1)),
         Key::Char('k') if sessions && !facts.filter_active => Routed::Nav(NavStep::Move(-1)),
@@ -1865,6 +1908,7 @@ pub struct Host {
     view_session: Option<Uuid>,
     /// The last note's text, when it appeared, and whether it has expired.
     note_text: Option<String>,
+    note_seq: u64,
     note_since: Instant,
     note_gone: bool,
     /// A local note (`/context`) and when it was shown; it wins the note slot
@@ -1911,6 +1955,7 @@ pub fn link() -> (Host, Client) {
             clear_floor: 0,
             view_session: None,
             note_text: None,
+            note_seq: 0,
             note_since: Instant::now(),
             note_gone: false,
             answered: None,
@@ -1950,7 +1995,8 @@ impl Host {
         slash::set_project_commands(&snapshot.project_commands);
         let shown = self.presented(snapshot);
         self.nav.observe(&shown);
-        for action in self.nav.first_run(&shown) {
+        let waiting = self.nav.switch_when_listed();
+        for action in self.nav.first_run(&shown).into_iter().chain(waiting) {
             self.act(action);
         }
         let _ = self.snapshots.send(shown);
@@ -1967,8 +2013,9 @@ impl Host {
             self.clear_floor = 0;
         }
         self.view_session = raw.session_id;
-        if raw.last_note != self.note_text {
+        if raw.last_note != self.note_text || raw.note_seq != self.note_seq {
             self.note_text = raw.last_note.clone();
+            self.note_seq = raw.note_seq;
             self.note_since = Instant::now();
             self.note_gone = false;
         }
@@ -4796,6 +4843,23 @@ mod tests {
         assert_eq!(host_key("BackTab"), Key::BackTab);
         assert_eq!(host_key("F1"), Key::F1);
         assert_eq!(host_key("F5"), Key::Other);
+    }
+
+    #[test]
+    fn alt_p_and_f3_switch_the_model_from_the_chat_and_back() {
+        let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(host_key("F3"), Key::F3);
+        let open = Routed::Nav(NavStep::Open(Screen::Models));
+        let models = KeyFacts { screen: Screen::Models, ..KeyFacts::default() };
+        for (key, alt) in [(Key::Char('p'), true), (Key::Char('\u{3c0}'), true), (Key::F3, false)] {
+            // The web counts Alt as a chord; the terminal does not.
+            for chord in [false, alt] {
+                assert_eq!(route_key(key, alt, chord, NONE, "half a message"), open);
+                let back = Routed::Nav(NavStep::Back);
+                assert_eq!(route_key(key, alt, chord, models.clone(), ""), back);
+            }
+        }
+        assert_eq!(route_key(Key::Char('p'), false, false, NONE, ""), Routed::Composer);
     }
 
     #[test]

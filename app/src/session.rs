@@ -344,6 +344,8 @@ pub struct Driver {
     /// subscribing this connection, so the driver attaches once the id
     /// arrives (see [`Driver::attach_asked`]).
     session_asked: bool,
+    /// The file name `/export` was given, until the export arrives.
+    export_to: Option<String>,
 }
 
 impl Driver {
@@ -379,6 +381,7 @@ impl Driver {
                 startup_sent: false,
                 held: Vec::new(),
                 session_asked: false,
+                export_to: None,
             }),
             Err(e) => {
                 let _ = out.send(ViewModelSnapshot {
@@ -406,11 +409,25 @@ impl Driver {
                 {
                     self.held.push(action);
                 }
-                Ok(action) => apply(&self.client, action),
+                Ok(action) => {
+                    if let UiAction::Export(target) = &action {
+                        self.export_to = target.clone();
+                    }
+                    apply(&self.client, action);
+                }
                 Err(TryRecvError::Empty) => break,
                 // The view is gone: nothing left to drive.
                 Err(TryRecvError::Disconnected) => return false,
             }
+        }
+        if let Some((name, markdown)) = self.client.take_export() {
+            match save_export(self.export_to.take().as_deref(), &name, &markdown) {
+                Ok(note) => self.client.note_local(note),
+                Err(reason) => self.client.note_local_error(reason),
+            }
+        }
+        for alert in self.client.take_alerts() {
+            push_alert(alert);
         }
         let state = self.client.state();
         if self.traced != state.connection_label {
@@ -716,7 +733,30 @@ fn apply(client: &RemoteClient, action: UiAction) {
             client.set_show_reasoning(shown);
             client.set_reasoning_summary(shown)
         }
-        UiAction::Compact => client.compact(),
+        UiAction::Compact(focus) => client.compact(&focus),
+        UiAction::Retry => match client.retry_last_turn() {
+            Ok(None) => Ok(()),
+            Ok(Some(reason)) => {
+                client.note_local_error(reason);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        },
+        UiAction::Copy { code } => {
+            copy_answer(client, code);
+            Ok(())
+        }
+        // The driver keeps where it goes (`Driver::step`).
+        UiAction::Export(_) => client.export_session(),
+        UiAction::Rename(title) => {
+            with_session(client, |s| client.update_session(s, Some(title), None))
+        }
+        UiAction::TogglePin => client.toggle_pin(),
+        UiAction::PinSession(id, pinned) => client.update_session(id, None, Some(pinned)),
+        UiAction::Alerts(on) => {
+            client.note_local(set_alerts(on));
+            Ok(())
+        }
         UiAction::Shell { command, private: false } => client.shell(command),
         UiAction::Shell { command, private: true } => client.shell_private(command),
         UiAction::ListSessions => client.list_sessions(),
@@ -801,6 +841,10 @@ fn apply(client: &RemoteClient, action: UiAction) {
         },
         UiAction::SetGoal(goal) => client.set_goal(goal),
         UiAction::SetPersona(name) => client.set_persona(name),
+        UiAction::SetStyle(name) => client.set_style(name),
+        UiAction::ListSkills => client.request_skills(),
+        UiAction::SetSkillHidden { name, hidden } => client.set_skill_hidden(name, hidden),
+        UiAction::Reload => client.reload(),
         // The host sets the quit flag and never forwards it.
         UiAction::Exit => Ok(()),
         UiAction::AuthStart(provider) => with_session(client, |s| client.auth_start(s, &provider)),
@@ -880,6 +924,76 @@ fn apply(client: &RemoteClient, action: UiAction) {
     };
     if let Err(error) = result {
         client.note_local_error(error.to_string());
+    }
+}
+
+/// `/copy`: puts the last answer (or its last code block) on the clipboard and
+/// says so on the note line.
+fn copy_answer(client: &RemoteClient, code: bool) {
+    use teumi_view::export::{
+        copied_text, last_answer, last_code_block, COPY_NOTHING, COPY_NO_CODE,
+    };
+    let state = client.state();
+    let entries = state.history.iter().map(|row| &row.entry);
+    let text =
+        if code { last_code_block(entries) } else { last_answer(entries).map(str::to_string) };
+    let Some(text) = text else {
+        client.note_local_error(if code { COPY_NO_CODE } else { COPY_NOTHING });
+        return;
+    };
+    let done = copied_text(code, text.len());
+    #[cfg(not(target_arch = "wasm32"))]
+    match crate::outbox::copy(&text) {
+        Ok(()) => client.note_local(done),
+        Err(reason) => client.note_local_error(reason),
+    }
+    #[cfg(target_arch = "wasm32")]
+    crate::web::copy_with_note(text, client.clone(), done);
+}
+
+/// Saves an arrived export: a file in this folder on the terminal, a download
+/// on the web. Returns the note line.
+fn save_export(target: Option<&str>, name: &str, markdown: &str) -> Result<String, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let saved = std::env::current_dir()
+        .map_err(|e| e.to_string())
+        .and_then(|dir| crate::outbox::save(&dir, target, name, markdown))
+        .map(|path| path.display().to_string());
+    #[cfg(target_arch = "wasm32")]
+    let saved = crate::web::download(target.unwrap_or(name), markdown);
+    saved.map(|path| format!("exported: {path}"))
+}
+
+/// The UI loop decides whether the user is away. The web has push for that.
+fn push_alert(text: String) {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::outbox::push_alert(text);
+    #[cfg(target_arch = "wasm32")]
+    drop(text);
+}
+
+/// `/alerts [on|off]` on the terminal: saves the choice; returns the note.
+fn set_alerts(on: Option<bool>) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::outbox::{alerts_on, ALERTS_KEY};
+        let path = crate::theme::FileStore::default_path();
+        if let (Some(on), Some(path)) = (on, &path) {
+            let word = if on { "on" } else { "off" };
+            if let Err(reason) = crate::prefs::set(path, ALERTS_KEY, word) {
+                return format!("could not save the setting: {reason}");
+            }
+        }
+        if alerts_on(path.as_deref()) {
+            "alerts are on: a notification or the bell while you are in another window".into()
+        } else {
+            "alerts are off".into()
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = on;
+        String::new()
     }
 }
 
@@ -973,6 +1087,7 @@ mod tests {
             task_branch: None,
             task_state: None,
             working_dir: dir.map(String::from),
+            pinned: false,
         }
     }
 

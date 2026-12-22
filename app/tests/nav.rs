@@ -142,6 +142,7 @@ fn meta(n: u128, title: &str, running: bool) -> SessionMetaWire {
         task_branch: None,
         task_state: running.then(|| "running".to_string()),
         working_dir: None,
+        pinned: false,
     }
 }
 

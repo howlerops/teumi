@@ -1506,7 +1506,7 @@ async function testSlashSuggestions(browser, base) {
   await page.waitForFunction(() => document.body.innerText.includes('fix the router crate'), null, { timeout: TIMEOUT });
   await page.waitForFunction(() => document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName), null, { timeout: TIMEOUT });
   await page.keyboard.type('/co');
-  await page.waitForFunction(() => document.body.innerText.includes("/compact - compact this session"), null, { timeout: TIMEOUT });
+  await page.waitForFunction(() => document.body.innerText.includes("/compact [focus] - compact this session"), null, { timeout: TIMEOUT });
   if (errors.length) throw new Error('page errors: ' + errors.join('; '));
   await page.close();
 }

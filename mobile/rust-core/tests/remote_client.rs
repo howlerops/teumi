@@ -80,6 +80,7 @@ async fn greet_with_version(ws: &mut Ws, version: &str) {
                 server_version: version.into(),
                 protocol: PROTOCOL_VERSION,
                 commands: Vec::new(),
+                command_rows: Vec::new(),
             },
         ),
     )
@@ -877,7 +878,8 @@ async fn disconnect_then_reconnect_resumes_from_last_seq() {
 
     client.reconnect(&url, session, None).expect("reconnect");
     wait_connected(&client).await;
-    wait_attached(&client, session).await;
+    // The session id is known from before the drop: wait for the replay.
+    wait_for(&client, |snap| snap.last_seq == 5).await;
     assert_eq!(client.state().connection_label, "connected");
     assert_eq!(client.state().cumulative_tokens, 1115, "no double count");
     let texts = entry_texts(&client);
@@ -907,6 +909,7 @@ async fn protocol_mismatch_fails_the_handshake() {
                     server_version: "future".into(),
                     protocol: PROTOCOL_VERSION + 1,
                     commands: Vec::new(),
+                    command_rows: Vec::new(),
                 },
             ),
         )
@@ -970,6 +973,7 @@ async fn config_changed_updates_labels_and_list_sessions_folds() {
                         created_at: "2026-11-09T00:00:00Z".into(),
                         updated_at: "2026-11-09T01:00:00Z".into(),
                         message_count: 4,
+                        pinned: false,
                     }],
                 },
             ),
@@ -1432,6 +1436,7 @@ async fn stale_handshake_cannot_replace_the_newer_connection() {
                     server_version: "stale".into(),
                     protocol: PROTOCOL_VERSION,
                     commands: Vec::new(),
+                    command_rows: Vec::new(),
                 },
             ),
         )
@@ -2037,7 +2042,10 @@ async fn queue_plan_and_compact_frames_carry_the_attached_session() {
             other => panic!("expected decide_plan, got {other:?}"),
         }
         match read_frame(&mut ws).await.payload {
-            Payload::Compact { session_id } => assert_eq!(session_id, session),
+            Payload::Compact { session_id, focus } => assert_eq!(
+                (session_id, focus.as_deref()),
+                (session, Some("the retry bug"))
+            ),
             other => panic!("expected compact, got {other:?}"),
         }
         match read_frame(&mut ws).await.payload {
@@ -2058,7 +2066,7 @@ async fn queue_plan_and_compact_frames_carry_the_attached_session() {
     client
         .decide_plan(PlanDecision::Revise, Some("tighter".into()))
         .expect("decide plan");
-    client.compact().expect("compact");
+    client.compact(" the retry bug ").expect("compact");
     client.set_phase(teumi_types::Phase::Plan).expect("phase");
     server.await.expect("server script ran to the end");
 }
@@ -2078,7 +2086,7 @@ async fn session_scoped_commands_need_an_attached_session() {
     // Nothing attached: the composer's steer and the plan answer refuse
     // locally instead of sending a frame with no session.
     assert!(matches!(client.steer("x"), Err(ClientError::Request(_))));
-    assert!(matches!(client.compact(), Err(ClientError::Request(_))));
+    assert!(matches!(client.compact(""), Err(ClientError::Request(_))));
     // send_message with no attached session starts a new session.
     client.send_message("hi").expect("submit without session");
     client.disconnect();
@@ -2437,6 +2445,7 @@ async fn token_in_the_url_is_dialed_away_and_sent_in_the_hello() {
                     server_version: "0.1.2".into(),
                     protocol: PROTOCOL_VERSION,
                     commands: Vec::new(),
+                    command_rows: Vec::new(),
                 },
             ),
         )
@@ -2491,6 +2500,7 @@ async fn unix_socket_target_speaks_the_line_framed_protocol() {
                 server_version: "0.1.2".into(),
                 protocol: PROTOCOL_VERSION,
                 commands: Vec::new(),
+                command_rows: Vec::new(),
             },
         );
         write
