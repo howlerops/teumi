@@ -258,7 +258,10 @@ async fn handshake_attach_snapshot_folds_the_full_state() {
     assert_eq!(snap.streaming_reasoning, "");
     assert_eq!(snap.model, "gpt-5.6-sol");
     assert_eq!(snap.provider, "openai-compat");
-    assert_eq!(snap.status_line, "gpt-5.6-sol · 0 tok · 0 turns · 0 tools · ask");
+    assert_eq!(
+        snap.status_line,
+        "gpt-5.6-sol · 0 tok · 0 turns · 0 tools · ask"
+    );
     // Snapshot replay became history + one drained batch.
     let entries = client.take_new_entries();
     assert_eq!(entries.len(), 1, "the task echo row");

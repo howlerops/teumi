@@ -2584,7 +2584,10 @@ mod status_label_tests {
         assert_eq!(wake_label(1_030, 1_000), "wakes in 1m");
         assert_eq!(wake_label(1_000 + 12 * 60, 1_000), "wakes in 12m");
         assert_eq!(wake_label(1_000 + 125 * 60, 1_000), "wakes in 2h 05m");
-        assert_eq!(wake_label(1_000 + (3 * 24 + 4) * 3600, 1_000), "wakes in 3d 4h");
+        assert_eq!(
+            wake_label(1_000 + (3 * 24 + 4) * 3600, 1_000),
+            "wakes in 3d 4h"
+        );
     }
 
     #[test]

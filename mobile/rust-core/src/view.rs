@@ -76,6 +76,18 @@ pub fn allow_tool_label(tool: &str) -> String {
     format!("allow {tool} for session")
 }
 
+/// The line under a proposed plan's options: how to answer with a note.
+/// The plan keys decide only on an empty composer, so a note that begins
+/// with one of their letters starts with a space (the note is sent trimmed).
+pub const PLAN_NOTE_HINT: &str =
+    "type a note and press enter to revise (start with a space if it begins with y or r)";
+
+/// `  ... N more`: the closing row of a list cut to fit (the live todo
+/// list, the terminal's plan block).
+pub fn more_row(hidden: usize) -> String {
+    format!("  \u{2026} {hidden} more")
+}
+
 /// The plan decision labels for the plan decision block, in protocol
 /// order. Shared words for every client (the plan block is the approval
 /// surface's sibling: `approve` flips to build, `revise` plans again).
@@ -450,7 +462,9 @@ pub fn model_role_rows(roles: &teumi_types::ModelRoles) -> Vec<(String, String)>
     ]
     .into_iter()
     .map(|(label, model)| {
-        let value = model.clone().unwrap_or_else(|| ROLE_UNSET_LABEL.to_string());
+        let value = model
+            .clone()
+            .unwrap_or_else(|| ROLE_UNSET_LABEL.to_string());
         (label.to_string(), value)
     })
     .collect()
@@ -1560,7 +1574,7 @@ pub fn todo_rows(history: &[RenderedRow], running: bool) -> Vec<String> {
         );
         let left = items.len() - done;
         if left > TODO_MAX_ITEMS - 1 {
-            rows.push(format!("  \u{2026} {} more", left - (TODO_MAX_ITEMS - 1)));
+            rows.push(more_row(left - (TODO_MAX_ITEMS - 1)));
         }
     }
     rows
@@ -3517,7 +3531,10 @@ mod tests {
             ..SessionViewModel::default()
         };
         let snap = ViewModelSnapshot::from_vm(&vm);
-        assert_eq!(snap.status_line, "gpt-5.6-sol · 400 tok · cache 33% · 0 turns · 0 tools · yolo");
+        assert_eq!(
+            snap.status_line,
+            "gpt-5.6-sol · 400 tok · cache 33% · 0 turns · 0 tools · yolo"
+        );
         assert_eq!(snap.running_label, "idle");
     }
 
@@ -4173,7 +4190,10 @@ mod tests {
 
         vm.effort = Some(Effort::Xhigh);
         let snap = ViewModelSnapshot::from_vm(&vm);
-        assert_eq!(snap.status_line, "m · effort xhigh · 0 tok · 0 turns · 0 tools · ask");
+        assert_eq!(
+            snap.status_line,
+            "m · effort xhigh · 0 tok · 0 turns · 0 tools · ask"
+        );
         assert_eq!(snap.effort_label, "xhigh");
         assert_eq!(effort_label(None), "");
     }
@@ -4361,7 +4381,10 @@ mod tests {
         };
         // Build: no phase word; the context meter still shows.
         let snap = ViewModelSnapshot::from_vm(&vm);
-        assert_eq!(snap.status_line, "m · 0 tok · 0 turns · 0 tools · ask · ctx 41% (74k/180k)");
+        assert_eq!(
+            snap.status_line,
+            "m · 0 tok · 0 turns · 0 tools · ask · ctx 41% (74k/180k)"
+        );
         assert_eq!(snap.phase_label, "build");
         assert_eq!(snap.context_label, "ctx 41% (74k/180k)");
 

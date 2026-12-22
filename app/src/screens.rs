@@ -48,7 +48,8 @@ pub(crate) const PICKER_SLOTS: usize = 16;
 pub(crate) const PICKER_CURRENT: &str = "\u{25cf} ";
 
 /// Visible slots: fixed counts keep NSH's cell layout static (see the chat
-/// body's notes). Rows past the slot count are not shown.
+/// body's notes). A longer list is windowed by `Nav` (`window_first`): the
+/// view holds the slot count of rows around the selection.
 pub(crate) const SESSION_SLOTS: usize = 12;
 pub(crate) const SETTING_SLOTS: usize = 24;
 pub(crate) const AUTH_SLOTS: usize = 12;
@@ -63,10 +64,10 @@ pub(crate) const CLOUD_ACCOUNT_SLOTS: usize = 8;
 pub(crate) const CLOUD_RUN_SLOTS: usize = 12;
 pub(crate) const CLOUD_REPO_SLOTS: usize = 50;
 
-/// Web controls for the list screens and their forms. App copy: the
-/// terminal does not draw these (its keys are the hints above each list).
-pub(crate) const FORM_SAVE_LABEL: &str = "save";
-pub(crate) const FORM_CANCEL_LABEL: &str = "cancel";
+/// Web controls for the list screens and their forms. The words are the
+/// core's; the terminal does not draw these (its keys are the hints above
+/// each list).
+pub(crate) use teumi_mobile_core::view::{FORM_CANCEL_LABEL, FORM_SAVE_LABEL};
 /// The model picker's header word (web). The screen had none; its header now
 /// names it.
 const MODELS_TITLE: &str = "models";

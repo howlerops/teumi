@@ -3107,7 +3107,11 @@ mod review_tests {
             Frame::event(Some(session), 2, Payload::ConfigChanged { patch }),
         );
         let snap = state();
-        assert_eq!(row(&snap, 0), "plan model: router", "present replaces the set");
+        assert_eq!(
+            row(&snap, 0),
+            "plan model: router",
+            "present replaces the set"
+        );
         assert_eq!(row(&snap, 2), "critic model: critic-model");
         assert_eq!(row(&snap, 3), "summary model: router");
         // A patch without roles leaves them alone.
@@ -3150,6 +3154,50 @@ mod review_tests {
         assert!(snap.status_line.contains("2 turns \u{b7} 2 tools"));
         assert_eq!(teumi_view::turns_label(1), "1 turn");
         assert_eq!(teumi_view::tools_label(1), "1 tool");
+    }
+
+    /// A11: the driver asks whether the request the user answered is still
+    /// pending before it sends the decision.
+    #[test]
+    fn approval_pending_names_only_requests_still_waiting() {
+        let session = Uuid::new_v4();
+        let shared = Arc::new(Shared::new(ConnectOptions::default()));
+        let client = RemoteClient {
+            shared: shared.clone(),
+        };
+        fold_frame(&shared, snapshot(session, Vec::new(), LiveState::default()));
+        let ask = |id: &str| {
+            Frame::event(
+                Some(session),
+                2,
+                Payload::ApprovalRequested {
+                    request_id: id.into(),
+                    call: ToolCall {
+                        id: format!("call-{id}"),
+                        name: "edit".into(),
+                        arguments: serde_json::json!({"path": "a.rs"}),
+                    },
+                    agent: None,
+                    deadline_ms: None,
+                },
+            )
+        };
+        fold_frame(&shared, ask("req-1"));
+        fold_frame(&shared, ask("req-2"));
+        assert!(client.approval_pending("req-1"));
+        assert!(client.approval_pending("req-2"));
+        let resolved = Frame::event(
+            Some(session),
+            3,
+            Payload::ApprovalResolved {
+                request_id: "req-1".into(),
+                decision: teumi_protocol::Decision::Deny,
+            },
+        );
+        fold_frame(&shared, resolved);
+        assert!(!client.approval_pending("req-1"), "answered elsewhere");
+        assert!(client.approval_pending("req-2"));
+        assert!(!client.approval_pending("req-9"));
     }
 
     /// A12: the lag notice is an uncorrelated conflict; it names the session
