@@ -1388,7 +1388,7 @@ impl Model {
             } else {
                 terminal_turns(transcript_lines(&s.history), &s.history)
             },
-            streaming: s.streaming_text.clone(),
+            streaming: shown(&s.streaming_text),
             approval: s.pending_approval.as_ref().map(|p| Approval {
                 tool: p.tool.clone(),
                 args_summary: p.args_summary.clone(),
@@ -1412,11 +1412,11 @@ impl Model {
             swarm_rows: s.subagent_rows.clone(),
             notes: s.last_note.iter().chain(s.last_error.iter()).cloned().collect(),
             reasoning: if s.show_reasoning {
-                reasoning_tail(&s.streaming_reasoning, 2)
+                reasoning_tail(&shown(&s.streaming_reasoning), 2)
             } else {
                 String::new()
             },
-            tool_detail: s.tool_detail.clone(),
+            tool_detail: s.tool_detail.iter().map(|row| shown(row)).collect(),
             tool_title: s.tool_detail_title.clone(),
             session: s
                 .session_id
@@ -1532,6 +1532,17 @@ pub fn style_of(entry: &TranscriptEntry) -> Style {
     }
 }
 
+/// `text` as this target can draw it: the terminal takes it without tabs
+/// and control characters ([`teumi_view::terminal_text`]), before it is
+/// wrapped; the browser takes it as it is.
+fn shown(text: &str) -> String {
+    if WEB_CONTROLS {
+        text.to_string()
+    } else {
+        teumi_view::terminal_text(text).into_owned()
+    }
+}
+
 /// Splits each rendered row into its visual lines, keeping row order.
 pub fn transcript_lines(history: &[RenderedRow]) -> Vec<Line> {
     history
@@ -1547,7 +1558,7 @@ pub fn transcript_lines(history: &[RenderedRow]) -> Vec<Line> {
                     (true, _) => Style::Dim,
                     _ => style,
                 };
-                Line::new(style, text.clone())
+                Line::new(style, shown(text))
             })
         })
         .collect()
@@ -4546,6 +4557,27 @@ mod tests {
             let facts = KeyFacts { history_len: 3, ..NONE };
             assert_eq!(route_key(key, false, false, facts, "a\nb"), composer(), "{key:?}");
         }
+    }
+
+    /// Code in a reply is often tab-indented; a tab in a drawn row leaves
+    /// characters behind on the terminal (`crate::painter`).
+    #[test]
+    fn replies_reach_the_terminal_without_tabs_or_escapes() {
+        let reply = "```go\n\tif err {\n```\na\tb \u{1b}[31mred";
+        let s = ViewModelSnapshot {
+            streaming_text: reply.into(),
+            history: vec![RenderedRow {
+                lines: vec![reply.into()],
+                entry: TranscriptEntry::Assistant { text: reply.into() },
+            }],
+            ..ViewModelSnapshot::default()
+        };
+        let m = Model::from_snapshot(&s);
+        assert_eq!(m.streaming, "```go\n    if err {\n```\na    b red");
+        let lines: Vec<&str> = m.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(lines, ["\u{25cf}     if err {", "  a    b red"]);
+        let spans = m.lines.iter().flat_map(|l| &l.spans);
+        assert!(!spans.map(|s| s.text.as_str()).any(|t| t.contains(char::is_control)));
     }
 
     #[test]

@@ -17,6 +17,8 @@ pub mod mascot;
 pub mod md;
 pub mod nav;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod painter;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod plain;
 pub mod portal;
 pub mod push;

@@ -559,8 +559,10 @@ pub fn bindings() -> Vec<Binding> {
 /// commands (the shared table rows, then the app's local rows).
 /// Bindings the terminal host handles before the router. Help lists them;
 /// the routing test does not (it cannot name a key event the router sees).
-pub const HOST_BINDINGS: &[(&str, &str)] =
-    &[("ctrl+c", "interrupt the running turn; a second press within 2 s, or when idle, quits")];
+pub const HOST_BINDINGS: &[(&str, &str)] = &[
+    ("ctrl+c", "interrupt the running turn; a second press within 2 s, or when idle, quits"),
+    ("ctrl+l", "draw the whole screen again"),
+];
 
 /// The help tabs, in order: the old terminal's General, Commands and
 /// Shortcuts (crates/modron-tui/src/lib.rs, `HelpTab`).
