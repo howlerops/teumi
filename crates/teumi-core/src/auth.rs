@@ -164,14 +164,32 @@ pub fn open_browser(url: &str) -> bool {
 
 /// The env file where keys are saved.
 pub fn env_file() -> std::io::Result<std::path::PathBuf> {
-    if let Some(dir) = crate::brand::env_var("TEUMI_CONFIG") {
-        // Same convention as `teumi-cli::config::config_path`: the
-        // variable names the config DIRECTORY. An empty value means unset.
-        if !dir.is_empty() {
-            return Ok(std::path::PathBuf::from(dir).join("env"));
-        }
+    env_file_for(
+        crate::brand::env_var("TEUMI_CONFIG"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// [`env_file`] for the given `TEUMI_CONFIG` and `HOME` values.
+fn env_file_for(
+    config_dir: Option<String>,
+    home: Option<std::ffi::OsString>,
+) -> std::io::Result<std::path::PathBuf> {
+    // Same convention as `teumi-cli::config::config_path`: the variable
+    // names the config DIRECTORY. An empty value means unset.
+    if let Some(dir) = config_dir.filter(|dir| !dir.is_empty()) {
+        return Ok(std::path::PathBuf::from(dir).join("env"));
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    // No HOME (a bare service environment) must not fall back to the
+    // current directory: keys would land in whatever folder the process
+    // started in, readable by whoever owns it.
+    let home = home.filter(|home| !home.is_empty()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "HOME is not set, so there is no config directory for the env file; \
+             set HOME, or point TEUMI_CONFIG at a config directory",
+        )
+    })?;
     // `~/.config/teumi`, moved from `~/.config/teumi` on first use.
     Ok(crate::brand::config_dir(std::path::Path::new(&home)).join("env"))
 }
@@ -458,7 +476,9 @@ fn remove_env_key_checked(path: &std::path::Path, env_var: &str) -> Result<bool,
 /// Callers MUST re-read the token file after acquiring: the previous
 /// holder has usually just written fresh tokens.
 pub struct RefreshFileLock {
-    path: Option<std::path::PathBuf>,
+    /// The held lock file; dropping it releases the lock, unless another
+    /// process has taken it over since (see [`crate::lockfile`]).
+    held: Option<crate::lockfile::LockFile>,
 }
 
 impl RefreshFileLock {
@@ -487,49 +507,28 @@ impl RefreshFileLock {
         }
         let started = std::time::Instant::now();
         loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Self { path: Some(path) },
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age >= stale_after);
-                    if stale {
-                        // Left by a dead process: clear it and retry at once.
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
+            // A stale lock (left by a dead process) is taken over inside.
+            match crate::lockfile::try_acquire(&path, stale_after) {
+                crate::lockfile::TryLock::Held(lock) => return Self { held: Some(lock) },
+                crate::lockfile::TryLock::Busy => {
                     if started.elapsed() >= max_wait {
                         tracing::warn!(
                             lock = %path.display(),
                             "token refresh lock not acquired in time; refreshing without it"
                         );
-                        return Self { path: None };
+                        return Self { held: None };
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
                 // Unwritable directory etc.: proceed without a lock.
-                Err(_) => return Self { path: None },
+                crate::lockfile::TryLock::Unavailable => return Self { held: None },
             }
         }
     }
 
     /// Whether the lock file is actually held (false = fail-open path).
     pub fn is_held(&self) -> bool {
-        self.path.is_some()
-    }
-}
-
-impl Drop for RefreshFileLock {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = std::fs::remove_file(path);
-        }
+        self.held.is_some()
     }
 }
 
@@ -1166,6 +1165,27 @@ mod tests {
         vars.dedup();
         assert_eq!(vars.len(), total, "duplicate env var");
         assert!(reg.len() >= 9);
+    }
+
+    #[test]
+    fn env_file_needs_a_home_unless_the_config_dir_is_given() {
+        // C11: no HOME must not put the env file in the current directory.
+        for home in [None, Some(std::ffi::OsString::new())] {
+            let err = env_file_for(None, home.clone()).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+            assert!(err.to_string().contains("HOME is not set"), "{err}");
+            // An empty TEUMI_CONFIG means unset.
+            assert!(env_file_for(Some(String::new()), home.clone()).is_err());
+            // The override needs no HOME.
+            assert_eq!(
+                env_file_for(Some("/srv/teumi".into()), home).unwrap(),
+                std::path::PathBuf::from("/srv/teumi/env")
+            );
+        }
+        let home = tempfile::tempdir().unwrap();
+        let path = env_file_for(None, Some(home.path().into())).unwrap();
+        assert!(path.starts_with(home.path()), "{}", path.display());
+        assert_eq!(path.file_name().unwrap(), "env");
     }
 
     #[test]

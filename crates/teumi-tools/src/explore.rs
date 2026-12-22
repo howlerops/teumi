@@ -93,7 +93,20 @@ impl Tool for ExploreTool {
                     meta: Some(teumi_core::subagent::spend_meta(&report)),
                 })
             }
-            Err(e) => Err(internal_tool_error(NAME, e.to_string())),
+            Err(e) => {
+                let error = internal_tool_error(NAME, e.to_string());
+                match teumi_core::subagent::failed_spend(&e) {
+                    // Billed turns before the failure still count for the
+                    // parent: the same error text, with the spend attached.
+                    Some(spent) => Ok(ToolOutcome {
+                        content: error.to_string(),
+                        is_error: true,
+                        usage: Some(spent.usage),
+                        meta: Some(spent.meta()),
+                    }),
+                    None => Err(error),
+                }
+            }
         }
     }
 }

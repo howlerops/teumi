@@ -70,13 +70,16 @@ pub fn incremental_transcript_text(events: &[SessionEvent], skip_last_messages: 
     let text = match last {
         None => older_transcript_text(events, skip_last_messages),
         Some(idx) => {
-            let SessionEvent::Compaction { summary, .. } = &events[idx] else {
+            let SessionEvent::Compaction {
+                summary,
+                summarized_events,
+            } = &events[idx]
+            else {
                 unreachable!("rposition matched a Compaction event");
             };
             // What the previous compaction summarized: the older portion of
             // the log as it stood when that compaction was appended.
-            let (previously_older, _) = split_older_tail(&events[..idx], skip_last_messages);
-            let start = previously_older.len();
+            let start = compaction_boundary(&events[..idx], *summarized_events, skip_last_messages);
             let (older, _) = split_older_tail(events, skip_last_messages);
             let mut out = String::new();
             push_line(&mut out, &format!("[COMPACTED] {summary}"));
@@ -235,6 +238,45 @@ pub fn split_older_tail(
         events[..boundary].iter().collect(),
         events[boundary..].iter().collect(),
     )
+}
+
+/// Where the verbatim tail of an earlier compaction began: the index into
+/// `events` (the log before that `Compaction` event) of the first event the
+/// compaction did NOT summarize. The event's own `summarized_events` count
+/// decides, so a `tail_messages` setting changed since then cannot move the
+/// boundary (items would be replayed twice, or dropped). `skip_last_messages`
+/// is the fallback rule for a count that does not fit this log.
+pub fn compaction_boundary(
+    events: &[SessionEvent],
+    summarized_events: u32,
+    skip_last_messages: usize,
+) -> usize {
+    recorded_boundary(events, summarized_events)
+        .unwrap_or_else(|| split_older_tail(events, skip_last_messages).0.len())
+}
+
+/// The boundary a `Compaction` event's `summarized_events` count names, or
+/// `None` when the count cannot be this log's: zero or saturated, more items
+/// than the log holds, or a tail that would begin with a tool result (the
+/// split rule never leaves one there).
+fn recorded_boundary(events: &[SessionEvent], summarized_events: u32) -> Option<usize> {
+    if summarized_events == 0 || summarized_events == u32::MAX {
+        return None;
+    }
+    let summarized = usize::try_from(summarized_events).ok()?;
+    let mut items = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| is_transcript_item(event))
+        .map(|(idx, _)| idx);
+    // The last summarized item must exist.
+    items.nth(summarized - 1)?;
+    match items.next() {
+        // Everything was summarized: no verbatim tail.
+        None => Some(events.len()),
+        Some(first_tail) if matches!(events[first_tail], SessionEvent::ToolResult { .. }) => None,
+        Some(first_tail) => Some(first_tail),
+    }
 }
 
 /// Whether the event carries transcript content (counts toward the tail).
@@ -678,5 +720,39 @@ mod tests {
         assert!(cut.starts_with("HEAD") && cut.ends_with("TAIL"));
         assert!(cut.contains("middle of the transcript elided"));
         assert_eq!(elide_middle("short", 10_000), "short");
+    }
+    /// C9: the boundary of an earlier compaction comes from its recorded
+    /// count, whatever `tail_messages` is now.
+    #[test]
+    fn compaction_boundary_follows_the_recorded_count() {
+        let task = |t: &str| SessionEvent::Task { text: t.into() };
+        let usage = SessionEvent::Usage {
+            model: "m".into(),
+            usage: Default::default(),
+        };
+        let result = SessionEvent::ToolResult {
+            call_id: "c1".into(),
+            outcome: crate::ToolOutcome::ok("out"),
+        };
+        // Items at 0, 2, 3; a tool result at 4.
+        let events = vec![task("a"), usage, task("b"), task("c"), result];
+        // Two items were summarized: the tail began at index 3, with any
+        // tail setting.
+        for tail in [0, 1, 3, 10] {
+            assert_eq!(compaction_boundary(&events, 2, tail), 3);
+        }
+        // All four summarized: no tail.
+        assert_eq!(compaction_boundary(&events, 4, 1), events.len());
+        // Counts that cannot be this log's fall back to the tail rule: zero,
+        // saturated, more than the log holds, and a tail that would start
+        // on a tool result.
+        let by_rule = |tail: usize| split_older_tail(&events, tail).0.len();
+        for count in [0, u32::MAX, 5, 3] {
+            assert_eq!(
+                compaction_boundary(&events, count, 2),
+                by_rule(2),
+                "{count}"
+            );
+        }
     }
 }
