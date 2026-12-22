@@ -132,12 +132,78 @@ the seeded-bug tiers a mutant with a single bug left fails the hidden tests.
 - **Default stays `off`.** Turn it on for work you hand to several partners at once.
 
 ### Spec-derived checks (`[verify] spec_checks`)
-_Pending: off / auto / always on the medium, hard and loop tiers plus the held-out set, ×3._
+Before finishing a spec-driven run, the model lists the spec rules the visible tests miss, asserts them in a throwaway
+script outside the repo, runs it and fixes failures. Measured on the 20 tasks most likely to trigger it (medium, hard and
+loop tiers in four languages, plus the 8 held-out tasks), ×3 attempts:
+
+| `spec_checks` | Pass (of 20) | Est. $ | Turns | Wall | Pass per $ |
+|---|---|---|---|---|---|
+| `off` | 17.7 (17..18) | 0.84 | 78 | 399 s | 21.1 |
+| `auto` | 18.7 (18..19) | 1.33 | 123 | 617 s | 14.0 |
+| `always` | **19.7 (19..20)** | 1.34 | 128 | 627 s | 14.7 |
+
+- The gains are on exactly the spec-edge misses. Passes out of 3 (off → always):
+  - `go-3-hard` 1 → 3
+  - `ts-9-loop` 1 → 3
+  - `rust-3-hard` 1 → 2
+  - `js-9-loop` 2 → 3
+- The extra turn costs about 60% more on these spec-heavy tasks. Runs whose task and changed files state no rules never
+  pay it.
+- `auto` and `always` differ only when an independent review also runs. That review is off by default, so the
+  18.7 vs 19.7 gap is run-to-run noise.
+- This is the largest accuracy gain of any feature we measured. The independent reviewer gave +0.4 pass for +35–40% cost.
+- **Default: `auto`.**
+- Recent work points the same way:
+  - [arXiv 2607.06636](https://arxiv.org/abs/2607.06636): giving the tester the spec as a checklist raised correct code
+    by about 38 points.
+  - [Spec-Driven PBT, arXiv 2611.15920](https://arxiv.org/abs/2611.15920): derive invariants from the spec before
+    reading the code.
+
+### The bug farm miss both harnesses share
+On the TS bug farm, omp and Teumi each fail now and then, and always on a rule written in a module's top comment that no
+visible test checks:
+- **omp:** `base64` must reject padding before the end (`"TQ==TWFu"`).
+- **Teumi:** `pqueue` must keep push order among equal priorities. This miss happened in all 3 Teumi failures, each time
+  after that module went to the Haiku partner and the lead re-ran only the visible tests.
+
+What fixed it, step by step (TS bug farm with a delegation hint; Go bug farm alongside):
+
+| Change | TS bug farm | Go bug farm |
+|---|---|---|
+| spec checks off | 0/3 | 2/3 (missed base64) |
+| spec checks on | 1/3 | **3/3** |
+| + spec checks also run when only the partner edited files | 1/5 | — |
+| + the spec check names each rule-bearing file as a checklist, the partner's first | **4/5** | — |
+
+- **Spec checks on** fixed the base64 miss that omp also makes. The pqueue miss stayed, because the check never ran
+  when all the edits came from the partner.
+- **Run on partner-only edits:** the check then ran every time, but the lead wrote its checks for the modules it had
+  fixed itself and skipped the partner's.
+- **Checklist:** listing the files is the "spec as a checklist" finding of
+  [arXiv 2607.06636](https://arxiv.org/abs/2607.06636). It brought the TS bug farm to 4/5 for about $0.03 more per run.
+- A regression check of the checklist on the 20 spec-heavy tasks (×1) gave 19/20 at $1.29, against `auto`'s 18.7 at
+  $1.33 before it.
+- The delegated-work reviewer (`[review] independent = "delegated"`) was not tested fairly: the lead didn't delegate in
+  those runs, so the reviewer never fired.
 
 ### Partner budgets
 - Partner budgets now count tokens by price weight: cache reads ×0.1, uncached input ×1, output ×5.
 - Partners stop at their limit with a status check-in instead of failing silently, and the lead can continue them.
-- _Pending: long tier ×3, before and after the change._
+  A partner's spend no longer counts toward the lead's own token cap, so the lead always reads the check-in.
+- **Long tier ×3, before and after**, both with spec checks off so the budget change is measured alone:
+
+| | Pass (of 8) | Est. $ | Turns | Wall |
+|---|---|---|---|---|
+| before (200k raw cap) | 7.3 | 0.54 | 46 | 281 s |
+| after (1M weighted, check-in) | 6.3 | 0.49 | 42 | 236 s |
+
+- No partner hit a limit after the change: 0 paused items in 24 runs. The budget change removed the old cut-offs and
+  cost about 10% less.
+- The lower pass count is the spec-edge misses described above, not budget stops:
+  - **TS bug farm, 0/3:** the `pqueue` FIFO miss after a hand-off, every time.
+  - **Go bug farm, 1 miss:** `base64` mid-padding.
+  - **Go build, 1 miss:** a leap-day cron rule.
+  - With spec checks on (the default), the Go bug farm passed 3/3.
 
 ## Tool performance
 
@@ -187,5 +253,8 @@ python3 -I summarize.py results/mine.jsonl             # per-task tables
 - **One model family:** everything here is Sonnet with a Haiku partner, and other models may rank the features differently.
 - **Estimated cost:** dollar figures are catalog estimates from reported tokens, not invoices. On a subscription the
   same runs draw from plan limits instead.
+- **Partner spend:** since the partner-budget change, a partner's spend does not count toward the lead's
+  `max_total_tokens`, so `teumi eval` task budgets no longer bound partner or sub-agent spend. Each child is bounded by its
+  own budget and turn cap. Compare costs from before and after that change with this in mind.
 - **Tuning bias:** the suite was written while tuning Teumi. The held-out tasks and the omp comparison are the checks
   against tuning to it.
