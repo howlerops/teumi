@@ -2609,6 +2609,7 @@ impl Engine {
                 "{system}\n\n## Skills\n{index}\nCall the `skill` tool to load full instructions before following one."
             ),
         };
+        let system = format!("{system}{}", self.config.secrets.section());
         // Subagents (first-class delegation): the named agents `delegate`
         // can start, with their one-line descriptions, so the model can
         // pick one. Only when the tool is registered.
@@ -3152,14 +3153,27 @@ impl Engine {
     /// path, then Ask-with-approver (a prompt), otherwise refused. Pure rules:
     /// model-issued calls and the finish gate both route through here.
     fn admission(&self, name: &str) -> Admission {
-        self.admission_under(name, None)
+        self.admission_under(name, None, &|| false)
     }
 
     /// [`Engine::admission`] for one concrete call: the permission rules are
     /// evaluated against its arguments (see `ApprovalPolicy::rules`).
     fn admission_for_call(&self, name: &str, args: &serde_json::Value) -> Admission {
         let verdict = self.config.approvals.rules.evaluate(name, args);
-        self.admission_under(name, verdict)
+        self.admission_under(name, verdict, &|| self.is_remembered(name, args))
+    }
+
+    /// Whether the user allowed this shell command for good in this project.
+    fn is_remembered(&self, name: &str, args: &serde_json::Value) -> bool {
+        name == "bash"
+            && args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .is_some_and(|command| {
+                    self.config
+                        .remembered
+                        .allows(&self.config.working_dir, command)
+                })
     }
 
     /// The only gates a user-typed `!` / `!!` command passes (decision 2).
@@ -3180,7 +3194,14 @@ impl Engine {
         }
     }
 
-    fn admission_under(&self, name: &str, verdict: Option<Verdict>) -> Admission {
+    /// `remembered`: whether the user allowed this very call for good. It is
+    /// looked up only when nothing before it decides.
+    fn admission_under(
+        &self,
+        name: &str,
+        verdict: Option<Verdict>,
+        remembered: &dyn Fn() -> bool,
+    ) -> Admission {
         // `edit_lines` is the same capability as `edit`: an allow or deny
         // entry for `edit` covers both, so an existing `--deny edit` is
         // not bypassed by the anchored variant.
@@ -3235,6 +3256,9 @@ impl Engine {
             || explicitly_allowed
             || self.config.approvals.mode == ApprovalMode::ApproveAll
         {
+            return Admission::Run;
+        }
+        if self.config.approvals.mode == ApprovalMode::Ask && remembered() {
             return Admission::Run;
         }
         if self.config.approvals.mode == ApprovalMode::Ask && self.config.approver.is_some() {
@@ -3327,6 +3351,22 @@ impl Engine {
                 false,
             );
         };
+
+        // A call built from text a secret was hidden in: run as it is, it
+        // would put the marker where the value belongs.
+        if !user_typed && FILE_MUTATING_TOOLS.contains(&call.name.as_str()) {
+            if let Some(name) = self.config.secrets.marker_in(&call.arguments) {
+                return (
+                    ToolOutcome::err(format!(
+                        "refused: `{}` stands for a value you cannot see, and would be written \
+                         as it is. In `bash`, use the variable ${name}. In a file, edit around \
+                         it, or have `bash` write it from the variable.",
+                        crate::secrets::marker(&name)
+                    )),
+                    false,
+                );
+            }
+        }
 
         // Plain file IO through the shell is pointed at the file tools,
         // before any approval prompt: their diffs are what the user reviews.

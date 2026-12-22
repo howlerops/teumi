@@ -76,6 +76,34 @@ pub fn allow_tool_label(tool: &str) -> String {
     format!("allow {tool} for session")
 }
 
+/// What an approval of `call` can add to the project's remembered commands
+/// (`have`), as an option; `None` when nothing. The label names every entry
+/// that would run unasked from now on, except a whole command, which the
+/// strip already shows.
+fn allow_command_option(call: &ToolCall, have: &[String]) -> Option<DecisionOption> {
+    if call.name != "bash" {
+        return None;
+    }
+    let command = call.arguments.get("command")?.as_str()?;
+    let entries = teumi_types::remember::offer(have, command)?;
+    let (whole, named): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .partition(|entry| teumi_types::remember::is_exact(entry));
+    let mut names = named;
+    match whole.len() {
+        0 => {}
+        1 if names.is_empty() => names.push("this exact command".into()),
+        _ => names.push("the rest exactly".into()),
+    }
+    Some(DecisionOption {
+        decision: Decision::AllowCommand,
+        label: teumi_view::sanitize_display(&format!(
+            "always allow {} in this project",
+            names.join(", ")
+        )),
+    })
+}
+
 /// The plan decision labels for the plan decision block, in protocol
 /// order. Shared words for every client (the plan block is the approval
 /// surface's sibling: `approve` flips to build, `revise` plans again).
@@ -442,6 +470,14 @@ pub const SETTING_THEME_LABEL: &str = "theme";
 pub const SETTING_AGENT_LABEL: &str = "agent";
 pub const SETTING_ALLOW_LABEL: &str = "allow";
 pub const SETTING_DENY_LABEL: &str = "deny";
+pub const SETTING_SECRETS_LABEL: &str = "secrets";
+/// What the masked field for a secret's value says.
+pub const SECRET_VALUE_HINT: &str = "commands get this value, the agent never sees it";
+pub const SECRET_VALUE_PLACEHOLDER: &str = "paste the value";
+/// The answer to `/secret NAME value`.
+pub const SECRET_INLINE_NOTE: &str =
+    "type only the name: /secret NAME opens a field that hides the value";
+pub const SETTING_REMEMBERED_LABEL: &str = "allowed commands";
 /// The picker row shown when the server lists no personas (the shared word
 /// for an empty list, as the rules row uses).
 pub const PICKER_NONE_LABEL: &str = "none";
@@ -2039,6 +2075,37 @@ impl PendingApprovalView {
             deadline_ms: None,
         }
     }
+
+    /// Offer, or stop offering, to remember this call's command: `have` is
+    /// what the server remembers for the project, `None` when it cannot.
+    /// The option sits before the last one, which stays deny.
+    fn offer_command(&mut self, have: Option<&[String]>) {
+        self.options
+            .retain(|o| o.decision != Decision::AllowCommand);
+        let call = ToolCall {
+            id: String::new(),
+            name: self.tool.clone(),
+            arguments: self.arguments.clone(),
+        };
+        if let Some(option) = have.and_then(|have| allow_command_option(&call, have)) {
+            let last = self.options.len().saturating_sub(1);
+            self.options.insert(last, option);
+        }
+    }
+}
+
+/// A remembered command as settings lists it.
+pub fn remembered_label(entry: &str) -> String {
+    teumi_view::sanitize_display(&teumi_types::remember::label(entry))
+}
+
+/// A new list of remembered commands: what the waiting approvals offer
+/// follows it.
+pub(crate) fn set_remembered(vm: &mut SessionViewModel, remembered: Option<Vec<String>>) {
+    vm.remembered = remembered;
+    for pending in &mut vm.pending_approvals {
+        pending.offer_command(vm.remembered.as_deref());
+    }
 }
 
 /// One selectable decision on the plan block.
@@ -2189,6 +2256,11 @@ pub struct SessionViewModel {
     pub sandbox: teumi_types::SandboxPolicy,
     /// Tool allow/deny lists (the last config patches).
     pub allow_tools: Vec<String>,
+    /// The commands remembered for the session's project; `None` when the
+    /// server remembers none, and no approval then offers to.
+    pub remembered: Option<Vec<String>>,
+    /// The names of the session's secrets.
+    pub secrets: Vec<String>,
     pub deny_tools: Vec<String>,
     /// Messages held for the next run, front first (`QueueChanged`
     /// replaces it; a Snapshot seeds it from `LiveState.queued`).
@@ -2486,6 +2558,12 @@ pub struct ViewModelSnapshot {
     pub session_rows: Vec<String>,
     /// Tool allow/deny lists (editable in the settings views).
     pub allow_tools: Vec<String>,
+    /// The commands that run without asking in this project.
+    #[serde(default)]
+    pub remembered: Vec<String>,
+    /// The names of the session's secrets, never a value.
+    #[serde(default)]
+    pub secrets: Vec<String>,
     pub deny_tools: Vec<String>,
     /// Messages held for the next run, front first (the queue chips).
     pub queued: Vec<String>,
@@ -2734,6 +2812,8 @@ impl ViewModelSnapshot {
                 })
                 .collect(),
             allow_tools: vm.allow_tools.clone(),
+            remembered: vm.remembered.clone().unwrap_or_default(),
+            secrets: vm.secrets.clone(),
             deny_tools: vm.deny_tools.clone(),
             queued: vm.queued.clone(),
             pending_steers: vm.pending_steers.clone(),
@@ -3217,6 +3297,8 @@ pub(crate) fn fold_snapshot(
         vm.sandbox = policy;
     }
     vm.allow_tools = live.allow.clone();
+    vm.remembered = live.remembered.clone();
+    vm.secrets = live.secrets.clone();
     vm.deny_tools = live.deny.clone();
     vm.cumulative_usage = live.cumulative_usage;
     // The snapshot is the whole truth for approvals: its one pending
@@ -3273,6 +3355,7 @@ pub(crate) fn enqueue_approval(
 ) {
     let mut view = PendingApprovalView::for_agent(request_id, call, agent);
     view.deadline_ms = deadline_ms;
+    view.offer_command(vm.remembered.as_deref());
     match vm
         .pending_approvals
         .iter()
@@ -3587,6 +3670,60 @@ mod tests {
         let snap = ViewModelSnapshot::from_vm(&fresh);
         assert_eq!(snap.approval_mode_label, "ask");
         assert!(snap.allow_tools.is_empty() && snap.deny_tools.is_empty());
+    }
+
+    /// The option to remember a command: there only where the server keeps
+    /// commands and this one can be kept, named, before deny, and gone once
+    /// the list covers it.
+    #[test]
+    fn an_approval_offers_to_remember_its_command() {
+        let ask = |command: &str, remembered: Option<Vec<String>>| {
+            let live = LiveState {
+                remembered,
+                pending_approval: Some(PendingApproval {
+                    request_id: "r".into(),
+                    call: ToolCall {
+                        id: "c".into(),
+                        name: "bash".into(),
+                        arguments: serde_json::json!({ "command": command }),
+                    },
+                    agent: None,
+                    deadline_ms: None,
+                }),
+                ..LiveState::default()
+            };
+            let mut vm = SessionViewModel::default();
+            let mut fold = FoldState::default();
+            fold_snapshot(&mut vm, &mut fold, Uuid::nil(), 1, &[], &live);
+            vm
+        };
+        let offered = |vm: &SessionViewModel| {
+            let options = &vm.pending_approvals[0].options;
+            assert_eq!(options.last().unwrap().decision, Decision::Deny);
+            (options.len() == 5).then(|| options[3].label.clone())
+        };
+        let mut vm = ask("cargo fmt && cargo test 2>&1 | tail -5", Some(vec![]));
+        assert_eq!(
+            offered(&vm).as_deref(),
+            Some("always allow cargo fmt, cargo test in this project")
+        );
+        set_remembered(&mut vm, Some(vec!["cargo fmt".into()]));
+        assert_eq!(
+            offered(&vm).as_deref(),
+            Some("always allow cargo test in this project")
+        );
+        set_remembered(&mut vm, Some(vec!["cargo fmt".into(), "cargo test".into()]));
+        assert_eq!(offered(&vm), None);
+        assert_eq!(
+            ViewModelSnapshot::from_vm(&vm).remembered,
+            ["cargo fmt", "cargo test"]
+        );
+        assert_eq!(
+            offered(&ask("rm -rf dist", Some(vec![]))).as_deref(),
+            Some("always allow this exact command in this project")
+        );
+        assert_eq!(offered(&ask("sudo make", Some(vec![]))), None);
+        assert_eq!(offered(&ask("cargo test", None)), None, "an older server");
     }
 
     #[test]

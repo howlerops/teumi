@@ -1191,6 +1191,15 @@ impl RemoteClient {
         })
     }
 
+    /// Take one command off the project's remembered ones (an entry as the
+    /// snapshot's `remembered` lists it): it asks again.
+    pub fn forget_command(&self, entry: impl Into<String>) -> Result<(), ClientError> {
+        self.set_config(ConfigPatch {
+            forget_command: Some(entry.into()),
+            ..ConfigPatch::default()
+        })
+    }
+
     /// Mutate config for future turns only (server semantics).
     pub fn set_config(&self, patch: ConfigPatch) -> Result<(), ClientError> {
         self.send_frame(Frame::request(
@@ -1330,6 +1339,24 @@ impl RemoteClient {
                 session_id,
                 provider: provider.into(),
                 key: key.into(),
+            },
+        ))
+    }
+
+    /// Give the session a secret, or take it away (`value` absent). The
+    /// outcome arrives as a note, the names in the snapshot's `secrets`.
+    pub fn set_secret(
+        &self,
+        session_id: Uuid,
+        name: &str,
+        value: Option<&str>,
+    ) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::SetSecret {
+                session_id,
+                name: name.into(),
+                value: value.map(String::from),
             },
         ))
     }
@@ -2180,6 +2207,12 @@ fn apply_config(vm: &mut SessionViewModel, patch: &ConfigPatch) {
     }
     if let Some(deny) = &patch.deny {
         vm.deny_tools = deny.clone();
+    }
+    if let Some(remembered) = &patch.remembered {
+        crate::view::set_remembered(vm, Some(remembered.clone()));
+    }
+    if let Some(secrets) = &patch.secrets {
+        vm.secrets = secrets.clone();
     }
     if let Some(goal) = &patch.goal {
         vm.goal = goal.clone();

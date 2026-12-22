@@ -96,7 +96,9 @@ Esc clears the filter, then closes. `/rewind` lists your messages and the
 branches you left; if files changed since, a second list asks whether the
 conversation, the files or both go back. `/skills` is the same list with a dot on
 each skill the model sees; Enter turns one over and the list stays open. A list
-longer than the screen scrolls with the selection. The Settings rows for approval mode,
+longer than the screen scrolls with the selection. `/secret NAME` opens a masked
+field on Settings for the value of a session secret; bare `/secret` goes to
+their rows, where Enter replaces a value and `d` takes one away. The Settings rows for approval mode,
 effort, sandbox, theme and agent open the same pickers on Enter (the old
 terminal's bare commands opened the same menus). `/mode yolo` and the other
 arguments still apply directly. Shift+Tab still flips the approval mode.
@@ -172,7 +174,9 @@ of: deny a pending approval, keep a pending plan, close suggestions, interrupt
 a running turn, clear a non-empty draft, return a scrolled transcript to the
 live tail ("esc live"). y/a/s/n decide approvals (`y` allow once, `a` allow all
 for the run, `s` allow that tool for the session, `n` or Esc deny) and y/r a
-plan. With an approval pending, text typed in the composer is a steer: Enter
+plan. `c`, on a row of its own, always allows a shell command in this project;
+it is there only when the command can be remembered (`teumi_types::remember`),
+and Settings lists what was allowed, `d` takes one away. With an approval pending, text typed in the composer is a steer: Enter
 denies the call and sends the text to the model (a slash command or `!` line
 keeps its own meaning, and y/a/s/n are plain letters once the composer has
 text). The approval type-ahead guard (below) ignores the decision keys for

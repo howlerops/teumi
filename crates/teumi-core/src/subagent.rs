@@ -1486,6 +1486,8 @@ pub(crate) fn child_config(
             .unwrap_or_default(),
         // The same skills, hidden ones included.
         skills: parent.skills.clone(),
+        remembered: parent.remembered.clone(),
+        secrets: parent.secrets.clone(),
         default_model: String::new(),
         default_provider: String::new(),
         max_turns: crate::agents::subagent_max_turns(persona),

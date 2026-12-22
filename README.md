@@ -271,6 +271,10 @@ Mutating tools (`bash`, `write`, `edit`, `edit_lines`) are **blocked by default*
 of the run, `n` to refuse). Without one it blocks with an explanation.
 `--approve-all` (alias `--yolo`) lets them run without asking.
 
+In the app an approval also offers `always allow cargo test in this project` (`c`)
+for shell commands it can describe that way. See
+[docs/CONFIG.md](docs/CONFIG.md#commands-you-always-allow).
+
 ### Interactive chat
 
 ```sh
@@ -588,6 +592,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/export [file]` | save the session as Markdown; also `teumi sessions export <id>` |
   | `/rename <title>`, `/pin` | name the session; keep it at the top of the list (`p` there) and out of `sessions vacuum` |
   | `/rewind` | go back to before one of your messages: the conversation, the files or both, shell edits included. The message returns to the composer. What you leave stays in the list (also `/undo`, `/tree`) |
+  | `/secret NAME` | give the session's commands a value as `$NAME`: you paste it into a field that hides it, and the agent, the transcript and the screen show `[secret NAME]` instead. Kept in memory until the server stops; bare `/secret` lists them, `d` takes one away |
   | `/skills` | what each skill costs in tokens; Enter keeps one from the model (saved for every session), `/skill-name` still runs it |
   | `/style [name]` | how answers are written: `concise`, `explanatory`, `learning`, or your own `output-styles/*.md` |
   | `/reload` | read config, agents, skills and MCP servers again without a restart |

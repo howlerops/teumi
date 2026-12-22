@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use crate::wake::ArmedWake;
 use async_trait::async_trait;
 use teumi_core::permissions::{Rule, RuleEffect, RuleSet};
+use teumi_core::secrets::SessionSecrets;
 use teumi_core::{
     ApprovalAsk, ContextGauge, Engine, Phase, PlanItem, RunSummary, SessionEvent, SessionId,
     SessionMeta, SessionStore, SteerInbox, StreamDelta, ToolActivity, ToolCall, Usage,
@@ -366,6 +367,9 @@ pub struct SessionHandle {
     /// The shared broadcasting store, kept so a submit can re-arm the
     /// adoption pin ([`rearm_adoption`](Self::rearm_adoption)).
     shared_store: Arc<dyn SessionStore>,
+    /// The session's secrets (`/secret`); its engine's config, providers and
+    /// store hold the same list.
+    secrets: SessionSecrets,
     /// Approval wait before an auto-deny (injectable for tests; prod = 30s).
     approval_timeout: Mutex<Option<std::time::Duration>>,
     /// Sticky approve-rest (the TUI's `a` answer): every later mutating
@@ -457,7 +461,12 @@ impl SessionHandle {
     fn adopt_reload(&self, fresh: &Engine) {
         let adopted = {
             let mut slot = self.engine_cell();
-            adopt_reload(&mut slot, fresh)
+            // The session's own providers sit behind its secrets.
+            let mut fresh = fresh.clone();
+            for provider in fresh.providers.values_mut() {
+                *provider = self.secrets.guard_provider(Arc::clone(provider));
+            }
+            adopt_reload(&mut slot, &fresh)
         };
         if adopted {
             *lock(&self.model) = fresh.config.default_model.clone();
@@ -473,7 +482,10 @@ impl SessionHandle {
     /// by running engines keep their own store.
     pub fn rearm_adoption(&self) {
         let mut engine = self.engine_cell();
-        engine.store = PinnedCreateStore::new(Arc::clone(&self.shared_store), Some(self.id));
+        engine.store = self.secrets.guard_store(PinnedCreateStore::new(
+            Arc::clone(&self.shared_store),
+            Some(self.id),
+        ));
     }
 
     /// Assign the next seq and broadcast. The seq lock spans the send so
@@ -493,6 +505,7 @@ impl SessionHandle {
         // count). No viewers = no serialization either.
         if self.tx.receiver_count() > 0 {
             let frame = Frame::event(Some(self.id), *seq, payload);
+            let frame = self.secrets.clean(&frame).unwrap_or(frame);
             if let Ok(json) = serde_json::to_string(&frame) {
                 let _ = self.tx.send(LiveFrame {
                     session: self.id,
@@ -517,13 +530,29 @@ impl SessionHandle {
             })
             .unwrap_or_default();
         self.plan_pending.store(false, Ordering::Relaxed);
+        self.publish_events(&mut seq, events);
+    }
+
+    fn publish_events(&self, seq: &mut u64, events: Vec<SessionEvent>) {
         let payload = Payload::Snapshot {
             session_id: self.id,
             last_seq: *seq + 1,
             events,
             live: self.live_state(),
         };
-        self.publish_locked(&mut seq, payload);
+        self.publish_locked(seq, payload);
+    }
+
+    /// Send the conversation again as it is, because a value in it became a
+    /// secret: the clients still show it. `events` as for
+    /// [`publish_snapshot`](Self::publish_snapshot).
+    pub fn publish_hidden(&self, events: Vec<SessionEvent>) {
+        self.publish_events(&mut lock(&self.seq), events);
+    }
+
+    /// The session's secrets (`/secret`).
+    pub fn secrets(&self) -> &SessionSecrets {
+        &self.secrets
     }
 
     /// Keep runs from starting while the session is rewound; refused while
@@ -615,9 +644,12 @@ impl SessionHandle {
                 config.style.as_ref().map(|s| s.name.clone()),
             )
         };
+        let remembered = self.remembered();
         let tracker = lock(&self.tracker);
-        LiveState {
+        let live = LiveState {
+            secrets: self.secrets.names(),
             approval_mode,
+            remembered,
             sandbox,
             allow,
             deny,
@@ -667,7 +699,8 @@ impl SessionHandle {
             workspace_dirty: *lock(&self.workspace_dirty),
             wake: self.wake_wire(),
             jobs: teumi_core::jobs::list(self.id),
-        }
+        };
+        self.secrets.clean(&live).unwrap_or(live)
     }
 
     /// Delta sink: convert to the wire form, buffer the streaming state,
@@ -909,16 +942,71 @@ impl SessionHandle {
                 lock(&self.allow_tools).insert(tool);
             }
         }
+        // Saved before the call is let go, so a run of the same command
+        // right behind it already finds the entry.
+        let kept = (decision == Decision::AllowCommand).then(|| self.remember_command(request_id));
         lock(&self.live_approval).retain(|p| p.request_id != request_id);
         let _ = respond.send(decision != Decision::Deny);
         self.publish_locked(
             &mut seq,
             Payload::ApprovalResolved {
                 request_id: request_id.to_string(),
-                decision,
+                // The older word: what a client learns here is that the
+                // call runs, and one that predates remembered commands
+                // could not read the frame.
+                decision: match decision {
+                    Decision::AllowCommand => Decision::AllowOnce,
+                    other => other,
+                },
             },
         );
+        match kept {
+            Some(Ok(entries)) => self.publish_locked(
+                &mut seq,
+                Payload::ConfigChanged {
+                    patch: ConfigPatch {
+                        remembered: Some(entries),
+                        ..ConfigPatch::default()
+                    },
+                },
+            ),
+            Some(Err(why)) => self.publish_locked(
+                &mut seq,
+                Payload::Note {
+                    text: format!("allowed once, not remembered: {why}"),
+                },
+            ),
+            None => {}
+        }
         Ok(())
+    }
+
+    /// Keep the command of the waiting request `request_id` for the
+    /// project; returns the project's entries.
+    fn remember_command(&self, request_id: &str) -> Result<Vec<String>, String> {
+        let command = lock(&self.live_approval)
+            .iter()
+            .find(|p| p.request_id == request_id && p.call.name == "bash")
+            .and_then(|p| p.call.arguments.get("command")?.as_str().map(String::from))
+            .ok_or("only a shell command can be remembered")?;
+        let (store, dir) = {
+            let config = &self.engine_cell().config;
+            (config.remembered.clone(), config.working_dir.clone())
+        };
+        if store.allows(&dir, &command) {
+            return Ok(store.list(&dir));
+        }
+        store.remember(&dir, &command)
+    }
+
+    /// The commands remembered for the session's project; `None` when this
+    /// server keeps none.
+    pub fn remembered(&self) -> Option<Vec<String>> {
+        let (store, dir) = {
+            let config = &self.engine_cell().config;
+            (config.remembered.clone(), config.working_dir.clone())
+        };
+        store.is_kept().then(|| store.list(&dir))
     }
 
     /// Abort the active run. Publishes `TurnAborted` exactly once (the
@@ -1596,6 +1684,15 @@ impl SessionHandle {
         let goal_label = patch.goal.clone();
         let persona_label = patch.persona.clone();
 
+        // The one part that writes a file: last, so a patch rejected above
+        // removed nothing, and its own failure rejects the rest.
+        if let Some(entry) = &patch.forget_command {
+            config
+                .remembered
+                .forget(&config.working_dir, entry)
+                .map_err(anyhow::Error::msg)?;
+        }
+
         // Everything validated: commit the config, the selector and the
         // labels in one step.
         engine.config = config;
@@ -1963,6 +2060,8 @@ impl SessionHub {
         let shared_store = Arc::clone(&template.store);
         let mut engine = template;
         engine.store = PinnedCreateStore::new(Arc::clone(&shared_store), pinned);
+        let secrets = SessionSecrets::default();
+        secrets.guard(&mut engine);
 
         // Wire this session's sinks onto the config clone: every delta,
         // tool event, and approval routes back here by session id.
@@ -2016,6 +2115,7 @@ impl SessionHub {
             deleting: AtomicBool::new(false),
             rewinding: AtomicBool::new(false),
             shared_store,
+            secrets,
             approval_timeout: Mutex::new(default_approval_timeout()),
             allow_rest: AtomicBool::new(false),
             allow_tools: Mutex::new(std::collections::HashSet::new()),

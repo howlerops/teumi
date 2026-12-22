@@ -46,7 +46,8 @@ rule, not by memory.
 1. **Copy and microcopy.** Labels, hints and formatted strings come from
    teumi-view or mobile/rust-core: tool summary lines, per-event rows, swarm
    rows, byte formatting, the interrupt affordance, approval decisions (allow
-   once / allow all / allow <tool> for session / deny), mode names (ask / yolo / deny). Grep the constants;
+   once / allow all / allow <tool> for session / deny, and always allow
+   <command> in this project when offered), mode names (ask / yolo / deny). Grep the constants;
    do not retype them.
 2. **Grouping and replay.** Tool activity is grouped by teumi-view's
    ActivityTracker (one summary line per turn, plus an expandable detail
@@ -54,7 +55,9 @@ rule, not by memory.
    reimplements grouping or replay.
 3. **Interaction semantics.** Submit sends the task; interrupt aborts the
    active run; approvals resolve on four decisions (allow once, allow all,
-   allow <tool> for session, deny), with allow-all sticky for the rest of the
+   allow <tool> for session, deny) and, for a shell command that can be
+   remembered, a fifth before deny (always allow it in this project), with
+   allow-all sticky for the rest of the
    run and allow-tool sticky for the session; text typed while an approval
    is pending denies it and steers the model; Esc backs out one screen; type-to-filter filters,
    and Esc clears the filter before closing; a model switch pins the model AND

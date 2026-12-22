@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod branch;
 pub mod brand;
+pub mod remember;
+pub mod secret;
 mod timestamp;
 pub use timestamp::{whole_days, Timestamp};
 
