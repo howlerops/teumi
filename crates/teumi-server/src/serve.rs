@@ -71,6 +71,9 @@ pub struct ServeOptions {
     /// Rebuilds the engine from the saved credentials, so a key saved in
     /// setup is picked up without a restart.
     pub provider_reloader: Option<crate::hub::ProviderReloader>,
+    /// Rebuilds agents, permissions, hooks and MCP servers for `/reload`.
+    /// `None` = `/reload` answers with an error.
+    pub workspace_reloader: Option<crate::workspace::WorkspaceReloader>,
 }
 
 /// Time the on-exit hand-off may take before `teumi serve` exits without it.
@@ -294,6 +297,9 @@ pub async fn bind_server(engine: Engine, options: &ServeOptions) -> anyhow::Resu
     hub.set_provider_setup(options.provider_setup.clone());
     if let Some(reloader) = &options.provider_reloader {
         hub.set_provider_reloader(reloader.clone());
+    }
+    if let Some(reloader) = &options.workspace_reloader {
+        hub.set_workspace_reloader(reloader.clone());
     }
 
     // Task records persist under the server's data dir (the parent of the

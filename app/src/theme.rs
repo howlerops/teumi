@@ -129,32 +129,14 @@ impl FileStore {
     }
 }
 
-/// The value of a `theme = "name"` line, the one key the file holds.
-#[cfg(not(target_arch = "wasm32"))]
-fn theme_line_value(line: &str) -> Option<String> {
-    let (key, value) = line.split_once('=')?;
-    (key.trim() == "theme").then(|| value.trim().trim_matches('"').to_string())
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 impl Store for FileStore {
     fn read(&self) -> Option<String> {
-        let text = std::fs::read_to_string(&self.path).ok()?;
-        text.lines().find_map(theme_line_value)
+        crate::prefs::get(&self.path, "theme")
     }
 
     fn write(&self, name: &str) -> Result<(), String> {
-        let mut lines: Vec<String> = std::fs::read_to_string(&self.path)
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| theme_line_value(line).is_none())
-            .map(str::to_string)
-            .collect();
-        lines.push(format!("theme = \"{name}\""));
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(&self.path, lines.join("\n") + "\n").map_err(|e| e.to_string())
+        crate::prefs::set(&self.path, "theme", name)
     }
 }
 

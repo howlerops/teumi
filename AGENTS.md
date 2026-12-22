@@ -91,7 +91,9 @@ rule, not by memory.
 | Credentials rows | Enter does the row's default; `k` opens key entry; `d` signs out; the selected row's hint names what each key does on that row; the sign-in panel ends with `esc goes back to the list` while it waits | `sign in` and `api key` buttons on a row that can sign in; no key hints |
 | Help | General, Commands and Shortcuts tabs | General and Commands only (the shortcuts are terminal keys) |
 | Empty session | Welcome banner lines | One empty-state block with the same title, tagline and model line |
-| Push notifications | None (a terminal has no push service) | "notify this device" row in settings, web push through the bridge |
+| Alerts and push | `/alerts` (on by default): OSC 9 or the bell, only while the window has no focus | "notify this device" row in settings, web push through the bridge |
+| `/copy` and `/export` | Clipboard tool, or OSC 52 over SSH; a file in the current folder | Browser clipboard; a download |
+| Quick model switch | Alt+P or F3 (a Mac's Option may type a letter instead) | The same keys |
 | Cloud runs and vault keys (owner, bridge-served) | None: no Cloud entry, `/cloud` not offered, key entry stays on the session socket | Cloud screen from the portal list and `/cloud`; key rows write to the vault over HTTPS |
 
 Divergence covers PRESENTATION and KEYS only. The words, the states, the

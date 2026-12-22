@@ -537,6 +537,26 @@ pub fn persist_default_model_at(path: &Path, model: &str, provider: &str) -> Res
     })
 }
 
+/// Save the names hidden from the model (`[skills] hidden`), sorted.
+pub fn persist_hidden_skills(names: &[String]) -> Result<()> {
+    persist_hidden_skills_at(&config_toml_path()?, names)
+}
+
+/// [`persist_hidden_skills`] for an explicit file.
+pub fn persist_hidden_skills_at(path: &Path, names: &[String]) -> Result<()> {
+    edit_config_toml(path, |table| {
+        let skills = table
+            .entry("skills")
+            .or_insert_with(|| toml::Value::Table(Default::default()));
+        let skills = skills
+            .as_table_mut()
+            .ok_or_else(|| anyhow!("`skills` in config.toml is not a table"))?;
+        let names = names.iter().cloned().map(toml::Value::String).collect();
+        skills.insert("hidden".into(), toml::Value::Array(names));
+        Ok(())
+    })
+}
+
 /// The config file: `$TEUMI_CONFIG` (a directory, or the file itself), else
 /// `<config dir>/teumi/config.toml`.
 fn config_toml_path() -> Result<PathBuf> {

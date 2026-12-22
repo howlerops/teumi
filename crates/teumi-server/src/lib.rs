@@ -33,6 +33,7 @@ pub mod serve;
 pub mod tasks;
 pub mod unix;
 pub mod wake;
+pub mod workspace;
 pub mod ws;
 
 pub use dispatch::{ConnCtx, Flow, ServerState};
@@ -45,3 +46,4 @@ pub use serve::{
     ServeOptions, DEFAULT_HANDOFF_TIMEOUT,
 };
 pub use teumi_protocol::ProviderSetupWire;
+pub use workspace::{WorkspaceReload, WorkspaceReloader};

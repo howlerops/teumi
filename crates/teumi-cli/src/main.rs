@@ -418,6 +418,14 @@ enum SessionsAction {
     /// Restart a session: same id, fresh context (history stays on disk but
     /// never re-enters context; the next --resume starts clean).
     Restart { id: SessionId },
+    /// Print a session as Markdown (what `/export` saves), or write it to a
+    /// new file.
+    Export {
+        id: SessionId,
+        /// The file to write; an existing one is not replaced.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Clone)]
@@ -838,6 +846,9 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             Some(SessionsAction::Restart { id }) => {
                 return run_sessions_restart(&sessions_dir, *id).await;
             }
+            Some(SessionsAction::Export { id, out }) => {
+                return run_sessions_export(&sessions_dir, *id, out.as_deref()).await;
+            }
         }
     }
     if let Some(Command::Traces { session }) = &cli.command {
@@ -1016,12 +1027,15 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         if let Some(setup) = &provider_setup {
             eprintln!("note: {} (the app opens its setup)", setup.reason);
         }
-        let provider_reloader = serve_provider_reloader(&cli, Arc::new(mcp));
+        let mcp: SharedMcp = Arc::new(std::sync::Mutex::new(Arc::new(mcp)));
+        let provider_reloader = serve_provider_reloader(&cli, Arc::clone(&mcp));
+        let workspace_reloader = serve_workspace_reloader(&cli, mcp);
         return teumi_server::run_serve(
             agent.engine,
             &teumi_server::ServeOptions {
                 provider_setup,
                 provider_reloader: Some(provider_reloader),
+                workspace_reloader: Some(workspace_reloader),
                 listen: Some(listen.clone()),
                 socket: socket.clone(),
                 sessions_dir: Some(sessions_dir.clone()),
@@ -1702,6 +1716,11 @@ fn build_agent_opt(
         on_tool_event: sinks.on_tool_event,
         personas: Default::default(),
         role_prompt: String::new(),
+        style: None,
+        skills: teumi_core::skills::SkillSettings::new(
+            dirs::home_dir().as_deref(),
+            cfg.skills.clone().unwrap_or_default().hidden,
+        ),
         keep_warm: None,
         // The session's own budget counts raw tokens and never checks in;
         // its delegated children get both (see `subagent::child_config`).
@@ -1717,6 +1736,16 @@ fn build_agent_opt(
             "working directory `{}` does not exist — pass --working-dir <path>",
             engine_config.working_dir.display()
         );
+    }
+
+    if let Some(name) = cfg.output_style.as_deref() {
+        use teumi_core::output_styles::{resolve_styles, style_name, DEFAULT_STYLE};
+        let name = style_name(name);
+        let home = engine_config.skills.home().map(Path::to_path_buf);
+        engine_config.style = resolve_styles(&working_dir, home.as_deref()).remove(&name);
+        if engine_config.style.is_none() && !name.is_empty() && name != DEFAULT_STYLE {
+            eprintln!("note: output_style = \"{name}\" in config.toml names no style; using none");
+        }
     }
 
     let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
@@ -1810,8 +1839,9 @@ fn build_agent_opt(
     registry.register(Arc::new(teumi_tools::MergeWorktreeTool));
     // Built-in methodology skills ship with the binary, so the tool is
     // always registered (repo skills still add/override on top).
-    registry.register(Arc::new(teumi_tools::SkillTool::for_working_dir(
+    registry.register(Arc::new(teumi_tools::SkillTool::new(
         &working_dir,
+        engine_config.skills.clone(),
     )));
     // Tool tiering: only ESSENTIAL_TOOLS stay in the prompt schema; the
     // rest (explore, delegate_status, merge_worktree, memory pair,
@@ -2034,13 +2064,11 @@ const BUILDABLE_PROVIDER_IDS: [&str; 11] = [
 /// now (a key written in the first-run setup, a finished sign-in), reading
 /// config.toml again so a default model saved since start applies. The
 /// server registers the new providers without a restart.
-fn serve_provider_reloader(
-    cli: &Cli,
-    mcp: Arc<Vec<McpRegistration>>,
-) -> teumi_server::ProviderReloader {
+fn serve_provider_reloader(cli: &Cli, mcp: SharedMcp) -> teumi_server::ProviderReloader {
     let cli = cli.clone();
     teumi_server::ProviderReloader(Arc::new(move || {
         let cfg = config::load();
+        let mcp = Arc::clone(&mcp.lock().unwrap_or_else(|e| e.into_inner()));
         let agent = build_agent_opt(
             &cli,
             &cfg,
@@ -2050,6 +2078,44 @@ fn serve_provider_reloader(
             true,
         )?;
         Ok(agent.engine)
+    }))
+}
+
+/// The MCP servers a serving process uses now; `/reload` replaces the list.
+type SharedMcp = Arc<std::sync::Mutex<Arc<Vec<McpRegistration>>>>;
+
+/// `/reload`: config.toml and the agent files read again, and every MCP
+/// server started afresh (which also brings back one that hung). The old
+/// servers stop once no run uses them. Any failure leaves everything as it
+/// was.
+fn serve_workspace_reloader(cli: &Cli, mcp: SharedMcp) -> teumi_server::WorkspaceReloader {
+    let cli = cli.clone();
+    teumi_server::WorkspaceReloader(Arc::new(move || {
+        let (cli, mcp) = (cli.clone(), Arc::clone(&mcp));
+        Box::pin(async move {
+            if let Some(problem) = config::problem() {
+                anyhow::bail!("{problem}");
+            }
+            let cfg = config::load();
+            let fresh = Arc::new(spawn_mcp_servers(&cfg, &cli.working_dir).await?);
+            let agent = build_agent_opt(
+                &cli,
+                &cfg,
+                false,
+                AgentSinks::for_mode(RunMode::HEADLESS),
+                &fresh,
+                true,
+            )?;
+            let servers: std::collections::BTreeSet<&str> =
+                fresh.iter().map(|r| r.server.as_str()).collect();
+            let (mcp_servers, mcp_tools) = (servers.len(), fresh.len());
+            *mcp.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+            Ok(teumi_server::WorkspaceReload {
+                engine: agent.engine,
+                mcp_servers,
+                mcp_tools,
+            })
+        })
     }))
 }
 
@@ -3020,7 +3086,8 @@ async fn run_sessions_vacuum(
         .map_err(|err| anyhow::anyhow!("cannot list sessions: {err}"))?;
     let expired: Vec<_> = sessions
         .into_iter()
-        .filter(|s| s.updated_at < cutoff)
+        // A pinned session is one the user wants to keep.
+        .filter(|s| s.updated_at < cutoff && !s.pinned)
         .collect();
     if expired.is_empty() {
         println!("nothing to vacuum (no sessions older than {older_than_days} days)");
@@ -3064,6 +3131,43 @@ pub async fn run_sessions_restart_for_test(
     id: SessionId,
 ) -> anyhow::Result<()> {
     run_sessions_restart(sessions_dir, id).await
+}
+
+/// `teumi sessions export <id>`: the same document as `/export`.
+async fn run_sessions_export(
+    sessions_dir: &Path,
+    id: SessionId,
+    out: Option<&Path>,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+    let store = JsonlSessionStore::new(sessions_dir);
+    let events = store
+        .load(id)
+        .await
+        .map_err(|err| anyhow::anyhow!("cannot load session: {err}"))?;
+    let title = store
+        .list()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .find(|meta| meta.id == id)
+        .map(|meta| meta.title)
+        .unwrap_or_default();
+    let entries = teumi_view::replay_idle(&events);
+    let text = teumi_view::export::export_markdown(&title, &id.to_string(), &entries);
+    match out {
+        None => std::io::stdout().write_all(text.as_bytes())?,
+        Some(path) => {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .map_err(|e| anyhow::anyhow!("could not write {}: {e}", path.display()))?;
+            println!("exported: {}", path.display());
+        }
+    }
+    Ok(())
 }
 
 async fn run_sessions_restart(sessions_dir: &Path, id: SessionId) -> anyhow::Result<()> {

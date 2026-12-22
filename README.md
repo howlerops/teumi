@@ -576,8 +576,22 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   starts the built-in UI.
 
   In the terminal app, Enter sends (steers while a run is active), Alt+Enter queues, Esc
-  interrupts, y/a/n decide approvals, and `/compact` compacts. The web bundle needs the NSH
-  CLI (0.6.0), the wasm32 target and wasm-bindgen CLI 0.2.130:
+  interrupts, y/a/n decide approvals. Everyday commands, on the terminal and the web:
+
+  | Command | What it does |
+  |---|---|
+  | `/model opus`, Alt+P or F3 | switch this session's model by any part of its name; the picker opens when several match (Shift+S there saves a default) |
+  | `/compact [focus]` | compact now; the focus says what the summary keeps in detail |
+  | `/retry` | go on with the last turn after it failed or was interrupted |
+  | `/copy`, `/copy code` | the last answer, or its last code block, to the clipboard (over SSH through the terminal) |
+  | `/export [file]` | save the session as Markdown; also `teumi sessions export <id>` |
+  | `/rename <title>`, `/pin` | name the session; keep it at the top of the list (`p` there) and out of `sessions vacuum` |
+  | `/skills` | what each skill costs in tokens; Enter keeps one from the model (saved for every session), `/skill-name` still runs it |
+  | `/style [name]` | how answers are written: `concise`, `explanatory`, `learning`, or your own `output-styles/*.md` |
+  | `/reload` | read config, agents, skills and MCP servers again without a restart |
+  | `/alerts on\|off` | terminal only: a desktop notification or the bell when a turn ends or needs you while you are in another window |
+
+  The web bundle needs the NSH CLI (0.6.0), the wasm32 target and wasm-bindgen CLI 0.2.130:
 
   ```sh
   cd app && nsh package --target web -o dist    # writes dist/Teumi/

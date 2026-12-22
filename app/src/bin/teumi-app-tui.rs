@@ -34,8 +34,8 @@ mod terminal {
     use crossterm::{
         event::{self, Event, KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as M},
         event::{
-            DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-            PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+            DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+            KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
         },
         execute,
         terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
@@ -142,8 +142,10 @@ mod terminal {
         RawOn,
         AltOn,
         PasteOn,
+        FocusOn,
         KeysOn,
         KeysOff,
+        FocusOff,
         PasteOff,
         AltOff,
         RawOff,
@@ -153,7 +155,7 @@ mod terminal {
     /// the keyboard query reads the terminal's reply; the enhancement flags
     /// only when the terminal reports it can take them.
     fn setup_steps(keyboard: bool) -> Vec<Step> {
-        let mut steps = vec![Step::AltOn, Step::PasteOn];
+        let mut steps = vec![Step::AltOn, Step::PasteOn, Step::FocusOn];
         if keyboard {
             steps.push(Step::KeysOn);
         }
@@ -167,7 +169,7 @@ mod terminal {
         if keyboard {
             steps.push(Step::KeysOff);
         }
-        steps.extend([Step::PasteOff, Step::AltOff, Step::RawOff]);
+        steps.extend([Step::FocusOff, Step::PasteOff, Step::AltOff, Step::RawOff]);
         steps
     }
 
@@ -188,6 +190,8 @@ mod terminal {
                     )
                 )?,
                 Step::KeysOff => execute!(out, PopKeyboardEnhancementFlags)?,
+                Step::FocusOn => execute!(out, EnableFocusChange)?,
+                Step::FocusOff => execute!(out, DisableFocusChange)?,
                 Step::PasteOff => execute!(out, DisableBracketedPaste)?,
                 Step::AltOff => execute!(out, LeaveAlternateScreen)?,
                 Step::RawOff => terminal::disable_raw_mode()?,
@@ -436,6 +440,28 @@ mod terminal {
         .unwrap_or_else(|e| panic!("cannot start the session driver: {e}"))
     }
 
+    /// Writes what waits for the terminal, between two frames: clipboard text
+    /// (`/copy`), and an alert when the user is away. `focused` is what the
+    /// terminal last reported.
+    fn write_outbox(focused: Option<bool>, since_key: Duration) -> io::Result<()> {
+        use std::io::Write;
+        use teumi_app::outbox;
+        let mut text = outbox::take_terminal().concat();
+        // One alert is enough for several events at once: the newest.
+        if let Some(alert) = outbox::take_alerts().pop() {
+            let config = teumi_app::theme::FileStore::default_path();
+            if outbox::away(focused, since_key) && outbox::alerts_on(config.as_deref()) {
+                text.push_str(&outbox::alert_sequence(&alert, |name| std::env::var(name).ok()));
+            }
+        }
+        if !text.is_empty() {
+            let mut out = io::stdout();
+            out.write_all(text.as_bytes())?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
     /// Runs the UI until Ctrl+C, Esc during a reconnect, or the driver's own
     /// stop. `Ok(Some(reason))` when the driver stopped with a reason; the
     /// session the app was on, for the resume hint.
@@ -475,6 +501,9 @@ mod terminal {
         }
         let (start, mut demo) = (Instant::now(), Player::default());
         let mut last_ctrl_c: Option<Instant> = None;
+        // For alerts: what the terminal says of its focus, and the last key.
+        let mut focused: Option<bool> = None;
+        let mut last_key = Instant::now();
         let mut repair = Repair::default();
         let result = (|| -> io::Result<()> {
             let mut term = Terminal::new(CellBackend(CrosstermBackend::new(io::stdout())))?;
@@ -490,6 +519,7 @@ mod terminal {
                         redraw |= demo.pump(&mut host, start.elapsed().as_millis() as u64);
                     }
                 }
+                write_outbox(focused, last_key.elapsed())?;
                 if let Some(rows) = repair.tick(host.running(), Instant::now()) {
                     rewrite(rows);
                 }
@@ -501,7 +531,14 @@ mod terminal {
                     None => wait,
                 };
                 if !redraw && event::poll(wait)? {
-                    return Ok(match event::read()? {
+                    let event = event::read()?;
+                    match event {
+                        Event::FocusGained => focused = Some(true),
+                        Event::FocusLost => focused = Some(false),
+                        Event::Key(_) | Event::Paste(_) => last_key = Instant::now(),
+                        _ => {}
+                    }
+                    return Ok(match event {
                         Event::Key(k)
                             if k.kind == KeyEventKind::Press
                                 && k.code == K::Char('c')
@@ -625,6 +662,7 @@ mod terminal {
                         Step::RawOn => Step::RawOff,
                         Step::AltOn => Step::AltOff,
                         Step::PasteOn => Step::PasteOff,
+                        Step::FocusOn => Step::FocusOff,
                         Step::KeysOn => Step::KeysOff,
                         other => panic!("setup has a restore step: {other:?}"),
                     })

@@ -44,8 +44,8 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "model",
         usage: "/model [name]",
-        about: "switch the model for this session; bare opens the picker",
-        aliases: &[],
+        about: "switch the model for this session by any part of its name; bare opens the picker",
+        aliases: &["switch"],
         scope: Scope::Session,
     },
     SlashSpec {
@@ -77,6 +77,27 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Client,
     },
     SlashSpec {
+        name: "rename",
+        usage: "/rename <title>",
+        about: "name this session",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "pin",
+        usage: "/pin",
+        about: "keep this session at the top of the list, or let it go again",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "retry",
+        usage: "/retry",
+        about: "go on with the last turn after it failed or was interrupted",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
         name: "fork",
         usage: "/fork [turn]",
         about: "branch the session log after a turn (default: the tip); the original is untouched",
@@ -99,10 +120,24 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "compact",
-        usage: "/compact",
-        about: "compact this session's context now",
+        usage: "/compact [focus]",
+        about: "compact this session's context now; a focus says what to keep in detail",
         aliases: &["compress"],
         scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "copy",
+        usage: "/copy [code]",
+        about: "copy the last answer, or its last code block, to the clipboard",
+        aliases: &[],
+        scope: Scope::Client,
+    },
+    SlashSpec {
+        name: "export",
+        usage: "/export [file]",
+        about: "save this session as a Markdown file",
+        aliases: &[],
+        scope: Scope::Client,
     },
     SlashSpec {
         name: "autocompact",
@@ -193,6 +228,27 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         usage: "/agent [name]",
         about: "switch persona (picker)",
         aliases: &["persona", "agents"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "style",
+        usage: "/style [name]",
+        about: "how answers are written: concise, explanatory, learning or your own (picker)",
+        aliases: &["output-style"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "skills",
+        usage: "/skills",
+        about: "what each skill costs, and which ones the model may use",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "reload",
+        usage: "/reload",
+        about: "read config, agents, skills and MCP servers again without a restart",
+        aliases: &[],
         scope: Scope::Session,
     },
     SlashSpec {
@@ -318,6 +374,23 @@ pub fn btw_task(question: &str) -> String {
 /// `/plan <task>`: the task with the plan-first suffix.
 pub fn plan_task(task: &str) -> String {
     format!("{task}\n\n{PLAN_SUFFIX}")
+}
+
+/// What `/retry` says when the last turn finished.
+pub const RETRY_NOTHING: &str = "nothing to retry: the last turn finished";
+
+/// What `/retry` says during a turn.
+pub const RETRY_RUNNING: &str = "a turn is running: stop it first (Esc), then /retry";
+
+/// `/retry`: go on with the last request after a failed or interrupted turn.
+/// The request is repeated, so model routing and the finish check see it;
+/// what the turn already did is in the history.
+pub fn retry_task(request: &str) -> String {
+    format!(
+        "{} The last turn stopped before it finished. Go on from where it stopped; do not redo \
+         finished work. The request was:\n\n{request}",
+        teumi_types::RETRY_PREFIX
+    )
 }
 
 /// The skill-name slug `/learn` uses: ASCII letters and digits lowercased,
@@ -534,7 +607,7 @@ mod tests {
     fn new_remote_commands_lookup_with_scope_and_usage() {
         let cases: &[(&str, &str, Scope)] = &[
             ("sessions", "/sessions", Scope::Client),
-            ("compact", "/compact", Scope::Session),
+            ("compact", "/compact [focus]", Scope::Session),
             (
                 "autocompact",
                 "/autocompact [on|off|<percent>]",
@@ -575,7 +648,7 @@ mod tests {
         // Shared prefixes keep canonical table order.
         assert_eq!(
             suggestions("/s"),
-            vec!["sandbox", "sessions", "share", "settings"]
+            vec!["model", "sandbox", "sessions", "style", "skills", "share", "settings"]
         );
         assert!(suggestions("/zzz").is_empty());
         assert_eq!(suggestions("").len(), SLASH_COMMANDS.len());
@@ -584,7 +657,7 @@ mod tests {
     #[test]
     fn suggestions_match_aliases_and_return_each_command_once() {
         // Name and alias both match the prefix: one canonical row.
-        assert_eq!(suggestions("/co"), vec!["compact", "review"]);
+        assert_eq!(suggestions("/co"), vec!["compact", "copy", "review"]);
         assert_eq!(suggestions("/compr"), vec!["compact"]);
         assert_eq!(suggestions("/comp"), vec!["compact"]);
         assert_eq!(suggestions("/exit"), vec!["exit"]);
