@@ -409,6 +409,57 @@ pub fn sanitize_display(s: &str) -> String {
         .collect()
 }
 
+/// `text` with nothing in it a terminal would act on: tabs become four
+/// spaces (as in tool output), and escape sequences and the other control
+/// characters go; line breaks stay. A raw tab in a painted row moves the
+/// terminal's cursor on while the painter counts one column, so the rest
+/// of the row lands beside its cells and is never cleaned up.
+pub fn terminal_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(|c: char| c.is_control() && c != '\n') {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' => out.push(c),
+            '\t' => out.push_str("    "),
+            // CSI: `ESC [`, then everything up to its final byte.
+            '\u{1b}' if chars.peek() == Some(&'[') => {
+                chars.next();
+                while let Some(&next) = chars.peek() {
+                    if next == '\n' {
+                        break; // cut short: keep the line break
+                    }
+                    chars.next();
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            // OSC: `ESC ]` up to BEL or `ESC \`.
+            '\u{1b}' if chars.peek() == Some(&']') => {
+                while let Some(&next) = chars.peek() {
+                    if next == '\n' {
+                        break;
+                    }
+                    chars.next();
+                    if next == '\u{7}' {
+                        break;
+                    }
+                    if next == '\u{1b}' {
+                        chars.next_if_eq(&'\\');
+                        break;
+                    }
+                }
+            }
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.into()
+}
+
 /// The one-line approval prompt text (AGENTS.md D7): the essential
 /// argument first (`bash` -> the command, `write`/`edit` -> the path,
 /// anything else -> compact JSON), sanitized, capped at `max` chars. A
@@ -2406,6 +2457,31 @@ mod harness_note_tests {
 #[cfg(test)]
 mod tool_block_tests {
     use super::*;
+
+    #[test]
+    fn terminal_text_drops_what_a_terminal_would_act_on() {
+        assert!(matches!(
+            terminal_text("a b\nc"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            terminal_text("\tif x {\n\t\ty\r\n}"),
+            "    if x {\n        y\n}"
+        );
+        assert_eq!(
+            terminal_text("\u{1b}[1;31mred\u{1b}[0m \u{7}bell"),
+            "red bell"
+        );
+        assert_eq!(
+            terminal_text("\u{1b}]8;;https://x\u{1b}\\link\u{1b}]8;;\u{7}!"),
+            "link!"
+        );
+        assert_eq!(terminal_text("cut \u{1b}[12\nnext"), "cut \nnext");
+        assert_eq!(
+            terminal_text("\u{26a0}\u{fe0f} kept"),
+            "\u{26a0}\u{fe0f} kept"
+        );
+    }
     use serde_json::json;
 
     #[test]
