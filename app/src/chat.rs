@@ -239,6 +239,9 @@ pub enum UiAction {
     /// the merge of its branch into the base (the core's `merge_task`).
     TaskStatusOf(Uuid),
     MergeTask(Uuid),
+    /// Tasks screen: ask for a background command's output, or stop it.
+    JobOutput(String),
+    StopJob(String),
     /// Settings: remove a permission rule by its row index (after y); the
     /// remaining rules are sent as the whole set.
     RemoveRule(usize),
@@ -1170,6 +1173,9 @@ fn route_list_screen_key(key: Key, facts: &KeyFacts) -> Routed {
         Key::Char('m') if tasks && !facts.filter_active => {
             Routed::Nav(NavStep::AskMerge(facts.selected_index))
         }
+        Key::Char('x') if tasks && !facts.filter_active => {
+            Routed::Nav(NavStep::AskStopJob(facts.selected_index))
+        }
         Key::Char(c) => Routed::Nav(NavStep::Filter(c)),
         _ => Routed::Ignored,
     }
@@ -2018,6 +2024,9 @@ impl Host {
         // request goes to the driver through the host's own loopback).
         if self.nav.task_refresh_due(now) {
             let _ = self.loopback.send(UiAction::RefreshTaskStatuses);
+            if let Some(job) = self.nav.selected_job() {
+                let _ = self.loopback.send(UiAction::JobOutput(job));
+            }
         }
         {
             let mut next = ANIM_NEXT.lock().unwrap_or_else(|e| e.into_inner());

@@ -86,7 +86,7 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "tasks",
         usage: "/tasks",
-        about: "status of background delegates and worktree tasks",
+        about: "background commands and worktree tasks: output, stop, merge",
         aliases: &[],
         scope: Scope::Session,
     },

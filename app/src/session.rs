@@ -834,6 +834,8 @@ fn apply(client: &RemoteClient, action: UiAction) {
             }
         }
         UiAction::MergeTask(session) => client.merge_task(session, None),
+        UiAction::JobOutput(job) => client.job_output(job),
+        UiAction::StopJob(job) => client.stop_job(job),
         UiAction::AttachFile { name, mime, bytes } => {
             // The same chip as Ctrl+V; a refusal from the core's type check is
             // the note (the chip is not staged).
