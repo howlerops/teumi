@@ -1,7 +1,7 @@
 //! Self-upgrade (Phase 6e): `teumi upgrade` fetches the latest GitHub
-//! release for this repo (`jbeck018/teumi`, falling back to `jbeck018/modron`
-//! while the repository rename is pending: a 404 on the first moves on to the
-//! second, and GitHub redirects after the rename so both names keep working), downloads the platform archive and the release's
+//! release for this repo (`howlerops/teumi`, falling back to `jbeck018/modron`,
+//! its name before the move, which GitHub redirects: a 404 on the first moves
+//! on to the second), downloads the platform archive and the release's
 //! `SHA256SUMS`, verifies the archive digest (see `crate::checksums`), and only
 //! then extracts it and replaces the running binary (backup kept).
 //!
@@ -49,8 +49,9 @@ pub const SUMS_ASSET: &str = "SHA256SUMS";
 const MAX_REDIRECTS: usize = 10;
 
 /// The GitHub repository releases come from.
-pub const REPO: &str = "jbeck018/teumi";
-/// The repository before the rename: tried when [`REPO`] answers 404.
+pub const REPO: &str = "howlerops/teumi";
+/// The repository before the move (GitHub redirects it to [`REPO`]): tried
+/// when [`REPO`] answers 404.
 pub const FALLBACK_REPO: &str = "jbeck018/modron";
 /// The terminal app shipped in the same archive as `teumi` (release.yml).
 pub use crate::app::APP_BIN;
@@ -1159,7 +1160,7 @@ mod tests {
 
     #[test]
     fn the_new_repo_is_asked_first_and_the_old_one_is_the_fallback_on_404_only() {
-        assert_eq!(repos(), ["jbeck018/teumi", "jbeck018/modron"]);
+        assert_eq!(repos(), ["howlerops/teumi", "jbeck018/modron"]);
         assert!(is_not_found(reqwest::StatusCode::NOT_FOUND));
         assert!(!is_not_found(reqwest::StatusCode::FORBIDDEN));
         assert!(!is_not_found(reqwest::StatusCode::INTERNAL_SERVER_ERROR));
