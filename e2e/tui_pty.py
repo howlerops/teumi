@@ -2,7 +2,7 @@
 """Drive the terminal app under a pty for e2e T1 (run by run.mjs, python3 -I).
 
 Config (JSON file path in argv[1]): bin, serve_bin, url, home, cwd, out,
-mode (t1 default, t2, t3, t4, t4b, t5, t6) and marks (a directory for progress markers the
+mode (t1 default, t2, t3, t4, t4b, t5, t6, t7, t7b) and marks (a directory for progress markers the
 Node side waits on in t4).
 Starts `teumi-app-tui --provider mock` with TEUMI_BIN and TEUMI_URL set and
 HOME private, then: waits for "connected", types a task, waits for the
@@ -74,6 +74,9 @@ def pump(seconds):
             if b"\x1b[c" in data:
                 os.write(fd, b"\x1b[?62c")
             stream.feed(data)
+            # A full repaint asks where the cursor is, and waits for the answer.
+            if b"\x1b[6n" in data:
+                os.write(fd, b"\x1b[%d;%dR" % (screen.cursor.y + 1, screen.cursor.x + 1))
 
 
 def wait_for(pred, timeout):
@@ -296,6 +299,70 @@ if mode == "t6" and res["connected"]:
     finish()
     sys.exit(0)
 
+MOUSE_ON = (b"\x1b[?1000h", b"\x1b[?1002h", b"\x1b[?1006h")
+MOUSE_OFF = (b"\x1b[?1000l", b"\x1b[?1002l", b"\x1b[?1006l")
+
+
+def composer():
+    """The text in the message box (the last row that starts with its mark)."""
+    rows = [r for r in screen.display if r.startswith("\u276f")]
+    return rows[-1][1:].strip() if rows else None
+
+
+def stopped():
+    """Whether the app's process is stopped (state T)."""
+    try:
+        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "T"
+    except OSError:
+        return False
+
+
+if mode == "t7" and res["connected"]:
+    # The wheel scrolls and never recalls a message; the Up key recalls it.
+    # A terminal that has mouse reporting on sends the wheel as SGR 64 and 65.
+    res["mouse_on"] = all(m in buf for m in MOUSE_ON)
+    os.write(fd, b"wheel task\r")
+    res["sent"].append("task")
+    res["approval"] = wait_approval(60)
+    os.write(fd, b"\x1b[<64;20;10M" * 40 + b"\x1b[<65;20;10M" * 40)
+    pump(0.6)
+    res["after_wheel"] = composer()
+    os.write(fd, b"\x1b[A")
+    res["recalled"] = wait_for(lambda: composer() == "wheel task", 5)
+    # A burst right behind the key moves nothing in the box either.
+    os.write(fd, b"\x1b[<64;20;10M" * 40)
+    pump(0.6)
+    res["after_burst"] = composer()
+    os.write(fd, b"\x1b[B")
+    res["draft_back"] = wait_for(lambda: composer() == "Message", 5)
+    # A drag over the mark row copies it. There is no display here, so the
+    # text goes to the terminal (OSC 52).
+    row = max(i for i, r in enumerate(screen.display) if r.startswith("\u276f")) + 1
+    os.write(fd, b"\x1b[<0;3;%dM\x1b[<32;9;%dM\x1b[<0;9;%dm" % (row, row, row))
+    res["copied"] = wait_for(lambda: b"\x1b]52;c;TWVzc2FnZQ==\x07" in buf, 5)
+
+if mode == "t7b" and res["connected"]:
+    # Suspended and ended from outside: each gives the mouse back.
+    at = len(buf)
+    os.kill(pid, signal.SIGTSTP)
+    res["stopped"] = wait_for(stopped, 5)
+    res["off_on_stop"] = all(m in buf[at:] for m in MOUSE_OFF)
+    at = len(buf)
+    screen.reset()  # the shell draws over the app's screen meanwhile
+    os.kill(pid, signal.SIGCONT)
+    res["redrawn"] = wait_for(lambda: composer() == "Message" and "connected" in recent(), 10)
+    res["on_again"] = all(m in buf[at:] for m in MOUSE_ON)
+    at = len(buf)
+    os.kill(pid, signal.SIGTERM)
+    res["off_on_term"] = wait_for(lambda: all(m in buf[at:] for m in MOUSE_OFF), 10)
+    done = 0
+    end = time.time() + 15
+    while not done and time.time() < end:
+        pump(0.2)
+        done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        reaped = st
+
 # Ctrl+C: interrupts a running turn; a second press within 2 s (or idle) quits.
 os.write(fd, b"\x03")
 res["sent"].append("ctrl-c")
@@ -319,6 +386,10 @@ else:
     os.waitpid(pid, 0)
 pump(1.0)
 
+# Every mode the app set on the way in is off again.
+res["mouse_left_on"] = [
+    m.decode()[1:] for m in MOUSE_ON if buf.rfind(m) > buf.rfind(m[:-1] + b"l")
+]
 res["resume_line"] = "--session" in text()
 res["tail"] = text()[-2500:]
 

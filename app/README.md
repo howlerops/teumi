@@ -63,6 +63,25 @@ Environment:
   `$XDG_STATE_HOME/teumi/app-serve.log`, or `~/.local/state/teumi/app-serve.log`.
   Server output never reaches the terminal UI.
 
+- `TEUMI_MOUSE`: `0` leaves the mouse to the terminal, `1` takes it, over the
+  `mouse` line of `app.toml` (below).
+
+Mouse (`src/mouse.rs`): the wheel scrolls what is on screen (the transcript,
+the tool panel, the help rows; on a list it moves the selection). Drag to
+select, or double-click a word: the text is on the clipboard when the button
+comes up (`pbcopy`, `wl-copy` or `xclip`; over SSH, or without one of them,
+the terminal is asked with OSC 52, which some terminals refuse). The screen
+holds still while the button is down. For the terminal's own selection hold
+its modifier while dragging: Shift in most, Option in iTerm2, Fn in
+Terminal.app. Two lines in `$XDG_CONFIG_HOME/teumi/app.toml` (or
+`~/.config/teumi/app.toml`) change this, from the next start:
+
+```toml
+mouse = false      # the terminal keeps the mouse: plain drags select there,
+                   # and the wheel does nothing here
+scroll_lines = 3   # rows a wheel step scrolls, 1 to 20
+```
+
 Connection line: `connected` / `connecting` / `disconnected` (the core's
 words), then the address, then `started by teumi-app` when the app started
 the server. If the connection drops, the app shows `disconnected`, retries
@@ -179,8 +198,9 @@ text). The approval type-ahead guard (below) ignores the decision keys for
 default, `TEUMI_APPROVAL_TIMEOUT_SECS`).
 Up/Down
 recall sent inputs (last 200) on an empty or recalled one-line composer.
-PageUp/PageDown page the transcript; Home/End jump when the composer is
-empty; a scrolled view stays put and shows "new output below". Shift+Tab
+The wheel, PageUp and PageDown scroll the transcript; Home/End jump when the
+composer is empty; a scrolled view stays put and shows "new output below".
+The wheel never reaches the composer: only the Up and Down keys recall. Shift+Tab
 flips the approval mode. Ctrl+C interrupts a running turn; a second press
 within two seconds, or Ctrl+C when idle, quits. On exit the app prints the
 session id and the `teumi-app-tui --session` command to resume it. The
@@ -200,8 +220,8 @@ The agent picker says there is no row that clears a persona (the server refuses
 an empty name). The
 help screen (F1, `?`, `/help`) has three tabs, General, Commands and
 Shortcuts (the old terminal's tabs). Tab and Shift+Tab, or Left and Right,
-switch tabs; Up and Down, PgUp and PgDn, Home and End scroll (the wheel on
-the web); Esc closes. Shortcut rows come from the key table in `src/help.rs`,
+switch tabs; the wheel, Up and Down, PgUp and PgDn, Home and End scroll; Esc
+closes. Shortcut rows come from the key table in `src/help.rs`,
 command rows from the shared slash table. `/reasoning` shows the live
 reasoning tail.
 

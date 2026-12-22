@@ -1256,3 +1256,169 @@ fn the_next_queued_approval_shows_after_the_first_is_answered() {
     h.push(&approval_named("req-2"));
     h.wait_for("second", |s| s.contains("allow once"));
 }
+
+/// A transcript of `n` numbered one-line rows.
+fn numbered(n: usize) -> ViewModelSnapshot {
+    let mut snapshot = fixture();
+    snapshot.history =
+        (0..n).map(|i| row(TranscriptEntry::Assistant { text: format!("line {i:03}") })).collect();
+    snapshot
+}
+
+/// The first and last numbered rows on screen.
+fn span(screen: &str) -> (usize, usize) {
+    let shown: Vec<usize> = screen
+        .match_indices("line ")
+        .filter_map(|(at, _)| screen.get(at + 5..at + 8)?.parse().ok())
+        .collect();
+    (*shown.first().expect("rows on screen"), *shown.last().expect("rows on screen"))
+}
+
+#[test]
+fn rows_that_arrive_while_scrolled_up_do_not_pull_the_view_down() {
+    let mut h = Harness::new();
+    h.push(&numbered(100));
+    h.wait_for("the tail", |s| s.contains("line 099"));
+    h.send(key("PageUp"));
+    h.wait_for("a page up", |s| !s.contains("line 099"));
+    let before = span(&h.screen());
+    // A run writes 60 rows underneath: the view stays where it is.
+    h.push(&numbered(160));
+    h.settle();
+    assert_eq!(span(&h.screen()).0, before.0, "new rows moved the view");
+    // The next step up goes up from here, not from the new end.
+    h.send(key("PageUp"));
+    h.settle();
+    let after = span(&h.screen());
+    assert_eq!(after.0 + 10, before.0, "a page up from {before:?} went to {after:?}");
+}
+
+#[test]
+fn the_wheel_scrolls_the_chat_and_never_touches_the_message_box() {
+    let mut h = Harness::new();
+    h.push(&numbered(100));
+    h.wait_for("the tail", |s| s.contains("line 099"));
+    // A sent message, so that there is something to recall.
+    h.type_text("an earlier message");
+    h.wait_for("typed", |s| s.contains("an earlier message"));
+    h.send(key("Enter"));
+    h.wait_for("sent", |s| !s.contains("an earlier message"));
+    let tail = span(&h.screen());
+    h.host.wheel_steps(1, 3);
+    h.wait_for("three rows up", |s| span(s).1 == tail.1 - 3);
+    assert!(!h.screen().contains("an earlier message"), "the wheel recalled a message");
+    // A draft and the text cursor stay while the view moves both ways.
+    h.type_text("my draft");
+    h.wait_for("the draft", |s| s.contains("my draft"));
+    h.host.wheel_steps(5, 3);
+    h.wait_for("further up", |s| span(s).1 == tail.1 - 18 && s.contains("my draft"));
+    // Down past the end stops at the newest row.
+    h.host.wheel_steps(-200, 3);
+    h.wait_for("the tail again", |s| s.contains("line 099") && s.contains("my draft"));
+    // The arrow keys are still the ones that recall.
+    for _ in 0.."my draft".len() {
+        h.send(key("Backspace"));
+    }
+    h.wait_for("an empty box", |s| !s.contains("my draft"));
+    h.send(key("ArrowUp"));
+    h.wait_for("the recall", |s| s.contains("an earlier message"));
+    // A recalled message stays through a scroll, too.
+    h.host.wheel_steps(4, 3);
+    h.wait_for("scrolled", |s| !s.contains("line 099") && s.contains("an earlier message"));
+    h.send(key("ArrowDown"));
+    h.wait_for("the live draft", |s| !s.contains("an earlier message"));
+}
+
+#[test]
+fn the_wheel_stops_at_the_first_row_and_turns_back_at_once() {
+    let mut h = Harness::new();
+    h.push(&numbered(100));
+    h.wait_for("the tail", |s| s.contains("line 099"));
+    // A flick far past the top: one sum, and the first row leads.
+    h.host.wheel_steps(256, 3);
+    h.wait_for("the top", |s| span(s).0 == 0);
+    h.settle();
+    assert_eq!(span(&h.screen()).0, 0);
+    assert!(h.screen().contains("top of session"), "{}", h.screen());
+    // The first step down moves the view: nothing past the top was counted.
+    h.host.wheel_steps(-1, 3);
+    h.settle();
+    let at = span(&h.screen()).0;
+    assert!((1..=3).contains(&at), "one step down from the top went to row {at}");
+    // The same from the Home key.
+    h.send(key("Home"));
+    h.wait_for("home", |s| span(s).0 == 0);
+    h.host.wheel_steps(-1, 3);
+    h.settle();
+    let at = span(&h.screen()).0;
+    assert!((1..=3).contains(&at), "one step down from Home went to row {at}");
+}
+
+#[test]
+fn one_row_up_is_enough_to_stay_put_during_a_run() {
+    let mut h = Harness::new();
+    h.push(&numbered(100));
+    h.wait_for("the tail", |s| s.contains("line 099"));
+    h.host.wheel_steps(1, 1);
+    h.settle();
+    let at = span(&h.screen()).0;
+    for n in 101..130 {
+        h.push(&numbered(n));
+        h.draw();
+    }
+    h.settle();
+    // The "new output" strip that opens takes one row; 29 rows arrived.
+    let now = span(&h.screen()).0;
+    assert!((at..=at + 1).contains(&now), "new rows pulled the view from {at} to {now}");
+    assert!(h.screen().contains("new output below"));
+    // The wheel all the way down follows the newest row again.
+    h.host.wheel_steps(-40, 3);
+    h.wait_for("the tail", |s| s.contains("line 128"));
+    h.push(&numbered(140));
+    h.wait_for("following", |s| s.contains("line 139"));
+}
+
+#[test]
+fn another_session_opens_at_its_newest_row() {
+    let mut h = Harness::new();
+    let mut first = numbered(100);
+    first.session_id = Some(uuid::Uuid::from_u128(1));
+    h.push(&first);
+    h.wait_for("the tail", |s| s.contains("line 099"));
+    h.host.wheel_steps(10, 3);
+    h.wait_for("scrolled", |s| !s.contains("line 099"));
+    let mut second = numbered(150);
+    second.session_id = Some(uuid::Uuid::from_u128(2));
+    h.push(&second);
+    h.wait_for("its newest row", |s| s.contains("line 149"));
+}
+
+#[test]
+fn the_wheel_moves_the_open_screen_and_not_the_chat_behind_it() {
+    let mut h = Harness::new();
+    let mut snapshot = numbered(100);
+    snapshot.tool_detail = (0..40).map(|i| format!("tool row {i:02}")).collect();
+    h.push(&snapshot);
+    h.wait_for("the tail", |s| s.contains("line 099"));
+    // Help: the rows move, and stop at both ends.
+    h.send(key("F1"));
+    h.send(key("Tab"));
+    h.wait_for("help", |s| s.contains("Commands"));
+    h.settle();
+    let top = h.screen();
+    h.host.wheel_steps(-2, 3);
+    h.settle();
+    assert_ne!(h.screen(), top, "help did not scroll");
+    h.host.wheel_steps(50, 3);
+    h.settle();
+    assert_eq!(h.screen(), top);
+    h.send(key("Escape"));
+    h.wait_for("the chat where it was", |s| s.contains("line 099"));
+    // The tool panel: it opens at the newest row.
+    let modifiers = Modifiers { ctrl: true, ..Modifiers::default() };
+    h.send(Input::Key { key: "t".into(), modifiers, release: false });
+    h.wait_for("the panel", |s| s.contains("tool row 39"));
+    h.host.wheel_steps(3, 3);
+    h.wait_for("older tool rows", |s| s.contains("tool row 19") && !s.contains("tool row 39"));
+    assert!(h.screen().contains("line 099"), "the chat moved behind the panel");
+}
