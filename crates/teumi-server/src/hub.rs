@@ -16,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::wake::ArmedWake;
@@ -300,6 +300,13 @@ pub struct LiveFrame {
     pub json: std::sync::Arc<str>,
 }
 
+/// The run occupying a session's run slot.
+struct ActiveRun {
+    /// Unique per run on its handle; `complete` must present the same one.
+    generation: u64,
+    task: JoinHandle<()>,
+}
+
 /// One live session: broadcast channel + seq counter + run state + the
 /// per-session [`Engine`] clone carrying the hub's sinks.
 ///
@@ -318,7 +325,12 @@ pub struct SessionHandle {
     seq: Mutex<u64>,
     /// The active run's task; `Some` = busy. Taken by whoever emits the
     /// terminal frame (interrupt on abort, the run task on completion).
-    run: Mutex<Option<JoinHandle<()>>>,
+    /// The slot records which run holds it: a run that an interrupt already
+    /// ended can still reach `complete` (an abort only lands at an await),
+    /// and must not take the slot of the run that started after it (S12).
+    run: Mutex<Option<ActiveRun>>,
+    /// The generation the next run gets. Read and bumped under the slot lock.
+    next_run: AtomicU64,
     /// Set by [`SessionHandle::interrupt`](Self::interrupt) before the
     /// abort lands, so the completing run knows a TurnAborted was already
     /// published on its behalf.
@@ -549,6 +561,7 @@ impl SessionHandle {
             )
         };
         let tracker = lock(&self.tracker);
+        let approvals: Vec<PendingApproval> = lock(&self.live_approval).iter().cloned().collect();
         LiveState {
             approval_mode,
             sandbox,
@@ -585,7 +598,15 @@ impl SessionHandle {
                     task: row.task.clone(),
                 })
                 .collect(),
-            pending_approval: lock(&self.live_approval).front().cloned(),
+            pending_approval: approvals.first().cloned(),
+            // The whole queue rides along only when the single field cannot
+            // say it all (S6): a client that attaches while two are queued
+            // gets no second ApprovalRequested.
+            pending_approvals: if approvals.len() > 1 {
+                approvals
+            } else {
+                Vec::new()
+            },
             cumulative_usage: *lock(&self.usage),
             model: lock(&self.model).clone(),
             provider: self.provider_label(),
@@ -866,8 +887,8 @@ impl SessionHandle {
         let task = slot.take();
         let had_run = task.is_some();
         self.busy.store(false, Ordering::Relaxed);
-        if let Some(task) = task {
-            task.abort();
+        if let Some(run) = task {
+            run.task.abort();
         }
         // Publish each drained gate's resolution BEFORE TurnAborted so a
         // client never renders a phantom approval for an already-dead run
@@ -958,10 +979,23 @@ impl SessionHandle {
     /// same locks as TurnDone). The caller must start it after this returns:
     /// every lock and the run slot are released by then. Failed and aborted
     /// runs return `None` and leave the queue intact.
-    pub fn complete(&self, end: RunEnd, title: Option<String>) -> Option<String> {
+    ///
+    /// `generation` names the run that is completing (see [`ActiveRun`]). A
+    /// slot that is empty, or held by another run, means an interrupt already
+    /// published this run's TurnAborted: nothing is taken or published.
+    pub(crate) fn complete(
+        &self,
+        generation: u64,
+        end: RunEnd,
+        title: Option<String>,
+    ) -> Option<String> {
         let mut slot = lock(&self.run);
-        // Interrupted: the slot (and the terminal frame) went to the interrupt.
-        slot.take()?;
+        // Interrupted: the slot (and the terminal frame) went to the
+        // interrupt, and a newer run may hold the slot by now (S12).
+        if slot.as_ref().map(|run| run.generation) != Some(generation) {
+            return None;
+        }
+        *slot = None;
         // Run end (H3b): clear `busy` and deny every parked ask under
         // gate_order, so a background child asking after this point is
         // refused by approve_gate and none parked here outlives the run.
@@ -1849,6 +1883,7 @@ impl SessionHub {
             tx,
             seq: Mutex::new(0),
             run: Mutex::new(None),
+            next_run: AtomicU64::new(0),
             pending: Mutex::new(HashMap::new()),
             gate_order: Mutex::new(()),
             aborted: AtomicBool::new(false),
@@ -1936,6 +1971,7 @@ impl SessionHub {
         handle.busy.store(true, Ordering::Relaxed);
         let owner = Arc::clone(&handle);
         let hub = self.clone();
+        let generation = handle.next_run.fetch_add(1, Ordering::Relaxed);
         let task = tokio::spawn(async move {
             let end = run.await;
             // H9b: the context gauge is recomputed for every run outcome
@@ -1952,11 +1988,11 @@ impl SessionHub {
             };
             // `complete` returns only after its run-slot and seq guards are
             // dropped, so the starter may take the slot itself.
-            if let Some(next) = owner.complete(end, title) {
+            if let Some(next) = owner.complete(generation, end, title) {
                 hub.start_queued(owner.id, next);
             }
         });
-        *slot = Some(task);
+        *slot = Some(ActiveRun { generation, task });
         Ok(())
     }
 
@@ -2318,6 +2354,37 @@ mod tests {
         hub.steer(id, "first".into()).unwrap();
         assert!(handle.interrupt());
         assert!(handle.steer.is_empty());
+    }
+
+    /// S12: a run that an interrupt ended can still reach `complete`. It
+    /// must not take the slot of the run that started after it, nor publish
+    /// a terminal frame for it.
+    #[tokio::test]
+    async fn a_stale_completion_leaves_the_newer_runs_slot_alone() {
+        let hub = test_hub();
+        let id = SessionId::new_v4();
+        let handle = hub.ensure_session(id, None);
+        hub.start_run(id, parked_run(id)).unwrap();
+        let first = lock(&handle.run).as_ref().unwrap().generation;
+        assert!(handle.interrupt());
+        hub.start_run(id, parked_run(id)).unwrap();
+        let second = lock(&handle.run).as_ref().unwrap().generation;
+        assert_ne!(first, second);
+
+        let mut rx = handle.tx.subscribe();
+        let stale = RunEnd::Turn(Err(teumi_core::Error::Other(anyhow::anyhow!("late"))));
+        assert!(handle.complete(first, stale, None).is_none());
+        assert!(handle.is_busy(), "the newer run still holds the slot");
+        assert!(handle.live_state().running);
+        assert!(rx.try_recv().is_err(), "no terminal frame for the old run");
+
+        // The slot's own run still completes normally.
+        let end = RunEnd::Turn(Err(teumi_core::Error::Other(anyhow::anyhow!("real"))));
+        handle.complete(second, end, None);
+        assert!(!handle.is_busy());
+        let frame: serde_json::Value =
+            serde_json::from_str(&rx.try_recv().expect("turn_failed").json).unwrap();
+        assert_eq!(frame["type"], "turn_failed");
     }
 
     /// H9b: a finished run publishes `ContextChanged` before its `TurnDone`,

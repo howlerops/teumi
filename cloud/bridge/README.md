@@ -224,12 +224,12 @@ The owner stores a key here; a host running `teumi serve --remote-control
 | `GET /api/sessions` | owner cookie | 200, list of sessions, newest first. Each row: `id`, `title`, `host_label`, `host_kind`, `viewer_key`, `state` (`"offline"` when stale), `updated_at` (ISO 8601, last heartbeat), `online` (bool), `open_url` (see below) |
 | `POST /api/invites` `{ session_id, role, ttl_hours }` | owner | 201 `{ id, url, expires_at }` (`expires_at` ISO 8601) |
 | `GET /api/invites[?session_id=]` | owner | 200, list with `url`, `revoked`, `uses` |
-| `DELETE /api/invites/<id>` | owner | 204 (revoke; repeating it is also 204) |
+| `DELETE /api/invites/<id>` | owner | 204 (revoke; repeating it is also 204). Sockets already open with the invite are closed (code 1008), and its unused tickets stop working. A socket is also closed when its invite expires |
 | `GET /i/<id>.<sig>` | invite holder | 302 to `/app/?url=<encoded ws url>?ticket=...`; 403 bad signature; 410 expired, revoked or session no longer registered. Body is always just "invite is not valid" |
 | `PUT /api/host/sessions/<session id>` | host (`HOST_TOKEN`) | 204, upsert (a repeat PUT is the heartbeat) |
 | `DELETE /api/host/sessions/<session id>` | host (`HOST_TOKEN`) | 204, idempotent |
 | `GET /ws/<viewer key>?ticket=` | invite holder | ticket redeemed before the upgrade; the socket gets the invite's role |
-| `GET /ws/<viewer key>` | owner cookie | owner socket, not filtered |
+| `GET /ws/<viewer key>` | owner cookie and an `Origin` header equal to the bridge's origin | owner socket, not filtered; 403 when the `Origin` is missing or another site's |
 | `GET /ws/<viewer key>` | nobody | 401 when `OWNER_TOKEN` is set; the share key alone, as before, when it is not |
 
 Every JSON body is capped at 16 KB and every field must be on the route's
