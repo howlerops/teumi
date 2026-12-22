@@ -1,5 +1,5 @@
 {
-  "name": "modron-bridge",
+  "name": "teumi-bridge",
   "private": true,
   "scripts": {
     "deploy": "wrangler deploy",

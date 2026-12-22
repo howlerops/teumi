@@ -218,7 +218,7 @@ never retried. The server keeps running either way.
 
 ```sh
 TEUMI_HOST_TOKEN=... teumi serve --listen 127.0.0.1:7699 \
-  --remote-control wss://modron-bridge.example.workers.dev \
+  --remote-control wss://bridge.howlerops.com \
   --share-url-file ~/.teumi/share-url
 ```
 

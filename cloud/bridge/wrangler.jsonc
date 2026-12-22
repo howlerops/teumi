@@ -19,7 +19,7 @@
   // NOT committed; `sh scripts/sync-app.sh` copies it there after
   // `nsh package --target web -o dist` in app/. run_worker_first keeps the
   // Worker in front of every request so it can set cache and MIME headers.
-  "name": "modron-bridge",
+  "name": "teumi-bridge",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
   "assets": {
@@ -49,5 +49,24 @@
       "tag": "v2",
       "new_sqlite_classes": ["Directory"]
     }
-  ]
+  ],
+  // Production: `npx wrangler deploy --env production` serves the bridge at
+  // https://bridge.howlerops.com (custom domain on the howlerops.com zone) and
+  // keeps the Worker name teumi-bridge (also https://teumi-bridge.<you>.workers.dev).
+  // The route lives only here: `wrangler dev` would otherwise rewrite every
+  // local request's host to the custom domain. Durable Object bindings are
+  // not inherited by an environment, so they are repeated; migrations are
+  // top-level only.
+  "env": {
+    "production": {
+      "name": "teumi-bridge",
+      "routes": [{ "pattern": "bridge.howlerops.com", "custom_domain": true }],
+      "durable_objects": {
+        "bindings": [
+          { "name": "BRIDGE", "class_name": "SessionBridge" },
+          { "name": "DIRECTORY", "class_name": "Directory" }
+        ]
+      }
+    }
+  }
 }
