@@ -85,6 +85,9 @@ mod native {
     fn run_tool(argv: &[&str], text: &str) -> bool {
         let child = Command::new(argv[0])
             .args(&argv[1..])
+            // pbcopy reads its input in this charset; an app that was not
+            // started from a login shell may have none set.
+            .env("LC_CTYPE", "UTF-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
