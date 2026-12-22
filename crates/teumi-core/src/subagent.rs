@@ -211,6 +211,15 @@ impl SessionStore for MeteredStore {
         Ok(())
     }
 
+    async fn update_meta(
+        &self,
+        id: SessionId,
+        title: Option<String>,
+        pinned: Option<bool>,
+    ) -> Result<SessionMeta> {
+        self.inner.update_meta(id, title, pinned).await
+    }
+
     async fn append_batch(&self, id: SessionId, events: &[SessionEvent]) -> Result<()> {
         self.inner.append_batch(id, events).await?;
         self.observe(id, events);
@@ -1458,6 +1467,8 @@ pub(crate) fn child_config(
         role_prompt: persona
             .and_then(|p| p.instructions.clone())
             .unwrap_or_default(),
+        // The same skills, hidden ones included.
+        skills: parent.skills.clone(),
         default_model: String::new(),
         default_provider: String::new(),
         max_turns: crate::agents::subagent_max_turns(persona),

@@ -56,7 +56,7 @@ async fn handed_off_session_refuses_runs_and_compaction_until_a_longer_log_arriv
         err.contains("teumi handoff import refs/heads/modron/handoff/x"),
         "{err}"
     );
-    assert!(engine.compact_session(meta.id).await.is_err());
+    assert!(engine.compact_session(meta.id, None).await.is_err());
     assert_eq!(
         store.load(meta.id).await.unwrap().len(),
         2,

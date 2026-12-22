@@ -136,6 +136,30 @@ pub fn bindings() -> Vec<Binding> {
             expect: || Routed::Action(UiAction::Paste),
         },
         Binding {
+            label: "alt+p or f3",
+            what: "switch the model for this session: type part of a name, enter picks (again closes)",
+            key: Key::Char('p'),
+            chord: false,
+            alt: true,
+            facts: chat,
+            draft: "half a message",
+            expect: || Routed::Nav(NavStep::Open(Screen::Models)),
+        },
+        Binding {
+            label: "p (sessions)",
+            what: "pins the selected session to the top of the list, or lets it go",
+            key: Key::Char('p'),
+            chord: false,
+            alt: false,
+            facts: || {
+                with(|f| {
+                    f.screen = Screen::Sessions;
+                })
+            },
+            draft: "",
+            expect: || Routed::Nav(NavStep::TogglePin(0)),
+        },
+        Binding {
             label: "shift+s (model picker)",
             what: "saves the highlighted model and provider as the default for new sessions",
             key: Key::Char('S'),

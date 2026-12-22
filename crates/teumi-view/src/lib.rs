@@ -17,6 +17,7 @@
 
 pub mod agents;
 pub mod errors;
+pub mod export;
 pub mod gen_ui;
 pub mod slash;
 
@@ -293,6 +294,8 @@ pub fn harness_note_rows(text: &str) -> Vec<String> {
         "verification kept failing, escalated for one re-check".to_string()
     } else if trimmed.starts_with("An independent review") {
         "review found issues, the model is fixing them".to_string()
+    } else if trimmed.starts_with(teumi_types::RETRY_PREFIX) {
+        "retrying the last turn".to_string()
     } else {
         let first = trimmed.lines().next().unwrap_or_default().trim();
         let short: String = first.chars().take(100).collect();
@@ -566,8 +569,12 @@ pub fn agent_state_word(state: AgentState) -> &'static str {
 /// (PROTOCOL_V2 section 4): `sub-agent <label> finished` or `... failed`.
 pub fn agent_finished_text(label: &str, ok: bool) -> String {
     let verdict = if ok { "finished" } else { "failed" };
-    format!("sub-agent {label} {verdict}")
+    format!("{AGENT_NOTIFY_PREFIX}{label} {verdict}")
 }
+
+/// How [`agent_finished_text`] starts, so a client can tell a sub-agent's end
+/// from an event that waits for the user.
+pub const AGENT_NOTIFY_PREFIX: &str = "sub-agent ";
 
 /// Wall-clock epoch milliseconds (elapsed-time rendering without
 /// `Instant`, which is not serde-safe).
@@ -1101,14 +1108,20 @@ impl ReplayFolder {
             SessionEvent::Task { text } => {
                 self.flush_tools();
                 self.flush_turn();
-                // A background command woke the session: the harness speaks,
-                // not the user.
-                self.entries
-                    .push(if text.starts_with(teumi_types::JOB_NOTICE_PREFIX) {
+                // A background command woke the session, or `/retry` ran the
+                // last request again: the harness speaks, not the user.
+                self.entries.push(
+                    if text.starts_with(teumi_types::JOB_NOTICE_PREFIX)
+                        || text.starts_with(teumi_types::RETRY_PREFIX)
+                    {
                         TranscriptEntry::User { text: text.clone() }
                     } else {
-                        TranscriptEntry::Task { text: text.clone() }
-                    });
+                        // `/skill-name` shows as typed, without the skill.
+                        TranscriptEntry::Task {
+                            text: teumi_types::typed_task(text).to_string(),
+                        }
+                    },
+                );
             }
             SessionEvent::UserShell {
                 command,

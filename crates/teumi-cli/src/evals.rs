@@ -395,6 +395,7 @@ pub async fn run_eval_task(
         // mode), and its pricing, so an eval runs the way a session does.
         personas: engine.config.personas.clone(),
         role_prompt: engine.config.role_prompt.clone(),
+        skills: engine.config.skills.clone(),
         keep_warm: engine.config.keep_warm,
         price_lookup: engine.config.price_lookup.clone(),
         provider_lookup: engine.config.provider_lookup.clone(),

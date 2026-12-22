@@ -165,11 +165,12 @@ pub(crate) async fn handshake(
             server_version,
             protocol,
             commands,
+            command_rows,
         } if protocol == PROTOCOL_VERSION => Ok((
             conn,
             WelcomeInfo {
                 server_version,
-                commands,
+                commands: teumi_protocol::client::command_list(commands, command_rows),
             },
         )),
         Payload::Welcome { protocol, .. } => Err(ClientError::ProtocolMismatch {
