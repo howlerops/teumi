@@ -2089,9 +2089,10 @@ impl Engine {
                 ok
             })
             .collect();
-        // `independent = "delegated"`: the diff before a delegate call, to
-        // tell afterwards which files that call changed.
-        let diff_before = if self.config.review_gate_active().is_some()
+        // `independent = "delegated"` and `spec_checks`: the diff before a
+        // delegate call, to tell afterwards which files that call changed.
+        let diff_before = if (self.config.review_gate_active().is_some()
+            || self.config.spec_checks != crate::SpecChecks::Off)
             && tool_calls.iter().any(|c| c.name == "delegate")
         {
             Some(self.raw_review_diff().await)
@@ -3573,7 +3574,6 @@ impl Engine {
         if mode == crate::SpecChecks::Off
             || state.spec_check_sent
             || self.config.phase != Phase::Build
-            || !state.ran_file_mutation
         {
             return Ok(false);
         }
@@ -3601,6 +3601,13 @@ impl Engine {
             }
         }
         let paths = review::changed_paths(&self.raw_review_diff().await);
+        // The run changed files: its own tools did, or a delegate call did
+        // (a partner's edits never set `ran_file_mutation`, and delegated
+        // work is where a cheaper model most often misses a spec edge).
+        // Uncommitted changes that predate the run never count.
+        if !state.ran_file_mutation && state.delegated_files.is_empty() {
+            return Ok(false);
+        }
         let spec_driven = review::task_cites_spec(task)
             || !crate::delegation::scan_contract_files(&self.config.working_dir, &paths).is_empty();
         if !spec_driven {
@@ -8761,6 +8768,75 @@ mod review_pass_tests {
         .unwrap();
         i.h.engine.run_task("add a queue").await.unwrap();
         assert_eq!(i.h.mock.requests().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn delegated_edits_to_a_contract_heavy_file_get_the_spec_check() {
+        // The lead ran no file-changing tool itself: a delegate call changed
+        // a contract-heavy file (the diff grows across the call).
+        let after: &'static str = Box::leak(file_diff("src/pqueue.ts", 5).into_boxed_str());
+        let i = independent(
+            vec![
+                delegate_call(),
+                reply("done"),
+                bash_call("node /tmp/teumi-spec-x/spec_checks.mjs"),
+                reply("spec checks: 2 rules, all pass"),
+            ],
+            |c| {
+                c.review_independent = false;
+                c.self_check_on_finish = false;
+                c.spec_checks = crate::SpecChecks::Auto;
+                let calls = std::sync::atomic::AtomicUsize::new(0);
+                c.review_diff_source = Some(Arc::new(move || {
+                    let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Some(if n == 0 {
+                        String::new()
+                    } else {
+                        after.to_string()
+                    })
+                }) as Arc<ReviewDiffSource>);
+            },
+            None,
+        );
+        std::fs::create_dir_all(i.dir.path().join("src")).unwrap();
+        std::fs::write(
+            i.dir.path().join("src/pqueue.ts"),
+            "// Values with equal priority must come out in the order they were pushed (FIFO).\n\nexport {};\n",
+        )
+        .unwrap();
+        i.h.engine.run_task("fix the queue").await.unwrap();
+        assert!(
+            spec_check_requests(&i) >= 1,
+            "the spec check ran for delegated edits"
+        );
+    }
+
+    #[tokio::test]
+    async fn uncommitted_changes_from_before_the_run_do_not_trigger_the_spec_check() {
+        // A dirty tree with a contract-heavy file, but this run changed
+        // nothing (no tool of its own, no delegate call): no extra turn.
+        let diff = file_diff("src/pqueue.ts", 5);
+        let i = independent(
+            vec![reply("it is a min-priority queue")],
+            |c| {
+                c.review_independent = false;
+                c.self_check_on_finish = false;
+                c.spec_checks = crate::SpecChecks::Auto;
+            },
+            Some(&diff),
+        );
+        std::fs::create_dir_all(i.dir.path().join("src")).unwrap();
+        std::fs::write(
+            i.dir.path().join("src/pqueue.ts"),
+            "// Values with equal priority must come out in the order they were pushed (FIFO).\n",
+        )
+        .unwrap();
+        i.h.engine
+            .run_task("what does the queue do?")
+            .await
+            .unwrap();
+        assert_eq!(spec_check_requests(&i), 0);
+        assert_eq!(i.h.mock.requests().len(), 1);
     }
 
     #[tokio::test]
