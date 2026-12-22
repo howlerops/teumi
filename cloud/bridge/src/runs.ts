@@ -93,7 +93,7 @@ export async function containerPost(
       headers: {
         authorization: "Bearer " + (env.WAKE_TOKEN ?? ""),
         "content-type": "application/json",
-        "user-agent": "modron-bridge",
+        "user-agent": "teumi-bridge",
       },
       body: JSON.stringify(body),
       redirect: "manual",
@@ -117,7 +117,7 @@ export async function containerRunning(env: RunsEnv, base: string, runId: string
       headers: {
         authorization: "Bearer " + (env.WAKE_TOKEN ?? ""),
         "content-type": "application/json",
-        "user-agent": "modron-bridge",
+        "user-agent": "teumi-bridge",
       },
       body: JSON.stringify({ run_id: runId }),
       redirect: "manual",

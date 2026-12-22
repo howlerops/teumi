@@ -76,7 +76,7 @@ export async function githubGet(
       headers: {
         authorization: "Bearer " + token,
         accept: "application/vnd.github+json",
-        "user-agent": "modron-bridge",
+        "user-agent": "teumi-bridge",
       },
       redirect: "manual",
       signal: AbortSignal.timeout(TIMEOUT_MS),

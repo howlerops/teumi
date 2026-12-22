@@ -5,7 +5,7 @@
 //   POST /status with the same bearer and body { "run_id": "<id>" }, which
 //               answers { "running": boolean } (PLAN 10.10 "sleeping": the
 //               platform stopped the container after its idle timeout).
-// One ModronAgent Durable Object (and so one Container) per run id. Wake
+// One TeumiAgent Durable Object (and so one Container) per run id. Wake
 // starts the container with the run's environment, or wakes it; it sleeps
 // after SLEEP_AFTER_MS without requests. Stop destroys the container.
 //
@@ -21,7 +21,7 @@
 import { DurableObject } from "cloudflare:workers";
 
 export interface Env {
-  MODRON_AGENT: DurableObjectNamespace;
+  TEUMI_AGENT: DurableObjectNamespace;
   // Wrangler secret (`wrangler secret put WAKE_TOKEN`). Unset: wake and stop
   // answer 503. Must equal the bridge's WAKE_TOKEN secret.
   WAKE_TOKEN?: string;
@@ -135,7 +135,7 @@ async function readBody(request: Request): Promise<Checked<unknown>> {
   }
 }
 
-export class ModronAgent extends DurableObject<Env> {
+export class TeumiAgent extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (request.method === "POST" && url.pathname === "/wake") {
@@ -203,7 +203,7 @@ export default {
       if (typeof id !== "string" || !RUN_ID.test(id)) return json({ error: "run_id must match [a-z0-9-]{1,64}" }, 400);
       runId = id;
     }
-    const stub = env.MODRON_AGENT.get(env.MODRON_AGENT.idFromName(runId));
+    const stub = env.TEUMI_AGENT.get(env.TEUMI_AGENT.idFromName(runId));
     return stub.fetch(new Request("https://agent.internal" + url.pathname, {
       method: "POST",
       headers: { "content-type": "application/json" },

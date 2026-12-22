@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       environment:
-        description: "Deployment name. Deploys the Worker modron-container-<name> (a-z, 0-9, dashes; max 32)."
+        description: "Deployment name. Deploys the Worker teumi-container-<name> (a-z, 0-9, dashes; max 32)."
         required: true
         default: preview
         type: string
@@ -61,7 +61,7 @@ jobs:
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      WORKER_NAME: modron-container-${{ inputs.environment }}
+      WORKER_NAME: teumi-container-${{ inputs.environment }}
       # The one runtime secret, read by the step below. An unset repository
       # secret is skipped with a notice (wake then answers 503).
       SECRET_WAKE_TOKEN: ${{ secrets.WAKE_TOKEN }}
