@@ -1506,11 +1506,11 @@ fn picker_row(
     i: usize,
     actions: UnboundedSender<UiAction>,
 ) -> impl IntoElement {
-    let selected = move || nav.with(|n| n.selected == i);
+    let selected = move || nav.with(|n| n.selected == n.picker_start + i);
     let line = move || {
         nav.with(|n| {
             let row: Option<&PickerRow> = n.picker.get(i);
-            let marker = if n.selected == i { "> " } else { "  " };
+            let marker = if n.selected == n.picker_start + i { "> " } else { "  " };
             let current = if row.is_some_and(|r| r.current) { PICKER_CURRENT } else { "" };
             format!("{marker}{current}{}", row.map(|r| r.label.as_str()).unwrap_or_default())
         })
@@ -1525,7 +1525,8 @@ fn picker_row(
     }));
     if WEB_CONTROLS {
         row.role(AccessibilityRole::Button).on_press(move || {
-            let _ = actions.send(UiAction::Nav(NavStep::PickRow(i)));
+            let row = nav.with_untracked(|n| n.picker_start) + i;
+            let _ = actions.send(UiAction::Nav(NavStep::PickRow(row)));
         })
     } else {
         row

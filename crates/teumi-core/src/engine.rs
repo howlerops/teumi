@@ -1051,9 +1051,9 @@ impl Engine {
             })?;
             return self.run_team_in(None, &goal, opts).await;
         }
-        // A `/<name>` task naming `.claude/commands/<name>.md` is expanded
-        // here, so every client that submits the line gets the template (V1).
-        let expanded = context::expand_project_command(&self.config.working_dir, task);
+        // A `/<name>` task naming a project command or a skill is expanded
+        // here, so every client that submits the line gets it (V1).
+        let expanded = self.expand_command(task);
         let task = expanded.as_deref().unwrap_or(task);
         let meta = self.store.create_session(&session_title(task)).await?;
         self.store
@@ -1109,7 +1109,7 @@ impl Engine {
             })?;
             return self.run_team_in(Some(session_id), &goal, opts).await;
         }
-        let expanded = context::expand_project_command(&self.config.working_dir, task);
+        let expanded = self.expand_command(task);
         let task = expanded.as_deref().unwrap_or(task);
         let events = self.store.load(session_id).await?;
         if events.is_empty() {
@@ -1672,6 +1672,7 @@ impl Engine {
             return Ok(());
         };
         for text in inbox.drain() {
+            let text = self.expand_command(&text).unwrap_or(text);
             self.store
                 .append(session_id, &SessionEvent::Task { text: text.clone() })
                 .await?;
@@ -2543,6 +2544,15 @@ impl Engine {
         lookup(model).map_or(0.0, |price| crate::usage_cost_usd(price, usage))
     }
 
+    /// The task behind a typed `/<name>`: a project command
+    /// (`.claude/commands/<name>.md`) first, then a skill. `None` for any
+    /// other task.
+    fn expand_command(&self, task: &str) -> Option<String> {
+        let dir = &self.config.working_dir;
+        context::expand_project_command(dir, task)
+            .or_else(|| self.config.skills.expand_command(dir, task))
+    }
+
     /// System prompt for the whole run: `config.system` if the caller set one,
     /// otherwise the budgeted default from [`context::build_system_prompt`].
     /// AGENTS.md/CLAUDE.md memory from the working directory is appended in
@@ -2562,6 +2572,10 @@ impl Engine {
             "" => base,
             role => format!("{base}\n\n## Your role\n{role}"),
         };
+        let base = match &self.config.style {
+            None => base,
+            Some(style) => format!("{base}\n\n{}", style.section()),
+        };
         let memory_block = context::memory_section(&memory);
         let system = if memory_block.is_empty() {
             base
@@ -2576,7 +2590,7 @@ impl Engine {
         );
         // Skills index (Phase 4): names + descriptions only; the model loads
         // a body via the `skill` tool when it wants the workflow.
-        let system = match context::load_skills_index(&self.config.working_dir) {
+        let system = match self.config.skills.index(&self.config.working_dir) {
             index if index.is_empty() => system,
             index => format!(
                 "{system}\n\n## Skills\n{index}\nCall the `skill` tool to load full instructions before following one."
@@ -4632,7 +4646,7 @@ impl Engine {
         next_model: &str,
     ) -> Result<Option<CompactionOutcome>> {
         let events = self.rewound_events(session_id).await?;
-        self.compact_events(session_id, task, &events, next_model)
+        self.compact_events(session_id, task, &events, next_model, None)
             .await
     }
 
@@ -4660,6 +4674,7 @@ impl Engine {
         task: &str,
         events: &[SessionEvent],
         next_model: &str,
+        focus: Option<&str>,
     ) -> Result<Option<CompactionOutcome>> {
         let (older, tail) = compact::split_older_tail(events, self.config.compaction.tail_messages);
         let summarized_count = older
@@ -4688,7 +4703,7 @@ impl Engine {
 
         let request = std::sync::Arc::new(TurnRequest {
             model: model.clone(),
-            system: compact::summarizer_prompt().to_string(),
+            system: compact::summarizer_prompt_for(focus),
             messages: vec![Message::user(older_text.as_str())],
             tools: Vec::new(),
             max_tokens: COMPACTION_MAX_OUTPUT_TOKENS,
@@ -4779,7 +4794,13 @@ impl Engine {
     ///
     /// The caller must ensure no run is active on the session; this method
     /// does not take a run lock.
-    pub async fn compact_session(&self, session_id: SessionId) -> Result<CompactOutcome> {
+    ///
+    /// `focus` is what the user wants kept in detail (`/compact <focus>`).
+    pub async fn compact_session(
+        &self,
+        session_id: SessionId,
+        focus: Option<&str>,
+    ) -> Result<CompactOutcome> {
         if let Ok(stored) = self.store.load(session_id).await {
             if let Some(refusal) = crate::handoff::run_refusal(session_id, &stored) {
                 return Err(Error::Session(refusal));
@@ -4797,7 +4818,7 @@ impl Engine {
         // is the session's model when no run has selected another.
         let next_model = self.config.default_model.clone();
         match self
-            .compact_events(session_id, "", &events, &next_model)
+            .compact_events(session_id, "", &events, &next_model, focus)
             .await?
         {
             None => Ok(CompactOutcome {
@@ -8016,6 +8037,28 @@ mod claim_pass_tests {
         assert!(tools_at < role_at);
     }
 
+    /// The picked output style and the user's skill settings reach the
+    /// prompt; a skill hidden during a session leaves the next one.
+    #[test]
+    fn the_style_and_only_the_shown_skills_reach_the_prompt() {
+        let home = tempfile::tempdir().unwrap();
+        let skill = home.path().join(".claude/skills/mine");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\ndescription: M.\n---\nx").unwrap();
+        let config = EngineConfig {
+            style: crate::output_styles::builtin_styles().into_iter().next(),
+            skills: crate::skills::SkillSettings::new(Some(home.path()), []),
+            ..EngineConfig::default()
+        };
+        let skills = config.skills.clone();
+        let h = build(vec![], config, vec![]);
+        let system = h.engine.assemble_system(&[]);
+        assert!(system.contains("## Output style: concise\n"), "{system}");
+        assert!(system.contains("- mine: M."), "{system}");
+        skills.set_hidden("mine", true);
+        assert!(!h.engine.assemble_system(&[]).contains("- mine"));
+    }
+
     /// Named agents reach the system prompt only when `delegate` is there to
     /// start them.
     #[test]
@@ -9978,7 +10021,7 @@ OPEN ITEMS: write the fix.";
         let summary = engine.run_task(TASK).await.unwrap();
         let id = summary.session_id;
 
-        let outcome = engine.compact_session(id).await.unwrap();
+        let outcome = engine.compact_session(id, None).await.unwrap();
         assert!(outcome.compacted, "long history compacts: {outcome:?}");
         assert!(
             outcome.tokens_after < outcome.tokens_before,
@@ -10030,7 +10073,7 @@ OPEN ITEMS: write the fix.";
         let id = summary.session_id;
         let before = store.load(id).await.unwrap().len();
 
-        let outcome = engine.compact_session(id).await.unwrap();
+        let outcome = engine.compact_session(id, None).await.unwrap();
         assert!(!outcome.compacted, "two items fit in the kept tail");
         assert_eq!(outcome.tokens_after, outcome.tokens_before);
         assert!(!outcome.note.is_empty());
@@ -10066,7 +10109,7 @@ OPEN ITEMS: write the fix.";
         );
         assert!(grown.window <= engine.config.max_input_tokens);
 
-        engine.compact_session(id).await.unwrap();
+        engine.compact_session(id, None).await.unwrap();
         let compacted = engine.context_gauge(id).await.unwrap();
         assert!(
             compacted.used < grown.used,
@@ -10501,7 +10544,7 @@ mod model_role_tests {
             },
         );
         let run = engine.run_task("task").await.unwrap();
-        let outcome = engine.compact_session(run.session_id).await.unwrap();
+        let outcome = engine.compact_session(run.session_id, None).await.unwrap();
         assert!(outcome.compacted, "long history compacts: {outcome:?}");
         let requests = mock.requests();
         assert_eq!(requests[0].model, "mock-model", "run turns use the router");

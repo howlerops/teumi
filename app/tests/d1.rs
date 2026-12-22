@@ -297,6 +297,7 @@ fn start_server(session: Uuid, frames: usize) -> (String, mpsc::Receiver<Payload
                         protocol: PROTOCOL_VERSION,
                         commands: Vec::new(),
                         approval_mode: None,
+                        command_rows: Vec::new(),
                     },
                 ),
             )

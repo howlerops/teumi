@@ -1,174 +1,54 @@
 //! The `skill` tool (Phase 4): loads the full body of a SKILL.md skill on
-//! demand (the open standard — `.claude/skills/*/SKILL.md` and
-//! `.teumi/skills/*/SKILL.md` both work). The system prompt carries only
-//! the index (name + description); bodies enter context only when called.
+//! demand. The system prompt carries only the index (name + description);
+//! bodies enter context only when called. Lookup, personal folders and
+//! hidden skills live in `teumi_core::skills`.
 
-use crate::common::{open_regular_file, tool_err};
+use crate::common::tool_err;
 use crate::reduce::reduce_output;
 use crate::validate::validate_args;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use teumi_core::skills::{Skill, SkillSettings, SKILL_TRUNCATED_MARKER};
 use teumi_core::{Tool, ToolCtx, ToolOutcome, ToolSpec};
 
 const NAME: &str = "skill";
 const MAX_BYTES: usize = 8 * 1024;
-/// Hard cap on one SKILL.md read (index and body alike).
-const MAX_SKILL_BYTES: usize = 256 * 1024;
-/// Appended to a body cut at `MAX_SKILL_BYTES`.
-const SKILL_TRUNCATED_MARKER: &str = "\n[skill truncated]";
-
-/// Reads one SKILL.md through the bounded regular-file gate: symlinks are
-/// followed, but devices, FIFOs and directories are refused before opening,
-/// and at most `MAX_SKILL_BYTES` are read. A cut body is cut on a UTF-8 char
-/// boundary and carries `SKILL_TRUNCATED_MARKER`.
-fn read_skill_text(path: &Path) -> Option<String> {
-    let file = open_regular_file(path).ok()?;
-    let mut buf = Vec::new();
-    file.take(MAX_SKILL_BYTES as u64 + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    let truncated = buf.len() > MAX_SKILL_BYTES;
-    if truncated {
-        buf.truncate(MAX_SKILL_BYTES);
-    }
-    let mut text = match String::from_utf8(buf) {
-        Ok(text) => text,
-        // A cut can split a multi-byte character: keep the valid prefix.
-        Err(e) if truncated && e.utf8_error().error_len().is_none() => {
-            let valid = e.utf8_error().valid_up_to();
-            let mut bytes = e.into_bytes();
-            bytes.truncate(valid);
-            String::from_utf8(bytes).ok()?
-        }
-        Err(_) => return None,
-    };
-    if truncated {
-        text.push_str(SKILL_TRUNCATED_MARKER);
-    }
-    Some(text)
-}
 
 pub struct SkillTool {
-    /// Roots to scan: `<working_dir>/.teumi/skills`, the pre-rename
-    /// `<working_dir>/.teumi/skills` and `<working_dir>/.claude/skills`
-    /// are appended at registration (first match wins).
-    roots: Vec<PathBuf>,
+    /// The launch dir: its skills load when the session's own dir has none
+    /// of that name.
+    launch_dir: PathBuf,
+    settings: SkillSettings,
 }
 
 impl SkillTool {
+    /// The skills of a directory and the built-ins, with no personal ones.
     pub fn for_working_dir(working_dir: &std::path::Path) -> Self {
+        Self::new(working_dir, SkillSettings::default())
+    }
+
+    /// The same settings the engine's index uses (`EngineConfig::skills`).
+    pub fn new(working_dir: &std::path::Path, settings: SkillSettings) -> Self {
         Self {
-            roots: vec![
-                working_dir.join(".teumi").join("skills"),
-                working_dir.join(".modron").join("skills"),
-                working_dir.join(".claude").join("skills"),
-            ],
+            launch_dir: working_dir.to_path_buf(),
+            settings,
         }
     }
 
-    /// The skill index: `- name: description` per skill, byte-capped.
-    /// Repo skills first; built-in methodology skills follow unless a
-    /// repo skill already owns the name.
+    /// The skill index of the launch dir: `- name: description` per skill.
     pub fn index(&self) -> String {
-        let mut entries: Vec<(String, String)> = Vec::new();
-        for root in &self.roots {
-            let Ok(read_dir) = std::fs::read_dir(root) else {
-                continue;
-            };
-            for entry in read_dir.flatten() {
-                let skill_md = entry.path().join("SKILL.md");
-                let Some(text) = read_skill_text(&skill_md) else {
-                    continue;
-                };
-                let (name, description) = parse_frontmatter(&text);
-                let name = name.unwrap_or_else(|| entry.file_name().to_string_lossy().to_string());
-                // The first root that defines a name wins.
-                if entries.iter().any(|(n, _)| *n == name) {
-                    continue;
-                }
-                entries.push((
-                    name,
-                    description.unwrap_or_else(|| "(no description)".to_string()),
-                ));
-            }
-        }
-        for (name, description, _) in teumi_core::builtin_skills::BUILTIN_SKILLS {
-            if !entries.iter().any(|(n, _)| n == name) {
-                entries.push((name.to_string(), description.to_string()));
-            }
-        }
-        let mut out = entries
-            .iter()
-            .map(|(name, description)| format!("- {name}: {description}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if out.len() > 3072 {
-            let cut: String = out.chars().take(3072).collect();
-            out = format!("{cut}…");
-        }
-        out
+        self.settings.index(&self.launch_dir)
     }
 
-    fn load_body(&self, name: &str) -> Option<String> {
-        for root in &self.roots {
-            // Fast path: the name IS the directory name.
-            let path = root.join(name).join("SKILL.md");
-            if let Some(text) = read_skill_text(&path) {
-                let (_, body) = split_frontmatter(&text);
-                return Some(body);
-            }
-            // The index advertises FRONTMATTER names — a repo skill whose
-            // frontmatter name differs from its folder must still load by
-            // that name (and keep overriding a same-named builtin).
-            let Ok(read_dir) = std::fs::read_dir(root) else {
-                continue;
-            };
-            for entry in read_dir.flatten() {
-                let skill_md = entry.path().join("SKILL.md");
-                let Some(text) = read_skill_text(&skill_md) else {
-                    continue;
-                };
-                if parse_frontmatter(&text).0.as_deref() == Some(name) {
-                    let (_, body) = split_frontmatter(&text);
-                    return Some(body);
-                }
-            }
+    fn find(&self, ctx: &ToolCtx, name: &str) -> Option<Skill> {
+        // The session's dir first: the engine's system prompt lists skills
+        // from there (per-session ACP cwd), which can differ from the
+        // launch dir this tool was registered with.
+        let session = self.settings.find(&ctx.working_dir, name);
+        if session.as_ref().is_some_and(|s| s.dir.is_some()) {
+            return session;
         }
-        // Built-in skills ship with the binary.
-        teumi_core::builtin_skills::builtin_skill_body(name).map(|text| split_frontmatter(text).1)
+        self.settings.find(&self.launch_dir, name).or(session)
     }
-}
-
-/// Split a SKILL.md into (frontmatter yaml, body). No frontmatter →
-/// (None, whole text).
-fn split_frontmatter(text: &str) -> (Option<String>, String) {
-    let mut lines = text.lines();
-    if lines.next() == Some("---") {
-        let mut fm = Vec::new();
-        for line in lines.by_ref() {
-            if line == "---" {
-                return (Some(fm.join("\n")), lines.collect::<Vec<_>>().join("\n"));
-            }
-            fm.push(line);
-        }
-    }
-    (None, text.to_string())
-}
-
-fn parse_frontmatter(text: &str) -> (Option<String>, Option<String>) {
-    let (Some(fm), _) = split_frontmatter(text) else {
-        return (None, None);
-    };
-    let mut name = None;
-    let mut description = None;
-    for line in fm.lines() {
-        if let Some(v) = line.strip_prefix("name:") {
-            name = Some(v.trim().to_string());
-        } else if let Some(v) = line.strip_prefix("description:") {
-            description = Some(v.trim().to_string());
-        }
-    }
-    (name, description)
 }
 
 #[async_trait::async_trait]
@@ -209,29 +89,28 @@ impl Tool for SkillTool {
         if name.contains('/') || name.contains("..") {
             return Ok(tool_err(NAME, "invalid skill name", MAX_BYTES));
         }
-        // Session-cwd roots first: the engine's system prompt advertises
-        // skills from the SESSION working dir (per-session ACP cwd), which
-        // can differ from the launch dir this tool was registered with.
-        let session_roots = [
-            ctx.working_dir.join(".teumi").join("skills"),
-            ctx.working_dir.join(".modron").join("skills"),
-            ctx.working_dir.join(".claude").join("skills"),
-        ];
-        let body = session_roots
-            .iter()
-            .filter_map(|root| read_skill_body(root, name))
-            .next()
-            .or_else(|| self.load_body(name));
-        match body {
-            Some(body) => Ok(ToolOutcome::ok(finish_body(body))),
-            None => {
-                let available = self.index();
-                Ok(tool_err(
-                    NAME,
-                    format!("no skill named `{name}`\navailable:\n{available}"),
-                    MAX_BYTES,
-                ))
-            }
+        match self.find(ctx, name) {
+            Some(skill) if skill.hidden => Ok(tool_err(
+                NAME,
+                format!(
+                    "the user keeps `{name}` to themselves: only they start it, with /{name}. \
+                     Go on without it."
+                ),
+                MAX_BYTES,
+            )),
+            Some(skill) => Ok(ToolOutcome::ok(format!(
+                "{}{}",
+                skill.base_dir_note(),
+                finish_body(skill.body)
+            ))),
+            None => Ok(tool_err(
+                NAME,
+                format!(
+                    "no skill named `{name}`\navailable:\n{}",
+                    self.settings.index(&ctx.working_dir)
+                ),
+                MAX_BYTES,
+            )),
         }
     }
 }
@@ -247,14 +126,6 @@ fn finish_body(body: String) -> String {
         ),
         None => reduce_output(body, MAX_BYTES),
     }
-}
-
-/// Read one skill body from a single root (frontmatter stripped), if the
-/// directory exists there.
-fn read_skill_body(root: &Path, name: &str) -> Option<String> {
-    let text = read_skill_text(&root.join(name).join("SKILL.md"))?;
-    let (_, body) = split_frontmatter(&text);
-    Some(body)
 }
 
 #[cfg(test)]
@@ -330,11 +201,32 @@ mod tests {
         let dir = skill_dir();
         let tool = SkillTool::for_working_dir(dir.path());
         let outcome = tool
-            .execute(serde_json::json!({"name": "nope"}), &ToolCtx::new("."))
+            .execute(
+                serde_json::json!({"name": "nope"}),
+                &ToolCtx::new(dir.path()),
+            )
             .await
             .unwrap();
         assert!(outcome.is_error);
         assert!(outcome.content.contains("- release:"));
+    }
+
+    #[tokio::test]
+    async fn a_hidden_skill_does_not_load_for_the_model() {
+        let dir = skill_dir();
+        let settings = SkillSettings::default();
+        let tool = SkillTool::new(dir.path(), settings.clone());
+        settings.set_hidden("release", true);
+        let outcome = tool
+            .execute(
+                serde_json::json!({"name": "release"}),
+                &ToolCtx::new(dir.path()),
+            )
+            .await
+            .unwrap();
+        assert!(outcome.is_error);
+        assert!(outcome.content.contains("/release"), "{outcome:?}");
+        assert!(!outcome.content.contains("git tag"), "{outcome:?}");
     }
 
     #[tokio::test]
@@ -391,7 +283,7 @@ mod gallery_compat_tests {
         assert!(index.contains("- pdf: Process PDFs"), "{index}");
         assert!(index.contains("- deploy: Ship safely."), "{index}");
         assert!(
-            index.contains("- scratch:"),
+            index.contains("- scratch\n"),
             "no-frontmatter skill falls back to its folder name: {index}"
         );
         assert!(

@@ -52,6 +52,7 @@ Sources of truth in the code:
 | `max_total_tokens` | integer | `2000000` | Cumulative token cap for one run, from provider-reported usage. It counts the lead's own turns (every token, cached included). Usage a partner or sub-agent spends is not counted here: each child is bounded by its own budget and turn cap (see `[pair]` and agent `budget_tokens`). Child usage still shows in the run's totals and in its USD spend, which the `--max-cost` flag caps when you set it (unset by default: no spend cap). Env: `TEUMI_MAX_TOTAL_TOKENS`. `--max-total-tokens` overrides both. |
 | `effort` | string | unset (provider default) | Reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. Sent on main-loop and escalation requests and inherited by sub-agents. Not sent on compaction, reviewer or router calls. `--effort` overrides it. |
 | `reasoning_summary` | boolean | `false` | Ask the provider for a readable summary of the model's reasoning on main-loop, self-check and escalation requests, and have sub-agents inherit it. Anthropic only, and only for models that accept adaptive thinking with `display: "summarized"`: `claude-fable-5*`, `claude-mythos-5*`, `claude-opus-5*`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-sonnet-5*`, `claude-sonnet-4-6` and `claude-haiku-5*` (an `anthropic.` or `anthropic/` namespace prefix is accepted). Other models, including Haiku 4.5, Sonnet 4.5 and Opus 4.5 and earlier, get no `thinking` field, as before. Other providers ignore it. This changes only whether the reasoning text is returned for display. It does not change billing, because the model thinks the same way either way. A session can switch it with a `ConfigPatch`; a client's reasoning display still needs its own opt-in. This has not been exercised against the live Anthropic API in this repository, so the exact response shape is unverified here. |
+| `output_style` | string | unset (none) | The output style every session starts with; `/style` changes one session's. See "Skills and output styles". |
 | `escalate_on_check_failure` | string (model id) | unset (off) | When the finish gate runs out of rounds with verification still failing, one extra turn runs on this model. Its answer replaces the run answer if that turn succeeds. |
 | `review_model` | string (model id) | unset (no review) | When a run finishes with a diff, one tool-less review of that diff runs on this model. NeedsFix findings are fed back to the main model. Takes precedence over `[roles] critic`. |
 | `review_max_rounds` | integer | `1` | How many NeedsFix rounds the reviewer may request per run. Used only with `review_model`. |
@@ -449,6 +450,45 @@ defined in a file or the config, where it came from. On the agent screen
 (Ctrl+A), `o` opens a finished subagent's own session to read its whole
 transcript.
 
+## Skills and output styles
+
+**Skills** are `SKILL.md` folders (the open standard). Lookup, first match
+wins: the project's `.teumi/skills` and `.claude/skills`, your own
+`~/.teumi/skills` and `~/.claude/skills`, then the ones that ship with Teumi.
+Your own work in every repository. A project's skill may only link to files
+inside the project; your own may link anywhere.
+
+Typing `/<skill-name> <args>` runs a skill: its instructions follow the line
+you typed, with every `$ARGUMENTS` replaced, and the chat shows only your
+line. The model sees names and descriptions in every request (3 KB at most:
+long descriptions shorten together) and loads the instructions when it needs
+them. `/skills` shows both costs per skill, and Enter keeps one from the
+model:
+
+```toml
+[skills]
+hidden = ["writing-plans"]   # written by /skills; /writing-plans still runs it
+```
+
+A file can say so itself with `disable-model-invocation: true`, and
+`user-invocable: false` leaves it out of the slash commands (both as in Claude
+Code).
+
+**Output styles** change how answers are written, not what the agent may do.
+Built in: `concise`, `explanatory`, `learning`. Your own are markdown files
+with a `name` and a `description` whose body joins the system prompt:
+`~/.claude/output-styles`, `~/.teumi/output-styles`, then the project's
+`.claude/output-styles` and `.teumi/output-styles` (later wins). `/style`
+picks one for the session, `output_style` for all of them. Sub-agents do not
+take it.
+
+**`/reload`** reads config.toml (agents, permissions, hooks, skills) and the
+agent files again and starts every MCP server afresh. A session keeps its
+model, mode and any rules it was given; a run in progress ends with what it
+started with. If the config does not parse or a server does not start, nothing
+changes. Rules files, `AGENTS.md`, skills and project commands need no reload:
+they are read at every task.
+
 ## `[mcp.servers.<name>]`
 
 Each server is either a stdio child or a Streamable HTTP endpoint. Set exactly
@@ -517,13 +557,14 @@ at 48 KB; a cut is marked `[truncated: ...]` in the prompt.
 
 **Commands.** Each `.claude/commands/<name>.md` is a prompt template. A task
 that starts with `/<name>` is replaced by the file body, with every
-`$ARGUMENTS` replaced by the text after the command word. The expansion runs
+`$ARGUMENTS` replaced by the text after the command word. Frontmatter is
+left out; its `description` shows in the slash popup. The expansion runs
 in the engine when a task is submitted, so `teumi "/triage 42"` and any client
 that sends the line works. The template is capped at 16 KB. A name that is not
 a file stays a plain task. Built-in commands (`/model`, `/review`, ...) are
 handled by the client before a task is sent, so a project file cannot replace
-them from the app. The app's composer does not list project commands yet and
-rejects an unknown `/word` before sending it.
+them from the app. The app lists project commands and skills after the
+built-in ones and rejects an unknown `/word` before sending it.
 
 **MCP servers.** `.mcp.json` and `.cursor/mcp.json` in the workspace declare
 servers in the common shape:

@@ -285,7 +285,7 @@ fn slash_compact_sends_compact_instead_of_text() {
     // a prefix, so wait until the engine has applied the whole word.
     h.wait_draft("/compact");
     h.send(key("Enter"));
-    assert_eq!(h.action(), Some(UiAction::Compact));
+    assert_eq!(h.action(), Some(UiAction::Compact(String::new())));
 }
 
 #[test]
@@ -439,6 +439,7 @@ fn start_server(session: Uuid, script: Script) -> (String, mpsc::Receiver<Payloa
                         protocol: PROTOCOL_VERSION + u32::from(script.protocol_skew),
                         commands: Vec::new(),
                         approval_mode: None,
+                        command_rows: Vec::new(),
                     },
                 ),
             )
@@ -508,7 +509,7 @@ fn start_server(session: Uuid, script: Script) -> (String, mpsc::Receiver<Payloa
                         let personas = script.personas.clone().unwrap_or_default();
                         send_frame(
                             &mut ws,
-                            &Frame::event(Some(session), 4, Payload::Personas { personas }),
+                            &Frame::event(Some(session), 4, Payload::Personas { personas, styles: Vec::new() }),
                         )
                         .await;
                         report_tx.send(Payload::PersonasReq {}).expect("report request");
@@ -1005,6 +1006,7 @@ fn the_tasks_screen_renders_the_core_summary_under_the_row() {
         working_dir: None,
         task_branch: Some("task/fix".into()),
         task_state: Some("idle".into()),
+        pinned: false,
     }];
     snapshot.task_rows = vec![teumi_mobile_core::view::TaskRowView {
         session_id: Uuid::from_u128(1),

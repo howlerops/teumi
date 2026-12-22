@@ -90,10 +90,12 @@ and its provider as the server's default for future sessions
 (`persist_default_model`). A refusal (for example over a portal tunnel) shows
 through the status line's error.
 
-Pickers: `/mode`, `/sandbox`, `/effort`, `/agent` and `/theme` with no argument
+Pickers: `/mode`, `/sandbox`, `/effort`, `/agent`, `/style` and `/theme` with no argument
 open one list screen (`nav.rs` `Screen::Picker`, `picker_rows`). The current
 value carries a dot. Type to filter, Up/Down move, Enter applies and closes,
-Esc clears the filter, then closes. The Settings rows for approval mode,
+Esc clears the filter, then closes. `/skills` is the same list with a dot on
+each skill the model sees; Enter turns one over and the list stays open. A list
+longer than the screen scrolls with the selection. The Settings rows for approval mode,
 effort, sandbox, theme and agent open the same pickers on Enter (the old
 terminal's bare commands opened the same menus). `/mode yolo` and the other
 arguments still apply directly. Shift+Tab steps the approval mode: yolo

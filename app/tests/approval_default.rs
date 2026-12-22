@@ -47,6 +47,7 @@ fn start_server() -> (String, mpsc::Receiver<Payload>) {
                             protocol: PROTOCOL_VERSION,
                             commands: Vec::new(),
                             approval_mode: Some(ApprovalModeWire::ApproveAll),
+                            command_rows: Vec::new(),
                         },
                     )),
                     Payload::NewSession { .. } => Some(Frame::event(

@@ -255,6 +255,7 @@ fn start_flaky_server(session: Uuid) -> (String, mpsc::Receiver<Payload>) {
                             protocol: PROTOCOL_VERSION,
                             commands: Vec::new(),
                             approval_mode: None,
+                            command_rows: Vec::new(),
                         },
                     ),
                 )
