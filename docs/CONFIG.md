@@ -302,8 +302,9 @@ budget with work left**, it does not just stop: it makes one more turn asking
 it what it finished and what is left (its tools are offered so the request
 matches its earlier turns, but any tool call in that reply is not run), and the
 `delegate` result is a check-in marked `PAUSED at its turn limit` (or `token
-budget`) with that status and an id. If that status turn fails, or pushes the
-run past `--max-cost`, the child reports as stopped, not paused. A new hand-off
+budget`) with that status and an id. If that status turn fails, the check-in still
+comes back (with the child's last answer as its status), so unfinished work is never reported as done. If
+the status turn pushes the run past `--max-cost`, the child reports as stopped at the cap, not paused. A new hand-off
 to a persistent partner that had paused replaces its check-in. In a `tasks` batch the item shows as `paused at limit`, apart from
 items that failed. The lead decides:
 

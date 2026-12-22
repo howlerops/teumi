@@ -86,11 +86,13 @@ impl ChildMeter {
             .unwrap_or_default()
     }
 
-    /// The limit the child's run stopped at, if it stopped at one AND checked
-    /// in with a status turn (a status turn that failed reports no limit).
+    /// The limit the child's run stopped at, if it stopped at one after the
+    /// check-in was asked (only `limit_check_in` children ask). A status turn
+    /// that failed still reports the limit, so unfinished work is never
+    /// reported as done; the brief then falls back to the last answer.
     fn limit(&self) -> Option<ChildLimit> {
         let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if !s.checked_in {
+        if !s.check_in_asked && !s.checked_in {
             return None;
         }
         match s.stop_label.as_deref() {
@@ -1767,16 +1769,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_status_turn_reports_no_limit() {
-        // The script runs dry at the status turn: the provider errors, the
-        // last answer stays, and the child is not reported as paused.
+    async fn a_failed_status_turn_still_reports_the_limit() {
+        // The script runs dry at the status turn: the provider errors and the
+        // last answer stays, but the child is still reported as paused at its
+        // limit, never as finished (a branches item must not merge).
         let mock = Arc::new(MockProvider::new().then_response(crate::TurnResponse {
             text: "working on it".into(),
             ..cached_tool_turn()
         }));
         let report = run_partner(&engine_on(&mock)).await;
         assert_eq!(mock.requests().len(), 2, "the status turn was tried");
-        assert_eq!(report.limit, None);
+        assert_eq!(report.limit, Some(ChildLimit::Turns));
         assert_eq!(report.brief, "working on it");
     }
 
