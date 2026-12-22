@@ -521,3 +521,35 @@ Release assets: `teumi-<target>.tar.gz` (`teumi`, `teumi-app-tui`) and, for the
 transition, `modron-<target>.tar.gz` (`modron`, `modron-app-tui`, copies of the
 new binaries) so that an installed `modron upgrade` keeps working;
 `SHA256SUMS` covers both.
+
+## 13. Background shell commands (additive)
+
+A `bash` call with `background: true`, or one that outlives its `timeout_ms`,
+runs on beside the agent. The session's list is one value, always sent whole:
+
+```
+{"type":"jobs_changed","jobs":[{"id":"bg1","command":"cargo test",
+ "started_unix":1797980000,"log":"/run/user/1000/teumi-relay/x.log",
+ "state":{"kind":"running"}}]}
+```
+
+- `state` is `{"kind":"running"}`, `{"kind":"exited","code":0}` (`code` null
+  when a signal ended it) or `{"kind":"stopped"}` (a client stopped it).
+  `ended_unix` is set once it is not running.
+- Server frame `JobsChanged { jobs }` on every start and end;
+  `LiveState.jobs` on attach (omitted when empty). Effect: SET the command
+  rows of the tasks screen and the status line's `N in background`.
+- `GetJobOutput { session_id, job }` is answered to the requester by
+  `JobOutput { job, text, cut }`: the last 16 KB of the log without terminal
+  escapes. Effect: the output under the selected row.
+- `StopJob { session_id, job }` ends its process group; `JobsChanged`
+  follows. An unknown or ended command is an `Error` to the requester.
+- Both requests are session-scoped and Owner-only over a relayed tunnel.
+
+A command that ends sends `Notify` (`done` for exit 0, else `failed`, text
+`background command bg1 finished` or `... failed`; never the command line,
+because the text becomes a phone push). If no run is live the server starts
+one for it: its `Task` event begins with `[background command` and shows as a
+harness note. It does not start one after an interrupt, while a plan waits for
+its decision, or for a command a client stopped; the agent then hears of it
+with the next message.

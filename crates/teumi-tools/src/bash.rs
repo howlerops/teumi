@@ -19,9 +19,9 @@ use tokio::process::Command;
 use tokio::task::JoinHandle;
 
 /// Default command timeout.
-pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// Hard ceiling for `timeout_ms`.
-pub const MAX_TIMEOUT_MS: u64 = 120_000;
+pub const MAX_TIMEOUT_MS: u64 = 600_000;
 /// Byte cap applied to command output before the exit-code line.
 pub const MAX_BYTES: usize = 10 * 1024;
 
@@ -29,8 +29,13 @@ pub const MAX_BYTES: usize = 10 * 1024;
 /// `cwd = ctx.working_dir`. Captures stdout followed by stderr (blocking
 /// readers on the tokio runtime), caps output at 10KB, and always appends an
 /// `exit code: N` line. Non-zero exit codes and signal terminations are error
-/// outcomes; timeouts kill the child and return an error outcome with the
-/// partial output.
+/// outcomes.
+///
+/// `background: true` starts the command beside the agent (see
+/// [`teumi_core::jobs`]) and returns at once. A foreground command that
+/// outlives its timeout moves there instead of dying, with the output so far
+/// in the result. Only without a session (or with the session's background
+/// slots full) does a timeout kill the command.
 pub struct BashTool;
 
 #[async_trait]
@@ -39,25 +44,27 @@ impl Tool for BashTool {
         ToolSpec {
             name: "bash".into(),
             description:
-                "Run a shell command (`sh -c`) in the working dir. Captures stdout+stderr \
-                          and the exit code; output capped at 10KB (48KB and never trimmed when the command only \
-                          prints files: cat/head/tail/sed -n). Output of common commands \
-                          (git, cargo, test runners, installers, docker, make) is trimmed to what matters, with \
-                          a pointer to the full text; raw: true skips the trimming. Optional \
-                          timeout_ms (default 30000, max 120000); timeouts kill the process. \
-                          Not for file IO: read/edit/write/replace \
-                          do that with diffs (cat, sed -i and heredocs are redirected). After a failing \
-                          test list, read every implicated file in one turn and fix them all before \
-                          re-running the tests. Long-running services \
-                          (servers, daemons) MUST be started fully detached so they survive the \
-                          call: `setsid nohup CMD >log 2>&1 </dev/null &` — attached children are \
-                          killed with the process group when the call times out."
+                "Run a shell command (`sh -c`) in the working dir. Returns stdout+stderr and the \
+                 exit code, capped at 10KB (48KB and never trimmed when the command only prints \
+                 files: cat/head/tail/sed -n). Output of common commands (git, cargo, test \
+                 runners, installers, docker, make) is trimmed to what matters, with a pointer to \
+                 the full text; raw: true skips the trimming. A command still running after \
+                 timeout_ms (default 120000, max 600000) moves to the background. background: \
+                 true starts it there at once (servers, watchers, long builds): you get its log \
+                 file to read any time and a message when it ends, so go on with other work and \
+                 never poll or sleep for it. Background commands stop when the session ends; a \
+                 service that MUST outlive it: `setsid nohup CMD >log 2>&1 </dev/null &`. \
+                 Not for file IO: read/edit/write/replace \
+                 do that with diffs (cat, sed -i and heredocs are redirected). After a failing \
+                 test list, read every implicated file in one turn and fix them all before \
+                 re-running the tests."
                     .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Shell command to run."},
-                    "timeout_ms": {"type": "integer", "description": "Timeout in ms (default 30000, max 120000)."},
+                    "timeout_ms": {"type": "integer", "description": "Foreground time in ms (default 120000, max 600000)."},
+                    "background": {"type": "boolean", "description": "Start it in the background and return at once."},
                     "raw": {"type": "boolean", "description": "Return the full output, without command-aware trimming."}
                 },
                 "required": ["command"]
@@ -79,6 +86,21 @@ impl Tool for BashTool {
             return Ok(tool_err(NAME, "missing `command`", MAX_BYTES));
         };
         let raw = opt_bool(&args, "raw").unwrap_or(false);
+        let background = opt_bool(&args, "background").unwrap_or(false);
+        // Who a background command belongs to; `None` keeps it foreground.
+        let owner = JobOwner::of(ctx);
+        if background {
+            if owner.is_none() {
+                return Ok(tool_err(
+                    NAME,
+                    "background commands need a session; run it in the foreground",
+                    MAX_BYTES,
+                ));
+            }
+            if !owner.as_ref().is_some_and(JobOwner::has_room) {
+                return Ok(tool_err(NAME, jobs_full(), MAX_BYTES));
+            }
+        }
         let timeout_ms = opt_u64(&args, "timeout_ms")
             .unwrap_or(DEFAULT_TIMEOUT_MS)
             .clamp(1, MAX_TIMEOUT_MS);
@@ -159,6 +181,25 @@ impl Tool for BashTool {
         // Readers run concurrently with `wait` so full pipes never deadlock.
         let out_reader = spawn_capture(stdout);
         let err_reader = spawn_capture(stderr);
+
+        if let Some(owner) = owner.as_ref().filter(|_| background) {
+            let pid = child.id();
+            return Ok(
+                match owner.adopt(command, child, group, (out_reader, err_reader), prepared) {
+                    Ok(job) => job_outcome(
+                        format!(
+                            "started in the background as {}{}. Its output goes to {} (read it \
+                             any time). You get a message when it ends.",
+                            job.id,
+                            pid_note(pid),
+                            job.log.display()
+                        ),
+                        &job.id,
+                    ),
+                    Err(message) => tool_err(NAME, message, MAX_BYTES),
+                },
+            );
+        }
 
         // Bind first: the timeout future borrows `child`; the match must not.
         let waited = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await;
@@ -275,6 +316,37 @@ impl Tool for BashTool {
                 })
             }
             Ok(Err(e)) => Err(internal_tool_error(NAME, format!("wait failed: {e}"))),
+            // Out of foreground time: it goes on in the background, and the
+            // result says what it printed so far.
+            Err(_elapsed) if owner.as_ref().is_some_and(JobOwner::has_room) => {
+                let owner = owner.as_ref().ok_or_else(|| {
+                    internal_tool_error(NAME, "a background command lost its session")
+                })?;
+                let pid = child.id();
+                let (out, err) = (peek_captured(&out_reader.0), peek_captured(&err_reader.0));
+                let truncated = out.truncated || err.truncated;
+                let text = merged_output(&out, &err);
+                let body =
+                    with_truncation_marker(reduce_output(text, body_budget(truncated)), truncated);
+                match owner.adopt(command, child, group, (out_reader, err_reader), prepared) {
+                    Ok(job) => Ok(job_outcome(
+                        format!(
+                            "{body}\nstill running after {timeout_ms} ms; moved to the background \
+                             as {}{}. Output so far is above; all of it goes to {}. You get a \
+                             message when it ends.",
+                            job.id,
+                            pid_note(pid),
+                            job.log.display()
+                        ),
+                        &job.id,
+                    )),
+                    // The log could not be created; the command was stopped.
+                    Err(message) => Ok(ToolOutcome::err(format!(
+                        "{body}\ncommand timed out after {timeout_ms} ms and was killed \
+                         ({message}); partial output above"
+                    ))),
+                }
+            }
             Err(_elapsed) => {
                 kill_child_tree(&mut child).await;
                 group.disarm();
@@ -304,6 +376,113 @@ impl Tool for BashTool {
                 }))
             }
         }
+    }
+}
+
+/// The session (and its client) a background command of this call belongs to.
+struct JobOwner {
+    session: teumi_core::SessionId,
+    /// Only a session whose commands outlive the run reports them to its
+    /// client: a sub-agent's sink is its parent's, which has jobs of its own.
+    sink: Option<Arc<teumi_core::ToolActivitySink>>,
+}
+
+/// A command handed over to the background.
+struct Adopted {
+    id: String,
+    log: PathBuf,
+}
+
+type Reader = (SharedCapture, JoinHandle<()>);
+
+impl JobOwner {
+    fn of(ctx: &ToolCtx) -> Option<Self> {
+        let config = &ctx.engine.as_ref()?.config;
+        Some(Self {
+            session: ctx.session_id?,
+            sink: config
+                .on_tool_event
+                .clone()
+                .filter(|_| config.jobs_outlive_run),
+        })
+    }
+
+    fn has_room(&self) -> bool {
+        teumi_core::jobs::has_room(self.session)
+    }
+
+    /// Take over a running child: its output so far and from now on goes to
+    /// a private log file, and a task waits for its end or for a stop. On an
+    /// error the child is killed (`group` drops here).
+    fn adopt(
+        &self,
+        command: &str,
+        mut child: tokio::process::Child,
+        mut group: GroupGuard,
+        readers: (Reader, Reader),
+        sandbox: Option<teumi_core::sandbox::SandboxedCommand>,
+    ) -> std::result::Result<Adopted, String> {
+        let (out, err) = readers;
+        let log =
+            redirect_to_log(command, &out.0, &err.0).ok_or("its log file could not be created")?;
+        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let session = self.session;
+        let id = teumi_core::jobs::register(
+            session,
+            command,
+            log.clone(),
+            child.id(),
+            stop,
+            self.sink.clone(),
+        );
+        let job = id.clone();
+        tokio::spawn(async move {
+            // Holds the Seatbelt profile file until the child has exited.
+            let _sandbox = sandbox;
+            let ended = tokio::select! {
+                status = child.wait() => Some(status),
+                // A stop, or the session is gone (the sender was dropped).
+                _ = &mut stopped => None,
+            };
+            let state = match ended {
+                Some(status) => teumi_core::JobState::Exited {
+                    code: status.ok().and_then(|s| s.code()),
+                },
+                None => {
+                    kill_child_tree(&mut child).await;
+                    teumi_core::JobState::Stopped
+                }
+            };
+            group.disarm();
+            let _ = settle_readers(out, err).await;
+            teumi_core::jobs::settle(session, &job, state);
+        });
+        Ok(Adopted { id, log })
+    }
+}
+
+fn jobs_full() -> String {
+    format!(
+        "{} background commands already run in this session; wait for one to end or stop one \
+         (`kill -- -PID`)",
+        teumi_core::jobs::MAX_RUNNING
+    )
+}
+
+/// How to stop it: the shell leads its own process group.
+fn pid_note(pid: Option<u32>) -> String {
+    pid.map(|pid| format!(" (stop it with `kill -- -{pid}`)"))
+        .unwrap_or_default()
+}
+
+/// A result that is not a verdict: the command still runs. `meta.job` tells
+/// the engine so, whatever the output so far looks like.
+fn job_outcome(content: String, id: &str) -> ToolOutcome {
+    ToolOutcome {
+        content: content.trim_start().to_string(),
+        is_error: false,
+        usage: None,
+        meta: Some(json!({"job": id})),
     }
 }
 
@@ -470,7 +649,70 @@ fn relay_to_dir(dir: &Path, text: &str) -> Option<PathBuf> {
     prune_old_relays(dir, RELAY_RETENTION);
     let name = format!("{}-{}.txt", chrono_now_compact(), fnv8(text.as_bytes()));
     let path = dir.join(name);
-    write_private_file(&path, text).ok()?;
+    create_private_file(&path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
+        .ok()?;
+    Some(path)
+}
+
+/// Bytes of output a background command's log keeps. A chatty server left
+/// running for days must not fill the disk.
+const MAX_LOG_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Last line of a log that reached [`MAX_LOG_BYTES`].
+const LOG_FULL: &str = "\n[log stopped at 32 MB; the command keeps running]\n";
+
+/// The log file of a background command, shared by its two pipe readers.
+struct JobLog {
+    file: std::fs::File,
+    room: u64,
+}
+
+impl JobLog {
+    fn write(&mut self, bytes: &[u8]) {
+        use std::io::Write as _;
+        if self.room == 0 {
+            return;
+        }
+        let take = bytes
+            .len()
+            .min(usize::try_from(self.room).unwrap_or(usize::MAX));
+        self.room -= take as u64;
+        let _ = self.file.write_all(&bytes[..take]);
+        if self.room == 0 {
+            let _ = self.file.write_all(LOG_FULL.as_bytes());
+        }
+    }
+}
+
+/// Send both streams of a running command to a new private log file: what
+/// they captured so far first, then everything that follows.
+fn redirect_to_log(command: &str, out: &SharedCapture, err: &SharedCapture) -> Option<PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let dir = relay_dir();
+    if !prepare_private_dir(&dir) {
+        return None;
+    }
+    prune_old_relays(&dir, RELAY_RETENTION);
+    let path = dir.join(format!(
+        "{}-{}-{}-{}.log",
+        chrono_now_compact(),
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        fnv8(command.as_bytes())
+    ));
+    let log = Arc::new(Mutex::new(JobLog {
+        file: create_private_file(&path).ok()?,
+        room: MAX_LOG_BYTES,
+    }));
+    for stream in [out, err] {
+        let mut captured = lock(stream);
+        let bytes = std::mem::take(&mut captured.bytes);
+        captured.log = Some(Arc::clone(&log));
+        log.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write(&bytes);
+    }
     Some(path)
 }
 
@@ -515,8 +757,7 @@ fn prepare_private_dir(dir: &Path) -> bool {
 
 /// Creates a new file that is readable and writable by the owner only.
 /// `create_new` never opens or follows an existing path.
-fn write_private_file(path: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -524,7 +765,7 @@ fn write_private_file(path: &Path, text: &str) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    options.open(path)?.write_all(text.as_bytes())
+    options.open(path)
 }
 
 /// Best effort: removes regular files in `dir` last modified more than
@@ -539,7 +780,8 @@ fn prune_old_relays(dir: &Path, max_age: Duration) {
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.is_file() {
+        // A quiet server's log can be older than `max_age` and still in use.
+        if !meta.is_file() || teumi_core::jobs::is_live_log(&path) {
             continue;
         }
         let Ok(modified) = meta.modified() else {
@@ -613,6 +855,9 @@ const READER_GRACE: Duration = Duration::from_secs(2);
 struct Captured {
     bytes: Vec<u8>,
     truncated: bool,
+    /// Set when the command moved to the background: later output goes
+    /// here instead of into `bytes`.
+    log: Option<Arc<Mutex<JobLog>>>,
 }
 
 type SharedCapture = Arc<Mutex<Captured>>;
@@ -642,6 +887,12 @@ async fn drain_capped<R: AsyncRead + Unpin>(mut reader: R, shared: SharedCapture
             Ok(n) => n,
         };
         let mut cap = lock(&shared);
+        if let Some(log) = &cap.log {
+            log.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .write(&chunk[..n]);
+            continue;
+        }
         let room = MAX_CAPTURE_BYTES.saturating_sub(cap.bytes.len());
         if n > room {
             cap.truncated = true;
@@ -666,6 +917,16 @@ async fn settle_readers(
     out_task.abort();
     err_task.abort();
     (take_captured(&out_shared), take_captured(&err_shared))
+}
+
+/// What a stream captured so far, left in place.
+fn peek_captured(shared: &SharedCapture) -> Captured {
+    let captured = lock(shared);
+    Captured {
+        bytes: captured.bytes.clone(),
+        truncated: captured.truncated,
+        log: None,
+    }
 }
 
 fn take_captured(shared: &SharedCapture) -> Captured {
@@ -720,6 +981,10 @@ fn shell() -> &'static str {
 fn shell_args(command: &str) -> Vec<String> {
     vec!["/C".into(), command.into()]
 }
+
+#[cfg(test)]
+#[path = "bash_background_tests.rs"]
+mod background_tests;
 
 #[cfg(test)]
 mod tests {

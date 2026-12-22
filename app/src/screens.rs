@@ -25,9 +25,9 @@ use crate::ui_chat;
 use crate::ui_screens;
 use teumi_mobile_core::view::{
     AUTOMATIONS_EMPTY_LABEL, AUTOMATIONS_NO_MATCH_LABEL, AUTOMATIONS_TITLE_LABEL,
-    AUTOMATION_ADD_LABEL, AUTOMATION_FORM_HINT, SAVE_DEFAULT_HINT, SAVE_DEFAULT_LABEL,
-    SIGN_IN_HINT, TASKS_EMPTY_LABEL, TASKS_NO_MATCH_LABEL, TASKS_TITLE_LABEL, TASK_FORM_HINT,
-    TASK_MERGE_LABEL, TASK_NEW_LABEL,
+    AUTOMATION_ADD_LABEL, AUTOMATION_FORM_HINT, JOB_OUTPUT_LINES, JOB_STOP_LABEL,
+    SAVE_DEFAULT_HINT, SAVE_DEFAULT_LABEL, SIGN_IN_HINT, TASKS_EMPTY_LABEL, TASKS_NO_MATCH_LABEL,
+    TASKS_TITLE_LABEL, TASK_FORM_HINT, TASK_MERGE_LABEL, TASK_NEW_LABEL,
 };
 
 use crate::help::{HELP_TABS, HELP_VISIBLE};
@@ -57,6 +57,8 @@ pub(crate) const PORTAL_SLOTS: usize = 24;
 pub(crate) const INVITE_SLOTS: usize = 8;
 pub(crate) const AUTOMATION_SLOTS: usize = 12;
 pub(crate) const TASK_SLOTS: usize = 12;
+/// The output's lines and the "earlier output" line above them.
+pub(crate) const JOB_OUTPUT_SLOTS: usize = JOB_OUTPUT_LINES + 1;
 pub(crate) const FORM_SLOTS: usize = 3;
 /// Cloud slots: accounts, runs, and one page of repos (the picker's page).
 pub(crate) const CLOUD_ACCOUNT_SLOTS: usize = 8;
@@ -353,6 +355,18 @@ fn tasks_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl 
             move || task_row(nav, i, actions.clone()),
         ));
     }
+    // The end of the selected background command's output.
+    for i in 0..JOB_OUTPUT_SLOTS {
+        column = column.child(when(
+            move || nav.with(|n| n.job_output.len() > i),
+            move || {
+                text(move || {
+                    nav.with(|n| n.job_output.get(i).map(|l| format!("  {l}")).unwrap_or_default())
+                })
+                .text_color(muted())
+            },
+        ));
+    }
     column = column.child(when(
         move || nav.with(|n| n.note.is_some()),
         move || text(move || nav.with(|n| n.note.clone().unwrap_or_default())).text_color(muted()),
@@ -404,6 +418,18 @@ fn automation_row(
     }
 }
 
+/// What a click on a task row's control does, from the row index.
+type TaskControl = fn(usize) -> NavStep;
+
+/// The controls a tasks row can carry, and what each asks.
+pub(crate) const TASK_CONTROLS: [(&str, TaskControl); 2] =
+    [(TASK_MERGE_LABEL, NavStep::AskMerge), (JOB_STOP_LABEL, NavStep::AskStopJob)];
+
+/// Whether row `i` carries the control `label` now.
+pub(crate) fn has_control(nav: &NavView, i: usize, label: &str) -> bool {
+    nav.tasks.get(i).and_then(|row| row.control()).is_some_and(|own| own == label)
+}
+
 /// One task row: the shared text, marked when selected. On the web a tap
 /// attaches the task; its merge control asks first.
 fn task_row(
@@ -442,15 +468,19 @@ fn task_row(
     if WEB_CONTROLS {
         let attach = actions.clone();
         let attach_row = row.role(AccessibilityRole::Button).on_press(move || {
-            if let Some(id) = nav.with(|n| n.tasks.get(i).map(|r| r.id)) {
-                let _ = attach.send(UiAction::Nav(NavStep::Attach(id)));
+            if let Some(step) = nav.with(|n| n.tasks.get(i).map(|r| r.tap_step(i))) {
+                let _ = attach.send(UiAction::Nav(step));
             }
         });
-        view().flex_row().child(attach_row).child(tap(
-            TASK_MERGE_LABEL,
-            actions,
-            UiAction::Nav(NavStep::AskMerge(i)),
-        ))
+        let mut line = view().flex_row().child(attach_row);
+        for (label, step) in TASK_CONTROLS {
+            let actions = actions.clone();
+            line = line.child(when(
+                move || nav.with(|n| has_control(n, i, label)),
+                move || tap(label, actions.clone(), UiAction::Nav(step(i))),
+            ));
+        }
+        line
     } else {
         row
     }

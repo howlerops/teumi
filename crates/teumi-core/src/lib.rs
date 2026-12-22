@@ -28,6 +28,7 @@ pub mod fsguard;
 pub mod goal;
 pub mod handoff;
 pub mod hooks;
+pub mod jobs;
 pub mod judge;
 pub mod memory;
 pub mod parallel;
@@ -74,9 +75,10 @@ pub enum Error {
 
 pub use teumi_types::brand;
 pub use teumi_types::{
-    replayable_blocks, AgentState, Attachment, Effort, ForkOrigin, Message, ModelRoles, PlanItem,
-    ProviderBlock, Role, RunSummary, SandboxPolicy, SessionEvent, SessionId, SessionMeta,
-    StopReason, StreamDelta, ToolActivity, ToolCall, ToolOutcome, ToolSpec, ToolTiming, Usage,
+    replayable_blocks, AgentState, Attachment, BackgroundJob, Effort, ForkOrigin, JobState,
+    Message, ModelRoles, PlanItem, ProviderBlock, Role, RunSummary, SandboxPolicy, SessionEvent,
+    SessionId, SessionMeta, StopReason, StreamDelta, ToolActivity, ToolCall, ToolOutcome, ToolSpec,
+    ToolTiming, Usage,
 };
 
 /// Context handed to a tool execution.
@@ -1080,6 +1082,10 @@ pub struct EngineConfig {
     /// reads it. Engine-held so it survives across chat turns.
     pub background_subagents:
         Arc<std::sync::Mutex<std::collections::HashMap<String, BackgroundDelegate>>>,
+    /// Background shell commands (see [`jobs`]) keep running after a run
+    /// ends. Set for server sessions, whose agent is woken when one ends;
+    /// `false` (default) stops them with the run: nobody would be told.
+    pub jobs_outlive_run: bool,
     /// Steer inbox (additive): messages pushed here while a run is active
     /// are drained between model turns and appended as user messages (see
     /// `Engine::run_loop`). `None` (default) = no steering.
@@ -1236,6 +1242,7 @@ impl Default for EngineConfig {
             subagent_depth: 0,
             tier_fallbacks: None,
             background_subagents: Arc::new(std::sync::Mutex::new(Default::default())),
+            jobs_outlive_run: false,
             steer: None,
             phase: Phase::Build,
             effort: None,

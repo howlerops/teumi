@@ -43,6 +43,10 @@ nsh-platform-tui = { version = "=0.6.0", features = ["run-app"] }
 ignore = "0.4"
 ratatui = "=0.30.2"
 crossterm = "=0.29.0"
+# The server the app starts gets a session of its own (setsid), and the app
+# stops it when its terminal closes (src/startup.rs). crossterm links both.
+libc = "0.2"
+signal-hook = "0.3"
 
 # Browser host only: the page's timer, its address and the clock.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

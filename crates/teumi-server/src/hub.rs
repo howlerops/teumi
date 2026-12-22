@@ -598,6 +598,7 @@ impl SessionHandle {
             }),
             workspace_dirty: *lock(&self.workspace_dirty),
             wake: self.wake_wire(),
+            jobs: teumi_core::jobs::list(self.id),
         }
     }
 
@@ -1007,7 +1008,7 @@ impl SessionHandle {
                         summary: shell_summary(self.id, &outcome),
                     },
                 );
-                self.pop_queued_locked(&mut seq)
+                self.next_after_run_locked(&mut seq)
             }
             RunEnd::Shell(Err(error)) => {
                 self.publish_locked(
@@ -1037,7 +1038,7 @@ impl SessionHandle {
                 if self.propose_plan_locked(&mut seq) {
                     return None;
                 }
-                self.pop_queued_locked(&mut seq)
+                self.next_after_run_locked(&mut seq)
             }
             RunEnd::Turn(Err(error)) => {
                 self.publish_locked(
@@ -1056,6 +1057,14 @@ impl SessionHandle {
                 None
             }
         }
+    }
+
+    /// What a finished run leaves to do (caller holds the seq lock): the
+    /// front queued message, else a background command that ended after the
+    /// run's last look at the notices.
+    fn next_after_run_locked(&self, seq: &mut u64) -> Option<String> {
+        self.pop_queued_locked(seq)
+            .or_else(|| teumi_core::jobs::has_notices(self.id).then(teumi_core::jobs::wake_text))
     }
 
     /// Hold a message for the next run. Only meaningful while a run is
@@ -1825,7 +1834,11 @@ impl SessionHub {
         let tool_hub = self.clone();
         config.on_tool_event = Some(Arc::new(move |activity: ToolActivity| {
             if let Some(handle) = tool_hub.handle(&id) {
-                handle.on_tool_activity(activity);
+                if let ToolActivity::Job { job } = &activity {
+                    tool_hub.on_job(&handle, job);
+                } else {
+                    handle.on_tool_activity(activity);
+                }
             }
         }));
         let approval_hub = self.clone();
@@ -1843,6 +1856,9 @@ impl SessionHub {
         // (apply_config), so the inbox survives config patches.
         let steer = Arc::new(SteerInbox::new());
         config.steer = Some(Arc::clone(&steer));
+        // A command left in the background goes on between runs; the hub
+        // wakes the session when it ends (`on_job`).
+        config.jobs_outlive_run = true;
         engine.config = config;
 
         let (tx, _) = broadcast::channel(CHANNEL_CAPACITY);
@@ -1968,6 +1984,45 @@ impl SessionHub {
         let _ = self.inner.run_starter.set(starter);
     }
 
+    /// A background shell command of this session started or settled. A
+    /// settled one notifies, and wakes the agent when no run is live to pick
+    /// the notice up. It does not wake a session whose last run the user
+    /// interrupted, one that waits on a plan decision, or one whose command
+    /// the user stopped: there the notice waits for the next message.
+    fn on_job(&self, handle: &Arc<SessionHandle>, job: &teumi_core::BackgroundJob) {
+        use teumi_core::JobState;
+        {
+            // Listed under the seq lock, so frames arrive in list order.
+            let mut seq = lock(&handle.seq);
+            let jobs = teumi_core::jobs::list(handle.id);
+            handle.publish_locked(&mut seq, Payload::JobsChanged { jobs });
+        }
+        let ok = match job.state {
+            JobState::Running | JobState::Stopped => return,
+            JobState::Exited { code } => code == Some(0),
+        };
+        handle.publish(Payload::Notify {
+            kind: if ok {
+                NotifyKind::Done
+            } else {
+                NotifyKind::Failed
+            },
+            text: notify_job_text(&job.id, ok),
+        });
+        let idle = {
+            let slot = lock(&handle.run);
+            slot.is_none()
+                && !handle.aborted.load(Ordering::Relaxed)
+                && !handle.deleting.load(Ordering::Relaxed)
+                && !handle.plan_pending()
+        };
+        // The notice itself stays queued until a run takes it, so losing a
+        // race against a submit here loses nothing.
+        if idle && teumi_core::jobs::has_notices(handle.id) {
+            self.start_queued(handle.id, teumi_core::jobs::wake_text());
+        }
+    }
+
     /// Whether a run starter has been installed.
     pub fn has_run_starter(&self) -> bool {
         self.inner.run_starter.get().is_some()
@@ -2067,8 +2122,10 @@ impl SessionHub {
         }
     }
 
-    /// The session is gone from the store: drop its live handle.
+    /// The session is gone from the store: drop its live handle and stop
+    /// its background commands.
     pub fn finish_delete(&self, id: SessionId) {
+        teumi_core::jobs::forget(id);
         self.remove(&id);
     }
 
@@ -2175,6 +2232,13 @@ pub(crate) fn notify_failed_text(error: &str) -> String {
 /// wording, `sub-agent <label> finished` or `... failed`.
 pub(crate) fn notify_agent_text(label: &str, ok: bool) -> String {
     teumi_view::agent_finished_text(label, ok)
+}
+
+/// Notify text for a settled background command. Its command line never goes
+/// here: the text becomes a phone push.
+pub(crate) fn notify_job_text(id: &str, ok: bool) -> String {
+    let verdict = if ok { "finished" } else { "failed" };
+    format!("background command {id} {verdict}")
 }
 
 /// Notify text for a fired wake: the first 80 chars of its prompt.
@@ -2776,6 +2840,92 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(starts.try_recv().is_err(), "starter must not run");
+    }
+
+    /// A background command of `id`, settled with `code` through the
+    /// session's own sink, as the `bash` tool does it.
+    fn settle_job(handle: &SessionHandle, code: i32) {
+        let (stop, _stopped) = tokio::sync::oneshot::channel();
+        let sink = handle.engine_cell().config.on_tool_event.clone();
+        let job = teumi_core::jobs::register(
+            handle.id,
+            "make all",
+            "/nonexistent.log".into(),
+            None,
+            stop,
+            sink,
+        );
+        teumi_core::jobs::settle(
+            handle.id,
+            &job,
+            teumi_core::JobState::Exited { code: Some(code) },
+        );
+    }
+
+    #[tokio::test]
+    async fn a_background_command_that_ends_wakes_an_idle_session() {
+        let hub = test_hub();
+        let mut starts = recording_starter(&hub);
+        let id = SessionId::new_v4();
+        let handle = hub.ensure_session(id, None);
+        let mut rx = handle.tx.subscribe();
+        settle_job(&handle, 1);
+        let (started, text) = starts.try_recv().expect("woken");
+        assert_eq!(started, id);
+        assert!(text.starts_with(teumi_types::JOB_NOTICE_PREFIX), "{text}");
+        assert!(
+            teumi_core::jobs::has_notices(id),
+            "the details wait for the run to take them"
+        );
+        for state in ["running", "exited"] {
+            let frame = rx.try_recv().expect("a jobs frame");
+            let json: serde_json::Value = serde_json::from_str(&frame.json).unwrap();
+            assert_eq!(json["type"], "jobs_changed");
+            assert_eq!(json["jobs"][0]["state"]["kind"], state);
+        }
+        assert_eq!(handle.live_state().jobs.len(), 1, "a late client sees it");
+        // The push names no command line: it can hold a secret.
+        let frame = rx.try_recv().expect("a notify frame");
+        let json: serde_json::Value = serde_json::from_str(&frame.json).unwrap();
+        assert_eq!(json["type"], "notify");
+        assert_eq!(json["kind"], "failed");
+        assert_eq!(json["text"], "background command bg1 failed");
+        teumi_core::jobs::forget(id);
+    }
+
+    #[tokio::test]
+    async fn a_live_run_keeps_the_notice_and_a_late_one_starts_the_next_run() {
+        let hub = test_hub();
+        let mut starts = recording_starter(&hub);
+        let id = SessionId::new_v4();
+        let handle = hub.ensure_session(id, None);
+        let (done, gate) = tokio::sync::oneshot::channel();
+        hub.start_run(id, gated_run(id, gate)).unwrap();
+        settle_job(&handle, 0);
+        assert!(starts.try_recv().is_err(), "the live run will take it");
+        // This run never looks: it was past its last look.
+        done.send(()).unwrap();
+        let (_, text) = starts.recv().await.expect("started after the run");
+        assert_eq!(text, teumi_core::jobs::wake_text());
+        teumi_core::jobs::forget(id);
+    }
+
+    #[tokio::test]
+    async fn after_an_interrupt_the_notice_waits_for_the_user() {
+        let hub = test_hub();
+        let mut starts = recording_starter(&hub);
+        let id = SessionId::new_v4();
+        let handle = hub.ensure_session(id, None);
+        hub.start_run(id, parked_run(id)).unwrap();
+        handle.interrupt();
+        settle_job(&handle, 0);
+        assert!(starts.try_recv().is_err(), "the user said stop");
+        assert!(teumi_core::jobs::has_notices(id));
+        hub.finish_delete(id);
+        assert!(
+            !teumi_core::jobs::has_notices(id),
+            "deleted with the session"
+        );
     }
 
     fn plan_items() -> Vec<PlanItem> {
