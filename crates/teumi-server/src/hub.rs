@@ -598,6 +598,7 @@ impl SessionHandle {
             }),
             workspace_dirty: *lock(&self.workspace_dirty),
             wake: self.wake_wire(),
+            jobs: teumi_core::jobs::list(self.id),
         }
     }
 
@@ -1988,6 +1989,12 @@ impl SessionHub {
     /// the user stopped: there the notice waits for the next message.
     fn on_job(&self, handle: &Arc<SessionHandle>, job: &teumi_core::BackgroundJob) {
         use teumi_core::JobState;
+        {
+            // Listed under the seq lock, so frames arrive in list order.
+            let mut seq = lock(&handle.seq);
+            let jobs = teumi_core::jobs::list(handle.id);
+            handle.publish_locked(&mut seq, Payload::JobsChanged { jobs });
+        }
         let ok = match job.state {
             JobState::Running | JobState::Stopped => return,
             JobState::Exited { code } => code == Some(0),
@@ -2863,6 +2870,13 @@ mod tests {
             teumi_core::jobs::has_notices(id),
             "the details wait for the run to take them"
         );
+        for state in ["running", "exited"] {
+            let frame = rx.try_recv().expect("a jobs frame");
+            let json: serde_json::Value = serde_json::from_str(&frame.json).unwrap();
+            assert_eq!(json["type"], "jobs_changed");
+            assert_eq!(json["jobs"][0]["state"]["kind"], state);
+        }
+        assert_eq!(handle.live_state().jobs.len(), 1, "a late client sees it");
         // The push names no command line: it can hold a secret.
         let frame = rx.try_recv().expect("a notify frame");
         let json: serde_json::Value = serde_json::from_str(&frame.json).unwrap();

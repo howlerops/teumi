@@ -18,9 +18,9 @@ use teumi_mobile_core::view::{
     SETUP_MODEL_HINT, SETUP_PROVIDER_HINT,
 };
 use teumi_mobile_core::view::{
-    automation_interval_error, automation_row, merge_confirm_text, AUTOMATION_FIELDS_NEEDED,
-    AUTOMATION_INTERVAL_LABEL, AUTOMATION_NAME_LABEL, AUTOMATION_PROMPT_LABEL, TASK_TITLE_LABEL,
-    TASK_TITLE_NEEDED,
+    automation_interval_error, automation_row, merge_confirm_text, stop_job_confirm_text,
+    JobOutputView, AUTOMATION_FIELDS_NEEDED, AUTOMATION_INTERVAL_LABEL, AUTOMATION_NAME_LABEL,
+    AUTOMATION_PROMPT_LABEL, JOB_STOP_LABEL, TASK_MERGE_LABEL, TASK_TITLE_LABEL, TASK_TITLE_NEEDED,
 };
 use teumi_mobile_core::view::{
     cloud_account_remove_text, credential_remove_confirm_text, PersonaRowView,
@@ -168,6 +168,10 @@ pub enum NavStep {
     AskRemove(usize),
     /// `m` on a task row (or its merge control): ask first (row index).
     AskMerge(usize),
+    /// Ask to stop the background command of a tasks row.
+    AskStopJob(usize),
+    /// Select a background command's row and ask for its output.
+    ShowJob(usize),
     /// Open a picker over the screen beneath it (the bare command, or the
     /// Settings row).
     OpenPicker(PickerKind),
@@ -407,16 +411,45 @@ pub struct AutomationRow {
     pub text: String,
 }
 
-/// One task row: the session id (attach, status, merge), the branch (the
-/// merge confirmation) and the shared row text.
+/// What a row of the tasks screen stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskTarget {
+    /// A task session (attach, status) and its branch (the merge
+    /// confirmation).
+    Session { id: Uuid, branch: String },
+    /// A background shell command of this session: its id and command line.
+    Job { id: String, command: String, running: bool },
+}
+
+/// One row of the tasks screen: a background command or a task session, and
+/// the shared row text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskRow {
-    pub id: Uuid,
-    pub branch: String,
+    pub target: TaskTarget,
     pub text: String,
     /// The latest status summary (`ahead 3 - 1 file (+120 -14)`), empty until
     /// one arrives.
     pub summary: String,
+}
+
+impl TaskRow {
+    /// What a tap on row `i` does: attach the task, or show the command's
+    /// output.
+    pub fn tap_step(&self, i: usize) -> NavStep {
+        match self.target {
+            TaskTarget::Session { id, .. } => NavStep::Attach(id),
+            TaskTarget::Job { .. } => NavStep::ShowJob(i),
+        }
+    }
+
+    /// The label of the row's control (web). A command that has ended has
+    /// none.
+    pub fn control(&self) -> Option<&'static str> {
+        match self.target {
+            TaskTarget::Session { .. } => Some(TASK_MERGE_LABEL),
+            TaskTarget::Job { running, .. } => running.then_some(JOB_STOP_LABEL),
+        }
+    }
 }
 
 /// One credentials row: the core's label and status (shown verbatim), and
@@ -607,6 +640,8 @@ pub struct NavView {
     /// The task rows that match the filter, and every task's count.
     pub tasks: Vec<TaskRow>,
     pub tasks_total: usize,
+    /// The end of the selected background command's output.
+    pub job_output: Vec<String>,
     /// The inline form, while one is open.
     pub form: Option<FormView>,
     /// The snapshot's last note (a task's status or merge result) while it
@@ -728,6 +763,7 @@ pub struct Nav {
     automations: Vec<AutomationWire>,
     /// Sessions that carry a task branch (the Tasks screen's rows).
     tasks: Vec<TaskRow>,
+    job_output: Option<JobOutputView>,
     /// The personas the core lists (the agent picker's rows).
     personas: Vec<PersonaRowView>,
     /// The session's persona (`None` when none is set).
@@ -975,11 +1011,20 @@ impl Nav {
         self.last_note = snapshot.last_note.clone();
         self.personas = snapshot.personas.clone();
         self.persona = snapshot.persona.clone();
-        // The core's rows (text and summary); the branch comes from the session.
-        self.tasks = snapshot
-            .task_rows
-            .iter()
-            .map(|row| TaskRow {
+        // The core's rows (text and summary): this session's background
+        // commands, then the task sessions, whose branch comes from the
+        // session list.
+        let jobs = snapshot.job_rows.iter().map(|row| TaskRow {
+            target: TaskTarget::Job {
+                id: row.id.clone(),
+                command: row.command.clone(),
+                running: row.running,
+            },
+            text: row.text.clone(),
+            summary: String::new(),
+        });
+        let sessions = snapshot.task_rows.iter().map(|row| TaskRow {
+            target: TaskTarget::Session {
                 id: row.session_id,
                 branch: snapshot
                     .sessions
@@ -987,10 +1032,12 @@ impl Nav {
                     .find(|meta| meta.id == row.session_id)
                     .and_then(|meta| meta.task_branch.clone())
                     .unwrap_or_default(),
-                text: row.text.clone(),
-                summary: row.summary.clone(),
-            })
-            .collect();
+            },
+            text: row.text.clone(),
+            summary: row.summary.clone(),
+        });
+        self.tasks = jobs.chain(sessions).collect();
+        self.job_output = snapshot.job_output.clone();
         if let Some(id) = &self.agent_id {
             if let Some(row) = self.agents.iter().find(|a| &a.id == id) {
                 self.agent_row = Some(row.clone());
@@ -1135,12 +1182,39 @@ impl Nav {
         if self.top() != Screen::Tasks {
             return None;
         }
-        self.visible_tasks().get(self.selected).map(|row| row.id)
+        match &self.visible_tasks().get(self.selected)?.target {
+            TaskTarget::Session { id, .. } => Some(*id),
+            TaskTarget::Job { .. } => None,
+        }
     }
 
-    /// The status request for the selected task row (Tasks on top only).
+    /// The background command of the selected row (Tasks on top only).
+    pub fn selected_job(&self) -> Option<String> {
+        if self.top() != Screen::Tasks {
+            return None;
+        }
+        match &self.visible_tasks().get(self.selected)?.target {
+            TaskTarget::Job { id, .. } => Some(id.clone()),
+            TaskTarget::Session { .. } => None,
+        }
+    }
+
+    /// The output shown under the list: the selected command's, once it came.
+    fn shown_job_output(&self) -> Vec<String> {
+        let selected = self.selected_job();
+        self.job_output
+            .as_ref()
+            .filter(|output| Some(&output.id) == selected.as_ref())
+            .map(|output| output.lines.clone())
+            .unwrap_or_default()
+    }
+
+    /// What the selected row of the tasks screen needs from the server: a
+    /// task's status, a background command's output.
     fn status_for_selected(&self) -> Option<UiAction> {
-        self.selected_task().map(UiAction::TaskStatusOf)
+        self.selected_task()
+            .map(UiAction::TaskStatusOf)
+            .or_else(|| self.selected_job().map(UiAction::JobOutput))
     }
 
     /// True on the screens with a filter line.
@@ -1570,13 +1644,29 @@ impl Nav {
                 }
             }
             NavStep::AskMerge(index) if self.top() == Screen::Tasks => {
-                if let Some(row) = self.visible_tasks().get(index).map(|r| (*r).clone()) {
+                let target = self.visible_tasks().get(index).map(|r| r.target.clone());
+                if let Some(TaskTarget::Session { id, branch }) = target {
                     self.selected = index;
                     self.pending = Some(Pending {
-                        text: merge_confirm_text(&row.branch),
-                        actions: vec![UiAction::MergeTask(row.id), UiAction::ListSessions],
+                        text: merge_confirm_text(&branch),
+                        actions: vec![UiAction::MergeTask(id), UiAction::ListSessions],
                     });
                 }
+            }
+            NavStep::AskStopJob(index) if self.top() == Screen::Tasks => {
+                let target = self.visible_tasks().get(index).map(|r| r.target.clone());
+                if let Some(TaskTarget::Job { id, command, running: true }) = target {
+                    self.selected = index;
+                    self.pending = Some(Pending {
+                        text: stop_job_confirm_text(&command),
+                        actions: vec![UiAction::StopJob(id)],
+                    });
+                }
+            }
+            // A tap on a command row (web): select it and ask for its output.
+            NavStep::ShowJob(index) if self.top() == Screen::Tasks => {
+                self.selected = index;
+                return self.status_for_selected().into_iter().collect();
             }
             NavStep::CloudEsc => {
                 if self.cloud.adding {
@@ -1904,6 +1994,7 @@ impl Nav {
             automations_total: self.automations.len(),
             tasks: self.visible_tasks().into_iter().cloned().collect(),
             tasks_total: self.tasks.len(),
+            job_output: self.shown_job_output(),
             note: self.last_note.clone(),
             picker_title: self
                 .picker
@@ -3081,6 +3172,45 @@ mod list_screen_tests {
             nav.apply(NavStep::Confirm),
             vec![UiAction::MergeTask(Uuid::from_u128(1)), UiAction::ListSessions]
         );
+    }
+
+    #[test]
+    fn a_background_command_shows_its_output_and_stops_only_after_a_yes() {
+        use teumi_mobile_core::view::{JobOutputView, JobRowView};
+        let mut snap = snapshot();
+        let row = |id: &str, running| JobRowView {
+            id: id.into(),
+            command: "npm run dev".into(),
+            text: format!("$ npm run dev {id}"),
+            running,
+        };
+        snap.job_rows = vec![row("bg2", true), row("bg1", false)];
+        let mut nav = Nav::default();
+        nav.observe(&snap);
+        // Opening the screen asks for the first row's output.
+        let opened = nav.apply(NavStep::Open(Screen::Tasks));
+        assert!(opened.contains(&UiAction::JobOutput("bg2".into())), "{opened:?}");
+        assert_eq!(nav.view().tasks.len(), 3, "commands first, then task sessions");
+        assert_eq!(nav.selected_task(), None, "enter attaches nothing here");
+        assert!(nav.view().job_output.is_empty());
+        snap.job_output = Some(JobOutputView::new("bg2".into(), "ready on :3000\n", false));
+        nav.observe(&snap);
+        assert_eq!(nav.view().job_output, vec!["ready on :3000".to_string()]);
+        // Another row does not show this one's output.
+        assert_eq!(nav.apply(NavStep::Move(1)), vec![UiAction::JobOutput("bg1".into())]);
+        assert!(nav.view().job_output.is_empty());
+
+        nav.apply(NavStep::AskStopJob(1));
+        assert_eq!(nav.view().confirm, None, "it has already ended");
+        nav.apply(NavStep::AskMerge(0));
+        assert_eq!(nav.view().confirm, None, "a command has no branch");
+        nav.apply(NavStep::AskStopJob(0));
+        assert_eq!(nav.view().confirm, Some(stop_job_confirm_text("npm run dev")));
+        assert_eq!(nav.apply(NavStep::Confirm), vec![UiAction::StopJob("bg2".into())]);
+        let view = nav.view();
+        assert_eq!(view.tasks[0].control(), Some("stop"));
+        assert_eq!(view.tasks[1].control(), None);
+        assert_eq!(view.tasks[2].control(), Some("merge"));
     }
 
     #[test]

@@ -482,7 +482,8 @@ switching branches, and restores the log. The cloud container accepts
   asks for more, up to 10) moves to the background instead of being killed, and the model can start
   servers and long builds there (`bash` with `background: true`). Output goes to a private log file.
   The agent is told when a command ends, between turns or by waking an idle session; a one-shot
-  `teumi "task"` run stops its commands when it ends and says so first.
+  `teumi "task"` run stops its commands when it ends and says so first. `/tasks` lists them, shows
+  the end of their output and stops them (`x`).
 - **Patient retries:** provider transport errors (429, 5xx, timeouts, connection errors) are
   attempted up to 5 times in total, with exponential backoff (500ms base, factor 4).
 - **Empty-stream replay:** a stream that dies before emitting anything observable is replayed
