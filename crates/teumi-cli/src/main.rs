@@ -1646,6 +1646,7 @@ fn build_agent_opt(
         },
         approval_hold: Default::default(),
         max_cost_usd: cli.max_cost,
+        jobs_outlive_run: false,
         steer: None,
         phase: teumi_core::Phase::Build,
         // Flag > config.toml `effort` > provider default (H7a). Validated

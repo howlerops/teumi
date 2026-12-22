@@ -22,8 +22,7 @@ use teumi_mobile_core::view::{
     CLOUD_TOKEN_HINT, CLOUD_TOKEN_PLACEHOLDER, CLOUD_WAKE_LABEL, CONFIRM_NO_LABEL,
     CONFIRM_YES_LABEL, COPIED_LABEL, COPY_LABEL, DELETE_LABEL, MODELS_EMPTY_LABEL,
     NO_INVITES_LABEL, PUSH_LABEL, REMOVE_LABEL, REVOKE_LABEL, SAVE_DEFAULT_LABEL, SHARE_LABEL,
-    TASKS_EMPTY_LABEL, TASKS_NO_MATCH_LABEL, TASK_MERGE_LABEL, TASK_NEW_LABEL, VAULT_NOTE_LABEL,
-    VIEWER_LABEL,
+    TASKS_EMPTY_LABEL, TASKS_NO_MATCH_LABEL, TASK_NEW_LABEL, VAULT_NOTE_LABEL, VIEWER_LABEL,
 };
 use teumi_mobile_core::{
     FILTER_LABEL, NEW_SESSION_LABEL, SESSIONS_EMPTY_LABEL, SESSIONS_NO_MATCH_LABEL,
@@ -34,10 +33,10 @@ use crate::chat::UiAction;
 use crate::help::{shown_tabs, HELP_VISIBLE};
 use crate::nav::{NavStep, NavView, Screen};
 use crate::screens::{
-    auth_progress, send_key, send_token, AUTH_SLOTS, AUTOMATION_SLOTS, CLOUD_ACCOUNT_SLOTS,
-    CLOUD_REPO_SLOTS, CLOUD_RUN_SLOTS, FORM_CANCEL_LABEL, FORM_SAVE_LABEL, FORM_SLOTS,
-    INVITE_SLOTS, MODEL_SLOTS, MONO_STACK, PICKER_CURRENT, PICKER_SLOTS, SESSION_SLOTS,
-    SETTING_SLOTS, TASK_SLOTS,
+    auth_progress, has_control, send_key, send_token, AUTH_SLOTS, AUTOMATION_SLOTS,
+    CLOUD_ACCOUNT_SLOTS, CLOUD_REPO_SLOTS, CLOUD_RUN_SLOTS, FORM_CANCEL_LABEL, FORM_SAVE_LABEL,
+    FORM_SLOTS, INVITE_SLOTS, JOB_OUTPUT_SLOTS, MODEL_SLOTS, MONO_STACK, PICKER_CURRENT,
+    PICKER_SLOTS, SESSION_SLOTS, SETTING_SLOTS, TASK_CONTROLS, TASK_SLOTS,
 };
 use crate::ui::{self, tok, Size, Tone, Variant};
 
@@ -648,6 +647,7 @@ pub(crate) fn tasks(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) ->
             move || ui::empty_state(TASKS_NO_MATCH_LABEL, "", None),
         ))
         .child(when(move || nav.with(|n| !n.tasks.is_empty()), move || ui::card_list(rows())))
+        .child(when(move || nav.with(|n| !n.job_output.is_empty()), move || job_output(nav)))
         .child(when(
             move || nav.with(|n| n.note.is_some()),
             move || ui::caption(move || nav.with(|n| n.note.clone().unwrap_or_default())),
@@ -667,6 +667,20 @@ pub(crate) fn tasks(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) ->
         .child(confirm(nav, actions))
 }
 
+/// The end of the selected background command's output.
+fn job_output(nav: Signal<NavView>) -> impl IntoElement {
+    let mut lines = view().flex_col();
+    for i in 0..JOB_OUTPUT_SLOTS {
+        lines = lines.child(when(
+            move || nav.with(|n| n.job_output.len() > i),
+            move || {
+                ui::caption(move || nav.with(|n| n.job_output.get(i).cloned().unwrap_or_default()))
+            },
+        ));
+    }
+    lines
+}
+
 fn task_row(
     nav: Signal<NavView>,
     i: usize,
@@ -675,19 +689,26 @@ fn task_row(
     let title = move || nav.with(|n| n.tasks.get(i).map(|r| r.text.clone()).unwrap_or_default());
     let summary =
         move || nav.with(|n| n.tasks.get(i).map(|r| r.summary.clone()).unwrap_or_default());
-    let merge = ui::button(TASK_MERGE_LABEL, Variant::Outline, Size::Sm, {
+    let mut controls = view().flex_row();
+    for (label, step) in TASK_CONTROLS {
         let actions = actions.clone();
-        move || {
-            let _ = actions.send(UiAction::Nav(NavStep::AskMerge(i)));
-        }
-    });
+        controls = controls.child(when(
+            move || nav.with(|n| has_control(n, i, label)),
+            move || {
+                let actions = actions.clone();
+                ui::button(label, Variant::Outline, Size::Sm, move || {
+                    let _ = actions.send(UiAction::Nav(step(i)));
+                })
+            },
+        ));
+    }
     let content = view().flex_col().gap(px(2.0)).flex_1().child(ui::body(title)).child(when(
         move || nav.with(|n| n.tasks.get(i).is_some_and(|r| !r.summary.is_empty())),
         move || ui::caption(summary),
     ));
-    ui::row(content, Some(ui::trailing(merge, true)), move || {
-        if let Some(id) = nav.with(|n| n.tasks.get(i).map(|r| r.id)) {
-            let _ = actions.send(UiAction::Nav(NavStep::Attach(id)));
+    ui::row(content, Some(ui::trailing(controls, true)), move || {
+        if let Some(step) = nav.with(|n| n.tasks.get(i).map(|r| r.tap_step(i))) {
+            let _ = actions.send(UiAction::Nav(step));
         }
     })
 }

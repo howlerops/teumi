@@ -19,8 +19,8 @@ pub mod client;
 
 use serde::{Deserialize, Serialize};
 use teumi_types::{
-    AgentState, Attachment, Effort, ModelRoles, Phase, PlanItem, RunSummary, SandboxPolicy,
-    SessionEvent, StreamDelta, ToolActivity, ToolCall, Usage,
+    AgentState, Attachment, BackgroundJob, Effort, ModelRoles, Phase, PlanItem, RunSummary,
+    SandboxPolicy, SessionEvent, StreamDelta, ToolActivity, ToolCall, Usage,
 };
 use teumi_view::ToolEvent;
 use uuid::Uuid;
@@ -193,6 +193,13 @@ pub enum Payload {
     /// such live child exists. A kill while an approval ask of that child is
     /// pending takes effect when the ask is answered or times out.
     KillAgent { session_id: Uuid, agent: String },
+    /// Stop one background shell command of the session (PROTOCOL_V2
+    /// section 13). `JobsChanged` follows once its processes are gone.
+    /// Errors (requester only) when it does not exist or has already ended.
+    StopJob { session_id: Uuid, job: String },
+    /// Ask for the end of a background command's output; answered by
+    /// `JobOutput` to the requester only.
+    GetJobOutput { session_id: Uuid, job: String },
     /// Send a message to a RUNNING session: it is injected at the next safe
     /// boundary (between model turns, after pending tool results) and the
     /// run continues. An idle session refuses it (submit instead). Replies
@@ -471,6 +478,20 @@ pub enum Payload {
         agent: String,
         ok: bool,
         brief: String,
+    },
+    /// The session's background shell commands, oldest first, settled ones
+    /// included (PROTOCOL_V2 section 13); sent whenever one starts or ends.
+    /// UI effect: SET the command rows of the tasks screen and the running
+    /// count on the status surface. Snapshot's `LiveState.jobs` seeds them.
+    JobsChanged { jobs: Vec<BackgroundJob> },
+    /// Answer to `get_job_output`: the last lines of the command's output,
+    /// without terminal escapes. `cut` says earlier output was left out.
+    /// UI effect: replaces the output shown under the selected command.
+    JobOutput {
+        job: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cut: bool,
     },
     /// Config mutated (echo of the applied patch).
     /// UI effect: a `phase` in the patch updates the phase label on the
@@ -1065,6 +1086,10 @@ pub struct LiveState {
     /// line on the status surface. Absent when no wake is armed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<WakeWire>,
+    /// Background shell commands (see `JobsChanged`). Omitted when empty;
+    /// older peers omit it and still parse.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<BackgroundJob>,
     /// The session's current persona name (`/agent <name>`), absent when
     /// none was switched to on this server. UI effect: marks the current
     /// row in the persona picker; a Snapshot replaces the client's value.
@@ -1249,6 +1274,8 @@ pub enum WireToolActivity {
         ok: bool,
         brief: String,
     },
+    /// Mirror of core `ToolActivity::Job`.
+    Job { job: BackgroundJob },
 }
 
 impl From<&ToolActivity> for WireToolActivity {
@@ -1328,6 +1355,7 @@ impl From<&ToolActivity> for WireToolActivity {
                 ok: *ok,
                 brief: brief.clone(),
             },
+            ToolActivity::Job { job } => Self::Job { job: job.clone() },
         }
     }
 }
@@ -1404,6 +1432,7 @@ impl From<WireToolActivity> for ToolActivity {
                 ok,
                 brief,
             },
+            WireToolActivity::Job { job } => Self::Job { job },
         }
     }
 }

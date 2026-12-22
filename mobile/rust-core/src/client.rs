@@ -23,8 +23,9 @@
 use crate::error::ClientError;
 use crate::transport;
 use crate::view::{
-    fold_snapshot, fold_turn_done, fold_turn_unfinished, FoldState, OAuthProgressView,
-    PendingApprovalView, PendingPlanView, SessionViewModel, TaskStatusRecord, ViewModelSnapshot,
+    fold_snapshot, fold_turn_done, fold_turn_unfinished, FoldState, JobOutputView,
+    OAuthProgressView, PendingApprovalView, PendingPlanView, SessionViewModel, TaskStatusRecord,
+    ViewModelSnapshot,
 };
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -873,6 +874,31 @@ impl RemoteClient {
             Payload::KillAgent {
                 session_id,
                 agent: agent.into(),
+            },
+        ))
+    }
+
+    /// Stop one background shell command of the attached session.
+    pub fn stop_job(&self, job: impl Into<String>) -> Result<(), ClientError> {
+        let session_id = self.require_session()?;
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::StopJob {
+                session_id,
+                job: job.into(),
+            },
+        ))
+    }
+
+    /// Ask for the end of a background command's output; the answer lands in
+    /// `state().job_output`.
+    pub fn job_output(&self, job: impl Into<String>) -> Result<(), ClientError> {
+        let session_id = self.require_session()?;
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::GetJobOutput {
+                session_id,
+                job: job.into(),
             },
         ))
     }
@@ -1775,6 +1801,10 @@ fn fold_frame(shared: &Shared, frame: Frame) {
         }
         Payload::PlanDecided { .. } => vm.plan_pending = None,
         Payload::WorkspaceChanged { dirty } => vm.workspace_dirty = Some(dirty),
+        Payload::JobsChanged { jobs } => vm.jobs = jobs,
+        Payload::JobOutput { job, text, cut } => {
+            vm.job_output = Some(JobOutputView::new(job, &text, cut));
+        }
         Payload::ConfigChanged { patch } => apply_config(vm, &patch),
         Payload::Sessions { sessions } => vm.sessions = sessions,
         Payload::Automations { rows } => vm.automations = rows,
@@ -2150,6 +2180,59 @@ mod tests {
     /// session, a status for another task folds without touching the rest,
     /// and a task with no status yet has an empty summary. Non-task sessions
     /// get no row.
+    #[test]
+    fn background_commands_fold_into_rows_a_count_and_the_asked_output() {
+        use teumi_types::{BackgroundJob, JobState};
+        let job = |n: u32, state: JobState| BackgroundJob {
+            id: format!("bg{n}"),
+            command: "make\nall".into(),
+            started_unix: 100,
+            ended_unix: (state != JobState::Running).then_some(142),
+            log: "/tmp/x.log".into(),
+            state,
+        };
+        let mut jobs: Vec<BackgroundJob> = (1..=5)
+            .map(|n| job(n, JobState::Exited { code: Some(1) }))
+            .collect();
+        jobs.push(job(6, JobState::Running));
+        jobs.push(job(7, JobState::Stopped));
+        let text: String = (0..40).map(|n| format!("line {n}\n")).collect();
+        let snap = folded_all(vec![
+            Frame::event(None, 0, Payload::JobsChanged { jobs }),
+            Frame::event(
+                None,
+                0,
+                Payload::JobOutput {
+                    job: "bg6".into(),
+                    text: text + "10%\r55%\r100%\r\n",
+                    cut: false,
+                },
+            ),
+        ]);
+        let rows: Vec<&str> = snap.job_rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            rows,
+            [
+                "$ make all \u{b7} running",
+                "$ make all \u{b7} stopped after 42s",
+                "$ make all \u{b7} exit 1 after 42s",
+                "$ make all \u{b7} exit 1 after 42s",
+            ],
+            "running first, then the last three that ended"
+        );
+        assert!(
+            snap.status_line.contains("1 in background"),
+            "{}",
+            snap.status_line
+        );
+
+        let output = snap.job_output.expect("output");
+        assert_eq!(output.id, "bg6");
+        assert!(output.lines[0].starts_with("..."), "says it was cut");
+        assert_eq!(output.lines.last().map(String::as_str), Some("100%"));
+        assert!(!snap.last_note.unwrap_or_default().contains("bg6"));
+    }
+
     #[test]
     fn task_status_folds_into_the_task_rows() {
         use teumi_protocol::{SessionMetaWire, TaskFileStat};

@@ -230,6 +230,8 @@ fn scoped_gate(scope: SessionId, payload: &Payload) -> Result<(), &'static str> 
         | Payload::Steer { session_id, .. }
         | Payload::SteerAgent { session_id, .. }
         | Payload::KillAgent { session_id, .. }
+        | Payload::StopJob { session_id, .. }
+        | Payload::GetJobOutput { session_id, .. }
         | Payload::Compact { session_id, .. }
         | Payload::Wake { session_id, .. }
         | Payload::CancelWake { session_id }
@@ -277,6 +279,7 @@ const SERVER_WIDE: &str = "this request is not available through a remote-contro
 ///
 /// Owner (everything this session's local owner may do, nothing else):
 /// interrupt, submit to this session, steer / steer_agent / kill_agent,
+/// stop_job, get_job_output,
 /// enqueue / dequeue, compact, wake / cancel_wake, set_config (the attached
 /// session, which is `scope`), explain_rule, fork of this session,
 /// get_task_status of this session, shell, and the read requests models,
@@ -322,6 +325,8 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Shell { session_id, .. }
         | Payload::SteerAgent { session_id, .. }
         | Payload::KillAgent { session_id, .. }
+        | Payload::StopJob { session_id, .. }
+        | Payload::GetJobOutput { session_id, .. }
         | Payload::Steer { session_id, .. }
         | Payload::Enqueue { session_id, .. }
         | Payload::Dequeue { session_id, .. }
@@ -375,6 +380,8 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::WakeChanged { .. }
         | Payload::Notify { .. }
         | Payload::AgentFinished { .. }
+        | Payload::JobsChanged { .. }
+        | Payload::JobOutput { .. }
         | Payload::ConfigChanged { .. }
         | Payload::PlanProposed { .. }
         | Payload::PlanDecided { .. }
@@ -1075,6 +1082,25 @@ async fn dispatch_frame(
                 );
             }
         }
+        Payload::StopJob { session_id, job } => {
+            if let Err(message) = teumi_core::jobs::stop(session_id, &job) {
+                send(
+                    ctx,
+                    error_kind(request_id, message, teumi_protocol::ErrorKind::NotFound),
+                );
+            }
+        }
+        Payload::GetJobOutput { session_id, job } => {
+            let answer = tokio::task::spawn_blocking(move || job_output(session_id, job)).await;
+            match answer {
+                Ok(Ok(payload)) => send(ctx, reply(request_id, Some(session_id), payload)),
+                Ok(Err(message)) => send(
+                    ctx,
+                    error_kind(request_id, message, teumi_protocol::ErrorKind::NotFound),
+                ),
+                Err(join) => send(ctx, error(request_id, join.to_string())),
+            }
+        }
         Payload::Compact { session_id } => {
             compact(state, ctx, request_id, session_id).await;
         }
@@ -1530,6 +1556,23 @@ pub(crate) fn ensure_session_for(
     }
     let worktree = state.tasks.get(&id).map(|record| record.worktree);
     state.hub.ensure_session_in(id, Some(id), worktree)
+}
+
+/// Bytes of a background command's output one `get_job_output` returns.
+const JOB_OUTPUT_BYTES: u64 = 16 * 1024;
+
+/// The end of a background command's log, fit for a screen.
+fn job_output(session: SessionId, id: String) -> Result<Payload, String> {
+    let job = teumi_core::jobs::list(session)
+        .into_iter()
+        .find(|job| job.id == id)
+        .ok_or_else(|| format!("no background command `{id}` in this session"))?;
+    let (text, cut) = teumi_core::jobs::log_tail(std::path::Path::new(&job.log), JOB_OUTPUT_BYTES);
+    Ok(Payload::JobOutput {
+        job: id,
+        text: teumi_tools::reduce_output(text, usize::MAX),
+        cut,
+    })
 }
 
 /// Answer a proposed plan (H2b). `Approve` flips the session to `build`
@@ -2548,6 +2591,10 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::SteerAgent { .. } => "steer_agent",
         Payload::KillAgent { .. } => "kill_agent",
         Payload::AgentFinished { .. } => "agent_finished",
+        Payload::StopJob { .. } => "stop_job",
+        Payload::GetJobOutput { .. } => "get_job_output",
+        Payload::JobsChanged { .. } => "jobs_changed",
+        Payload::JobOutput { .. } => "job_output",
         Payload::Steered { .. } => "steered",
         Payload::Enqueue { .. } => "enqueue",
         Payload::Dequeue { .. } => "dequeue",
@@ -3095,6 +3142,22 @@ mod tests {
                 [true, true, false, false],
             ),
             (
+                "stop_job own",
+                Payload::StopJob {
+                    session_id: own,
+                    job: "bg1".into(),
+                },
+                [true, true, false, false],
+            ),
+            (
+                "get_job_output own",
+                Payload::GetJobOutput {
+                    session_id: own,
+                    job: "bg1".into(),
+                },
+                [true, true, false, false],
+            ),
+            (
                 "steer own",
                 Payload::Steer {
                     session_id: own,
@@ -3327,6 +3390,8 @@ mod tests {
         "shell",
         "steer_agent",
         "kill_agent",
+        "stop_job",
+        "get_job_output",
         "steer",
         "enqueue",
         "dequeue",

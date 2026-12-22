@@ -866,6 +866,13 @@ struct RunLoopState {
     /// file mutation this run. The self-check turn is skipped then: the
     /// model already showed its evidence.
     passing_check_since_mutation: bool,
+    /// Tool calls that changed files so far, and that count when each
+    /// background command started: a check that ends in the background
+    /// counts only when both still agree.
+    file_mutations: u32,
+    job_marks: std::collections::HashMap<String, u32>,
+    /// The "your background commands stop with this run" note was sent.
+    warned_unfinished_jobs: bool,
     /// Facts for the cheap claim checks on the final answer (H4b): bash
     /// commands that ran and the outcome of the last verify run.
     run_facts: review::RunFacts,
@@ -992,6 +999,9 @@ impl RunLoopState {
             delegation_steered: false,
             run_facts: review::RunFacts::default(),
             passing_check_since_mutation: false,
+            file_mutations: 0,
+            job_marks: Default::default(),
+            warned_unfinished_jobs: false,
             review_feedback_rounds: 0,
             stop_label: "end_turn",
             tool_timings: Vec::new(),
@@ -1164,6 +1174,7 @@ impl Engine {
     ) -> Result<RunSummary> {
         // H3c: the run is live until this guard drops, on every exit path.
         let _run = crate::run_scope().begin(session_id);
+        let _jobs = crate::jobs::RunJobs::new(session_id, self.config.jobs_outlive_run);
         let tool_specs = self.tools.specs_prompt();
         let system = self.assemble_system(&tool_specs);
         // Cache-discipline audit key: one hash over the exact wire prefix
@@ -1197,6 +1208,7 @@ impl Engine {
             // Steer inbox: messages typed while the run was active become
             // user messages between model turns, before the next route.
             self.drain_steer_inbox(session_id, &mut state).await?;
+            self.drain_job_notices(session_id, &mut state).await?;
             self.inject_board_digest(session_id, &mut state).await?;
 
             // Route FIRST (Phase 5i): the selected model's context window
@@ -1344,7 +1356,10 @@ impl Engine {
                     // still waiting keeps the run going (the next iteration
                     // drains it and the model answers). Checked before the
                     // escalation so the escalation's one-shot bound holds.
-                    if self.steer_pending() {
+                    if self.steer_pending() || crate::jobs::has_notices(session_id) {
+                        continue;
+                    }
+                    if self.warn_unfinished_jobs(session_id, &mut state).await? {
                         continue;
                     }
                     // Spec-check turn (G4, opt-in): spec-driven runs verify
@@ -1665,6 +1680,73 @@ impl Engine {
         Ok(())
     }
 
+    /// Tell the model about background commands that ended since its last
+    /// turn, one user message each (persisted as a harness message, not a
+    /// `Task`: the user typed nothing). A check that passed in the
+    /// background is evidence like a foreground one, when no file changed
+    /// since it started.
+    async fn drain_job_notices(
+        &self,
+        session_id: SessionId,
+        state: &mut RunLoopState,
+    ) -> Result<()> {
+        for notice in crate::jobs::take_notices(session_id) {
+            let unchanged = state
+                .job_marks
+                .remove(&notice.id)
+                .is_some_and(|mark| mark == state.file_mutations);
+            if unchanged && review::is_verification_command(&notice.command) {
+                let ok = notice.state == teumi_types::JobState::Exited { code: Some(0) };
+                state.passing_check_since_mutation =
+                    review::verification_passed(&notice.command, &notice.tail, !ok);
+            }
+            self.push_harness_message(session_id, notice.text, state)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Once per run: a run that ends takes its background commands with it
+    /// (see `jobs_outlive_run`), so say so while the model can still wait.
+    async fn warn_unfinished_jobs(
+        &self,
+        session_id: SessionId,
+        state: &mut RunLoopState,
+    ) -> Result<bool> {
+        if self.config.jobs_outlive_run || state.warned_unfinished_jobs {
+            return Ok(false);
+        }
+        let running = crate::jobs::running(session_id);
+        if running.is_empty() || state.turns >= self.config.max_turns {
+            return Ok(false);
+        }
+        state.warned_unfinished_jobs = true;
+        self.push_harness_message(session_id, crate::jobs::unfinished_text(&running), state)
+            .await?;
+        Ok(true)
+    }
+
+    /// Append a user message the harness wrote to the log and the transcript.
+    async fn push_harness_message(
+        &self,
+        session_id: SessionId,
+        text: String,
+        state: &mut RunLoopState,
+    ) -> Result<()> {
+        let message = Message::user(text);
+        self.store
+            .append(
+                session_id,
+                &SessionEvent::Message {
+                    parent_id: None,
+                    message: message.clone(),
+                },
+            )
+            .await?;
+        state.transcript.push(message);
+        Ok(())
+    }
+
     /// G8: before a lead turn, one compact digest of what the partners put on
     /// the run board since the last one (claims, blockers, questions and
     /// proposals) becomes a user message. Nothing new, nothing sent.
@@ -1683,18 +1765,7 @@ impl Engine {
         else {
             return Ok(());
         };
-        let message = Message::user(text);
-        self.store
-            .append(
-                session_id,
-                &SessionEvent::Message {
-                    parent_id: None,
-                    message: message.clone(),
-                },
-            )
-            .await?;
-        state.transcript.push(message);
-        Ok(())
+        self.push_harness_message(session_id, text, state).await
     }
 
     /// Route/decide phase of one loop iteration (Phase 5i): estimate the
@@ -2222,12 +2293,24 @@ impl Engine {
             }
             if call_mutates_files(call, outcome) && !self.spec_scratch_only(state, call, outcome) {
                 state.passing_check_since_mutation = false;
+                state.file_mutations += 1;
+            }
+            // Still running in the background: no result to judge yet.
+            let job = outcome
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("job"))
+                .and_then(|job| job.as_str());
+            if let Some(job) = job {
+                state
+                    .job_marks
+                    .insert(job.to_string(), state.file_mutations);
             }
             match call.name.as_str() {
                 "bash" => {
                     if let Some(command) = call.arguments.get("command").and_then(|c| c.as_str()) {
                         state.run_facts.commands.push(command.to_string());
-                        if review::is_verification_command(command) {
+                        if job.is_none() && review::is_verification_command(command) {
                             state.passing_check_since_mutation = review::verification_passed(
                                 command,
                                 &outcome.content,

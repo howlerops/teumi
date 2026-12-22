@@ -1,0 +1,166 @@
+//! Background commands of the `bash` tool, with a real session around it.
+
+use super::*;
+use tempfile::tempdir;
+use teumi_core::testing::{InMemoryStore, MockProvider, StaticSelector};
+use teumi_core::{jobs, Engine, EngineConfig, JobState, SessionId, ToolRegistry};
+
+fn ctx(dir: &Path) -> (ToolCtx, SessionId) {
+    let engine = Engine {
+        selector: Arc::new(StaticSelector::new("m", "mock")),
+        providers: std::collections::HashMap::from([(
+            "mock".to_string(),
+            Arc::new(MockProvider::new()) as Arc<dyn teumi_core::ModelProvider>,
+        )]),
+        tools: Arc::new(ToolRegistry::new()),
+        store: Arc::new(InMemoryStore::default()),
+        config: EngineConfig::default(),
+    };
+    let session = SessionId::new_v4();
+    let ctx = ToolCtx {
+        engine: Some(Arc::new(engine)),
+        sandbox: teumi_core::SandboxPolicy::Off,
+        working_dir: dir.to_path_buf(),
+        session_id: Some(session),
+    };
+    (ctx, session)
+}
+
+async fn bash(ctx: &ToolCtx, args: Value) -> ToolOutcome {
+    BashTool.execute(args, ctx).await.expect("execute")
+}
+
+async fn settled(session: SessionId) -> Vec<jobs::JobNotice> {
+    for _ in 0..200 {
+        if jobs::has_notices(session) {
+            return jobs::take_notices(session);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no notice within 10s: {:?}", jobs::list(session));
+}
+
+fn log_text(session: SessionId) -> String {
+    std::fs::read_to_string(&jobs::list(session)[0].log).expect("log")
+}
+
+#[tokio::test]
+async fn it_returns_at_once_and_reports_the_end() {
+    let dir = tempdir().unwrap();
+    let (ctx, session) = ctx(dir.path());
+    let started = std::time::Instant::now();
+    let command = "echo one; sleep 1; echo two >&2; exit 3";
+    let out = bash(&ctx, json!({"command": command, "background": true})).await;
+    assert!(started.elapsed() < Duration::from_millis(900));
+    assert!(!out.is_error, "{out:?}");
+    assert!(
+        out.content.contains("started in the background as bg1"),
+        "{out:?}"
+    );
+    assert_eq!(out.meta.unwrap()["job"], "bg1");
+    assert_eq!(jobs::running(session).len(), 1);
+
+    let notices = settled(session).await;
+    assert_eq!(notices[0].state, JobState::Exited { code: Some(3) });
+    assert!(notices[0].text.contains("one\ntwo"), "{}", notices[0].text);
+    assert_eq!(log_text(session), "one\ntwo\n");
+    jobs::forget(session);
+}
+
+#[tokio::test]
+async fn a_command_out_of_time_goes_on_in_the_background() {
+    let dir = tempdir().unwrap();
+    let (ctx, session) = ctx(dir.path());
+    let command = "echo before; sleep 1; echo after; touch done";
+    let out = bash(&ctx, json!({"command": command, "timeout_ms": 300})).await;
+    assert!(!out.is_error, "{out:?}");
+    assert!(out.content.starts_with("before"), "{out:?}");
+    assert!(
+        out.content.contains("moved to the background as bg1"),
+        "{out:?}"
+    );
+    assert!(!out.content.contains("exit code"), "no verdict: {out:?}");
+
+    let notices = settled(session).await;
+    assert_eq!(notices[0].state, JobState::Exited { code: Some(0) });
+    assert!(dir.path().join("done").exists(), "it ran to its end");
+    assert_eq!(log_text(session), "before\nafter\n", "nothing lost");
+    jobs::forget(session);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_stop_and_a_dropped_session_end_the_whole_process_tree() {
+    fn alive(pid: &str) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").starts_with(" Z"))
+    }
+    let dir = tempdir().unwrap();
+    for forget in [false, true] {
+        let (ctx, session) = ctx(dir.path());
+        let pid_file = dir.path().join(format!("pid-{forget}"));
+        let command = format!("sleep 300 & echo $! > {}; wait", pid_file.display());
+        bash(&ctx, json!({"command": command, "background": true})).await;
+        let mut pid = String::new();
+        for _ in 0..200 {
+            pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+            if pid.ends_with('\n') {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pid = pid.trim();
+        assert!(alive(pid), "the grandchild started");
+        if forget {
+            assert_eq!(jobs::forget(session), 1);
+        } else {
+            jobs::stop(session, "bg1").unwrap();
+            assert_eq!(settled(session).await[0].state, JobState::Stopped);
+        }
+        for _ in 0..200 {
+            if !alive(pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!alive(pid), "forget={forget}: the grandchild is gone too");
+        jobs::forget(session);
+    }
+}
+
+#[tokio::test]
+async fn a_full_session_refuses_more_and_kills_at_the_timeout() {
+    let dir = tempdir().unwrap();
+    let (ctx, session) = ctx(dir.path());
+    let sleeper = json!({"command": "sleep 30", "background": true});
+    for _ in 0..jobs::MAX_RUNNING {
+        assert!(!bash(&ctx, sleeper.clone()).await.is_error);
+    }
+    let out = bash(&ctx, sleeper).await;
+    assert!(
+        out.is_error && out.content.contains("already run"),
+        "{out:?}"
+    );
+    let out = bash(&ctx, json!({"command": "sleep 30", "timeout_ms": 200})).await;
+    assert!(
+        out.is_error && out.content.contains("was killed"),
+        "{out:?}"
+    );
+    assert_eq!(jobs::forget(session), jobs::MAX_RUNNING);
+}
+
+#[tokio::test]
+async fn without_a_session_there_is_no_background() {
+    let dir = tempdir().unwrap();
+    let ctx = ToolCtx {
+        engine: None,
+        sandbox: teumi_core::SandboxPolicy::Off,
+        working_dir: dir.path().to_path_buf(),
+        session_id: None,
+    };
+    let out = bash(&ctx, json!({"command": "sleep 1", "background": true})).await;
+    assert!(
+        out.is_error && out.content.contains("need a session"),
+        "{out:?}"
+    );
+}
