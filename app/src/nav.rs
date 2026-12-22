@@ -24,7 +24,8 @@ use teumi_mobile_core::view::{
 };
 use teumi_mobile_core::view::{
     cloud_account_remove_text, credential_remove_confirm_text, find_model, model_matches,
-    ModelMatch, PersonaRowView, SkillRowView, SKILLS_TITLE, STYLE_TITLE,
+    ModelMatch, PersonaRowView, RewindRowView, SkillRowView, REWIND_BOTH_LABEL, REWIND_FILES_LABEL,
+    REWIND_TALK_LABEL, REWIND_TITLE, REWIND_WHAT_TITLE, SKILLS_TITLE, STYLE_TITLE,
 };
 use teumi_mobile_core::{
     phase_next, ApprovalModeWire, Effort, SandboxPolicy, ViewModelSnapshot, EFFORT_UNSET_LABEL,
@@ -245,6 +246,12 @@ pub enum PickerKind {
     /// Skills (`/skills`): a dot marks the ones the model sees, Enter turns
     /// one over and the list stays open.
     Skills,
+    /// Where to go back to (`/rewind`): this session's messages, then the
+    /// branches earlier rewinds left. Enter asks what goes back.
+    Rewind,
+    /// The answer to that: conversation, files or both, back to before the
+    /// log event `at`.
+    RewindWhat { at: u64 },
 }
 
 /// One picker row: its label, whether it is the current value (drawn with a
@@ -270,6 +277,7 @@ pub struct PickerNow {
     pub persona: Option<String>,
     pub styles: Vec<PersonaRowView>,
     pub skills: Vec<SkillRowView>,
+    pub rewinds: Vec<RewindRowView>,
 }
 
 /// The theme change the view applies once: `seq` rises by one per change, and
@@ -291,6 +299,8 @@ pub fn picker_title(kind: PickerKind) -> &'static str {
         PickerKind::Theme => SETTING_THEME_LABEL,
         PickerKind::Style => STYLE_TITLE,
         PickerKind::Skills => SKILLS_TITLE,
+        PickerKind::Rewind => REWIND_TITLE,
+        PickerKind::RewindWhat { .. } => REWIND_WHAT_TITLE,
     }
 }
 
@@ -395,6 +405,29 @@ pub fn picker_rows(kind: PickerKind, now: &PickerNow) -> Vec<PickerRow> {
                 }),
             })
             .collect(),
+        PickerKind::Rewind => now
+            .rewinds
+            .iter()
+            .map(|point| {
+                // With no file changed since, only the conversation can go.
+                let action = if point.files == 0 {
+                    UiAction::Rewind { at: point.at, conversation: true, files: false }
+                } else {
+                    UiAction::Nav(NavStep::OpenPicker(PickerKind::RewindWhat { at: point.at }))
+                };
+                row(point.text.clone(), false, action)
+            })
+            .collect(),
+        PickerKind::RewindWhat { at } => [
+            (REWIND_BOTH_LABEL, true, true),
+            (REWIND_TALK_LABEL, true, false),
+            (REWIND_FILES_LABEL, false, true),
+        ]
+        .into_iter()
+        .map(|(label, conversation, files)| {
+            row(label.to_string(), false, UiAction::Rewind { at, conversation, files })
+        })
+        .collect(),
         PickerKind::Theme => CHOICES
             .into_iter()
             .map(|choice| {
@@ -816,6 +849,9 @@ pub struct Nav {
     styles: Vec<PersonaRowView>,
     skills: Vec<SkillRowView>,
     skills_note: String,
+    /// The `/rewind` rows, and the line above them.
+    rewinds: Vec<RewindRowView>,
+    rewind_note: String,
     /// When the last task status refresh was asked for (Tasks only).
     task_refresh_at: Option<Instant>,
     /// How many task rows the refreshes so far have been asked to cover.
@@ -1066,6 +1102,8 @@ impl Nav {
         self.styles = snapshot.styles.clone();
         self.skills = snapshot.skills.clone();
         self.skills_note = snapshot.skills_note.clone();
+        self.rewinds = snapshot.rewinds.clone();
+        self.rewind_note = snapshot.rewind_note.clone();
         // The core's rows (text and summary): this session's background
         // commands, then the task sessions, whose branch comes from the
         // session list.
@@ -1924,6 +1962,12 @@ impl Nav {
                         self.selected = 0;
                         return vec![UiAction::ListSkills];
                     }
+                    PickerKind::Rewind => {
+                        // The rows of an earlier look are not shown.
+                        self.rewinds.clear();
+                        self.rewind_note.clear();
+                        return vec![UiAction::ListRewinds];
+                    }
                     _ => {}
                 }
             }
@@ -2014,8 +2058,13 @@ impl Nav {
     /// list goes on past the rows on screen.
     fn picker_note(&self, rows: usize) -> String {
         let mut parts = Vec::new();
-        if self.picker == Some(PickerKind::Skills) && !self.skills_note.is_empty() {
-            parts.push(self.skills_note.clone());
+        let note = match self.picker {
+            Some(PickerKind::Skills) => &self.skills_note,
+            Some(PickerKind::Rewind) => &self.rewind_note,
+            _ => "",
+        };
+        if !note.is_empty() {
+            parts.push(note.to_string());
         }
         if rows > PICKER_SLOTS {
             parts.push(format!("{rows} rows: type to filter."));
@@ -2034,6 +2083,7 @@ impl Nav {
             persona: self.persona.clone(),
             styles: self.styles.clone(),
             skills: self.skills.clone(),
+            rewinds: self.rewinds.clone(),
         }
     }
 
@@ -3492,6 +3542,37 @@ mod picker_tests {
         assert!(!view.picker[1].enabled);
         assert!(nav.apply(NavStep::PickRow(1)).is_empty());
         assert_eq!(nav.top(), Screen::Picker);
+    }
+
+    #[test]
+    fn rewind_asks_what_goes_back_only_when_files_changed() {
+        let row = |at, text: &str, files| RewindRowView { at, text: text.into(), files };
+        let mut snap = base();
+        snap.rewinds = vec![row(9, "old rows", 1)];
+        let mut nav = Nav::default();
+        nav.observe(&snap);
+        let asked = nav.apply(NavStep::OpenPicker(PickerKind::Rewind));
+        assert_eq!(asked, vec![UiAction::ListRewinds]);
+        assert!(labels(&nav).is_empty(), "an earlier look's rows are gone");
+        snap.rewinds = vec![row(12, "second - 2 files changed since", 2), row(0, "first", 0)];
+        snap.rewind_note = "Newest first.".into();
+        nav.observe(&snap);
+        assert_eq!(nav.view().picker_note, "Newest first.");
+
+        // Nothing but the conversation can go back: no second question.
+        let sent = nav.apply(NavStep::PickRow(1));
+        assert_eq!(sent, vec![UiAction::Rewind { at: 0, conversation: true, files: false }]);
+        assert_eq!(nav.top(), Screen::Chat);
+
+        nav.apply(NavStep::OpenPicker(PickerKind::Rewind));
+        nav.observe(&snap);
+        assert!(nav.apply(NavStep::PickRow(0)).is_empty());
+        assert_eq!(nav.top(), Screen::Picker);
+        assert_eq!(labels(&nav), [REWIND_BOTH_LABEL, REWIND_TALK_LABEL, REWIND_FILES_LABEL]);
+        assert_eq!(nav.view().selected, 0);
+        let sent = nav.apply(NavStep::PickRow(0));
+        assert_eq!(sent, vec![UiAction::Rewind { at: 12, conversation: true, files: true }]);
+        assert_eq!(nav.top(), Screen::Chat);
     }
 
     #[test]

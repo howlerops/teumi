@@ -697,6 +697,35 @@ pub enum Payload {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         command_rows: Vec<CommandWire>,
     },
+    /// Ask where a session can go back to, answered by `rewind_points`.
+    /// Clients send it when the `/rewind` screen opens.
+    RewindPointsReq { session_id: Uuid },
+    /// The reply to `rewind_points_req`. UI effect (every client): the
+    /// `/rewind` screen lists `points` in the order given (the
+    /// conversation's messages, newest first, then the branches earlier
+    /// rewinds left).
+    RewindPoints {
+        session_id: Uuid,
+        points: Vec<RewindPointWire>,
+    },
+    /// Go back to just before log event `at` (a `rewind_points` row): the
+    /// conversation, the files, or both. Refused while a run is active.
+    /// Answered by `rewound`; every attached client gets a fresh `snapshot`.
+    Rewind {
+        session_id: Uuid,
+        at: u64,
+        conversation: bool,
+        files: bool,
+    },
+    /// The reply to `rewind`. UI effect: `text` as a note, and `prompt` (the
+    /// message the conversation is back before) goes into an empty composer,
+    /// to send again or change. A client that asked nothing never gets it.
+    Rewound {
+        session_id: Uuid,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+    },
     /// An informational toast/scrollback note (slash-command results).
     Note { text: String },
     /// Answer to `ping`.
@@ -965,6 +994,30 @@ pub struct CommandWire {
     /// One line, sanitized for display. Empty when the file has none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
+}
+
+/// One place to go back to (a `rewind_points` row).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindPointWire {
+    /// What `rewind` takes.
+    pub at: u64,
+    /// The message, on one line and cut, sanitized for display. For a
+    /// branch, its last message.
+    pub text: String,
+    /// The user turn, as `fork` counts them; 0 for a branch.
+    #[serde(default, skip_serializing_if = "is_zero_turn")]
+    pub turn: u32,
+    /// How many messages a branch that a rewind left holds; absent for a
+    /// message of the conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<u32>,
+    /// Files that differ now from how they stood then.
+    #[serde(default, skip_serializing_if = "is_zero_turn")]
+    pub files: u32,
+}
+
+fn is_zero_turn(n: &u32) -> bool {
+    *n == 0
 }
 
 /// One skill (a `skills` row).

@@ -303,8 +303,8 @@ async fn checkpoint_then_rewind_restores_file_and_truncates_transcript() {
         teumi_core::rewind::rewind_last_checkpoint(store.as_ref(), summary.session_id, dir.path())
             .await
             .unwrap();
-    assert_eq!(outcome.restored_path, "cfg.txt");
-    assert!(!outcome.deleted);
+    assert_eq!(outcome.restored, ["cfg.txt"]);
+    assert!(outcome.deleted.is_empty());
     assert_eq!(
         std::fs::read_to_string(dir.path().join("cfg.txt")).unwrap(),
         "original"
@@ -372,7 +372,7 @@ async fn rewind_deletes_files_the_agent_created() {
         teumi_core::rewind::rewind_last_checkpoint(store.as_ref(), summary.session_id, dir.path())
             .await
             .unwrap();
-    assert!(outcome.deleted);
+    assert_eq!(outcome.deleted, outcome.restored);
     assert!(!dir.path().join("new.txt").exists());
 }
 

@@ -426,6 +426,13 @@ impl Driver {
                 Err(reason) => self.client.note_local_error(reason),
             }
         }
+        // The message a rewind went back before is the user's to change and
+        // send again, unless they have typed something else.
+        if let Some(prompt) = self.client.take_rewind_prompt() {
+            if crate::chat::composer_text().trim().is_empty() {
+                crate::chat::offer_text(prompt);
+            }
+        }
         for alert in self.client.take_alerts() {
             push_alert(alert);
         }
@@ -843,6 +850,8 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::SetPersona(name) => client.set_persona(name),
         UiAction::SetStyle(name) => client.set_style(name),
         UiAction::ListSkills => client.request_skills(),
+        UiAction::ListRewinds => client.request_rewind_points(),
+        UiAction::Rewind { at, conversation, files } => client.rewind(at, conversation, files),
         UiAction::SetSkillHidden { name, hidden } => client.set_skill_hidden(name, hidden),
         UiAction::Reload => client.reload(),
         // The host sets the quit flag and never forwards it.

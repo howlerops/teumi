@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod branch;
 pub mod brand;
 mod timestamp;
 pub use timestamp::{whole_days, Timestamp};
@@ -87,13 +88,17 @@ pub fn replayable_blocks<'a>(
 }
 
 impl SessionEvent {
-    /// Drop the provider-native blocks of a message before the event leaves
-    /// the server (H7b-2, PLAN 10.7 rule 6). Clients never see
-    /// `provider_blocks`: snapshots, live frames and ACP call this at the
-    /// send boundary; the stored line keeps them.
+    /// Drop what only the server needs before the event leaves it (H7b-2,
+    /// PLAN 10.7 rule 6): the provider-native blocks of a message, and the
+    /// file content a checkpoint keeps. Snapshots, live frames and ACP call
+    /// this at the send boundary; the stored line keeps them.
     pub fn strip_provider_blocks(&mut self) {
-        if let SessionEvent::Message { message, .. } = self {
-            message.provider_blocks.clear();
+        match self {
+            SessionEvent::Message { message, .. } => message.provider_blocks.clear(),
+            SessionEvent::Checkpoint {
+                prior_content_b64, ..
+            } => *prior_content_b64 = None,
+            _ => {}
         }
     }
 }
@@ -429,7 +434,8 @@ pub enum SessionEvent {
     ///   a regular file, exceeded the 256KB snapshot cap, or was unreadable;
     ///   rewind refuses and changes nothing.
     ///
-    /// Bash mutations are a documented v1 limitation — use git.
+    /// A shell command's and a merge's files are recorded once it has ended,
+    /// before its `ToolResult`.
     Checkpoint {
         path: String,
         prior_content_b64: Option<String>,
@@ -472,6 +478,23 @@ pub enum SessionEvent {
     /// corrupt one (the store's usual warn-and-skip).
     Progress {
         text: String,
+    },
+    /// The user rewound the session (additive): the conversation, the files
+    /// or both. The log keeps everything; see [`branch`].
+    ///
+    /// `at` is the log index whose earlier state the conversation goes on
+    /// from; `None` leaves the conversation alone (only files went back).
+    /// `files` are the paths put back. `note` is for the model: what it must
+    /// know about the files that the conversation does not say; empty = the
+    /// two match. The files' content just before the rewind is in the
+    /// `Checkpoint` events right above, so a rewind can be undone.
+    Rewound {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        note: String,
     },
 }
 

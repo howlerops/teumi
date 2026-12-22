@@ -352,6 +352,13 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         // personas).
         | Payload::PersonasReq {}
         | Payload::AuthProvidersReq {} => Ok(Owner),
+        Payload::RewindPointsReq { session_id } | Payload::Rewind { session_id, .. } => {
+            if own(session_id) {
+                Ok(Owner)
+            } else {
+                Err(OTHER_SESSION)
+            }
+        }
         Payload::SkillsReq { session_id } => match session_id {
             Some(id) if own(id) => Ok(Owner),
             _ => Err(OTHER_SESSION),
@@ -410,6 +417,8 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Models { .. }
         | Payload::Personas { .. }
         | Payload::Skills { .. }
+        | Payload::RewindPoints { .. }
+        | Payload::Rewound { .. }
         | Payload::Reloaded { .. }
         | Payload::Note { .. }
         | Payload::Pong {}
@@ -819,6 +828,33 @@ async fn dispatch_frame(
         }
         Payload::PersonasReq {} => {
             handle_personas_req(state, ctx, request_id);
+        }
+        Payload::RewindPointsReq { session_id } => {
+            let answer = match crate::rewind::point_rows(state, session_id).await {
+                Ok(points) => reply(
+                    request_id,
+                    Some(session_id),
+                    Payload::RewindPoints { session_id, points },
+                ),
+                Err(e) => error(request_id, e.to_string()),
+            };
+            send(ctx, answer);
+        }
+        Payload::Rewind {
+            session_id,
+            at,
+            conversation,
+            files,
+        } => {
+            let scope = teumi_core::rewind::RewindScope {
+                conversation,
+                files,
+            };
+            let answer = match crate::rewind::rewind(state, session_id, at, scope).await {
+                Ok(payload) => reply(request_id, Some(session_id), payload),
+                Err(text) => error(request_id, text),
+            };
+            send(ctx, answer);
         }
         Payload::SkillsReq { session_id } => {
             send_skills(state, ctx, request_id, session_id);
@@ -1538,7 +1574,8 @@ async fn handle_fork(
         Ok(events) => {
             // An out-of-range turn is refused before any copy, with the
             // plain core message (the turn list is the caller's own input).
-            if let Err(e) = teumi_core::rewind::fork_cut(&events, turn) {
+            let live = teumi_core::branch::live_events(&events);
+            if let Err(e) = teumi_core::rewind::fork_cut(&live, turn) {
                 let message = match e {
                     teumi_core::Error::Session(text) => text,
                     other => other.to_string(),
@@ -2601,11 +2638,7 @@ async fn attach(
     // watermark; the append lock still held makes the persisted log match it.
     let (watermark, live) = handle.snapshot_point();
     drop(append_guard);
-    // Provider blocks never leave the server (H7b-2): strip at the send.
-    let mut events = events;
-    events
-        .iter_mut()
-        .for_each(teumi_core::SessionEvent::strip_provider_blocks);
+    let events = crate::rewind::wire_events(&events);
     let snapshot = Frame {
         id: request_id,
         session: Some(session_id),
@@ -2745,6 +2778,10 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Models { .. } => "models",
         Payload::PersonasReq {} => "personas_req",
         Payload::Personas { .. } => "personas",
+        Payload::RewindPointsReq { .. } => "rewind_points_req",
+        Payload::RewindPoints { .. } => "rewind_points",
+        Payload::Rewind { .. } => "rewind",
+        Payload::Rewound { .. } => "rewound",
         Payload::SkillsReq { .. } => "skills_req",
         Payload::Skills { .. } => "skills",
         Payload::SetSkillHidden { .. } => "set_skill_hidden",
@@ -3521,6 +3558,21 @@ mod tests {
                 [false, true, false, false],
             ),
             (
+                "rewind_points_req",
+                Payload::RewindPointsReq { session_id: own },
+                [false, true, false, false],
+            ),
+            (
+                "rewind",
+                Payload::Rewind {
+                    session_id: own,
+                    at: 0,
+                    conversation: true,
+                    files: true,
+                },
+                [false, true, false, false],
+            ),
+            (
                 "skills_req",
                 Payload::SkillsReq {
                     session_id: Some(own),
@@ -3587,6 +3639,8 @@ mod tests {
         "router_defaults_req",
         "models_req",
         "personas_req",
+        "rewind_points_req",
+        "rewind",
         "skills_req",
         "set_skill_hidden",
         "reload",
