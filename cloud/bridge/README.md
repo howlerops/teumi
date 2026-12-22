@@ -81,7 +81,7 @@ first (see Web app above), then:
 
 ```sh
 npx wrangler login   # once, with your own account
-npx wrangler deploy --env production  # https://bridge.howlerops.com (also https://teumi-bridge.<you>.workers.dev)
+npx wrangler deploy --env production  # https://bridge.howlerops.com (also https://modron-bridge.<you>.workers.dev)
 ```
 
 Then from the machine running `teumi serve`:

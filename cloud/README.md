@@ -9,7 +9,7 @@ teumi protocol between `teumi serve` (any machine) and any browser.
 ```sh
 cd cloud/bridge
 npx wrangler login    # once
-npx wrangler deploy --env production   # https://bridge.howlerops.com (also https://teumi-bridge.<you>.workers.dev)
+npx wrangler deploy --env production   # https://bridge.howlerops.com (also https://modron-bridge.<you>.workers.dev)
 ```
 
 ## Open a session from anywhere
