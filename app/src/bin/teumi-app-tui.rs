@@ -9,6 +9,7 @@
 //! Ctrl+C interrupts a running turn; a second Ctrl+C within two seconds, or
 //! Ctrl+C when idle, exits. Esc also exits while the connection is being
 //! retried. Bracketed paste is on, so a pasted block arrives as one input.
+//! The mouse is on: the wheel scrolls and a drag copies (`teumi_app::mouse`).
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
@@ -37,13 +38,16 @@ mod terminal {
             PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
         },
         execute,
+        style::Print,
         terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
     };
     use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root, RunEvent};
     use ratatui::{backend::CrosstermBackend, widgets::Paragraph, Terminal};
     use teumi_app::{
         chat::link,
+        clipboard,
         demo::Player,
+        mouse::{self, Capture, Select, Selected},
         session::{self, Live, LiveOptions, Status},
         startup::{self, Args, Plan, ServerChild, ServerSpec},
         App,
@@ -139,8 +143,10 @@ mod terminal {
         RawOn,
         AltOn,
         PasteOn,
+        MouseOn(Capture),
         KeysOn,
         KeysOff,
+        MouseOff(Capture),
         PasteOff,
         AltOff,
         RawOff,
@@ -149,8 +155,8 @@ mod terminal {
     /// The steps after raw mode is on, in order. Raw mode comes first because
     /// the keyboard query reads the terminal's reply; the enhancement flags
     /// only when the terminal reports it can take them.
-    fn setup_steps(keyboard: bool) -> Vec<Step> {
-        let mut steps = vec![Step::AltOn, Step::PasteOn];
+    fn setup_steps(keyboard: bool, capture: Capture) -> Vec<Step> {
+        let mut steps = vec![Step::AltOn, Step::PasteOn, Step::MouseOn(capture)];
         if keyboard {
             steps.push(Step::KeysOn);
         }
@@ -158,18 +164,22 @@ mod terminal {
     }
 
     /// The restore steps, in the order they run: the reverse of the setup,
-    /// with the keyboard flags popped only when they were pushed.
-    fn restore_steps(keyboard: bool) -> Vec<Step> {
+    /// with the keyboard flags popped and the mouse given back only when the
+    /// setup took them.
+    fn restore_steps(keyboard: bool, capture: Option<Capture>) -> Vec<Step> {
         let mut steps = Vec::new();
         if keyboard {
             steps.push(Step::KeysOff);
         }
+        steps.extend(capture.map(Step::MouseOff));
         steps.extend([Step::PasteOff, Step::AltOff, Step::RawOff]);
         steps
     }
 
     /// Whether the keyboard enhancement flags are pushed (restored on exit).
     static KEYS_PUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// What was asked of the mouse (given back on exit).
+    static CAPTURED: std::sync::Mutex<Option<Capture>> = std::sync::Mutex::new(None);
 
     fn run_steps(steps: &[Step]) -> io::Result<()> {
         let mut out = io::stdout();
@@ -185,6 +195,8 @@ mod terminal {
                     )
                 )?,
                 Step::KeysOff => execute!(out, PopKeyboardEnhancementFlags)?,
+                Step::MouseOn(capture) => execute!(out, mouse::Start(*capture))?,
+                Step::MouseOff(capture) => execute!(out, mouse::Stop(*capture))?,
                 Step::PasteOff => execute!(out, DisableBracketedPaste)?,
                 Step::AltOff => execute!(out, LeaveAlternateScreen)?,
                 Step::RawOff => terminal::disable_raw_mode()?,
@@ -193,13 +205,15 @@ mod terminal {
         Ok(())
     }
 
-    /// Raw mode, alternate screen, bracketed paste, and (when the terminal
-    /// supports it, silently otherwise) the keyboard flags that make Shift+Enter
-    /// reportable. Returns whether the flags were pushed.
-    fn enter_terminal() -> io::Result<bool> {
+    /// Raw mode, alternate screen, bracketed paste, the mouse, and (when the
+    /// terminal supports it, silently otherwise) the keyboard flags that make
+    /// Shift+Enter reportable. Returns whether the flags were pushed.
+    fn enter_terminal(capture: Capture) -> io::Result<bool> {
         run_steps(&[Step::RawOn])?;
         let keyboard = terminal::supports_keyboard_enhancement().unwrap_or(false);
-        run_steps(&setup_steps(keyboard))?;
+        // Before the steps: a failure half way still gives the mouse back.
+        *CAPTURED.lock().unwrap_or_else(|e| e.into_inner()) = Some(capture);
+        run_steps(&setup_steps(keyboard, capture))?;
         KEYS_PUSHED.store(keyboard, std::sync::atomic::Ordering::SeqCst);
         Ok(keyboard)
     }
@@ -209,7 +223,73 @@ mod terminal {
     /// panic hook calls it too).
     fn restore_terminal() {
         let keyboard = KEYS_PUSHED.swap(false, std::sync::atomic::Ordering::SeqCst);
-        let _ = run_steps(&restore_steps(keyboard));
+        let capture = CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let _ = run_steps(&restore_steps(keyboard, capture));
+    }
+
+    /// The signals that end or stop the app from outside. Without a handler
+    /// they would leave the shell with the mouse still reporting, which types
+    /// junk into it at every move.
+    #[cfg(unix)]
+    struct Signals {
+        end: Arc<std::sync::atomic::AtomicBool>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[cfg(unix)]
+    impl Signals {
+        fn install() -> io::Result<Self> {
+            use signal_hook::{consts, flag};
+            let this = Self { end: Arc::default(), stop: Arc::default() };
+            for signal in [consts::SIGTERM, consts::SIGHUP, consts::SIGINT] {
+                // A second one ends the app at once, should the loop hang.
+                flag::register_conditional_shutdown(signal, 1, Arc::clone(&this.end))?;
+                flag::register(signal, Arc::clone(&this.end))?;
+            }
+            flag::register(consts::SIGTSTP, Arc::clone(&this.stop))?;
+            Ok(this)
+        }
+
+        fn end(&self) -> bool {
+            self.end.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Stops when asked to, with the shell's terminal back, and takes the
+        /// terminal again on the way back. True when it did.
+        fn stopped(&self, capture: Capture) -> io::Result<bool> {
+            if !self.stop.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Ok(false);
+            }
+            restore_terminal();
+            signal_hook::low_level::emulate_default_handler(signal_hook::consts::SIGTSTP)?;
+            enter_terminal(capture)?;
+            Ok(true)
+        }
+    }
+
+    #[cfg(not(unix))]
+    struct Signals;
+
+    #[cfg(not(unix))]
+    impl Signals {
+        fn install() -> io::Result<Self> {
+            Ok(Self)
+        }
+        fn end(&self) -> bool {
+            false
+        }
+        fn stopped(&self, _: Capture) -> io::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    /// The next event: the one kept from the last round, else what arrives
+    /// within `wait`.
+    fn next_event(kept: &mut Option<Event>, wait: Duration) -> io::Result<Option<Event>> {
+        if let Some(event) = kept.take() {
+            return Ok(Some(event));
+        }
+        Ok(if event::poll(wait)? { Some(event::read()?) } else { None })
     }
 
     /// Restores the terminal before the default panic report is printed, so
@@ -420,20 +500,44 @@ mod terminal {
         view.set_focused(true);
 
         let mut live = live;
-        enter_terminal()?;
+        let settings = mouse::Settings::load();
+        let capture = settings.capture();
+        let signals = Signals::install()?;
+        enter_terminal(capture)?;
         if let Ok((cols, _)) = crossterm::terminal::size() {
             teumi_app::chat::set_term_cols(usize::from(cols));
         }
         let (start, mut demo) = (Instant::now(), Player::default());
         let mut last_ctrl_c: Option<Instant> = None;
+        let mut kept: Option<Event> = None;
+        // Shared by the draw (the highlight) and the events (the drag).
+        let select = std::cell::RefCell::new(Select::default());
+        let mut copying: Option<(mpsc::Receiver<bool>, String)> = None;
         let result = (|| -> io::Result<()> {
             let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-            teumi_app::plain::run_app(&mut term, &mut view, |wait| {
-                if status.fatal().is_some() || teumi_app::chat::quit_requested() {
+            let paint = |frame: &mut ratatui::buffer::Buffer| select.borrow_mut().paint(frame);
+            teumi_app::plain::run_app(&mut term, &mut view, paint, |wait| {
+                if status.fatal().is_some() || teumi_app::chat::quit_requested() || signals.end() {
                     return Ok(RunEvent::Exit);
+                }
+                if signals.stopped(capture)? {
+                    // A focus report repaints every cell: the shell drew over them.
+                    select.borrow_mut().cancel();
+                    kept = Some(Event::FocusGained);
+                    return Ok(RunEvent::Input(Input::Focus(false)));
                 }
                 let mut redraw = wake_rx.try_iter().count() > 0;
                 redraw |= host.tick_now();
+                redraw |= select.borrow_mut().expire(Instant::now());
+                match copying.as_ref().map(|(done, _)| done.try_recv()) {
+                    None | Some(Err(mpsc::TryRecvError::Empty)) => {}
+                    Some(done) => {
+                        if let (Some((_, text)), false) = (copying.take(), done.unwrap_or(false)) {
+                            // No tool here can: the terminal may.
+                            execute!(io::stdout(), Print(clipboard::osc52(&text)))?;
+                        }
+                    }
+                }
                 match live.as_mut() {
                     Some(live) => redraw |= live.pump(&mut host),
                     None => {
@@ -447,8 +551,38 @@ mod terminal {
                     Some(tick) => wait.min(tick),
                     None => wait,
                 };
-                if !redraw && event::poll(wait)? {
-                    return Ok(match event::read()? {
+                if redraw {
+                    // Input that waits is read next round, after the frame.
+                    return Ok(RunEvent::Redraw);
+                }
+                if let Some(event) = next_event(&mut kept, wait)? {
+                    // The wheel, and all of a flick at once. It has its own
+                    // way to the host and never passes for an arrow key.
+                    if let Some(step) = mouse::wheel_step(&event) {
+                        let (steps, rest) =
+                            mouse::drain_wheel(step, || next_event(&mut None, Duration::ZERO))?;
+                        kept = rest;
+                        select.borrow_mut().cancel();
+                        host.wheel_steps(steps, settings.scroll_lines);
+                        return Ok(RunEvent::Redraw);
+                    }
+                    if matches!(event, Event::Key(_) | Event::Paste(_)) {
+                        select.borrow_mut().cancel();
+                    }
+                    return Ok(match event {
+                        Event::Mouse(m) => {
+                            let selected = select.borrow_mut().event(m, Instant::now());
+                            match selected {
+                                Selected::Nothing => RunEvent::Idle,
+                                Selected::Changed => RunEvent::Redraw,
+                                Selected::Copy(text) => {
+                                    host.note(&mouse::copied_note(&text));
+                                    copying = Some((clipboard::copy(text.clone()), text));
+                                    RunEvent::Redraw
+                                }
+                            }
+                        }
+                        Event::FocusGained => RunEvent::Input(Input::Focus(true)),
                         Event::Key(k)
                             if k.kind == KeyEventKind::Press
                                 && k.code == K::Char('c')
@@ -479,13 +613,14 @@ mod terminal {
                         }
                         Event::Paste(text) => RunEvent::Input(Input::Paste(text)),
                         Event::Resize(cols, _) => {
+                            select.borrow_mut().cancel();
                             host.resized(usize::from(cols));
                             RunEvent::Redraw
                         }
                         _ => RunEvent::Idle,
                     });
                 }
-                Ok(if redraw { RunEvent::Redraw } else { RunEvent::Idle })
+                Ok(RunEvent::Idle)
             })
         })();
         let session = host.session();
@@ -548,11 +683,12 @@ mod terminal {
 
         #[test]
         fn the_terminal_is_restored_in_the_mirror_order_of_its_setup() {
-            for keyboard in [false, true] {
+            let modes = [Capture::Mouse, Capture::Off];
+            for (keyboard, capture) in [false, true].into_iter().zip(modes) {
                 // Setup is raw mode, then setup_steps; restore must undo each
                 // of them, in reverse order, and pop only what was pushed.
                 let mut setup = vec![Step::RawOn];
-                setup.extend(setup_steps(keyboard));
+                setup.extend(setup_steps(keyboard, capture));
                 let undone: Vec<Step> = setup
                     .iter()
                     .rev()
@@ -560,15 +696,20 @@ mod terminal {
                         Step::RawOn => Step::RawOff,
                         Step::AltOn => Step::AltOff,
                         Step::PasteOn => Step::PasteOff,
+                        Step::MouseOn(capture) => Step::MouseOff(*capture),
                         Step::KeysOn => Step::KeysOff,
                         other => panic!("setup has a restore step: {other:?}"),
                     })
                     .collect();
-                assert_eq!(restore_steps(keyboard), undone, "keyboard={keyboard}");
+                assert_eq!(
+                    restore_steps(keyboard, Some(capture)),
+                    undone,
+                    "keyboard={keyboard} {capture:?}"
+                );
             }
             // Without the terminal's support nothing is pushed or popped.
-            assert!(!setup_steps(false).contains(&Step::KeysOn));
-            assert!(!restore_steps(false).contains(&Step::KeysOff));
+            assert!(!setup_steps(false, Capture::Mouse).contains(&Step::KeysOn));
+            assert!(!restore_steps(false, None).contains(&Step::KeysOff));
         }
 
         #[test]

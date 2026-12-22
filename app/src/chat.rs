@@ -433,6 +433,8 @@ const TOOL_PANEL_H: f32 = (TOOL_PANEL_SLOTS + 1) as f32 * COMPOSER_LINE_H;
 pub const COMPOSER_MAX_LINES: usize = 6;
 /// One composer line in logical pixels.
 const COMPOSER_LINE_H: f32 = 18.0;
+/// One terminal row in logical pixels (NSH's default cell height).
+const CELL_H: f32 = 16.0;
 
 /// The composer text, mirrored from the view so the host can read it for a
 /// revise note (the host filters keys before the composer sees them).
@@ -454,6 +456,8 @@ static NEW_BELOW: AtomicBool = AtomicBool::new(false);
 /// The transcript's line count, as the view last laid it out (the host
 /// needs it to place the top of the transcript).
 static LINE_TOTAL: AtomicUsize = AtomicUsize::new(0);
+/// The terminal width those lines were wrapped for.
+static LINE_COLS: AtomicUsize = AtomicUsize::new(0);
 
 /// Sent inputs kept for recall.
 use crate::clock::Instant;
@@ -1955,6 +1959,10 @@ impl Host {
         {
             self.clear_floor = 0;
         }
+        if raw.session_id != self.view_session && scroll_offset() > 0 {
+            // Another session's transcript opens at its newest row.
+            self.scroll(ScrollStep::Bottom);
+        }
         self.view_session = raw.session_id;
         if raw.last_note != self.note_text {
             self.note_text = raw.last_note.clone();
@@ -2452,6 +2460,43 @@ impl Host {
         }
     }
 
+    /// The terminal's wheel: `steps` wheel events (positive toward the older
+    /// end), each worth `lines` rows of text. It scrolls what is on screen
+    /// and never reaches the composer, so a recalled or typed message stays
+    /// as it is: the transcript on Chat and Agent, the open tool panel, the
+    /// help rows; on a list it moves the selection one row a step, as the
+    /// list has no scroll position of its own. A question, a form or a key
+    /// entry on a list holds the selection still.
+    pub fn wheel_steps(&mut self, steps: isize, lines: usize) {
+        if steps == 0 {
+            return;
+        }
+        let rows = steps.saturating_mul(lines.max(1) as isize);
+        match self.nav.top() {
+            Screen::Chat if self.tool_panel.is_some() => self.tools_step(ToolsStep::Move(-rows)),
+            Screen::Chat | Screen::Agent => self.scroll(ScrollStep::Lines(rows)),
+            Screen::Help => self.nav_step(NavStep::HelpScroll(-rows)),
+            Screen::Sessions
+            | Screen::Settings
+            | Screen::Models
+            | Screen::Picker
+            | Screen::Auth
+            | Screen::Automations
+            | Screen::Tasks
+                if !self.nav.confirming() && !self.nav.form_open() && !self.nav.auth_keying() =>
+            {
+                self.nav_step(NavStep::Move(-steps));
+            }
+            _ => {}
+        }
+    }
+
+    /// A short note in the status rows, gone by itself after a while.
+    pub fn note(&mut self, text: &str) {
+        self.local_note = Some((text.to_string(), Instant::now()));
+        self.republish();
+    }
+
     /// Shows the theme in use at startup (the saved choice, not saved again).
     pub fn restore_theme(&mut self, choice: Choice) {
         self.nav.restore_theme(choice);
@@ -2462,22 +2507,31 @@ impl Host {
     /// the newest row. The view scrolls to it once per step (SCROLL_SEQ).
     fn scroll(&mut self, step: ScrollStep) {
         let total = LINE_TOTAL.load(Ordering::SeqCst);
-        let current = scroll_offset();
-        let next = match step {
-            ScrollStep::Up => current.saturating_add(SCROLL_PAGE).min(total.saturating_sub(1)),
-            ScrollStep::Down => current.saturating_sub(SCROLL_PAGE),
-            ScrollStep::Top => total.saturating_sub(1),
-            ScrollStep::Bottom => 0,
-            ScrollStep::Lines(rows) => {
-                let moved = current as isize + rows;
-                moved.clamp(0, total.saturating_sub(1) as isize) as usize
+        let top = top_offset(total, VISIBLE_ROWS.load(Ordering::SeqCst), WEB_CONTROLS);
+        // One lock for the read and the write: the view moves the offset too,
+        // when rows arrive ([`set_line_total`]).
+        let next = {
+            let mut offset = SCROLL_OFFSET.lock().unwrap_or_else(|e| e.into_inner());
+            let next = match step {
+                ScrollStep::Up => offset.saturating_add(SCROLL_PAGE).min(top),
+                ScrollStep::Down => offset.saturating_sub(SCROLL_PAGE),
+                ScrollStep::Top => top,
+                ScrollStep::Bottom => 0,
+                ScrollStep::Lines(rows) => {
+                    (*offset as isize).saturating_add(rows).clamp(0, top as isize) as usize
+                }
+            };
+            // The wheel turned on at the newest row: nothing to draw.
+            if matches!(step, ScrollStep::Lines(_)) && next == 0 && *offset == 0 {
+                return;
             }
+            *offset = next;
+            SCROLL_SEQ.fetch_add(1, Ordering::SeqCst);
+            next
         };
-        set_scroll_offset(next);
         if next == 0 {
             NEW_BELOW.store(false, Ordering::SeqCst);
         }
-        SCROLL_SEQ.fetch_add(1, Ordering::SeqCst);
         self.notify();
     }
 
@@ -2557,9 +2611,66 @@ pub(crate) fn record_sent(text: &str) {
     set_history_pos(None);
 }
 
-/// The view reports how many lines the transcript holds now.
-pub(crate) fn set_line_total(lines: usize) {
-    LINE_TOTAL.store(lines, Ordering::SeqCst);
+/// The offset that shows the first row: the terminal's rows are one line
+/// each, so it is the rows that do not fit. The web's rows differ in height,
+/// so there it is the last row at the bottom edge.
+fn top_offset(total: usize, visible: usize, web: bool) -> usize {
+    total.saturating_sub(if web { 1 } else { visible.max(1) })
+}
+
+/// Where a view scrolled up by `offset` rows is once the transcript went from
+/// `old` to `new` lines. The view itself stays put, so the rows between it
+/// and the newest one change with the total; counting from the new end
+/// without this made the next scroll step jump down by all that had arrived.
+/// A new width wraps every row again: the offset keeps its share.
+/// `top` is the most the new transcript can scroll ([`top_offset`]).
+fn rebased_offset(offset: usize, old: usize, new: usize, same_width: bool, top: usize) -> usize {
+    if offset == 0 || old == 0 || new == old {
+        return offset;
+    }
+    if top == 0 {
+        // Everything fits (after /clear): nothing to scroll back to.
+        return 0;
+    }
+    let moved = if !same_width {
+        offset.saturating_mul(new) / old
+    } else if new > old {
+        offset + (new - old)
+    } else {
+        offset.saturating_sub(old - new)
+    };
+    // Still scrolled up: only the user goes back to following.
+    moved.clamp(1, top)
+}
+
+/// The terminal's list reports where it is: `visible` rows, the first of them
+/// `first` rows down a content of `total`. The offset is counted from there,
+/// because a strip that opens under the list takes a row from it without a
+/// scroll step. A step the view has not drawn yet (`applied` is behind) is
+/// newer than this report and stays. Returns the offset now.
+fn sync_view(first: usize, visible: usize, total: usize, applied: u64) -> usize {
+    VISIBLE_ROWS.store(visible, Ordering::SeqCst);
+    let mut offset = SCROLL_OFFSET.lock().unwrap_or_else(|e| e.into_inner());
+    if *offset > 0
+        && applied == SCROLL_SEQ.load(Ordering::SeqCst)
+        && total == LINE_TOTAL.load(Ordering::SeqCst)
+    {
+        // At least one: only the user goes back to following.
+        *offset = total.saturating_sub(first + visible).max(1);
+    }
+    *offset
+}
+
+/// The view reports how many lines the transcript holds now. Returns the
+/// scroll offset that goes with them.
+pub(crate) fn set_line_total(lines: usize) -> usize {
+    let cols = term_cols();
+    let same_width = LINE_COLS.swap(cols, Ordering::SeqCst) == cols;
+    let mut offset = SCROLL_OFFSET.lock().unwrap_or_else(|e| e.into_inner());
+    let old = LINE_TOTAL.swap(lines, Ordering::SeqCst);
+    let top = top_offset(lines, VISIBLE_ROWS.load(Ordering::SeqCst), WEB_CONTROLS);
+    *offset = rebased_offset(*offset, old, lines, same_width, top);
+    *offset
 }
 
 /// Rows the transcript shows at its current height (the view reports it).
@@ -3513,22 +3624,55 @@ pub fn screen(
     let submit_actions = actions.clone();
     let list_ref = element_ref();
     // The last scroll step the view applied (SCROLL_SEQ).
-    let applied_scroll = std::cell::Cell::new(0u64);
+    let applied_scroll = Rc::new(std::cell::Cell::new(0u64));
     let height = move || transcript_height(window_h.get(), model, nav, draft, details.get());
-    effect(move || {
-        let rows = height() / COMPOSER_LINE_H;
-        VISIBLE_ROWS.store(rows.max(1.0) as usize, Ordering::SeqCst);
-    });
+    let visible_rows = signal(VISIBLE_ROWS.load(Ordering::SeqCst));
+    // The rows between the view and the newest one now (the nav view holds
+    // the count of the last scroll step; rows may have arrived since).
+    let offset_now = signal(0usize);
+    if WEB_CONTROLS {
+        effect(move || {
+            let rows = (height() / COMPOSER_LINE_H).max(1.0) as usize;
+            VISIBLE_ROWS.store(rows, Ordering::SeqCst);
+            visible_rows.set(rows);
+        });
+    } else {
+        // The terminal gives the list the rows the chrome leaves, so where it
+        // is comes from the layout. Its rows are one cell high each.
+        let applied = applied_scroll.clone();
+        watch_scroll(
+            move || list_ref.node(),
+            move |at| {
+                let rows = |points: Points| (points.0 / CELL_H).round().max(0.0) as usize;
+                let visible = rows(at.size.height).max(1);
+                let (first, total) = (rows(at.offset.y), rows(at.content_size.height));
+                let offset = sync_view(first, visible, total, applied.get());
+                if visible_rows.get_untracked() != visible {
+                    visible_rows.set(visible);
+                }
+                if offset_now.get_untracked() != offset {
+                    offset_now.set(offset);
+                }
+            },
+        );
+    }
     effect(move || {
         let lines = model.with(|m| m.lines.len());
-        set_line_total(lines);
-        let (seq, offset) = nav.with(|n| (n.scroll_seq, n.scroll_offset));
+        let seq = nav.with(|n| n.scroll_seq);
+        let offset = set_line_total(lines);
+        if offset_now.get_untracked() != offset {
+            offset_now.set(offset);
+        }
         if seq == applied_scroll.get() {
             return;
         }
         applied_scroll.set(seq);
         if offset == 0 {
             list_ref.scroll_to_end(false);
+        } else if !WEB_CONTROLS && offset + visible_rows.get_untracked() >= lines {
+            // The hint row appears with the first step up and takes a row
+            // from the list: at the top, the first row leads.
+            list_ref.scroll_to_index(0, Percentage(0.0), Points(0.0), false);
         } else {
             // The row `offset` lines above the newest sits at the bottom edge.
             let index = (lines.saturating_sub(1)).saturating_sub(offset);
@@ -3623,26 +3767,30 @@ pub fn screen(
     // The web's rows differ in height (cards, code blocks) and the dock
     // grows by more than a line at once (the approval sheet), so it follows
     // from further away than the terminal's one-line rows need.
-    .follow_end(px(if WEB_CONTROLS { 320.0 } else { 24.0 }))
+    // Less than a row there: one row up is scrolled up, and stays.
+    .follow_end(px(if WEB_CONTROLS { 320.0 } else { CELL_H / 2.0 }))
+    // The terminal's rows are a line each, so its estimate is the size: the
+    // list can say where it is (`sync_view`) before it has drawn every row.
+    .estimated_item_size(px(if WEB_CONTROLS { 50.0 } else { CELL_H }))
     // An explicit height: a flex-grown virtual list gets zero rows in NSH
     // 0.5.1 (spikes/nsh-tui/RESULTS.md, section 4). On the web it follows the
     // window less the chrome, so the composer stays on screen (the page
     // itself does not scroll).
     .h(move || px(height()));
     let scroll_hint = when(
-        move || nav.with(|n| n.scroll_offset > 0),
+        move || offset_now.get() > 0,
         move || {
             text(move || {
-                let offset = nav.with(|n| n.scroll_offset);
+                let offset = offset_now.get();
                 let total = model.with(|m| m.lines.len());
-                let visible = VISIBLE_ROWS.load(Ordering::SeqCst);
+                let visible = visible_rows.get();
                 scrolled_up_hint(lines_above(total, offset, visible))
             })
             .text_color(move || token_ink("muted-foreground"))
         },
     );
     let new_below = when(
-        move || nav.with(|n| n.new_below && n.scroll_offset > 0),
+        move || nav.with(|n| n.new_below) && offset_now.get() > 0,
         move || text(NEW_OUTPUT_BELOW_LABEL).text_color(move || token_ink("warning")),
     );
     let agent_panel = when(move || nav.with(|n| n.screen == Screen::Agent), {
@@ -5005,6 +5153,60 @@ mod wheel_tests {
         // Less than one row still moves one row.
         assert_eq!(rows_for_pixels(-3.0), 1);
         assert_eq!(rows_for_pixels(3.0), -1);
+    }
+
+    #[test]
+    fn a_scrolled_view_keeps_its_place_as_the_transcript_changes() {
+        // Rows arrive or go below the view: the distance to the end follows.
+        assert_eq!(rebased_offset(10, 100, 160, true, 130), 70);
+        assert_eq!(rebased_offset(70, 160, 150, true, 120), 60);
+        // Following stays following, and only the user goes back to it.
+        assert_eq!(rebased_offset(0, 100, 160, true, 130), 0);
+        assert_eq!(rebased_offset(3, 100, 90, true, 60), 1);
+        // Never past the first row; nothing to scroll when all of it fits.
+        assert_eq!(rebased_offset(65, 100, 40, true, 5), 5);
+        assert_eq!(rebased_offset(10, 100, 4, true, 0), 0);
+        // A narrower window wraps the rows into twice as many.
+        assert_eq!(rebased_offset(10, 100, 200, false, 170), 20);
+    }
+
+    #[test]
+    fn the_first_row_is_as_far_as_the_terminal_scrolls() {
+        assert_eq!(top_offset(100, 35, false), 65);
+        assert_eq!(top_offset(20, 35, false), 0);
+        assert_eq!(top_offset(100, 35, true), 99, "the web's rows differ in height");
+    }
+
+    #[test]
+    fn the_wheel_moves_a_list_a_row_a_step_and_waits_for_an_answer() {
+        let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut host, _client) = link();
+        let ids: Vec<uuid::Uuid> = (1..=9).map(uuid::Uuid::from_u128).collect();
+        let sessions = ids.iter().map(|id| teumi_mobile_core::SessionMetaWire {
+            forked_from: None,
+            id: *id,
+            title: format!("s{id}"),
+            created_at: String::new(),
+            updated_at: String::new(),
+            message_count: 1,
+            task_branch: None,
+            task_state: None,
+            working_dir: None,
+        });
+        let mut snapshot = ViewModelSnapshot { sessions: sessions.collect(), ..Default::default() };
+        snapshot.session_rows = snapshot.sessions.iter().map(|s| s.title.clone()).collect();
+        host.push(&snapshot);
+        host.nav_step(NavStep::Open(Screen::Sessions));
+        host.wheel_steps(-3, 3);
+        assert_eq!(host.nav.selected_session(), Some(ids[3]), "one row a step, not three");
+        host.wheel_steps(1, 3);
+        assert_eq!(host.nav.selected_session(), Some(ids[2]));
+        // While it asks about this session, the wheel does not pick another.
+        host.nav_step(NavStep::AskDelete(2));
+        assert!(host.nav.confirming());
+        host.wheel_steps(-4, 3);
+        assert_eq!(host.nav.selected_session(), Some(ids[2]));
+        assert_eq!(scroll_offset(), 0, "the chat behind the list stays");
     }
 }
 

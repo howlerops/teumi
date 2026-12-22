@@ -1,4 +1,7 @@
-//! Clipboard read for image paste (PARITY item 10, Ctrl+V). The same approach
+//! The clipboard: the read for image paste, and the write for a mouse
+//! selection ([`copy`], [`osc52`]).
+//!
+//! The read is for image paste (PARITY item 10, Ctrl+V). The same approach
 //! as the old terminal (`crates/modron-tui/src/clipboard.rs`): terminals do
 //! not carry clipboard images, so the OS tools are asked. Linux: `wl-paste`,
 //! then `xclip`. Text: the same tools, and `pbpaste` on macOS. Every call is
@@ -10,8 +13,9 @@
 //! text comes from `pbpaste`. The old terminal's bridge
 //! (crates/modron-tui/src/clipboard.rs) wrote the same PNG to a file.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Bound on one clipboard tool call.
@@ -157,6 +161,98 @@ pub fn harvest() -> Harvest {
     harvest_with(&Process)
 }
 
+/// The tools that can put text on this machine's clipboard, the first that
+/// works wins. None over SSH, where this machine's clipboard is not the one
+/// in front of the user, and none on Linux without a display.
+fn copy_tools(
+    macos: bool,
+    env: impl Fn(&str) -> bool,
+) -> Vec<(&'static str, &'static [&'static str])> {
+    if env("SSH_CONNECTION") || env("SSH_TTY") {
+        return Vec::new();
+    }
+    if macos {
+        return vec![("pbcopy", &[])];
+    }
+    let mut tools: Vec<(&'static str, &'static [&'static str])> = Vec::new();
+    if env("WAYLAND_DISPLAY") {
+        tools.push(("wl-copy", &[]));
+    }
+    if env("DISPLAY") {
+        tools.push(("xclip", &["-selection", "clipboard"]));
+    }
+    tools
+}
+
+/// Gives `text` to a tool's standard input; true when it ended well within
+/// [`TIMEOUT`].
+fn feed(program: &str, args: &[&str], text: &str) -> bool {
+    let child = Command::new(program)
+        .args(args)
+        // pbcopy reads its input in this charset, and a program started from
+        // the Dock has none set.
+        .env("LC_CTYPE", "UTF-8")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        return false;
+    };
+    let (Some(mut input), text) = (child.stdin.take(), text.to_string()) else {
+        return false;
+    };
+    // On its own thread: a tool that does not read cannot hold this one.
+    std::thread::spawn(move || {
+        let _ = input.write_all(text.as_bytes());
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Puts `text` on the clipboard, off the caller's thread. The answer is
+/// false when no tool took it: the caller then asks the terminal
+/// ([`osc52`]).
+pub fn copy(text: String) -> mpsc::Receiver<bool> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        let tools = copy_tools(cfg!(target_os = "macos"), set);
+        let _ = tx.send(tools.iter().any(|(program, args)| feed(program, args, &text)));
+    });
+    rx
+}
+
+/// The sequence that asks the terminal itself to take `text` (OSC 52): it
+/// reaches the user's own machine through SSH. Some terminals refuse it, and
+/// none answers.
+pub fn osc52(text: &str) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::from("\x1b]52;c;");
+    for chunk in text.as_bytes().chunks(3) {
+        let n = chunk.iter().fold(0u32, |n, b| (n << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(DIGITS[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out.push('\x07');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,6 +294,37 @@ mod tests {
             _ => None,
         });
         assert_eq!(harvest_with(&fake), Harvest::Text("hello".into()));
+    }
+
+    #[test]
+    fn a_copy_uses_the_machine_in_front_of_the_user() {
+        let names = |macos, set: &[&str]| -> Vec<&'static str> {
+            copy_tools(macos, |name| set.contains(&name)).iter().map(|(p, _)| *p).collect()
+        };
+        assert_eq!(names(true, &[]), ["pbcopy"]);
+        assert_eq!(names(false, &["DISPLAY", "WAYLAND_DISPLAY"]), ["wl-copy", "xclip"]);
+        assert_eq!(names(false, &["DISPLAY"]), ["xclip"]);
+        assert!(names(false, &[]).is_empty());
+        // Over SSH the terminal is asked instead.
+        assert!(names(true, &["SSH_CONNECTION"]).is_empty());
+        assert!(names(false, &["DISPLAY", "SSH_TTY"]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_gets_the_whole_text_and_a_missing_or_failing_one_says_so() {
+        let text = "x".repeat(300_000);
+        assert!(feed("sh", &["-c", "test $(wc -c) -eq 300000"], &text));
+        assert!(!feed("sh", &["-c", "exit 3"], "text"));
+        assert!(!feed("teumi-no-such-tool", &[], "text"));
+    }
+
+    #[test]
+    fn osc52_carries_the_text_in_base64() {
+        assert_eq!(osc52("a"), "\x1b]52;c;YQ==\x07");
+        assert_eq!(osc52("ab"), "\x1b]52;c;YWI=\x07");
+        assert_eq!(osc52("abc"), "\x1b]52;c;YWJj\x07");
+        assert_eq!(osc52("\u{e9}\u{2713}\n"), "\x1b]52;c;w6ninJMK\x07");
     }
 
     #[test]

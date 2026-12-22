@@ -15,6 +15,8 @@ pub mod files;
 pub mod help;
 pub mod mascot;
 pub mod md;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mouse;
 pub mod nav;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plain;

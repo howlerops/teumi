@@ -4294,6 +4294,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "signal-hook",
  "teumi-mobile-core",
  "teumi-protocol",
  "teumi-types",

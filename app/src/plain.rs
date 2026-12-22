@@ -67,10 +67,12 @@ pub fn plain_composer(buffer: &mut Buffer, empty: bool) {
     }
 }
 
-/// NSH's `run_app` loop, with the composer drawn plain on each frame.
+/// NSH's `run_app` loop, with the composer drawn plain on each frame and
+/// `paint` run last over the frame (the mouse selection, `crate::mouse`).
 pub fn run_app<B: Backend>(
     terminal: &mut Terminal<B>,
     view: &mut AppView,
+    mut paint: impl FnMut(&mut Buffer),
     mut poll: impl FnMut(Duration) -> Result<RunEvent, B::Error>,
 ) -> Result<(), B::Error> {
     const POLL_INTERVAL: Duration = Duration::from_millis(16);
@@ -88,6 +90,7 @@ pub fn run_app<B: Backend>(
                     let area = frame.area();
                     view.render(frame, area);
                     plain_composer(frame.buffer_mut(), composer_text().is_empty());
+                    paint(frame.buffer_mut());
                 })?;
                 redraw = false;
             }

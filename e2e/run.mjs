@@ -1019,12 +1019,13 @@ function ptyChecks(s, r) {
   s.check(r.resume_line, 'the resume line (--session) was not printed');
   s.check(r.serve_left.length === 0, `server process left behind: ${r.serve_left.join(' | ')}`);
   s.check(!r.still_running, 'the app was still running after Ctrl+C twice');
+  s.check(r.mouse_left_on.length === 0, `the mouse was left on: ${r.mouse_left_on.join(' ')}`);
 }
 
-if (!want('T2') && !want('T3') && !want('T4')) {
+if (!want('T2') && !want('T3') && !want('T4') && !want('T5')) {
   // not selected
 } else if (!tuiFresh) {
-  for (const id of ['T2', 'T3', 'T4']) {
+  for (const id of ['T2', 'T3', 'T4', 'T5']) {
     skipScenario(id, 'terminal app under a pty', existsSync(TUI_BIN) ? 'teumi-app-tui is older than app/src' : 'teumi-app-tui not built');
   }
 } else {
@@ -1069,6 +1070,29 @@ if (!want('T2') && !want('T3') && !want('T4')) {
     const r = await ptyResult(p);
     s.check(r.typed1 && r.typed2, 'the backslash continuation was not typed into the composer');
     ptyChecks(s, r);
+  });
+
+  await scenario('T5', 'terminal app: the wheel never recalls a message, the Up key does, and a drag copies', async (s) => {
+    const r = await ptyResult(startPty('t5', await freePort()));
+    s.check(r.mouse_on, 'the app did not ask the terminal for the mouse');
+    s.check(r.approval, 'the typed task never reached an approval prompt');
+    s.check(r.after_wheel === 'Message', `the wheel changed the message box to: ${r.after_wheel}`);
+    s.check(r.recalled, 'the Up key did not recall the sent task');
+    s.check(r.after_burst === 'wheel task', `the wheel changed the recalled task to: ${r.after_burst}`);
+    s.check(r.draft_back, 'the Down key did not bring the empty box back');
+    s.check(r.copied, 'the dragged text was not copied');
+    ptyChecks(s, r);
+  });
+
+  await scenario('T5b', 'terminal app: a suspend and a SIGTERM give the mouse back to the shell', async (s) => {
+    const r = await ptyResult(startPty('t5b', await freePort()));
+    s.check(r.stopped, 'SIGTSTP did not stop the app');
+    s.check(r.off_on_stop, 'the mouse stayed on while the app was suspended');
+    s.check(r.redrawn && r.on_again, 'the app did not take the screen and the mouse again on SIGCONT');
+    s.check(r.off_on_term, 'the mouse stayed on after SIGTERM');
+    s.check(r.exit_code === 0 && r.serve_left.length === 0 && !r.still_running,
+      `SIGTERM did not end the app and its server (exit ${r.exit_code}, left: ${r.serve_left.join(' | ')})`);
+    s.check(r.mouse_left_on.length === 0, `the mouse was left on: ${r.mouse_left_on.join(' ')}`);
   });
 }
 

@@ -74,7 +74,7 @@ Any FAIL exits 1. On failure the job uploads `run-*/**/*.json`,
 | W6 | `/compact` on a session with history: a before/after note or "nothing to compact". |
 | W7 | Agent picker: the serve's own config (`[agents.reviewer]`, written to its HOME by `startServe({ config })`) is picked; `/agent` again and "no persona" clears it. Checks the echo, a fresh snapshot without `live.persona`, and the picker's current mark on "no persona". Fails on the mark (FINDINGS F16). |
 | T1 | `teumi-app-tui --provider mock` under a pty with a private HOME and TEUMI_URL: connected, typed task reaches the approval, Esc denies, Ctrl+C twice exits with the resume line, no server left. |
-| T2-T4b | The same pty driver in other modes: T2 Esc window and deny, T3 one Ctrl+C interrupts, T4 Ctrl+J and Shift+Enter make a three-line task, T4b a trailing backslash continues the line. |
+| T2-T4b | The same pty driver in other modes: T2 Esc window and deny, T3 one Ctrl+C interrupts, T4 Ctrl+J and Shift+Enter make a three-line task, T4b a trailing backslash continues the line, T5 the wheel scrolls and never recalls a message while the Up key does, and a drag copies, T5b a suspend and a SIGTERM give the mouse back. |
 
 Dependencies: P2 needs P1, P3 and P4 need P2, and the W steps and P1 each
 start their own serve. `--only` does not start a missing step, so pick
