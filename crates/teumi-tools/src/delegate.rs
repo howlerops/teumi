@@ -351,7 +351,7 @@ async fn continue_paused(
     };
     let mut meta = teumi_core::subagent::spend_meta(&report);
     if merge && paused.is_none() {
-        let merged = merge_item(&ctx.working_dir, &tree, &format!("{id} (continued)")).await;
+        let merged = merge_item(ctx, &tree, &format!("{id} (continued)")).await;
         text.push_str(&format!("\nmerge: {}", merged.line()));
         meta["intercom_merges"] = merge_meta(&[Some(merged)]);
     }
@@ -702,7 +702,7 @@ async fn run_batch(
             merges[index] = Some(if paused {
                 ItemMerge::Paused(tree.clone())
             } else if finished {
-                merge_item(&ctx.working_dir, tree, &labels[index]).await
+                merge_item(ctx, tree, &labels[index]).await
             } else {
                 ItemMerge::Kept(tree.clone())
             });
@@ -920,7 +920,8 @@ impl ItemMerge {
 
 /// Commits `tree`'s work and merges it into `main` with a three-way merge.
 /// A clean or empty merge removes the worktree; anything else keeps it.
-async fn merge_item(main: &std::path::Path, tree: &std::path::Path, label: &str) -> ItemMerge {
+async fn merge_item(ctx: &ToolCtx, tree: &std::path::Path, label: &str) -> ItemMerge {
+    let main = ctx.working_dir.as_path();
     let sha = match teumi_core::worktree::commit_all(tree).await {
         Ok(sha) => sha,
         Err(why) => {
@@ -934,6 +935,7 @@ async fn merge_item(main: &std::path::Path, tree: &std::path::Path, label: &str)
     use teumi_core::worktree::ThreeWay;
     match teumi_core::worktree::merge_three_way(main, &sha, &message).await {
         Ok(ThreeWay::Merged { files }) => {
+            record_merge(ctx).await;
             teumi_core::worktree::remove(main, tree).await;
             ItemMerge::Merged(files)
         }
@@ -951,6 +953,12 @@ async fn merge_item(main: &std::path::Path, tree: &std::path::Path, label: &str)
             tree: tree.to_path_buf(),
         },
     }
+}
+
+/// Keep what the merge just made replaced in the lead's tree, for `/rewind`.
+async fn record_merge(ctx: &ToolCtx) {
+    let files = teumi_core::worktree::files_before_merge(&ctx.working_dir).await;
+    crate::common::record_prior_files(ctx, files).await;
 }
 
 /// The batch header's merge summary.
@@ -3322,10 +3330,13 @@ impl Tool for MergeWorktreeTool {
             .map(str::to_string)
             .unwrap_or_else(|| format!("merge delegated work ({sha:.8})"));
         match teumi_core::worktree::merge_into(&ctx.working_dir, &sha, &message).await {
-            Ok(teumi_core::worktree::MergeOutcome::Merged) => Ok(ToolOutcome::ok(format!(
-                "merged {sha:.8} into the current branch ({})",
-                ctx.working_dir.display()
-            ))),
+            Ok(teumi_core::worktree::MergeOutcome::Merged) => {
+                record_merge(ctx).await;
+                Ok(ToolOutcome::ok(format!(
+                    "merged {sha:.8} into the current branch ({})",
+                    ctx.working_dir.display()
+                )))
+            }
             Ok(teumi_core::worktree::MergeOutcome::Conflict(report)) => Ok(tool_err(
                 MERGE_NAME,
                 format!("merge conflicted and was aborted — resolve manually: {report}"),
@@ -3419,6 +3430,12 @@ mod merge_tests {
             dir.path().join("feature.txt").exists(),
             "file landed in main tree"
         );
+        // What `/rewind` keeps of it.
+        use teumi_core::rewind::Before;
+        let kept = teumi_core::worktree::files_before_merge(dir.path()).await;
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].path.ends_with("feature.txt"));
+        assert_eq!(kept[0].before, Before::Absent);
         let log = std::process::Command::new("git")
             .args(["log", "--oneline", "-1"])
             .current_dir(dir.path())

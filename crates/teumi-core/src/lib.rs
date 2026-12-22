@@ -74,6 +74,7 @@ pub enum Error {
 // keeps working.
 // ---------------------------------------------------------------------------
 
+pub use teumi_types::branch;
 pub use teumi_types::brand;
 pub use teumi_types::instances;
 pub use teumi_types::{

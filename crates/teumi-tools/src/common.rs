@@ -370,6 +370,20 @@ async fn create_unique_temp(target: &Path) -> std::io::Result<(PathBuf, tokio::f
 
 /// A tool context whose engine carries a real (empty) registry, so the
 /// read gate is live. Tests only.
+/// Keep what files held before the step this call just finished, for
+/// `/rewind`. A failure costs only that, never the call.
+pub(crate) async fn record_prior_files(
+    ctx: &teumi_core::ToolCtx,
+    files: Vec<teumi_core::rewind::PriorFile>,
+) {
+    let (Some(engine), Some(session)) = (&ctx.engine, ctx.session_id) else {
+        return;
+    };
+    if let Err(e) = engine.record_prior_files(session, files).await {
+        tracing::warn!(error = %e, "cannot record files for /rewind");
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn gated_ctx(dir: &Path) -> teumi_core::ToolCtx {
     use std::collections::HashMap;

@@ -412,7 +412,9 @@ teumi sessions vacuum --older-than-days N [--dry-run]
                                   # delete stale sessions ([sessions] ttl_days in config)
 teumi sessions restart <id>    # same session id, fresh context
 teumi traces <session>         # per-turn TurnTrace rows for one session
-teumi rewind [--session ID]    # undo the last checkpointed file mutation
+teumi rewind [--session ID]    # undo the last tool call that changed files
+teumi rewind --list            # your messages, numbered; then go back to before one:
+teumi rewind --turn N [--files-only|--conversation-only]
 teumi memory list|show|forget|stats|curate
                                 # inspect and forget the workspace's persistent memory
 teumi daemon start|status|stop # background engine (see Daemon)
@@ -547,7 +549,13 @@ key may be omitted, which is what makes Ollama keyless), and `ZAI_API_KEY` (plus
 
 Sessions are append-only JSONL transcripts: one `{uuid}.jsonl` plus a `.meta.json` per
 session under `~/.teumi/sessions/` (override with `--sessions-dir`). A `{uuid}.rewind`
-marker stores the truncation point that a rewind created. Workspace memory lives under
+marker stores the truncation point that `teumi rewind` created. `/rewind` and `teumi
+rewind --turn` write into the log instead: nothing is deleted, the log becomes a tree and
+every branch can be returned to. They put back files that Teumi's tools, its shell
+commands and its merges changed, up to 256 KB each. Left to git: commits and branches
+themselves, ignored files, and in repositories above about 20,000 files the edits a shell
+command made to files it did not name; a rewind names every file it knows of and could
+not put back. Changes a background command makes later are not seen at all. Workspace memory lives under
 `~/.teumi/memory/<workspace-slug>/`.
 
 ## Clients
@@ -586,6 +594,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/copy`, `/copy code` | the last answer, or its last code block, to the clipboard (over SSH through the terminal) |
   | `/export [file]` | save the session as Markdown; also `teumi sessions export <id>` |
   | `/rename <title>`, `/pin` | name the session; keep it at the top of the list (`p` there) and out of `sessions vacuum` |
+  | `/rewind` | go back to before one of your messages: the conversation, the files or both, shell edits included. The message returns to the composer. What you leave stays in the list (also `/undo`, `/tree`) |
   | `/skills` | what each skill costs in tokens; Enter keeps one from the model (saved for every session), `/skill-name` still runs it |
   | `/style [name]` | how answers are written: `concise`, `explanatory`, `learning`, or your own `output-styles/*.md` |
   | `/reload` | read config, agents, skills and MCP servers again without a restart |

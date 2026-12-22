@@ -362,6 +362,8 @@ pub struct SessionHandle {
     /// Set by [`SessionHub::begin_delete`]: no run may start until the
     /// delete settles. Written and read under the run-slot lock.
     deleting: AtomicBool,
+    /// A `/rewind` is under way: no run may start.
+    rewinding: AtomicBool,
     /// The shared broadcasting store, kept so a submit can re-arm the
     /// adoption pin ([`rearm_adoption`](Self::rearm_adoption)).
     shared_store: Arc<dyn SessionStore>,
@@ -437,6 +439,15 @@ struct PersonaBase {
     deny: Vec<String>,
 }
 
+/// Held while a session is rewound (see [`SessionHandle::fence_for_rewind`]).
+pub struct RewindFence(Arc<SessionHandle>);
+
+impl Drop for RewindFence {
+    fn drop(&mut self) {
+        self.0.rewinding.store(false, Ordering::Relaxed);
+    }
+}
+
 impl SessionHandle {
     /// Locked access to the session's engine.
     pub fn engine_cell(&self) -> MutexGuard<'_, Engine> {
@@ -491,6 +502,42 @@ impl SessionHandle {
                 });
             }
         }
+    }
+
+    /// Send every attached client the whole conversation again: a rewind
+    /// changed what came before. The caller holds the append lock, so
+    /// `events` is the log as of this frame.
+    pub fn publish_snapshot(&self, events: Vec<SessionEvent>) {
+        let mut seq = lock(&self.seq);
+        *lock(&self.plan) = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                SessionEvent::Plan { items } => Some(items.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        self.plan_pending.store(false, Ordering::Relaxed);
+        let payload = Payload::Snapshot {
+            session_id: self.id,
+            last_seq: *seq + 1,
+            events,
+            live: self.live_state(),
+        };
+        self.publish_locked(&mut seq, payload);
+    }
+
+    /// Keep runs from starting while the session is rewound; refused while
+    /// one is active. Lifted when the guard drops.
+    pub fn fence_for_rewind(self: &Arc<Self>) -> Result<RewindFence, String> {
+        let slot = lock(&self.run);
+        if slot.is_some() {
+            return Err("a run is active; stop it first, then rewind".to_string());
+        }
+        if self.deleting.load(Ordering::Relaxed) || self.rewinding.swap(true, Ordering::Relaxed) {
+            return Err("the session is being rewound or deleted".to_string());
+        }
+        Ok(RewindFence(Arc::clone(self)))
     }
 
     /// The seq watermark a Snapshot should carry.
@@ -2057,6 +2104,7 @@ impl SessionHub {
             aborted: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             deleting: AtomicBool::new(false),
+            rewinding: AtomicBool::new(false),
             shared_store,
             approval_timeout: Mutex::new(default_approval_timeout()),
             allow_rest: AtomicBool::new(false),
@@ -2122,6 +2170,9 @@ impl SessionHub {
         }
         if handle.deleting.load(Ordering::Relaxed) {
             return Err(format!("session {id} is being deleted"));
+        }
+        if handle.rewinding.load(Ordering::Relaxed) {
+            return Err("the session is being rewound; send it again".to_string());
         }
         {
             let _order = lock(&handle.gate_order);
@@ -2199,6 +2250,7 @@ impl SessionHub {
             slot.is_none()
                 && !handle.aborted.load(Ordering::Relaxed)
                 && !handle.deleting.load(Ordering::Relaxed)
+                && !handle.rewinding.load(Ordering::Relaxed)
                 && !handle.plan_pending()
         };
         // The notice itself stays queued until a run takes it, so losing a
@@ -2304,6 +2356,9 @@ impl SessionHub {
         let slot = lock(&handle.run);
         if slot.is_some() {
             return Err("session is running - interrupt it before deleting".to_string());
+        }
+        if handle.rewinding.load(Ordering::Relaxed) {
+            return Err("the session is being rewound; try again".to_string());
         }
         handle.deleting.store(true, Ordering::Relaxed);
         drop(slot);

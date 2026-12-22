@@ -315,13 +315,25 @@ enum Command {
         #[command(subcommand)]
         action: MemoryAction,
     },
-    /// Undo the last file mutation checkpoint in a session: restores the
-    /// file (or deletes it if the agent created it) and marks the transcript
-    /// for resume-from-truncation. Bash mutations are NOT checkpointed (v1).
+    /// Go back in a session. Alone it undoes the last tool call that changed
+    /// files; with `--turn` it goes back to before one of your messages, the
+    /// conversation and the files (the app's `/rewind`).
     Rewind {
         /// Session to rewind (default: the most recently updated one).
         #[arg(long)]
         session: Option<SessionId>,
+        /// List your messages, with the turn number `--turn` takes.
+        #[arg(long, conflicts_with = "turn")]
+        list: bool,
+        /// Go back to just before this message.
+        #[arg(long, value_name = "N")]
+        turn: Option<u32>,
+        /// With `--turn`: put the files back, keep the conversation.
+        #[arg(long, requires = "turn", conflicts_with = "conversation_only")]
+        files_only: bool,
+        /// With `--turn`: rewind the conversation, keep the files.
+        #[arg(long, requires = "turn")]
+        conversation_only: bool,
     },
     /// Hand a session to another host (C6c): `export` commits the working
     /// tree and the session log to git refs, `import` takes them over. See
@@ -823,10 +835,28 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     if let Some(Command::Pair { name, action }) = &cli.command {
         return run_pair(name.clone(), action.clone());
     }
-    // `teumi rewind` — restore the last checkpointed file + set the
-    // truncation point the next --resume of that session will honor.
-    if let Some(Command::Rewind { session }) = cli.command {
-        return run_rewind(session, &sessions_dir, &working_dir).await;
+    // `teumi rewind` — undo the last call that changed files, or go back to
+    // before a message.
+    if let Some(Command::Rewind {
+        session,
+        list,
+        turn,
+        files_only,
+        conversation_only,
+    }) = cli.command
+    {
+        let what = match turn {
+            _ if list => RewindWhat::List,
+            None => RewindWhat::LastCall,
+            Some(turn) => RewindWhat::Turn(
+                turn,
+                teumi_core::rewind::RewindScope {
+                    conversation: !files_only,
+                    files: !conversation_only,
+                },
+            ),
+        };
+        return run_rewind(session, what, &sessions_dir, &working_dir).await;
     }
     // `teumi sessions` — the store is inspectable (no silent state).
     if let Some(Command::Handoff { action }) = &cli.command {
@@ -4144,10 +4174,6 @@ fn entry_title_cli(label: &str) -> &str {
     label.get(11..).unwrap_or(label)
 }
 
-/// `teumi rewind` (C2): restore the last checkpointed file and print the
-/// truncation point. The truncation itself takes effect on the NEXT
-/// `--resume` of that session (the engine skips abandoned events); the
-/// append-only log is never rewritten.
 /// `teumi handoff export|import` (C6c): the carrier comes from `[handoff]`.
 async fn run_handoff(
     action: HandoffAction,
@@ -4220,8 +4246,39 @@ async fn run_handoff(
     Ok(())
 }
 
+/// What `teumi rewind` was asked for.
+enum RewindWhat {
+    /// Undo the last tool call that changed files.
+    LastCall,
+    List,
+    /// Go back to before this user message.
+    Turn(u32, teumi_core::rewind::RewindScope),
+}
+
+/// A message to go back to, on one line.
+fn rewind_line(point: &teumi_core::rewind::RewindPoint) -> String {
+    let line = point.text.lines().next().unwrap_or("");
+    let mut out: String = line.chars().take(70).collect();
+    if out.len() < point.text.len() {
+        out.push_str("...");
+    }
+    if point.files > 0 {
+        out.push_str(&format!(
+            "  ({} file{} changed since)",
+            point.files,
+            if point.files == 1 { "" } else { "s" }
+        ));
+    }
+    out
+}
+
+/// `teumi rewind`: undo the last tool call that changed files (C2), list the
+/// messages, or go back to before one. The log is never rewritten; undoing a
+/// call takes effect on the next `--resume` (a marker file), going back to a
+/// message at once (it is in the log).
 async fn run_rewind(
     session: Option<SessionId>,
+    what: RewindWhat,
     sessions_dir: &Path,
     working_dir: &Path,
 ) -> anyhow::Result<()> {
@@ -4235,16 +4292,59 @@ async fn run_rewind(
             .map(|meta| meta.id)
             .ok_or_else(|| anyhow::anyhow!("no sessions found in {}", sessions_dir.display()))?,
     };
+    let to = match what {
+        RewindWhat::LastCall => None,
+        RewindWhat::List => {
+            let events = store.load(session_id).await?;
+            println!("session {session_id}");
+            for point in teumi_core::rewind::rewind_points(&events, working_dir)
+                .iter()
+                .rev()
+            {
+                if point.branch.is_none() {
+                    println!("{:>4}  {}", point.turn, rewind_line(point));
+                }
+            }
+            return Ok(());
+        }
+        RewindWhat::Turn(turn, scope) => Some((turn, scope)),
+    };
+    if let Some((turn, scope)) = to {
+        let events = store.load(session_id).await?;
+        let point = teumi_core::rewind::rewind_points(&events, working_dir)
+            .into_iter()
+            .find(|point| point.branch.is_none() && point.turn == turn)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no message {turn} in session {session_id}; see `teumi rewind --list`"
+                )
+            })?;
+        let done = teumi_core::rewind::rewind_to(&store, session_id, working_dir, point.at, scope)
+            .await
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        if scope.conversation {
+            println!(
+                "rewound session {session_id} to before message {turn}: {}",
+                rewind_line(&point)
+            );
+        }
+        for path in &done.files {
+            println!("put back {path}");
+        }
+        for path in &done.kept {
+            println!("left as it is: {path}");
+        }
+        return Ok(());
+    }
     let outcome = teumi_core::rewind::rewind_last_checkpoint(&store, session_id, working_dir)
         .await
         .map_err(|err| anyhow::anyhow!("{err}"))?;
-    if outcome.deleted {
-        println!(
-            "rewound: deleted {} (the agent created it)",
-            outcome.restored_path
-        );
-    } else {
-        println!("rewound: restored {}", outcome.restored_path);
+    for path in &outcome.restored {
+        if outcome.deleted.contains(path) {
+            println!("rewound: deleted {path} (the agent created it)");
+        } else {
+            println!("rewound: restored {path}");
+        }
     }
     println!(
         "session {} resumes from event {} ({} later events stay in the log, unused)",

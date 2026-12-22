@@ -155,6 +155,56 @@ pub async fn merge_into(main: &Path, sha: &str, message: &str) -> Result<MergeOu
     ))
 }
 
+/// Files one merge records for `/rewind`; a larger one is git's to undo.
+const MAX_MERGED_FILES: usize = 200;
+
+/// What the files a merge commit (the checkout's `HEAD`) changed held before
+/// it. Merging leaves local changes alone (git refuses otherwise), so that is
+/// their content at the first parent.
+pub async fn files_before_merge(main: &Path) -> Vec<crate::rewind::PriorFile> {
+    use crate::rewind::{Before, PriorFile};
+    let run = |args: Vec<String>| async move {
+        let out = git(main).args(&args).output().await.ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    let args = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let Some(root) = run(args(&["rev-parse", "--show-toplevel"])).await else {
+        return Vec::new();
+    };
+    let root = std::path::PathBuf::from(String::from_utf8_lossy(&root).trim());
+    let Some(changed) = run(args(&[
+        "diff",
+        "--name-status",
+        "--no-renames",
+        "-z",
+        "HEAD^1",
+        "HEAD",
+    ]))
+    .await
+    else {
+        return Vec::new();
+    };
+    let changed = String::from_utf8_lossy(&changed).into_owned();
+    let fields: Vec<&str> = changed.split('\0').filter(|f| !f.is_empty()).collect();
+    let mut files = Vec::new();
+    for [status, path] in fields.as_chunks().0.iter().take(MAX_MERGED_FILES) {
+        let before = if *status == "A" {
+            Before::Absent
+        } else {
+            let spec = format!("HEAD^1:{path}");
+            match run(args(&["cat-file", "--filters", &spec])).await {
+                Some(bytes) => Before::Content(bytes),
+                None => Before::Unknown,
+            }
+        };
+        files.push(PriorFile {
+            path: root.join(path),
+            before,
+        });
+    }
+    files
+}
+
 /// One file a three-way merge could not combine: what each side did, in a
 /// line each (see [`merge_three_way`]).
 #[derive(Debug, Clone, PartialEq, Eq)]

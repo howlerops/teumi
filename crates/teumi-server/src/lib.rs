@@ -29,6 +29,7 @@ pub mod dispatch;
 pub mod hub;
 pub mod pairing;
 pub mod rc;
+pub mod rewind;
 pub mod serve;
 pub mod tasks;
 pub mod unix;
