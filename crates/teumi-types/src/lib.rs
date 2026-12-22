@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod brand;
+pub mod instances;
 mod timestamp;
 pub use timestamp::{whole_days, Timestamp};
 

@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::wake::ArmedWake;
 use async_trait::async_trait;
+use teumi_core::instances::{self, ClaimError, ServerRecord, SessionLease};
 use teumi_core::permissions::{Rule, RuleEffect, RuleSet};
 use teumi_core::{
     ApprovalAsk, ContextGauge, Engine, Phase, PlanItem, RunSummary, SessionEvent, SessionId,
@@ -1605,6 +1606,20 @@ struct HubInner {
     provider_setup: Mutex<Option<teumi_protocol::ProviderSetupWire>>,
     /// Rebuilds the engine from the saved credentials (set by `teumi serve`).
     reloader: OnceLock<ProviderReloader>,
+    /// The sessions this server holds, when it shares its sessions directory
+    /// with other servers (see [`SessionHub::share_sessions`]).
+    leases: Mutex<Option<Leases>>,
+    /// Sessions whose wake this server armed, fired or cancelled: their rows
+    /// in the shared wake registry are this server's to rewrite.
+    wake_owner: Mutex<std::collections::HashSet<SessionId>>,
+}
+
+/// This server's claims on sessions in a directory it shares.
+struct Leases {
+    dir: PathBuf,
+    /// How other processes see this server.
+    me: ServerRecord,
+    held: HashMap<SessionId, SessionLease>,
 }
 
 /// Rebuilds an engine from the credentials saved now (the key file, the
@@ -1638,6 +1653,8 @@ impl SessionHub {
                 run_starter: OnceLock::new(),
                 provider_setup: Mutex::new(None),
                 reloader: OnceLock::new(),
+                leases: Mutex::new(None),
+                wake_owner: Mutex::new(std::collections::HashSet::new()),
             }),
         }
     }
@@ -1773,7 +1790,65 @@ impl SessionHub {
     /// Drop a session's live handle (deleted sessions): subscribers keep
     /// their channels but no new frames flow.
     pub fn remove(&self, id: &SessionId) -> Option<Arc<SessionHandle>> {
+        if let Some(leases) = lock(&self.inner.leases).as_mut() {
+            leases.held.remove(id);
+        }
         lock(&self.inner.sessions).remove(id)
+    }
+
+    /// Other servers use the same sessions directory (one per terminal
+    /// window): from now on this server claims each session it opens, and
+    /// refuses one another server has open.
+    pub fn share_sessions(&self, dir: PathBuf, me: ServerRecord) {
+        *lock(&self.inner.leases) = Some(Leases {
+            dir,
+            me,
+            held: HashMap::new(),
+        });
+    }
+
+    /// Claims session `id` for this server until the session is removed or
+    /// the process ends. The error says where the session is open and how to
+    /// join it there. A directory whose files cannot be locked claims nothing.
+    pub fn claim(&self, id: SessionId) -> Result<(), String> {
+        let mut guard = lock(&self.inner.leases);
+        let Some(leases) = guard.as_mut() else {
+            return Ok(());
+        };
+        if leases.held.contains_key(&id) {
+            return Ok(());
+        }
+        match SessionLease::claim(&leases.dir, id, &leases.me) {
+            Ok(lease) => {
+                leases.held.insert(id, lease);
+                Ok(())
+            }
+            // Short, and the command early: clients show it on one line.
+            Err(ClaimError::Held(_)) => Err(format!(
+                "open in another window; join it with teumi --resume={id}"
+            )),
+            Err(ClaimError::Io(error)) => {
+                tracing::debug!(session = %id, %error, "session not claimed");
+                Ok(())
+            }
+        }
+    }
+
+    /// Gives every claimed session back (the server is stopping).
+    pub fn release_sessions(&self) {
+        if let Some(leases) = lock(&self.inner.leases).as_mut() {
+            leases.held.clear();
+        }
+    }
+
+    /// The server that has session `id` open, when it is another one.
+    pub fn open_elsewhere(&self, id: &SessionId) -> Option<ServerRecord> {
+        let guard = lock(&self.inner.leases);
+        let leases = guard.as_ref()?;
+        if leases.held.contains_key(id) {
+            return None;
+        }
+        instances::lease_holder(&leases.dir, *id).flatten()
     }
 
     pub fn handle(&self, id: &SessionId) -> Option<Arc<SessionHandle>> {
@@ -1797,6 +1872,11 @@ impl SessionHub {
         pinned: Option<SessionId>,
         working_dir: Option<PathBuf>,
     ) -> Arc<SessionHandle> {
+        // Callers that can refuse ask `claim` first; this covers sessions
+        // this server just created.
+        if let Err(message) = self.claim(id) {
+            tracing::warn!(session = %id, "{message}");
+        }
         let mut sessions = lock(&self.inner.sessions);
         if let Some(existing) = sessions.get(&id) {
             return existing.clone();
@@ -1997,6 +2077,16 @@ impl SessionHub {
             .collect()
     }
 
+    /// This server decides about the session's row in the wake registry.
+    pub(crate) fn own_wake_row(&self, id: SessionId) {
+        lock(&self.inner.wake_owner).insert(id);
+    }
+
+    /// Whether the session's row in the wake registry is this server's.
+    pub(crate) fn owns_wake_row(&self, id: &SessionId) -> bool {
+        lock(&self.inner.wake_owner).contains(id)
+    }
+
     /// Hold a message for the session's next run (see
     /// [`SessionHandle::enqueue_message`]).
     pub fn enqueue(&self, id: SessionId, text: String) -> Result<(), String> {
@@ -2047,6 +2137,7 @@ impl SessionHub {
     /// check and the fence happen under one run-slot lock, so a submit
     /// cannot begin a run between the check and the removal.
     pub fn begin_delete(&self, id: SessionId) -> Result<(), String> {
+        self.claim(id)?;
         let handle = self.ensure_session(id, None);
         let slot = lock(&handle.run);
         if slot.is_some() {

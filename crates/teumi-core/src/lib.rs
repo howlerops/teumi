@@ -72,6 +72,7 @@ pub enum Error {
 // ---------------------------------------------------------------------------
 
 pub use teumi_types::brand;
+pub use teumi_types::instances;
 pub use teumi_types::{
     replayable_blocks, AgentState, Attachment, Effort, ForkOrigin, Message, ModelRoles, PlanItem,
     ProviderBlock, Role, RunSummary, SandboxPolicy, SessionEvent, SessionId, SessionMeta,

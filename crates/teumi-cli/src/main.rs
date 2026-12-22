@@ -197,6 +197,14 @@ enum Command {
         /// paired device token (`teumi pair`).
         #[arg(long, default_value = "127.0.0.1:7699")]
         listen: String,
+        /// Unix socket path. Default: ~/.teumi/serve.sock, or a socket of its
+        /// own under ~/.teumi/run/ when another server answers there.
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+        /// Set by the terminal app for the server it starts for one window:
+        /// the server stops when that window is gone.
+        #[arg(long = "for-app", hide = true)]
+        for_app: bool,
         /// Remote-control bridge base (wss://host) used by /publish.
         #[arg(long)]
         bridge: Option<String>,
@@ -548,6 +556,9 @@ struct Cli {
     /// Working directory the tools run in.
     #[arg(long, default_value = ".", global = true)]
     working_dir: PathBuf,
+    /// Whether `--working-dir` was typed (set by `resolve_working_dir`).
+    #[arg(skip)]
+    working_dir_typed: bool,
     /// Reasoning effort for model turns: low, medium, high, xhigh or max.
     /// Overrides config `effort`; unset = the provider default.
     #[arg(long, global = true)]
@@ -644,6 +655,20 @@ fn migrate_user_dirs_at_startup() {
     }
 }
 
+impl Cli {
+    /// The default `--working-dir .` reached clients verbatim, so the welcome
+    /// and status line read `in .`. Make it absolute once, lexically (no
+    /// symlink resolution, no filesystem access), so every session reports
+    /// the real folder. Remembers first whether it was typed: the app is told
+    /// about a folder only then (see `app::request_from_cli`).
+    fn resolve_working_dir(&mut self) {
+        self.working_dir_typed = self.working_dir != Path::new(".");
+        if let Ok(absolute) = std::path::absolute(&self.working_dir) {
+            self.working_dir = absolute;
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     // `teumi app ...` is intercepted before clap: every later argument,
@@ -654,13 +679,7 @@ async fn main() {
     }
     migrate_user_dirs_at_startup();
     let mut cli = Cli::parse();
-    // The default `--working-dir .` reached clients verbatim, so the welcome
-    // and status line read `in .`. Make it absolute once, lexically (no
-    // symlink resolution, no filesystem access), so every session reports
-    // the real folder.
-    if let Ok(absolute) = std::path::absolute(&cli.working_dir) {
-        cli.working_dir = absolute;
-    }
+    cli.resolve_working_dir();
     if let Some(Command::App { .. }) = &cli.command {
         eprintln!(
             "teumi app: `app` must be the first argument (`teumi app --model x`); \
@@ -880,7 +899,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     // the one-shot path reports that itself.
     if matches!(cli.resume, Some(None)) {
         let store = JsonlSessionStore::new(&sessions_dir);
-        if let Some(meta) = latest_session(&store).await? {
+        if let Some(meta) = latest_session(&store, &sessions_dir).await? {
             eprintln!("resuming: {} ({})", meta.id, meta.title);
             cli.resume = Some(Some(meta.id));
         }
@@ -904,6 +923,8 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     // exactly like `daemon start`: same agent path, long-lived process.
     if let Some(Command::Serve {
         listen,
+        socket,
+        for_app,
         bridge,
         require_token,
         allow_origin,
@@ -1002,6 +1023,9 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 provider_setup,
                 provider_reloader: Some(provider_reloader),
                 listen: Some(listen.clone()),
+                socket: socket.clone(),
+                sessions_dir: Some(sessions_dir.clone()),
+                for_app: *for_app,
                 bridge_base: bridge.clone(),
                 require_token: *require_token,
                 allowed_origins: allow_origin.clone(),
@@ -1187,6 +1211,11 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 None => anyhow::bail!("no sessions found — run a task first, then --resume"),
             }
         }
+        None => None,
+    };
+    // Held until the run ends.
+    let _lease = match resume_session_id {
+        Some(id) => claim_for_run(&sessions_dir, id, &working_dir)?,
         None => None,
     };
 
@@ -3010,6 +3039,11 @@ async fn run_sessions_vacuum(
     }
     let mut deleted = 0usize;
     for meta in &expired {
+        // Open in a window right now: leave it.
+        if teumi_core::instances::lease_holder(sessions_dir, meta.id).is_some() {
+            println!("kept {} (open in a teumi window)", meta.id);
+            continue;
+        }
         if store.delete(meta.id).await.unwrap_or(false) {
             deleted += 1;
         }
@@ -4253,15 +4287,46 @@ async fn upgrade_rewind_marker(
 }
 
 /// The most recently updated session, if any (`list` sorts newest first).
+/// A session open in a terminal window (or another run) is passed over.
 async fn latest_session(
     store: &JsonlSessionStore,
+    sessions_dir: &Path,
 ) -> anyhow::Result<Option<teumi_core::SessionMeta>> {
     use teumi_core::SessionStore as _;
     let sessions = store
         .list()
         .await
         .map_err(|e| anyhow::anyhow!("cannot list sessions: {e}"))?;
-    Ok(sessions.into_iter().next())
+    Ok(sessions
+        .into_iter()
+        .find(|meta| teumi_core::instances::lease_holder(sessions_dir, meta.id).is_none()))
+}
+
+/// Claim `id` for this one-shot run. Its transcript has one writer, so a
+/// session that is open in a terminal window is refused.
+fn claim_for_run(
+    sessions_dir: &Path,
+    id: SessionId,
+    working_dir: &Path,
+) -> anyhow::Result<Option<teumi_core::instances::SessionLease>> {
+    use teumi_core::instances::{ClaimError, ServerRecord, SessionLease};
+    let me = ServerRecord {
+        pid: std::process::id(),
+        // A run answers nowhere: nobody can join it.
+        address: String::new(),
+        working_dir: working_dir.to_path_buf(),
+        for_app: false,
+    };
+    match SessionLease::claim(sessions_dir, id, &me) {
+        Ok(lease) => Ok(Some(lease)),
+        Err(ClaimError::Held(_)) => anyhow::bail!(
+            "session {id} is open in another teumi window; send the task there, or close it first"
+        ),
+        Err(ClaimError::Io(error)) => {
+            tracing::debug!(session = %id, %error, "session not claimed");
+            Ok(None)
+        }
+    }
 }
 
 /// `teumi sessions` (DX1): newest first.
@@ -4754,7 +4819,10 @@ mod tests {
         std::fs::write(dir.path().join(format!("{}.rewind", latest.id)), "2 4").unwrap();
         std::fs::write(dir.path().join(format!("{}.rewind", older.id)), "9 9").unwrap();
 
-        let picked = latest_session(&store).await.unwrap().expect("a session");
+        let picked = latest_session(&store, dir.path())
+            .await
+            .unwrap()
+            .expect("a session");
         assert_eq!(picked.id, latest.id);
         assert_eq!(read_rewind_cut(dir.path(), picked.id), Some(2));
     }
@@ -4764,7 +4832,7 @@ mod tests {
         use teumi_store::JsonlSessionStore;
         let dir = tempfile::tempdir().unwrap();
         let store = JsonlSessionStore::new(dir.path().join("missing"));
-        assert!(latest_session(&store).await.unwrap().is_none());
+        assert!(latest_session(&store, dir.path()).await.unwrap().is_none());
     }
 
     #[test]

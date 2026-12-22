@@ -616,13 +616,19 @@ async fn dispatch_frame(
                         // The folder the session runs in: the hub handle
                         // holds the engine's resolved working dir (a
                         // worktree task runs in its worktree); a session
-                        // with no live handle ran in the served repo or
-                        // its worktree from an earlier run.
+                        // with no live handle is open in another server
+                        // (its folder is that server's), or ran in the
+                        // served repo or its worktree from an earlier run.
                         let working_dir = match state.hub.handle(&meta.id) {
                             Some(handle) => Some(handle.working_dir().display().to_string()),
-                            None => task
-                                .as_ref()
-                                .map(|record| record.worktree.display().to_string())
+                            None => state
+                                .hub
+                                .open_elsewhere(&meta.id)
+                                .map(|other| other.working_dir.display().to_string())
+                                .or_else(|| {
+                                    task.as_ref()
+                                        .map(|record| record.worktree.display().to_string())
+                                })
                                 .or_else(|| Some(state.working_dir.display().to_string())),
                         };
                         SessionMetaWire {
@@ -2251,6 +2257,13 @@ async fn submit(
                     return;
                 }
             };
+            if let Err(message) = state.hub.claim(id) {
+                send(
+                    ctx,
+                    error_kind(request_id, message, teumi_protocol::ErrorKind::Conflict),
+                );
+                return;
+            }
             let handle = ensure_session_for(state, id);
             let run = resume_run(&handle, task, attachments, event_count > 0);
             (handle, run)
@@ -2281,6 +2294,22 @@ async fn attach(
     request_id: Option<u64>,
     session_id: SessionId,
 ) {
+    // Open in another window's server: refused before anything changes, so
+    // the client keeps the session it is on. An unknown id claims nothing
+    // (it is reported below).
+    let known = state.hub.handle(&session_id).is_some()
+        || state.store.event_count(session_id).await.is_ok();
+    if let Err(message) = if known {
+        state.hub.claim(session_id)
+    } else {
+        Ok(())
+    } {
+        send(
+            ctx,
+            error_kind(request_id, message, teumi_protocol::ErrorKind::Conflict),
+        );
+        return;
+    }
     // Detach any previous subscription (one live subscription per
     // connection; re-attach switches).
     if let Some(old) = ctx.subscription.take() {

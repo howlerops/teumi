@@ -286,9 +286,16 @@ line with the exchange count and the cumulative total follows each answer.
 
 `teumi tui`, and bare `teumi` in a terminal, start the terminal target of the NSH
 app (`teumi-app-tui`; see `teumi app` and [app/README.md](app/README.md) for its
-flags, keys and server choice). It takes over the terminal and connects to a running
-`teumi serve`, or starts one. The old built-in terminal UI (`crates/modron-tui`) was
+flags, keys and server choice). It takes over the terminal and starts a `teumi serve` of
+its own, or uses one you started yourself in the same folder. The old built-in terminal UI (`crates/modron-tui`) was
 deleted on 2026-11-16; git history at commit `0ac5423` has it.
+
+**Side by side.** Open as many windows as you like, in one folder or in several: each
+runs its own session in its own folder and stops only itself. They share your sessions,
+memory and sign-ins. A session is open in one window at a time;
+`teumi --resume=<id>` joins it from another, and plain `--resume` picks the newest one
+that is not open. Worktrees of all windows merge into a checkout one at a time, and a
+merge you have open there is never aborted.
 
 Old flags map to the app: `--resume` and `--connect` pick the session and the server;
 `--yolo`, `--effort`, `--goal`, `--agent`, `--sandbox`, `--allow` and `--deny` reach the
@@ -582,7 +589,9 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
 ## Remote access
 
 - **`teumi serve`** runs the session server. It listens on a WebSocket at `--listen`
-  (default `127.0.0.1:7699`; `disabled` keeps only the Unix socket, `~/.teumi/serve.sock`).
+  (default `127.0.0.1:7699`; `disabled` keeps only the Unix socket, `~/.teumi/serve.sock`,
+  or `--socket PATH`). A second server leaves the first one's socket alone and listens on
+  one of its own under `~/.teumi/run/`.
   Sessions live in the server, so they keep running with no client attached.
 - **Who may connect.** Loopback clients are trusted. Any other address needs a paired device
   token: `teumi pair <name>` mints one, `teumi pair list` lists them, and `teumi pair revoke
