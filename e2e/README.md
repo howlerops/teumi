@@ -71,6 +71,7 @@ Any FAIL exits 1. On failure the job uploads `run-*/**/*.json`,
 | W3 | Settings: effort and approval mode change; the server echoes them; the status line shows them. |
 | W4 | `!echo ...` asks for approval, output shows; after `/mode deny`, the shell command is refused. |
 | W5 | Ctrl+O sessions list; a new session; back to the first; each shows its own transcript. |
+| WIN | Three windows of plain `teumi` under one private HOME, started together with no server named, two in one folder (`tui_windows.py`): all three reach an approval at once, the first is closed, the others go on; the last loses its terminal while a prompt waits; one transcript per window, no server left. |
 | W6 | `/compact` on a session with history: a before/after note or "nothing to compact". |
 | W7 | Agent picker: the serve's own config (`[agents.reviewer]`, written to its HOME by `startServe({ config })`) is picked; `/agent` again and "no persona" clears it. Checks the echo, a fresh snapshot without `live.persona`, and the picker's current mark on "no persona". Fails on the mark (FINDINGS F16). |
 | T1 | `teumi-app-tui --provider mock` under a pty with a private HOME and TEUMI_URL: connected, typed task reaches the approval, Esc denies, Ctrl+C twice exits with the resume line, no server left. |

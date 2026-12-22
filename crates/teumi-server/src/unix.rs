@@ -21,7 +21,8 @@ use crate::pairing::{create_private_dir, restrict_to_owner};
 ///
 /// The parent directory is created 0700 when missing. An existing path that
 /// is a symlink is refused (never followed or removed); a stale socket file
-/// from a crash is replaced. The socket is chmod'ed 0600 right after bind,
+/// from a crash is replaced, and one a server still answers on is refused
+/// (removing it would cut that server off). The socket is chmod'ed 0600 right after bind,
 /// since the file's permissions are the only authentication on this socket.
 pub fn bind_private_socket(path: &Path) -> anyhow::Result<UnixListener> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -30,6 +31,10 @@ pub fn bind_private_socket(path: &Path) -> anyhow::Result<UnixListener> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => anyhow::bail!(
             "refusing to start: {} is a symlink; remove it and retry",
+            path.display()
+        ),
+        Ok(_) if answers(path) => anyhow::bail!(
+            "another teumi server is running on {}; stop it, or pass --socket <path>",
             path.display()
         ),
         Ok(_) => {
@@ -41,6 +46,11 @@ pub fn bind_private_socket(path: &Path) -> anyhow::Result<UnixListener> {
         .with_context(|| format!("cannot bind unix socket {}", path.display()))?;
     restrict_to_owner(path);
     Ok(listener)
+}
+
+/// Whether a server accepts connections on the socket at `path`.
+pub fn answers(path: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
 }
 
 /// Accept loop for the bound Unix socket.
