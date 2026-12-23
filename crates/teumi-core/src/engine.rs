@@ -2318,7 +2318,7 @@ impl Engine {
             // Refused delegates keep the sequential path, as before.
             if call.name == "delegate" {
                 return !matches!(
-                    self.admission_for_call(&call.name, &call.arguments),
+                    self.admission_for_call(session_id, &call.name, &call.arguments),
                     Admission::Run
                 );
             }
@@ -3305,9 +3305,44 @@ impl Engine {
 
     /// [`Engine::admission`] for one concrete call: the permission rules are
     /// evaluated against its arguments (see `ApprovalPolicy::rules`).
-    fn admission_for_call(&self, name: &str, args: &serde_json::Value) -> Admission {
+    fn admission_for_call(
+        &self,
+        session: SessionId,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> Admission {
         let verdict = self.config.approvals.rules.evaluate(name, args);
-        self.admission_under(name, verdict, &|| self.is_remembered(name, args))
+        match self.admission_under(name, verdict, &|| self.is_remembered(name, args)) {
+            // `/init` and `/learn`: nothing allows these writes for good.
+            Admission::Run if crate::instructions::asks_first(Some(session), name, args) => {
+                match self.config.approver {
+                    Some(_) => Admission::Ask,
+                    None => Admission::Refused(
+                        "the user has to allow this write, and nobody can be asked in this run; \
+                         show the text in your answer instead"
+                            .to_string(),
+                    ),
+                }
+            }
+            admission => admission,
+        }
+    }
+
+    /// The permission a typed `/init` or `/learn` gives its run in `session`.
+    /// `None` for anything else, also when the project has a command or skill
+    /// of its own by that name: its text did not come from Teumi. Only for a
+    /// task the user typed; hold it while the run goes on.
+    pub fn instruction_writes(
+        &self,
+        session: SessionId,
+        typed: &str,
+    ) -> Option<crate::instructions::InstructionWrites> {
+        let word = typed.trim().strip_prefix('/')?.split_whitespace().next()?;
+        let writes = crate::instructions::Writes::of_command(word)?;
+        let dir = &self.config.working_dir;
+        let own = context::expand_project_command(dir, typed).is_none()
+            && self.config.skills.is_builtin(dir, word);
+        own.then(|| crate::instructions::InstructionWrites::open(session, writes, dir))?
     }
 
     /// Whether the user allowed this shell command for good in this project.
@@ -3562,7 +3597,7 @@ impl Engine {
                 None => Admission::Run,
             }
         } else {
-            self.admission_for_call(&call.name, &call.arguments)
+            self.admission_for_call(session_id, &call.name, &call.arguments)
         };
         match admission {
             Admission::Run => {}
@@ -3690,7 +3725,7 @@ impl Engine {
             Redirect::Edit => {
                 // Ask mode keeps the refusal: the user should see a diff in
                 // the approval. Elsewhere bash reports the changed files.
-                match self.admission_for_call(&call.name, &call.arguments) {
+                match self.admission_for_call(session_id, &call.name, &call.arguments) {
                     Admission::Run => Served::RunWithHint(EDIT_HINT),
                     _ => Served::Refuse,
                 }
@@ -7112,13 +7147,17 @@ mod tests {
             ..EngineConfig::default()
         };
         let engine = engine_over(Vec::new(), config, Vec::new());
-        let admission = engine.admission_for_call("bash", &json!({"command": "rm -rf /tmp/x"}));
+        let admission = engine.admission_for_call(
+            SessionId::new_v4(),
+            "bash",
+            &json!({"command": "rm -rf /tmp/x"}),
+        );
         assert_eq!(
             admission_tag(&admission),
             "refused: tool `bash` denied by rule `deny bash(rm -rf*)`"
         );
         // A non-matching call still gets the mode's verdict.
-        let ok = engine.admission_for_call("bash", &json!({"command": "ls"}));
+        let ok = engine.admission_for_call(SessionId::new_v4(), "bash", &json!({"command": "ls"}));
         assert_eq!(admission_tag(&ok), "run");
     }
 
@@ -7144,10 +7183,12 @@ mod tests {
             config,
             vec![read as Arc<dyn Tool>],
         );
-        let admission = engine.admission_for_call("read", &json!({"path": ".env"}));
+        let admission =
+            engine.admission_for_call(SessionId::new_v4(), "read", &json!({"path": ".env"}));
         assert_eq!(admission_tag(&admission), "ask");
         // Other paths stay on the ungated fast path.
-        let plain = engine.admission_for_call("read", &json!({"path": "src/lib.rs"}));
+        let plain =
+            engine.admission_for_call(SessionId::new_v4(), "read", &json!({"path": "src/lib.rs"}));
         assert_eq!(admission_tag(&plain), "run");
 
         engine.run_task("read the secrets").await.unwrap();
@@ -7180,7 +7221,8 @@ mod tests {
             config,
             vec![read as Arc<dyn Tool>],
         );
-        let admission = engine.admission_for_call("read", &json!({"path": ".env"}));
+        let admission =
+            engine.admission_for_call(SessionId::new_v4(), "read", &json!({"path": ".env"}));
         assert_eq!(
             admission_tag(&admission),
             "refused: tool `read` requires approval by rule `ask read(.env*)`"
@@ -7216,7 +7258,8 @@ mod tests {
             config,
             vec![write as Arc<dyn Tool>],
         );
-        let admission = engine.admission_for_call("write", &json!({"path": "src/a.rs"}));
+        let admission =
+            engine.admission_for_call(SessionId::new_v4(), "write", &json!({"path": "src/a.rs"}));
         assert_eq!(admission_tag(&admission), "run");
         engine.run_task("edit").await.unwrap();
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -7577,7 +7620,8 @@ mod tests {
             ..EngineConfig::default()
         };
         let engine = engine_over(Vec::new(), config, Vec::new());
-        let admission = engine.admission_for_call("write", &json!({"path": "a"}));
+        let admission =
+            engine.admission_for_call(SessionId::new_v4(), "write", &json!({"path": "a"}));
         assert_eq!(
             admission_tag(&admission),
             "refused: blocked by approval mode: deny"
@@ -7597,7 +7641,11 @@ mod tests {
             ..EngineConfig::default()
         };
         let engine = engine_over(Vec::new(), config, Vec::new());
-        let admission = engine.admission_for_call("bash", &json!({"command": "cargo test"}));
+        let admission = engine.admission_for_call(
+            SessionId::new_v4(),
+            "bash",
+            &json!({"command": "cargo test"}),
+        );
         assert_eq!(
             admission_tag(&admission),
             "refused: tool `bash` denied by configuration (--deny)"
@@ -7627,7 +7675,7 @@ mod tests {
             for name in ["read", "write", "bash", "edit_lines", "mcp__fs__x"] {
                 let args = json!({"path": "src/a.rs", "command": "ls"});
                 assert_eq!(
-                    admission_tag(&engine.admission_for_call(name, &args)),
+                    admission_tag(&engine.admission_for_call(SessionId::new_v4(), name, &args)),
                     admission_tag(&engine.admission(name)),
                     "{name} under {mode:?} allow={allow:?} deny={deny:?}"
                 );
@@ -8007,7 +8055,11 @@ mod tests {
     fn plan_phase_refuses_gated_tools_even_under_approve_all_and_allow_rules() {
         let approve_all_plan = admission_engine(plan_config(approve_all()));
         assert_eq!(
-            admission_tag(&approve_all_plan.admission_for_call("write", &json!({}))),
+            admission_tag(&approve_all_plan.admission_for_call(
+                SessionId::new_v4(),
+                "write",
+                &json!({})
+            )),
             format!("refused: {PLAN_PHASE_REFUSAL}")
         );
         assert_eq!(
@@ -8021,7 +8073,11 @@ mod tests {
             ..crate::ApprovalPolicy::default()
         }));
         assert_eq!(
-            admission_tag(&allow_rule_plan.admission_for_call("write", &json!({"path": "a"}))),
+            admission_tag(&allow_rule_plan.admission_for_call(
+                SessionId::new_v4(),
+                "write",
+                &json!({"path": "a"})
+            )),
             format!("refused: {PLAN_PHASE_REFUSAL}"),
             "an allow rule cannot lift the plan-phase refusal"
         );
@@ -10511,7 +10567,11 @@ mod delegate_approval_tests {
             .unwrap()]);
         let ruled = engine_with(ruled, vec![], script());
         // Rules are evaluated per call (admission_for_call), not by admission().
-        let verdict = ruled.admission_for_call("delegate", &serde_json::json!({}));
+        let verdict = ruled.admission_for_call(
+            crate::SessionId::new_v4(),
+            "delegate",
+            &serde_json::json!({}),
+        );
         assert_eq!(tag(verdict), "ask");
 
         let mut denied = asking_config(ApprovalMode::Ask, true);

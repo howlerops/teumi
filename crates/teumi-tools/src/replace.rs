@@ -559,7 +559,7 @@ impl Tool for ReplaceTool {
         // (symlink escapes, protected sources) with its own message.
         if root.is_file() {
             if let Some(raw) = arg_str(&args, "path") {
-                if let Err(message) = check_write_path(&ctx.working_dir, raw) {
+                if let Err(message) = check_write_path(ctx, raw) {
                     return Ok(tool_err(NAME, message, MAX_BYTES));
                 }
             }

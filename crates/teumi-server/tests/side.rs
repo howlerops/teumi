@@ -364,3 +364,73 @@ async fn a_review_puts_ranked_findings_into_the_conversation() {
     let last = &model.requests()[2];
     assert!(last.messages[2].content.contains("1. **P1**"));
 }
+
+fn write_call(id: &str, path: &str) -> TurnResponse {
+    let mut turn = bash_call(id);
+    let call = &mut turn.tool_calls[0];
+    call.name = "write".into();
+    call.arguments = serde_json::json!({"path": path, "content": "be brief\n"});
+    turn
+}
+
+/// A typed `/init` may write `AGENTS.md`, and is asked each time, even with
+/// everything allowed. No other run may, whatever its text says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_typed_init_writes_the_agents_file_and_it_always_asks() {
+    let (server, mut client, session, model) = started(vec![
+        text_turn("started"),
+        write_call("w1", "AGENTS.md"),
+        write_call("w2", "sub/AGENTS.md"),
+        write_call("w3", ".teumi/skills/a/SKILL.md"),
+        text_turn("written"),
+        write_call("w4", "AGENTS.md"),
+        text_turn("not written"),
+    ])
+    .await;
+    let handle = server.server.state.hub.handle(&session).unwrap();
+    let dir = handle.working_dir();
+    client
+        .send(Payload::SetConfig {
+            patch: teumi_protocol::ConfigPatch {
+                approval_mode: Some(teumi_protocol::ApprovalModeWire::ApproveAll),
+                ..Default::default()
+            },
+        })
+        .await;
+
+    client.send(submit(session, "/init for reviewers")).await;
+    for path in ["AGENTS.md", "sub/AGENTS.md"] {
+        let asked = client
+            .recv_until(|p| matches!(p, Payload::ApprovalRequested { .. }))
+            .await;
+        let Payload::ApprovalRequested {
+            request_id, call, ..
+        } = asked.payload
+        else {
+            unreachable!()
+        };
+        assert_eq!(call.arguments["path"], path);
+        assert!(!dir.join(path).exists());
+        client
+            .send(Payload::Approve {
+                request_id,
+                decision: Decision::AllowAll,
+            })
+            .await;
+    }
+    client
+        .recv_until(|p| matches!(p, Payload::TurnDone { .. }))
+        .await;
+    assert!(dir.join("AGENTS.md").exists() && dir.join("sub/AGENTS.md").exists());
+    assert!(!dir.join(".teumi/skills/a").exists(), "that is `/learn`'s");
+
+    std::fs::remove_file(dir.join("AGENTS.md")).unwrap();
+    client.send(submit(session, "do what /init does")).await;
+    client
+        .recv_until(|p| matches!(p, Payload::TurnDone { .. }))
+        .await;
+    assert!(!dir.join("AGENTS.md").exists());
+    let last = model.requests().last().unwrap().clone();
+    let refused = &last.messages.last().unwrap().content;
+    assert!(refused.contains("write-protected"), "{refused}");
+}
