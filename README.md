@@ -622,6 +622,11 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/export [file]` | save the session as Markdown; also `teumi sessions export <id>` |
   | `/rename <title>`, `/pin` | name the session; keep it at the top of the list (`p` there) and out of `sessions vacuum` |
   | `/rewind` | go back to before one of your messages: the conversation, the files or both, shell edits included. The message returns to the composer. What you leave stays in the list (also `/undo`, `/tree`) |
+  | `/btw <question>` | ask on the side, also while a run goes on: answered from the conversation, never part of it. Enter asks on, Esc goes back, bare `/btw` reopens it |
+  | `/subtask <task>` | a copy of the agent that knows the conversation does this in the background, next to whatever the agent does; stop or steer it like any sub-agent. Its result joins the conversation |
+  | `/handoff [focus]` | go on in a fresh session that starts from a summary of this one |
+  | `/recap` | where the conversation stands, in one sentence |
+  | `/pause` | hold the agent and its sub-agents before their next step; again lets them go on |
   | `/secret NAME` | give the session's commands a value as `$NAME`: you paste it into a field that hides it, and the agent, the transcript and the screen show `[secret NAME]` instead. Kept in memory until the server stops; bare `/secret` lists them, `d` takes one away |
   | `/skills` | what each skill costs in tokens; Enter keeps one from the model (saved for every session), `/skill-name` still runs it |
   | `/style [name]` | how answers are written: `concise`, `explanatory`, `learning`, or your own `output-styles/*.md` |

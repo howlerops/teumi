@@ -230,8 +230,25 @@ pub fn is_live_log(path: &std::path::Path) -> bool {
 }
 
 /// Whether a settled command of `session` has not been reported to the agent.
+///
+/// What [`tell`] left is not one of them: it waits for the next turn.
 pub fn has_notices(session: SessionId) -> bool {
-    jobs().get(&session).is_some_and(|s| !s.notices.is_empty())
+    jobs()
+        .get(&session)
+        .is_some_and(|s| s.notices.iter().any(|n| !n.command.is_empty()))
+}
+
+/// Tell `session`'s agent something that is no command's end (a `/subtask`
+/// finished), before its next model request.
+pub fn tell(session: SessionId, text: String) {
+    let notice = JobNotice {
+        id: String::new(),
+        command: String::new(),
+        state: JobState::Exited { code: Some(0) },
+        text,
+        tail: String::new(),
+    };
+    jobs().entry(session).or_default().notices.push(notice);
 }
 
 /// Take the notices waiting for `session`'s agent, oldest first.

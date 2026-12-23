@@ -364,7 +364,12 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         // personas).
         | Payload::PersonasReq {}
         | Payload::AuthProvidersReq {} => Ok(Owner),
-        Payload::RewindPointsReq { session_id } | Payload::Rewind { session_id, .. } => {
+        Payload::RewindPointsReq { session_id }
+        | Payload::Rewind { session_id, .. }
+        | Payload::Btw { session_id, .. }
+        | Payload::Recap { session_id }
+        | Payload::Subtask { session_id, .. }
+        | Payload::Pause { session_id, .. } => {
             if own(session_id) {
                 Ok(Owner)
             } else {
@@ -376,6 +381,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
             _ => Err(OTHER_SESSION),
         },
         Payload::NewSession { .. }
+        | Payload::Handoff { .. }
         | Payload::ListSessions {}
         | Payload::DeleteSession { .. }
         | Payload::CreateTask { .. }
@@ -433,6 +439,9 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Skills { .. }
         | Payload::RewindPoints { .. }
         | Payload::Rewound { .. }
+        | Payload::BtwAnswer { .. }
+        | Payload::HandoffReady { .. }
+        | Payload::PauseChanged { .. }
         | Payload::Reloaded { .. }
         | Payload::Note { .. }
         | Payload::Pong {}
@@ -930,6 +939,56 @@ async fn dispatch_frame(
                 Err(text) => error(request_id, text),
             };
             send(ctx, answer);
+        }
+        // These wait for a model, so this connection goes on meanwhile.
+        Payload::Btw {
+            session_id,
+            question,
+            earlier,
+        } => answer_later(
+            ctx,
+            state,
+            request_id,
+            session_id,
+            move |state| async move {
+                Ok(crate::side::btw(&state, session_id, question, &earlier).await)
+            },
+        ),
+        Payload::Recap { session_id } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::side::recap(&state, session_id).await },
+            );
+        }
+        Payload::Handoff { session_id, focus } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move {
+                    crate::side::handoff(&state, session_id, focus.as_deref()).await
+                },
+            );
+        }
+        Payload::Subtask { session_id, task } => {
+            let answer = match crate::side::subtask(state, session_id, &task).await {
+                Ok(text) => reply(request_id, Some(session_id), Payload::Note { text }),
+                Err(text) => error(request_id, text),
+            };
+            send(ctx, answer);
+        }
+        Payload::Pause { session_id, paused } => {
+            let done = match state.hub.handle(&session_id) {
+                Some(handle) => handle.pause(paused),
+                None => Err(crate::hub::NOTHING_TO_PAUSE.to_string()),
+            };
+            if let Err(text) = done {
+                send(ctx, error(request_id, text));
+            }
         }
         Payload::SkillsReq { session_id } => {
             send_skills(state, ctx, request_id, session_id);
@@ -1662,6 +1721,28 @@ async fn handle_router_defaults_req(
             },
         ),
     );
+}
+
+/// Send `work`'s answer when it is there, without holding the connection.
+fn answer_later<F, W>(
+    ctx: &ConnCtx,
+    state: &Arc<ServerState>,
+    request_id: Option<u64>,
+    session_id: SessionId,
+    work: W,
+) where
+    W: FnOnce(Arc<ServerState>) -> F,
+    F: std::future::Future<Output = Result<Payload, String>> + Send + 'static,
+{
+    let (out, backlog) = (ctx.out.clone(), ctx.backlog.clone());
+    let work = work(Arc::clone(state));
+    tokio::spawn(async move {
+        let frame = match work.await {
+            Ok(payload) => reply(request_id, Some(session_id), payload),
+            Err(text) => error(request_id, text),
+        };
+        enqueue_on(&out, backlog.as_deref(), Outbound::Reply(Box::new(frame)));
+    });
 }
 
 async fn handle_fork(
@@ -2982,6 +3063,14 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::RewindPoints { .. } => "rewind_points",
         Payload::Rewind { .. } => "rewind",
         Payload::Rewound { .. } => "rewound",
+        Payload::Btw { .. } => "btw",
+        Payload::BtwAnswer { .. } => "btw_answer",
+        Payload::Recap { .. } => "recap",
+        Payload::Handoff { .. } => "handoff",
+        Payload::HandoffReady { .. } => "handoff_ready",
+        Payload::Subtask { .. } => "subtask",
+        Payload::Pause { .. } => "pause",
+        Payload::PauseChanged { .. } => "pause_changed",
         Payload::SkillsReq { .. } => "skills_req",
         Payload::Skills { .. } => "skills",
         Payload::SetSkillHidden { .. } => "set_skill_hidden",
@@ -3800,6 +3889,44 @@ mod tests {
                 [false, true, false, false],
             ),
             (
+                "btw",
+                Payload::Btw {
+                    session_id: own,
+                    question: text(),
+                    earlier: Vec::new(),
+                },
+                [false, true, false, false],
+            ),
+            (
+                "recap",
+                Payload::Recap { session_id: own },
+                [false, true, false, false],
+            ),
+            (
+                "handoff",
+                Payload::Handoff {
+                    session_id: own,
+                    focus: None,
+                },
+                [false, false, false, false],
+            ),
+            (
+                "subtask",
+                Payload::Subtask {
+                    session_id: own,
+                    task: text(),
+                },
+                [false, true, false, false],
+            ),
+            (
+                "pause",
+                Payload::Pause {
+                    session_id: own,
+                    paused: true,
+                },
+                [false, true, false, false],
+            ),
+            (
                 "skills_req",
                 Payload::SkillsReq {
                     session_id: Some(own),
@@ -3869,6 +3996,11 @@ mod tests {
         "personas_req",
         "rewind_points_req",
         "rewind",
+        "btw",
+        "recap",
+        "handoff",
+        "subtask",
+        "pause",
         "skills_req",
         "set_skill_hidden",
         "reload",

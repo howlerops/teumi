@@ -20,7 +20,7 @@ pub mod client;
 use serde::{Deserialize, Serialize};
 use teumi_types::{
     AgentState, Attachment, BackgroundJob, Effort, ModelRoles, Phase, PlanItem, RunSummary,
-    SandboxPolicy, SessionEvent, StreamDelta, ToolActivity, ToolCall, Usage,
+    SandboxPolicy, SessionEvent, SideTurn, StreamDelta, ToolActivity, ToolCall, Usage,
 };
 use teumi_view::ToolEvent;
 use uuid::Uuid;
@@ -747,6 +747,55 @@ pub enum Payload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt: Option<String>,
     },
+    /// Ask something beside the conversation (`/btw`): answered from what the
+    /// session knows, while a run goes on or not, without a trace in the
+    /// conversation. The server keeps nothing: `earlier` is the side
+    /// conversation so far, which the client holds. Answered by one
+    /// `btw_answer`.
+    Btw {
+        session_id: Uuid,
+        question: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        earlier: Vec<SideTurn>,
+    },
+    /// The reply to `btw`, to the asker only. `error` stands in for an
+    /// `answer` that could not be had. UI effect: the side conversation
+    /// shows it under `question`.
+    BtwAnswer {
+        question: String,
+        #[serde(default)]
+        answer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Where the conversation stands, in one sentence (`/recap`); answered
+    /// by a correlated `note`.
+    Recap { session_id: Uuid },
+    /// A fresh session that starts from a summary of this one (`/handoff`),
+    /// written with `focus` in mind when given. This session stays as it is.
+    /// Answered by `handoff_ready`.
+    Handoff {
+        session_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<String>,
+    },
+    /// The reply to `handoff`. UI effect: the client opens `session_id`, the
+    /// fresh session, and shows `text` as a note.
+    HandoffReady { session_id: Uuid, text: String },
+    /// Give `task` to a copy of the session's agent, which knows the
+    /// conversation so far and works beside it (`/subtask`). It is a swarm
+    /// row like any sub-agent (`steer_agent` and `kill_agent` take it), goes
+    /// on when the session's run ends, and settles with `agent_finished`;
+    /// the session's agent is told the result. Answered by a `note`.
+    Subtask { session_id: Uuid, task: String },
+    /// Hold the session's agent and every sub-agent before their next step,
+    /// or let them go on (`/pause`). Refused while nothing runs; a run that
+    /// starts, and one that ends with nothing left beside it, lifts it.
+    /// Answered to everyone by `pause_changed`.
+    Pause { session_id: Uuid, paused: bool },
+    /// The session is held, or no longer. UI effect: SET the paused label on
+    /// the status surface. Snapshot's `LiveState.paused` seeds it.
+    PauseChanged { paused: bool },
     /// An informational toast/scrollback note (slash-command results).
     Note { text: String },
     /// Answer to `ping`.
@@ -1268,6 +1317,9 @@ pub struct LiveState {
     /// The names of the session's secrets (`set_secret`), never a value.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
+    /// The session is held by `pause`. UI effect: the paused label.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     /// The session's run phase. UI effect: sets the phase label on the
     /// status surface through the same mapping ConfigChanged uses. Absent
     /// keeps the client's default (`build`).

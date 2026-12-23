@@ -443,6 +443,10 @@ impl Driver {
                 crate::chat::offer_text(prompt);
             }
         }
+        if let Some(fresh) = self.client.take_opened() {
+            apply(&self.client, UiAction::Attach(fresh));
+            apply(&self.client, UiAction::ListSessions);
+        }
         for alert in self.client.take_alerts() {
             push_alert(alert);
         }
@@ -904,6 +908,24 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::Rewind { at, conversation, files } => client.rewind(at, conversation, files),
         UiAction::SetSkillHidden { name, hidden } => client.set_skill_hidden(name, hidden),
         UiAction::Reload => client.reload(),
+        UiAction::ShowSide(open) => {
+            client.show_side(open);
+            Ok(())
+        }
+        UiAction::AskSide(question) => with_session(client, |_| {
+            // Not asked: the words go back to where they were typed.
+            if !client.ask_side(&question)? && crate::chat::composer_text().trim().is_empty() {
+                crate::chat::offer_text(question);
+            }
+            Ok(())
+        }),
+        UiAction::Recap => with_session(client, |s| client.recap(s)),
+        UiAction::Handoff(focus) => with_session(client, |s| {
+            client.note_local(HANDOFF_WORKING);
+            client.handoff(s, focus)
+        }),
+        UiAction::Subtask(task) => with_session(client, |s| client.subtask(s, task)),
+        UiAction::Pause => with_session(client, |s| client.pause(s, !client.state().paused)),
         // The host sets the quit flag and never forwards it.
         UiAction::Exit => Ok(()),
         UiAction::AuthStart(provider) => with_session(client, |s| client.auth_start(s, &provider)),
@@ -1065,6 +1087,9 @@ fn set_alerts(on: Option<bool>) -> String {
 fn connect_options(options: &LiveOptions) -> ConnectOptions {
     ConnectOptions { allow_insecure: options.insecure_lan, ..ConnectOptions::default() }
 }
+
+/// While the summary for a fresh session is written.
+const HANDOFF_WORKING: &str = "writing the summary for a fresh session...";
 
 /// The title of a shared transcript page (`/share`).
 const SHARE_TITLE: &str = "teumi session";

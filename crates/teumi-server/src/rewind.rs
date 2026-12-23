@@ -67,6 +67,7 @@ pub async fn rewind(
     let handle = crate::dispatch::ensure_session_for(state, id);
     // No run may start (and none may be active) until this is done.
     let _fence = handle.fence_for_rewind()?;
+    handle.no_subtasks()?;
     let dir = handle.working_dir();
     let done = rewind_to(state.store.as_ref(), id, &dir, at, scope)
         .await

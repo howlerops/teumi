@@ -267,7 +267,16 @@ has no remove. The refreshed rows and the server's note (a refusal for a sign-in
 that another tool owns, for example) arrive through the snapshot, not by a local
 change.
 
-Task commands: `/review`, `/btw <text>`, `/learn [title]` and `/plan <task>`
+`/btw <question>` asks on the side: the question and its answer stand in for
+the transcript (`ViewModelSnapshot.side`), Enter asks on, and Esc or the web's
+`back to the conversation` control returns. A run goes on meanwhile, and its
+approvals still show. The client holds the side conversation until another
+session opens; bare `/btw` shows it again. `/subtask <task>` starts a copy of
+the agent, a row like any sub-agent. `/recap` answers with a note, `/handoff
+[focus]` opens the fresh session when its summary is written, and `/pause`
+holds the session or lets it go on (`paused` on the status line).
+
+Task commands: `/review`, `/learn [title]` and `/plan <task>`
 submit the canned task text the old terminal sent (shared in
 `mobile/rust-core` `view.rs`); `/plan <task>` switches to the plan phase and
 submits. `/goal <text>` sets the stop condition; `/goal` alone clears it.

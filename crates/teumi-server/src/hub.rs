@@ -452,6 +452,36 @@ pub struct SessionHandle {
     /// The armed scheduled wake (H5a), if any. Written under the seq lock
     /// together with its `WakeChanged` frame (see `arm_wake`).
     wake: Mutex<Option<ArmedWake>>,
+    /// The labels of the `/subtask`s at work. The user gave them their task,
+    /// so they outlive the run beside them and may ask at any time.
+    subtasks: Mutex<Vec<String>>,
+}
+
+/// Why `pause` was refused.
+pub(crate) const NOTHING_TO_PAUSE: &str = "nothing is running";
+
+/// Subtasks a session may have at work at once.
+const MAX_SUBTASKS: usize = 4;
+
+/// One `/subtask` at work (see [`SessionHandle::subtask_slot`]).
+pub(crate) struct SubtaskSlot {
+    handle: Arc<SessionHandle>,
+    pub label: String,
+}
+
+impl Drop for SubtaskSlot {
+    fn drop(&mut self) {
+        let left = {
+            let mut subtasks = lock(&self.handle.subtasks);
+            if let Some(at) = subtasks.iter().position(|label| *label == self.label) {
+                subtasks.remove(at);
+            }
+            subtasks.len()
+        };
+        if left == 0 && !self.handle.busy.load(Ordering::Relaxed) {
+            self.handle.set_paused(false);
+        }
+    }
 }
 
 /// What a session's config held before its first persona switch, so
@@ -593,6 +623,81 @@ impl SessionHandle {
         Ok(RewindFence(Arc::clone(self)))
     }
 
+    /// Room for one more `/subtask`, under `label`, until the slot drops.
+    pub(crate) fn subtask_slot(self: &Arc<Self>, label: String) -> Result<SubtaskSlot, String> {
+        let mut subtasks = lock(&self.subtasks);
+        if subtasks.len() >= MAX_SUBTASKS {
+            return Err(format!(
+                "{MAX_SUBTASKS} subtasks are at work already; wait for one or stop one in /tasks"
+            ));
+        }
+        subtasks.push(label.clone());
+        drop(subtasks);
+        Ok(SubtaskSlot {
+            handle: Arc::clone(self),
+            label,
+        })
+    }
+
+    /// Refuses what a `/subtask` at work would trip over.
+    pub(crate) fn no_subtasks(&self) -> Result<(), String> {
+        match lock(&self.subtasks).first() {
+            Some(label) => Err(format!("{label} is at work; wait for it or stop it first")),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether `agent` is a `/subtask` at work.
+    fn is_subtask(&self, agent: Option<&str>) -> bool {
+        agent.is_some_and(|agent| lock(&self.subtasks).iter().any(|label| label == agent))
+    }
+
+    /// Hold the session's agents, or let them go on (`/pause`).
+    pub fn pause(&self, paused: bool) -> Result<(), String> {
+        let slot = lock(&self.run);
+        if paused && slot.is_none() && lock(&self.subtasks).is_empty() {
+            return Err(NOTHING_TO_PAUSE.to_string());
+        }
+        self.set_paused(paused);
+        drop(slot);
+        Ok(())
+    }
+
+    fn set_paused(&self, paused: bool) {
+        let gate = self.engine_cell().config.pause.clone();
+        let mut seq = lock(&self.seq);
+        if gate.set(paused) {
+            self.publish_locked(&mut seq, Payload::PauseChanged { paused });
+        }
+    }
+
+    /// Deny the approvals that wait, but for those of a `/subtask`: it goes
+    /// on without the run (caller holds `gate_order` and the seq lock).
+    fn deny_parked_locked(&self, seq: &mut u64) {
+        let mut asked = lock(&self.live_approval);
+        asked.retain(|ask| self.is_subtask(ask.agent.as_deref()));
+        let kept: Vec<String> = asked.iter().map(|ask| ask.request_id.clone()).collect();
+        drop(asked);
+        let mut denied = Vec::new();
+        lock(&self.pending).retain(|request_id, respond| {
+            let keep = kept.contains(request_id);
+            if !keep {
+                let _ = respond.send(false);
+                denied.push(request_id.clone());
+            }
+            keep
+        });
+        for request_id in denied {
+            self.publish_locked(
+                seq,
+                Payload::ApprovalResolved {
+                    request_id,
+                    decision: Decision::Deny,
+                },
+            );
+        }
+    }
+
     /// The seq watermark a Snapshot should carry.
     pub fn current_seq(&self) -> u64 {
         *lock(&self.seq)
@@ -665,9 +770,11 @@ impl SessionHandle {
             )
         };
         let remembered = self.remembered();
+        let paused = self.engine_cell().config.pause.is_paused();
         let tracker = lock(&self.tracker);
         let live = LiveState {
             secrets: self.secrets.names(),
+            paused,
             approval_mode,
             remembered,
             sandbox,
@@ -857,12 +964,13 @@ impl SessionHandle {
         // AFTER this publish, so the client sees request -> resolution ->
         // abort, never request-after-abort (cycle-3 F3).
         let order_guard = lock(&self.gate_order);
-        if self.aborted.load(Ordering::Relaxed) {
+        let subtask = self.is_subtask(agent);
+        if !subtask && self.aborted.load(Ordering::Relaxed) {
             // Interrupt already published its resolutions + abort: a late
             // gate must not re-open the strip (cycle-3 F3).
             return false;
         }
-        if agent.is_some() && !self.busy.load(Ordering::Relaxed) {
+        if !subtask && agent.is_some() && !self.busy.load(Ordering::Relaxed) {
             // The run ended (complete() clears `busy` under gate_order):
             // no approver may outlive its run.
             return false;
@@ -1059,22 +1167,12 @@ impl SessionHandle {
         // a separate concept and is not kept here).
         let _discarded = self.steer.drain();
         let mut seq = lock(&self.seq);
-        let pending = lock(&self.pending).drain().collect::<Vec<_>>();
-        for (request_id, respond) in pending {
-            let _ = respond.send(false);
-            self.publish_locked(
-                &mut seq,
-                Payload::ApprovalResolved {
-                    request_id,
-                    decision: teumi_protocol::Decision::Deny,
-                },
-            );
-        }
-        lock(&self.live_approval).clear();
+        self.deny_parked_locked(&mut seq);
         if had_run {
             self.publish_locked(&mut seq, Payload::TurnAborted {});
         }
         drop(seq);
+        self.set_paused(false);
         drop(order_guard);
         drop(slot);
         had_run
@@ -1145,18 +1243,7 @@ impl SessionHandle {
         let order_guard = lock(&self.gate_order);
         self.busy.store(false, Ordering::Relaxed);
         let mut seq = lock(&self.seq);
-        let parked = lock(&self.pending).drain().collect::<Vec<_>>();
-        for (request_id, respond) in parked {
-            let _ = respond.send(false);
-            self.publish_locked(
-                &mut seq,
-                Payload::ApprovalResolved {
-                    request_id,
-                    decision: teumi_protocol::Decision::Deny,
-                },
-            );
-        }
-        lock(&self.live_approval).clear();
+        self.deny_parked_locked(&mut seq);
         drop(order_guard);
         // The slot stays locked through the terminal frame, so a run that
         // starts next cannot publish ahead of this turn's end.
@@ -1166,6 +1253,9 @@ impl SessionHandle {
         lock(&self.text).clear();
         lock(&self.reasoning).clear();
         lock(&self.tracker).clear_turn();
+        if lock(&self.subtasks).is_empty() && self.engine_cell().config.pause.set(false) {
+            self.publish_locked(&mut seq, Payload::PauseChanged { paused: false });
+        }
         match end {
             RunEnd::Shell(Ok(outcome)) => {
                 // A refused command says why; a command that ran shows its
@@ -2287,6 +2377,8 @@ impl SessionHub {
         // A command left in the background goes on between runs; the hub
         // wakes the session when it ends (`on_job`).
         config.jobs_outlive_run = true;
+        // The template's switch would hold every session.
+        config.pause = Default::default();
         engine.config = config;
 
         let (tx, _) = broadcast::channel(CHANNEL_CAPACITY);
@@ -2324,6 +2416,7 @@ impl SessionHub {
             context: Mutex::new(None),
             workspace_dirty: Mutex::new(None),
             wake: Mutex::new(None),
+            subtasks: Mutex::new(Vec::new()),
         });
         sessions.insert(id, Arc::clone(&handle));
         handle
@@ -2382,6 +2475,7 @@ impl SessionHub {
         // "Allow all" is sticky for the rest of the RUN only (AGENTS.md
         // interaction semantics): a new run starts un-approved.
         handle.allow_rest.store(false, Ordering::Relaxed);
+        handle.set_paused(false);
         // Busy before the task can run, so a child ask from its first turn
         // already sees a live run (approve_gate's run-end check).
         handle.busy.store(true, Ordering::Relaxed);
@@ -2554,6 +2648,7 @@ impl SessionHub {
         if slot.is_some() {
             return Err("session is running - interrupt it before deleting".to_string());
         }
+        handle.no_subtasks()?;
         if handle.rewinding.load(Ordering::Relaxed) {
             return Err("the session is being rewound; try again".to_string());
         }

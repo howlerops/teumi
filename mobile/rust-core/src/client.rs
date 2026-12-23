@@ -387,6 +387,10 @@ struct CoreState {
     answered: Vec<(u64, crate::view::PendingApprovalView)>,
     /// See [`RemoteClient::take_export`].
     export: Option<(String, String)>,
+    /// See [`RemoteClient::take_opened`].
+    opened: Option<Uuid>,
+    /// The `NewSession` request whose answer names the session to open.
+    creating: Option<u64>,
     /// See [`RemoteClient::take_rewind_prompt`].
     rewind_prompt: Option<String>,
     /// See [`RemoteClient::take_alerts`].
@@ -1390,8 +1394,10 @@ impl RemoteClient {
     /// Create an empty session without submitting a task.
     pub fn new_session(&self, title: Option<&str>) -> Result<(), ClientError> {
         self.explicit_session();
+        let request = self.next_request_id();
+        self.shared.state.lock().unwrap().creating = Some(request);
         self.send_frame(Frame::request(
-            self.next_request_id(),
+            request,
             Payload::NewSession {
                 title: title.map(Into::into),
             },
@@ -1526,6 +1532,86 @@ impl RemoteClient {
     /// puts it into an empty composer.
     pub fn take_rewind_prompt(&self) -> Option<String> {
         self.shared.state.lock().unwrap().rewind_prompt.take()
+    }
+
+    /// Ask on the side (`/btw`): the question and its answer show in
+    /// `state().side`, which this opens. Whether it was asked: one question
+    /// waits for an answer at a time.
+    pub fn ask_side(&self, question: &str) -> Result<bool, ClientError> {
+        let question = question.trim().to_string();
+        let (session_id, earlier) = {
+            let mut st = self.shared.state.lock().unwrap();
+            let vm = &mut st.vm;
+            let Some(session_id) = vm.session_id else {
+                return Ok(false);
+            };
+            if vm.side.waiting.is_some() {
+                vm.last_error = Some(crate::view::SIDE_BUSY.into());
+                return Ok(false);
+            }
+            vm.side.about(session_id);
+            vm.side.open = true;
+            vm.side.waiting = Some(question.clone());
+            vm.last_error = None;
+            (session_id, vm.side.turns.clone())
+        };
+        let sent = self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Btw {
+                session_id,
+                question,
+                earlier,
+            },
+        ));
+        if sent.is_err() {
+            self.shared.state.lock().unwrap().vm.side.waiting = None;
+        }
+        sent.map(|()| true)
+    }
+
+    /// Show the side conversation, or go back to the transcript. It keeps
+    /// what was said until another session opens.
+    pub fn show_side(&self, open: bool) {
+        self.shared.state.lock().unwrap().vm.side.open = open;
+    }
+
+    /// Where the conversation stands, in one sentence, as a note (`/recap`).
+    pub fn recap(&self, session_id: Uuid) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Recap { session_id },
+        ))
+    }
+
+    /// Go on in a fresh session that starts from a summary (`/handoff`). It
+    /// is ready in [`Self::take_opened`].
+    pub fn handoff(&self, session_id: Uuid, focus: Option<String>) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Handoff { session_id, focus },
+        ))
+    }
+
+    /// The session that a handoff, a new session or a new task of this client
+    /// made, once: the client attaches to it.
+    pub fn take_opened(&self) -> Option<Uuid> {
+        self.shared.state.lock().unwrap().opened.take()
+    }
+
+    /// Give `task` to a copy of the agent, beside the conversation.
+    pub fn subtask(&self, session_id: Uuid, task: String) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Subtask { session_id, task },
+        ))
+    }
+
+    /// Hold the session's agents, or let them go on.
+    pub fn pause(&self, session_id: Uuid, paused: bool) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Pause { session_id, paused },
+        ))
     }
 
     /// Hide a skill from the model (every session, saved in config.toml), or
@@ -1879,13 +1965,19 @@ fn implies_run(payload: &Payload) -> bool {
                 WireDelta::Text { .. } | WireDelta::Reasoning { .. } | WireDelta::Retrying { .. }
             )
         }
-        Payload::Tool { activity } => matches!(
-            activity,
-            WireToolActivity::Start { .. } | WireToolActivity::SubagentStarted { .. }
-        ),
-        Payload::ApprovalRequested { .. } => true,
+        Payload::Tool { activity } => match activity {
+            WireToolActivity::Start { .. } => true,
+            WireToolActivity::SubagentStarted { label, .. } => !is_subtask(label),
+            _ => false,
+        },
+        Payload::ApprovalRequested { agent, .. } => !agent.as_deref().is_some_and(is_subtask),
         _ => false,
     }
+}
+
+/// Whether a row label is a `/subtask`'s, which works without a run.
+fn is_subtask(label: &str) -> bool {
+    label.split_whitespace().next() == Some(teumi_types::SUBTASK_AGENT)
 }
 
 fn fold_frame(shared: &Shared, frame: Frame) {
@@ -1897,6 +1989,8 @@ fn fold_frame(shared: &Shared, frame: Frame) {
         answered,
         export,
         rewind_prompt,
+        opened,
+        creating,
         alerts,
         ..
     } = &mut *st;
@@ -1951,6 +2045,8 @@ fn fold_frame(shared: &Shared, frame: Frame) {
         } => {
             if protocol == PROTOCOL_VERSION {
                 vm.connection = crate::view::ConnectionState::Connected;
+                // Its answer went to the connection that is gone.
+                vm.side.waiting = None;
                 vm.server_version = server_version;
                 starting_mode(vm, approval_mode);
                 vm.project_commands = teumi_protocol::client::command_list(commands, command_rows);
@@ -2083,6 +2179,32 @@ fn fold_frame(shared: &Shared, frame: Frame) {
                 *rewind_prompt = prompt;
             }
         }
+        Payload::BtwAnswer {
+            question,
+            answer,
+            error,
+        } => {
+            // An answer to a side conversation that is gone has no place.
+            if vm
+                .side
+                .waiting
+                .take_if(|asked| *asked == question)
+                .is_some()
+            {
+                match error {
+                    Some(error) => vm.last_error = Some(error),
+                    None => vm
+                        .side
+                        .turns
+                        .push(teumi_types::SideTurn { question, answer }),
+                }
+            }
+        }
+        Payload::HandoffReady { session_id, text } => {
+            vm.last_note = Some(text);
+            *opened = Some(session_id);
+        }
+        Payload::PauseChanged { paused } => vm.paused = paused,
         Payload::Reloaded { text, command_rows } => {
             vm.project_commands = command_rows;
             vm.last_note = Some(text);
@@ -2096,6 +2218,7 @@ fn fold_frame(shared: &Shared, frame: Frame) {
         } => {
             vm.session_id = Some(session_id);
             *adopted = false;
+            *opened = Some(session_id);
             vm.last_note = Some(format!("task created: {branch} in {worktree}"));
         }
         Payload::TaskStatus {
@@ -2134,7 +2257,14 @@ fn fold_frame(shared: &Shared, frame: Frame) {
         Payload::TurnDone { summary } => fold_turn_done(vm, fold, &summary),
         Payload::TurnFailed { error } => fold_turn_unfinished(vm, fold, Some(error)),
         Payload::TurnAborted {} => fold_turn_unfinished(vm, fold, None),
-        Payload::Note { text } => vm.last_note = Some(text),
+        Payload::Note { text } => {
+            if frame.id.is_some() && frame.id == *creating {
+                *creating = None;
+                // With none attached, the session was taken as it came.
+                *opened = frame.session.filter(|id| vm.session_id != Some(*id));
+            }
+            vm.last_note = Some(text);
+        }
         // H3d: a background sub-agent settled. The shared view wording goes
         // to the last-note line; the label comes from its swarm row.
         Payload::AgentFinished { agent, ok, .. } => {
@@ -2796,6 +2926,119 @@ mod tests {
         assert_eq!(state.last_note.as_deref(), Some("conversation rewound"));
         assert_eq!(client.take_rewind_prompt().as_deref(), Some("two"));
         assert_eq!(client.take_rewind_prompt(), None);
+    }
+
+    /// The side conversation lives in the client: the answer joins its
+    /// question, a failure leaves neither, another session starts over.
+    #[test]
+    fn a_side_question_waits_for_its_answer_and_is_not_in_the_transcript() {
+        let client = RemoteClient {
+            shared: Arc::new(Shared::new(ConnectOptions::default())),
+        };
+        let session = Uuid::new_v4();
+        let answer = |text: &str, error: Option<&str>| {
+            let payload = Payload::BtwAnswer {
+                question: "why?".into(),
+                answer: text.into(),
+                error: error.map(Into::into),
+            };
+            fold_frame(&client.shared, Frame::event(Some(session), 0, payload));
+        };
+        let ask = || {
+            let mut st = client.shared.state.lock().unwrap();
+            st.vm.side.about(session);
+            st.vm.side.open = true;
+            st.vm.side.waiting = Some("why?".into());
+        };
+        let snapshot = |id: Uuid| {
+            let payload = Payload::Snapshot {
+                session_id: id,
+                last_seq: 1,
+                events: Vec::new(),
+                live: Default::default(),
+            };
+            fold_frame(&client.shared, Frame::event(Some(id), 1, payload));
+        };
+        snapshot(session);
+        assert!(!client.ask_side("why?").is_ok_and(|asked| asked));
+        ask();
+        assert!(client.state().side.unwrap().waiting);
+        answer("because", None);
+        let side = client.state().side.unwrap();
+        assert_eq!((side.rows.len(), side.waiting), (2, false));
+        assert!(client.state().history.is_empty());
+        ask();
+        answer("", Some("no such model"));
+        let state = client.state();
+        assert_eq!(state.last_error.as_deref(), Some("no such model"));
+        assert_eq!(state.side.unwrap().rows.len(), 2);
+        // Nobody waits for this one.
+        answer("late", None);
+        client.show_side(false);
+        assert!(client.state().side.is_none());
+        client.show_side(true);
+        assert_eq!(client.state().side.unwrap().rows.len(), 2);
+        client.explicit_session();
+        snapshot(Uuid::new_v4());
+        assert!(client.state().side.is_none());
+    }
+
+    #[test]
+    fn a_subtask_does_not_make_an_idle_session_running() {
+        let session = Uuid::new_v4();
+        let started = |label: &str| {
+            let activity = WireToolActivity::SubagentStarted {
+                id: "a".into(),
+                label: label.into(),
+                agent: None,
+                parent_id: None,
+                task: None,
+            };
+            folded(Frame::event(Some(session), 1, Payload::Tool { activity })).running
+        };
+        assert!(!started("subtask \u{b7} add tests"));
+        assert!(started("explore \u{b7} add tests"));
+    }
+
+    /// `/new` while a session is attached goes to the new one.
+    #[test]
+    fn a_new_session_is_opened_when_another_is_attached() {
+        let client = RemoteClient {
+            shared: Arc::new(Shared::new(ConnectOptions::default())),
+        };
+        let created = |id: Uuid| {
+            // The answer to the request just made.
+            let request = client.shared.state.lock().unwrap().creating;
+            let mut frame = Frame::event(
+                Some(id),
+                0,
+                Payload::Note {
+                    text: "session created".into(),
+                },
+            );
+            frame.id = request;
+            fold_frame(&client.shared, frame);
+        };
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let _ = client.new_session(None);
+        created(first);
+        assert_eq!(client.take_opened(), None);
+        assert_eq!(client.state().session_id, Some(first));
+        let _ = client.new_session(None);
+        created(second);
+        assert_eq!(client.take_opened(), Some(second));
+        assert_eq!(client.take_opened(), None);
+    }
+
+    #[test]
+    fn a_held_session_says_so_until_it_is_released() {
+        let session = Uuid::new_v4();
+        let paused =
+            |seq, paused| Frame::event(Some(session), seq, Payload::PauseChanged { paused });
+        let held = folded_all(vec![paused(1, true)]);
+        assert!(held.paused && held.running_label == "paused");
+        assert!(held.status_line.contains("paused"));
+        assert!(!folded_all(vec![paused(1, true), paused(2, false)]).paused);
     }
 
     /// H3d: a background settlement folds into last_note with the shared
