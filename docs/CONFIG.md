@@ -71,7 +71,8 @@ turn. A model you chose is never swapped for another when its key or sign-in is
 refused: the turn fails and says so. When the provider of `default_model` has no
 key or sign-in at start, a note says so and Teumi picks from your other
 providers. The status line names the model that answers; while the router picks
-for each turn it says `auto model` between runs. A `/model` pick is kept with its
+for each turn it says `auto model` between runs (in the terminal app `model
+chosen for you`). A `/model` pick is kept with its
 session, so opening the session again goes on with it (`--model` and `--provider`
 win for that start).
 
