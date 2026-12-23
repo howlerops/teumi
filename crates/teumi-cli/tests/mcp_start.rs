@@ -20,12 +20,14 @@ use teumi_protocol::PageKind;
 /// fails, and enough for a busy test machine.
 const WAIT: Duration = Duration::from_secs(40);
 
-/// `$1` is the kind, `$2` a path. All but `hung` answer once they run.
+/// `$1` is the kind, `$2` a path. All but `hung` answer once they run. The
+/// file of `single` is made with O_EXCL (`set -C`): not every `mkdir` tells two
+/// that run at once who was first.
 const MCP_SERVER: &str = r#"#!/bin/sh
 case "$1" in
   slow) until [ -e "$2" ]; do sleep 0.1; done ;;
   hung) cat > /dev/null ;;
-  single) mkdir "$2" 2> /dev/null || cat > /dev/null ;;
+  single) (set -C; : > "$2") 2> /dev/null || cat > /dev/null ;;
   broken) exit 1 ;;
 esac
 while read -r line; do
@@ -253,15 +255,20 @@ fn five_windows_work_while_their_mcp_servers_are_slow_hung_broken_or_taken() {
         window.ask(client, "say hello", "hello back");
     }
     // The state of each server is there to see.
-    let mut have_the_single_one = 0;
     for (window, client) in windows.iter().zip(&clients) {
         window.mcp_page(client, "quick   ready, 1 tool");
         let page = window.mcp_page(client, "broken  not running: ");
         assert!(page.contains("hung    starting"), "{page}");
         assert!(page.contains("slow    starting"), "{page}");
-        have_the_single_one += usize::from(page.contains("single  ready"));
     }
-    assert_eq!(have_the_single_one, 1);
+    // One window has the server that runs once; the others go on without.
+    windows[0].until("window with the single server", || {
+        let pages = windows.iter().zip(&clients);
+        let pages = pages.map(|(window, client)| window.mcp_page(client, "single  "));
+        let have = pages.filter(|page| page.contains("single  ready")).count();
+        assert!(have < 2, "{have} windows have it");
+        (have == 1).then_some(())
+    });
     // The slow one joins every window once it is done.
     open(&rig.path("slow"));
     for (window, client) in windows.iter().zip(&clients) {
