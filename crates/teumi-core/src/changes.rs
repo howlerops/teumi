@@ -259,11 +259,7 @@ impl Checkout {
     pub async fn of(repo: &Path, sha: &str) -> Result<Self, String> {
         let name = format!("teumi-review-{}", uuid::Uuid::new_v4().simple());
         let path = std::env::temp_dir().join(name);
-        run(git(repo)
-            .args(["worktree", "add", "--detach", "--quiet"])
-            .arg(&path)
-            .arg(sha))
-        .await?;
+        crate::worktree::create_detached(repo, &path, sha).await?;
         Ok(Self {
             repo: repo.to_path_buf(),
             path,
@@ -279,14 +275,8 @@ impl Drop for Checkout {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
         // Without its folder git forgets the worktree by itself in time.
-        let _ = std::process::Command::new("git")
-            .args(["worktree", "prune"])
-            .current_dir(&self.repo)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map(|mut child| std::thread::spawn(move || child.wait()));
+        let repo = self.repo.clone();
+        std::thread::spawn(move || crate::worktree::prune(&repo));
     }
 }
 

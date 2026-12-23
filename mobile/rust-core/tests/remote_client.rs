@@ -2488,8 +2488,9 @@ async fn next_line(
 async fn unix_socket_target_speaks_the_line_framed_protocol() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
-    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("mobile-{}.sock", Uuid::new_v4().simple()));
+    // Not in the target folder: a checkout may be deeper than the path of a
+    // socket may be long (macOS: 103 bytes).
+    let path = std::env::temp_dir().join(format!("teumi-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).expect("bind unix socket");
     let session = session_id();

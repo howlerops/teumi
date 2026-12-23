@@ -521,7 +521,7 @@ impl Engine {
             )
         })?;
         let mut guard = worktree::TeamGuard::new(&main, &id);
-        if let Err(reason) = worktree::create_on_branch(&main, &work, &branch).await {
+        if let Err(reason) = worktree::create_on_branch(&main, &work, &branch, "HEAD").await {
             return Err(Error::Config(
                 format!("team mode could not create its branch: {reason}"),
                 "check the repository state (git worktree list), then run the team again".into(),

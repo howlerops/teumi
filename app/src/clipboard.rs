@@ -174,13 +174,13 @@ mod tests {
     }
 
     #[test]
-    fn an_image_on_the_clipboard_is_harvested_before_text() {
+    fn on_linux_an_image_on_the_clipboard_is_harvested_before_text() {
         let fake = Fake(|program, args| match (program, args.first()) {
             ("wl-paste", Some(&"--type")) => Some(PNG.to_vec()),
             ("wl-paste", _) => Some(b"text".to_vec()),
             _ => None,
         });
-        match harvest_with(&fake) {
+        match harvest_with_os(&fake, false) {
             Harvest::Image { name, mime, bytes } => {
                 assert_eq!(name, "clipboard.png");
                 assert_eq!(mime, "image/png");
@@ -191,13 +191,13 @@ mod tests {
     }
 
     #[test]
-    fn bytes_without_an_image_signature_fall_back_to_text() {
+    fn on_linux_bytes_without_an_image_signature_fall_back_to_text() {
         let fake = Fake(|program, args| match (program, args.first()) {
             (_, Some(&"--type")) | (_, Some(&"-t")) => Some(b"not an image".to_vec()),
             ("wl-paste", _) => Some(b"hello".to_vec()),
             _ => None,
         });
-        assert_eq!(harvest_with(&fake), Harvest::Text("hello".into()));
+        assert_eq!(harvest_with_os(&fake, false), Harvest::Text("hello".into()));
     }
 
     #[test]
@@ -220,6 +220,20 @@ mod tests {
             }
             other => panic!("expected an image, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn on_macos_an_image_is_taken_before_text_and_other_bytes_are_not_an_image() {
+        let image = Fake(|program, _| match program {
+            "osascript" => Some(PNG.to_vec()),
+            _ => Some(b"text".to_vec()),
+        });
+        assert!(matches!(harvest_with_os(&image, true), Harvest::Image { .. }));
+        let other = Fake(|program, _| match program {
+            "osascript" => Some(b"not an image".to_vec()),
+            _ => Some(b"hello".to_vec()),
+        });
+        assert_eq!(harvest_with_os(&other, true), Harvest::Text("hello".into()));
     }
 
     #[test]
