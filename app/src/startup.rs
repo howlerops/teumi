@@ -1391,7 +1391,9 @@ mod stale_socket_tests {
     /// file stays on disk and nothing listens on it.
     #[test]
     fn a_stale_socket_file_is_not_a_probe_hit_and_startup_falls_through() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("stale-socket-test");
+        // Not in the target folder: a checkout may be deeper than the path of
+        // a socket may be long (macOS: 103 bytes).
+        let dir = std::env::temp_dir().join(format!("teumi-stale-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("test dir");
         let socket = dir.join("serve.sock");
         let _ = std::fs::remove_file(&socket);
@@ -1411,7 +1413,7 @@ mod stale_socket_tests {
             matches!(plan, Plan::Spawn { .. }),
             "no server answers, so the app starts one instead of connecting to the stale socket: {plan:?}"
         );
-        let _ = std::fs::remove_file(&socket);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -7,7 +7,9 @@
 use crate::brand;
 use crate::hooks::scrub_tokio_command;
 use crate::instances::FileLock;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// A `git` command rooted at `dir` with provider credentials removed from
 /// its environment (every git spawn of this module goes through here).
@@ -31,15 +33,68 @@ pub fn worktree_roots(main: &Path) -> [PathBuf; 2] {
     brand::project_dirs(main).map(|dir| dir.join("worktrees"))
 }
 
-/// Create a detached worktree of `main`'s HEAD at `path`. The error is git's
-/// stderr (or the spawn error).
-pub async fn create(main: &Path, path: &Path) -> Result<(), String> {
-    let out = git(main)
-        .args(["worktree", "add"])
-        .arg(path)
-        .output()
+// When git adds or removes a worktree or deletes a branch, it reads the files
+// of every other worktree of the repository, and gives up when one of them is
+// only half written: `failed to read .git/worktrees/<id>/commondir`. Agents and
+// windows that make worktrees at the same moment run into that. So Teumi's own
+// commands of this kind take turns, and a command that met a git started by
+// someone else (the user, another agent) is run again.
+
+/// How long such a command waits for its turn. After that it runs anyway: the
+/// turn only avoids a failure, it protects nothing.
+const TURN_WAIT: Duration = Duration::from_secs(30);
+
+/// How often a command that met a half-written worktree is run again, and the
+/// pause before each time.
+const READ_AGAIN: usize = 20;
+const READ_PAUSE: Duration = Duration::from_millis(50);
+
+/// Whether git failed on a worktree that another git is still writing. Git
+/// translates the sentence, not the name of the file.
+fn half_written(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).contains("commondir")
+}
+
+/// The file whose lock is the turn, next to the worktrees' own files: one for
+/// the repository, whichever of its worktrees `said` (git's answer to
+/// `rev-parse --git-common-dir` in `dir`) is about.
+fn turn_file(dir: &Path, said: &std::process::Output) -> Option<PathBuf> {
+    let common = String::from_utf8_lossy(&said.stdout).trim().to_string();
+    (said.status.success() && !common.is_empty())
+        .then(|| dir.join(common).join("teumi-worktrees.lock"))
+}
+
+const COMMON_DIR: [&str; 2] = ["rev-parse", "--git-common-dir"];
+
+fn wait_for_turn(file: &Path) -> Option<FileLock> {
+    let first = FileLock::try_take(file);
+    // Not there: it cannot be made, so there is nothing to wait for.
+    if first.is_some() || !file.exists() {
+        return first;
+    }
+    FileLock::take(file, TURN_WAIT)
+}
+
+async fn turn(dir: &Path) -> Option<FileLock> {
+    let said = git(dir).args(COMMON_DIR).output().await.ok()?;
+    let file = turn_file(dir, &said)?;
+    tokio::task::spawn_blocking(move || wait_for_turn(&file))
         .await
-        .map_err(|e| e.to_string())?;
+        .ok()?
+}
+
+/// Run `git <args>` in its turn, and again while it meets a half-written
+/// worktree. Git reads the others before it changes anything itself.
+async fn in_turn(main: &Path, args: &[&OsStr]) -> Result<(), String> {
+    let _turn = turn(main).await;
+    let mut out = git_output(main, args).await?;
+    for _ in 0..READ_AGAIN {
+        if out.status.success() || !half_written(&out.stderr) {
+            break;
+        }
+        tokio::time::sleep(READ_PAUSE).await;
+        out = git_output(main, args).await?;
+    }
     if out.status.success() {
         Ok(())
     } else {
@@ -47,14 +102,28 @@ pub async fn create(main: &Path, path: &Path) -> Result<(), String> {
     }
 }
 
+async fn git_output(dir: &Path, args: &[&OsStr]) -> Result<std::process::Output, String> {
+    let out = git(dir).args(args).output().await;
+    out.map_err(|e| e.to_string())
+}
+
+/// Create a worktree of `main`'s HEAD at `path`. The error is git's stderr (or
+/// the spawn error).
+pub async fn create(main: &Path, path: &Path) -> Result<(), String> {
+    in_turn(main, &["worktree".as_ref(), "add".as_ref(), path.as_ref()]).await
+}
+
+/// Create a worktree of commit `at` at `path`, on no branch.
+pub async fn create_detached(main: &Path, path: &Path, at: &str) -> Result<(), String> {
+    let add = ["worktree", "add", "--detach", "--quiet"].map(OsStr::new);
+    in_turn(main, &[&add[..], &[path.as_ref(), at.as_ref()]].concat()).await
+}
+
 /// Force-remove a worktree. Best effort: a worktree that cannot be removed is
 /// left in place (it is reported where it is).
 pub async fn remove(main: &Path, path: &Path) {
-    let _ = git(main)
-        .args(["worktree", "remove", "--force"])
-        .arg(path)
-        .output()
-        .await;
+    let remove = ["worktree", "remove", "--force"].map(OsStr::new);
+    let _ = in_turn(main, &[&remove[..], &[path.as_ref()]].concat()).await;
 }
 
 /// Commit whatever is uncommitted in `worktree` (when there is anything) and
@@ -97,7 +166,7 @@ pub async fn commit_all(worktree: &Path) -> Result<String, String> {
 }
 
 /// How long a merge waits for another session's merge into the same checkout.
-const MERGE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const MERGE_WAIT: Duration = Duration::from_secs(60);
 
 /// Take the turn to merge into the checkout at `main`, held until the result
 /// is dropped. Sessions in other windows merge into the same checkout, and a
@@ -450,31 +519,53 @@ fn valid_id(id: &str) -> bool {
     id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// A `git` command for a synchronous caller (the team guard's `Drop`).
+/// [`in_turn`] for a synchronous caller (the team guard's `Drop`).
 fn git_sync(dir: &Path, args: &[&str]) -> bool {
-    let mut cmd = std::process::Command::new("git");
-    crate::hooks::scrub_std_command(&mut cmd);
-    cmd.current_dir(dir)
-        .args(args)
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false)
+    let run = |args: &[&str]| {
+        let mut cmd = std::process::Command::new("git");
+        crate::hooks::scrub_std_command(&mut cmd);
+        cmd.current_dir(dir).args(args).output().ok()
+    };
+    let file = run(&COMMON_DIR).and_then(|said| turn_file(dir, &said));
+    let _turn = file.and_then(|file| wait_for_turn(&file));
+    let mut out = run(args);
+    for _ in 0..READ_AGAIN {
+        match &out {
+            Some(out) if !out.status.success() && half_written(&out.stderr) => {}
+            _ => break,
+        }
+        std::thread::sleep(READ_PAUSE);
+        out = run(args);
+    }
+    out.is_some_and(|out| out.status.success())
 }
 
-/// Create the integration worktree `path` on a new branch `branch` at HEAD.
-pub async fn create_on_branch(main: &Path, path: &Path, branch: &str) -> Result<(), String> {
-    let out = git(main)
-        .args(["worktree", "add", "-b", branch])
-        .arg(path)
-        .arg("HEAD")
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+/// Have git forget the worktrees whose folder is gone.
+pub fn prune(main: &Path) {
+    let _ = git_sync(main, &["worktree", "prune"]);
+}
+
+/// Create a worktree at `path` on a new branch `branch` that starts at `at`.
+pub async fn create_on_branch(
+    main: &Path,
+    path: &Path,
+    branch: &str,
+    at: &str,
+) -> Result<(), String> {
+    // Two steps, each of which can be run again: `worktree add -b` makes the
+    // branch before it reads the other worktrees, and would then find its own.
+    in_turn(main, &["branch", branch, at].map(OsStr::new)).await?;
+    let add = [
+        OsStr::new("worktree"),
+        "add".as_ref(),
+        path.as_ref(),
+        branch.as_ref(),
+    ];
+    let added = in_turn(main, &add).await;
+    if added.is_err() {
+        let _ = in_turn(main, &["branch", "-D", branch].map(OsStr::new)).await;
     }
+    added
 }
 
 /// True when `main` has uncommitted changes to tracked files. Untracked files
@@ -550,7 +641,7 @@ fn remove_team_dirs(main: &Path, id: &str) {
             }
         }
     }
-    let _ = git_sync(main, &["worktree", "prune"]);
+    prune(main);
 }
 
 /// Remove team `id`'s integration worktree and its marker, keeping the branch
@@ -560,7 +651,7 @@ pub fn remove_work(main: &Path, id: &str) {
         return;
     }
     remove_dir(main, &team_dir(main, id));
-    let _ = git_sync(main, &["worktree", "prune"]);
+    prune(main);
     let _ = std::fs::remove_file(marker_path(main, id));
 }
 
@@ -701,6 +792,60 @@ mod team_tests {
         }
     }
 
+    /// What another git leaves for a moment while it adds a worktree: the file
+    /// is there and still empty.
+    fn half_written_worktree(main: &Path) -> PathBuf {
+        let dir = main.join(".git/worktrees/half");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("locked"), "initializing").unwrap();
+        std::fs::write(dir.join("gitdir"), "/nowhere/half/.git\n").unwrap();
+        std::fs::write(dir.join("HEAD"), git_run(main, &["rev-parse", "HEAD"])).unwrap();
+        std::fs::write(dir.join("commondir"), "").unwrap();
+        dir
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worktree_someone_else_is_adding_does_not_stop_ours() {
+        let main = repo();
+        let root = main.path();
+        let spare = path_for(root, "0badcafe");
+        create(root, &spare).await.unwrap();
+        let (ours, mine, read) = ["a", "b", "c"].map(|id| path_for(root, id)).into();
+        for step in 0..5 {
+            let half = half_written_worktree(root);
+            let other = std::thread::spawn(move || {
+                std::thread::sleep(READ_PAUSE * 4);
+                std::fs::write(half.join("commondir"), "../..\n").unwrap();
+            });
+            match step {
+                0 => create(root, &ours).await.unwrap(),
+                1 => create_on_branch(root, &mine, "team/x", "HEAD")
+                    .await
+                    .unwrap(),
+                2 => create_detached(root, &read, "HEAD").await.unwrap(),
+                3 => remove(root, &spare).await,
+                _ => assert!(git_sync(root, &["branch", "-D", "0badcafe"])),
+            }
+            other.join().unwrap();
+        }
+        for path in [&ours, &mine, &read] {
+            assert!(path.join("README.md").is_file(), "{}", path.display());
+        }
+        assert!(!spare.exists());
+        assert_eq!(git_run(&mine, &["branch", "--show-current"]), "team/x");
+        assert_eq!(git_run(&read, &["branch", "--show-current"]), "");
+    }
+
+    #[tokio::test]
+    async fn a_worktree_that_stays_half_written_is_named() {
+        let main = repo();
+        half_written_worktree(main.path());
+        let path = path_for(main.path(), "abcd1234");
+        let said = create_on_branch(main.path(), &path, "team/x", "HEAD").await;
+        assert!(said.unwrap_err().contains("worktrees/half/commondir"));
+        assert!(!path.exists());
+    }
+
     #[tokio::test]
     async fn an_open_merge_in_the_checkout_is_left_alone() {
         let main = repo();
@@ -736,7 +881,7 @@ mod team_tests {
     /// `owner` is the pid written to its marker (`None`: no marker).
     async fn make_team(main: &Path, id: &str, owner: Option<String>) {
         let work = team_dir(main, id);
-        create_on_branch(main, &work, &team_branch(id))
+        create_on_branch(main, &work, &team_branch(id), "HEAD")
             .await
             .unwrap();
         create(&work, &item_dir(main, id, "1.1")).await.unwrap();

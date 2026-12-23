@@ -343,19 +343,10 @@ pub async fn create_task(
             worktree.display()
         ));
     }
-    git(
-        cwd,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            &branch,
-            &worktree.display().to_string(),
-            &base,
-        ],
-    )
-    .await
-    .context(format!("creating worktree on branch {branch} off {base}"))?;
+    teumi_core::worktree::create_on_branch(cwd, &worktree, &branch, &base)
+        .await
+        .map_err(|e| anyhow!(e))
+        .context(format!("creating worktree on branch {branch} off {base}"))?;
 
     // The task session runs inside the worktree: create + pin the store
     // session, seed the transcript with the task text, register a hub
