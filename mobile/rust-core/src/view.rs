@@ -2425,6 +2425,108 @@ impl SideChat {
     }
 }
 
+/// What one sub-agent did, as far as this client has read it (its page asks
+/// for more while it works).
+#[derive(Clone, Debug, Default)]
+pub struct AgentLog {
+    /// The agent's own session.
+    pub agent: Uuid,
+    /// The part of its log read so far, and how many events that is.
+    events: Vec<SessionEvent>,
+    pub count: u64,
+    /// An answer is on its way.
+    pub waiting: bool,
+    pub view: AgentLogView,
+}
+
+/// What a client shows of an [`AgentLog`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentLogView {
+    /// The agent's own session.
+    pub agent: Uuid,
+    /// Its conversation: what it was asked, its steps, what it said.
+    pub rows: Vec<RenderedRow>,
+    /// The calls that have no result yet.
+    pub now: Vec<ToolEvent>,
+    /// The first answer has come.
+    pub read: bool,
+}
+
+impl AgentLog {
+    pub(crate) fn of(agent: Uuid) -> Self {
+        Self {
+            agent,
+            view: AgentLogView {
+                agent,
+                ..AgentLogView::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Take the events after the first `after`; ones that do not go on from
+    /// what is here are dropped, and the next answer starts over.
+    pub(crate) fn add(&mut self, after: u64, count: u64, events: Vec<SessionEvent>) {
+        self.waiting = false;
+        if after != self.count {
+            self.count = 0;
+            self.events.clear();
+            return;
+        }
+        let first = !self.view.read;
+        self.view.read = true;
+        self.count = count;
+        if events.is_empty() && !first {
+            return;
+        }
+        self.events.extend(events);
+        for event in &mut self.events {
+            if let SessionEvent::Task { text } = event {
+                *text = teumi_types::agent_task(text).to_string();
+            }
+        }
+        let mut calls: BTreeMap<String, ToolCall> = BTreeMap::new();
+        let mut open: Vec<String> = Vec::new();
+        for event in &self.events {
+            match event {
+                SessionEvent::Message { message, .. } => {
+                    open.clear();
+                    for call in &message.tool_calls {
+                        calls.insert(call.id.clone(), call.clone());
+                        open.push(call.id.clone());
+                    }
+                }
+                SessionEvent::ToolResult { call_id, .. } => {
+                    open.retain(|id| id != call_id);
+                }
+                SessionEvent::TurnTrace { .. } | SessionEvent::Task { .. } => open.clear(),
+                _ => {}
+            }
+        }
+        let mut entries = teumi_view::replay_idle(&self.events);
+        for entry in &mut entries {
+            if let TranscriptEntry::ToolSummary { events, .. } = entry {
+                fill_changes(events, &calls);
+            }
+        }
+        self.view.rows = entries.iter().map(rendered_row).collect();
+        cap_rows(&mut self.view.rows);
+        self.view.now = open
+            .iter()
+            .filter_map(|id| calls.get(id))
+            .map(|call| {
+                let event = ToolEvent {
+                    name: call.name.clone(),
+                    call_id: Some(call.id.clone()),
+                    ..ToolEvent::default()
+                };
+                titled(&event, &calls)
+            })
+            .collect();
+        fill_changes(&mut self.view.now, &calls);
+    }
+}
+
 /// The foldable session view behind the client's mutex. `history` is the
 /// committed transcript; `new_entries` is the drain queue for polling UIs.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -2591,6 +2693,12 @@ pub struct SessionViewModel {
     pub rewind_points: Option<Vec<teumi_protocol::RewindPointWire>>,
     #[serde(default)]
     pub side: SideChat,
+    /// The sub-agent whose work is being read.
+    #[serde(skip)]
+    pub agent_log: Option<AgentLog>,
+    /// The sub-agents of turns that ended, oldest first.
+    #[serde(default)]
+    pub past_agents: Vec<SwarmRow>,
     /// See [`ViewModelSnapshot::diff`].
     #[serde(skip)]
     pub diff: Option<std::sync::Arc<teumi_view::diff::DiffView>>,
@@ -2909,6 +3017,12 @@ pub struct ViewModelSnapshot {
     /// The side conversation, while it is open.
     #[serde(default)]
     pub side: Option<SideView>,
+    /// The work of the sub-agent that is being read.
+    #[serde(default)]
+    pub agent_log: Option<AgentLogView>,
+    /// The sub-agents of turns that ended, oldest first.
+    #[serde(default)]
+    pub past_agents: Vec<AgentRowView>,
     /// The session is held (`/pause`); the running label says so too.
     #[serde(default)]
     pub paused: bool,
@@ -3224,6 +3338,8 @@ impl ViewModelSnapshot {
             diff: vm.diff.clone(),
             diff_seq: vm.diff_seq,
             side: vm.side.view(),
+            agent_log: vm.agent_log.as_ref().map(|log| log.view.clone()),
+            past_agents: vm.past_agents.iter().map(AgentRowView::from_row).collect(),
             paused: vm.paused,
             feedback: vm.feedback.clone(),
             config_changes: vm.config_changes.of(vm.session_id),
@@ -3507,8 +3623,41 @@ impl FoldState {
     /// Fold one live `Tool` frame through the canonical tracker.
     pub fn fold_tool(&mut self, vm: &mut SessionViewModel, activity: &ToolActivity) {
         self.tracker.on_tool(activity);
+        past_agent_activity(&mut vm.past_agents, activity);
         vm.turn_tools = self.tracker.turn_tools.clone();
         vm.subagents = self.tracker.subagents.clone();
+    }
+}
+
+/// Sub-agents of ended turns a client keeps at hand.
+const PAST_AGENTS: usize = 20;
+
+/// The sub-agents of a turn that ends stay within reach, so that their work
+/// can still be read. One without a session of its own has nothing to read.
+fn keep_agents(vm: &mut SessionViewModel, rows: &[SwarmRow]) {
+    for row in rows.iter().filter(|row| row.session_id.is_some()) {
+        vm.past_agents.retain(|past| past.id != row.id);
+        vm.past_agents.push(row.clone());
+    }
+    let extra = vm.past_agents.len().saturating_sub(PAST_AGENTS);
+    vm.past_agents.drain(..extra);
+}
+
+/// One that works on after the turn it started in keeps its row up to date.
+fn past_agent_activity(past: &mut Vec<SwarmRow>, activity: &ToolActivity) {
+    let id = match activity {
+        ToolActivity::SubagentProgress { id, .. }
+        | ToolActivity::SubagentFinished { id, .. }
+        | ToolActivity::SubagentState { id, .. } => id,
+        _ => return,
+    };
+    if past.iter().any(|row| row.id == *id) {
+        let mut tracker = ActivityTracker {
+            subagents: std::mem::take(past),
+            ..ActivityTracker::default()
+        };
+        tracker.on_tool(activity);
+        *past = tracker.subagents;
     }
 }
 
@@ -3560,6 +3709,14 @@ pub(crate) fn fold_snapshot(
     events: &[SessionEvent],
     live: &LiveState,
 ) {
+    if vm.session_id != Some(session_id) {
+        vm.past_agents.clear();
+        vm.agent_log = None;
+    }
+    // An answer that a lost link swallowed is asked for again.
+    if let Some(log) = &mut vm.agent_log {
+        log.waiting = false;
+    }
     vm.session_id = Some(session_id);
     vm.side.about(session_id);
     vm.last_seq = vm.last_seq.max(last_seq);
@@ -3846,6 +4003,7 @@ pub(crate) fn fold_turn_done(
         }
     }
     vm.streaming_reasoning.clear();
+    keep_agents(vm, &fold.tracker.subagents);
     let lines = fold.tracker.take_swarm_summary();
     if !lines.is_empty() {
         commit(vm, TranscriptEntry::Swarm { lines });
@@ -3890,6 +4048,7 @@ pub(crate) fn fold_turn_unfinished(
     fold.finish_turn_footer(vm);
     vm.streaming_text.clear();
     vm.streaming_reasoning.clear();
+    keep_agents(vm, &fold.tracker.subagents);
     // The tracker is the source `fold_tool` re-syncs from: clear it with
     // the view, or the next turn's first tool event re-adds this turn's rows.
     fold.tracker.clear_turn();

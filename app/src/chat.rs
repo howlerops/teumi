@@ -354,6 +354,8 @@ pub enum UiAction {
     MergeTask(Uuid),
     /// Tasks screen: ask for a background command's output, or stop it.
     JobOutput(String),
+    /// The sub-agent's page: read what the agent of this session did.
+    ReadHelper(Uuid),
     StopJob(String),
     /// Settings: remove a permission rule by its row index (after y); the
     /// remaining rules are sent as the whole set.
@@ -1342,6 +1344,9 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
                     Some(id) => Routed::Nav(NavStep::Attach(id)),
                     None => Routed::Ignored,
                 },
+                Key::Left | Key::Right if draft.is_empty() => {
+                    Routed::Nav(NavStep::HelperStep(if key == Key::Left { -1 } else { 1 }))
+                }
                 // An ended agent takes no steer and no kill: its keys are consumed.
                 _ if !facts.agent_live => Routed::Ignored,
                 Key::Char('k') if draft.is_empty() => Routed::Nav(NavStep::AskKill),
@@ -1713,9 +1718,27 @@ pub struct Model {
 impl Model {
     pub fn from_snapshot(s: &ViewModelSnapshot) -> Self {
         let model = Self::of_transcript(s);
-        match &s.side {
-            Some(side) => model.with_side(side),
-            None => model,
+        match (&s.agent_log, &s.side) {
+            (Some(log), _) => model.with_helper(log),
+            (None, Some(side)) => model.with_side(side),
+            (None, None) => model,
+        }
+    }
+
+    /// What the open sub-agent did, in place of the transcript.
+    fn with_helper(self, log: &teumi_mobile_core::view::AgentLogView) -> Self {
+        let mut lines = transcript_lines(&log.rows);
+        let now = log.now.iter().map(teumi_view::tool_block_title);
+        lines.extend(now.map(|row| Line::new(Style::Tool, row)));
+        Self {
+            lines,
+            streaming: String::new(),
+            reasoning: String::new(),
+            todo: Vec::new(),
+            turn_summary: None,
+            pending_steers: Vec::new(),
+            hint: String::new(),
+            ..self
         }
     }
 
@@ -2486,6 +2509,9 @@ impl Host {
         if let Some((text, _)) = &self.local_note {
             shown.last_note = Some(text.clone());
         }
+        if self.nav.open_helper().is_none() {
+            shown.agent_log = None;
+        }
         shown
     }
 
@@ -2543,6 +2569,9 @@ impl Host {
             if let Some(job) = self.nav.selected_job() {
                 let _ = self.loopback.send(UiAction::JobOutput(job));
             }
+        }
+        if let Some(agent) = self.nav.helper_due(now) {
+            let _ = self.loopback.send(UiAction::ReadHelper(agent));
         }
         {
             let mut next = ANIM_NEXT.lock().unwrap_or_else(|e| e.into_inner());
@@ -3186,8 +3215,14 @@ impl Host {
     /// Applies a screen step now (so the next key sees its result), sends
     /// the core calls it implies, and tells the view.
     fn nav_step(&mut self, step: NavStep) {
+        let open = self.nav.open_helper();
         for action in self.nav.apply(step) {
             self.act(action);
+        }
+        if self.nav.open_helper() != open {
+            // Another text is on screen: it opens at its newest row.
+            self.scroll(ScrollStep::Bottom);
+            self.republish();
         }
         self.notify();
     }

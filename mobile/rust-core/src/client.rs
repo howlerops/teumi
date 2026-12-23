@@ -1598,6 +1598,41 @@ impl RemoteClient {
         self.shared.state.lock().unwrap().vm.side.open = open;
     }
 
+    /// Read what the sub-agent whose session is `agent` did, or what is new
+    /// since the last answer; it shows in `state().agent_log`. One question
+    /// at a time.
+    pub fn read_agent(&self, agent: Uuid) -> Result<(), ClientError> {
+        let (session_id, after) = {
+            let mut st = self.shared.state.lock().unwrap();
+            let Some(session_id) = st.vm.session_id else {
+                return Ok(());
+            };
+            let log = match &mut st.vm.agent_log {
+                Some(log) if log.agent == agent => log,
+                slot => slot.insert(crate::view::AgentLog::of(agent)),
+            };
+            if log.waiting {
+                return Ok(());
+            }
+            log.waiting = true;
+            (session_id, log.count)
+        };
+        let sent = self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::AgentLogReq {
+                session_id,
+                agent,
+                after,
+            },
+        ));
+        if sent.is_err() {
+            if let Some(log) = &mut self.shared.state.lock().unwrap().vm.agent_log {
+                log.waiting = false;
+            }
+        }
+        sent
+    }
+
     /// Where the conversation stands, in one sentence, as a note (`/recap`).
     pub fn recap(&self, session_id: Uuid) -> Result<(), ClientError> {
         self.send_frame(Frame::request(
@@ -2385,6 +2420,17 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
                         .turns
                         .push(teumi_types::SideTurn { question, answer }),
                 }
+            }
+        }
+        Payload::AgentLog {
+            agent,
+            after,
+            count,
+            events,
+            ..
+        } => {
+            if let Some(log) = vm.agent_log.as_mut().filter(|log| log.agent == agent) {
+                log.add(after, count, events);
             }
         }
         Payload::Diff { title, diff, cut } => {

@@ -4,8 +4,9 @@
 use std::path::Path;
 
 use ratatui::style::Modifier;
-use teumi_mobile_core::view::route_warning;
+use teumi_mobile_core::view::{route_warning, AgentLogView, AgentRowView};
 use teumi_mobile_core::{RenderedRow, ViewModelSnapshot};
+use teumi_types::AgentState;
 use teumi_view::steps::{
     files_changed, step_failed, step_result, step_words, steps_line, FileChange,
 };
@@ -26,6 +27,8 @@ const PROMPT_ROWS: usize = 10;
 const LIVE_STEPS: usize = 6;
 /// Files named at the end of a turn.
 const FILES: usize = 6;
+/// Characters of a helper's name in the line of helpers.
+const HELPER_NAME: usize = 28;
 
 /// What the conversation is drawn for.
 pub struct At<'a> {
@@ -35,6 +38,8 @@ pub struct At<'a> {
     /// The side panel shows the steps, the plan and the helpers.
     pub panel: bool,
     pub running: bool,
+    /// Every step has its row: a page that is about the steps.
+    pub open: bool,
 }
 
 impl At<'_> {
@@ -242,8 +247,11 @@ fn turn(
                 i = end;
                 let newest = last_group.is_some_and(|at| (first..offset + end).contains(&at));
                 let open = live && newest && !at.panel;
-                let hidden =
-                    if open { events.len().saturating_sub(LIVE_STEPS) } else { events.len() };
+                let hidden = match (at.open, open) {
+                    (true, _) => 0,
+                    (false, true) => events.len().saturating_sub(LIVE_STEPS),
+                    (false, false) => events.len(),
+                };
                 let mut rows = Vec::new();
                 if hidden > 0 {
                     rows.push(folded(at, &events[..hidden], newest && !live));
@@ -282,7 +290,16 @@ fn turn(
                         wrapped(&[t(teumi_view::terminal_text(line)).muted()], at.text(), 0)
                     })
                     .collect();
-                block(pad(rows).collect(), out);
+                let mut rows: Vec<Row> = pad(rows).collect();
+                if let Some(first) = rows.first_mut().filter(|_| last) {
+                    let hint = if at.cols < 72 { "ctrl+a" } else { "ctrl+a shows their work" };
+                    let left = std::mem::take(&mut first.left).split_off(1);
+                    *first = sides(at, left, vec![t(hint).ink(Ink::Faint)]);
+                    for row in &mut rows {
+                        row.hit = Some(UiAction::Nav(NavStep::OpenHelpers));
+                    }
+                }
+                block(rows, out);
             }
             TranscriptEntry::Model { model, reason } => {
                 let text = route_warning(model, reason).unwrap_or_default();
@@ -446,8 +463,119 @@ pub fn live(s: &ViewModelSnapshot, at: &At, spinner: &str) -> Vec<Row> {
     out
 }
 
+/// What a helper did and does now, and how it stands. Every step is there:
+/// this is the page to look at its work.
+pub fn helper(
+    agent: &AgentRowView,
+    log: Option<&AgentLogView>,
+    at: &At,
+    spinner: &str,
+) -> Vec<Row> {
+    let at = At { panel: false, running: agent.running, open: true, ..*at };
+    let mut out = log.map(|log| history(&log.rows, &at)).unwrap_or_default();
+    let mut end = Vec::new();
+    if agent.running {
+        end.extend(log.into_iter().flat_map(|log| &log.now).map(|e| step(&at, e, spinner)));
+    }
+    let word = match agent.state {
+        AgentState::Running if end.is_empty() => Some(t("Thinking").muted()),
+        AgentState::Running => None,
+        AgentState::WaitingApproval => Some(t("Waiting for your yes").gold()),
+        AgentState::Done => Some(t("Done").muted()),
+        AgentState::Failed => Some(t("It didn't finish").ink(Ink::Bad)),
+        AgentState::Killed => Some(t("You stopped it").muted()),
+    };
+    if let Some(word) = word {
+        let mark = match agent.state {
+            AgentState::Running => t(format!("{spinner} ")).gold(),
+            AgentState::WaitingApproval => t("\u{25cf} ").gold(),
+            AgentState::Done => t("\u{2713} ").ink(Ink::Good),
+            AgentState::Failed => t("\u{2717} ").ink(Ink::Bad),
+            AgentState::Killed => t("\u{25a0} ").muted(),
+        };
+        end.push(sides(&at, vec![mark, word], vec![t(helper_size(agent)).muted()]));
+    }
+    if !out.is_empty() {
+        out.push(gap());
+    }
+    out.extend(end);
+    out
+}
+
+/// `3 turns · 12.4k tok` of a helper's row.
+fn helper_size(agent: &AgentRowView) -> String {
+    let parts: Vec<&str> = agent
+        .text
+        .split(" \u{b7} ")
+        .filter(|part| {
+            part.starts_with(|c: char| c.is_ascii_digit())
+                && [" turn", " turns", " tok"].iter().any(|unit| part.ends_with(unit))
+        })
+        .collect();
+    parts.join(" \u{b7} ").replace(" tok", " tokens")
+}
+
+/// The helpers in one line, the open one marked: as many as fit, around it.
+pub fn helper_strip(
+    helpers: &[AgentRowView],
+    open: Option<&str>,
+    cols: usize,
+    spinner: &str,
+) -> Row {
+    let name = |agent: &AgentRowView| {
+        let label = teumi_view::terminal_text(&agent.label);
+        let mut name: String = label.chars().take(HELPER_NAME).collect();
+        if label.chars().count() > HELPER_NAME {
+            name = format!("{}\u{2026}", name.trim_end());
+        }
+        name
+    };
+    let at = helpers.iter().position(|a| Some(a.id.as_str()) == open).unwrap_or(0);
+    let wide = |agent: &AgentRowView| super::row::width(&name(agent)) + 5;
+    let room = cols.saturating_sub(2 * LEAD + 12);
+    let (mut from, mut to) = (at, (at + 1).min(helpers.len()));
+    let mut used = helpers.get(at).map_or(0, wide);
+    // Grow to both sides while it fits.
+    loop {
+        let after = helpers.get(to).map(wide).filter(|w| used + w <= room);
+        let before = from.checked_sub(1).map(|i| wide(&helpers[i])).filter(|w| used + w <= room);
+        match (after, before) {
+            (Some(w), _) => (used, to) = (used + w, to + 1),
+            (None, Some(w)) => (used, from) = (used + w, from - 1),
+            (None, None) => break,
+        }
+    }
+    let mut left = vec![t("Helpers  ").muted()];
+    if from > 0 {
+        left.push(t("\u{2039} ").ink(Ink::Faint));
+    }
+    for (i, agent) in helpers.iter().enumerate().take(to).skip(from) {
+        let mark = match agent.state {
+            AgentState::Running => t(format!("{spinner} ")).gold(),
+            AgentState::WaitingApproval => t("\u{25cf} ").gold(),
+            AgentState::Done => t("\u{2713} ").ink(Ink::Good),
+            AgentState::Failed => t("\u{2717} ").ink(Ink::Bad),
+            AgentState::Killed => t("\u{25a0} ").muted(),
+        };
+        let open = i == at;
+        let act = UiAction::Nav(NavStep::OpenAgent(agent.id.clone()));
+        let mut runs = vec![mark, t(name(agent))];
+        if open {
+            runs = runs.into_iter().map(|run| run.bold().on(Band::Soft)).collect();
+        } else {
+            runs = runs.into_iter().map(|run| run.muted().hit(act.clone())).collect();
+        }
+        left.extend(runs);
+        left.push(t("   "));
+    }
+    if to < helpers.len() {
+        left.push(t("\u{203a}").ink(Ink::Faint));
+    }
+    row(left).pad(LEAD)
+}
+
 /// A helper's row in plain words: its core text without the state mark.
-pub fn helper_text(agent: &teumi_mobile_core::view::AgentRowView) -> String {
+pub fn helper_text(agent: &AgentRowView) -> String {
     let text = agent.text.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '[');
     teumi_view::terminal_text(text).into_owned()
 }

@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use nsh_platform_tui::{AppView, ComponentFactory, NativeComponent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
+use teumi_mobile_core::view::AgentRowView;
 use teumi_mobile_core::{ConnectionState, ViewModelSnapshot};
 use teumi_view::steps::FileChange;
 
@@ -217,8 +218,14 @@ impl Stage {
         let panel = chat && panel_shown(scene, cols);
         if top > 0 {
             let files = if panel { 0 } else { changed };
+            let line = match &scene.nav.agent {
+                Some(open) if scene.nav.screen == Screen::Agent => {
+                    talk::helper_strip(&scene.nav.helpers, Some(&open.id), cols, scene.spinner)
+                }
+                _ => top_line(scene, files),
+            };
             paint(
-                &[top_line(scene, files)],
+                &[line],
                 inner(area, 0, 0),
                 buffer,
                 palette,
@@ -348,10 +355,17 @@ impl Stage {
     fn talk(&mut self, scene: &Scene, cols: usize, panel: bool) -> (usize, (Vec<Row>, Whole)) {
         let s = &scene.snap;
         let folder = scene.folder.as_deref();
-        let at = talk::At { cols, folder, panel, running: s.running };
+        let at = talk::At { cols, folder, panel, running: s.running, open: false };
         let alone = |rows: Vec<Row>| (rows.len(), (rows, Whole::Tail));
         if scene.nav.screen == Screen::Agent {
-            return alone(helper(scene, cols));
+            let log = |agent: &AgentRowView| {
+                let log = s.agent_log.as_ref()?;
+                (agent.session_id.as_deref() == Some(log.agent.to_string().as_str())).then_some(log)
+            };
+            return alone(match &scene.nav.agent {
+                Some(agent) => talk::helper(agent, log(agent), &at, scene.spinner),
+                None => wrapped(&[t("There is no helper here.").muted()], cols, 2),
+            });
         }
         if let Some(side) = &s.side {
             let mut rows = wrapped(&[t("On the side").bold()], cols, 2);
@@ -421,30 +435,5 @@ fn ending(scene: &Scene, cols: usize) -> Vec<Row> {
     out.push(row([t(text).muted()]).pad(2));
     out.push(gap());
     out.extend(wrapped(&[t("/retry goes on from here.").muted()], cols, 2));
-    out
-}
-
-/// The page of one helper.
-fn helper(scene: &Scene, cols: usize) -> Vec<Row> {
-    let nav = &scene.nav;
-    let Some(agent) = &nav.agent else {
-        return wrapped(&[t("There is no helper here.").muted()], cols, 2);
-    };
-    let mark = if agent.running {
-        t(format!("{} ", scene.spinner)).gold()
-    } else {
-        t("\u{2713} ").ink(Ink::Good)
-    };
-    let mut out = wrapped(&[t("Helper").muted()], cols, 2);
-    out.extend(wrapped(&[mark, t(talk::helper_text(agent)).bold()], cols, 2));
-    out.push(gap());
-    let about = if nav.agent_live {
-        "Type to tell it something. k stops it, and esc goes back."
-    } else if nav.agent_transcript.is_some() {
-        "It is done. o opens its own chat, and esc goes back."
-    } else {
-        "It is done. esc goes back."
-    };
-    out.extend(wrapped(&[t(about).muted()], cols, 2));
     out
 }

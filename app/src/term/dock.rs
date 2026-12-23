@@ -629,6 +629,16 @@ pub fn foot(scene: &Scene, e: &Editor, cols: usize) -> Row {
         } else {
             keys("\u{2191} \u{2193} choose   enter takes it   esc closes")
         }
+    } else if scene.nav.screen == Screen::Agent {
+        let more = if scene.nav.helpers.len() > 1 { "\u{2190} \u{2192} other helpers   " } else { "" };
+        let own = match (&scene.nav, e.is_empty()) {
+            (nav, true) if nav.agent_live => "k stops it   ",
+            (nav, false) if nav.agent_live => "enter tells it   ",
+            (nav, _) if nav.agent_transcript.is_some() => "o opens its own chat   ",
+            _ => "",
+        };
+        let more = if e.is_empty() { more } else { "" };
+        keys(&format!("{more}{own}esc goes back"))
     } else if s.running {
         let mut runs = vec![t("Working").bold()];
         if s.running_label != "running" && !s.running_label.is_empty() {

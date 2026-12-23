@@ -388,6 +388,14 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         // personas).
         | Payload::PersonasReq {}
         | Payload::AuthProvidersReq {} => Ok(Owner),
+        // Its sub-agents' work is part of what a watcher of the session sees.
+        Payload::AgentLogReq { session_id, .. } => {
+            if own(session_id) {
+                Ok(Viewer)
+            } else {
+                Err(OTHER_SESSION)
+            }
+        }
         Payload::RewindPointsReq { session_id }
         | Payload::Rewind { session_id, .. }
         | Payload::Btw { session_id, .. }
@@ -481,6 +489,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Personas { .. }
         | Payload::Skills { .. }
         | Payload::RewindPoints { .. }
+        | Payload::AgentLog { .. }
         | Payload::Rewound { .. }
         | Payload::BtwAnswer { .. }
         | Payload::Diff { .. }
@@ -1006,6 +1015,21 @@ async fn dispatch_frame(
         }
         Payload::PersonasReq {} => {
             handle_personas_req(state, ctx, request_id);
+        }
+        Payload::AgentLogReq {
+            session_id,
+            agent,
+            after,
+        } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move {
+                    crate::side::agent_log(&state, session_id, agent, after).await
+                },
+            );
         }
         Payload::RewindPointsReq { session_id } => {
             let answer = match crate::rewind::point_rows(state, session_id).await {
@@ -3313,6 +3337,8 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Models { .. } => "models",
         Payload::PersonasReq {} => "personas_req",
         Payload::Personas { .. } => "personas",
+        Payload::AgentLogReq { .. } => "agent_log_req",
+        Payload::AgentLog { .. } => "agent_log",
         Payload::RewindPointsReq { .. } => "rewind_points_req",
         Payload::RewindPoints { .. } => "rewind_points",
         Payload::Rewind { .. } => "rewind",

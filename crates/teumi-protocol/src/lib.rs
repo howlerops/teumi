@@ -746,6 +746,27 @@ pub enum Payload {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         command_rows: Vec<CommandWire>,
     },
+    /// Read what a sub-agent of `session_id` did so far: `agent` is its own
+    /// session (a swarm row's `session_id`), `after` the log events the client
+    /// has. Answered by `agent_log`. Clients send it while the agent's page is
+    /// open, and again as it works.
+    AgentLogReq {
+        session_id: Uuid,
+        agent: Uuid,
+        after: u64,
+    },
+    /// The reply to `agent_log_req`: the events after the first `after` of
+    /// the agent's log, and how many there are now. UI effect (every client):
+    /// the agent's page folds them as it folds a session's own. An answer
+    /// that does not go on from what the client has starts over when `after`
+    /// is 0 and is dropped otherwise.
+    AgentLog {
+        session_id: Uuid,
+        agent: Uuid,
+        after: u64,
+        count: u64,
+        events: Vec<SessionEvent>,
+    },
     /// Ask where a session can go back to, answered by `rewind_points`.
     /// Clients send it when the `/rewind` screen opens.
     RewindPointsReq { session_id: Uuid },

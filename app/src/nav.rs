@@ -100,6 +100,10 @@ pub enum NavStep {
     Open(Screen),
     /// Open the agent screen for a sub-agent id (Chat only).
     OpenAgent(String),
+    /// The helper to look at first: one that works, else the newest.
+    OpenHelpers,
+    /// The helper before (-1) or after (1) the open one.
+    HelperStep(isize),
     /// `/diff [what]`: open the diff screen and ask for that change.
     OpenDiff(String),
     /// Read a page (`/release-notes`) on the diff's screen.
@@ -792,6 +796,8 @@ pub struct NavView {
     pub save_default: Option<UiAction>,
     /// Every sub-agent of the attached session, in the core's order.
     pub agents: Vec<AgentRowView>,
+    /// The sub-agents of earlier turns, then [`NavView::agents`].
+    pub helpers: Vec<AgentRowView>,
     /// The agent the Agent screen shows (its last seen row).
     pub agent: Option<AgentRowView>,
     /// Whether the open agent still takes a steer or a kill.
@@ -930,6 +936,19 @@ pub struct Setup {
     pub reusable: Vec<teumi_protocol::ReusableSigninWire>,
 }
 
+/// How often the work of the open sub-agent is read while it runs.
+const HELPER_READ_EVERY: Duration = Duration::from_secs(1);
+
+/// When the open sub-agent's work was last read.
+#[derive(Debug)]
+struct HelperRead {
+    session: Uuid,
+    /// Its row then, and when that last changed.
+    text: String,
+    changed: Instant,
+    at: Instant,
+}
+
 /// The navigation state the host owns.
 #[derive(Debug, Default)]
 pub struct Nav {
@@ -962,6 +981,10 @@ pub struct Nav {
     /// A `/model <text>` that waits for the catalog.
     switch_to: Option<String>,
     agents: Vec<AgentRowView>,
+    /// The sub-agents of earlier turns, oldest first.
+    past_agents: Vec<AgentRowView>,
+    /// What was last read of the open agent's work.
+    helper_read: Option<HelperRead>,
     agent_id: Option<String>,
     agent_row: Option<AgentRowView>,
     pending: Option<Pending>,
@@ -1414,6 +1437,7 @@ impl Nav {
         }
         self.catalog = !snapshot.models.is_empty();
         self.agents = snapshot.agents.clone();
+        self.past_agents = snapshot.past_agents.clone();
         self.automations = snapshot.automations.clone();
         self.last_note = snapshot.last_note.clone();
         self.personas = snapshot.personas.clone();
@@ -1452,8 +1476,8 @@ impl Nav {
         self.tasks = jobs.chain(sessions).collect();
         self.job_output = snapshot.job_output.clone();
         if let Some(id) = &self.agent_id {
-            if let Some(row) = self.agents.iter().find(|a| &a.id == id) {
-                self.agent_row = Some(row.clone());
+            if let Some(row) = self.helper(id) {
+                self.agent_row = Some(row);
             }
         }
         self.clamp();
@@ -1705,23 +1729,74 @@ impl Nav {
         self.settings.get(self.selected).and_then(|row| row.action.clone())
     }
 
-    /// The agent Ctrl+A opens: the first running one, else the first.
+    /// Every sub-agent whose work can be looked at: those of earlier turns,
+    /// then the ones of this turn.
+    fn helpers(&self) -> impl DoubleEndedIterator<Item = &AgentRowView> {
+        let gone = |row: &&AgentRowView| !self.agents.iter().any(|a| a.id == row.id);
+        self.past_agents.iter().filter(gone).chain(&self.agents)
+    }
+
+    fn helper(&self, id: &str) -> Option<AgentRowView> {
+        self.helpers().find(|a| a.id == id).cloned()
+    }
+
+    /// The sub-agent whose page is open.
+    pub fn open_helper(&self) -> Option<String> {
+        self.agent_id.clone().filter(|_| self.top() == Screen::Agent)
+    }
+
+    /// The agent Ctrl+A opens: the first running one, else the first of this
+    /// turn, else the last one of the turns before.
     pub fn first_agent(&self) -> Option<String> {
-        self.agents.iter().find(|a| a.running).or(self.agents.first()).map(|a| a.id.clone())
+        let first = self.helpers().find(|a| a.running).or(self.agents.first());
+        first.or_else(|| self.helpers().next_back()).map(|a| a.id.clone())
     }
 
     /// The agent Ctrl+A opens from where the user is: [`Nav::first_agent`]
-    /// on Chat, and on the agent screen the agent after the open one (in the
-    /// live rows' order, wrapping), so the keys reach every agent the web
-    /// reaches by tapping its row. None when there is no other agent.
+    /// on Chat, and on the agent screen the agent after the open one
+    /// (wrapping), so the keys reach every agent the web reaches by tapping
+    /// its row. None when there is no other agent.
     pub fn next_agent(&self) -> Option<String> {
         if self.top() != Screen::Agent {
             return self.first_agent();
         }
+        self.agent_beside(1)
+    }
+
+    fn agent_beside(&self, by: isize) -> Option<String> {
+        let all: Vec<&AgentRowView> = self.helpers().collect();
         let open = self.agent_id.as_ref()?;
-        let at = self.agents.iter().position(|a| &a.id == open)?;
-        let next = &self.agents[(at + 1) % self.agents.len()];
+        let at = all.iter().position(|a| &a.id == open)?;
+        let next = all[(at as isize + by).rem_euclid(all.len() as isize) as usize];
         (&next.id != open).then(|| next.id.clone())
+    }
+
+    /// The open agent's session, when it is time to read what it did (again).
+    /// A true answer is the request, as with [`Nav::task_refresh_due`].
+    pub fn helper_due(&mut self, now: Instant) -> Option<Uuid> {
+        let row = self.agent_row.as_ref().filter(|_| self.top() == Screen::Agent)?;
+        let session = row.session_id.as_deref().and_then(|id| Uuid::parse_str(id).ok())?;
+        let mut last = self.helper_read.take().filter(|read| read.session == session);
+        let (text, running) = (row.text.clone(), row.running);
+        let due = match &mut last {
+            None => true,
+            Some(read) => {
+                if read.text != text {
+                    read.text.clone_from(&text);
+                    read.changed = now;
+                }
+                // The last events may come right after the row's last change.
+                now >= read.at + HELPER_READ_EVERY
+                    && (running || now < read.changed + 4 * HELPER_READ_EVERY)
+            }
+        };
+        let fresh = HelperRead { session, text, changed: now, at: now };
+        let mut read = last.unwrap_or(fresh);
+        if due {
+            read.at = now;
+        }
+        self.helper_read = Some(read);
+        due.then_some(session)
     }
 
     /// Whether the open agent still takes a steer or a kill.
@@ -2029,16 +2104,26 @@ impl Nav {
                     _ => {}
                 }
             }
+            NavStep::OpenHelpers => {
+                if let Some(id) = self.first_agent() {
+                    return self.apply(NavStep::OpenAgent(id));
+                }
+            }
+            NavStep::HelperStep(by) => {
+                if let Some(id) = self.agent_beside(by) {
+                    return self.apply(NavStep::OpenAgent(id));
+                }
+            }
             NavStep::OpenAgent(id) => match self.top() {
                 Screen::Chat => {
-                    self.agent_row = self.agents.iter().find(|a| a.id == id).cloned();
+                    self.agent_row = self.helper(&id);
                     self.agent_id = Some(id);
                     self.push(Screen::Agent);
                 }
                 // Another agent from the agent screen replaces the open one
                 // (Ctrl+A again): the stack stays one screen deep.
                 Screen::Agent => {
-                    if let Some(row) = self.agents.iter().find(|a| a.id == id).cloned() {
+                    if let Some(row) = self.helper(&id) {
                         self.agent_row = Some(row);
                         self.agent_id = Some(id);
                         self.pending = None;
@@ -2643,6 +2728,7 @@ impl Nav {
             models_total: self.models.len(),
             save_default: self.save_default_action(),
             agents: self.agents.clone(),
+            helpers: self.helpers().cloned().collect(),
             agent: if agent_open { self.agent_row.clone() } else { None },
             agent_live: self.agent_live(),
             agent_transcript: self.agent_transcript(),

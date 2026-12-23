@@ -32,6 +32,8 @@ pub struct Run {
     pub band: Band,
     /// The address it opens.
     pub link: Option<Arc<str>>,
+    /// What a click on it does, over the row's.
+    pub hit: Option<Box<UiAction>>,
 }
 
 /// A plain run.
@@ -64,6 +66,10 @@ impl Run {
     }
     pub fn link(mut self, url: Option<Arc<str>>) -> Self {
         self.link = url;
+        self
+    }
+    pub fn hit(mut self, action: UiAction) -> Self {
+        self.hit = Some(Box::new(action));
         self
     }
     /// The same look around other text.
@@ -328,6 +334,10 @@ pub fn paint(rows: &[Row], area: Rect, buffer: &mut Buffer, palette: &Palette, m
             }
             let from = x;
             (x, _) = buffer.set_stringn(x, y, &run.text, room, style);
+            if let Some(action) = run.hit.filter(|_| x > from) {
+                let at = Rect { x: from, width: x - from, ..line };
+                marks.hits.push((at, *action));
+            }
             if let Some(url) = run.link.filter(|_| x > from) {
                 marks.links.push(Link { y, from, to: x, url });
             }
