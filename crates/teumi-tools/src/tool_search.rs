@@ -13,11 +13,17 @@ use crate::validate::validate_args;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use teumi_core::mcp_set::TOOL_WAIT;
+use teumi_core::other_agents::left_out_lines;
 use teumi_core::{Result, Tool, ToolCtx, ToolOutcome, ToolRegistry, ToolSpec};
 
 const REDUCE_CAP: usize = 4 * 1024;
 const DEFAULT_LIMIT: usize = 5;
 const MAX_LIMIT: usize = 10;
+/// Characters of a tool's description, so that one tool does not crowd out
+/// the others.
+const DESCRIPTION_CAP: usize = 400;
+/// Cap on one tool's parameters, as [`parameters`] writes them.
+const PARAMS_CAP: usize = 600;
 
 /// Search every registered tool (including on-demand ones).
 pub struct ToolSearchTool;
@@ -102,26 +108,43 @@ impl Tool for ToolSearchTool {
             ),
         };
 
+        // A server that is meant but has no tools here is said with its
+        // reason, or the model looks for another way to it.
+        let servers = mcp.servers();
+        let mut out = left_out_lines(&servers, Some(query));
         if lines.is_empty() {
+            if out.is_empty() {
+                out = left_out_lines(&servers, None);
+            }
+            if !out.is_empty() {
+                out = format!("\nNot available (tell the user when the task needs one):\n{out}");
+            }
             return Ok(ToolOutcome::ok(reduce_output(
                 format!(
-                    "no tools matched {query:?} — the registry has {} tools{starting}",
+                    "no tools matched {query:?} — the registry has {} tools{starting}{out}",
                     engine.tools.specs().len()
                 ),
                 REDUCE_CAP,
             )));
         }
+        if !out.is_empty() {
+            out = format!("\nNot available:\n{out}");
+        }
         lines.sort_by_key(|a| std::cmp::Reverse(a.0));
-        let rendered = lines
-            .into_iter()
-            .take(limit)
-            .map(|(_, l)| l)
-            .collect::<Vec<_>>()
-            .join("\n");
-        Ok(ToolOutcome::ok(reduce_output(
-            rendered + &starting,
-            REDUCE_CAP,
-        )))
+        let more = match lines.len().saturating_sub(limit) {
+            0 => String::new(),
+            n => format!("\n({n} more match: search with other words or a higher limit)"),
+        };
+        let mut rendered = String::new();
+        for (_, line) in lines.into_iter().take(limit) {
+            if !rendered.is_empty() {
+                rendered.push('\n');
+            }
+            rendered.push_str(&line);
+        }
+        let tail = format!("{more}{starting}{out}");
+        let room = REDUCE_CAP.saturating_sub(tail.len()).max(REDUCE_CAP / 2);
+        Ok(ToolOutcome::ok(reduce_output(rendered, room) + &tail))
     }
 }
 
@@ -134,12 +157,6 @@ fn matches(tools: &ToolRegistry, tokens: &[String]) -> Vec<(u32, String)> {
         if score == 0 {
             continue;
         }
-        let params: Vec<String> = tool
-            .parameters
-            .get("properties")
-            .and_then(|p| p.as_object())
-            .map(|props| props.keys().cloned().collect())
-            .unwrap_or_default();
         lines.push((
             score,
             format!(
@@ -151,19 +168,81 @@ fn matches(tools: &ToolRegistry, tokens: &[String]) -> Vec<(u32, String)> {
                     ""
                 },
                 first_line(&tool.description),
-                if params.is_empty() {
-                    "none".to_string()
-                } else {
-                    params.join(", ")
-                },
+                parameters(&tool.parameters),
             ),
         ));
     }
     lines
 }
 
+/// A schema's parameters in few words, enough for a right call:
+/// `repo: string, labels?: string[], state?: open|closed`.
+fn parameters(schema: &Value) -> String {
+    let text = fields(schema, 2);
+    if text.is_empty() {
+        return "none".into();
+    }
+    match text.char_indices().nth(PARAMS_CAP) {
+        Some((cut, _)) => format!("{}...", &text[..cut]),
+        None => text,
+    }
+}
+
+fn fields(schema: &Value, depth: u8) -> String {
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return String::new();
+    };
+    let required = schema.get("required").and_then(Value::as_array);
+    let needs = |name: &str| required.is_some_and(|r| r.iter().any(|n| n == name));
+    // The ones a call must have come first, so that a cut leaves them.
+    let mut names: Vec<&String> = props.keys().collect();
+    names.sort_by_key(|name| !needs(name));
+    let one = |name: &String| {
+        let mark = if needs(name) { "" } else { "?" };
+        format!("{name}{mark}: {}", kind(&props[name], depth))
+    };
+    names.into_iter().map(one).collect::<Vec<_>>().join(", ")
+}
+
+fn kind(schema: &Value, depth: u8) -> String {
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        let values: Vec<String> = values
+            .iter()
+            .take(12)
+            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
+            .collect();
+        return values.join("|");
+    }
+    for either in ["anyOf", "oneOf"] {
+        if let Some(kinds) = schema.get(either).and_then(Value::as_array) {
+            let kinds: Vec<String> = kinds.iter().map(|k| kind(k, depth)).collect();
+            return kinds.join("|");
+        }
+    }
+    match schema.get("type") {
+        Some(Value::String(t)) if t == "array" => {
+            let items = schema.get("items").map(|items| kind(items, depth));
+            format!("{}[]", items.unwrap_or_else(|| "any".into()))
+        }
+        Some(Value::String(t)) if t == "object" && depth > 0 => match fields(schema, depth - 1) {
+            fields if fields.is_empty() => "object".into(),
+            fields => format!("{{{fields}}}"),
+        },
+        Some(Value::String(t)) => t.clone(),
+        Some(Value::Array(kinds)) => {
+            let kinds: Vec<&str> = kinds.iter().filter_map(Value::as_str).collect();
+            kinds.join("|")
+        }
+        _ => "any".into(),
+    }
+}
+
 fn first_line(description: &str) -> String {
-    description.lines().next().unwrap_or("").trim().to_string()
+    let line = description.lines().next().unwrap_or("").trim();
+    match line.char_indices().nth(DESCRIPTION_CAP) {
+        Some((cut, _)) => format!("{}...", &line[..cut]),
+        None => line.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -255,7 +334,7 @@ mod tests {
                 .contains("mcp__github__create_issue (on-demand)"),
             "{out:?}"
         );
-        assert!(out.content.contains("params: repo"), "{out:?}");
+        assert!(out.content.contains("[params: repo?: string]"), "{out:?}");
         assert!(!out.content.contains("slack"), "{out:?}");
     }
 
@@ -303,6 +382,63 @@ mod tests {
         later.await.unwrap();
         assert!(out.content.contains("mcp__notion__find"), "{out:?}");
         assert!(!out.content.contains("still starting"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_server_without_tools_is_named_with_the_reason() {
+        use teumi_core::{mcp_set::McpSet, McpServerStatus, McpState};
+        let row = |name: &str, state| McpServerStatus {
+            name: name.into(),
+            remote: true,
+            from_project: false,
+            signed_in: false,
+            state,
+        };
+        let set = Arc::new(McpSet::looking());
+        let mut engine = engine_with_tools();
+        let mut registry = (*engine.tools).clone();
+        registry.set_mcp(Arc::clone(&set));
+        engine.tools = Arc::new(registry);
+        let from = "oh my pi".to_string();
+        set.list(vec![
+            row("atlassian", McpState::SignIn),
+            row("linear", McpState::Known { from }),
+        ]);
+        let out = run(json!({"query": "atlassian jira"}), &engine).await;
+        assert!(out.content.contains("/mcp login atlassian"), "{out:?}");
+        assert!(!out.content.contains("linear"), "{out:?}");
+        let out = run(json!({"query": "linear issue"}), &engine).await;
+        // Another server's tool fits a word of it; the one meant is named too.
+        assert!(out.content.contains("create_issue"), "{out:?}");
+        assert!(out.content.contains("set up in oh my pi"), "{out:?}");
+        // Nothing fits: what the user wants here and is missing, not what
+        // they never brought over.
+        let out = run(json!({"query": "zzz"}), &engine).await;
+        assert!(out.content.contains("/mcp login atlassian"), "{out:?}");
+        assert!(!out.content.contains("linear"), "{out:?}");
+    }
+
+    #[test]
+    fn parameters_say_what_a_call_needs() {
+        let schema = json!({
+            "type": "object",
+            "required": ["title", "where"],
+            "properties": {
+                "labels": {"type": "array", "items": {"type": "string"}},
+                "state": {"enum": ["open", "closed"]},
+                "title": {"type": "string"},
+                "where": {
+                    "type": "object",
+                    "required": ["project"],
+                    "properties": {"project": {"type": ["string", "null"]}}
+                }
+            }
+        });
+        assert_eq!(
+            parameters(&schema),
+            "title: string, where: {project: string|null}, labels?: string[], state?: open|closed"
+        );
+        assert_eq!(parameters(&json!({"type": "object"})), "none");
     }
 
     #[tokio::test]

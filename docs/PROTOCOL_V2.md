@@ -650,8 +650,10 @@ All additive.
 - `SyncReq {}` and `SyncSet { ids, on }` (owner on this machine only) are
   answered by `Sync { rows, text?, command_rows }`. A row is something another
   coding agent has: `id`, `from`, `text`, `detail` (never a key's value),
-  `state` (`new`, `on`, `partly`, `changed`, `fixed`, `no`) and `main`. The id
-  `all` is every `main` row that is new. Effect: the `/sync` list, `text`
+  `state` (`new`, `on`, `partly`, `changed`, `fixed`, `no`), `main` and
+  `sign_in?` (the name of an MCP server that waits for the user's sign-in). The
+  id `all` is every `main` row that is new, and `login:<name>` signs in to that
+  server in the browser. `Note`s on the way say how far it is. Effect: the `/sync` list, `text`
   above it, and the slash popup's `command_rows`.
 - A `Task` event for `/name args` holds the typed line, then
   `<skill name="...">` and the instructions, then `</skill>` as its last line.

@@ -11,6 +11,9 @@ use teumi_core::{McpServerStatus, McpState};
 use teumi_protocol::{McpAction, Payload};
 use teumi_view::{compact_tokens, sanitize_display};
 
+/// How long the word on servers that do not run waits for a slow one.
+const START_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Tells the user something while the work goes on.
 pub type Say = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -79,7 +82,7 @@ fn gap(text: &str) -> &'static str {
     }
 }
 
-fn servers(state: &ServerState) -> Vec<McpServerStatus> {
+pub(crate) fn servers(state: &ServerState) -> Vec<McpServerStatus> {
     let engine = state.hub.template();
     engine.map_or_else(Vec::new, |engine| engine.tools.mcp().servers())
 }
@@ -95,7 +98,29 @@ fn state_words(server: &McpServerStatus) -> String {
         McpState::Ready { tools, .. } => format!("ready, {}", plural(tools.len(), "tool")),
         McpState::SignIn => format!("wants a sign-in: /mcp login {}", server.name),
         McpState::Failed { reason } => format!("not running: {reason}"),
+        McpState::Same { name } => format!("the same server as {name}, which runs for both"),
+        McpState::Known { from } => format!("in {from}, not brought in: /sync"),
     }
+}
+
+/// Which servers the user wants and does not have, each with the reason and
+/// the next step, a sentence to each.
+pub(crate) fn trouble_of(servers: &[McpServerStatus]) -> String {
+    let starting = servers.iter().filter(|s| s.state == McpState::Starting);
+    let starting: Vec<&str> = starting.map(|s| s.name.as_str()).collect();
+    let mut parts: Vec<String> = Vec::new();
+    if !starting.is_empty() {
+        parts.push(format!("Still starting: {}", starting.join(", ")));
+    }
+    parts.extend(servers.iter().filter_map(|server| {
+        let name = &server.name;
+        match &server.state {
+            McpState::SignIn => Some(format!("{name} needs a sign-in: /mcp login {name}")),
+            McpState::Failed { reason } => Some(format!("{name} is not running: {reason}")),
+            _ => None,
+        }
+    }));
+    sanitize_display(&parts.join(". "))
 }
 
 fn short(servers: &[McpServerStatus]) -> String {
@@ -109,24 +134,28 @@ fn short(servers: &[McpServerStatus]) -> String {
     lines.join("; ")
 }
 
-/// Which servers do not run, or not yet; `/mcp` says why.
+/// [`trouble_of`] the servers that sessions have now.
 pub(crate) fn trouble(state: &ServerState) -> String {
-    let (mut starting, mut down) = (Vec::new(), Vec::new());
-    for server in servers(state) {
-        match server.state {
-            McpState::Ready { .. } => {}
-            McpState::Starting => starting.push(server.name),
-            McpState::SignIn | McpState::Failed { .. } => down.push(server.name),
+    trouble_of(&servers(state))
+}
+
+/// Tells the user once in the life of this server which MCP servers do not
+/// run, when all have started or not. Nothing waits for it.
+pub(crate) fn tell_trouble(state: &Arc<ServerState>, say: Say) {
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        let Some(mcp) = state.hub.template().map(|e| Arc::clone(e.tools.mcp())) else {
+            return;
+        };
+        // Not before the window has its session: what is said of that takes
+        // the same line.
+        let shown = tokio::time::sleep(std::time::Duration::from_millis(1500));
+        tokio::join!(mcp.wait(Some(START_WAIT), McpSet::is_settled), shown);
+        let text = trouble_of(&mcp.servers());
+        if !text.is_empty() && state.hub.first_mcp_trouble() {
+            say(text);
         }
-    }
-    let part = |words: &str, names: Vec<String>, end: &str| {
-        (!names.is_empty()).then(|| format!("{words}: {}{end}", names.join(", ")))
-    };
-    let parts = [
-        part("Still starting", starting, ""),
-        part("Not running", down, ". /mcp says why"),
-    ];
-    parts.into_iter().flatten().collect::<Vec<_>>().join(". ")
+    });
 }
 
 /// The `/mcp` page.
@@ -134,8 +163,11 @@ pub(crate) fn page(mcp: &McpSet) -> String {
     if mcp.is_looking() {
         return "Looking up the MCP servers. Open this page again in a moment.\n".into();
     }
-    let servers = &mcp.servers()[..];
-    if servers.is_empty() {
+    let (known, servers): (Vec<_>, Vec<_>) = mcp
+        .servers()
+        .into_iter()
+        .partition(|s| matches!(s.state, McpState::Known { .. }));
+    if servers.is_empty() && known.is_empty() {
         return "No MCP servers are set up.\n\n/browser on gives the agent a browser.\n/sync \
                 brings in those of your other coding agents.\nOther servers go into config.toml as [mcp.servers.<name>], with a command or a url.\n"
             .into();
@@ -146,11 +178,12 @@ pub(crate) fn page(mcp: &McpSet) -> String {
         .max()
         .unwrap_or(0);
     let mut out = String::from("# servers\n");
-    for server in servers {
+    for server in &servers {
         let line = format!("{:<width$}  {}", server.name, state_words(server));
         out.push_str(&format!("{}\n", sanitize_display(&line)));
     }
-    for server in servers {
+    let one = |server: &&McpServerStatus| !matches!(server.state, McpState::Same { .. });
+    for server in servers.iter().filter(one) {
         out.push_str(&format!("\n# {}\n", sanitize_display(&server.name)));
         let place = if server.remote {
             "over the network"
@@ -181,6 +214,13 @@ pub(crate) fn page(mcp: &McpSet) -> String {
             for tool in tools {
                 out.push_str(&format!("  {}\n", sanitize_display(tool)));
             }
+        }
+    }
+    if !known.is_empty() {
+        out.push_str("\n# not brought in\n");
+        for server in &known {
+            let line = format!("{}  {}", server.name, state_words(server));
+            out.push_str(&format!("{}\n", sanitize_display(&line)));
         }
     }
     out.push_str(

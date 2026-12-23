@@ -1482,7 +1482,14 @@ pub struct SyncRow {
     /// Bringing in all that is new takes this one too.
     #[serde(default)]
     pub main: bool,
+    /// The MCP server that waits for the user's sign-in: `sync_set` with
+    /// [`SYNC_LOGIN`] and this name starts it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sign_in: String,
 }
+
+/// Before a server's name, the id of its sign-in in `sync_set`.
+pub const SYNC_LOGIN: &str = "login:";
 
 impl SyncRow {
     /// Whether bringing in all that is new would do something for it.

@@ -22,7 +22,7 @@ struct State {
     servers: Vec<McpServerStatus>,
     /// By the name the model calls them.
     tools: BTreeMap<String, Arc<dyn Tool>>,
-    /// How often `tools` changed.
+    /// How often `tools` changed, or what the model is told of the servers.
     revision: u64,
 }
 
@@ -94,10 +94,8 @@ impl McpSet {
     pub fn settle(&self, server: McpServerStatus, tools: Vec<(String, Arc<dyn Tool>)>) {
         {
             let mut state = lock(&self.state);
-            if !tools.is_empty() {
-                state.tools.extend(tools);
-                state.revision += 1;
-            }
+            state.tools.extend(tools);
+            state.revision += 1;
             if let Some(row) = state.servers.iter_mut().find(|s| s.name == server.name) {
                 *row = server;
             }
@@ -135,7 +133,7 @@ impl McpSet {
         !self.is_looking() && self.starting().is_empty()
     }
 
-    /// Changes whenever tools join.
+    /// Changes whenever tools join or a server turns out not to run.
     pub fn revision(&self) -> u64 {
         lock(&self.state).revision
     }

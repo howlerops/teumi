@@ -1313,7 +1313,12 @@ async fn run_child(
             continue;
         }
         let allowed = match tool_filter {
-            Some(filter) => filter.iter().any(|f| f == &spec.name),
+            Some(filter) => {
+                crate::other_agents::lists_tool(filter, &spec.name)
+                    // It reads the description of a tool the prompt only
+                    // names, as all of an MCP server's are.
+                    || (spec.name == "tool_search" && filter.iter().any(|f| f.starts_with("mcp__")))
+            }
             None => true,
         };
         if allowed {
@@ -1424,6 +1429,7 @@ async fn run_child(
     // short status instead of stopping silently (explore and reviewers
     // just stop).
     config.limit_check_in = subagent_role && !owner.review_only;
+    config.asked_in = parent.config.asked_in.or(owner.session);
     if owner.review_only {
         // Pre-approved: the guard on `bash` is the restriction, and a review
         // must not stop to ask the user.
@@ -1436,6 +1442,9 @@ async fn run_child(
     let lead = owner
         .session
         .filter(|_| config.working_dir == parent.config.working_dir);
+    // The agent's file may be written for another coding agent.
+    let note = crate::other_agents::note(&config.role_prompt, &registry);
+    config.role_prompt.push_str(&note);
     let child = Engine {
         selector,
         providers: parent.providers.clone(),
@@ -1842,6 +1851,7 @@ pub(crate) fn child_config(
         // The same skills, hidden ones included.
         skills: parent.skills.clone(),
         remembered: parent.remembered.clone(),
+        other_agents: parent.other_agents,
         secrets: parent.secrets.clone(),
         pause: parent.pause.clone(),
         default_model: String::new(),

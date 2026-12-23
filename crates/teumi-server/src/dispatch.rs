@@ -782,6 +782,9 @@ async fn dispatch_frame(
                     },
                 ),
             );
+            if !guest {
+                crate::mcp::tell_trouble(state, say_on(ctx, None));
+            }
             return Flow::Continue;
         }
         _ if !ctx.authed => {

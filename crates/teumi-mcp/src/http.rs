@@ -19,7 +19,7 @@
 //! A 401 is answered with the token of a browser sign-in ([`crate::oauth`]),
 //! renewed once, or it is [`NeedsSignIn`].
 //!
-//! Out of scope: the legacy HTTP+SSE transport (GET endpoint discovery) and
+//! The older HTTP+SSE transport is in [`crate::sse`]. Out of scope:
 //! server-initiated requests (sampling, roots, elicitation). Server
 //! messages other than the awaited response are skipped.
 
@@ -41,13 +41,13 @@ const MCP_PROTOCOL_VERSION: &str = "mcp-protocol-version";
 
 /// Client side of one Streamable HTTP MCP server.
 pub(crate) struct HttpLink {
-    client: reqwest::Client,
-    url: reqwest::Url,
+    pub(crate) client: reqwest::Client,
+    pub(crate) url: reqwest::Url,
     /// Configured headers (already expanded) plus the fixed Accept and
     /// Content-Type. Session and protocol headers are added per request.
-    headers: HeaderMap,
+    pub(crate) headers: HeaderMap,
     /// Params of the initialize request, kept for the re-initialize path.
-    init_params: Value,
+    pub(crate) init_params: Value,
     session: Option<HeaderValue>,
     protocol_version: Option<HeaderValue>,
     next_id: u64,
@@ -199,38 +199,23 @@ impl HttpLink {
         Ok(())
     }
 
-    /// POST one message. Returns `Ok(None)` only for a 404 on a request that
-    /// carried a session id (the session expired). For a notification
-    /// (`id == None`) returns `Ok(Some(Null))` on success.
-    async fn send(
-        &mut self,
-        message: &Value,
-        id: Option<u64>,
+    /// Sends what `build` makes, with the token of the browser sign-in. One
+    /// that is refused is renewed once; without another it is
+    /// [`NeedsSignIn`].
+    pub(crate) async fn authorized(
+        &self,
         method: &str,
-        timeout: Duration,
-    ) -> anyhow::Result<Option<Value>> {
-        let body = serde_json::to_vec(message)?;
-        let sent_session = self.session.is_some();
+        build: impl Fn() -> reqwest::RequestBuilder,
+    ) -> anyhow::Result<reqwest::Response> {
         let mut token = match &self.bearer {
             Some(bearer) => bearer.token(None).await,
             None => None,
         };
         let mut again = true;
-        let mut response = loop {
-            let mut request = self
-                .client
-                .post(self.url.clone())
-                .headers(self.headers.clone())
-                .timeout(timeout)
-                .body(body.clone());
+        loop {
+            let mut request = build();
             if let Some(token) = &token {
                 request = request.bearer_auth(token);
-            }
-            if let Some(session) = &self.session {
-                request = request.header(MCP_SESSION_ID, session.clone());
-            }
-            if let Some(version) = &self.protocol_version {
-                request = request.header(MCP_PROTOCOL_VERSION, version.clone());
             }
             let response = request
                 .send()
@@ -241,7 +226,7 @@ impl HttpLink {
                 .as_ref()
                 .filter(|_| response.status() == StatusCode::UNAUTHORIZED)
             else {
-                break response;
+                return Ok(response);
             };
             // A token can end early: renew it once.
             let renewed = match &token {
@@ -256,7 +241,37 @@ impl HttpLink {
             }
             token = renewed;
             again = false;
+        }
+    }
+
+    /// POST one message. Returns `Ok(None)` only for a 404 on a request that
+    /// carried a session id (the session expired). For a notification
+    /// (`id == None`) returns `Ok(Some(Null))` on success.
+    async fn send(
+        &mut self,
+        message: &Value,
+        id: Option<u64>,
+        method: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<Option<Value>> {
+        let body = serde_json::to_vec(message)?;
+        let sent_session = self.session.is_some();
+        let post = || {
+            let mut request = self
+                .client
+                .post(self.url.clone())
+                .headers(self.headers.clone())
+                .timeout(timeout)
+                .body(body.clone());
+            if let Some(session) = &self.session {
+                request = request.header(MCP_SESSION_ID, session.clone());
+            }
+            if let Some(version) = &self.protocol_version {
+                request = request.header(MCP_PROTOCOL_VERSION, version.clone());
+            }
+            request
         };
+        let mut response = self.authorized(method, post).await?;
         if let Some(session) = response.headers().get(MCP_SESSION_ID) {
             self.session = Some(session.clone());
         }
@@ -306,7 +321,7 @@ impl HttpLink {
 }
 
 /// Map a reqwest failure to a message without its URL.
-fn transport_error(method: &str, error: reqwest::Error) -> anyhow::Error {
+pub(crate) fn transport_error(method: &str, error: reqwest::Error) -> anyhow::Error {
     if error.is_timeout() {
         return anyhow!("timed out waiting for `{method}` response");
     }
@@ -391,7 +406,7 @@ async fn read_sse_reply(
 }
 
 /// The JSON-RPC response object with `id`, from a single message or a batch.
-fn find_reply(value: &Value, id: u64) -> Option<Value> {
+pub(crate) fn find_reply(value: &Value, id: u64) -> Option<Value> {
     let matches = |v: &Value| v.get("id").and_then(|i| i.as_u64()) == Some(id);
     match value {
         Value::Array(items) => items.iter().find(|v| matches(v)).cloned(),
@@ -401,7 +416,7 @@ fn find_reply(value: &Value, id: u64) -> Option<Value> {
 }
 
 /// Same contract as the stdio path: JSON-RPC error -> Err, else `result`.
-fn into_result(envelope: &Value) -> anyhow::Result<Value> {
+pub(crate) fn into_result(envelope: &Value) -> anyhow::Result<Value> {
     if let Some(error) = envelope.get("error") {
         return Err(anyhow!("server error: {error}"));
     }

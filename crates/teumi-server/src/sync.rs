@@ -4,7 +4,8 @@
 use crate::dispatch::ServerState;
 use crate::mcp::Say;
 use std::sync::Arc;
-use teumi_protocol::{Payload, SyncRow};
+use teumi_core::{McpServerStatus, McpState};
+use teumi_protocol::{McpAction, Payload, SyncRow, SyncState, SYNC_LOGIN};
 
 /// The id of every main row that is new.
 pub const SYNC_ALL: &str = "all";
@@ -20,6 +21,8 @@ pub struct SyncDone {
     /// Skills the model is not to be told of, and ones that are gone.
     pub hide: Vec<String>,
     pub show: Vec<String>,
+    /// There was nothing to change.
+    pub nothing: bool,
 }
 
 type Rows = dyn Fn() -> anyhow::Result<Vec<SyncRow>> + Send + Sync;
@@ -50,7 +53,16 @@ pub(crate) async fn act(
         .sync_control()
         .ok_or("this server cannot do that; use `teumi sync` on its machine")?;
     let mut text = None;
-    if let Some((ids, on)) = change {
+    let login = |ids: &[String]| match ids {
+        [id] => id.strip_prefix(SYNC_LOGIN).map(str::to_string),
+        _ => None,
+    };
+    if let Some(name) = change.as_ref().and_then(|(ids, _)| login(ids)) {
+        let done = crate::mcp::act(state, McpAction::Login, name, say).await?;
+        if let Payload::Note { text: said } = done {
+            text = Some(said);
+        }
+    } else if let Some((ids, on)) = change {
         let set = Arc::clone(&control.set);
         let done = blocking(move || set(&ids, on)).await?;
         let skills = state.hub.skills();
@@ -73,7 +85,8 @@ pub(crate) async fn act(
                 .await
                 .map_err(|e| format!("{said}, but nothing was read again: {e:#}"))?;
         }
-        if done.servers {
+        // "Nothing new" hides nothing that is here and does not work.
+        if done.servers || done.nothing {
             let trouble = crate::mcp::trouble(state);
             if !trouble.is_empty() {
                 said = format!("{said}. {trouble}");
@@ -81,12 +94,40 @@ pub(crate) async fn act(
         }
         text = Some(said);
     }
-    let rows = blocking(move || (control.rows)()).await?;
+    let mut rows = blocking(move || (control.rows)()).await?;
+    let servers = crate::mcp::servers(state);
+    rows.iter_mut().for_each(|row| stands(row, &servers));
     Ok(Payload::Sync {
         rows,
         text,
         command_rows: crate::workspace::command_rows(&state.working_dir, &state.hub.skills()),
     })
+}
+
+/// Puts on the row of a server that was brought in how it stands: on is not
+/// yet running.
+fn stands(row: &mut SyncRow, servers: &[McpServerStatus]) {
+    let name = row.id.strip_prefix("mcp:");
+    let Some(name) = name.and_then(|id| id.rsplit('/').next()) else {
+        return;
+    };
+    if row.state != SyncState::On {
+        return;
+    }
+    let server = servers.iter().find(|server| server.name == name);
+    let what = match server.map(|server| &server.state) {
+        Some(McpState::Ready { .. }) => return,
+        Some(McpState::SignIn) => {
+            row.sign_in = name.to_string();
+            "needs your sign-in".to_string()
+        }
+        Some(McpState::Starting) => "starting".into(),
+        Some(McpState::Failed { reason }) => format!("not running: {reason}"),
+        Some(McpState::Same { name }) => format!("the same server as {name}, which runs for both"),
+        // Brought in by `teumi sync` meanwhile.
+        Some(McpState::Known { .. }) | None => "not started yet: /reload".into(),
+    };
+    row.detail = teumi_view::sanitize_display(&what);
 }
 
 async fn blocking<T: Send + 'static>(

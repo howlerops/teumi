@@ -166,6 +166,12 @@ pub(crate) fn resolve_agent_model(name: &str, spec: &mut teumi_core::PersonaSpec
         }
         return;
     }
+    // opencode writes `anthropic/claude-sonnet-5`.
+    let model = match model.rsplit_once('/') {
+        Some((_, bare)) if teumi_router::lookup(&model).is_none() => bare.to_string(),
+        _ => model,
+    };
+    spec.model = Some(model.clone());
     if let Some(info) = teumi_router::lookup(&model) {
         spec.provider = Some(info.provider.clone());
         return;
@@ -219,5 +225,16 @@ mod tests {
         let mut slot = Some("anthropic::opus".to_string());
         renew(&mut slot, None, false, &mut Vec::new());
         assert_eq!(slot.as_deref(), Some("anthropic::claude-opus-5-6"));
+    }
+
+    #[test]
+    fn an_agent_file_may_name_the_provider_before_the_model() {
+        let mut spec = teumi_core::PersonaSpec {
+            model: Some("anthropic/claude-opus-5-5".into()),
+            ..Default::default()
+        };
+        resolve_agent_model("looker", &mut spec);
+        assert_eq!(spec.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(spec.provider.as_deref(), Some("anthropic"));
     }
 }

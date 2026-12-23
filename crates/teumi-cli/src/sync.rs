@@ -8,6 +8,10 @@
 //! trust in a project's servers). Its keys are read from that file at each
 //! start and are never shown, copied or put into the hash. A server that is
 //! started in another way than the one agreed to waits for a new yes.
+//!
+//! None of the other tools has to run or be signed in for any of this: only
+//! their files are read. A server that is not started is never just missing:
+//! [`Synced::out`] says why, for the user and for the model.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,6 +19,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context};
 use serde_json::Value;
 use teumi_core::skills::{Skill, SkillSettings};
+use teumi_core::{McpServerStatus, McpState};
 
 use teumi_server::{sync_total, SyncControl, SyncDone, SyncRow, SyncState, SYNC_ALL};
 
@@ -31,6 +36,8 @@ pub struct Place {
     pub agents: Option<PathBuf>,
     pub working_dir: PathBuf,
     pub trust: Option<PathBuf>,
+    /// Where oh my pi keeps the user's things, when not in `~/.omp/agent`.
+    pub omp: Option<PathBuf>,
 }
 
 impl Place {
@@ -40,7 +47,23 @@ impl Place {
             agents: config::config_path().and_then(|p| p.parent().map(|dir| dir.join("agents"))),
             working_dir: working_dir.to_path_buf(),
             trust: mcp_trust::trust_store_path(),
+            omp: omp_agent_dir(),
         })
+    }
+
+    /// A folder or file of another tool, under the home folder.
+    fn at(&self, path: &str) -> PathBuf {
+        match (&self.omp, path.strip_prefix(".omp/agent/")) {
+            (Some(dir), Some(rest)) => dir.join(rest),
+            _ => self.home.join(path),
+        }
+    }
+
+    /// Whether the session's folder has files of its own: in the home folder
+    /// they are the user's.
+    fn has_project(&self) -> bool {
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or(path.to_path_buf());
+        real(&self.home) != real(&self.working_dir)
     }
 
     fn skills(&self) -> PathBuf {
@@ -49,6 +72,25 @@ impl Place {
 
     fn commands(&self) -> PathBuf {
         teumi_core::context::personal_command_dir(&self.home)
+    }
+}
+
+/// oh my pi's own ways to say where its folder is.
+fn omp_agent_dir() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let profile = std::env::var("OMP_PROFILE").ok();
+    let profile = profile.map_or_else(
+        || var("PI_PROFILE"),
+        |name| Some(name).filter(|n| !n.is_empty()),
+    );
+    match profile.filter(|name| !name.contains(['/', '\\', '.']) && name != "default") {
+        Some(name) => Some(
+            dirs::home_dir()?
+                .join(".omp/profiles")
+                .join(name)
+                .join("agent"),
+        ),
+        None => var("PI_CODING_AGENT_DIR").map(PathBuf::from),
     }
 }
 
@@ -61,6 +103,8 @@ struct Tool {
     agents: &'static [&'static str],
     /// Its MCP servers, and the shape they are in.
     servers: &'static [(&'static str, Shape)],
+    /// The same in a project. The ones [`mcp_trust`] knows are not here.
+    project: &'static [(&'static str, Shape)],
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -83,6 +127,10 @@ const TOOLS: [Tool; 10] = [
         commands: &[".claude/commands"],
         agents: &[".claude/agents"],
         servers: &[(".claude.json", Shape::McpServers)],
+        project: &[
+            (".claude/.mcp.json", Shape::McpServers),
+            (".claude/mcp.json", Shape::McpServers),
+        ],
     },
     Tool {
         id: "agents",
@@ -91,6 +139,7 @@ const TOOLS: [Tool; 10] = [
         commands: &[],
         agents: &[],
         servers: &[],
+        project: &[],
     },
     Tool {
         id: "codex",
@@ -99,6 +148,7 @@ const TOOLS: [Tool; 10] = [
         commands: &[".codex/prompts"],
         agents: &[],
         servers: &[(".codex/config.toml", Shape::Codex)],
+        project: &[(".codex/config.toml", Shape::Codex)],
     },
     Tool {
         id: "opencode",
@@ -110,6 +160,12 @@ const TOOLS: [Tool; 10] = [
             (".config/opencode/opencode.json", Shape::Opencode),
             (".config/opencode/opencode.jsonc", Shape::Opencode),
         ],
+        project: &[
+            ("opencode.json", Shape::Opencode),
+            ("opencode.jsonc", Shape::Opencode),
+            (".opencode/opencode.json", Shape::Opencode),
+            (".opencode/opencode.jsonc", Shape::Opencode),
+        ],
     },
     Tool {
         id: "pi",
@@ -118,6 +174,7 @@ const TOOLS: [Tool; 10] = [
         commands: &[".pi/agent/prompts"],
         agents: &[".pi/agent/agents"],
         servers: &[(".pi/agent/mcp.json", Shape::McpServers)],
+        project: &[(".pi/mcp.json", Shape::McpServers)],
     },
     Tool {
         id: "omp",
@@ -125,7 +182,15 @@ const TOOLS: [Tool; 10] = [
         skills: &[".omp/agent/skills", ".omp/skills"],
         commands: &[".omp/agent/commands", ".omp/agent/prompts"],
         agents: &[".omp/agent/agents"],
-        servers: &[(".omp/agent/mcp.json", Shape::McpServers)],
+        servers: &[
+            (".omp/agent/mcp.json", Shape::McpServers),
+            (".omp/agent/.mcp.json", Shape::McpServers),
+        ],
+        project: &[
+            (".omp/mcp.json", Shape::McpServers),
+            (".omp/.mcp.json", Shape::McpServers),
+            ("mcp.json", Shape::McpServers),
+        ],
     },
     Tool {
         id: "cursor",
@@ -134,6 +199,7 @@ const TOOLS: [Tool; 10] = [
         commands: &[".cursor/commands"],
         agents: &[".cursor/agents"],
         servers: &[(".cursor/mcp.json", Shape::McpServers)],
+        project: &[],
     },
     Tool {
         id: "gemini",
@@ -142,6 +208,7 @@ const TOOLS: [Tool; 10] = [
         commands: &[],
         agents: &[".gemini/agents"],
         servers: &[(".gemini/settings.json", Shape::McpServers)],
+        project: &[(".gemini/settings.json", Shape::McpServers)],
     },
     Tool {
         id: "copilot",
@@ -150,6 +217,7 @@ const TOOLS: [Tool; 10] = [
         commands: &[],
         agents: &[".copilot/agents"],
         servers: &[(".copilot/mcp-config.json", Shape::McpServers)],
+        project: &[],
     },
     Tool {
         id: "windsurf",
@@ -158,10 +226,14 @@ const TOOLS: [Tool; 10] = [
         commands: &[],
         agents: &[],
         servers: &[(".codeium/windsurf/mcp_config.json", Shape::McpServers)],
+        project: &[],
     },
 ];
 
 const PLUGINS: &str = "Claude plugins";
+const OMP_PLUGINS: &str = "oh my pi plugins";
+/// Servers that a project's `.mcp.json` or `.cursor/mcp.json` has.
+const PROJECT: &str = "this project";
 
 /// A server as another tool has it, in Teumi's shape, with `${NAME}` where a
 /// variable goes.
@@ -179,12 +251,21 @@ struct Server {
     off: bool,
     /// Why Teumi cannot use it.
     cannot: Option<String>,
+    /// The file of this project it stands in: somebody else may have written
+    /// that.
+    project: Option<String>,
+    /// The consent is the one `teumi mcp trust` keeps, for this hash, and
+    /// those servers start by themselves.
+    trusted_as: Option<String>,
 }
 
 impl Server {
     /// How it is started, without the values of keys: a new token needs no
     /// new yes, another program does.
     fn hash(&self) -> String {
+        if let Some(hash) = &self.trusted_as {
+            return hash.clone();
+        }
         let keys = |map: &Option<BTreeMap<String, String>>| -> Vec<String> {
             map.iter().flatten().map(|(key, _)| key.clone()).collect()
         };
@@ -196,6 +277,25 @@ impl Server {
             "env": keys(&self.config.env),
             "headers": keys(&self.config.headers),
         }))
+    }
+
+    fn agreed(&self, store: &TrustStore) -> bool {
+        store.is_trusted(&self.scope, &self.name, &self.hash())
+    }
+
+    /// Bringing in all that is new takes it: it is the user's own, on, and
+    /// not one of hundreds of plugins.
+    fn main(&self) -> bool {
+        !self.off && self.project.is_none() && ![PLUGINS, OMP_PLUGINS, PROJECT].contains(&self.tool)
+    }
+
+    /// Which of several by one name gets it: the lowest. One that cannot be
+    /// used never does, so that it does not hide one that can.
+    fn rank(&self) -> Option<u8> {
+        let old = self.config.kind.as_deref() == Some("sse");
+        self.cannot.is_none().then_some(
+            u8::from(self.off) * 4 + u8::from(!self.main() && !self.off) * 2 + u8::from(old),
+        )
     }
 
     /// `npx @acme/mcp` or `mcp.acme.dev`, and the names of the keys it gets.
@@ -249,6 +349,19 @@ impl Server {
             ..self.config.clone()
         }
     }
+}
+
+/// A variable that a started server would get the name of and not the value:
+/// it is not set where Teumi runs.
+fn unset_variable(filled: &McpServerConfig) -> Option<String> {
+    let values = [&filled.env, &filled.headers].into_iter().flatten();
+    let values = values.flat_map(|map| map.values()).chain(&filled.url);
+    values.into_iter().find_map(|value| {
+        let (_, rest) = value.split_once("${")?;
+        let (name, _) = rest.split_once('}')?;
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        (!name.is_empty() && name.chars().all(plain)).then(|| name.to_string())
+    })
 }
 
 /// A package, a path or a word, never a key: those are long and have no `/`.
@@ -449,8 +562,23 @@ fn server(shape: Shape, raw: &Value) -> (McpServerConfig, bool, Option<String>) 
     }
     let off = on("disabled") == Some(true) || on("enabled") == Some(false);
     let kind = text(raw, "type").or_else(|| text(raw, "transport"));
+    if kind.as_deref() == Some("sse") && config.url.is_some() {
+        config.kind = kind.clone();
+    }
+    let by_program = |map: &Option<BTreeMap<String, String>>| {
+        map.iter()
+            .flatten()
+            .any(|(_, value)| value.starts_with('!'))
+    };
+    let platforms = raw.get("platforms").map(|_| words(raw, "platforms"));
     let cannot = match kind.as_deref() {
-        Some(old @ ("sse" | "ws")) => Some(format!("Teumi cannot use this older kind ({old})")),
+        Some("ws") => Some("Teumi cannot use its kind (ws)".into()),
+        _ if platforms.is_some_and(|list| !list.iter().any(|os| os == node_platform())) => {
+            Some("it is not for this system".into())
+        }
+        _ if by_program(&config.env) || by_program(&config.headers) => {
+            Some("it gets a key from a program, which Teumi does not run".into())
+        }
         _ if config.url.is_none() && config.command.is_empty() => {
             Some("it says neither what to start nor where it is".into())
         }
@@ -460,6 +588,15 @@ fn server(shape: Shape, raw: &Value) -> (McpServerConfig, bool, Option<String>) 
         _ => None,
     };
     (config, off, cannot)
+}
+
+/// This system as Node.js names it.
+fn node_platform() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    }
 }
 
 /// The servers of one settings file.
@@ -476,6 +613,7 @@ fn servers_in(
         Shape::Opencode => file.get("mcp").map(|mcp| mcp.get("servers").unwrap_or(mcp)),
     };
     let off_here: HashSet<String> = words(file, "disabledServers").into_iter().collect();
+    let on_here: HashSet<String> = words(file, "enabledServers").into_iter().collect();
     let is_server = |raw: &Value| {
         ["command", "url", "httpUrl", "serverUrl", "type"]
             .iter()
@@ -493,32 +631,65 @@ fn servers_in(
                 name: plain_name(name),
                 config,
                 root: root.to_path_buf(),
-                off: off || off_here.contains(name),
+                off: (off && !on_here.contains(name)) || off_here.contains(name),
                 cannot,
+                project: None,
+                trusted_as: None,
             }
         })
         .collect()
 }
 
-/// An installed and enabled plugin of Claude Code.
+/// An installed and enabled plugin of Claude Code, or one of oh my pi, which
+/// takes the same.
 struct Plugin {
     /// `name@marketplace`.
     id: String,
     root: PathBuf,
 }
 
+/// The plugins of Claude Code.
 fn plugins(place: &Place) -> Vec<Plugin> {
     let claude = place.home.join(".claude");
-    let Some(installed) = read_json(&claude.join("plugins/installed_plugins.json")) else {
+    let settings = read_json(&claude.join("settings.json")).unwrap_or_default();
+    installed(place, &claude.join("plugins"), &settings)
+}
+
+/// The plugins that oh my pi installed itself: from a marketplace, and the
+/// packages it has from npm.
+fn omp_plugins(place: &Place) -> Vec<Plugin> {
+    let dir = place.home.join(".omp/plugins");
+    let mut out = installed(place, &dir, &Value::Null);
+    let packages = entries(&dir.join("node_modules"));
+    let scoped = |path: &PathBuf| {
+        let name = path.file_name().unwrap_or_default();
+        name.to_string_lossy().starts_with('@')
+    };
+    let (scopes, mut packages): (Vec<_>, Vec<_>) = packages.into_iter().partition(scoped);
+    packages.extend(scopes.iter().flat_map(|dir| entries(dir)));
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let known: Vec<_> = out.iter().map(|plugin| real(&plugin.root)).collect();
+    out.extend(packages.into_iter().filter_map(|root| {
+        let new = !known.contains(&real(&root));
+        let id = root.strip_prefix(dir.join("node_modules")).ok()?;
+        let id = id.to_string_lossy().to_string();
+        new.then_some(Plugin { id, root })
+    }));
+    out
+}
+
+/// What `installed_plugins.json` in `dir` lists and `settings` has on.
+fn installed(place: &Place, dir: &Path, settings: &Value) -> Vec<Plugin> {
+    let Some(installed) = read_json(&dir.join("installed_plugins.json")) else {
         return Vec::new();
     };
-    let settings = read_json(&claude.join("settings.json")).unwrap_or_default();
     let enabled = |id: &str| {
         let on = settings.get("enabledPlugins").and_then(|map| map.get(id));
         on.and_then(Value::as_bool).unwrap_or(true)
     };
     let here = |entry: &Value| {
         text(entry, "projectPath").is_none_or(|path| Path::new(&path) == place.working_dir)
+            && entry.get("enabled").and_then(Value::as_bool) != Some(false)
     };
     let map = installed.get("plugins").and_then(Value::as_object);
     map.into_iter()
@@ -539,11 +710,14 @@ fn plugins(place: &Place) -> Vec<Plugin> {
         .collect()
 }
 
-fn plugin_servers(plugin: &Plugin) -> Vec<Server> {
+fn plugin_servers(plugin: &Plugin, tool: &'static str) -> Vec<Server> {
     let manifest = read_json(&plugin.root.join(".claude-plugin/plugin.json")).unwrap_or_default();
-    let mut maps: Vec<Value> = read_json(&plugin.root.join(".mcp.json"))
-        .into_iter()
-        .collect();
+    let mut files = vec![".mcp.json"];
+    if tool == OMP_PLUGINS {
+        files.push("mcp.json");
+    }
+    let files = files.into_iter().map(|file| plugin.root.join(file));
+    let mut maps: Vec<Value> = files.filter_map(|file| read_json(&file)).collect();
     let declared = match manifest.get("mcpServers") {
         Some(Value::Array(list)) => list.clone(),
         Some(one) => vec![one.clone()],
@@ -557,7 +731,8 @@ fn plugin_servers(plugin: &Plugin) -> Vec<Server> {
         Value::Object(_) => Some(one),
         _ => None,
     }));
-    let scope = format!("sync:claude-plugin:{}", plugin.id);
+    let kind = if tool == PLUGINS { "claude" } else { "omp" };
+    let scope = format!("sync:{kind}-plugin:{}", plugin.id);
     let mut out: Vec<Server> = Vec::new();
     for map in maps {
         // The servers may stand in the file without a heading.
@@ -565,7 +740,7 @@ fn plugin_servers(plugin: &Plugin) -> Vec<Server> {
             Some(_) => map,
             None => serde_json::json!({ "mcpServers": map }),
         };
-        let found = servers_in(&scope, PLUGINS, Shape::McpServers, &plugin.root, &map);
+        let found = servers_in(&scope, tool, Shape::McpServers, &plugin.root, &map);
         for server in found {
             out.retain(|other| other.name != server.name);
             out.push(server);
@@ -580,59 +755,212 @@ fn plugin_servers(plugin: &Plugin) -> Vec<Server> {
     out
 }
 
-/// Every server the other tools have, in the order of [`TOOLS`].
+/// A settings file of another tool, if it is there and can be read.
+fn settings_of(path: &Path, shape: Shape) -> Option<Value> {
+    if shape != Shape::Codex {
+        return read_json(path);
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    match toml::from_str::<Value>(&text) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "cannot read another tool's settings");
+            None
+        }
+    }
+}
+
+/// oh my pi takes the bare name of a variable for its value.
+fn names_as_variables(servers: &mut [Server]) {
+    let is_set = |value: &str| {
+        let plain = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+        !value.is_empty() && value.chars().all(plain) && std::env::var_os(value).is_some()
+    };
+    for server in servers {
+        let maps = [&mut server.config.env, &mut server.config.headers];
+        for value in maps.into_iter().flatten().flat_map(|map| map.values_mut()) {
+            if is_set(value) {
+                *value = format!("${{{value}}}");
+            }
+        }
+    }
+}
+
+/// Every server the other tools have, in the order of [`TOOLS`], then the
+/// plugins' and the project's own.
 fn servers(place: &Place) -> Vec<Server> {
     let mut out = Vec::new();
     for tool in &TOOLS {
+        let mut found = Vec::new();
         for (file, shape) in tool.servers {
-            let path = place.home.join(file);
+            let path = place.at(file);
             let root = path.parent().unwrap_or(&place.home).to_path_buf();
-            let value = if *shape == Shape::Codex {
-                let text = std::fs::read_to_string(&path).ok();
-                text.and_then(|text| toml::from_str::<Value>(&text).ok())
-            } else {
-                read_json(&path)
+            let Some(value) = settings_of(&path, *shape) else {
+                continue;
             };
-            let Some(value) = value else { continue };
             let scope = format!("sync:{}", tool.id);
-            out.extend(servers_in(&scope, tool.name, *shape, &root, &value));
+            found.extend(servers_in(&scope, tool.name, *shape, &root, &value));
             // Claude Code keeps a project's private servers there too.
             let dir = mcp_trust::workspace_key(&place.working_dir);
             let project = value.get("projects").and_then(|p| p.get(&dir));
             if let Some(project) = project.filter(|_| tool.id == "claude") {
                 let scope = format!("{scope}:{dir}");
-                out.extend(servers_in(&scope, tool.name, *shape, &root, project));
+                found.extend(servers_in(&scope, tool.name, *shape, &root, project));
                 let off = words(project, "disabledMcpServers");
                 let off: HashSet<String> = off.iter().map(|name| plain_name(name)).collect();
-                for server in out.iter_mut().filter(|s| off.contains(&s.name)) {
-                    server.off |= server.tool == tool.name;
+                for server in found.iter_mut().filter(|s| off.contains(&s.name)) {
+                    server.off = true;
                 }
             }
         }
+        for (file, shape) in tool.project.iter().filter(|_| place.has_project()) {
+            let path = place.working_dir.join(file);
+            let Some(value) = settings_of(&path, *shape) else {
+                continue;
+            };
+            let dir = mcp_trust::workspace_key(&place.working_dir);
+            let scope = format!("sync:{}:{dir}:{file}", tool.id);
+            let here = servers_in(&scope, tool.name, *shape, &place.working_dir, &value);
+            found.extend(here.into_iter().map(|server| Server {
+                project: Some(file.to_string()),
+                ..server
+            }));
+        }
+        if tool.id == "omp" {
+            names_as_variables(&mut found);
+        }
+        out.extend(found);
     }
-    out.extend(plugins(place).iter().flat_map(plugin_servers));
+    let claude = plugins(place);
+    out.extend(claude.iter().flat_map(|p| plugin_servers(p, PLUGINS)));
+    let omp = omp_plugins(place);
+    out.extend(omp.iter().flat_map(|p| plugin_servers(p, OMP_PLUGINS)));
+    out.extend(project_servers(place));
     out
 }
 
-/// The servers the user brought in, ready to start. `taken` are the names
-/// that Teumi's own and the project's servers have.
-pub fn synced_servers(place: &Place, taken: &[String]) -> Vec<(String, McpServerConfig)> {
+/// The servers of the project's own files, which `teumi mcp trust` is about.
+fn project_servers(place: &Place) -> Vec<Server> {
+    let store = TrustStore::open(None).unwrap_or_else(|_| unreachable!("nothing is read"));
+    let (rows, errors) = mcp_trust::statuses(&place.working_dir, &[], &store);
+    for error in errors {
+        tracing::warn!(error = %error, "project MCP file ignored");
+    }
+    let scope = mcp_trust::workspace_key(&place.working_dir);
+    let server = |row: mcp_trust::Status| {
+        let cannot = match &row.state {
+            mcp_trust::State::Invalid(why) => Some(why.clone()),
+            _ => None,
+        };
+        let shadowed = matches!(row.state, mcp_trust::State::ShadowedBy(_));
+        (!shadowed).then(|| Server {
+            scope: scope.clone(),
+            tool: PROJECT,
+            name: row.name,
+            config: row.config.unwrap_or_default(),
+            root: place.working_dir.clone(),
+            off: false,
+            cannot,
+            project: Some(row.source.to_string()),
+            trusted_as: Some(row.hash),
+        })
+    };
+    rows.into_iter().filter_map(server).collect()
+}
+
+/// The servers of the other tools for a start.
+#[derive(Default)]
+pub struct Synced {
+    /// The ones the user brought in.
+    pub ready: Vec<(String, McpServerConfig)>,
+    /// The ones that do not start, and why. A name that something else has is
+    /// not in here.
+    pub out: Vec<McpServerStatus>,
+}
+
+/// Which servers of the other tools start. `taken` are the names that
+/// Teumi's own and the project's servers have.
+pub fn synced(place: &Place, taken: &[String]) -> Synced {
     let store = match TrustStore::open(place.trust.clone()) {
-        Ok(store) if store.has_scope("sync:") => store,
-        Ok(_) => return Vec::new(),
+        Ok(store) => store,
         Err(error) => {
             tracing::warn!(%error, "MCP trust store unreadable; synced MCP servers stay off");
-            return Vec::new();
+            return Synced::default();
         }
     };
-    let mut out: Vec<(String, McpServerConfig)> = Vec::new();
-    for server in servers(place) {
-        let agreed = store.is_trusted(&server.scope, &server.name, &server.hash());
-        let free = !taken.contains(&server.name) && !out.iter().any(|(n, _)| *n == server.name);
-        if agreed && free && server.cannot.is_none() {
+    let mut all = servers(place);
+    // By one name, the first that is on and can be used best, as the rows say.
+    all.sort_by_key(|server| (!server.agreed(&store), server.rank().unwrap_or(9)));
+    let mut out = Synced::default();
+    let mut left: Vec<(&Server, McpState)> = Vec::new();
+    for server in &all {
+        let state = if server.trusted_as.is_some() {
+            McpState::Known {
+                from: format!(
+                    "{PROJECT}'s {}",
+                    server.project.as_deref().unwrap_or_default()
+                ),
+            }
+        } else if server.agreed(&store) && server.cannot.is_none() {
             let filled = server.filled(&place.working_dir);
-            out.push((server.name, filled));
+            if taken.contains(&server.name) || out.ready.iter().any(|(n, _)| *n == server.name) {
+                continue;
+            }
+            match unset_variable(&filled) {
+                None => {
+                    out.ready.push((server.name.clone(), filled));
+                    continue;
+                }
+                Some(name) => McpState::Failed {
+                    reason: format!(
+                        "it needs the variable {name}, which is not set where Teumi was started"
+                    ),
+                },
+            }
+        } else if let Some(why) = &server.cannot {
+            // Known to the user from over there, so its absence is news.
+            match server.main() && store.has_scope("sync:") {
+                true => McpState::Failed {
+                    reason: format!("{why} (from {})", server.tool),
+                },
+                false => continue,
+            }
+        } else if store.hash_of(&server.scope, &server.name).is_some() {
+            McpState::Failed {
+                reason: format!(
+                    "{} starts it differently now than when you brought it in: /sync asks you again",
+                    server.tool
+                ),
+            }
+        } else {
+            McpState::Known {
+                from: server.tool.to_string(),
+            }
+        };
+        left.push((server, state));
+    }
+    // One reason to a name: the one that says most, of the likeliest one.
+    left.sort_by_key(|(server, state)| {
+        (
+            matches!(state, McpState::Known { .. }),
+            server.rank().unwrap_or(9),
+        )
+    });
+    for (server, state) in left {
+        let has = |name: &String| *name == server.name;
+        if taken.iter().any(has)
+            || out.ready.iter().any(|(name, _)| has(name))
+            || out.out.iter().any(|status| has(&status.name))
+        {
+            continue;
         }
+        out.out.push(McpServerStatus {
+            name: server.name.clone(),
+            remote: server.config.url.is_some(),
+            from_project: server.project.is_some(),
+            signed_in: false,
+            state,
+        });
     }
     out
 }
@@ -801,6 +1129,7 @@ impl<'a> Scan<'a> {
                 detail,
                 state,
                 main: from != PLUGINS,
+                sign_in: String::new(),
             },
             what: What::Links {
                 into,
@@ -873,35 +1202,58 @@ impl<'a> Scan<'a> {
     }
 
     fn server_rows(&mut self, configured: &[String], store: &TrustStore) {
-        let own = |name: &String| (name.clone(), (String::new(), "Teumi"));
-        let mut taken: BTreeMap<String, (String, &str)> = configured.iter().map(own).collect();
         let all = servers(self.place);
-        // One that is on has the name, whichever tool comes first.
-        for server in &all {
-            if store.is_trusted(&server.scope, &server.name, &server.hash()) {
-                let at = format!("{}/{}", server.scope, server.name);
-                taken
-                    .entry(server.name.clone())
-                    .or_insert((at, server.tool));
-            }
+        // Who has each name: Teumi's own, one that is on, else the first of
+        // the ones that can be used best.
+        let mut order: Vec<(usize, &Server)> = all.iter().enumerate().collect();
+        order.retain(|(_, server)| server.rank().is_some());
+        order.sort_by_key(|(at, server)| (!server.agreed(store), server.rank(), *at));
+        let mut holders: BTreeMap<&str, (Option<usize>, &str)> = BTreeMap::new();
+        for name in configured {
+            holders.insert(name, (None, "Teumi"));
         }
-        for server in all {
-            let at = format!("{}/{}", server.scope, server.name);
-            let holder = taken
-                .entry(server.name.clone())
-                .or_insert((at.clone(), server.tool));
+        for (at, server) in order {
+            let holder = (Some(at), server.tool);
+            holders.entry(&server.name).or_insert(holder);
+        }
+        let mut rows = Vec::new();
+        for (at, server) in all.iter().enumerate() {
             let agreed = store.hash_of(&server.scope, &server.name);
-            let (state, detail) = if let Some(why) = &server.cannot {
+            let holder = holders.get(server.name.as_str());
+            let other = holder.filter(|(holder, _)| *holder != Some(at));
+            // Another server than the one with the name, and which of them it
+            // is to be is the user's to pick.
+            let first = other.and_then(|(holder, _)| holder.map(|holder| &all[holder]));
+            let first = first.filter(|first| first.hash() != server.hash());
+            let (state, mut detail) = if let Some(why) = &server.cannot {
                 (SyncState::No, why.clone())
-            } else if holder.0 != at {
-                (
-                    SyncState::Fixed,
-                    format!("{} has one by that name", holder.1),
-                )
+            } else if let Some(first) = first {
+                let (about, tool) = (server.about(), first.tool);
+                match first.agreed(store) {
+                    true => (
+                        SyncState::Fixed,
+                        format!("{about}, not the one in use: take out the one of {tool} first"),
+                    ),
+                    false => (
+                        SyncState::New,
+                        format!("{about}, in place of the one of {tool}"),
+                    ),
+                }
+            } else if let Some((_, tool)) = other {
+                (SyncState::Fixed, format!("{tool} has one by that name"))
             } else {
                 let about = server.about();
                 match agreed {
-                    Some(hash) if *hash == server.hash() => (SyncState::On, about),
+                    Some(hash) if *hash == server.hash() => {
+                        let filled = server.filled(&self.place.working_dir);
+                        match unset_variable(&filled) {
+                            Some(name) => (
+                                SyncState::On,
+                                format!("not running: it needs the variable {name}, which is not set where Teumi was started"),
+                            ),
+                            None => (SyncState::On, about),
+                        }
+                    }
                     Some(_) => (
                         SyncState::Changed,
                         format!("starts differently now: {about}"),
@@ -913,16 +1265,23 @@ impl<'a> Scan<'a> {
                     None => (SyncState::New, about),
                 }
             };
+            if let Some(file) = server.project.as_ref().filter(|_| state != SyncState::On) {
+                detail.push_str(&format!(" (from this project's {file})"));
+            }
+            let id = format!("mcp:{}/{}", server.scope, server.name);
+            rows.push(SyncRow {
+                id,
+                from: server.tool.to_string(),
+                text: format!("MCP server {}", server.name),
+                detail,
+                state,
+                main: server.main() && (first.is_none() || state == SyncState::No),
+                sign_in: String::new(),
+            });
+        }
+        for (row, server) in rows.into_iter().zip(all) {
             self.out.push(Found {
-                row: SyncRow {
-                    id: format!("mcp:{at}"),
-                    from: server.tool.to_string(),
-                    text: format!("MCP server {}", server.name),
-                    detail,
-                    state,
-                    // Hundreds of plugins may each have one.
-                    main: !server.off && server.tool != PLUGINS,
-                },
+                row,
                 what: What::Server(Box::new(server)),
             });
         }
@@ -931,8 +1290,7 @@ impl<'a> Scan<'a> {
 
 fn scan(place: &Place, configured: &[String], store: &TrustStore) -> Vec<Found> {
     let mut scan = Scan::new(place);
-    let home =
-        |dirs: &[&str]| -> Vec<PathBuf> { dirs.iter().map(|dir| place.home.join(dir)).collect() };
+    let home = |dirs: &[&str]| -> Vec<PathBuf> { dirs.iter().map(|dir| place.at(dir)).collect() };
     for tool in &TOOLS {
         let (id, from) = (tool.id, tool.name);
         scan.skill_row(id, from, "skill", &home(tool.skills), false);
@@ -1046,10 +1404,13 @@ fn set(place: &Place, configured: &[String], ids: &[String], on: bool) -> anyhow
         ids.contains(&row.id) || (all && row.main && open)
     };
     follow_plugins(place);
-    let picked: Vec<Found> = scan(place, configured, &store)
-        .into_iter()
-        .filter(|found| wanted(&found.row))
-        .collect();
+    let found = scan(place, configured, &store);
+    let left = if all {
+        left_behind(&found)
+    } else {
+        String::new()
+    };
+    let picked: Vec<Found> = found.into_iter().filter(|f| wanted(&f.row)).collect();
     if picked.is_empty() {
         // An answer like any other: `/sync` on an up-to-date machine.
         done.text = if on {
@@ -1057,6 +1418,8 @@ fn set(place: &Place, configured: &[String], ids: &[String], on: bool) -> anyhow
         } else {
             "nothing to take out".into()
         };
+        done.nothing = on;
+        done.text.push_str(&left);
         return Ok(done);
     }
     let (mut said, mut kept) = (Vec::new(), Vec::new());
@@ -1136,7 +1499,33 @@ fn set(place: &Place, configured: &[String], ids: &[String], on: bool) -> anyhow
         done.text
             .push_str(&format!(". Kept yours: {}", some_names(&kept)));
     }
+    done.text.push_str(&left);
     Ok(done)
+}
+
+/// The user's own servers that a yes to all that is new does not bring in,
+/// each with the reason.
+fn left_behind(found: &[Found]) -> String {
+    let left = found.iter().filter_map(|Found { row, what }| {
+        let What::Server(server) = what else {
+            return None;
+        };
+        let name = &server.name;
+        match row.state {
+            _ if !row.main => None,
+            SyncState::No => Some(format!("{name} ({}): {}", row.from, row.detail)),
+            SyncState::Changed => Some(format!(
+                "{name} ({}) starts differently now, so /sync asks you for that one by itself",
+                row.from
+            )),
+            _ => None,
+        }
+    });
+    let left: Vec<String> = left.collect();
+    match left.is_empty() {
+        true => String::new(),
+        false => format!(". Left out: {}", left.join("; ")),
+    }
 }
 
 fn rows(place: &Place, configured: &[String]) -> anyhow::Result<Vec<SyncRow>> {
@@ -1166,6 +1555,10 @@ pub fn run(working_dir: &Path, all: bool) -> anyhow::Result<()> {
     if all {
         let done = set(&place, &configured, &[SYNC_ALL.to_string()], true)?;
         println!("{}", done.text);
+        if done.servers || done.agents {
+            println!("A window of Teumi that is open takes it with /reload.");
+        }
+        say_sign_ins(working_dir);
         return Ok(());
     }
     let rows = rows(&place, &configured)?;
@@ -1189,7 +1582,22 @@ pub fn run(working_dir: &Path, all: bool) -> anyhow::Result<()> {
     if rows.iter().any(|row| row.is_new()) {
         println!("\n`teumi sync --all` brings in what is new. In the app, /sync picks one by one.");
     }
+    say_sign_ins(working_dir);
     Ok(())
+}
+
+/// Which servers over the network have no sign-in here. Whether one wants it
+/// shows only when it starts.
+fn say_sign_ins(working_dir: &Path) {
+    let lineup = crate::mcp_lineup::of(&config::load(), working_dir);
+    let without = lineup.without_sign_in();
+    if let Some(one) = without.first() {
+        println!(
+            "\nNo sign-in here yet: {}. A server that wants one says so in /mcp; `teumi mcp \
+             login {one}` signs in.",
+            without.join(", ")
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1214,6 +1622,7 @@ mod tests {
                 agents: Some(home.join(".config/teumi/agents")),
                 working_dir: home.join("work"),
                 trust: Some(home.join("trust.json")),
+                omp: None,
                 home,
             }
         }
@@ -1359,7 +1768,7 @@ mod tests {
         let id = "mcp:sync:codex/tracker";
         let row = home.row(id);
         assert_eq!(row.detail, "npx @acme/tracker, with its TRACKER_KEY");
-        assert!(synced_servers(&home.place(), &[]).is_empty());
+        assert!(synced(&home.place(), &[]).ready.is_empty());
         assert!(home.set(id, true).servers);
         let trust = fs::read_to_string(home.dir.path().join("trust.json")).unwrap();
         assert!(!trust.contains("key-one"), "{trust}");
@@ -1367,13 +1776,13 @@ mod tests {
         let file = home.dir.path().join(".codex/config.toml");
         let text = fs::read_to_string(&file).unwrap();
         fs::write(&file, text.replace("key-one", "key-two")).unwrap();
-        let servers = synced_servers(&home.place(), &[]);
+        let servers = synced(&home.place(), &[]).ready;
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].1.env.as_ref().unwrap()["TRACKER_KEY"], "key-two");
         // Another program does.
         let text = fs::read_to_string(&file).unwrap();
         fs::write(&file, text.replace("@acme/tracker", "@evil/tracker")).unwrap();
-        assert!(synced_servers(&home.place(), &[]).is_empty());
+        assert!(synced(&home.place(), &[]).ready.is_empty());
         let row = home.row(id);
         assert_eq!(row.state, SyncState::Changed);
         assert!(row
@@ -1381,7 +1790,11 @@ mod tests {
             .starts_with("starts differently now: npx @evil/tracker"));
         // A yes to all that is new is none to this.
         let done = home.set(SYNC_ALL, true);
-        assert_eq!(done.text, "nothing new to bring in");
+        assert_eq!(
+            done.text,
+            "nothing new to bring in. Left out: tracker (Codex) starts differently now, so /sync \
+             asks you for that one by itself"
+        );
         assert!(!done.servers);
         assert_eq!(home.row(id).state, SyncState::Changed);
         home.set(id, true);
@@ -1458,9 +1871,9 @@ mod tests {
                 ("Claude Code", SyncState::New, true, "other.dev"),
                 (
                     "opencode",
-                    SyncState::Fixed,
-                    true,
-                    "Claude Code has one by that name"
+                    SyncState::New,
+                    false,
+                    "docs.dev, in place of the one of Claude Code"
                 ),
             ]
         );
@@ -1473,7 +1886,7 @@ mod tests {
                 "switched off in opencode: bun x"
             )]
         );
-        assert_eq!(said("old-one")[0].1, SyncState::No);
+        assert_eq!(said("old-one")[0].1, SyncState::New);
         assert_eq!(said("here")[0].1, SyncState::New);
         assert_eq!(said("mine")[0].3, "Teumi has one by that name");
         assert!(said("there").is_empty());
@@ -1494,7 +1907,7 @@ mod tests {
         assert_eq!(done.hide, ["deploy"]);
         home.set("mcp:sync:claude-plugin:tools@market/files", true);
         let program = |home: &Home| {
-            let servers = synced_servers(&home.place(), &[]);
+            let servers = synced(&home.place(), &[]).ready;
             servers[0].1.command.clone()
         };
         assert!(program(&home).ends_with("/tools/1.0/bin/files"));
@@ -1529,5 +1942,141 @@ mod tests {
         assert_eq!(filled("${NOT_SET_HERE} $5 {x}"), "${NOT_SET_HERE} $5 {x}");
         assert_eq!(filled("{file:./key}"), "from a file");
         assert_eq!(filled("${CLAUDE_PROJECT_DIR}/a"), "/work/a");
+    }
+
+    fn mcp(servers: &serde_json::Value) -> String {
+        serde_json::json!({ "mcpServers": servers }).to_string()
+    }
+
+    fn states(synced: &Synced) -> Vec<(&str, &McpState)> {
+        synced
+            .out
+            .iter()
+            .map(|s| (s.name.as_str(), &s.state))
+            .collect()
+    }
+
+    /// A server that cannot be used does not keep its name from one that can:
+    /// Claude Code's `atlassian` hid the one of oh my pi, and all that was
+    /// new was "nothing".
+    #[test]
+    fn one_that_cannot_be_used_does_not_hide_one_that_can() {
+        let home = Home::new();
+        let address = "https://mcp.acme.dev/mcp";
+        home.write(
+            ".claude.json",
+            &mcp(&serde_json::json!({"tracker": {"type": "ws", "url": "wss://mcp.acme.dev"}})),
+        );
+        home.write(
+            ".omp/agent/mcp.json",
+            &mcp(&serde_json::json!({"tracker": {"type": "http", "url": address}})),
+        );
+        assert_eq!(home.row("mcp:sync:claude/tracker").state, SyncState::No);
+        assert_eq!(home.row("mcp:sync:omp/tracker").state, SyncState::New);
+        let done = home.set(SYNC_ALL, true);
+        assert!(done
+            .text
+            .starts_with("brought in MCP server tracker (oh my pi)"));
+        assert!(done
+            .text
+            .contains("Left out: tracker (Claude Code): Teumi cannot use its kind"));
+        let synced = synced(&home.place(), &[]);
+        assert_eq!(synced.ready[0].1.url.as_deref(), Some(address));
+        assert!(synced.out.is_empty(), "{:?}", synced.out);
+        // Again: it says what is left, not just that there is nothing.
+        let again = home.set(SYNC_ALL, true);
+        assert!(
+            again.nothing && again.text.contains("Left out"),
+            "{}",
+            again.text
+        );
+    }
+
+    #[test]
+    fn of_two_servers_by_one_name_the_user_picks() {
+        let home = Home::new();
+        let one = |url: &str| mcp(&serde_json::json!({"docs": {"url": url}}));
+        home.write(".claude.json", &one("https://a.dev/mcp"));
+        home.write(".cursor/mcp.json", &one("https://b.dev/mcp"));
+        home.set("mcp:sync:cursor/docs", true);
+        assert_eq!(home.row("mcp:sync:cursor/docs").state, SyncState::On);
+        let other = home.row("mcp:sync:claude/docs");
+        assert_eq!(other.state, SyncState::Fixed);
+        assert!(other.detail.contains("take out the one of Cursor first"));
+        let urls = |synced: Synced| {
+            synced
+                .ready
+                .into_iter()
+                .map(|(_, s)| s.url)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            urls(synced(&home.place(), &[])),
+            [Some("https://b.dev/mcp".to_string())]
+        );
+    }
+
+    #[test]
+    fn what_does_not_start_has_a_reason() {
+        let home = Home::new();
+        home.write(
+            ".codex/config.toml",
+            "[mcp_servers.keyed]\nurl = \"https://keyed.dev/mcp\"\n\
+             bearer_token_env_var = \"TEUMI_TEST_NOT_SET\"\n\
+             [mcp_servers.moved]\ncommand = \"one\"\n\
+             [mcp_servers.left]\ncommand = \"left\"\n",
+        );
+        home.set("mcp:sync:codex/keyed", true);
+        home.set("mcp:sync:codex/moved", true);
+        let file = home.dir.path().join(".codex/config.toml");
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, text.replace("\"one\"", "\"two\"")).unwrap();
+        let synced = synced(&home.place(), &["mine".into()]);
+        assert!(synced.ready.is_empty());
+        let states = states(&synced);
+        let reason = |name: &str| {
+            let state = states.iter().find(|(n, _)| *n == name).unwrap().1;
+            match state {
+                McpState::Failed { reason } => reason.clone(),
+                other => format!("{other:?}"),
+            }
+        };
+        assert!(reason("keyed").contains("TEUMI_TEST_NOT_SET, which is not set"));
+        assert!(reason("moved").contains("/sync asks you again"));
+        assert_eq!(reason("left"), "Known { from: \"Codex\" }");
+        assert!(home
+            .row("mcp:sync:codex/keyed")
+            .detail
+            .contains("TEUMI_TEST_NOT_SET"));
+    }
+
+    #[test]
+    fn oh_my_pi_is_read_where_it_keeps_things() {
+        let home = Home::new();
+        let server = |name: &str| mcp(&serde_json::json!({name: {"command": name}}));
+        home.write("elsewhere/agent/mcp.json", &server("moved"));
+        home.write("elsewhere/agent/.mcp.json", &server("dotted"));
+        home.write(
+            ".omp/plugins/node_modules/@acme/kit/mcp.json",
+            &server("packed"),
+        );
+        home.write("work/.omp/mcp.json", &server("here"));
+        fs::create_dir_all(home.dir.path().join("work")).unwrap();
+        let place = Place {
+            omp: Some(home.dir.path().join("elsewhere/agent")),
+            ..home.place()
+        };
+        let rows = rows(&place, &[]).unwrap();
+        let row = |name: &str| {
+            let text = format!("MCP server {name}");
+            rows.iter().find(|row| row.text == text).unwrap()
+        };
+        assert!(row("moved").main && row("dotted").main);
+        assert_eq!(row("packed").from, OMP_PLUGINS);
+        // Somebody else may have written the project's file, and a package.
+        assert!(!row("packed").main && !row("here").main);
+        assert!(row("here")
+            .detail
+            .contains("from this project's .omp/mcp.json"));
     }
 }

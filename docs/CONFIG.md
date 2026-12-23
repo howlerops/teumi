@@ -228,6 +228,7 @@ Other tokens, such as `GITHUB_TOKEN`, are kept so that tools can work.
 | `compress_output` | bool | `true` | Trims the output of common commands before the model reads it: git status, log and push/pull, cargo build/test/nextest, pytest, jest/vitest, go test, npm/pnpm/yarn/bun, pip and uv installs, docker build/pull/push, make and go build, plus progress bars and repeated lines from any unpiped command. Error, warning and `file:line` lines are always kept, verbose flags (`-v`, `--nocapture` and the like) and piped commands are left alone, and the full output is saved to a private file named in a one-line footer. A `bash` call with `raw: true` skips trimming. It can be set from a `--config` overlay (for example `--config no-trim.toml` with `compress_output = false`), and headless runs honour it like any other run. Env: `TEUMI_COMPRESS_OUTPUT=0` turns it off and wins over this key. |
 | `preflight` | bool | `false` | Check a model-issued `bash` command before running it, and refuse with a one-line reason (the command does not run, and no approval is asked) when: `sh -n` finds a syntax error; the first word of a command is not a shell builtin, a function defined in the same command, an existing path or a program on PATH; a `cd` goes to a directory that does not exist; or a `>`/`>>` redirect goes into a directory that does not exist. Built to have no false positives: heredoc bodies, `$(...)`, variables and globs are not judged; fallbacks (`a || b`), probes (`command -v x && x`) and conditions are never refused; and the file system and PATH checks stand down once an earlier part of the same command could have created the path or changed PATH (`mkdir`, a build tool, an interpreter, `source`, `export PATH=`). Commands you type yourself (`!`) are not checked. |
 | `bash_interceptor` | bool | `true` | Redirect a model-issued `bash` command that is plainly file IO to the file tool, without costing a turn. A plain `cat`/`head` of workspace files is served by the `read` tool (same output, marks the read-before-edit gate; one section per file) and returned as the bash result under a one-line hint; `tail` and `head -c` just run, with the hint. A heredoc (`cat > f <<'E'`, `tee f <<'E'`) or `echo`/`printf` redirect (`>`) into a workspace file is performed by the `write` tool (same approval and diff preview in Ask mode, checkpoint and read gate); if `write` refuses, its refusal is the result. A write the shell would expand (`$VAR`, an unquoted heredoc with expansions, `echo -e`, `printf` formats) or an append (`>>`) is refused with a pointer to `write`. `sed -i` and `perl -i` are refused in Ask approval mode (the user should see a diff in the approval) and run as written in yolo/allow modes, with a hint; bash already reports the changed files. Pipelines, command lists (`&&`, `;`), `>>` appends from `echo`, and writes outside the working directory are never intercepted. A plain `cat FILE` inside such a list still counts as reading the file for the read-before-edit gate when it exits 0 with its full output. Set `false` to let every such command run untouched. |
+| `other_agents` | bool | `false` | Let the model start another coding agent (`claude -p`, `codex exec`, `opencode`, `omp`, `pi`, `gemini`, `cursor-agent`, `copilot -p`) from the shell by itself. Off, such a command is refused unless you asked for that agent by name in the conversation, or an `allow` rule of yours names it: what `/sync` brings over runs in Teumi itself. The refusal tells the model which of your MCP servers are missing and why. Commands you type yourself (`!`) are not checked. |
 
 In the app, `/trim off` and `/trim on` change it for the running teumi process
 (every session a server hosts follows), and bare `/trim` shows it with the
@@ -596,8 +597,24 @@ Copilot CLI and Windsurf have in your home folder, and brings in what you pick:
   be hundreds: pick them by themselves. The model is not told of their skills;
   you run them with `/<skill-name>`, and `/skills` shows one to the model.
 
-What only the other tool can run is left out, with the reason in its row: SSE
-servers, extensions of pi, hooks.
+None of the other agents has to be installed, running or signed in: only their
+files are read, and what comes over runs in Teumi. Skills, commands and agents
+that name another agent's tools (`TodoWrite`, `mcp__plugin_x_jira__search`) get a
+note with Teumi's names for them.
+
+A sign-in in the browser is the one thing that does not come over: the other
+agent keeps it to itself. `/sync` says which server waits for yours and has a row
+that starts it, the app names such servers once when it starts, and `/reload`
+names every server that is left out, with the reason and the next step. The model
+is told the same, so it says so instead of looking for another way.
+
+A server that two agents have under two names (`atlassian` and `jira`, one
+address) runs once, with one sign-in, and answers to both names. Of two servers
+that share a name, `/sync` lets you pick the one to use.
+
+What only the other tool can run is left out, with the reason in its row:
+WebSocket servers, servers that get their key from a program, extensions of pi,
+hooks. So is a server whose `${NAME}` is not set where Teumi was started.
 
 Your own commands are markdown files too, `~/.teumi/commands/<name>.md`, for
 every repository. `$ARGUMENTS` is what you type after the command, and `$1` to
@@ -632,7 +649,8 @@ and kept off the prompt until found with `tool_search`.
 | `url` | string | required for HTTP | Streamable HTTP endpoint, for example `https://host/mcp`. Replies may be JSON or SSE. |
 | `headers` | table of strings | `{}` | Request headers for an HTTP server. Values may contain `${NAME}`, expanded at connect time. An unset or empty variable is an error. The error names the server, never a value. |
 | `oauth_client_id` | string | registered by itself | The client id `teumi mcp login` uses, for a server that does not register clients. Its redirect address is `http://127.0.0.1:<port>/callback`. |
-| `max_schema_tokens` | integer | `20000` | The server is refused if the schemas of its tools exceed this many estimated tokens. |
+| `type` | string | none | `"sse"` for a server that only has the HTTP+SSE transport from before Streamable HTTP. |
+| `max_schema_tokens` | integer | none | The server is refused if the schemas of its tools exceed this many estimated tokens. Without it, a server above 20000 is refused only when the MCP servers would have more than 100 tools together: the model reads a schema when it looks the tool up, but providers limit the number of tools. |
 
 Keep secrets in the environment and reference them as `${NAME}`:
 
@@ -651,8 +669,8 @@ by you only, are renewed by themselves, and are sent only to the `url` they were
 given for. `logout` removes them from this machine.
 
 The servers start at the same time. One that does not start, wants a sign-in or
-costs too many tokens is left out with a note, and `/mcp` says why; the others
-run. `/mcp reconnect` starts them all again.
+costs too many tokens is left out with a note, and `/mcp` says why, with the last
+error a program printed; the others run. `/mcp reconnect` starts them all again.
 
 The app never waits for a server: the window opens first, and each server's
 tools join when it is ready, also in the middle of a task. `/mcp` shows which
@@ -661,7 +679,7 @@ for a tool that one of them may bring, it waits up to 15 seconds. A server that
 has not answered after a minute is left out. One-shot runs (`teumi "..."`) and
 `teumi acp` still wait for every server before they begin.
 
-Not supported over HTTP: the legacy SSE transport and server-initiated requests.
+Not supported over HTTP: server-initiated requests.
 
 ### Built-in preset: `chrome`
 

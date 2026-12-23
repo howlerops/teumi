@@ -375,11 +375,16 @@ pub struct McpServerConfig {
     /// by itself.
     #[serde(default)]
     pub oauth_client_id: Option<String>,
+    /// `"sse"` for a server that still has the transport from before
+    /// Streamable HTTP. Any other value is the same as none.
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// The folder a stdio server starts in (Teumi's own when absent).
     #[serde(default)]
     pub cwd: Option<String>,
     /// Refuse the server if its tools' combined schema cost exceeds this
-    /// (prompt budget is a product principle; default 20_000 tokens).
+    /// (prompt budget is a product principle). Without it only the number of
+    /// tools limits a server above 20_000 tokens.
     pub max_schema_tokens: Option<u64>,
 }
 
@@ -552,6 +557,11 @@ pub struct ToolsConfig {
     /// heredoc writes) and point the model at `read`/`edit`/`write`.
     /// Default true; `false` lets them run.
     pub bash_interceptor: Option<bool>,
+    /// Let the model start another coding agent (`claude -p`, `codex exec`,
+    /// ...) from the shell by itself. Default `false`: only when the user
+    /// asked for that one by name, as what they brought over with `/sync`
+    /// runs in Teumi itself.
+    pub other_agents: Option<bool>,
     /// Trim the output of common commands (git, cargo, test runners,
     /// installers) before it reaches the model (default on). Set `false` to
     /// send command output as printed. `TEUMI_COMPRESS_OUTPUT` overrides it.

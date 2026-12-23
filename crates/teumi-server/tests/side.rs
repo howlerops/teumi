@@ -600,6 +600,7 @@ async fn what_other_agents_have_is_listed_and_brought_in() {
                     SyncState::New
                 },
                 main: true,
+                sign_in: String::new(),
             }])
         }),
         set: Arc::new(move |ids, on| {
@@ -634,6 +635,89 @@ async fn what_other_agents_have_is_listed_and_brought_in() {
     assert_eq!(error_text(&ask(set("x")).await), "nothing new");
     let done = state(ask(set("codex:skills")).await);
     assert_eq!(done, (SyncState::On, Some("brought in 2 skills".into())));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_starts_from_the_sync_list() {
+    use teumi_core::mcp_set::McpSet;
+    use teumi_core::{McpServerStatus, McpState};
+    use teumi_server::{McpAction, McpControl, McpDone, SyncControl, SyncRow, SyncState};
+    let row = |name: &str| SyncRow {
+        id: format!("mcp:sync:codex/{name}"),
+        from: "Codex".into(),
+        text: format!("MCP server {name}"),
+        detail: "mcp.acme.dev".into(),
+        state: SyncState::On,
+        main: true,
+        sign_in: String::new(),
+    };
+    let (server, mut client, _, _) = started(vec![text_turn("started")]).await;
+    let hub = &server.server.state.hub;
+    let servers = vec![
+        ("jira", McpState::SignIn),
+        (
+            "old",
+            McpState::Failed {
+                reason: "gone".into(),
+            },
+        ),
+    ];
+    let status = |(name, state): (&str, McpState)| McpServerStatus {
+        name: name.into(),
+        remote: true,
+        from_project: true,
+        signed_in: false,
+        state,
+    };
+    let set = McpSet::looking();
+    set.list(servers.into_iter().map(status).collect());
+    let mut engine = hub.template().unwrap();
+    let mut tools = (*engine.tools).clone();
+    tools.set_mcp(Arc::new(set));
+    engine.tools = Arc::new(tools);
+    hub.apply_workspace(&engine);
+    hub.set_sync_control(SyncControl {
+        rows: Arc::new(move || Ok(vec![row("jira"), row("old"), row("new")])),
+        set: Arc::new(|_, _| anyhow::bail!("a sign-in is no change to the list")),
+    });
+    hub.set_mcp_control(McpControl(Arc::new(|action, name, say| {
+        assert_eq!(action, McpAction::Login);
+        say(format!("sign in to {name} in the browser"));
+        Box::pin(async move {
+            let text = format!("signed in to {name}");
+            Ok(McpDone {
+                text,
+                restart: false,
+            })
+        })
+    })));
+    let mut ask = async |payload: Payload| {
+        client.send(payload).await;
+        let answered = |p: &Payload| matches!(p, Payload::Sync { .. } | Payload::Error { .. });
+        match client.recv_until(answered).await.payload {
+            Payload::Sync { rows, text, .. } => (rows, text),
+            other => panic!("{other:?}"),
+        }
+    };
+    let (rows, _) = ask(Payload::SyncReq {}).await;
+    let said: Vec<_> = rows
+        .iter()
+        .map(|row| (row.detail.as_str(), row.sign_in.as_str()))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("needs your sign-in", "jira"),
+            ("not running: gone", ""),
+            ("not started yet: /reload", ""),
+        ]
+    );
+    let login = Payload::SyncSet {
+        ids: vec!["login:jira".into()],
+        on: true,
+    };
+    let (_, text) = ask(login).await;
+    assert_eq!(text.as_deref(), Some("signed in to jira"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
