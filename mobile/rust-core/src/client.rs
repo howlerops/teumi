@@ -2556,14 +2556,37 @@ fn starting_mode(vm: &mut SessionViewModel, mode: Option<ApprovalModeWire>) {
 /// future turns only.
 fn apply_config(vm: &mut SessionViewModel, patch: &ConfigPatch) {
     vm.config_changes.record(vm.session_id, patch);
-    if let Some(model) = &patch.model {
-        if !model.is_empty() {
-            vm.last_note = Some(teumi_view::model_pinned_note(model));
-        }
-        vm.model = model.clone();
+    if let Some(model) = patch.model.as_ref().filter(|model| !model.is_empty()) {
+        // The run in progress ends on the model it started with, and the
+        // status line names that one: say when the pick takes over.
+        vm.last_note = Some(if vm.running {
+            teumi_view::model_next_note(model)
+        } else {
+            teumi_view::model_pinned_note(model)
+        });
     }
-    if let Some(provider) = &patch.provider {
-        vm.provider = provider.clone();
+    // A run whose first turn has not named its model yet was started on the
+    // one shown so far.
+    let moves = patch.serving.is_some() || patch.model.is_some();
+    if moves && vm.running && vm.turn_model.is_none() && !vm.model_auto && !vm.model.is_empty() {
+        vm.turn_model = Some(vm.model.clone());
+    }
+    match &patch.serving {
+        Some(serving) => {
+            vm.model = serving.model.clone();
+            vm.provider = serving.provider.clone();
+            vm.model_auto = serving.auto;
+        }
+        // An older server names only what the patch set.
+        None => {
+            if let Some(model) = &patch.model {
+                vm.model = model.clone();
+                vm.model_auto = false;
+            }
+            if let Some(provider) = &patch.provider {
+                vm.provider = provider.clone();
+            }
+        }
     }
     if patch.approval_mode.is_some() {
         vm.approval_mode = patch.approval_mode;
@@ -3579,6 +3602,80 @@ mod tests {
             set.last_note.as_deref(),
             Some("model: claude-sonnet-5-5 (pinned)")
         );
+    }
+
+    /// The server's word on the next turn's model wins over what the patch
+    /// set, and moves the labels when the patch names no model at all.
+    #[test]
+    fn the_model_the_server_resolved_is_the_one_shown() {
+        let mut vm = SessionViewModel {
+            model: "old".into(),
+            provider: "p".into(),
+            ..SessionViewModel::default()
+        };
+        let serving = |model: &str, auto| {
+            Some(teumi_protocol::ServingWire {
+                model: model.into(),
+                provider: "q".into(),
+                auto,
+            })
+        };
+        let model_of = |vm: &SessionViewModel| {
+            let snap = ViewModelSnapshot::from_vm(vm);
+            (snap.status_parts[0].text.clone(), snap.model)
+        };
+        let persona = ConfigPatch {
+            persona: Some("writer".into()),
+            serving: serving("persona-model", false),
+            ..ConfigPatch::default()
+        };
+        apply_config(&mut vm, &persona);
+        assert_eq!(
+            model_of(&vm),
+            ("persona-model".into(), "persona-model".into())
+        );
+        let routed = ConfigPatch {
+            persona: Some(String::new()),
+            serving: serving("default", true),
+            ..ConfigPatch::default()
+        };
+        apply_config(&mut vm, &routed);
+        assert_eq!(model_of(&vm), ("auto model".into(), "auto".into()));
+        assert_eq!(ViewModelSnapshot::from_vm(&vm).shown_provider, "");
+        vm.provider_setup = Some(teumi_protocol::ProviderSetupWire {
+            provider: "q".into(),
+            reason: "no key".into(),
+            reusable: Vec::new(),
+        });
+        assert_eq!(model_of(&vm), ("teumi".into(), String::new()));
+        // A restarted app sends its settings again, not the server's answer.
+        let kept = vm.config_changes.of(vm.session_id);
+        assert!(kept.iter().all(|patch| patch.serving.is_none()));
+    }
+
+    /// Picked between a message and its first model turn: that run started on
+    /// the model shown so far, so the bar keeps it until the run ends.
+    #[test]
+    fn a_pick_before_a_runs_first_turn_waits_for_the_next_message() {
+        let mut vm = SessionViewModel {
+            model: "old".into(),
+            running: true,
+            ..SessionViewModel::default()
+        };
+        let pick = ConfigPatch {
+            model: Some("new".into()),
+            ..ConfigPatch::default()
+        };
+        apply_config(&mut vm, &pick);
+        let shown =
+            |vm: &SessionViewModel| ViewModelSnapshot::from_vm(vm).status_parts[0].text.clone();
+        assert_eq!(shown(&vm), "old");
+        assert_eq!(
+            vm.last_note.as_deref(),
+            Some("model: new from your next message (pinned)")
+        );
+        vm.running = false;
+        assert_eq!(shown(&vm), "new");
     }
 
     #[test]

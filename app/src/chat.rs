@@ -26,7 +26,7 @@ use nsh_core::element::{input, AdaptiveColor, AnyElement};
 use nsh_core::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
 use nsh_platform_tui::{Input, Modifiers};
-use teumi_mobile_core::view::{idle_hint, spinner_frame, RUNNING_HINT};
+use teumi_mobile_core::view::{idle_hint, spinner_frame, MODEL_AUTO_NAME, RUNNING_HINT};
 use teumi_mobile_core::view::{scrolled_up_hint, NEW_OUTPUT_BELOW_LABEL, NO_TOOLS_NOTE};
 use teumi_mobile_core::view::{SIDE_CLOSE_LABEL, SIDE_TITLE, SIDE_WAITING};
 use teumi_mobile_core::Attachment;
@@ -1682,7 +1682,11 @@ impl Model {
                 ANIM_TICK.load(Ordering::SeqCst),
             ),
             connection: s.connection_label.clone(),
-            provider: if s.shown_provider.is_empty() && s.running {
+            // An empty one says that it is not known: the turn's model is not
+            // in the catalog, or the router has yet to pick one.
+            provider: if s.shown_provider.is_empty()
+                && (s.running || s.model == MODEL_AUTO_NAME || s.provider_setup.is_some())
+            {
                 String::new()
             } else if s.shown_provider.is_empty() {
                 s.provider.clone()
@@ -3493,6 +3497,12 @@ pub const BAR_SEPARATOR: &str = " \u{2502} ";
 /// folder), then the provider, the connection word (no address), the goal,
 /// and the key hint last. Empty groups are left out.
 pub fn status_bar(m: &Model) -> Vec<BarSegment> {
+    status_bar_on(m, false)
+}
+
+/// [`status_bar`], without the model and the provider while the open screen
+/// is about choosing them ([`NavView::chooses_model`]).
+pub fn status_bar_on(m: &Model, chooses_model: bool) -> Vec<BarSegment> {
     use teumi_mobile_core::view::StatusKind;
     let seg = |token: &'static str, bold: bool, text: &str| BarSegment {
         token,
@@ -3516,6 +3526,7 @@ pub fn status_bar(m: &Model) -> Vec<BarSegment> {
     } else {
         m.status_parts
             .iter()
+            .filter(|p| !chooses_model || p.kind != StatusKind::Model)
             .map(|p| match p.kind {
                 StatusKind::Model => seg("primary", true, &p.text),
                 StatusKind::Usage => seg("foreground", false, &p.text),
@@ -3530,7 +3541,7 @@ pub fn status_bar(m: &Model) -> Vec<BarSegment> {
     groups.push(parts);
     let connection = m.connection.split(HEADER_SEPARATOR).next().unwrap_or("");
     let mut about = Vec::new();
-    if !m.provider.is_empty() {
+    if !m.provider.is_empty() && !chooses_model {
         about.push(seg("muted-foreground", false, &m.provider));
     }
     if !connection.is_empty() {
@@ -3567,24 +3578,36 @@ pub fn status_bar(m: &Model) -> Vec<BarSegment> {
     out
 }
 
-fn bar_at(model: Signal<Model>, slot: usize) -> Option<BarSegment> {
-    model.with(|m| status_bar(m).into_iter().nth(slot))
+/// The status line's facts as one text, without the model while the open
+/// screen is about choosing one.
+pub fn status_facts(m: &Model, chooses_model: bool) -> String {
+    use teumi_mobile_core::view::StatusKind;
+    if !chooses_model || m.status_parts.is_empty() {
+        return m.status_line.clone();
+    }
+    let facts = m.status_parts.iter().filter(|p| p.kind != StatusKind::Model);
+    facts.map(|p| p.text.as_str()).collect::<Vec<_>>().join(HEADER_SEPARATOR)
+}
+
+fn bar_at(model: Signal<Model>, nav: Signal<NavView>, slot: usize) -> Option<BarSegment> {
+    let chooses_model = nav.with(NavView::chooses_model);
+    model.with(|m| status_bar_on(m, chooses_model).into_iter().nth(slot))
 }
 
 /// The terminal's one-line status bar ([`status_bar`]): one paragraph of
 /// fixed run slots, two per slot (normal and bold; only one has text).
-pub(crate) fn status_bar_line(model: Signal<Model>) -> impl IntoElement {
+pub(crate) fn status_bar_line(model: Signal<Model>, nav: Signal<NavView>) -> impl IntoElement {
     let mut line = text("");
     for slot in 0..BAR_SLOTS {
         let normal = text(move || {
-            bar_at(model, slot).filter(|s| !s.bold).map(|s| s.text).unwrap_or_default()
+            bar_at(model, nav, slot).filter(|s| !s.bold).map(|s| s.text).unwrap_or_default()
         })
-        .text_color(move || token_ink(bar_at(model, slot).map_or("foreground", |s| s.token)));
+        .text_color(move || token_ink(bar_at(model, nav, slot).map_or("foreground", |s| s.token)));
         let bold = text(move || {
-            bar_at(model, slot).filter(|s| s.bold).map(|s| s.text).unwrap_or_default()
+            bar_at(model, nav, slot).filter(|s| s.bold).map(|s| s.text).unwrap_or_default()
         })
         .font_weight(FontWeight::BOLD)
-        .text_color(move || token_ink(bar_at(model, slot).map_or("foreground", |s| s.token)));
+        .text_color(move || token_ink(bar_at(model, nav, slot).map_or("foreground", |s| s.token)));
         line = line.child(normal).child(bold);
     }
     line
@@ -4831,6 +4854,28 @@ mod tests {
         assert_eq!(bar_text(&m), "claude-opus-5 \u{2502} reconnecting \u{2502} idle");
         let bar = status_bar(&m);
         assert_eq!(bar.iter().find(|s| s.text == "reconnecting").unwrap().token, "warning");
+    }
+
+    #[test]
+    fn the_facts_beside_a_model_choice_name_no_model() {
+        use teumi_mobile_core::view::{StatusKind, StatusPart};
+        let m = Model {
+            provider: "zai".into(),
+            status_line: "glm-5.4 \u{b7} 7 tok \u{b7} ask".into(),
+            status_parts: vec![
+                StatusPart { kind: StatusKind::Model, text: "glm-5.4".into() },
+                StatusPart { kind: StatusKind::Usage, text: "7 tok".into() },
+                StatusPart { kind: StatusKind::Setting, text: "ask".into() },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(status_facts(&m, false), m.status_line);
+        assert_eq!(status_facts(&m, true), "7 tok \u{b7} ask");
+        let text = |chooses| -> String {
+            status_bar_on(&m, chooses).into_iter().map(|s| s.text).collect()
+        };
+        assert!(text(false).contains("glm-5.4") && text(false).contains("zai"));
+        assert!(!text(true).contains("glm-5.4") && !text(true).contains("zai"));
     }
 
     #[test]

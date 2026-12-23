@@ -229,6 +229,17 @@ PersistDefaultModel { model, provider }        // client, local only
 the model's provider is signed in. UI effect: the model picker lists these
 rows; unavailable rows are shown but cannot be selected.
 
+**The model a session shows** is the server's to say, read from the engine that
+will run the next turn: `LiveState.model` and `provider` in a snapshot, and
+`ConfigChanged` with `patch.serving { model, provider, auto }` after any change
+that can move it (a model, provider, persona, phase or roles patch, a first
+sign-in). `serving` is server to client only; a client's value is dropped.
+`auto` (`LiveState.model_auto`) means that the router picks for each turn, so
+an idle session shows `auto model` instead of a name. While a run is live the
+label is its newest `ModelSelected`: the model writing the answer. A partner, a
+sub-agent or a reviewer never replaces it. Older servers send neither field;
+clients then take `patch.model` and `patch.provider` as the labels.
+
 Selecting a model changes the current session only. An explicit save
 (`PersistDefaultModel`) writes the server's default model and provider.
 It is answered by a correlated `note`, or by an `error` when:
@@ -238,14 +249,16 @@ It is answered by a correlated `note`, or by an `error` when:
   provider any catalog model uses (`unknown provider <name>`).
 
 What the save does: `default_model` and `default_provider` are written as
-top-level keys of the server's config.toml (`$TEUMI_CONFIG` or the
-user config directory). The file is read, those two keys are set, and
+top-level keys of the config.toml that `teumi` reads at start
+(`$TEUMI_CONFIG`, else `~/.config/teumi/config.toml`, on a Mac too). The file is read, those two keys are set, and
 the rest of the file is kept. The result goes to a sibling temp file that
 is renamed over the original, so a crash never leaves a half-written
 config. A config file that exists but does not parse is an error and is
 not overwritten. The engine template that FUTURE sessions start from is
 updated in memory, with its selector pinned to the saved model as a
-`/model` switch is. Sessions that already exist keep their model.
+`/model` switch is. Sessions that already exist keep their model. When the
+config also holds something that outranks a default (`[pair] lead`, `[router]`,
+`[judge]`, `[kev]`), the `note` names it.
 
 Who may send it: local connections only. It is refused for every relayed
 role (owner, approver, viewer) over a remote-control tunnel, like

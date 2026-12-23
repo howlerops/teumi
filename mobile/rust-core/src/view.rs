@@ -86,6 +86,7 @@ impl ConfigChanges {
             forget_command: None,
             remembered: None,
             secrets: None,
+            serving: None,
             ..patch.clone()
         };
         let fields = Self::fields(&patch);
@@ -316,6 +317,12 @@ pub fn session_folder_name(vm: &SessionViewModel) -> Option<String> {
 pub fn welcome_title(version: &str) -> String {
     format!("\u{2726} teumi v{version}")
 }
+
+/// The model's name while the router picks one for each turn: no single
+/// name would be true for the next one.
+pub const MODEL_AUTO_NAME: &str = "auto";
+/// The same on the status line, where no label stands beside it.
+pub const MODEL_AUTO_LABEL: &str = "auto model";
 
 /// The welcome's model line (the model's name, the shared word `model`).
 pub fn welcome_model_line(model: &str) -> String {
@@ -2426,11 +2433,12 @@ pub struct SessionViewModel {
     /// session goes idle. Shown in place of the `running` word.
     #[serde(default)]
     pub retry: Option<RetryNotice>,
-    /// The model the router picked for the current run's latest model turn
-    /// (its last `ModelSelected`); a new task clears it. The status line
-    /// shows it while the run is live and has picked; idle (and before a
-    /// pick) it shows the configured model, which is what the next turn
-    /// starts from (a `/model` switch shows at once).
+    /// The model of the current run's latest model turn (its last
+    /// `ModelSelected`), whatever chose it; a new task clears it. The status
+    /// line shows it while the run is live: the model that writes the answer,
+    /// not a helper's (a partner, a sub-agent, a reviewer has its own row).
+    /// Idle, and before the first turn, it shows the model the next turn
+    /// starts on, so a `/model` switch shows at once.
     #[serde(default)]
     pub turn_model: Option<String>,
     /// The current run's tool calls by call id (tool name and arguments),
@@ -2461,8 +2469,12 @@ pub struct SessionViewModel {
     /// Inbound frames this client could not decode (counted, not shown).
     pub undecodable_frames: u64,
     pub cumulative_usage: Usage,
+    /// The model and provider the next turn starts on, as the server says.
     pub model: String,
     pub provider: String,
+    /// The router picks a model for each turn; `model` is no promise then.
+    #[serde(default)]
+    pub model_auto: bool,
     pub goal: String,
     pub approval_mode: Option<ApprovalModeWire>,
     /// Sandbox for tool execution (the last config patch; the settings
@@ -2844,6 +2856,8 @@ pub struct ViewModelSnapshot {
     pub session_cache_pct: Option<f64>,
     pub turns_completed: u32,
     pub tool_calls_total: u32,
+    /// The model the next turn starts on and its provider. With the router
+    /// picking for each turn, [`MODEL_AUTO_NAME`] and the default provider.
     pub model: String,
     pub provider: String,
     pub goal: String,
@@ -2933,7 +2947,9 @@ impl ViewModelSnapshot {
             StatusKind::Model,
             match routed {
                 Some(model) => model.clone(),
-                None if vm.model.is_empty() => "teumi".to_string(),
+                // Nothing is signed in: no model can answer, so none is named.
+                None if vm.provider_setup.is_some() || vm.model.is_empty() => "teumi".to_string(),
+                None if vm.model_auto => MODEL_AUTO_LABEL.to_string(),
                 None => vm.model.clone(),
             },
         );
@@ -3026,7 +3042,15 @@ impl ViewModelSnapshot {
                 .find(|m| m.id == *model)
                 .map(|m| m.provider.clone())
                 .unwrap_or_default(),
+            None if vm.model_auto || vm.provider_setup.is_some() => String::new(),
             _ => vm.provider.clone(),
+        };
+        let (model, provider) = if vm.provider_setup.is_some() {
+            (String::new(), vm.provider.clone())
+        } else if vm.model_auto {
+            (MODEL_AUTO_NAME.to_string(), vm.provider.clone())
+        } else {
+            (vm.model.clone(), vm.provider.clone())
         };
         Self {
             connection: vm.connection,
@@ -3133,19 +3157,19 @@ impl ViewModelSnapshot {
             session_cache_pct,
             turns_completed: vm.turns_completed,
             tool_calls_total: vm.tool_calls_total,
-            model: vm.model.clone(),
-            provider: vm.provider.clone(),
+            models: vm
+                .models
+                .iter()
+                .map(|row| model_row(row, &model, &provider))
+                .collect(),
+            model,
+            provider,
             goal: vm.goal.clone(),
             sessions: vm.sessions.clone(),
             automations: vm.automations.clone(),
             providers: vm.providers.clone(),
             provider_setup: vm.provider_setup.clone(),
             router_defaults: vm.router_defaults.clone(),
-            models: vm
-                .models
-                .iter()
-                .map(|model| model_row(model, &vm.model, &vm.provider))
-                .collect(),
             project_commands: vm.project_commands.clone(),
             personas: vm
                 .personas
@@ -3596,6 +3620,7 @@ pub(crate) fn fold_snapshot(
     vm.retry = None;
     vm.model = live.model.clone();
     vm.provider = live.provider.clone();
+    vm.model_auto = live.model_auto;
     vm.goal = live.goal.clone();
     vm.persona = live.persona.clone();
     vm.style = live.style.clone();

@@ -537,6 +537,31 @@ pub fn persist_default_model_at(path: &Path, model: &str, provider: &str) -> Res
     })
 }
 
+/// The config.toml section that will choose another model than the saved
+/// default `model` when the server next starts, if there is one: a pair lead
+/// named there, or per-turn routing.
+pub fn default_model_overruled_by(model: &str) -> Option<&'static str> {
+    let text = std::fs::read_to_string(config_toml_path().ok()?).ok()?;
+    overruled_by(&toml::from_str(&text).ok()?, model)
+}
+
+fn overruled_by(config: &toml::Table, model: &str) -> Option<&'static str> {
+    let pair = config.get("pair").and_then(|p| p.as_table());
+    let of_pair = |key: &str| pair.and_then(|p| p.get(key));
+    let lead = of_pair("lead").and_then(|lead| lead.as_str());
+    let paired = of_pair("enabled").and_then(|on| on.as_bool());
+    if paired != Some(false) && lead.is_some_and(|lead| lead != model) {
+        return Some("[pair] lead");
+    }
+    if paired == Some(true) {
+        return None;
+    }
+    ["router", "judge", "kev"]
+        .iter()
+        .zip(["[router]", "[judge]", "[kev]"])
+        .find_map(|(key, name)| config.contains_key(*key).then_some(name))
+}
+
 /// Save the names hidden from the model (`[skills] hidden`), sorted.
 pub fn persist_hidden_skills(names: &[String]) -> Result<()> {
     persist_hidden_skills_at(&config_toml_path()?, names)
@@ -557,19 +582,10 @@ pub fn persist_hidden_skills_at(path: &Path, names: &[String]) -> Result<()> {
     })
 }
 
-/// The config file: `$TEUMI_CONFIG` (a directory, or the file itself), else
-/// `<config dir>/teumi/config.toml`.
+/// The config file, the same one `teumi` reads at start.
 fn config_toml_path() -> Result<PathBuf> {
-    let mut dir = match teumi_core::brand::env_var("TEUMI_CONFIG") {
-        Some(v) => PathBuf::from(v),
-        None => teumi_core::brand::xdg_dir(
-            &dirs::config_dir().ok_or_else(|| anyhow!("cannot resolve the config directory"))?,
-        ),
-    };
-    if !dir.ends_with("config.toml") {
-        dir = dir.join("config.toml");
-    }
-    Ok(dir)
+    teumi_core::brand::config_file(dirs::home_dir().as_deref())
+        .ok_or_else(|| anyhow!("cannot resolve the config directory"))
 }
 
 /// Read-modify-write one config.toml. Every key `edit` does not touch is
@@ -751,6 +767,17 @@ mod tests {
 #[cfg(test)]
 mod config_writer_tests {
     use super::*;
+
+    #[test]
+    fn a_saved_default_names_what_outranks_it_in_the_config() {
+        let says = |text: &str| overruled_by(&toml::from_str(text).unwrap(), "m");
+        assert_eq!(says("default_model = 'm'"), None);
+        assert_eq!(says("[pair]\nlead = 'm'"), None);
+        assert_eq!(says("[pair]\nlead = 'other'"), Some("[pair] lead"));
+        assert_eq!(says("[pair]\nlead = 'other'\nenabled = false"), None);
+        assert_eq!(says("[router]\nmode = 'heuristic'"), Some("[router]"));
+        assert_eq!(says("[router]\n[pair]\nenabled = true"), None);
+    }
 
     #[test]
     fn default_model_write_keeps_other_keys_and_the_router_table() {

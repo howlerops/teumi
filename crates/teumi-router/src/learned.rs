@@ -204,6 +204,10 @@ impl ModelSelector for LearnedRouter {
             }
         }
     }
+
+    fn fixed(&self) -> Option<(String, String)> {
+        self.inner.fixed()
+    }
 }
 
 /// The held-out eval set (R4): (text, expected tier) pairs, never used for

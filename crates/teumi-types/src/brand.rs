@@ -218,6 +218,22 @@ pub fn config_dir(home: &Path) -> PathBuf {
     resolve_named(&home.join(".config"), NAME, LEGACY_NAME)
 }
 
+/// The user's config.toml, for whoever reads or writes it: `TEUMI_CONFIG`
+/// (a directory, or the file itself), else `~/.config/teumi/config.toml` on
+/// every platform. `None` without a home directory.
+pub fn config_file(home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = env_var("TEUMI_CONFIG").filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(path);
+        let is_file = path.extension().is_some_and(|e| e == "toml") || path.is_file();
+        return Some(if is_file {
+            path
+        } else {
+            path.join("config.toml")
+        });
+    }
+    home.map(|home| config_dir(home).join("config.toml"))
+}
+
 /// `<base>/teumi`, migrated from `<base>/modron`. For XDG-style roots
 /// (`$XDG_STATE_HOME`, `~/.local/state`, a config dir from `dirs`).
 pub fn xdg_dir(base: &Path) -> PathBuf {

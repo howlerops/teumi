@@ -398,7 +398,7 @@ described in [docs/CONFIG.md](docs/CONFIG.md).
 | Flag | Meaning | Default |
 |---|---|---|
 | `--provider` | `anthropic`, `openai-compat`, `chatgpt`, `zai` or `mock` | config `default_provider`, else `anthropic` |
-| `--model` | model name sent to the provider. Pins every turn only together with `--provider`; otherwise the router picks models per turn | config `default_model`; see CONFIG.md |
+| `--model` | model that answers every turn of the run; without it and without a saved `default_model`, pair mode or the router picks | config `default_model`; see CONFIG.md |
 | `--effort` | reasoning effort: `low`, `medium`, `high`, `xhigh`, `max` | config `effort`, else provider default |
 | `--approval-mode <ask\|yolo\|deny>` | whether `bash`, `write`, `edit` and the other gated tools ask first, run without asking, or are refused | config `[permissions] mode`, else `yolo` |
 | `--yolo` / `--approve-all` | short for `--approval-mode yolo`: a yolo you chose, so it also covers remote clients and editors | none |
