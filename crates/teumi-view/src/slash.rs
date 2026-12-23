@@ -273,6 +273,13 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Session,
     },
     SlashSpec {
+        name: "secret",
+        usage: "/secret [name]",
+        about: "give commands a value the agent never sees (bare: list)",
+        aliases: &["secrets"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
         name: "share",
         usage: "/share",
         about: "publish the transcript as a read-only web page",
@@ -655,7 +662,7 @@ mod tests {
         // Shared prefixes keep canonical table order.
         assert_eq!(
             suggestions("/s"),
-            vec!["model", "sandbox", "sessions", "style", "skills", "share", "settings"]
+            vec!["model", "sandbox", "sessions", "style", "skills", "secret", "share", "settings"]
         );
         assert!(suggestions("/zzz").is_empty());
         assert_eq!(suggestions("").len(), SLASH_COMMANDS.len());

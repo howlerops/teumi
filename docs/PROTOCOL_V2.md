@@ -636,3 +636,31 @@ of a branch return with it.
 
 Both requests are Owner-only for the tunnel's own session and are refused on a
 share link.
+
+## 17. Remembered commands and session secrets
+
+All additive.
+
+- `Decision::AllowCommand` (`allow_command`) allows the call and remembers its
+  command for the project. Clients offer it, before `deny`, only for a `bash`
+  call that `teumi_types::remember::offer` has entries for, given
+  `LiveState.remembered`; an absent `remembered` means the server keeps none.
+  Its label names the entries (`always allow cargo test in this project`).
+- The server resolves it as `ApprovalResolved { decision: allow_once }`, a word
+  every client knows, then publishes `ConfigChanged` with
+  `patch.remembered`, the project's whole list. When the command cannot be
+  remembered it still runs, and a `Note` says why it will ask again.
+- `SetConfig { patch: { forget_command } }` removes one entry; the echo carries
+  `remembered`. Effect of both: the commands listed in settings, and what the
+  waiting approvals offer.
+- `SetSecret { session_id, name, value? }` sets a session secret, or takes it
+  away when `value` is absent. Answered by a `Note`, or an `Error` that says why
+  not. Every client gets `ConfigChanged` with `patch.secrets`, the names.
+  `LiveState.secrets` has them too. No frame ever carries a value back.
+- From then on every frame of the session has the value replaced by
+  `[secret <name>]`. When the value already stood in the conversation, attached
+  clients get a `Snapshot` they did not ask for, without it.
+
+On a tunnel `allow_command` is Owner-only, unlike the other decisions, and
+refused on a share link. A `SetSecret` with a value is refused for every role,
+since it would pass the bridge; without one it is Owner-only.
