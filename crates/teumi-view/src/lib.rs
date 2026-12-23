@@ -29,6 +29,19 @@ pub fn dirty_label(count: u32) -> String {
     format!("*{count}")
 }
 
+/// The status line's turn count: `3 turns` (`1 turn`).
+pub fn turns_label(turns: u32) -> String {
+    format!("{turns} turn{}", if turns == 1 { "" } else { "s" })
+}
+
+/// The status line's tool-call count: `12 tools` (`1 tool`).
+pub fn tools_label(calls: u32) -> String {
+    format!("{calls} tool{}", if calls == 1 { "" } else { "s" })
+}
+
+/// The attach control's label (web; the terminal attaches with Ctrl+V).
+pub const ATTACH_LABEL: &str = "attach";
+
 /// Shown once per session when yolo stops because somebody who is not at
 /// this machine started to use it (both targets).
 pub const GUEST_ASK_NOTE: &str =
@@ -2759,5 +2772,18 @@ mod tool_block_tests {
         assert_eq!(events[0].title.as_deref(), Some("ls"));
         assert_eq!(events[0].output, vec!["a.rs", "b.rs"]);
         assert_eq!(events[0].exit, Some(0));
+    }
+}
+
+#[cfg(test)]
+mod status_label_tests {
+    use super::*;
+
+    #[test]
+    fn counts_are_singular_at_one() {
+        assert_eq!(turns_label(0), "0 turns");
+        assert_eq!(turns_label(1), "1 turn");
+        assert_eq!(tools_label(12), "12 tools");
+        assert_eq!(tools_label(1), "1 tool");
     }
 }

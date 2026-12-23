@@ -24,6 +24,29 @@ What the unified web app (app/, via mobile/rust-core) sends on
    whether or not it attached (`fold_frame`, mobile/rust-core/src/client.rs), so
    streaming output shows.
 
+The serve coalesces these snapshots (rc.rs `ResyncLimiter`): at most one per
+second per tunnel, and none while its writer is far behind. A hello inside
+that second is answered by one snapshot at its end, so a hello flood costs a
+bounded number of snapshots and a late viewer waits at most about a second.
+
+## Invite sockets end with their invite
+
+A socket opened with an invite ticket is tagged `invite:<id>` and
+`exp:<unix ms>` (the router hands both to the session object next to the
+grant). `DELETE /api/invites/<id>` closes every socket with that tag
+(`closeInviteSockets`), and the object's alarm closes a socket at its
+invite's expiry; a frame from an expired socket is dropped and the socket
+closed. A ticket is refused when its invite was revoked or expired after the
+ticket was issued. Test: test/portal.mjs, the checks after "a socket opens
+with a fresh invite".
+
+## Owner socket origin
+
+The owner cookie alone no longer opens `/ws/<key>`: the upgrade must also
+carry an `Origin` header equal to the bridge's origin (the portal page), or
+it is 403. Ticket sockets and the portal-off share-key socket send no cookie
+and are not asked. Test: test/portal.mjs, "owner-cookie socket ..." checks.
+
 ## Relayed role (what the serve may trust)
 
 Each client frame forwarded to the agent carries `role` (owner, approver or

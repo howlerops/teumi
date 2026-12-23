@@ -887,6 +887,10 @@ pub struct Nav {
     last_error: Option<String>,
     filter: String,
     selected: usize,
+    /// The first row of the open list that is on screen: the list screens
+    /// draw a fixed number of rows, and this window follows the selection
+    /// (see [`Nav::window_first`]).
+    first: usize,
     all: Vec<SessionRow>,
     settings: Vec<SettingRow>,
     models: Vec<ModelRow>,
@@ -1155,9 +1159,74 @@ impl Nav {
         &self.filter
     }
 
-    /// The selected row index of the open list.
+    /// The selected row of the open list, as an index into the rows the
+    /// view shows (the window; the same as the list index until the list is
+    /// longer than its screen). The index steps ([`NavStep::AskDelete`] and
+    /// the like) take this form.
     pub fn selected(&self) -> usize {
-        self.selected
+        self.selected - self.window_first().min(self.selected)
+    }
+
+    /// How many rows the top screen's list draws at once: its slot count,
+    /// the same in both targets.
+    fn window_slots(&self) -> usize {
+        use crate::screens::{
+            AUTH_SLOTS, AUTOMATION_SLOTS, CLOUD_REPO_SLOTS, MODEL_SLOTS, PORTAL_SLOTS,
+            SESSION_SLOTS, TASK_SLOTS,
+        };
+        match self.top() {
+            Screen::Sessions => SESSION_SLOTS,
+            Screen::Models => MODEL_SLOTS,
+            Screen::Auth => AUTH_SLOTS,
+            Screen::Portal => PORTAL_SLOTS,
+            Screen::Automations => AUTOMATION_SLOTS,
+            Screen::Tasks => TASK_SLOTS,
+            Screen::CloudRepos => CLOUD_REPO_SLOTS,
+            // Settings and the pickers keep their own window
+            // (`settings_start`, `picker_start`): their rows are sent whole
+            // or cut there, and `selected` stays a list row.
+            _ => usize::MAX,
+        }
+    }
+
+    /// The first list row on screen. The window stays where it is while the
+    /// selection is inside it, moves by as little as shows the selection
+    /// when it leaves, and never runs past the end of a list that shrank.
+    fn window_first(&self) -> usize {
+        let slots = self.window_slots();
+        let len = self.list_len();
+        if len <= slots {
+            return 0;
+        }
+        let first = self.first.min(len - slots);
+        if self.selected < first {
+            self.selected
+        } else if self.selected >= first + slots {
+            self.selected + 1 - slots
+        } else {
+            first
+        }
+    }
+
+    /// An index step from the view or the keys names a row of the window:
+    /// the list row it means is that many past the window's first row.
+    fn list_step(&self, step: NavStep) -> NavStep {
+        let first = self.window_first();
+        match step {
+            NavStep::AskRemove(i) => NavStep::AskRemove(i + first),
+            NavStep::AskMerge(i) => NavStep::AskMerge(i + first),
+            NavStep::AskDelete(i) => NavStep::AskDelete(i + first),
+            NavStep::AskSettingRemove(i) => NavStep::AskSettingRemove(i + first),
+            NavStep::AskAuthRemove(i) => NavStep::AskAuthRemove(i + first),
+            NavStep::ActivateRow(i) => NavStep::ActivateRow(i + first),
+            NavStep::KeyRow(i) => NavStep::KeyRow(i + first),
+            NavStep::SignInRow(i) => NavStep::SignInRow(i + first),
+            NavStep::ReuseRow(i) => NavStep::ReuseRow(i + first),
+            NavStep::PickRow(i) => NavStep::PickRow(i + first),
+            NavStep::PickRepo(i) => NavStep::PickRepo(i + first),
+            NavStep::OpenPortal(i) => NavStep::OpenPortal(i + first),
+            other => other,
+        }
     }
 
     /// Takes the latest snapshot's sessions, settings, models and agents,
@@ -1472,6 +1541,20 @@ impl Nav {
         self.agents.iter().find(|a| a.running).or(self.agents.first()).map(|a| a.id.clone())
     }
 
+    /// The agent Ctrl+A opens from where the user is: [`Nav::first_agent`]
+    /// on Chat, and on the agent screen the agent after the open one (in the
+    /// live rows' order, wrapping), so the keys reach every agent the web
+    /// reaches by tapping its row. None when there is no other agent.
+    pub fn next_agent(&self) -> Option<String> {
+        if self.top() != Screen::Agent {
+            return self.first_agent();
+        }
+        let open = self.agent_id.as_ref()?;
+        let at = self.agents.iter().position(|a| &a.id == open)?;
+        let next = &self.agents[(at + 1) % self.agents.len()];
+        (&next.id != open).then(|| next.id.clone())
+    }
+
     /// Whether the open agent still takes a steer or a kill.
     pub fn agent_live(&self) -> bool {
         self.top() == Screen::Agent && self.agent_row.as_ref().is_some_and(|r| r.running)
@@ -1604,6 +1687,7 @@ impl Nav {
 
     fn clamp(&mut self) {
         self.selected = self.selected.min(self.list_len().saturating_sub(1));
+        self.first = self.window_first();
     }
 
     fn push(&mut self, screen: Screen) {
@@ -1717,8 +1801,18 @@ impl Nav {
     }
 
     /// Performs one step and returns the core calls it implies. The host
-    /// sends those and then sends the view its new [`NavView`].
+    /// sends those and then sends the view its new [`NavView`]. A row index
+    /// in the step is an index into the rows the view shows.
     pub fn apply(&mut self, step: NavStep) -> Vec<UiAction> {
+        let step = self.list_step(step);
+        let actions = self.step(step);
+        // The window follows wherever the step left the selection.
+        self.first = self.window_first();
+        actions
+    }
+
+    /// [`Nav::apply`] with list indices (not window rows) in the step.
+    fn step(&mut self, step: NavStep) -> Vec<UiAction> {
         match step {
             NavStep::Open(screen) => {
                 if self.top() == screen || screen == Screen::Chat || screen == Screen::Agent {
@@ -1766,13 +1860,23 @@ impl Nav {
                     _ => {}
                 }
             }
-            NavStep::OpenAgent(id) => {
-                if self.top() == Screen::Chat {
+            NavStep::OpenAgent(id) => match self.top() {
+                Screen::Chat => {
                     self.agent_row = self.agents.iter().find(|a| a.id == id).cloned();
                     self.agent_id = Some(id);
                     self.push(Screen::Agent);
                 }
-            }
+                // Another agent from the agent screen replaces the open one
+                // (Ctrl+A again): the stack stays one screen deep.
+                Screen::Agent => {
+                    if let Some(row) = self.agents.iter().find(|a| a.id == id).cloned() {
+                        self.agent_row = Some(row);
+                        self.agent_id = Some(id);
+                        self.pending = None;
+                    }
+                }
+                _ => {}
+            },
             NavStep::OpenDiff(what) => {
                 if self.top() != Screen::Diff {
                     self.push(Screen::Diff);
@@ -1908,7 +2012,7 @@ impl Nav {
             NavStep::FormEnter => {
                 let last = self.form.as_ref().map(|f| f.active + 1 >= f.values.len());
                 return match last {
-                    Some(false) => self.apply(NavStep::FormNext),
+                    Some(false) => self.step(NavStep::FormNext),
                     Some(true) => self.submit_form(),
                     None => Vec::new(),
                 };
@@ -2077,7 +2181,7 @@ impl Nav {
             }
             NavStep::AuthFor(provider) => {
                 self.auth_target = Some(provider);
-                let mut actions = self.apply(NavStep::Open(Screen::Auth));
+                let mut actions = self.step(NavStep::Open(Screen::Auth));
                 if let Some(resolved) = self.resolve_auth_target() {
                     actions.extend(resolved);
                 }
@@ -2085,7 +2189,7 @@ impl Nav {
             }
             NavStep::OpenToolList(allow) => {
                 let label = if allow { SETTING_ALLOW_LABEL } else { SETTING_DENY_LABEL };
-                let actions = self.apply(NavStep::Open(Screen::Settings));
+                let actions = self.step(NavStep::Open(Screen::Settings));
                 if let Some(index) = self.settings.iter().position(|row| row.label == label) {
                     self.selected = index;
                 }
@@ -2113,7 +2217,7 @@ impl Nav {
             }
             NavStep::ActivateRow(index) if self.top() == Screen::Auth => {
                 self.selected = index.min(self.auth.len().saturating_sub(1));
-                return self.apply(NavStep::Activate);
+                return self.step(NavStep::Activate);
             }
             NavStep::KeyRow(index) if self.top() == Screen::Auth && self.auth_key.is_none() => {
                 self.selected = index.min(self.auth.len().saturating_sub(1));
@@ -2174,7 +2278,7 @@ impl Nav {
                     self.filter.clear();
                     self.selected = 0;
                     return match action {
-                        Some(UiAction::Nav(step)) => self.apply(step),
+                        Some(UiAction::Nav(step)) => self.step(step),
                         Some(other) => vec![other],
                         // The row that picks nothing.
                         None => Vec::new(),
@@ -2316,20 +2420,43 @@ impl Nav {
     /// The state the view renders.
     pub fn view(&self) -> NavView {
         let agent_open = self.top() == Screen::Agent;
-        let picker_all =
-            if self.top() == Screen::Picker { self.visible_picker() } else { Vec::new() };
+        // The top screen's list is cut to its window (the rows both targets
+        // draw); `selected` is the row inside it.
+        let top = self.top();
+        let (first, slots) = (self.window_first(), self.window_slots());
+        fn cut<T>(rows: Vec<T>, on_top: bool, first: usize, slots: usize) -> Vec<T> {
+            if on_top {
+                rows.into_iter().skip(first).take(slots).collect()
+            } else {
+                rows
+            }
+        }
+        let mut cloud = self.cloud.clone();
+        cloud.repos =
+            cut(std::mem::take(&mut cloud.repos), top == Screen::CloudRepos, first, slots);
+        let picker_all = if top == Screen::Picker { self.visible_picker() } else { Vec::new() };
         // The window of rows on screen follows the selection.
         let picker_start = (self.selected + 1).saturating_sub(PICKER_SLOTS).min(picker_all.len());
         NavView {
-            screen: self.top(),
+            screen: top,
             filter: self.filter.clone(),
-            selected: self.selected,
+            selected: self.selected - first.min(self.selected),
             total: self.all.len(),
             sessions_note: if self.all.is_empty() { self.last_error.clone() } else { None },
-            sessions: self.visible().into_iter().cloned().collect(),
+            sessions: cut(
+                self.visible().into_iter().cloned().collect(),
+                top == Screen::Sessions,
+                first,
+                slots,
+            ),
             settings: self.settings.clone(),
             settings_start: (self.selected + 1).saturating_sub(SETTING_ROWS),
-            models: self.visible_models().into_iter().cloned().collect(),
+            models: cut(
+                self.visible_models().into_iter().cloned().collect(),
+                top == Screen::Models,
+                first,
+                slots,
+            ),
             models_total: self.models.len(),
             save_default: self.save_default_action(),
             agents: self.agents.clone(),
@@ -2344,7 +2471,12 @@ impl Nav {
             scroll_seq: 0,
             scroll_offset: 0,
             new_below: false,
-            portal: self.visible_portal().into_iter().cloned().collect(),
+            portal: cut(
+                self.visible_portal().into_iter().cloned().collect(),
+                top == Screen::Portal,
+                first,
+                slots,
+            ),
             portal_total: self.portal.len(),
             signin_error: self.signin_error.clone(),
             share: self.share_active().then(|| ShareView {
@@ -2354,17 +2486,26 @@ impl Nav {
             }),
             push: self.push.clone(),
             setup_lines: self.setup_lines(),
-            auth: self.auth.clone(),
+            auth: cut(self.auth.clone(), top == Screen::Auth, first, slots),
             auth_key: self.auth_key.clone(),
             secret_key: self.secret_key.clone(),
             auth_progress: self.auth_progress.clone(),
-            automations: self
-                .visible_automations()
-                .into_iter()
-                .map(|(a, text)| AutomationRow { name: a.name.clone(), text })
-                .collect(),
+            automations: cut(
+                self.visible_automations()
+                    .into_iter()
+                    .map(|(a, text)| AutomationRow { name: a.name.clone(), text })
+                    .collect(),
+                top == Screen::Automations,
+                first,
+                slots,
+            ),
             automations_total: self.automations.len(),
-            tasks: self.visible_tasks().into_iter().cloned().collect(),
+            tasks: cut(
+                self.visible_tasks().into_iter().cloned().collect(),
+                top == Screen::Tasks,
+                first,
+                slots,
+            ),
             tasks_total: self.tasks.len(),
             job_output: self.shown_job_output(),
             note: self.last_note.clone(),
@@ -2384,7 +2525,7 @@ impl Nav {
             help_tab: self.help_tab,
             help_rows: help::rows_for(self.help_tab),
             help_scroll: self.help_scroll.min(self.help_max_scroll()),
-            cloud: self.cloud.clone(),
+            cloud,
             vault: self.vault.is_some(),
             vault_note: self.vault_note.clone(),
             portal_root: self.is_portal(),
@@ -2518,6 +2659,9 @@ pub fn settings_rows(s: &ViewModelSnapshot) -> Vec<SettingRow> {
             Some(UiAction::Nav(NavStep::OpenPicker(PickerKind::Agent))),
         ),
     ];
+    // The four model roles and their model ids (`router` when unset), as the
+    // protocol documents for every client (ConfigPatch.roles, LiveState.roles).
+    rows.extend(s.model_roles.iter().map(|(label, model)| row(label, model.clone(), None)));
     if s.rules.is_empty() {
         rows.push(row(SETTING_RULES_LABEL, RULES_NONE_LABEL.to_string(), None));
     } else {
@@ -4392,5 +4536,204 @@ mod cloud_nav_tests {
         assert_eq!(nav.auth[0].status, "not configured");
         nav.set_vault(None);
         assert!(!nav.view().vault);
+    }
+}
+
+/// Regression tests for the 2026-11-23 review: the list window (A5), the
+/// model role rows (A7) and Ctrl+A across agents (A9a).
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use crate::screens::{MODEL_SLOTS, SESSION_SLOTS};
+    use teumi_mobile_core::view::{AgentRowView, ModelRowView};
+    use teumi_mobile_core::SessionMetaWire;
+
+    fn models(count: usize) -> ViewModelSnapshot {
+        ViewModelSnapshot {
+            models: (0..count)
+                .map(|i| ModelRowView {
+                    id: format!("model-{i:02}"),
+                    provider: "p".into(),
+                    text: format!("model-{i:02} - p"),
+                    available: true,
+                    current: i == 0,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn sessions(count: u128) -> ViewModelSnapshot {
+        let sessions: Vec<SessionMetaWire> = (0..count)
+            .map(|n| SessionMetaWire {
+                forked_from: None,
+                id: Uuid::from_u128(n + 1),
+                title: format!("session {n:02}"),
+                created_at: String::new(),
+                updated_at: String::new(),
+                message_count: 1,
+                task_branch: None,
+                task_state: None,
+                working_dir: None,
+                pinned: false,
+            })
+            .collect();
+        ViewModelSnapshot {
+            session_rows: sessions.iter().map(|m| m.title.clone()).collect(),
+            sessions,
+            ..Default::default()
+        }
+    }
+
+    fn shown_ids(nav: &Nav) -> Vec<String> {
+        nav.view().models.into_iter().map(|m| m.model).collect()
+    }
+
+    /// The view holds one screen of rows around the selection, and its
+    /// `selected` is the row inside that window.
+    #[test]
+    fn the_model_list_window_follows_the_selection() {
+        let mut nav = Nav::default();
+        nav.observe(&models(40));
+        nav.apply(NavStep::Open(Screen::Models));
+        let view = nav.view();
+        assert_eq!(view.models.len(), MODEL_SLOTS);
+        assert_eq!((view.models[0].model.as_str(), view.selected), ("model-00", 0));
+        // Inside the window nothing scrolls.
+        nav.apply(NavStep::Move(MODEL_SLOTS as isize - 1));
+        assert_eq!(nav.view().models[0].model, "model-00");
+        assert_eq!(nav.view().selected, MODEL_SLOTS - 1);
+        // One past the last row scrolls by one; the selection stays on the
+        // last drawn row.
+        nav.apply(NavStep::Move(1));
+        let view = nav.view();
+        assert_eq!(view.models[0].model, "model-01");
+        assert_eq!(view.selected, MODEL_SLOTS - 1);
+        assert_eq!(view.models[view.selected].model, format!("model-{MODEL_SLOTS:02}"));
+        assert_eq!(
+            nav.selected_model().as_deref(),
+            Some(view.models[view.selected].model.as_str())
+        );
+        assert_eq!(nav.selected(), view.selected, "the keys' index is the window row");
+        // The end of the list, then back up: the window moves only when the
+        // selection leaves it.
+        nav.apply(NavStep::Move(100));
+        assert_eq!(shown_ids(&nav).last().map(String::as_str), Some("model-39"));
+        assert_eq!(nav.view().selected, MODEL_SLOTS - 1);
+        nav.apply(NavStep::Move(-3));
+        assert_eq!(shown_ids(&nav).last().map(String::as_str), Some("model-39"));
+        assert_eq!(nav.view().selected, MODEL_SLOTS - 4);
+        nav.apply(NavStep::Move(-100));
+        assert_eq!((nav.view().models[0].model.as_str(), nav.view().selected), ("model-00", 0));
+    }
+
+    /// The filter shrinks the list: the window returns to its start.
+    #[test]
+    fn a_shorter_list_resets_the_window() {
+        let mut nav = Nav::default();
+        nav.observe(&models(40));
+        nav.apply(NavStep::Open(Screen::Models));
+        nav.apply(NavStep::Move(39));
+        for c in "model-0".chars() {
+            nav.apply(NavStep::Filter(c));
+        }
+        let view = nav.view();
+        assert_eq!(view.models.len(), 10);
+        assert_eq!(view.models[0].model, "model-00");
+        assert!(view.selected < view.models.len());
+    }
+
+    /// Sessions use the same window; a list on a screen below the top one
+    /// is left whole.
+    #[test]
+    fn the_session_list_window_follows_the_selection_too() {
+        let snapshot = sessions(30);
+        let mut nav = Nav::default();
+        nav.observe(&snapshot);
+        assert_eq!(nav.view().sessions.len(), 30, "not on top: not cut");
+        nav.apply(NavStep::Open(Screen::Sessions));
+        nav.apply(NavStep::Move(20));
+        let view = nav.view();
+        assert_eq!(view.sessions.len(), SESSION_SLOTS);
+        assert_eq!(view.total, 30);
+        assert_eq!(view.selected, SESSION_SLOTS - 1);
+        assert_eq!(view.sessions[view.selected].text, "session 20");
+        assert_eq!(nav.selected_session(), Some(Uuid::from_u128(21)));
+    }
+
+    /// A row index from the view (a tap, or the selected row's key) names
+    /// a row of the window, not of the whole list.
+    #[test]
+    fn a_row_index_of_a_scrolled_list_is_the_row_shown_there() {
+        let mut nav = Nav::default();
+        nav.observe(&sessions(30));
+        nav.apply(NavStep::Open(Screen::Sessions));
+        nav.apply(NavStep::Move(25));
+        let view = nav.view();
+        let third = view.sessions[2].clone();
+        assert_ne!(third.text, "session 02", "the list is scrolled");
+        nav.apply(NavStep::AskDelete(2));
+        assert_eq!(
+            nav.apply(NavStep::Confirm),
+            vec![UiAction::DeleteSession(third.id), UiAction::ListSessions]
+        );
+    }
+
+    /// A7: Settings lists the four model roles, unset ones as `router`.
+    #[test]
+    fn settings_show_the_four_model_roles() {
+        let roles =
+            teumi_types::ModelRoles { plan: Some("plan-model".into()), ..Default::default() };
+        let snapshot = ViewModelSnapshot {
+            model_roles: teumi_mobile_core::view::model_role_rows(&roles),
+            ..Default::default()
+        };
+        let rows: Vec<String> = settings_rows(&snapshot).iter().map(SettingRow::line).collect();
+        for want in [
+            "plan model: plan-model",
+            "subagent model: router",
+            "critic model: router",
+            "summary model: router",
+        ] {
+            assert!(rows.iter().any(|r| r == want), "{want} missing from {rows:?}");
+        }
+    }
+
+    /// A9a: Ctrl+A on the agent screen moves to the next agent and wraps.
+    #[test]
+    fn ctrl_a_walks_every_agent() {
+        let agent = |id: &str, running: bool| AgentRowView {
+            id: id.into(),
+            label: id.into(),
+            text: id.into(),
+            state: Default::default(),
+            state_word: String::new(),
+            running,
+            session_id: None,
+        };
+        let snapshot = ViewModelSnapshot {
+            agents: vec![agent("a", false), agent("b", true), agent("c", true)],
+            ..Default::default()
+        };
+        let mut nav = Nav::default();
+        nav.observe(&snapshot);
+        // From Chat: the first running agent.
+        assert_eq!(nav.next_agent().as_deref(), Some("b"));
+        nav.apply(NavStep::OpenAgent("b".into()));
+        assert_eq!(nav.top(), Screen::Agent);
+        for want in ["c", "a", "b"] {
+            let next = nav.next_agent().expect("another agent");
+            assert_eq!(next, want);
+            nav.apply(NavStep::OpenAgent(next));
+            assert_eq!(nav.view().agent.map(|a| a.id), Some(want.to_string()));
+        }
+        // Still one screen deep: Back returns to Chat.
+        nav.apply(NavStep::Back);
+        assert_eq!(nav.top(), Screen::Chat);
+        // A lone agent has no next one.
+        let mut nav = Nav::default();
+        nav.observe(&ViewModelSnapshot { agents: vec![agent("a", true)], ..Default::default() });
+        nav.apply(NavStep::OpenAgent("a".into()));
+        assert_eq!(nav.next_agent(), None);
     }
 }

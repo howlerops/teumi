@@ -829,6 +829,25 @@ fn app_entry(cli: &Cli) -> bool {
     cli.task.is_none() && matches!(cli.command, None | Some(Command::Tui))
 }
 
+/// Commands that still run when the config file does not parse (see
+/// [`config::Config::check`]): `doctor` reports the parse error, and the
+/// others never read the config, so there is nothing for them to get wrong.
+/// Everything else, and every run of the model, stops on a broken file.
+fn runs_without_config(command: Option<&Command>) -> bool {
+    matches!(
+        command,
+        Some(
+            Command::Doctor
+                | Command::Upgrade { .. }
+                | Command::Auth { .. }
+                | Command::Pair { .. }
+                | Command::Memory { .. }
+                | Command::Traces { .. }
+                | Command::Usage { .. }
+        )
+    )
+}
+
 /// Replace this process with the terminal app for `cli`. Returns only by
 /// exiting (the app's exit code, or 2 when the app binary is missing).
 fn exec_app(cli: &Cli) -> ! {
@@ -915,6 +934,11 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             // first-run setup (provider, then default model). A sign-in
             // another tool already holds is offered there too (`u` on its
             // row), so no line-mode wizard sits in front of the app.
+            //
+            // A config file that does not parse is reported here, on the
+            // terminal, before the app takes the screen (the server it
+            // starts refuses the same file when it builds its engine).
+            config::load().check().map_err(anyhow::Error::msg)?;
             exec_app(&cli);
         }
         // Bare `teumi` with piped stdout: help, as before.
@@ -922,6 +946,13 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         return Ok(());
     }
     let cfg = config::load();
+    // A config file that exists but does not parse stops startup: running
+    // on defaults would drop its deny rules, hooks and budgets without a
+    // word. The commands a user needs to find and fix the problem, or that
+    // read no config at all, still run.
+    if !runs_without_config(cli.command.as_ref()) {
+        cfg.check().map_err(anyhow::Error::msg)?;
+    }
 
     let sessions_dir = cli
         .sessions_dir
@@ -1612,6 +1643,9 @@ fn build_agent_opt(
     mcp: &[McpRegistration],
     allow_no_provider: bool,
 ) -> anyhow::Result<Agent> {
+    // Every path that builds an engine stops on a config file that did not
+    // load, the server's reloader (which reads the file again) included.
+    cfg.check().map_err(anyhow::Error::msg)?;
     let engine_defaults = EngineConfig::default();
     let sessions_dir = cli
         .sessions_dir
@@ -1833,6 +1867,14 @@ fn build_agent_opt(
         })),
         // Set below, once the providers that built are known (see `authed`).
         provider_lookup: None,
+        // Output cap: config `max_output_tokens`, else the catalog's limit
+        // for the model (none is listed today), else the engine's 8192.
+        max_output_tokens: cfg.max_output_tokens,
+        output_limit_lookup: Some(Arc::new(|model: &str| {
+            teumi_router::lookup(model).and_then(|info| info.max_output_tokens)
+        })),
+        // The run loop fills this on the handle it gives to tools.
+        spent_usd: 0.0,
         // Honors a prior `teumi rewind` of this session (C2): the
         // abandoned range `[cut, end)` stays in the log but never re-enters
         // context; events appended after the rewind (index >= end) do.
@@ -2610,7 +2652,14 @@ fn run_doctor(cfg: &config::Config, working_dir: &Path) -> anyhow::Result<()> {
         Some(path) if path.exists() => {
             // Try parsing it via load_from.
             let loaded = config::load_from(&path, |_| None);
-            println!("  ✓ {} (parses)", path.display());
+            match &loaded.load_error {
+                None => println!("  ✓ {} (parses)", path.display()),
+                Some(error) => {
+                    healthy = false;
+                    println!("  ✗ {error}");
+                    println!("    teumi will not run until this file parses");
+                }
+            }
             if let Some(default) = &loaded.default_provider {
                 println!("    default provider: {default}");
             }
@@ -4964,7 +5013,7 @@ fn print_compaction_lines(events: &[SessionEvent], baseline: usize, tail_message
 /// Print the per-model usage table for THIS run: persisted `Usage` events
 /// (provider-reported ground truth) appended after `baseline`, with estimated
 /// cost from the router catalog and the provider-reported cache-hit rate
-/// (K3): cached/(input+cached), `0%` when nothing was cached. Unknown models
+/// (K3): cached/input (input includes cached), `0%` when nothing was cached. Unknown models
 /// get `n/a` instead of a made-up price.
 fn print_usage_table(events: &[SessionEvent]) -> anyhow::Result<()> {
     let mut spend = Spend::default();
@@ -4976,7 +5025,7 @@ fn print_usage_table(events: &[SessionEvent]) -> anyhow::Result<()> {
     println!();
     println!(
         "usage per model (provider-reported; cost is ESTIMATED from the catalog; \
-         cache hit = cached/input):"
+         cache hit = cached/input, input includes cached):"
     );
     print_spend(&spend);
     Ok(())
@@ -5528,6 +5577,14 @@ mod tests {
             cached_input_tokens: 250,
         };
         assert_eq!(cache_hit_column(&usage), "25%");
+        // A fully cached prompt is 100%, not 50%: the cached tokens are
+        // part of `input_tokens`, not on top of it.
+        let all_cached = Usage {
+            input_tokens: 1000,
+            output_tokens: 10,
+            cached_input_tokens: 1000,
+        };
+        assert_eq!(cache_hit_column(&all_cached), "100%");
         // Nothing cached → honest 0%, not blank.
         assert_eq!(cache_hit_column(&Usage::default()), "0%");
         let no_cache = Usage {

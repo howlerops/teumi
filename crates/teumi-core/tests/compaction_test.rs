@@ -694,3 +694,202 @@ async fn compaction_attaches_bitmap_for_vision_models_only() {
         "the policy kill-switch must suppress the bitmap"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Review 2026-11-23: C2 (attachments), C6 (prune), C9 (recorded boundary)
+// ---------------------------------------------------------------------------
+
+fn picture() -> teumi_core::Attachment {
+    teumi_core::Attachment::Image {
+        media_type: "image/png".into(),
+        data: "aGVsbG8=".into(),
+    }
+}
+
+fn notes() -> teumi_core::Attachment {
+    teumi_core::Attachment::Document {
+        name: "notes.txt".into(),
+        text: "the notes".into(),
+    }
+}
+
+/// Attachments as comparable labels (`Attachment` has no `PartialEq`).
+fn labels(attachments: &[teumi_core::Attachment]) -> Vec<String> {
+    attachments
+        .iter()
+        .map(|a| match a {
+            teumi_core::Attachment::Image { data, .. } => format!("image:{data}"),
+            teumi_core::Attachment::Document { name, .. } => format!("document:{name}"),
+        })
+        .collect()
+}
+
+/// C2: the task (and its picture) is older than the kept tail, so it is
+/// summarized. The picture rides on the compact-state message instead of
+/// vanishing; a summarized document goes with its message.
+#[tokio::test]
+async fn an_image_of_a_summarized_task_stays_on_the_compact_state() {
+    let provider = scripted_provider();
+    let engine = engine(
+        provider.clone(),
+        compaction_config(4000, 0.4),
+        Arc::new(InMemoryStore::new()),
+    );
+    engine
+        .run_task_with_attachments(TASK, vec![picture(), notes()])
+        .await
+        .unwrap();
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4, "turn1 + turn2 + compaction call + turn3");
+    assert_eq!(
+        labels(&requests[1].messages[0].attachments),
+        labels(&[picture(), notes()]),
+        "before the compaction the task carries both"
+    );
+    let post = &requests[3].messages;
+    assert!(post[0].content.starts_with("Conversation compacted;"));
+    assert_eq!(
+        labels(&post[0].attachments),
+        labels(&[picture()]),
+        "mock-model is not a vision model, so no bitmap: only the user's image"
+    );
+}
+
+/// C2: a task that stays in the verbatim tail keeps every attachment in
+/// place across the in-run compaction.
+#[tokio::test]
+async fn attachments_of_a_task_in_the_kept_tail_survive_compaction() {
+    let store = Arc::new(InMemoryStore::new());
+    let mut config = compaction_config(4000, 0.4);
+    // Task, two (assistant, tool result) pairs: the resumed run's five
+    // items stay verbatim; the first run's two are what gets summarized.
+    config.compaction.tail_messages = 5;
+    let first = engine(
+        Arc::new(MockProvider::new().then_text("first answer")),
+        config.clone(),
+        store.clone(),
+    );
+    let id = first
+        .run_task("an earlier question")
+        .await
+        .unwrap()
+        .session_id;
+
+    let provider = scripted_provider();
+    let second = engine(provider.clone(), config, store);
+    second
+        .run_task_resuming_with_attachments(id, TASK, vec![picture(), notes()])
+        .await
+        .unwrap();
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4, "turn1 + turn2 + compaction call + turn3");
+    let post = &requests[3].messages;
+    assert!(post[0].content.starts_with("Conversation compacted;"));
+    assert!(post[0].attachments.is_empty(), "nothing summarized had one");
+    assert_eq!(post[1].role, Role::User);
+    assert_eq!(post[1].content, TASK);
+    assert_eq!(
+        labels(&post[1].attachments),
+        labels(&[picture(), notes()]),
+        "the rebuilt task message has its attachments back"
+    );
+    assert_eq!(
+        post.len(),
+        6,
+        "compact state + task + two call/result pairs"
+    );
+}
+
+/// C6: a tool call an earlier interrupt left unanswered is still in the log.
+/// The resume prunes it; the in-run compaction must not bring it back.
+#[tokio::test]
+async fn in_run_compaction_prunes_a_tool_call_left_unanswered_earlier() {
+    use teumi_core::SessionStore;
+    let store = Arc::new(InMemoryStore::new());
+    let id = store.create_session("interrupted").await.unwrap().id;
+    let dangling = teumi_core::Message {
+        role: Role::Assistant,
+        content: "looking".into(),
+        tool_calls: vec![ToolCall {
+            id: "dangling".into(),
+            name: "echo_tool".into(),
+            arguments: json!({}),
+        }],
+        tool_call_id: None,
+        attachments: Vec::new(),
+        provider_blocks: Vec::new(),
+    };
+    for event in [
+        SessionEvent::Task {
+            text: "an earlier question".into(),
+        },
+        SessionEvent::Message {
+            parent_id: None,
+            message: dangling,
+        },
+    ] {
+        store.append(id, &event).await.unwrap();
+    }
+    let mut config = compaction_config(4000, 0.4);
+    // Keeps the interrupted assistant message in the verbatim tail.
+    config.compaction.tail_messages = 6;
+    let provider = scripted_provider();
+    let engine = engine(provider.clone(), config, store);
+    engine.run_task_resuming(id, TASK).await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4, "turn1 + turn2 + compaction call + turn3");
+    for (n, request) in requests.iter().enumerate() {
+        if n == 2 {
+            continue; // the summarizer call carries rendered text only
+        }
+        let unanswered = request
+            .messages
+            .iter()
+            .flat_map(|m| m.tool_calls.iter())
+            .any(|c| c.id == "dangling");
+        assert!(!unanswered, "request {n} carries the unanswered call");
+    }
+    let post = &requests[3].messages;
+    assert_eq!(
+        post[1].content, "looking",
+        "its text is kept, its call is not"
+    );
+    assert!(post[1].tool_calls.is_empty());
+}
+
+/// C9: a resume under a different `tail_messages` setting rebuilds the tail
+/// the compaction actually kept (recorded in `summarized_events`), not the
+/// one the new setting would have kept.
+#[tokio::test]
+async fn resume_uses_the_recorded_boundary_when_the_tail_setting_changed() {
+    let provider = scripted_provider();
+    let store = Arc::new(InMemoryStore::new());
+    let first = engine(
+        provider.clone(),
+        compaction_config(4000, 0.4),
+        store.clone(),
+    );
+    let summary = first.run_task(TASK).await.unwrap();
+
+    let mut config = compaction_config(4000, 0.4);
+    // Was 1 when the compaction ran. Four would replay the two call/result
+    // pairs the summary already covers.
+    config.compaction.tail_messages = 4;
+    let provider2 = Arc::new(MockProvider::new().then_text("resumed answer"));
+    let second = engine(provider2.clone(), config, store);
+    second
+        .run_task_resuming(summary.session_id, "keep going")
+        .await
+        .unwrap();
+    let messages = &provider2.requests()[0].messages;
+    assert_eq!(
+        messages.len(),
+        3,
+        "compact state + the answer after it + the new task: {:?}",
+        messages.iter().map(|m| &m.content).collect::<Vec<_>>()
+    );
+    assert!(messages
+        .iter()
+        .all(|m| m.tool_calls.is_empty() && m.role != Role::Tool));
+}

@@ -1065,6 +1065,40 @@ async fn dropped_socket_redials_with_the_same_key_and_a_late_viewer_gets_a_snaps
     stop(task).await;
 }
 
+/// S3: every relayed hello used to queue a full attach from seq 0. A flood
+/// of them now costs a bounded number of snapshots, and the viewers that
+/// asked are still served.
+#[tokio::test]
+async fn a_hello_flood_is_answered_with_a_bounded_number_of_snapshots() {
+    let bridge = FakeBridge::start().await;
+    let (_state, _session, _key, task) = open_tunnel(
+        &bridge,
+        env_with(&[(HOST_TOKEN_ENV, "tok")]),
+        fast_timing(),
+        "flood",
+    )
+    .await;
+    eventually("the handshake snapshot", || bridge.snapshots() >= 1).await;
+    let before = bridge.snapshots();
+    for _ in 0..200 {
+        bridge.send_viewer_hello();
+    }
+    eventually("the flood's first snapshot", || bridge.snapshots() > before).await;
+    // Longer than the tunnel's minimum resync interval (one second): the
+    // coalesced trailing resync has run by now.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let sent = bridge.snapshots() - before;
+    assert!(
+        (1..=3).contains(&sent),
+        "200 hellos must cost a few snapshots, not 200 (got {sent})"
+    );
+    // A genuine late joiner is still served.
+    let before = bridge.snapshots();
+    bridge.send_viewer_hello();
+    eventually("the late viewer's snapshot", || bridge.snapshots() > before).await;
+    stop(task).await;
+}
+
 #[tokio::test]
 async fn a_refused_host_token_ends_the_tunnel_and_is_never_redialled() {
     let bridge = FakeBridge::start().await;

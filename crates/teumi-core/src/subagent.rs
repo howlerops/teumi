@@ -657,6 +657,89 @@ pub fn spend_meta(report: &ExploreReport) -> serde_json::Value {
     })
 }
 
+/// What a child run spent, for a parent that has no [`ExploreReport`] to
+/// read it from: a child whose run failed ([`failed_spend`]) or a background
+/// child that settled later ([`crate::BackgroundDelegate::uncharged`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChildSpend {
+    pub usage: crate::Usage,
+    pub turns: u32,
+    /// Priced spend in USD (0 without a price lookup).
+    pub spend_usd: f64,
+    /// The model that took most of the child's tokens ("" when unknown).
+    pub model: String,
+}
+
+impl ChildSpend {
+    /// The spend of a child that reported.
+    pub fn of(report: &ExploreReport) -> Self {
+        Self {
+            usage: report.usage,
+            turns: report.turns,
+            spend_usd: report.spend_usd,
+            model: report.model.clone(),
+        }
+    }
+
+    /// The same `ToolOutcome::meta` [`spend_meta`] builds for a report.
+    pub fn meta(&self) -> serde_json::Value {
+        serde_json::json!({
+            "delegated_spend_usd": self.spend_usd,
+            "delegated_model": self.model,
+        })
+    }
+
+    /// Add another child's spend (the model of the larger share stays).
+    pub fn add(&mut self, other: &ChildSpend) {
+        if other.usage.total() > self.usage.total() {
+            self.model = other.model.clone();
+        }
+        self.usage.input_tokens = self
+            .usage
+            .input_tokens
+            .saturating_add(other.usage.input_tokens);
+        self.usage.output_tokens = self
+            .usage
+            .output_tokens
+            .saturating_add(other.usage.output_tokens);
+        self.usage.cached_input_tokens = self
+            .usage
+            .cached_input_tokens
+            .saturating_add(other.usage.cached_input_tokens);
+        self.turns = self.turns.saturating_add(other.turns);
+        self.spend_usd += other.spend_usd;
+    }
+}
+
+/// A child run that failed after it had already used tokens. It reads as
+/// the error that stopped the run and carries what the run spent, so the
+/// parent can still charge it (see [`failed_spend`]).
+#[derive(Debug)]
+struct ChildRunFailed {
+    message: String,
+    spend: ChildSpend,
+}
+
+impl std::fmt::Display for ChildRunFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ChildRunFailed {}
+
+/// What a failed child run had spent before it failed. `None` for an error
+/// that is not a child run's, or a child that failed before its first
+/// billed turn.
+pub fn failed_spend(error: &Error) -> Option<ChildSpend> {
+    match error {
+        Error::Other(inner) => inner
+            .downcast_ref::<ChildRunFailed>()
+            .map(|failed| failed.spend.clone()),
+        _ => None,
+    }
+}
+
 /// Run one explore subagent (read-only, cheap tier, no persona).
 pub async fn explore(parent: &Engine, task: &str, budget_tokens: u64) -> Result<ExploreReport> {
     // `explore` opts out of the `subagent` role (H7c): it stays on the router.
@@ -1483,7 +1566,11 @@ impl ChildRow {
         if let Some(sink) = &sink {
             let (tokens, turns, is_error) = match &run {
                 Ok(summary) => (summary.usage.total(), summary.turns, false),
-                Err(_) => (0, 0, true),
+                // A failed run still spent what its meter counted.
+                Err(_) => {
+                    let (turns, tokens) = meter.snapshot();
+                    (tokens, turns, true)
+                }
             };
             sink(crate::ToolActivity::SubagentFinished {
                 id: id.clone(),
@@ -1500,7 +1587,28 @@ impl ChildRow {
             usage,
             turns,
             ..
-        } = run?;
+        } = match run {
+            Ok(summary) => summary,
+            Err(error) => {
+                // The turns billed before the failure are real spend: hand
+                // them to the caller with the error. An error before any
+                // billed turn passes through unchanged.
+                let usage = meter.usage();
+                if usage.total() == 0 {
+                    return Err(error);
+                }
+                let (turns, _) = meter.snapshot();
+                return Err(Error::Other(anyhow::Error::new(ChildRunFailed {
+                    message: error.to_string(),
+                    spend: ChildSpend {
+                        usage,
+                        turns,
+                        spend_usd: meter.spend_usd(),
+                        model: meter.main_model(),
+                    },
+                })));
+            }
+        };
         Ok(ExploreReport {
             brief: answer,
             usage,
@@ -1690,7 +1798,8 @@ pub(crate) fn child_approver(
 }
 
 /// Build the child `EngineConfig` for a subagent (D2: inherit, never widen).
-/// The child copies the parent's sandbox, hooks, cost cap and price lookup,
+/// The child copies the parent's sandbox, hooks and price lookup, gets what
+/// is left of the parent's cost cap,
 /// and its deny list is the UNION of the parent's and the persona's. The
 /// allow list is the persona's only (never inherited from the parent).
 pub(crate) fn child_config(
@@ -1742,8 +1851,15 @@ pub(crate) fn child_config(
         approval_hold: parent.approval_hold.clone(),
         sandbox: parent.sandbox,
         hooks: parent.hooks.clone(),
-        max_cost_usd: parent.max_cost_usd,
+        // What is left of the parent's cap when the child is spawned, not
+        // the whole cap again: `spent_usd` is the parent run's spend so far
+        // (set on the engine handle the spawning tool call received).
+        max_cost_usd: parent
+            .max_cost_usd
+            .map(|cap| (cap - parent.spent_usd).max(0.0)),
         price_lookup: parent.price_lookup.clone(),
+        max_output_tokens: parent.max_output_tokens,
+        output_limit_lookup: parent.output_limit_lookup.clone(),
         provider_lookup: parent.provider_lookup.clone(),
         on_tool_event,
         // Sub-agents inherit the parent's reasoning effort (H7a); no
@@ -2032,6 +2148,67 @@ mod tests {
             ask.contains("token budget (10000 weighted tokens)"),
             "{ask}"
         );
+    }
+
+    /// C4: a child that fails after a billed turn hands its spend back with
+    /// the error, and the error still reads as the one that stopped it.
+    #[tokio::test]
+    async fn a_child_that_fails_mid_run_reports_what_it_spent() {
+        // One billed tool turn, then the script is dry: turn two errors.
+        let mock = Arc::new(MockProvider::new().then_response(cached_tool_turn()));
+        let mut parent = engine_on(&mock);
+        parent.config.price_lookup = Some(Arc::new(|_: &str| Some((1.0, 0.0))));
+        let events: Arc<std::sync::Mutex<Vec<crate::ToolActivity>>> = Default::default();
+        let sink = Arc::clone(&events);
+        parent.config.on_tool_event = Some(Arc::new(move |activity| {
+            sink.lock().unwrap().push(activity);
+        }));
+        let err = delegate_labeled(
+            ChildOwner::default(),
+            "partner · work",
+            &parent,
+            "do the work",
+            None,
+            None,
+            1_000_000,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("mock script exhausted"), "{err}");
+        let spent = failed_spend(&err).expect("the failed child's spend");
+        assert_eq!(spent.usage.total(), 50_100);
+        assert_eq!(spent.turns, 1);
+        assert!(spent.spend_usd > 0.0, "priced: {spent:?}");
+        assert_eq!(spent.model, "claude-haiku-4-5");
+        // The finished event no longer says a failed child used nothing.
+        let finished = events.lock().unwrap().iter().find_map(|a| match a {
+            crate::ToolActivity::SubagentFinished {
+                tokens,
+                turns,
+                is_error,
+                ..
+            } => Some((*tokens, *turns, *is_error)),
+            _ => None,
+        });
+        assert_eq!(finished, Some((50_100, 1, true)));
+
+        // A child that fails before any billed turn passes its error through.
+        let parent = engine_on(&Arc::new(MockProvider::new()));
+        let err = delegate_labeled(
+            ChildOwner::default(),
+            "partner · work",
+            &parent,
+            "do the work",
+            None,
+            None,
+            1_000_000,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Provider { .. }), "{err:?}");
+        assert!(failed_spend(&err).is_none());
     }
 
     fn one_turn_partner() -> crate::PersonaSpec {
@@ -2436,6 +2613,15 @@ mod tests {
         assert_eq!(child.sandbox, crate::SandboxPolicy::Bubblewrap);
         assert_eq!(child.hooks, parent.hooks);
         assert_eq!(child.max_cost_usd, Some(1.0));
+        // The parent run had spent some of its cap when it spawned the
+        // child: the child gets the rest, never below zero.
+        let mut spent = strict_parent_config();
+        spent.spent_usd = 0.75;
+        let later = child_config(&spent, None, None, 5_000, None);
+        assert_eq!(later.max_cost_usd, Some(0.25));
+        spent.spent_usd = 3.0;
+        let broke = child_config(&spent, None, None, 5_000, None);
+        assert_eq!(broke.max_cost_usd, Some(0.0));
         let parent_lookup = parent.price_lookup.as_ref().expect("parent lookup");
         let child_lookup = child.price_lookup.as_ref().expect("child lookup inherited");
         assert!(Arc::ptr_eq(parent_lookup, child_lookup));

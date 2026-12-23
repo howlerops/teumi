@@ -50,6 +50,9 @@ export type InviteRow = {
   uses: number;
 };
 
+// What a redeemed ticket grants: the role, and the invite it came from.
+export type TicketGrant = { role: Role; invite_id: string; invite_expires_at: number };
+
 export type PushRow = {
   id: string;
   endpoint: string;
@@ -153,6 +156,12 @@ export class Directory extends DurableObject<RunsEnv> {
         viewer_key TEXT NOT NULL,
         role TEXT NOT NULL,
         expires_at INTEGER NOT NULL)`);
+      // Added after the first deployments: which invite a ticket came from
+      // (so its socket can be closed when the invite is revoked or expires),
+      // and the viewer key an invite was last redeemed for (so a revoke
+      // finds the session object even after the session is deregistered).
+      this.addColumn("tickets", "invite_id TEXT");
+      this.addColumn("invites", "viewer_key TEXT");
       this.sql.exec(`CREATE TABLE IF NOT EXISTS auth_attempts (
         ip TEXT PRIMARY KEY,
         window_start INTEGER NOT NULL,
@@ -286,6 +295,12 @@ export class Directory extends DurableObject<RunsEnv> {
     return this.sql.exec<SessionRow>("SELECT * FROM sessions ORDER BY updated_at DESC, rowid DESC").toArray();
   }
 
+  // ALTER TABLE has no IF NOT EXISTS: a second run fails with "duplicate
+  // column", which is the already-migrated case.
+  private addColumn(table: string, column: string): void {
+    try { this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`); } catch { /* already there */ }
+  }
+
   // --- invites ---
 
   async createInvite(row: InviteRow): Promise<void> {
@@ -302,11 +317,25 @@ export class Directory extends DurableObject<RunsEnv> {
     return rows;
   }
 
-  // Returns false when no such invite exists.
-  async revokeInvite(id: string): Promise<boolean> {
-    const existed = this.sql.exec("SELECT 1 AS one FROM invites WHERE id = ?", id).toArray().length > 0;
-    if (existed) this.sql.exec("UPDATE invites SET revoked = 1 WHERE id = ?", id);
-    return existed;
+  // Returns null when no such invite exists. Otherwise the viewer keys whose
+  // session objects may hold sockets opened with this invite (the key it was
+  // last redeemed for, and its session's current key), so the caller can
+  // close them: marking the row only stops NEW tickets.
+  async revokeInvite(id: string): Promise<{ viewer_keys: string[] } | null> {
+    const invite = this.sql
+      .exec<{ session_id: string; viewer_key: string | null }>("SELECT session_id, viewer_key FROM invites WHERE id = ?", id)
+      .toArray()[0];
+    if (!invite) return null;
+    this.sql.exec("UPDATE invites SET revoked = 1 WHERE id = ?", id);
+    // Tickets not yet redeemed die with the invite.
+    this.sql.exec("DELETE FROM tickets WHERE invite_id = ?", id);
+    const keys = new Set<string>();
+    if (invite.viewer_key) keys.add(invite.viewer_key);
+    const session = this.sql
+      .exec<{ viewer_key: string }>("SELECT viewer_key FROM sessions WHERE id = ?", invite.session_id)
+      .toArray()[0];
+    if (session) keys.add(session.viewer_key);
+    return { viewer_keys: [...keys] };
   }
 
   // Redeems a valid invite for a one-time ticket (60 s). Returns null when
@@ -323,24 +352,30 @@ export class Directory extends DurableObject<RunsEnv> {
     this.sql.exec("DELETE FROM tickets WHERE expires_at <= ?", now);
     const ticket = randomHex(32);
     this.sql.exec(
-      "INSERT INTO tickets (ticket, viewer_key, role, expires_at) VALUES (?, ?, ?, ?)",
-      ticket, session.viewer_key, invite.role, now + TICKET_TTL_MS,
+      "INSERT INTO tickets (ticket, viewer_key, role, expires_at, invite_id) VALUES (?, ?, ?, ?, ?)",
+      ticket, session.viewer_key, invite.role, now + TICKET_TTL_MS, inviteId,
     );
-    this.sql.exec("UPDATE invites SET uses = uses + 1 WHERE id = ?", inviteId);
+    this.sql.exec("UPDATE invites SET uses = uses + 1, viewer_key = ? WHERE id = ?", session.viewer_key, inviteId);
     return { ticket, viewer_key: session.viewer_key, role: invite.role };
   }
 
   // Single use: the row is deleted whether or not the ticket still matches.
-  // Returns the role only when the viewer key matches and the ticket is
-  // unexpired.
-  async redeemTicket(ticket: string, viewerKey: string, now: number): Promise<Role | null> {
+  // Returns the grant only when the viewer key matches, the ticket is
+  // unexpired and its invite is still valid NOW (a revoke or an expiry
+  // between the ticket and the upgrade refuses it). The invite id and its
+  // expiry go with the grant: the session object tags the socket with them
+  // and closes it when the invite is revoked or runs out. A ticket with no
+  // invite id (issued by an older version, at most 60 s before) is refused.
+  async redeemTicket(ticket: string, viewerKey: string, now: number): Promise<TicketGrant | null> {
     const row = this.sql
-      .exec<{ viewer_key: string; role: Role; expires_at: number }>(
-        "SELECT viewer_key, role, expires_at FROM tickets WHERE ticket = ?", ticket)
+      .exec<{ viewer_key: string; role: Role; expires_at: number; invite_id: string | null }>(
+        "SELECT viewer_key, role, expires_at, invite_id FROM tickets WHERE ticket = ?", ticket)
       .toArray()[0];
     this.sql.exec("DELETE FROM tickets WHERE ticket = ?", ticket);
-    if (!row || row.viewer_key !== viewerKey || row.expires_at <= now) return null;
-    return row.role;
+    if (!row || row.viewer_key !== viewerKey || row.expires_at <= now || !row.invite_id) return null;
+    const invite = await this.activeInvite(row.invite_id, now);
+    if (!invite) return null;
+    return { role: row.role, invite_id: invite.id, invite_expires_at: invite.expires_at };
   }
 
   // --- web push ---

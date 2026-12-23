@@ -239,6 +239,14 @@ export { Directory };
 // Set only by the router on /ws/ upgrades; any client-sent copy is removed.
 const GRANT_HEADER = "x-modron-grant";
 const GRANTS = new Set(["owner", "viewer", "approver"]);
+// With an invite grant the router also hands over the invite's id and its
+// expiry (unix ms), the same way: the object tags the socket with both, so
+// a revoke or the expiry can close it. Client-sent copies are removed.
+const INVITE_HEADER = "x-modron-invite";
+const INVITE_EXPIRY_HEADER = "x-modron-invite-exp";
+// Close code for a socket whose invite was revoked or ran out (1008 =
+// policy violation).
+const INVITE_ENDED_CODE = 1008;
 
 // --- web app (/app/*, static assets) ---
 
@@ -304,6 +312,24 @@ export class SessionBridge extends DurableObject {
     for (const tag of this.state.getTags(ws)) { if (tag.startsWith("grant:")) return tag.slice(6); }
     return "legacy";
   }
+  // Unix ms after which an invite socket must be closed; null for sockets
+  // that are not bound to an invite (owner, legacy, agent).
+  expiryOf(ws: WebSocket): number | null {
+    for (const tag of this.state.getTags(ws)) {
+      if (tag.startsWith("exp:")) return Number(tag.slice(4));
+    }
+    return null;
+  }
+  closeEnded(ws: WebSocket, reason: string) {
+    try { ws.close(INVITE_ENDED_CODE, reason); } catch { /* gone */ }
+  }
+  // RPC from the router when an invite is revoked: every socket opened with
+  // it is closed at once. Returns how many were open.
+  async closeInviteSockets(inviteId: string): Promise<number> {
+    const sockets = this.state.getWebSockets("invite:" + inviteId);
+    for (const ws of sockets) this.closeEnded(ws, "invite revoked");
+    return sockets.length;
+  }
   viewers() { return this.state.getWebSockets("role:viewer"); }
   agentSocket() { return this.state.getWebSockets("role:agent").at(-1) ?? null; }
 
@@ -362,6 +388,15 @@ export class SessionBridge extends DurableObject {
       } else {
         next = next === null ? idleSince : Math.min(next, idleSince);
       }
+    }
+
+    // 4) Invite sockets past their invite's expiry are closed; the alarm
+    // comes back for the next one still open.
+    for (const ws of this.viewers()) {
+      const expiry = this.expiryOf(ws);
+      if (expiry === null) continue;
+      if (expiry <= now) this.closeEnded(ws, "invite expired");
+      else next = next === null ? expiry : Math.min(next, expiry);
     }
 
     if (next !== null) await this.state.storage.setAlarm(next);
@@ -553,7 +588,16 @@ export class SessionBridge extends DurableObject {
         return new Response("unauthorized", { status: 401 });
       }
       if (grant !== null && !GRANTS.has(grant)) return new Response("unauthorized", { status: 401 });
+      // An invite grant (viewer or approver) is bound to its invite: without
+      // the id and a live expiry the socket could not be closed later, so
+      // the upgrade is refused.
+      const invite = role === "viewer" ? request.headers.get(INVITE_HEADER) : null;
+      const inviteExpiry = Number(request.headers.get(INVITE_EXPIRY_HEADER));
+      const byInvite = grant === "viewer" || grant === "approver";
       const now = Date.now();
+      if (byInvite && (invite === null || !INVITE_ID_RE.test(invite) || !Number.isFinite(inviteExpiry) || inviteExpiry <= now)) {
+        return new Response("unauthorized", { status: 401 });
+      }
       await this.state.storage.put("seen:" + role, now);
       await this.ensureAlarmAt(now + BUFFER_IDLE_MS);
       const pair = new WebSocketPair();
@@ -561,6 +605,11 @@ export class SessionBridge extends DurableObject {
       // secret key is never stored.
       const tags = ["role:" + role, "key:" + (role === "agent" ? "agent" : key)];
       if (role === "viewer") tags.push("grant:" + (grant ?? "legacy"));
+      if (byInvite) {
+        tags.push("invite:" + invite, "exp:" + inviteExpiry);
+        // The alarm closes the socket when the invite runs out.
+        await this.ensureAlarmAt(inviteExpiry);
+      }
       this.state.acceptWebSocket(pair[1], tags);
       return new Response(null, { status: 101, webSocket: pair[0] });
     }
@@ -573,6 +622,13 @@ export class SessionBridge extends DurableObject {
     const key = this.keyOf(ws);
     if (!key) return;
     const role = this.roleOf(ws);
+    // An invite socket past its expiry sends nothing more, whether or not
+    // the alarm has closed it yet.
+    const expiry = this.expiryOf(ws);
+    if (expiry !== null && expiry <= Date.now()) {
+      this.closeEnded(ws, "invite expired");
+      return;
+    }
     if (typeof message !== "string") {
       try { ws.send(JSON.stringify({ type: "note", text: "binary frames are not supported - dropped" })); } catch { /* gone */ }
       return;
@@ -965,10 +1021,15 @@ async function handleInvites(request: Request, env: Env, path: string): Promise<
   if (m) {
     if (request.method !== "DELETE") return plainResponse(405, "method not allowed");
     if (!INVITE_ID_RE.test(m[1])) return plainResponse(400, "invalid invite id");
-    const existed = await dir.revokeInvite(m[1]);
-    return existed
-      ? new Response(null, { status: 204, headers: { "cache-control": "no-store" } })
-      : plainResponse(404, "not found");
+    const revoked = await dir.revokeInvite(m[1]);
+    if (revoked === null) return plainResponse(404, "not found");
+    // Revoking also ends the sockets already open with this invite: the
+    // session object closes every socket tagged with its id.
+    for (const viewerKey of revoked.viewer_keys) {
+      if (!KEY_RE.test(viewerKey)) continue;
+      await env.BRIDGE.get(env.BRIDGE.idFromName(viewerKey)).closeInviteSockets(m[1]);
+    }
+    return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
   }
   return plainResponse(404, "not found");
 }
@@ -1012,26 +1073,42 @@ async function handleInviteLink(request: Request, env: Env, token: string): Prom
 // Grant for a viewer socket: a redeemed ticket (role from the invite), the
 // owner cookie, or, with the portal off, nothing (the share key alone, as
 // before). Anything else is 401 when the portal is on.
-type Grant = { role: "owner" | "viewer" | "approver" | null };
+type Grant = { role: "owner" | "viewer" | "approver" | null; invite?: { id: string; expires_at: number } };
 async function viewerGrant(request: Request, env: Env, key: string): Promise<Grant | Response> {
   const ticket = new URL(request.url).searchParams.get("ticket");
   if (ticket !== null) {
     const denied = plainResponse(403, "ticket is not valid");
     if (!TICKET_RE.test(ticket)) return denied;
-    const role = await directory(env).redeemTicket(ticket, key, Date.now());
-    return role === null ? denied : { role };
+    const granted = await directory(env).redeemTicket(ticket, key, Date.now());
+    return granted === null
+      ? denied
+      : { role: granted.role, invite: { id: granted.invite_id, expires_at: granted.invite_expires_at } };
   }
   if (!env.OWNER_TOKEN) return { role: null };
-  if (await ownerCookieLive(request, env)) return { role: "owner" };
+  if (await ownerCookieLive(request, env)) {
+    // The cookie rides on every upgrade a browser makes to this host,
+    // whatever page asked for it (SameSite does not cover every case, and
+    // websockets are not subject to CORS). So the owner grant also needs
+    // the page to be this bridge's own: an Origin header equal to this
+    // origin. A client with no cookie (ticket, or portal off) is not asked.
+    if (!sameOriginWrite(request)) return plainResponse(403, "cross-origin websocket refused");
+    return { role: "owner" };
+  }
   return plainResponse(401, "unauthorized");
 }
 
-// Copy of the request with the grant header set to `role` (or none). Any
-// client-supplied copy is removed first.
-function withGrant(request: Request, role: string | null): Request {
+// Copy of the request with the grant headers set from `grant`. Any
+// client-supplied copies are removed first.
+function withGrant(request: Request, grant: Grant): Request {
   const headers = new Headers(request.headers);
   headers.delete(GRANT_HEADER);
-  if (role !== null) headers.set(GRANT_HEADER, role);
+  headers.delete(INVITE_HEADER);
+  headers.delete(INVITE_EXPIRY_HEADER);
+  if (grant.role !== null) headers.set(GRANT_HEADER, grant.role);
+  if (grant.invite) {
+    headers.set(INVITE_HEADER, grant.invite.id);
+    headers.set(INVITE_EXPIRY_HEADER, String(grant.invite.expires_at));
+  }
   return new Request(request, { headers });
 }
 
@@ -1122,6 +1199,7 @@ async function handlePushSubscribe(request: Request, env: Env): Promise<Response
 // returns a value to a browser; only the host route returns values, and only
 // with the HOST_TOKEN bearer.
 
+// Also the rule for a cookie-authenticated websocket upgrade (viewerGrant).
 function sameOriginWrite(request: Request): boolean {
   const origin = request.headers.get("origin");
   return origin !== null && origin === new URL(request.url).origin;
@@ -1646,7 +1724,7 @@ const router: ExportedHandler<Env> = {
       // upgrade, and the grant travels to the object in a header.
       const grant = await viewerGrant(request, env, m[1]);
       if (grant instanceof Response) return grant;
-      return env.BRIDGE.get(env.BRIDGE.idFromName(m[1])).fetch(withGrant(request, grant.role));
+      return env.BRIDGE.get(env.BRIDGE.idFromName(m[1])).fetch(withGrant(request, grant));
     }
     return new Response("teumi bridge - see cloud/bridge/README.md", { status: 404 });
   },

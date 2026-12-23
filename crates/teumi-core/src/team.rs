@@ -834,15 +834,19 @@ impl Team<'_> {
                 spend_usd: child.spend_usd,
                 item,
             },
-            Err(err) => WorkerRun {
-                label,
-                ok: false,
-                brief: err.to_string(),
-                worktree: Some(path),
-                usage: Usage::default(),
-                spend_usd: 0.0,
-                item,
-            },
+            Err(err) => {
+                // A worker that failed mid-run still spent tokens.
+                let spent = subagent::failed_spend(&err).unwrap_or_default();
+                WorkerRun {
+                    label,
+                    ok: false,
+                    brief: err.to_string(),
+                    worktree: Some(path),
+                    usage: spent.usage,
+                    spend_usd: spent.spend_usd,
+                    item,
+                }
+            }
         }
     }
 

@@ -765,18 +765,24 @@ fn apply(client: &RemoteClient, action: UiAction) {
         }
         UiAction::Queue(text) => client.enqueue(text),
         UiAction::Dequeue(index) => client.dequeue(u32::try_from(index).unwrap_or(u32::MAX)),
-        UiAction::Decide(index) => {
-            let snapshot = client.state();
-            let answer = snapshot
-                .pending_approval
-                .as_ref()
-                .and_then(|p| p.options.get(index).map(|o| (p.request_id.clone(), o.decision)));
-            match answer {
-                Some((request_id, decision)) => client.approve(request_id, decision),
-                None => Ok(()),
+        // The answer is for the request the user saw. When that request is
+        // no longer pending (answered elsewhere, timed out, or replaced by
+        // the next call) the decision is dropped, never applied to another.
+        UiAction::Decide { request_id, decision } => {
+            if client.approval_pending(&request_id) {
+                client.approve(request_id, decision)
+            } else {
+                Ok(())
             }
         }
-        UiAction::DenySteer(text) => client.deny_and_steer(text),
+        UiAction::DenySteer { request_id, text } => {
+            let denied = if client.approval_pending(&request_id) {
+                client.approve(request_id, teumi_protocol::Decision::Deny)
+            } else {
+                Ok(())
+            };
+            denied.and_then(|()| client.send_message(text))
+        }
         UiAction::DecidePlan { approve, note } => {
             // PLAN_DECISION_LABELS is in protocol order: approve, then revise.
             let index = if approve { 0 } else { 1 };
@@ -990,9 +996,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
                     let size = bytes.len() as u64;
                     let label = crate::chat::chip_label(&name, size);
                     crate::chat::stage(crate::chat::Staged { name, bytes: size, wire });
-                    client.note_local_error(format!(
-                        "attached {label} (goes with your next message)"
-                    ));
+                    client.note_local_error(teumi_mobile_core::view::attached_note(&label));
                 }
                 Err(reason) => client.note_local_error(reason),
             }
@@ -1272,13 +1276,13 @@ mod stall_tests {
     }
 }
 
-/// Shown when a clipboard image is removed with Backspace.
-const ATTACH_REMOVED_NOTE: &str = "image removed";
+// The attachment notes are the core's words (shared with every target).
+use teumi_mobile_core::view::ATTACH_REMOVED_NOTE;
+#[cfg(not(target_arch = "wasm32"))]
+use teumi_mobile_core::view::CLIPBOARD_EMPTY_NOTE;
 /// The web host has no clipboard read: Ctrl+V there says so.
 #[cfg(target_arch = "wasm32")]
-const CLIPBOARD_TEXT_NOTE: &str = "clipboard has text, not an image: paste it with the terminal";
-#[cfg(not(target_arch = "wasm32"))]
-const CLIPBOARD_EMPTY_NOTE: &str = "clipboard is empty";
+use teumi_mobile_core::view::CLIPBOARD_TEXT_NOTE;
 
 /// Ctrl+V: reads the clipboard and stages an image as a chip. Returns the
 /// note the status line shows. Runs the OS clipboard tools (bounded at 2 s
@@ -1294,7 +1298,7 @@ fn paste_clipboard() -> String {
                         let size = bytes.len() as u64;
                         let label = crate::chat::chip_label(&name, size);
                         crate::chat::stage(crate::chat::Staged { name, bytes: size, wire });
-                        format!("attached {label} (goes with your next message)")
+                        teumi_mobile_core::view::attached_note(&label)
                     }
                     Err(reason) => reason,
                 }

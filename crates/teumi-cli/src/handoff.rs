@@ -133,15 +133,48 @@ fn has_remote(dir: &Path, remote: &str) -> bool {
     git_try(dir, &["remote", "get-url", remote]).is_some()
 }
 
-pub(crate) fn scratch_dir(label: &str) -> PathBuf {
+/// Create a private scratch directory under the temp dir and return it.
+///
+/// The temp dir is shared with other users and the name is guessable, so
+/// the directory is created exclusively (an existing path, which another
+/// user could have planted, is never adopted: the next name is tried) and
+/// with mode 0700 on unix, so the session files unpacked into it are not
+/// readable by others.
+pub(crate) fn scratch_dir(label: &str) -> Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    std::env::temp_dir().join(format!(
-        "teumi-handoff-{label}-{}-{nanos}",
-        std::process::id()
-    ))
+    scratch_dir_in(&std::env::temp_dir(), label, nanos)
+}
+
+fn scratch_dir_in(base: &Path, label: &str, nanos: u128) -> Result<PathBuf> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    for attempt in 0..16u128 {
+        let path = base.join(format!(
+            "teumi-handoff-{label}-{}-{}",
+            std::process::id(),
+            nanos + attempt
+        ));
+        // Not recursive: `create` fails when the path exists.
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("could not create scratch dir {}", path.display()))
+            }
+        }
+    }
+    bail!(
+        "could not create a scratch dir under {}: every candidate name exists",
+        base.display()
+    )
 }
 
 /// Writes the session bundle (the allow-listed store files, as a tar) into
@@ -261,8 +294,7 @@ pub async fn export(
         .to_string();
 
     // Bundle: allow-listed store files as a tar, stored as one blob.
-    let scratch = Cleanup(scratch_dir(&id.to_string()));
-    std::fs::create_dir_all(&scratch.0)?;
+    let scratch = Cleanup(scratch_dir(&id.to_string())?);
     let tar_path = bundle_tar(store_root, id, &scratch.0)?;
     let blob = git(&top, &["hash-object", "-w", &tar_path.to_string_lossy()])?;
     let bundle_index = Cleanup(gitdir.join(format!("teumi-handoff-{id}-bundle.index")));
@@ -491,8 +523,7 @@ pub async fn import(
         .with_context(|| format!("no bundle ref {bundle_ref} here"))?;
 
     // Unpack the bundle; only the allow-listed names are accepted.
-    let scratch = Cleanup(scratch_dir(&format!("import-{id}")));
-    std::fs::create_dir_all(&scratch.0)?;
+    let scratch = Cleanup(scratch_dir(&format!("import-{id}"))?);
     let tar_path = scratch.0.join(bundle_name(id));
     let tar_bytes = git_env(
         &top,
@@ -845,6 +876,27 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use teumi_core::ApprovalMode;
+
+    /// T12: the scratch dir is new, private, and never an existing path.
+    #[test]
+    fn scratch_dir_is_created_exclusively_and_private() {
+        let base = tempfile::tempdir().unwrap();
+        let first = scratch_dir_in(base.path(), "x", 7).unwrap();
+        assert!(first.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&first).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        // The same candidate name now exists (as if planted): it is not
+        // adopted, and what was in it is left alone.
+        std::fs::write(first.join("planted"), "x").unwrap();
+        let second = scratch_dir_in(base.path(), "x", 7).unwrap();
+        assert_ne!(first, second);
+        assert!(std::fs::read_dir(&second).unwrap().next().is_none());
+        assert!(first.join("planted").exists());
+    }
 
     fn git_ok(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")

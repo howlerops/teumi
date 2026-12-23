@@ -1428,9 +1428,22 @@ pub struct LiveState {
     pub turn_tools: Vec<ToolEvent>,
     /// Live swarm rows.
     pub subagents: Vec<WireSwarmRow>,
-    /// The approval awaiting a decision, if any.
+    /// The approval at the front of the queue, if any. Always filled when
+    /// one is waiting, whatever `pending_approvals` holds: older clients
+    /// read only this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_approval: Option<PendingApproval>,
+    /// Every approval awaiting a decision, oldest first, when more than one
+    /// is waiting (a parent and its background children can ask at the same
+    /// time). Its first entry is `pending_approval`. UI effect on attach:
+    /// the client's approval queue is replaced by this list, in order, so
+    /// each request is shown as the ones before it resolve; no
+    /// `ApprovalRequested` is sent again for them. Omitted when zero or one
+    /// is waiting, and by older servers: the client then queues
+    /// `pending_approval` alone. An older client ignores the field and
+    /// shows only the front request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_approvals: Vec<PendingApproval>,
     /// Cumulative usage across the session.
     pub cumulative_usage: Usage,
     /// Current model/provider labels.
@@ -2593,6 +2606,47 @@ mod tests {
             assert_eq!(json["kind"], tag);
             assert_eq!(json["text"], "done: abc");
         }
+    }
+
+    /// S6: the list of queued approvals is additive. It is absent when
+    /// empty, a snapshot from an older server (no list) still loads, and an
+    /// older client that knows only `pending_approval` still finds it.
+    #[test]
+    fn live_state_pending_approvals_is_optional_on_the_wire() {
+        let ask = |id: &str| PendingApproval {
+            request_id: id.into(),
+            call: ToolCall {
+                id: format!("call-{id}"),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "ls"}),
+            },
+            agent: None,
+            deadline_ms: None,
+        };
+        let one = LiveState {
+            pending_approval: Some(ask("a")),
+            ..LiveState::default()
+        };
+        let json = serde_json::to_value(&one).unwrap();
+        assert!(json.get("pending_approvals").is_none());
+
+        let two = LiveState {
+            pending_approval: Some(ask("a")),
+            pending_approvals: vec![ask("a"), ask("b")],
+            ..LiveState::default()
+        };
+        let json = serde_json::to_value(&two).unwrap();
+        assert_eq!(json["pending_approval"]["request_id"], "a");
+        assert_eq!(json["pending_approvals"][1]["request_id"], "b");
+        let back: LiveState = serde_json::from_value(json).unwrap();
+        assert_eq!(back, two);
+
+        let old: LiveState = serde_json::from_value(serde_json::json!({
+            "pending_approval": serde_json::to_value(ask("a")).unwrap()
+        }))
+        .unwrap();
+        assert!(old.pending_approvals.is_empty());
+        assert_eq!(old.pending_approval.unwrap().request_id, "a");
     }
 
     /// A WakeWire omits `every_minutes` for a one-shot, and LiveState.wake is

@@ -919,6 +919,51 @@ async fn child_asks_carry_the_agent_label_and_share_allow_all() {
     ));
 }
 
+/// S6: two asks queued at once are both in the live projection a snapshot
+/// carries (the single field stays the front one), and resolving the first
+/// leaves the second as the front.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_state_lists_every_queued_approval() {
+    let (hub, id) = test_hub();
+    let handle = hub.handle(&id).unwrap();
+    let (_done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    hub.start_run(id, completing_run(id, done_rx)).unwrap();
+    let mut rx = handle.subscribe();
+
+    let mut gates = Vec::new();
+    let mut ids = Vec::new();
+    for call_id in ["c1", "c2"] {
+        let parked = Arc::clone(&handle);
+        let call = child_call(call_id);
+        gates.push(tokio::spawn(async move {
+            parked.approve_gate(&call, Some("delegate"))
+        }));
+        ids.push(next_approval_request(&mut rx).await);
+    }
+
+    let live = handle.live_state();
+    let front = live.pending_approval.expect("the front request");
+    assert_eq!(front.request_id, ids[0]);
+    let listed: Vec<String> = live
+        .pending_approvals
+        .iter()
+        .map(|p| p.request_id.clone())
+        .collect();
+    assert_eq!(listed, ids, "both queued requests, oldest first");
+
+    handle.resolve(&ids[0], Decision::Deny).unwrap();
+    let live = handle.live_state();
+    assert_eq!(live.pending_approval.unwrap().request_id, ids[1]);
+    assert!(
+        live.pending_approvals.is_empty(),
+        "one request left: the single field says it all"
+    );
+    handle.resolve(&ids[1], Decision::Deny).unwrap();
+    for gate in gates {
+        assert!(!gate.await.unwrap());
+    }
+}
+
 /// H3b: no approver outlives its run. A child asking after the run ended is
 /// refused without a prompt; a child parked when the run ends is denied.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -125,12 +125,21 @@ pub fn script() -> Vec<(u64, ViewModelSnapshot)> {
     let model =
         row(TranscriptEntry::Model { model: "claude-opus-5".into(), reason: "default".into() });
     let reading = "Reading the router and its tests; ";
+    // The status tail as the core builds it: tokens, the turn and tool
+    // counts (the shared labels), then the approval mode.
+    let status = |tokens: &str, turns: u32| {
+        format!(
+            "{tokens} tok \u{b7} {} \u{b7} {} \u{b7} ask",
+            teumi_view::turns_label(turns),
+            teumi_view::tools_label(0)
+        )
+    };
     vec![
-        (0, snap("0 tok \u{b7} ask", false, "", vec![task.clone()], false)),
-        (800, snap("1.2k tok \u{b7} ask", true, "Reading the router ", vec![task.clone()], false)),
-        (2_500, snap("2.4k tok \u{b7} ask", true, reading, vec![task.clone()], false)),
-        (4_500, snap("2.4k tok \u{b7} ask", true, reading, vec![task.clone()], true)),
-        (7_000, snap("6.1k tok \u{b7} ask", false, "", vec![task, reply, model], false)),
+        (0, snap(&status("0", 0), false, "", vec![task.clone()], false)),
+        (800, snap(&status("1.2k", 0), true, "Reading the router ", vec![task.clone()], false)),
+        (2_500, snap(&status("2.4k", 0), true, reading, vec![task.clone()], false)),
+        (4_500, snap(&status("2.4k", 0), true, reading, vec![task.clone()], true)),
+        (7_000, snap(&status("6.1k", 1), false, "", vec![task, reply, model], false)),
     ]
 }
 

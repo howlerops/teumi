@@ -34,6 +34,7 @@ use teumi_mobile_core::{
     parse_shell_input, ApprovalModeWire, Effort, Phase, RenderedRow, SandboxPolicy,
     ViewModelSnapshot,
 };
+use teumi_protocol::Decision;
 use teumi_view::{TranscriptEntry, COMPOSER_PLACEHOLDER, QUEUE_LABEL, STOP_LABEL};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
@@ -62,11 +63,19 @@ pub enum UiAction {
     /// Remove one queued message by position (0 = next to run). Backspace on
     /// an empty composer, or a tap on a web chip.
     Dequeue(usize),
-    /// Index into the pending approval's `options` (protocol order).
-    Decide(usize),
-    /// "Type to deny and steer": deny the pending approval and send the
-    /// composer text to the model as a steer.
-    DenySteer(String),
+    /// One decision on the approval the user saw, named by its request id:
+    /// the driver drops it when that request is no longer the pending one,
+    /// so a late key can never answer a different call.
+    Decide {
+        request_id: String,
+        decision: Decision,
+    },
+    /// "Type to deny and steer": deny the approval the user saw (when it is
+    /// still pending) and send the composer text to the model as a steer.
+    DenySteer {
+        request_id: String,
+        text: String,
+    },
     /// Answer the proposed plan; `note` is the revise text (None when empty).
     DecidePlan {
         approve: bool,
@@ -722,6 +731,8 @@ pub struct KeyFacts {
     pub approval_options: Option<usize>,
     /// Whether a proposed plan waits for a decision.
     pub plan_pending: bool,
+    /// The web target: the tool detail panel does not take the keyboard.
+    pub web: bool,
     /// Messages held for the next run (the queue chips).
     pub queued: usize,
     /// The screen on top of the stack (Chat unless another is open).
@@ -742,7 +753,8 @@ pub struct KeyFacts {
     pub selected_index: usize,
     /// The model Enter would switch to (Models only).
     pub selected_model: Option<String>,
-    /// The sub-agent Ctrl+A opens.
+    /// The sub-agent Ctrl+A opens: the first one from Chat, the one after
+    /// the open agent from the agent screen.
     pub first_agent: Option<String>,
     /// Whether the open agent still takes a steer or a kill (Agent only).
     pub agent_live: bool,
@@ -867,6 +879,9 @@ pub enum Routed {
     Scroll(ScrollStep),
     /// The key became an action.
     Action(UiAction),
+    /// The key decides the shown approval: an index into its options
+    /// (protocol order). The host names the request ([`UiAction::Decide`]).
+    Decide(usize),
     /// Esc on an idle composer with text: the text goes (chips stay).
     ClearDraft,
     /// The key is a screen step (Sessions, Settings, and the Ctrl+O / F2
@@ -890,8 +905,10 @@ pub enum Routed {
 /// opens Help. Enter otherwise reaches the composer (Alt marks a queue);
 /// Backspace on an empty composer with messages queued removes the last one;
 /// a chord passes; Esc interrupts; with an approval pending, y / a / n decide
-/// its options and every other key is the composer's; with a plan pending, y
-/// approves and r revises with the trimmed composer text as the note.
+/// its options and every other key is the composer's; with a plan pending and
+/// an empty composer, y approves and r revises; with a note typed, Enter
+/// revises with the trimmed composer text as the note (a leading space
+/// starts a note that begins with y or r).
 ///
 /// Esc precedence: on Sessions and Models, Esc clears a non-empty filter
 /// first and closes the screen second; on Settings, Help and Agent it closes
@@ -904,7 +921,16 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
         return route_portal_key(key, chord, &facts);
     }
     if facts.tool_panel && facts.screen == Screen::Chat {
-        return route_tool_panel_key(key, chord);
+        match route_tool_panel_key(key, chord) {
+            // The web panel sits beside a composer that keeps its focus:
+            // a key the panel has no use for is routed as if it were shut
+            // (typing reaches the composer), and the keys that move the
+            // panel are its own only while the composer is empty.
+            Routed::Ignored if facts.web => {}
+            Routed::Tools(ToolsStep::Move(_) | ToolsStep::Top | ToolsStep::Bottom)
+                if facts.web && !draft.is_empty() => {}
+            routed => return routed,
+        }
     }
     if facts.confirming && !chord {
         return match key {
@@ -942,7 +968,7 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
             return Routed::Action(UiAction::Paste)
         }
         Key::Char('o') if chord => return Routed::Nav(NavStep::Open(Screen::Sessions)),
-        Key::Char('a') if chord && facts.screen == Screen::Chat => {
+        Key::Char('a') if chord && matches!(facts.screen, Screen::Chat | Screen::Agent) => {
             return match facts.first_agent.clone() {
                 Some(id) => Routed::Nav(NavStep::OpenAgent(id)),
                 None => composer,
@@ -963,6 +989,18 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
             return Routed::Nav(NavStep::CompleteSelected)
         }
         Key::Enter if alt => return queue_route(draft),
+        // With a plan pending, Enter on a typed note revises the plan with
+        // it (the plan keys only act on an empty composer, see below).
+        Key::Enter
+            if facts.plan_pending
+                && facts.approval_options.is_none()
+                && !draft.trim().is_empty()
+                // Commands and shell lines keep their own meaning.
+                && !draft.starts_with('/')
+                && parse_shell_input(draft).is_none() =>
+        {
+            return Routed::Action(plan_answer_for(false, draft))
+        }
         Key::Enter => return composer,
         Key::Tab if suggesting && facts.file_mode => return Routed::CompleteFile,
         Key::Tab if suggesting => return Routed::Nav(NavStep::CompleteSelected),
@@ -1018,11 +1056,16 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
             return composer;
         }
         return match decision_keys(count).iter().position(|k| *k == name) {
-            Some(index) if index < count => Routed::Action(UiAction::Decide(index)),
+            Some(index) if index < count => Routed::Decide(index),
             _ => composer,
         };
     }
-    if facts.plan_pending {
+    // The plan keys decide only on an empty composer. Once a note is being
+    // typed they are ordinary letters ("use postgres" holds an r, "try" a
+    // y), and Enter sends the note as a revision.
+    // "Empty" is exact: a leading space already starts a note, which is how
+    // a note that begins with y or r is typed (the note is sent trimmed).
+    if facts.plan_pending && draft.is_empty() {
         if name == PLAN_KEYS[0] {
             return Routed::Action(UiAction::DecidePlan { approve: true, note: None });
         }
@@ -1044,7 +1087,7 @@ fn is_decision_key(key: Key, facts: &KeyFacts, draft: &str) -> bool {
                 .approval_options
                 .is_some_and(|count| decision_keys(count).contains(&name.as_str()))
                 && draft.is_empty())
-                || (facts.plan_pending && PLAN_KEYS.contains(&name.as_str()))
+                || (facts.plan_pending && draft.is_empty() && PLAN_KEYS.contains(&name.as_str()))
         }
         _ => false,
     }
@@ -1093,7 +1136,7 @@ fn escape_route(facts: &KeyFacts, draft: &str) -> Routed {
     if let Some(count) = facts.approval_options {
         return match count {
             0 => Routed::Ignored,
-            n => Routed::Action(UiAction::Decide(n - 1)),
+            n => Routed::Decide(n - 1),
         };
     }
     if facts.plan_pending {
@@ -1472,6 +1515,10 @@ pub const MAX_SPANS: usize = 16;
 /// The pending approval as the screen shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Approval {
+    /// The request this prompt is for; every answer carries it.
+    pub request_id: String,
+    /// The decision of each option, in `labels` order.
+    pub decisions: Vec<Decision>,
     pub tool: String,
     pub args_summary: String,
     pub labels: Vec<String>,
@@ -1484,12 +1531,23 @@ pub struct Approval {
     pub hint: String,
 }
 
+impl Approval {
+    /// The action for option `index` of this prompt.
+    pub fn decide(&self, index: usize) -> Option<UiAction> {
+        let decision = *self.decisions.get(index)?;
+        Some(UiAction::Decide { request_id: self.request_id.clone(), decision })
+    }
+}
+
 /// The proposed plan as the screen shows it: its checkbox lines and the
 /// two option labels (core copy, protocol order).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanBlock {
     pub lines: Vec<String>,
     pub labels: Vec<String>,
+    /// The line under the options: how to revise with a note (the shared
+    /// `teumi_mobile_core::view::PLAN_NOTE_HINT`).
+    pub hint: String,
 }
 
 /// Everything the screen renders, derived 1:1 from one snapshot.
@@ -1519,6 +1577,9 @@ pub struct Model {
     /// The live todo list over the composer (the shared `todo_rows`).
     pub todo: Vec<String>,
     pub plan: Option<PlanBlock>,
+    /// The index in `lines` of the newest committed tool summary (web): the
+    /// row that toggles the tool detail panel once its turn has ended.
+    pub summary_line: Option<usize>,
     /// The live turn summary (`⏺ 21 tools · glob ×9 …`), when tools ran.
     pub turn_summary: Option<String>,
     /// The live turn's tool rows, one per event, oldest first.
@@ -1642,6 +1703,8 @@ impl Model {
             },
             streaming: shown(&s.streaming_text),
             approval: s.pending_approval.as_ref().map(|p| Approval {
+                request_id: p.request_id.clone(),
+                decisions: p.options.iter().map(|o| o.decision).collect(),
                 tool: p.tool.clone(),
                 args_summary: p.args_summary.clone(),
                 labels: p.options.iter().map(|o| o.label.clone()).collect(),
@@ -1658,7 +1721,9 @@ impl Model {
             plan: s.plan_pending.as_ref().map(|p| PlanBlock {
                 lines: p.lines.clone(),
                 labels: p.options.iter().map(|o| o.label.clone()).collect(),
+                hint: teumi_mobile_core::view::PLAN_NOTE_HINT.to_string(),
             }),
+            summary_line: if WEB_CONTROLS { last_summary_line(&s.history) } else { None },
             turn_summary: s.turn_summary_line.clone(),
             tool_rows: aged_rows(&TOOL_ROWS_SEEN, &s.tool_lines, s.running, Instant::now()),
             swarm_rows: aged_rows(&SWARM_ROWS_SEEN, &s.subagent_rows, s.running, Instant::now()),
@@ -2053,12 +2118,15 @@ pub fn note_expired(text: &str, since: Instant, now: Instant) -> bool {
     now >= since + ttl
 }
 
-/// The snapshot the view shows: the first `cleared` transcript rows are
-/// dropped (`/clear`), and an expired note is removed. Errors are never
+/// The snapshot the view shows: the session's first `cleared` transcript
+/// rows are dropped (`/clear`), and an expired note is removed. Errors are never
 /// touched.
-pub fn shown_copy(raw: &ViewModelSnapshot, cleared: usize, note_gone: bool) -> ViewModelSnapshot {
+pub fn shown_copy(raw: &ViewModelSnapshot, cleared: u64, note_gone: bool) -> ViewModelSnapshot {
     let mut shown = raw.clone();
-    let floor = cleared.min(shown.history.len());
+    // `cleared` counts session rows; the core has already dropped the first
+    // `history_dropped` of them from the front of `history` (its cap).
+    let hidden = cleared.saturating_sub(raw.history_dropped);
+    let floor = usize::try_from(hidden).unwrap_or(usize::MAX).min(shown.history.len());
     shown.history.drain(..floor);
     if note_gone {
         shown.last_note = None;
@@ -2127,8 +2195,10 @@ pub struct Host {
     /// The latest snapshot as the driver sent it; the shown copy is derived
     /// from it (see [`shown_copy`]).
     raw: Option<ViewModelSnapshot>,
-    /// Transcript rows `/clear` hid (a count from the start of the history).
-    clear_floor: usize,
+    /// Transcript rows `/clear` hid: a count from the start of the session
+    /// (`history_dropped` plus the rows held then), so it keeps its place
+    /// when the core's history cap drains old rows.
+    clear_floor: u64,
     /// The session the floor belongs to (a change resets it).
     view_session: Option<Uuid>,
     /// The last note's text, when it appeared, and whether it has expired.
@@ -2217,6 +2287,10 @@ impl Host {
         if self.tool_len == 0 {
             self.tool_panel = None;
         }
+        // A shorter list (the next turn's first tools replace the last
+        // group) must not leave the panel's top row past its end.
+        let last = self.tool_len.saturating_sub(TOOL_PANEL_SLOTS);
+        self.tool_panel = self.tool_panel.map(|top| top.min(last));
         let rows = snapshot.history.len();
         if rows > self.seen_rows && scroll_offset() > 0 {
             NEW_BELOW.store(true, Ordering::SeqCst);
@@ -2295,11 +2369,12 @@ impl Host {
 
     /// Hides the front approval the moment its answer is sent: the strip
     /// must not linger (nor take a second key) while the server catches up.
-    fn answer_approval(&mut self) {
+    fn answer_approval(&mut self, request_id: &str) {
         let Some(raw) = self.raw.as_ref() else {
             return;
         };
-        let Some(front) = raw.pending_approval.as_ref() else {
+        let Some(front) = raw.pending_approval.as_ref().filter(|p| p.request_id == request_id)
+        else {
             return;
         };
         self.answered = Some((front.request_id.clone(), raw.last_error.clone()));
@@ -2444,7 +2519,8 @@ impl Host {
 
     /// `/clear`: hides the rows on screen now.
     fn clear_view(&mut self) {
-        self.clear_floor = self.raw.as_ref().map_or(0, |raw| raw.history.len());
+        self.clear_floor =
+            self.raw.as_ref().map_or(0, |raw| raw.history_dropped + raw.history.len() as u64);
         self.republish();
     }
 
@@ -2470,8 +2546,10 @@ impl Host {
                     self.portal.push_back(action)
                 }
                 action => {
-                    if matches!(action, UiAction::Decide(_) | UiAction::DenySteer(_)) {
-                        self.answer_approval();
+                    if let UiAction::Decide { request_id, .. }
+                    | UiAction::DenySteer { request_id, .. } = &action
+                    {
+                        self.answer_approval(request_id);
                     }
                     return Some(action);
                 }
@@ -2653,6 +2731,7 @@ impl Host {
         let facts = KeyFacts {
             approval_options: self.pending,
             plan_pending: self.plan_pending,
+            web: WEB_CONTROLS,
             queued: self.queued,
             screen: self.nav.top(),
             filter_active: !self.nav.filter().is_empty(),
@@ -2668,7 +2747,7 @@ impl Host {
             slash_exact: slash::is_exact(&draft),
             selected_index: self.nav.selected(),
             selected_model: self.nav.selected_model(),
-            first_agent: self.nav.first_agent(),
+            first_agent: self.nav.next_agent(),
             agent_live: self.nav.agent_live(),
             agent_transcript: self.nav.agent_transcript(),
             confirming: self.nav.confirming(),
@@ -2707,6 +2786,19 @@ impl Host {
                     self.notify();
                 }
                 self.act(action);
+                true
+            }
+            Routed::Decide(index) => {
+                // The request is the one on screen now; an approval already
+                // answered is not shown, and its keys do nothing.
+                let action =
+                    self.raw.as_ref().and_then(|raw| self.shown_approval(raw)).and_then(|p| {
+                        let decision = p.options.get(index)?.decision;
+                        Some(UiAction::Decide { request_id: p.request_id.clone(), decision })
+                    });
+                if let Some(action) = action {
+                    self.act(action);
+                }
                 true
             }
             Routed::ClearDraft => {
@@ -2769,11 +2861,13 @@ impl Host {
         if rows == 0 {
             return;
         }
-        // The wheel moves the help rows on the help screen (up is toward the top).
-        if self.nav.top() == Screen::Help {
-            self.nav_step(NavStep::HelpScroll(-rows));
-        } else {
-            self.scroll(ScrollStep::Lines(rows));
+        // The wheel moves the help rows on the help screen (up is toward the
+        // top) and the transcript on the two screens that show one. On any
+        // other screen it must not scroll the chat hidden underneath.
+        match self.nav.top() {
+            Screen::Help => self.nav_step(NavStep::HelpScroll(-rows)),
+            Screen::Chat | Screen::Agent => self.scroll(ScrollStep::Lines(rows)),
+            _ => {}
         }
     }
 
@@ -3571,7 +3665,28 @@ fn steer_rows(m: &Model) -> Vec<String> {
 }
 
 fn plan_line_rows(m: &Model) -> Vec<String> {
-    m.plan.as_ref().map(|p| p.lines.clone()).unwrap_or_default()
+    plan_rows(m.plan.as_ref().map(|p| p.lines.as_slice()).unwrap_or_default(), PLAN_LINE_SLOTS)
+}
+
+/// The plan lines the terminal block shows: all of them when they fit in
+/// `slots` rows, else the first `slots - 1` and the shared `N more` row, so
+/// a long plan is never cut without saying so.
+pub(crate) fn plan_rows(lines: &[String], slots: usize) -> Vec<String> {
+    if lines.len() <= slots {
+        return lines.to_vec();
+    }
+    let kept = slots.saturating_sub(1);
+    let mut rows = lines[..kept].to_vec();
+    rows.push(teumi_mobile_core::view::more_row(lines.len() - kept));
+    rows
+}
+
+/// The line index of the newest committed tool summary row, in the web's
+/// one-line-per-row-line transcript ([`transcript_lines`]).
+pub(crate) fn last_summary_line(history: &[RenderedRow]) -> Option<usize> {
+    let at =
+        history.iter().rposition(|row| matches!(row.entry, TranscriptEntry::ToolSummary { .. }))?;
+    Some(history[..at].iter().map(|row| row.lines.len()).sum())
 }
 
 /// The last `TOOL_SLOTS` tool rows: the live strip shows the latest activity.
@@ -3685,7 +3800,11 @@ fn side_title(actions: UnboundedSender<UiAction>) -> AnyElement {
 /// The web height of [`side_title`].
 pub(crate) const SIDE_TITLE_H: f32 = 40.0;
 
-fn tool_panel(model: Signal<Model>, nav: Signal<NavView>) -> AnyElement {
+fn tool_panel(
+    model: Signal<Model>,
+    nav: Signal<NavView>,
+    actions: UnboundedSender<UiAction>,
+) -> AnyElement {
     let top = move || nav.with(|n| n.tool_panel.unwrap_or(0));
     if WEB_CONTROLS {
         let mut rows = view().flex_col().gap(px(2.0));
@@ -3705,10 +3824,14 @@ fn tool_panel(model: Signal<Model>, nav: Signal<NavView>) -> AnyElement {
                 },
             ));
         }
-        let title = text(move || model.with(|m| m.tool_title.clone()))
-            .text_size(px(13.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || token_ink(tool_token("")));
+        // The title is the panel's own toggle: a touch closes the panel
+        // without needing the live strip (gone once the turn has ended).
+        let title = ui_chat::summary_row(
+            move || model.with(|m| m.tool_title.clone()),
+            move || {
+                let _ = actions.send(UiAction::Tools(ToolsStep::Toggle));
+            },
+        );
         return ui::card_list(view().flex_col().gap(px(4.0)).p(px(12.0)).child(title).child(rows))
             .into_element();
     }
@@ -3746,7 +3869,7 @@ fn option_cell(
     label: impl Fn() -> String + 'static,
     token: &'static str,
     actions: UnboundedSender<UiAction>,
-    action: impl Fn() -> UiAction + 'static,
+    action: impl Fn() -> Option<UiAction> + 'static,
 ) -> impl IntoElement {
     let cell = view().child(text(label).text_color(move || token_ink(token)));
     if WEB_CONTROLS {
@@ -3756,7 +3879,7 @@ fn option_cell(
             if prompt_guard_open(Instant::now()) {
                 return;
             }
-            let action = action();
+            let Some(action) = action() else { return };
             arm_plan_clear(&action);
             let _ = actions.send(action);
         })
@@ -3780,7 +3903,7 @@ fn plan_block(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl 
         };
         let token = if i == 0 { style_token(Style::Bold) } else { style_token(Style::Plain) };
         let actions = actions.clone();
-        option_cell(label, token, actions, move || plan_answer(i == 0))
+        option_cell(label, token, actions, move || Some(plan_answer(i == 0)))
     };
     let lines = view().flex_col().child(row_slots(
         model,
@@ -3796,7 +3919,10 @@ fn plan_block(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl 
             model.with(|m| m.plan.as_ref().map(|p| plan_option_row(&p.labels)).unwrap_or_default())
         }))
     };
-    lines.child(row)
+    lines.child(row).child(
+        text(move || model.with(|m| m.plan.as_ref().map(|p| p.hint.clone()).unwrap_or_default()))
+            .text_color(move || token_ink("muted-foreground")),
+    )
 }
 
 fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
@@ -3825,7 +3951,9 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
         };
         let actions = actions.clone();
         // A slot with no option is not on screen, so it cannot be pressed.
-        option_cell(label, token, actions, move || UiAction::Decide(at().unwrap_or(usize::MAX)))
+        option_cell(label, token, actions, move || {
+            at().and_then(|i| model.with(|m| m.approval.as_ref().and_then(|a| a.decide(i))))
+        })
     };
     let command = option.clone();
     view()
@@ -3955,8 +4083,8 @@ const APPROVAL_OPTION_GAP: &str = "   ";
 
 /// The web-only composer controls: Queue beside the composer (queues the
 /// composer text, as Alt+Enter does), and Stop while a turn runs.
-/// The attach control's label (web).
-pub(crate) const ATTACH_LABEL: &str = "attach";
+/// The attach control's label (web): the shared word.
+pub(crate) use teumi_view::ATTACH_LABEL;
 
 /// Opens the browser's file chooser (web). The terminal has no chooser: its
 /// image path is Ctrl+V.
@@ -4146,14 +4274,15 @@ pub fn screen(
             }
             // A pending approval and plain text: deny the call and steer.
             // Slash commands and `!` shell lines keep their own meaning.
-            let action = if model.with(|m| m.approval.is_some())
-                && !task.is_empty()
-                && !task.starts_with('/')
-                && parse_shell_input(&task).is_none()
-            {
-                UiAction::DenySteer(task.clone())
-            } else {
-                submit_action(&task)
+            let plain =
+                !task.is_empty() && !task.starts_with('/') && parse_shell_input(&task).is_none();
+            let approval = model.with(|m| m.approval.as_ref().map(|a| a.request_id.clone()));
+            let action = match approval {
+                Some(request_id) if plain => UiAction::DenySteer { request_id, text: task.clone() },
+                // A typed note sent while a plan waits revises the plan with
+                // it, from the send control as from Enter ([`route_key`]).
+                None if plain && model.with(|m| m.plan.is_some()) => plan_answer_for(false, &task),
+                _ => submit_action(&task),
             };
             if !action_is_empty(&action) {
                 let _ = actions.send(action);
@@ -4187,11 +4316,12 @@ pub fn screen(
             draft.set(s.to_string());
         })
         .on_submit(move |s: &str| on_submit(s));
+    let cell_actions = actions.clone();
     let list = virtual_list(
         move || model.with(|m| m.lines.len()),
         move |at: Position| -> AnyElement {
             if WEB_CONTROLS {
-                crate::ui_chat::cell(model, at).into_element()
+                crate::ui_chat::cell(model, at, cell_actions.clone()).into_element()
             } else {
                 transcript_row(model, at).into_element()
             }
@@ -4247,10 +4377,10 @@ pub fn screen(
             .child(list)
             .child(scroll_hint)
             .child(new_below)
-            .child(live_column(when(
-                move || nav.with(|n| n.tool_panel.is_some()),
-                move || tool_panel(model, nav),
-            )))
+            .child(live_column(when(move || nav.with(|n| n.tool_panel.is_some()), {
+                let actions = actions.clone();
+                move || tool_panel(model, nav, actions.clone())
+            })))
             .child(live_column(when(move || model.with(|m| m.turn_summary.is_some()), {
                 let actions = actions.clone();
                 move || tool_strip(model, nav, actions.clone())
@@ -4283,7 +4413,10 @@ pub fn screen(
         .child(list)
         .child(scroll_hint)
         .child(new_below)
-        .child(when(move || nav.with(|n| n.tool_panel.is_some()), move || tool_panel(model, nav)))
+        .child(when(move || nav.with(|n| n.tool_panel.is_some()), {
+            let actions = actions.clone();
+            move || tool_panel(model, nav, actions.clone())
+        }))
         .child(when(move || model.with(|m| m.turn_summary.is_some()), {
             let actions = actions.clone();
             move || tool_strip(model, nav, actions.clone())
@@ -4356,7 +4489,8 @@ fn rule() -> impl IntoElement {
 static RULE_LINE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "\u{2500}".repeat(512));
 
 /// The live sub-agent rows. On the web each row is a button that opens its
-/// agent screen; the terminal opens the first agent with Ctrl+A.
+/// agent screen; Ctrl+A opens the first agent and, pressed again on the
+/// agent screen, the next one (any agent is reachable from the keys).
 fn swarm_slots(
     model: Signal<Model>,
     nav: Signal<NavView>,
@@ -4685,6 +4819,7 @@ mod tests {
         removable: false,
         approval_options: None,
         plan_pending: false,
+        web: false,
         queued: 0,
         screen: Screen::Chat,
         filter_active: false,
@@ -4763,10 +4898,7 @@ mod tests {
         );
         // A pending approval is denied first.
         let pending = KeyFacts { approval_options: Some(4), ..scrolled.clone() };
-        assert_eq!(
-            route_key(Key::Escape, false, false, pending, ""),
-            Routed::Action(UiAction::Decide(3))
-        );
+        assert_eq!(route_key(Key::Escape, false, false, pending, ""), Routed::Decide(3));
         // Open suggestions close first.
         let suggesting = KeyFacts { slash_len: 4, ..scrolled };
         assert_eq!(
@@ -4818,14 +4950,8 @@ mod tests {
     #[test]
     fn once_the_window_is_closed_the_same_keys_decide() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(
-            route_key(Key::Char('y'), false, false, approval(4), ""),
-            Routed::Action(UiAction::Decide(0))
-        );
-        assert_eq!(
-            route_key(Key::Escape, false, false, approval(4), ""),
-            Routed::Action(UiAction::Decide(3))
-        );
+        assert_eq!(route_key(Key::Char('y'), false, false, approval(4), ""), Routed::Decide(0));
+        assert_eq!(route_key(Key::Escape, false, false, approval(4), ""), Routed::Decide(3));
         assert_eq!(
             route_key(Key::Char('y'), false, false, plan(), ""),
             Routed::Action(UiAction::DecidePlan { approve: true, note: None })
@@ -4883,14 +5009,14 @@ mod tests {
     fn escape_with_an_approval_denies_it_before_anything_else() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         // Deny is the fourth decision ("n"), the last option in protocol order.
-        let deny = Routed::Action(UiAction::Decide(3));
+        let deny = Routed::Decide(3);
         assert_eq!(route_key(Key::Escape, false, false, approval(4), ""), deny);
         assert_eq!(
             route_key(Key::Escape, false, false, KeyFacts { running: true, ..approval(4) }, ""),
             deny
         );
         let two = route_key(Key::Escape, false, false, approval(2), "");
-        assert_eq!(two, Routed::Action(UiAction::Decide(1)));
+        assert_eq!(two, Routed::Decide(1));
         let no_options = route_key(Key::Escape, false, false, approval(0), "");
         assert_eq!(no_options, Routed::Ignored);
     }
@@ -5023,22 +5149,10 @@ mod tests {
     #[test]
     fn approval_keys_decide_their_options_in_order() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(
-            route_key(Key::Char('y'), false, false, approval(4), ""),
-            Routed::Action(UiAction::Decide(0))
-        );
-        assert_eq!(
-            route_key(Key::Char('a'), false, false, approval(4), ""),
-            Routed::Action(UiAction::Decide(1))
-        );
-        assert_eq!(
-            route_key(Key::Char('s'), false, false, approval(4), ""),
-            Routed::Action(UiAction::Decide(2))
-        );
-        assert_eq!(
-            route_key(Key::Char('n'), false, false, approval(4), ""),
-            Routed::Action(UiAction::Decide(3))
-        );
+        assert_eq!(route_key(Key::Char('y'), false, false, approval(4), ""), Routed::Decide(0));
+        assert_eq!(route_key(Key::Char('a'), false, false, approval(4), ""), Routed::Decide(1));
+        assert_eq!(route_key(Key::Char('s'), false, false, approval(4), ""), Routed::Decide(2));
+        assert_eq!(route_key(Key::Char('n'), false, false, approval(4), ""), Routed::Decide(3));
     }
 
     #[test]
@@ -5063,7 +5177,7 @@ mod tests {
         // Esc still denies, text or not.
         assert_eq!(
             route_key(Key::Escape, false, false, approval(4), "use staging"),
-            Routed::Action(UiAction::Decide(3))
+            Routed::Decide(3)
         );
     }
 
@@ -5077,10 +5191,7 @@ mod tests {
     fn an_approval_takes_precedence_over_a_plan() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let both = KeyFacts { approval_options: Some(4), plan_pending: true, ..NONE };
-        assert_eq!(
-            route_key(Key::Char('y'), false, false, both.clone(), ""),
-            Routed::Action(UiAction::Decide(0))
-        );
+        assert_eq!(route_key(Key::Char('y'), false, false, both.clone(), ""), Routed::Decide(0));
         assert_eq!(route_key(Key::Char('r'), false, false, both.clone(), "note"), composer());
     }
 
@@ -5088,11 +5199,11 @@ mod tests {
     fn plan_keys_approve_and_revise_with_the_draft_as_note() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
-            route_key(Key::Char('y'), false, false, plan(), "ignored"),
+            route_key(Key::Char('y'), false, false, plan(), ""),
             Routed::Action(UiAction::DecidePlan { approve: true, note: None })
         );
         assert_eq!(
-            route_key(Key::Char('r'), false, false, plan(), "  split the crate  "),
+            route_key(Key::Enter, false, false, plan(), "  split the crate  "),
             Routed::Action(UiAction::DecidePlan {
                 approve: false,
                 note: Some("split the crate".into())
@@ -5100,13 +5211,27 @@ mod tests {
         );
     }
 
+    /// A note can hold the plan keys' letters: with text in the composer
+    /// `y` and `r` are typed, not decisions.
+    #[test]
+    fn plan_keys_are_letters_while_a_note_is_typed() {
+        let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(route_key(Key::Char('r'), false, false, plan(), "use postg"), composer());
+        assert_eq!(route_key(Key::Char('y'), false, false, plan(), "tr"), composer());
+        // Without a plan, Enter still goes to the composer.
+        assert_eq!(route_key(Key::Enter, false, false, NONE, "use postgres"), composer());
+    }
+
     #[test]
     fn a_revise_with_an_empty_draft_has_no_note() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
-            route_key(Key::Char('r'), false, false, plan(), "   "),
+            route_key(Key::Char('r'), false, false, plan(), ""),
             Routed::Action(UiAction::DecidePlan { approve: false, note: None })
         );
+        // Spaces are a note being started (how a note that begins with a
+        // plan key's letter is typed): the key is then a letter.
+        assert_eq!(route_key(Key::Char('r'), false, false, plan(), "   "), composer());
     }
 
     #[test]
@@ -5950,10 +6075,7 @@ mod esc_tests {
     fn esc_precedence_covers_every_state() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         // A pending approval is denied first, even with text in the composer.
-        assert_eq!(
-            esc(KeyFacts { approval_options: Some(4), ..idle() }, "hi"),
-            Routed::Action(UiAction::Decide(3))
-        );
+        assert_eq!(esc(KeyFacts { approval_options: Some(4), ..idle() }, "hi"), Routed::Decide(3));
         // A pending plan takes nothing.
         assert_eq!(esc(KeyFacts { plan_pending: true, ..idle() }, "hi"), Routed::Ignored);
         // Open suggestions close; the text stays.
@@ -6035,5 +6157,278 @@ mod vault_route_tests {
         assert!(host.try_action().is_none(), "the vault takes both");
         assert!(matches!(host.take_portal(), Some(UiAction::SetKey(_))));
         assert!(matches!(host.take_portal(), Some(UiAction::AuthRemove(_))));
+    }
+}
+
+/// Regression tests for the 2026-11-23 review's app findings.
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use std::time::Duration;
+    use teumi_mobile_core::{
+        ConnectionState, DecisionOption, PendingApprovalView, DECISION_LABELS,
+    };
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn chat() -> KeyFacts {
+        KeyFacts { screen: Screen::Chat, ..Default::default() }
+    }
+
+    fn note(text: &str) -> RenderedRow {
+        RenderedRow {
+            entry: TranscriptEntry::Note { text: text.into() },
+            lines: vec![text.to_string()],
+        }
+    }
+
+    fn connected() -> ViewModelSnapshot {
+        ViewModelSnapshot {
+            connection: ConnectionState::Connected,
+            session_id: Some(Uuid::nil()),
+            ..Default::default()
+        }
+    }
+
+    fn approval(id: &str) -> ViewModelSnapshot {
+        ViewModelSnapshot {
+            pending_approval: Some(PendingApprovalView {
+                request_id: id.into(),
+                tool: "edit".into(),
+                args_summary: "a.rs".into(),
+                arguments: serde_json::json!({}),
+                arguments_text: "{}".into(),
+                options: DECISION_LABELS
+                    .iter()
+                    .map(|(decision, label)| DecisionOption {
+                        decision: *decision,
+                        label: (*label).into(),
+                    })
+                    .collect(),
+                deadline_ms: None,
+            }),
+            ..connected()
+        }
+    }
+
+    /// The newest snapshot the view was sent.
+    fn shown(client: &mut Client) -> ViewModelSnapshot {
+        let mut last = None;
+        while let Ok(snapshot) = client.snapshots.try_recv() {
+            last = Some(snapshot);
+        }
+        last.expect("a snapshot was sent")
+    }
+
+    /// A1: the plan keys decide on an untouched composer only. A leading
+    /// space starts a note, so a note may begin with y or r; Enter sends it
+    /// trimmed. The type-ahead guard follows the same rule.
+    #[test]
+    fn a_plan_note_can_start_with_a_plan_key_after_a_space() {
+        let _serial = serial();
+        let plan = || KeyFacts { plan_pending: true, ..chat() };
+        let key = |c: char, draft: &str| route_key(Key::Char(c), false, false, plan(), draft);
+        assert_eq!(
+            key('y', ""),
+            Routed::Action(UiAction::DecidePlan { approve: true, note: None })
+        );
+        assert_eq!(key(' ', ""), Routed::Composer, "the space starts the note");
+        assert_eq!(key('y', " "), Routed::Composer);
+        assert_eq!(key('r', " "), Routed::Composer);
+        assert_eq!(
+            route_key(Key::Enter, false, false, plan(), " yes, but split step 2"),
+            Routed::Action(UiAction::DecidePlan {
+                approve: false,
+                note: Some("yes, but split step 2".into()),
+            })
+        );
+        // A fresh prompt swallows a plan key typed ahead, but not a letter
+        // of a note already under way.
+        let fresh = || KeyFacts { guarded: true, ..plan() };
+        assert_eq!(route_key(Key::Char('y'), false, false, fresh(), ""), Routed::Ignored);
+        assert_eq!(route_key(Key::Char('y'), false, false, fresh(), " "), Routed::Composer);
+        // Commands keep their meaning while a plan waits.
+        assert_eq!(route_key(Key::Enter, false, false, plan(), "/help"), Routed::Composer);
+        assert!(teumi_mobile_core::view::PLAN_NOTE_HINT.contains("space"));
+    }
+
+    /// A4: on the web the open panel leaves typing to the composer and keeps
+    /// its close keys; the terminal panel still consumes other keys.
+    #[test]
+    fn the_web_tool_panel_does_not_take_the_composer_keys() {
+        let _serial = serial();
+        let web = || KeyFacts { tool_panel: true, web: true, ..chat() };
+        let term = || KeyFacts { tool_panel: true, ..chat() };
+        let key =
+            |key: Key, facts: KeyFacts, draft: &str| route_key(key, false, false, facts, draft);
+        assert_eq!(key(Key::Char('h'), web(), ""), Routed::Composer);
+        assert_eq!(key(Key::Enter, web(), "hi"), Routed::Composer);
+        assert_eq!(key(Key::Backspace, web(), "hi"), Routed::Composer);
+        assert_eq!(key(Key::Escape, web(), "hi"), Routed::Tools(ToolsStep::Close));
+        assert_eq!(key(Key::Up, web(), ""), Routed::Tools(ToolsStep::Move(-1)));
+        assert_eq!(key(Key::Up, web(), "two\nlines"), Routed::Composer);
+        assert_eq!(
+            route_key(Key::Char('t'), false, true, web(), "hi"),
+            Routed::Tools(ToolsStep::Toggle)
+        );
+        assert_eq!(key(Key::Char('h'), term(), ""), Routed::Ignored);
+        assert_eq!(key(Key::Up, term(), "hi"), Routed::Tools(ToolsStep::Move(-1)));
+    }
+
+    /// A4: the panel's top row follows a list that got shorter.
+    #[test]
+    fn the_tool_panel_top_row_is_clamped_when_the_list_shrinks() {
+        let _serial = serial();
+        let (mut host, _client) = link();
+        let rows = |n: usize| ViewModelSnapshot {
+            tool_detail: (0..n).map(|i| format!("row {i}")).collect(),
+            ..connected()
+        };
+        host.push(&rows(30));
+        host.tools_step(ToolsStep::Toggle);
+        assert_eq!(host.tool_panel, Some(30 - TOOL_PANEL_SLOTS));
+        host.push(&rows(TOOL_PANEL_SLOTS + 2));
+        assert_eq!(host.tool_panel, Some(2));
+        host.push(&rows(3));
+        assert_eq!(host.tool_panel, Some(0), "a short list shows from its first row");
+        host.push(&rows(0));
+        assert_eq!(host.tool_panel, None);
+    }
+
+    /// A4: the web's committed summary row that toggles the panel is the
+    /// newest one, addressed by its line in the transcript.
+    #[test]
+    fn the_newest_committed_tool_summary_is_the_web_toggle_row() {
+        let summary = |line: &str| RenderedRow {
+            entry: TranscriptEntry::ToolSummary { line: line.into(), events: Vec::new() },
+            lines: vec![line.to_string()],
+        };
+        let two_lines = RenderedRow {
+            entry: TranscriptEntry::Note { text: "a\nb".into() },
+            lines: vec!["a".into(), "b".into()],
+        };
+        assert_eq!(last_summary_line(&[note("hi")]), None);
+        let history =
+            vec![note("task"), summary("1 tool"), two_lines, summary("2 tools"), note("x")];
+        assert_eq!(last_summary_line(&history), Some(4));
+        assert_eq!(transcript_lines(&history)[4].text, "2 tools");
+    }
+
+    /// A6: `/clear` hides the rows on screen and keeps its place while the
+    /// core's history cap drains old rows: new rows still show.
+    #[test]
+    fn the_clear_floor_survives_the_history_cap() {
+        let _serial = serial();
+        let (mut host, mut client) = link();
+        let full = |dropped: u64| ViewModelSnapshot {
+            history: (0..500).map(|i| note(&format!("row {}", dropped + i))).collect(),
+            history_dropped: dropped,
+            ..connected()
+        };
+        host.push(&full(0));
+        host.act(UiAction::Clear);
+        assert_eq!(host.try_action(), None);
+        assert!(shown(&mut client).history.is_empty(), "the view is cleared");
+        // Three rows arrive at the cap: the three oldest are drained.
+        host.push(&full(3));
+        let view = shown(&mut client);
+        let texts: Vec<&str> = view.history.iter().map(|r| r.lines[0].as_str()).collect();
+        assert_eq!(texts, ["row 500", "row 501", "row 502"]);
+        // Far past the floor every held row shows.
+        host.push(&full(900));
+        assert_eq!(shown(&mut client).history.len(), 500);
+        // Pure: a floor below the drained count hides nothing.
+        assert_eq!(shown_copy(&full(10), 4, false).history.len(), 500);
+        assert_eq!(shown_copy(&full(10), 14, false).history.len(), 496);
+    }
+
+    /// A8: the turn and tool counts are parts of the shared status surface,
+    /// so the terminal bar draws them and the web strip (which shows
+    /// `status_line`) reads them.
+    #[test]
+    fn counts_reach_both_status_surfaces() {
+        let _serial = serial();
+        let vm = teumi_mobile_core::SessionViewModel {
+            model: "m".into(),
+            turns_completed: 3,
+            tool_calls_total: 1,
+            ..Default::default()
+        };
+        let snapshot = ViewModelSnapshot::from_vm(&vm);
+        let model = Model::from_snapshot(&snapshot);
+        let bar: Vec<String> = status_bar(&model).into_iter().map(|s| s.text).collect();
+        for want in ["3 turns", "1 tool"] {
+            assert!(bar.iter().any(|text| text == want), "{want} missing from {bar:?}");
+            assert!(model.status_line.contains(want), "{want} missing from the web strip's line");
+        }
+    }
+
+    /// A9a: Ctrl+A also works on the agent screen, where it opens the next
+    /// agent.
+    #[test]
+    fn ctrl_a_on_the_agent_screen_opens_the_next_agent() {
+        let _serial = serial();
+        let facts = KeyFacts {
+            screen: Screen::Agent,
+            first_agent: Some("agent-2".into()),
+            agent_live: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            route_key(Key::Char('a'), false, true, facts, ""),
+            Routed::Nav(NavStep::OpenAgent("agent-2".into()))
+        );
+    }
+
+    /// A9d: a plan longer than the block says how many lines it leaves out.
+    #[test]
+    fn a_long_plan_ends_with_the_more_row() {
+        let lines: Vec<String> = (0..15).map(|i| format!("[ ] step {i}")).collect();
+        assert_eq!(plan_rows(&lines[..12], 12), lines[..12].to_vec());
+        let rows = plan_rows(&lines, 12);
+        assert_eq!(rows.len(), 12);
+        assert_eq!(rows[10], "[ ] step 10");
+        assert_eq!(rows[11], teumi_mobile_core::view::more_row(4));
+        assert_eq!(rows[11], "  \u{2026} 4 more");
+    }
+
+    /// A11: a decision names the request on screen, and an answer for a
+    /// request that is no longer the shown one leaves the new prompt alone.
+    #[test]
+    fn a_decision_carries_the_request_the_user_saw() {
+        let _serial = serial();
+        let (mut host, mut client) = link();
+        set_draft("");
+        let start = Instant::now();
+        host.push_at(&approval("req-1"), start);
+        let later = start + Duration::from_secs(5);
+        assert!(host.route_at(Key::Char('a'), false, false, later));
+        let allow_all = DECISION_LABELS[1].0;
+        assert_eq!(
+            host.try_action(),
+            Some(UiAction::Decide { request_id: "req-1".into(), decision: allow_all })
+        );
+        // Answered: the strip is hidden, and a second key decides nothing.
+        assert!(shown(&mut client).pending_approval.is_none());
+        host.route_at(Key::Char('y'), false, false, later);
+        assert_eq!(host.try_action(), None);
+        // The next call's prompt shows. A tap that was made on req-1's
+        // sheet arrives now: it is passed on under req-1's id (the driver
+        // drops it) and must not hide req-2.
+        host.push_at(&approval("req-2"), later);
+        let stale = UiAction::Decide { request_id: "req-1".into(), decision: allow_all };
+        host.act(stale.clone());
+        assert_eq!(host.try_action(), Some(stale));
+        host.push_at(&approval("req-2"), later);
+        let view = shown(&mut client);
+        assert_eq!(view.pending_approval.map(|p| p.request_id), Some("req-2".to_string()));
+        // The model's prompt builds the same action for a tap.
+        let model = Model::from_snapshot(&approval("req-2"));
+        assert_eq!(
+            model.approval.and_then(|a| a.decide(3)),
+            Some(UiAction::Decide { request_id: "req-2".into(), decision: DECISION_LABELS[3].0 })
+        );
     }
 }
