@@ -262,7 +262,7 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         name: "feedback",
         usage: "/feedback <text>",
         about: "tell Teumi's makers: looks for an issue like it first, and posts only what you pick",
-        aliases: &["bug"],
+        aliases: &[],
         scope: Scope::Server,
     },
     SlashSpec {
