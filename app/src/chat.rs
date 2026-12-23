@@ -214,6 +214,8 @@ pub enum UiAction {
     /// A local message (unknown command, a usage line), shown as the
     /// snapshot's last error, as a refused call is.
     Notice(String),
+    /// The user has read this error (in the server's words) and gone on.
+    DismissError(String),
     /// Owner portal (web). The token is sent once and never stored; the
     /// view clears its input on submit.
     SignIn(String),
@@ -2259,7 +2261,7 @@ pub fn assistant_marked(text: &str) -> String {
 
 /// How long a note stays in the status area: the old terminal's toast
 /// (`TOAST_TICKS` = 40 ticks at its 50 ms poll, crates/modron-tui/src/lib.rs).
-/// `last_error` is not a note and never expires.
+/// An error is not a note: see [`error_expired`].
 pub const NOTE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long one with a link stays: long enough to open or copy it.
@@ -2278,6 +2280,16 @@ pub fn note_expired(text: &str, since: Instant, now: Instant) -> bool {
         NOTE_TTL + std::time::Duration::from_millis(50) * text.len().saturating_sub(40) as u32
     };
     now >= since + ttl
+}
+
+/// How much longer than a note an error stays, at the least.
+pub const ERROR_EXTRA: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether an error that appeared at `since` may go by `now`, once the user
+/// has gone on (typed, clicked or sent something). It never goes before that:
+/// they may have been away.
+pub fn error_expired(text: &str, since: Instant, now: Instant) -> bool {
+    note_expired(text, since + ERROR_EXTRA, now)
 }
 
 /// The snapshot the view shows: the session's first `cleared` transcript
@@ -2374,6 +2386,11 @@ pub struct Host {
     note_seq: u64,
     note_since: Instant,
     note_gone: bool,
+    /// The error on screen in the server's words, when it appeared, and
+    /// whether the user has gone on since.
+    error_text: Option<String>,
+    error_since: Instant,
+    error_read: bool,
     /// A local note (`/context`) and when it was shown; it wins the note slot
     /// for [`NOTE_TTL`] and then expires like the core's notes.
     local_note: Option<(String, Instant)>,
@@ -2456,6 +2473,9 @@ pub fn link() -> (Host, Client) {
             note_seq: 0,
             note_since: Instant::now(),
             note_gone: false,
+            error_text: None,
+            error_since: Instant::now(),
+            error_read: false,
             answered: None,
             local_note: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2533,6 +2553,12 @@ impl Host {
             self.note_seq = raw.note_seq;
             self.note_since = Instant::now();
             self.note_gone = false;
+        }
+        let error = raw.raw_error.as_ref().or(raw.last_error.as_ref());
+        if error != self.error_text.as_ref() {
+            self.error_text = error.cloned();
+            self.error_since = Instant::now();
+            self.error_read = false;
         }
     }
 
@@ -2681,7 +2707,28 @@ impl Host {
         let _ = self.snapshots.send(shown);
     }
 
-    /// Expires the last note after [`NOTE_TTL`]; `last_error` never expires.
+    /// The user did something: an error on screen by now has been seen.
+    fn went_on(&mut self) {
+        self.error_read = self.error_text.is_some();
+    }
+
+    /// An error leaves once the user has gone on and has had the time to read
+    /// it, unless it is still the case. The core forgets it, so the same one
+    /// shows again when it happens again.
+    fn expire_error(&mut self, now: Instant) {
+        let holds = self.raw.as_ref().is_some_and(|raw| raw.error_holds);
+        if !self.error_read || holds {
+            return;
+        }
+        if let Some(text) =
+            self.error_text.as_ref().filter(|text| error_expired(text, self.error_since, now))
+        {
+            let _ = self.loopback.send(UiAction::DismissError(text.clone()));
+            self.error_read = false;
+        }
+    }
+
+    /// Expires the last note after [`NOTE_TTL`].
     fn expire_note(&mut self) {
         let gone = |text: &str, since| note_expired(text, since, Instant::now());
         if self.local_note.as_ref().is_some_and(|(text, since)| gone(text, *since)) {
@@ -2766,8 +2813,21 @@ impl Host {
             self.notify();
         }
         self.expire_note();
+        self.expire_error(Instant::now());
         loop {
-            match self.actions.try_recv().ok()? {
+            let action = self.actions.try_recv().ok()?;
+            // A tap or a click sends without a key.
+            if matches!(
+                action,
+                UiAction::Nav(_)
+                    | UiAction::Send(_)
+                    | UiAction::Queue(_)
+                    | UiAction::Shell { .. }
+                    | UiAction::DenySteer { .. }
+            ) {
+                self.went_on();
+            }
+            match action {
                 UiAction::Nav(step) => self.nav_step(step),
                 UiAction::Tools(step) => self.tools_step(step),
                 UiAction::Clear => self.clear_view(),
@@ -2927,6 +2987,12 @@ impl Host {
     /// the same, for the caller to know that no rule of the app's took it.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn filter_at(&mut self, input: Input, now: Instant) -> Option<Input> {
+        if matches!(
+            input,
+            Input::Key { release: false, .. } | Input::KeyRepeat { .. } | Input::Paste(_)
+        ) {
+            self.went_on();
+        }
         let (key, m) = match &input {
             Input::Paste(text) => {
                 self.paste(text);
@@ -2995,6 +3061,7 @@ impl Host {
 
     /// [`Host::route`] at the injected time `now`.
     pub fn route_at(&mut self, key: Key, alt: bool, chord: bool, now: Instant) -> bool {
+        self.went_on();
         let draft = draft_text();
         let items = suggest::for_draft(&draft);
         self.nav.set_slash(items.names.clone());
@@ -3275,7 +3342,7 @@ impl Host {
         self.tool_panel = match (step, self.tool_panel) {
             (ToolsStep::Toggle, Some(_)) | (ToolsStep::Close, _) => None,
             (ToolsStep::Toggle, None) if self.tool_len == 0 => {
-                self.act(UiAction::Notice(NO_TOOLS_NOTE.to_string()));
+                self.note(NO_TOOLS_NOTE);
                 None
             }
             // The newest: the terminal's page takes it as far as it goes.
@@ -3675,6 +3742,7 @@ impl Host {
     /// A click on a cell: an address opens, a row does what it says, and in
     /// the message box the caret goes there. True when it did something.
     pub fn click(&mut self, x: u16, y: u16) -> bool {
+        self.went_on();
         let at = ratatui::layout::Position::new(x, y);
         let frame = crate::term::frame();
         let link = frame.marks.links.iter().find(|l| l.y == y && (l.from..l.to).contains(&x));
@@ -6852,7 +6920,7 @@ mod view_floor_tests {
     use std::time::Duration;
 
     #[test]
-    fn a_note_lasts_two_seconds_and_an_error_never_expires() {
+    fn a_note_lasts_two_seconds_and_an_error_longer() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let start = Instant::now();
         assert!(!note_expired("saved", start, start + Duration::from_millis(1999)));
@@ -6862,6 +6930,8 @@ mod view_floor_tests {
         assert!(note_expired(long, start, start + Duration::from_secs(4)));
         assert!(!note_expired("loop done: 2 rounds", start, start + Duration::from_secs(9999)));
         assert!(!note_expired("posted: https://x", start, start + Duration::from_secs(19)));
+        assert!(!error_expired("refused", start, start + Duration::from_millis(3999)));
+        assert!(error_expired("refused", start, start + Duration::from_secs(4)));
 
         let raw = ViewModelSnapshot {
             last_note: Some("task created".into()),
@@ -7159,6 +7229,51 @@ mod review_tests {
             vec![note("task"), summary("1 tool"), two_lines, summary("2 tools"), note("x")];
         assert_eq!(last_summary_line(&history), Some(4));
         assert_eq!(transcript_lines(&history)[4].text, "2 tools");
+    }
+
+    /// An error waits for the user: it leaves once they have gone on and had
+    /// the time to read it, and not while it is still the case.
+    #[test]
+    fn an_error_leaves_when_the_user_goes_on() {
+        let _serial = serial();
+        let (mut host, _client) = link();
+        set_draft("");
+        let refused = |holds| ViewModelSnapshot {
+            last_error: Some("No such model".into()),
+            raw_error: Some("no such model".into()),
+            error_holds: holds,
+            ..connected()
+        };
+        let start = Instant::now();
+        let later = start + Duration::from_secs(60);
+        let next = |host: &mut Host, now| {
+            host.expire_error(now);
+            host.try_action()
+        };
+        let gone = Some(UiAction::DismissError("no such model".into()));
+        // A key from before the error is no sign that it was read.
+        host.route_at(Key::Char('a'), false, false, start);
+        host.push(&refused(false));
+        assert_eq!(next(&mut host, later), None, "nobody has been back yet");
+        host.route_at(Key::Char('a'), false, false, start);
+        assert_eq!(next(&mut host, start + Duration::from_secs(3)), None, "too soon");
+        assert_eq!(next(&mut host, later), gone);
+        assert_eq!(next(&mut host, later), None, "said once");
+        // It happens again.
+        host.push(&connected());
+        host.push(&refused(false));
+        assert_eq!(next(&mut host, later), None);
+        // A message sent by a tap counts as well.
+        host.act(UiAction::Send("go on".into()));
+        assert_eq!(host.try_action(), Some(UiAction::Send("go on".into())));
+        assert_eq!(next(&mut host, later), gone);
+        // Still the case: it stays, and leaves when it no longer is.
+        host.push(&connected());
+        host.push(&refused(true));
+        host.route_at(Key::Char('a'), false, false, start);
+        assert_eq!(next(&mut host, later), None);
+        host.push(&refused(false));
+        assert_eq!(next(&mut host, later), gone);
     }
 
     /// A6: `/clear` hides the rows on screen and keeps its place while the
