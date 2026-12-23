@@ -3,17 +3,17 @@ title: Staying safe
 about: What Teumi may do without asking, and how to change that.
 art: crouch
 ---
-Out of the box Teumi runs in yolo mode. It runs commands and changes files without asking, with the same reach your own account has. It says so the first time, and the bottom of the app always shows the mode.
+Out of the box Teumi runs in yolo mode. It runs commands and changes files without asking, with the same reach your own account has. It says so the first time, and the bottom of the app always shows what it may do.
 
 > hydra: Yolo is quick, and it means a bad command runs too. Commit your own work before you start, and switch to ask mode anywhere a mistake would hurt.
 
 ## The three modes
 
-| Mode | What happens |
-|---|---|
-| `yolo` | Commands and edits run without asking. This is the default |
-| `ask` | Teumi shows each command or edit and waits for you |
-| `deny` | Commands and edits are refused. Reading still works |
+| Mode | What happens | What the app shows |
+|---|---|---|
+| `yolo` | Commands and edits run without asking. This is the default | runs without asking |
+| `ask` | Teumi shows each command or edit and waits for you | asks first |
+| `deny` | Commands and edits are refused. Reading still works | only reads |
 
 - **Now:** press Shift+Tab to step through them, or type `/mode ask`.
 - **For one job:** `teumi --approval-mode ask "..."`
@@ -27,6 +27,8 @@ mode = "ask"
 ## When it asks
 
 {{shot:question}}
+
+Pick with the arrows and Enter, click, or press a letter.
 
 | Key | Answer |
 |---|---|

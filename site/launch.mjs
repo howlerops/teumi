@@ -2,8 +2,8 @@
 // Gets the site ready for the web, and puts it there only when told to.
 //   node site/launch.mjs         build and check, change nothing outside this folder
 //   node site/launch.mjs --go    the same, then deploy with your own Cloudflare sign-in and check the live site
-// "Next version" labels stop a launch, because the page would promise what people can't install yet.
-// --with-labels launches anyway.
+// It won't go live before the release that the pages describe is out, or while "Next version" labels
+// are up, because the page would promise what people can't install yet. --with-labels allows the labels.
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
@@ -14,6 +14,8 @@ const here = dirname(fileURLToPath(import.meta.url)), dist = join(here, 'dist'),
 const odd = args.filter((a) => !['--go', '--with-labels'].includes(a));
 if (odd.length) { console.error(`launch: I don't know ${odd.join(' ')}`); process.exit(2); }
 const stop = [], warn = [];
+// The release the pages describe. Raise it when the docs move on to a newer one.
+const NEEDS = '0.1.11';
 
 build();
 const files = readdirSync(dist, { recursive: true }).map((f) => f.split('\\').join('/')).filter((f) => statSync(join(dist, f)).isFile());
@@ -39,6 +41,13 @@ if (labels) (args.includes('--with-labels') ? warn : stop).push(`${labels} "Next
 if (!['LICENSE', 'LICENSE.md', 'LICENSE-MIT'].some((f) => existsSync(join(here, '..', f)))) warn.push('the project has no licence file, though Cargo.toml says MIT');
 const dirty = () => { try { return execFileSync('git', ['status', '--porcelain', '--', here], { cwd: here, encoding: 'utf8' }).trim(); } catch { return ''; } };
 if (dirty()) (args.includes('--go') ? stop : warn).push('site/ has changes that are not committed');
+
+try {
+  const r = await fetch('https://api.github.com/repos/howlerops/teumi/releases/latest', { headers: { 'user-agent': 'teumi-site' } });
+  if (!r.ok) throw new Error(`GitHub answered ${r.status}`);
+  const out = (await r.json()).tag_name.replace(/^v/, '');
+  if (out.localeCompare(NEEDS, 'en', { numeric: true }) < 0) (args.includes('--go') ? stop : warn).push(`the pages describe v${NEEDS}, and the newest release is v${out}`);
+} catch (e) { (args.includes('--go') ? stop : warn).push(`couldn't check that v${NEEDS} is out: ${e.message}`); }
 
 const size = files.reduce((n, f) => n + statSync(join(dist, f)).size, 0);
 console.log(`${Object.keys(html).length} pages, ${links} links, ${(size / 1e6).toFixed(1)} MB, for ${SITE}`);

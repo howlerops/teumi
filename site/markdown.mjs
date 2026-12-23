@@ -5,7 +5,7 @@ export const slug = (s) => s.toLowerCase().replace(/`/g, '').replace(/[^a-z0-9]+
 
 function inline(s) {
   const code = [];
-  s = s.replace(/(`+)(.+?)\1/g, (_, t, c) => `\u0000${code.push(`<code>${esc(c.replace(/\\\|/g, '|').trim())}</code>`) - 1}\u0000`);
+  s = s.replace(/(`+)(.+?)\1/g, (_, t, c) => { c = c.replace(/\\\|/g, '|').trim(); return `\u0000${code.push(`<code${c.length < 20 ? ' class="nb"' : ''}>${esc(c)}</code>`) - 1}\u0000`; });
   s = esc(s.replace(/\\\|/g, '|'))
     .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, t, h) => `<a href="${h}">${t}</a>`)
     .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');

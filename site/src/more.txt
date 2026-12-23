@@ -11,7 +11,7 @@ Alt+Enter | Line up the next job.
 /subtask | Give a side job to a copy that knows the conversation.
 /pause | Hold everything, sub-agents too.
 @ and ! | Point at a file, or run a command yourself.
-Ctrl+V | Paste a picture into your message.
+Ctrl+V | Paste a picture, and see it before you send it. Ctrl+P makes it large.
 F4 | Talk instead of typing. The words are worked out on your computer.
 
 == Long jobs | sleep | long-hunts
@@ -30,7 +30,7 @@ Leader and helper | A strong model leads, and a cheap one does the dull parts.
 Sub-agents | Four come with it. Add your own with one file.
 /workflow | A script of yours that drives many agents.
 /research | An answer from many web sources, checked against each other.
-+Sub-agents up close | See what each one is doing without leaving the chat.
+/helpers | Read what each sub-agent did and does now, step by step. Tell one something, or stop it.
 
 == Before it ships | chomp | checks
 /review | A fresh reviewer for your changes, a branch or a pull request.
@@ -55,8 +55,8 @@ Sub-agents | Four come with it. Add your own with one file.
 /memory | See what it remembers, and make it forget.
 /style | Short answers, longer explanations, or a style of your own.
 Rules you already have | It reads the ones written for Claude Code, Cursor, Copilot, Gemini and Windsurf.
-+/rules | Say a rule in plain words, see what would catch it, and save it.
-+/sync | Bring over skills, MCP servers and more from your other coding agents.
+/rules | Say a rule in plain words, see what would catch it, and save it.
+/sync | Use the skills, commands and MCP servers of your other coding agents.
 
 == What it may touch | blink | safety
 /mode | Run freely, ask first, or change nothing.

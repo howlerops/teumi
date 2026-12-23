@@ -17,11 +17,15 @@ enabled = false
 # partner = "claude-haiku-5-5"
 ```
 
-> hydra: In v0.1.9, `--no-pair` works for one-off jobs, but the terminal app refuses it with "unknown argument". Use the setting above for the app.
+> hydra: For now, `--no-pair` works for one-off jobs, but the terminal app refuses it with "unknown argument". Use the setting above for the app.
 
 ## Sub-agents
 
-Teumi can give part of a job to a sub-agent with a clean head and its own budget. Four come with it: `general`, `explore`, `plan` and `reviewer`. Press Ctrl+A to see them at work.
+Teumi can give part of a job to a sub-agent with a clean head and its own budget. Four come with it: `general`, `explore`, `plan` and `reviewer`. `/helpers` (or Ctrl+A) shows what each one did and does now, step by step.
+
+- Left and Right go from one to the next.
+- Type to tell a running one something. `k` stops it.
+- `o` opens a finished one as a session of its own, so you can go on from there.
 
 Make your own with a file. The text under the line is its job.
 

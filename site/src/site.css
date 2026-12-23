@@ -17,6 +17,7 @@ img.px,canvas{image-rendering:pixelated;display:block;max-width:100%}
 code,pre,kbd,.term{font-variant-ligatures:none}
 code,pre,kbd{font-family:var(--mono);font-size:.86em}
 code{overflow-wrap:anywhere}
+.nb{white-space:nowrap}
 :not(pre)>code{background:var(--code);padding:.12em .36em;border-radius:3px}
 pre{margin:0;overflow-x:auto;line-height:1.6}
 button,input{font:inherit;color:inherit}

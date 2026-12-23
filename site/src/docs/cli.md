@@ -45,6 +45,7 @@ If a job starts with a word that is also a command, put `--` in front: `teumi --
 | `teumi report` | How your last week went: what repeats, fails and costs |
 | `teumi team "<job>"` | [A team](@packs#a-team), from the shell |
 | `teumi memory list` | What it remembers about this project |
+| `teumi sync` | What your [other coding agents](@rules#bring-what-you-have-elsewhere) have. `--all` brings in what is new |
 | `teumi mcp list` | The project's servers, and which you trust |
 | `teumi serve` | Runs sessions for [other devices](@remote) |
 | `teumi pair <name>` | Lets a device in |

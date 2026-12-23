@@ -29,6 +29,7 @@ It works with the model you choose. The model decides how clever the answers are
 | Leave it working while you do something else | [Long hunts](@long-hunts) |
 | Use it from your phone | [From your phone](@remote) |
 | Teach it how your team works | [House rules](@rules) |
+| Bring your setup from another agent | [`/sync`](@rules#bring-what-you-have-elsewhere) |
 | Find one command | [Every slash command](@commands) |
 
 ## It used to be called Modron

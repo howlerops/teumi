@@ -11,7 +11,24 @@ If you have a `CLAUDE.md` and no `AGENTS.md`, that is read. Rules written for Cu
 
 ## Rules that wait
 
-Everything in `AGENTS.md` is sent to the model every time, so keep it short. Put the rest in `.teumi/rules`. A rule there costs nothing until Teumi is about to break it.
+Everything in `AGENTS.md` is sent to the model every time, so keep it short. Put the rest in house rules. A rule there costs nothing until Teumi is about to break it. Say it in your own words:
+
+```text In Teumi
+/rules no unwrap outside tests
+```
+
+A model writes the pattern that would catch it. The pattern is tried on an example that breaks the rule and one that keeps it. Then you see it, with the places in your project that break it today. Nothing is saved until you pick one:
+
+- **For this project:** a file in `.teumi/rules`, which you can commit for your team.
+- **For all projects:** a file in `~/.teumi/rules`.
+
+`/rules` on its own lists your rules. Press Enter on one to change or remove it.
+
+The edit that breaks a rule doesn't happen, and Teumi reads your words instead. Each rule speaks once per job, so one that doesn't fit can't block the work. For things that must never happen, use a [deny rule](@safety#rules-that-hold-in-every-mode).
+
+## What a rule looks like
+
+You can write or fix the file by hand too.
 
 ```markdown .teumi/rules/no-unwrap.md
 ---
@@ -26,15 +43,26 @@ No unwrap outside tests: return the error with `?`.
 - `on` is where to look: `edit`, `command` or `answer`.
 - `files` keeps an edit rule to certain files.
 
-> fox: The next version has a `/rules` command, so you won't write this file by hand. You say the rule in plain words, see the pattern that would catch it, and save it for one project or for all of them.
-
-The edit doesn't happen, and Teumi reads your words instead. Each rule speaks once per job, so one that doesn't fit can't block the work. For things that must never happen, use a [deny rule](@safety#rules-that-hold-in-every-mode).
-
 ## Teach it a skill
 
 When a session went well, `/learn` turns what worked into a skill in `.teumi/skills`. Next time, run it by name: `/release-checklist`. `/skills` lists them and shows what each one costs.
 
 Skills made for Claude Code, in `.claude/skills`, work too.
+
+## Bring what you have elsewhere
+
+`/sync` lists what your other coding agents have in your home folder: skills, commands, agents and MCP servers. Pick what you want, or everything that's new. It looks at Claude Code, Codex, opencode, pi, oh my pi, Cursor, Gemini CLI, Copilot CLI and Windsurf.
+
+```sh
+teumi sync         # see what's there
+teumi sync --all   # bring in everything new
+```
+
+- Skills, commands and agents become links, so a change over there counts here too. Your own ones with the same name stay.
+- MCP servers stay in the other tool's file, with their keys. If one is later started in another way, it waits for a new yes from you.
+- Taking something out removes only the link.
+
+What only the other tool can run is left out, and its row says why. Claude Code plugins aren't part of "everything new", so pick those one by one.
 
 ## What it remembers
 

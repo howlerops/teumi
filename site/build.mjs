@@ -35,8 +35,8 @@ const SHOTS = [
   ['panel', 'With the side panel', 'In a wide window, what was done and what changed stay in view.'],
   ['narrow', 'In a narrow window', 'The same job beside your editor, or on a phone.'],
 ];
-// The pictures show the redesigned app. Set this to false once a release has it.
-const SHOTS_ARE_NEXT = true;
+// Set this to true when the pictures show something that no release has yet.
+const SHOTS_ARE_NEXT = false;
 const NEXT = '<i class="next-tag">Next version</i>';
 // Seven eggs: the docs page, and which of its headings hides one.
 const EGGS = { 'first-hunt': 2, safety: 3, rewind: 4, 'long-hunts': 3, packs: 2, tools: 5, trouble: 2 };
@@ -76,12 +76,12 @@ const GOOGLE = '<link rel="preconnect" href="https://fonts.gstatic.com" crossori
 // The slash command page is read from the program's own tables, so it cannot fall behind.
 // The groups are ours: a command that is missing here stops the build.
 const GROUPS = {
-  'While you work': 'model mode effort plan build pause retry btw subtask voice agent style',
+  'While you work': 'model mode effort plan build pause retry btw subtask voice agent helpers style panel',
   'Going back and finding things': 'rewind fork sessions new rename pin recap export copy',
   'Checking and shipping': 'review diff simplify commit ship',
   'Long jobs and many agents': 'loop schedule goal guided-goal tasks team workflow new-workflow research worktree automations',
   'Keeping the conversation light': 'context compact handoff autocompact trim max-tokens clear',
-  'Teaching it': 'init learn skills memory todo',
+  'Teaching it': 'init learn rules skills sync memory todo',
   'Safety': 'allow deny secret sandbox',
   'Other devices and the web': 'remote-control share cloud browser mcp',
   'Cost and health': 'usage report debug release-notes feedback',

@@ -18,7 +18,8 @@ You don't have to wait for the end to say something.
 ## Point at things
 
 - `@` and a few letters finds a file by name. Tab puts it in your message.
-- Ctrl+V pastes a picture from your clipboard.
+- Ctrl+V pastes a picture from your clipboard. Dropping an image file on the window works too.
+- The picture shows above the box before you send it, and a long paste shows how it starts. Ctrl+P makes either one large, and Backspace in an empty box takes the picture out.
 - `!` runs a command yourself, and Teumi sees what it said: `!git log -3`
 - `!!` runs one that Teumi doesn't see.
 
@@ -53,6 +54,12 @@ Models can only hold so much. When a conversation gets long, Teumi sums up the o
 - `/context drop` clears out old command output, without asking a model.
 - `/compact the date bug` sums up now and keeps the details you name.
 - `/handoff` starts a fresh session from a summary of this one.
+
+## The side panel
+
+{{shot:panel}}
+
+In a window at least 110 columns wide, a panel shows the plan, the steps, the sub-agents, the changed files and how full the conversation is. `/panel off` hides it, and `/panel on` brings it back.
 
 ## Find it again
 

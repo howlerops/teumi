@@ -54,5 +54,6 @@ node site/launch.mjs --go    # deploy, then check the live site
 - Every later change goes out the same way. `npx wrangler rollback`, run in `site/`,
   brings back the version before.
 - For another address, change `SITE` in `build.mjs` and the route in `wrangler.jsonc`.
-- `launch.mjs` stops while the pages carry "Next version" labels.
+- It stops while the pages carry "Next version" labels, or before the release they
+  describe is out (`NEEDS` in `launch.mjs`).
 - `src/card.png` is the picture people see when they share a link.

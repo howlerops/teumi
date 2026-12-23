@@ -19,6 +19,8 @@ headers = { Authorization = "Bearer ${TRACKER_TOKEN}" }
 
 `/mcp` shows which ones are running, and why one isn't. `/mcp login tracker` signs in through your browser. After you change the settings, `/reload` picks them up.
 
+If another coding agent of yours already has servers, [`/sync`](@rules#bring-what-you-have-elsewhere) can use them.
+
 ## Servers a project brings along
 
 A project can list servers in `.mcp.json`. Teumi doesn't start those until you say you trust them, because they run on your computer.
