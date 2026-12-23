@@ -203,6 +203,12 @@ fn render_events<'a>(
                     push_line(&mut out, &format!("[COMPACTED] {summary}"));
                 }
             }
+            // What the model must know of files the user put back.
+            SessionEvent::Rewound { note, .. } => {
+                if !note.is_empty() {
+                    push_line(&mut out, &format!("[USER] {note}"));
+                }
+            }
             // Checkpoints carry no transcript content the summarizer needs —
             // the file state they protect is reflected in tool results.
             SessionEvent::Checkpoint { .. }

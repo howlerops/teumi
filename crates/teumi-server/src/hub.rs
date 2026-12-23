@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::wake::ArmedWake;
 use async_trait::async_trait;
+use teumi_core::instances::{self, ClaimError, ServerRecord, SessionLease};
 use teumi_core::permissions::{Rule, RuleEffect, RuleSet};
 use teumi_core::{
     ApprovalAsk, ContextGauge, Engine, Phase, PlanItem, RunSummary, SessionEvent, SessionId,
@@ -361,6 +362,8 @@ pub struct SessionHandle {
     /// Set by [`SessionHub::begin_delete`]: no run may start until the
     /// delete settles. Written and read under the run-slot lock.
     deleting: AtomicBool,
+    /// A `/rewind` is under way: no run may start.
+    rewinding: AtomicBool,
     /// The shared broadcasting store, kept so a submit can re-arm the
     /// adoption pin ([`rearm_adoption`](Self::rearm_adoption)).
     shared_store: Arc<dyn SessionStore>,
@@ -436,6 +439,15 @@ struct PersonaBase {
     deny: Vec<String>,
 }
 
+/// Held while a session is rewound (see [`SessionHandle::fence_for_rewind`]).
+pub struct RewindFence(Arc<SessionHandle>);
+
+impl Drop for RewindFence {
+    fn drop(&mut self) {
+        self.0.rewinding.store(false, Ordering::Relaxed);
+    }
+}
+
 impl SessionHandle {
     /// Locked access to the session's engine.
     pub fn engine_cell(&self) -> MutexGuard<'_, Engine> {
@@ -490,6 +502,42 @@ impl SessionHandle {
                 });
             }
         }
+    }
+
+    /// Send every attached client the whole conversation again: a rewind
+    /// changed what came before. The caller holds the append lock, so
+    /// `events` is the log as of this frame.
+    pub fn publish_snapshot(&self, events: Vec<SessionEvent>) {
+        let mut seq = lock(&self.seq);
+        *lock(&self.plan) = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                SessionEvent::Plan { items } => Some(items.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        self.plan_pending.store(false, Ordering::Relaxed);
+        let payload = Payload::Snapshot {
+            session_id: self.id,
+            last_seq: *seq + 1,
+            events,
+            live: self.live_state(),
+        };
+        self.publish_locked(&mut seq, payload);
+    }
+
+    /// Keep runs from starting while the session is rewound; refused while
+    /// one is active. Lifted when the guard drops.
+    pub fn fence_for_rewind(self: &Arc<Self>) -> Result<RewindFence, String> {
+        let slot = lock(&self.run);
+        if slot.is_some() {
+            return Err("a run is active; stop it first, then rewind".to_string());
+        }
+        if self.deleting.load(Ordering::Relaxed) || self.rewinding.swap(true, Ordering::Relaxed) {
+            return Err("the session is being rewound or deleted".to_string());
+        }
+        Ok(RewindFence(Arc::clone(self)))
     }
 
     /// The seq watermark a Snapshot should carry.
@@ -1675,8 +1723,22 @@ struct HubInner {
     provider_setup: Mutex<Option<teumi_protocol::ProviderSetupWire>>,
     /// Rebuilds the engine from the saved credentials (set by `teumi serve`).
     reloader: OnceLock<ProviderReloader>,
+    /// The sessions this server holds, when it shares its sessions directory
+    /// with other servers (see [`SessionHub::share_sessions`]).
+    leases: Mutex<Option<Leases>>,
+    /// Sessions whose wake this server armed, fired or cancelled: their rows
+    /// in the shared wake registry are this server's to rewrite.
+    wake_owner: Mutex<std::collections::HashSet<SessionId>>,
     /// `/reload` (set by `teumi serve`).
     workspace_reloader: OnceLock<crate::workspace::WorkspaceReloader>,
+}
+
+/// This server's claims on sessions in a directory it shares.
+struct Leases {
+    dir: PathBuf,
+    /// How other processes see this server.
+    me: ServerRecord,
+    held: HashMap<SessionId, SessionLease>,
 }
 
 /// Rebuilds an engine from the credentials saved now (the key file, the
@@ -1710,6 +1772,8 @@ impl SessionHub {
                 run_starter: OnceLock::new(),
                 provider_setup: Mutex::new(None),
                 reloader: OnceLock::new(),
+                leases: Mutex::new(None),
+                wake_owner: Mutex::new(std::collections::HashSet::new()),
                 workspace_reloader: OnceLock::new(),
             }),
         }
@@ -1881,7 +1945,75 @@ impl SessionHub {
     /// Drop a session's live handle (deleted sessions): subscribers keep
     /// their channels but no new frames flow.
     pub fn remove(&self, id: &SessionId) -> Option<Arc<SessionHandle>> {
+        if let Some(leases) = lock(&self.inner.leases).as_mut() {
+            leases.held.remove(id);
+        }
         lock(&self.inner.sessions).remove(id)
+    }
+
+    /// Other servers use the same sessions directory (one per terminal
+    /// window): from now on this server claims each session it opens, and
+    /// refuses one another server has open.
+    pub fn share_sessions(&self, dir: PathBuf, me: ServerRecord) {
+        *lock(&self.inner.leases) = Some(Leases {
+            dir,
+            me,
+            held: HashMap::new(),
+        });
+    }
+
+    /// Claims session `id` for this server until the session is removed or
+    /// the process ends. The error says where the session is open and how to
+    /// join it there. A directory whose files cannot be locked claims nothing.
+    pub fn claim(&self, id: SessionId) -> Result<(), String> {
+        let mut guard = lock(&self.inner.leases);
+        let Some(leases) = guard.as_mut() else {
+            return Ok(());
+        };
+        if leases.held.contains_key(&id) {
+            return Ok(());
+        }
+        match SessionLease::claim(&leases.dir, id, &leases.me) {
+            Ok(lease) => {
+                leases.held.insert(id, lease);
+                Ok(())
+            }
+            // Short, and the command early: clients show it on one line.
+            Err(ClaimError::Held(_)) => Err(format!(
+                "open in another window; join it with teumi --resume={id}"
+            )),
+            Err(ClaimError::Io(error)) => {
+                tracing::debug!(session = %id, %error, "session not claimed");
+                Ok(())
+            }
+        }
+    }
+
+    /// Gives every claimed session back (the server is stopping).
+    pub fn release_sessions(&self) {
+        if let Some(leases) = lock(&self.inner.leases).as_mut() {
+            leases.held.clear();
+        }
+    }
+
+    /// Interrupt every session's run, for a server that is stopping: a run
+    /// that waits for an approval blocks its thread, and the process could not
+    /// end before the approval times out.
+    pub fn interrupt_all(&self) {
+        let handles: Vec<_> = lock(&self.inner.sessions).values().cloned().collect();
+        for handle in handles {
+            handle.interrupt();
+        }
+    }
+
+    /// The server that has session `id` open, when it is another one.
+    pub fn open_elsewhere(&self, id: &SessionId) -> Option<ServerRecord> {
+        let guard = lock(&self.inner.leases);
+        let leases = guard.as_ref()?;
+        if leases.held.contains_key(id) {
+            return None;
+        }
+        instances::lease_holder(&leases.dir, *id).flatten()
     }
 
     pub fn handle(&self, id: &SessionId) -> Option<Arc<SessionHandle>> {
@@ -1905,6 +2037,11 @@ impl SessionHub {
         pinned: Option<SessionId>,
         working_dir: Option<PathBuf>,
     ) -> Arc<SessionHandle> {
+        // Callers that can refuse ask `claim` first; this covers sessions
+        // this server just created.
+        if let Err(message) = self.claim(id) {
+            tracing::warn!(session = %id, "{message}");
+        }
         let mut sessions = lock(&self.inner.sessions);
         if let Some(existing) = sessions.get(&id) {
             return existing.clone();
@@ -1969,6 +2106,7 @@ impl SessionHub {
             aborted: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             deleting: AtomicBool::new(false),
+            rewinding: AtomicBool::new(false),
             shared_store,
             approval_timeout: Mutex::new(default_approval_timeout()),
             allow_rest: AtomicBool::new(false),
@@ -2034,6 +2172,9 @@ impl SessionHub {
         }
         if handle.deleting.load(Ordering::Relaxed) {
             return Err(format!("session {id} is being deleted"));
+        }
+        if handle.rewinding.load(Ordering::Relaxed) {
+            return Err("the session is being rewound; send it again".to_string());
         }
         {
             let _order = lock(&handle.gate_order);
@@ -2111,6 +2252,7 @@ impl SessionHub {
             slot.is_none()
                 && !handle.aborted.load(Ordering::Relaxed)
                 && !handle.deleting.load(Ordering::Relaxed)
+                && !handle.rewinding.load(Ordering::Relaxed)
                 && !handle.plan_pending()
         };
         // The notice itself stays queued until a run takes it, so losing a
@@ -2149,6 +2291,16 @@ impl SessionHub {
             .values()
             .filter_map(|handle| handle.wake_wire().map(|wire| (handle.id, wire)))
             .collect()
+    }
+
+    /// This server decides about the session's row in the wake registry.
+    pub(crate) fn own_wake_row(&self, id: SessionId) {
+        lock(&self.inner.wake_owner).insert(id);
+    }
+
+    /// Whether the session's row in the wake registry is this server's.
+    pub(crate) fn owns_wake_row(&self, id: &SessionId) -> bool {
+        lock(&self.inner.wake_owner).contains(id)
     }
 
     /// Hold a message for the session's next run (see
@@ -2201,10 +2353,14 @@ impl SessionHub {
     /// check and the fence happen under one run-slot lock, so a submit
     /// cannot begin a run between the check and the removal.
     pub fn begin_delete(&self, id: SessionId) -> Result<(), String> {
+        self.claim(id)?;
         let handle = self.ensure_session(id, None);
         let slot = lock(&handle.run);
         if slot.is_some() {
             return Err("session is running - interrupt it before deleting".to_string());
+        }
+        if handle.rewinding.load(Ordering::Relaxed) {
+            return Err("the session is being rewound; try again".to_string());
         }
         handle.deleting.store(true, Ordering::Relaxed);
         drop(slot);

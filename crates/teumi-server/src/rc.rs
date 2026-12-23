@@ -1266,11 +1266,13 @@ pub async fn start_serve_remote_control(
     bridge_base: &str,
     share_file: Option<&Path>,
 ) -> Result<(String, SessionId)> {
-    let sessions = state
+    let mut sessions = state
         .store
         .list()
         .await
         .context("listing sessions for remote control")?;
+    // One open in a terminal window stays with that window.
+    sessions.retain(|meta| state.hub.open_elsewhere(&meta.id).is_none());
     let session = match choose_serve_session(&sessions, |id| state.tasks.get(id).is_some()) {
         Some(session) => session,
         None => {

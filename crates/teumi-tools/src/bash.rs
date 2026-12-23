@@ -290,16 +290,7 @@ impl Tool for BashTool {
                     });
                 }
                 let meta = Some(meta);
-                let (changes, written) = match snapshot {
-                    Some(snapshot) => {
-                        fsguard::run_within(&ctx.working_dir, LOOK_LIMIT, move || {
-                            snapshot.changes_and_paths()
-                        })
-                        .await
-                        .unwrap_or_default()
-                    }
-                    None => (None, Vec::new()),
-                };
+                let (changes, written) = changes_of(ctx, snapshot).await;
                 // G8: files this command wrote count as claimed (or warn).
                 let notes = claim_notes(ctx, &written);
                 let content = [Some(body), notes, changes, Some(code_line)]
@@ -356,17 +347,7 @@ impl Tool for BashTool {
                 let body =
                     with_truncation_marker(reduce_output(text, body_budget(truncated)), truncated);
                 // What the killed command got done before the deadline.
-                let changes = match snapshot {
-                    Some(snapshot) => {
-                        fsguard::run_within(&ctx.working_dir, LOOK_LIMIT, move || {
-                            snapshot.changes()
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                    }
-                    None => None,
-                };
+                let (changes, _) = changes_of(ctx, snapshot).await;
                 let note = format!(
                     "{body}\ncommand timed out after {timeout_ms} ms and was killed; partial output above"
                 );
@@ -377,6 +358,23 @@ impl Tool for BashTool {
             }
         }
     }
+}
+
+/// What the command changed on disk: the section of its result and the paths.
+/// The session log gets what each file held before, for `/rewind`.
+async fn changes_of(
+    ctx: &ToolCtx,
+    snapshot: Option<crate::file_changes::Snapshot>,
+) -> (Option<String>, Vec<PathBuf>) {
+    let Some(snapshot) = snapshot else {
+        return (None, Vec::new());
+    };
+    let changes = fsguard::run_within(&ctx.working_dir, LOOK_LIMIT, move || snapshot.changes())
+        .await
+        .unwrap_or_default();
+    let written = changes.files.iter().map(|f| f.path.clone()).collect();
+    crate::common::record_prior_files(ctx, changes.files).await;
+    (changes.section, written)
 }
 
 /// The session (and its client) a background command of this call belongs to.

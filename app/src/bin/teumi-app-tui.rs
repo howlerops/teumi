@@ -1,9 +1,10 @@
 //! Real-terminal host for the unified client app: crossterm events in,
 //! ratatui frames out.
 //!
-//! With no flags it connects to the local server (`TEUMI_URL`, else
-//! `ws://127.0.0.1:7699`). When nothing answers there it starts `teumi serve`
-//! as its own child and stops it on exit (`--keep-server` leaves it running).
+//! With no flags it starts `teumi serve` as its own child and stops it on exit
+//! (`--keep-server` leaves it running), so every window has its own server and
+//! windows run side by side; a server the user started in the same folder is
+//! used instead. `TEUMI_URL` names a server to use, or where to start one.
 //! `--url <ws url>` connects to that server, `--demo` plays the built-in
 //! script. See `teumi_app::startup` for the order and the flags.
 //! Ctrl+C interrupts a running turn; a second Ctrl+C within two seconds, or
@@ -53,6 +54,7 @@ mod terminal {
         App,
     };
     use teumi_mobile_core::{default_socket_path, device_token_from_env};
+    use teumi_types::instances::{held_sessions, lease_holder, FileLock, ServerRecord};
     use uuid::Uuid;
 
     /// Ctrl+J (a raw line feed) and Ctrl+Enter are the newline keys: they
@@ -323,7 +325,7 @@ mod terminal {
 
     fn fatal_lines(reason: &str, log: &Path) -> Vec<String> {
         vec![
-            "teumi-app could not reach a server.".into(),
+            "teumi-app could not open a session.".into(),
             String::new(),
             reason.to_string(),
             String::new(),
@@ -362,7 +364,23 @@ mod terminal {
             return ExitCode::SUCCESS;
         }
         let env_url = teumi_types::brand::env_var("TEUMI_URL").filter(|s| !s.is_empty());
-        let env = startup::Env { url: env_url.clone(), socket: default_socket_path() };
+        let socket = default_socket_path();
+        let data_dir = socket.parent().map(Path::to_path_buf).unwrap_or_default();
+        let sessions_dir =
+            args.sessions_dir.as_ref().map_or_else(|| data_dir.join("sessions"), PathBuf::from);
+        // Windows opened together (a restored terminal layout) reach this at
+        // the same moment: the one with this lock may take the default
+        // address, the others start on a socket of their own.
+        let mut default_turn = FileLock::try_take(&start_lock(&data_dir));
+        let env = startup::Env {
+            url: env_url.clone(),
+            running: ServerRecord::read(&socket),
+            starting: default_turn.is_none(),
+            holder: args.session.and_then(|id| lease_holder(&sessions_dir, id).flatten()),
+            own_socket: startup::own_socket(&data_dir, std::process::id()),
+            folder: folder(&args).unwrap_or_default().into(),
+            socket,
+        };
         let plan = startup::decide(&args, &env, startup::probe_ws, startup::probe_unix, || {
             let env_bin = teumi_types::brand::env_var("TEUMI_BIN");
             let path = std::env::var("PATH").ok();
@@ -383,11 +401,18 @@ mod terminal {
         session::trace(format!("plan {plan:?}"));
         let (live, server) = match plan {
             Plan::Demo => (None, None),
-            Plan::Connect { url, .. } => (Some(connect(&args, url, token)), None),
-            Plan::Spawn { url, listen, bin } => {
+            Plan::Connect { url, .. } => {
+                (Some(connect(&args, url, token, held_sessions(&sessions_dir))), None)
+            }
+            Plan::Spawn { url, listen, socket, bin } => {
+                if socket.is_some() {
+                    default_turn = None;
+                }
                 let spec = ServerSpec {
                     bin,
                     listen,
+                    socket,
+                    for_app: !args.keep_server,
                     provider: args.provider.clone(),
                     model: args.model.clone(),
                     log: log.clone(),
@@ -402,7 +427,9 @@ mod terminal {
                         if args.keep_server {
                             child.detach();
                         }
-                        (Some(connect(&args, url, token)), Some(child))
+                        drop(default_turn);
+                        let held = held_sessions(&sessions_dir);
+                        (Some(connect(&args, url, token, held)), Some(child))
                     }
                     Err(reason) => return fatal(&reason, &log),
                 }
@@ -441,13 +468,32 @@ mod terminal {
         ExitCode::FAILURE
     }
 
-    fn connect(args: &Args, url: String, token: Option<String>) -> Live {
+    /// The lock a window holds while it starts a server on the default
+    /// address.
+    fn start_lock(data_dir: &Path) -> PathBuf {
+        let _ = std::fs::create_dir_all(data_dir);
+        data_dir.join("serve.lock")
+    }
+
+    /// The folder this window works in: `--working-dir`, else the shell's.
+    fn folder(args: &Args) -> Option<String> {
+        args.working_dir
+            .as_ref()
+            .and_then(|dir| std::path::absolute(dir).ok())
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .or_else(current_dir)
+    }
+
+    /// `held`: the sessions other windows have open, which `--continue` and a
+    /// plain start pass over.
+    fn connect(args: &Args, url: String, token: Option<String>, held: Vec<Uuid>) -> Live {
         session::spawn(LiveOptions {
             url,
             token,
             session: args.session,
             resume: startup::resume_of(args),
-            cwd: current_dir(),
+            cwd: folder(args),
+            held,
             insecure_lan: args.insecure_lan,
             startup: startup::startup_patches(args),
         })

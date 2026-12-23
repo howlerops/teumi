@@ -158,7 +158,7 @@ impl Tool for PlanTool {
                     .load(session_id)
                     .await
                     .map_err(|e| teumi_core::Error::Session(e.to_string()))?;
-                let mut plan = events
+                let mut plan = teumi_core::branch::live_events(&events)
                     .iter()
                     .rev()
                     .find_map(|event| match event {

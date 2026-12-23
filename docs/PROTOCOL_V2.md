@@ -604,3 +604,35 @@ All additive.
 `SkillsReq` is Owner-only for the tunnel's own session; `SetSkillHidden` and
 `Reload` act on the whole server and are refused through a tunnel. All three
 are refused on a share link.
+
+## 16. Rewind and the session tree
+
+All additive.
+
+- `RewindPointsReq { session_id }` is answered by `RewindPoints { session_id,
+  points }`: the conversation's messages, newest first, then the branches that
+  earlier rewinds left. A point has `at` (what `Rewind` takes), `text` (one
+  line, cut), `turn` (0 for a branch), `branch?` (how many messages a branch
+  holds) and `files` (how many differ now from then). Effect: the `/rewind` list.
+- `Rewind { session_id, at, conversation, files }` goes back to just before log
+  event `at`. Refused while a run is active, and for a session handed to
+  another host. Answered by `Rewound { session_id, text, prompt? }`: `text` as
+  a note, `prompt` (the message the conversation is back before) into an empty
+  composer.
+- After a rewind every attached client gets a `Snapshot` it did not ask for,
+  with a new `last_seq`. It replaces the transcript.
+- `Snapshot.events` is the conversation as it stands. What a rewind left is not
+  in it, and a `Checkpoint` in it has no file content.
+- `SessionEvent::Rewound { at?, files?, note? }`: `files` are the paths put
+  back, shown as a transcript note. `at` names a place in the stored log and is
+  absent in a snapshot. `note` is what the model is told when the files and the
+  conversation no longer match.
+
+The stored log only grows. Each event follows the one before it, except that
+`Rewound { at }` follows whatever event `at` followed, so the log is a tree and
+a later rewind can return to a branch (`teumi_types::branch`). Before files are
+put back, their present content is stored as `Checkpoint` events, so the files
+of a branch return with it.
+
+Both requests are Owner-only for the tunnel's own session and are refused on a
+share link.

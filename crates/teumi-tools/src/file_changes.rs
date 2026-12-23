@@ -23,6 +23,8 @@
 //! Clients split it off into the tool block's change rows
 //! (`teumi_view::fill_tool_output`).
 
+use teumi_core::rewind::{Before, PriorFile};
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -72,6 +74,60 @@ pub struct Snapshot {
     /// A tree too big for two `git status` runs: only the time the command
     /// started, and the root; see [`Snapshot::changes_since`].
     since: Option<(PathBuf, std::time::SystemTime)>,
+    /// The commit checked out before the command.
+    head: Option<Head>,
+}
+
+/// What a command changed.
+#[derive(Default)]
+pub struct Changes {
+    /// The section for the bash result, `None` when nothing changed.
+    pub section: Option<String>,
+    /// Every changed file (absolute) with what it held before, for
+    /// `/rewind`: also those the command committed, which the section leaves
+    /// to git.
+    pub files: Vec<PriorFile>,
+}
+
+/// The commit a work tree has checked out, read without starting git.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Head {
+    /// `.git/HEAD`: `ref: refs/heads/x`, or a commit.
+    at: String,
+    /// The commit; `None` on a branch without one, or when the repository
+    /// keeps its branches in a way this does not read.
+    commit: Option<String>,
+}
+
+impl Head {
+    fn read(root: &Path) -> Option<Self> {
+        let dir = git_dir(root)?;
+        let at = std::fs::read_to_string(dir.join("HEAD")).ok()?;
+        let at = at.trim().to_string();
+        let commit = match at.strip_prefix("ref:") {
+            None => Some(at.clone()),
+            Some(name) => {
+                // A linked work tree keeps its branches in the main one's.
+                let common = std::fs::read_to_string(dir.join("commondir"))
+                    .map(|common| dir.join(common.trim()))
+                    .unwrap_or(dir);
+                let name = name.trim();
+                match std::fs::read_to_string(common.join(name)) {
+                    Ok(commit) => Some(commit.trim().to_string()),
+                    // `<commit> <name>` per line.
+                    Err(_) => std::fs::read_to_string(common.join("packed-refs"))
+                        .ok()
+                        .and_then(|refs| {
+                            refs.lines()
+                                .filter_map(|line| line.split_once(' '))
+                                .find(|(_, packed)| *packed == name)
+                                .map(|(commit, _)| commit.to_string())
+                        }),
+                }
+            }
+        };
+        Some(Self { at, commit })
+    }
 }
 
 /// A git index larger than this (about 20,000 files) marks a tree where two
@@ -138,21 +194,22 @@ impl Snapshot {
                 Some((root, kept))
             })
         };
+        let head = git
+            .as_ref()
+            .map(|(root, _)| root)
+            .or(since.as_ref().map(|(root, _)| root))
+            .and_then(|root| Head::read(root));
         Self {
             working_dir: working_dir.to_path_buf(),
             named,
             git,
             since,
+            head,
         }
     }
 
-    /// The section for the bash result, or `None` when nothing changed.
-    pub fn changes(self) -> Option<String> {
-        self.changes_and_paths().0
-    }
-
-    /// [`Self::changes`], and the (absolute) paths of the files it found.
-    pub fn changes_and_paths(self) -> (Option<String>, Vec<PathBuf>) {
+    /// What the command changed.
+    pub fn changes(self) -> Changes {
         let mut files: Vec<FileChange> = Vec::new();
         let mut done: HashSet<PathBuf> = HashSet::new();
         for (path, before) in &self.named {
@@ -163,11 +220,20 @@ impl Snapshot {
                     path: path.clone(),
                     before: before.clone(),
                     after,
+                    known: true,
                 });
             }
         }
         if let Some((root, dirty_before)) = &self.git {
             if let Some(dirty_after) = git_dirty(root) {
+                // A clean path held what was checked out before the command,
+                // which may since have checked out something else.
+                let moved = Head::read(root) != self.head;
+                let clean_at = match (&self.head, moved) {
+                    (_, false) => Some("HEAD"),
+                    (Some(head), true) => head.commit.as_deref(),
+                    (None, true) => None,
+                };
                 // Newly dirty paths, paths dirty before whose content moved
                 // and paths that were put back (clean now).
                 let candidates: BTreeSet<&String> =
@@ -181,11 +247,14 @@ impl Snapshot {
                     if done.contains(&path) || !inside(&self.working_dir, &path) {
                         continue;
                     }
-                    let before = match dirty_before.get(rel) {
-                        Some(Some(content)) => content.clone(),
+                    let (before, known) = match dirty_before.get(rel) {
+                        Some(Some(content)) => (content.clone(), true),
                         // Dirty before and not kept: unknown, left out.
                         Some(None) => continue,
-                        None => git_head_content(root, rel),
+                        None => (
+                            git_content(root, clean_at.unwrap_or("HEAD"), rel),
+                            clean_at.is_some(),
+                        ),
                     };
                     let after = read_small(&path);
                     if before != after {
@@ -193,6 +262,7 @@ impl Snapshot {
                             path,
                             before,
                             after,
+                            known,
                         });
                     }
                 }
@@ -203,10 +273,14 @@ impl Snapshot {
                 files.push(change);
             }
         }
+        let mut prior: Vec<PriorFile> = files.iter().map(FileChange::prior).collect();
+        prior.extend(self.committed(&files));
         if files.is_empty() {
-            return (None, Vec::new());
+            return Changes {
+                section: None,
+                files: prior,
+            };
         }
-        let written: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
         let mut out = vec![MARKER.to_string()];
         let mut rows_left = MAX_ROWS;
         let total = files.len();
@@ -222,26 +296,83 @@ impl Snapshot {
         if total > MAX_FILES {
             out.push(format!("... {} more files changed", total - MAX_FILES));
         }
-        (Some(out.join("\n")), written)
+        Changes {
+            section: Some(out.join("\n")),
+            files: prior,
+        }
     }
+}
+
+/// At most this many files are kept for `/rewind` when a command moved the
+/// branch (a pull can bring thousands).
+const MAX_COMMITTED: usize = 200;
+
+impl Snapshot {
+    /// Files the command changed and committed, or that came with a pull, a
+    /// merge or a reset: clean before and after, so `git status` never lists
+    /// them. Switching to another branch is not an edit and is left to git.
+    fn committed(&self, seen: &[FileChange]) -> Vec<PriorFile> {
+        let (Some((root, dirty_before)), Some(head)) = (&self.git, &self.head) else {
+            return Vec::new();
+        };
+        let Some(now) = Head::read(root).filter(|now| now.at == head.at && now != head) else {
+            return Vec::new();
+        };
+        let (Some(old), Some(new)) = (&head.commit, &now.commit) else {
+            return Vec::new();
+        };
+        let Some(names) = git(
+            root,
+            &["diff", "--name-only", "--no-renames", "-z", old, new],
+        ) else {
+            return Vec::new();
+        };
+        let started = Instant::now();
+        let mut out = Vec::new();
+        for rel in names.split(|b| *b == 0).filter(|rel| !rel.is_empty()) {
+            if out.len() >= MAX_COMMITTED || started.elapsed() > COMPARE_BUDGET {
+                break;
+            }
+            let rel = String::from_utf8_lossy(rel);
+            let path = root.join(rel.as_ref());
+            if dirty_before.contains_key(rel.as_ref())
+                || seen.iter().any(|file| file.path == path)
+                || !inside(&self.working_dir, &path)
+            {
+                continue;
+            }
+            let before = git_content(root, old, &rel);
+            if before != read_small(&path) {
+                let change = FileChange {
+                    path,
+                    before,
+                    after: None,
+                    known: true,
+                };
+                out.push(change.prior());
+            }
+        }
+        out
+    }
+}
+
+/// Where git keeps the state of the work tree at `root`.
+fn git_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    // A linked work tree or a submodule: `.git` holds `gitdir: <path>`.
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let target = text.trim().strip_prefix("gitdir:")?;
+    Some(root.join(target.trim()))
 }
 
 /// The size of `root`'s git index, 0 when it cannot be found.
 fn index_bytes(root: &Path) -> u64 {
-    let dot_git = root.join(".git");
-    let dir = if dot_git.is_dir() {
-        dot_git
-    } else {
-        // A linked work tree or a submodule: `.git` holds `gitdir: <path>`.
-        let Ok(text) = std::fs::read_to_string(&dot_git) else {
-            return 0;
-        };
-        let Some(target) = text.trim().strip_prefix("gitdir:") else {
-            return 0;
-        };
-        root.join(target.trim())
-    };
-    std::fs::metadata(dir.join("index")).map_or(0, |m| m.len())
+    git_dir(root)
+        .and_then(|dir| std::fs::metadata(dir.join("index")).ok())
+        .map_or(0, |m| m.len())
 }
 
 /// Files a command touched in a big work tree, found by modification time:
@@ -343,13 +474,15 @@ fn changes_since(
         if done.contains(&path) || !inside(working_dir, &path) {
             continue;
         }
-        let before = git_head_content(root, &rel);
+        let before = git_content(root, "HEAD", &rel);
         let after = read_small(&path);
         if before != after {
             changes.push(FileChange {
                 path,
                 before,
                 after,
+                // It may have had changes of its own before the command.
+                known: false,
             });
         }
     }
@@ -360,9 +493,26 @@ struct FileChange {
     path: PathBuf,
     before: Option<Vec<u8>>,
     after: Option<Vec<u8>>,
+    /// `before` is what the file held right before the command.
+    known: bool,
 }
 
 impl FileChange {
+    /// The change as `/rewind` needs it.
+    fn prior(&self) -> PriorFile {
+        let before = match &self.before {
+            _ if !self.known => Before::Unknown,
+            None => Before::Absent,
+            // Only the start of it was read.
+            Some(bytes) if bytes.len() as u64 >= MAX_FILE_BYTES => Before::Unknown,
+            Some(bytes) => Before::Content(bytes.clone()),
+        };
+        PriorFile {
+            path: self.path.clone(),
+            before,
+        }
+    }
+
     fn rows(&self, rel: &str, rows_left: &mut usize) -> Vec<String> {
         let text = |bytes: &Option<Vec<u8>>| {
             bytes
@@ -829,10 +979,11 @@ fn git_dirty(root: &Path) -> Option<HashSet<String>> {
     Some(paths)
 }
 
-/// A path's content at `HEAD`; `None` when `HEAD` does not have it.
-fn git_head_content(root: &Path, rel: &str) -> Option<Vec<u8>> {
-    let spec = format!("HEAD:{rel}");
-    let bytes = git(root, &["show", &spec])?;
+/// A path's content at `commit`, as a checkout would write it; `None` when
+/// the commit does not have it.
+fn git_content(root: &Path, commit: &str, rel: &str) -> Option<Vec<u8>> {
+    let spec = format!("{commit}:{rel}");
+    let bytes = git(root, &["cat-file", "--filters", &spec])?;
     if bytes.len() as u64 >= MAX_FILE_BYTES {
         // Keep the same shape as `read_small` so a large file compares
         // as changed rather than equal.
@@ -865,7 +1016,7 @@ mod tests {
         let command = "sed -i.bak 's/two/TWO/' a.txt";
         let snap = Snapshot::take(command, dir.path());
         run(dir.path(), command);
-        let section = snap.changes().expect("a change");
+        let section = snap.changes().section.expect("a change");
         assert_eq!(
             section,
             "files changed by this command:\na.txt:2 (+1 -1)\n- two\n+ TWO"
@@ -878,7 +1029,7 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
         let snap = Snapshot::take("cat a.txt", dir.path());
         run(dir.path(), "cat a.txt");
-        assert_eq!(snap.changes(), None);
+        assert_eq!(snap.changes().section, None);
     }
 
     fn git_tree(root: &Path, setup: &str) {
@@ -903,7 +1054,7 @@ mod tests {
         .unwrap();
         let snap = Snapshot::take("sh w.sh", root);
         run(root, "sh w.sh");
-        let section = snap.changes().expect("changes");
+        let section = snap.changes().section.expect("changes");
         assert!(section.contains("f.txt:2 (+1 -1)\n- b\n+ B"), "{section}");
         assert!(
             section.contains("new.txt:1 (+1 -0 new file)\n+ hi"),
@@ -922,7 +1073,7 @@ mod tests {
         std::fs::write(root.join("w.sh"), "printf 'A\\nb\\nC\\n' > f.txt\n").unwrap();
         let snap = Snapshot::take("sh w.sh", root);
         run(root, "sh w.sh");
-        let section = snap.changes().expect("the command's own change");
+        let section = snap.changes().section.expect("the command's own change");
         assert!(section.contains("f.txt:3 (+1 -1)\n- c\n+ C"), "{section}");
         assert!(!section.contains("- a"), "{section}");
         assert!(!section.contains("g.txt"), "{section}");
@@ -937,7 +1088,7 @@ mod tests {
         std::fs::write(root.join("w.sh"), "echo hi > /dev/null\n").unwrap();
         let snap = Snapshot::take("sh w.sh", root);
         run(root, "sh w.sh");
-        assert_eq!(snap.changes(), None);
+        assert_eq!(snap.changes().section, None);
     }
 
     #[test]
@@ -947,7 +1098,7 @@ mod tests {
         let command = "printf '%0300d\\n' 7 > a.txt";
         let snap = Snapshot::take(command, dir.path());
         run(dir.path(), command);
-        let section = snap.changes().unwrap();
+        let section = snap.changes().section.unwrap();
         let row = section.lines().find(|l| l.starts_with("+ ")).unwrap();
         assert_eq!(row.chars().count(), 2 + MAX_LINE_CHARS + 1, "{row}");
         assert!(row.ends_with('\u{2026}'));
@@ -961,7 +1112,7 @@ mod tests {
         let command = "rm gone.txt && printf '\\000\\003' > b.bin";
         let snap = Snapshot::take(command, dir.path());
         run(dir.path(), command);
-        let section = snap.changes().unwrap();
+        let section = snap.changes().section.unwrap();
         assert!(section.contains("gone.txt (deleted)"), "{section}");
         assert!(section.contains("b.bin (binary file changed)"), "{section}");
     }
@@ -974,7 +1125,7 @@ mod tests {
         let command = "sed -i.bak 's/^l/L/' a.txt";
         let snap = Snapshot::take(command, dir.path());
         run(dir.path(), command);
-        let section = snap.changes().unwrap();
+        let section = snap.changes().section.unwrap();
         let rows = section
             .lines()
             .filter(|l| l.starts_with("- ") || l.starts_with("+ "))
@@ -1022,7 +1173,7 @@ mod tests {
         assert!(snap.since.is_some() && snap.git.is_none());
         std::thread::sleep(Duration::from_millis(30));
         run(&root, "sh w.sh");
-        let section = snap.changes().expect("changes");
+        let section = snap.changes().section.expect("changes");
         assert!(section.contains("f.txt:2 (+1 -1)\n- b\n+ B"), "{section}");
         assert!(
             section.contains("new.txt:1 (+1 -0 new file)\n+ hi"),
@@ -1042,7 +1193,7 @@ mod tests {
         git_tree(&root, "printf 'a\\n' > f.txt");
         let snap = Snapshot::take_with("sh -c true", &root, 0);
         std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(snap.changes(), None);
+        assert_eq!(snap.changes().section, None);
     }
 
     #[test]
