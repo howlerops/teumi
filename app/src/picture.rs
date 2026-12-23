@@ -6,11 +6,13 @@
 //! Other kinds go through the Mac's own `sips` first, and elsewhere show by
 //! name only.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The longest side that is kept: enough for a preview of a whole window.
 const KEPT: usize = 800;
+#[cfg(not(target_arch = "wasm32"))]
 /// The most dots a file may have (a hostile one names billions).
 const MAX_DOTS: usize = 64 * 1024 * 1024;
 
@@ -33,7 +35,9 @@ pub type Cell = (Option<(u8, u8, u8)>, Option<(u8, u8, u8)>);
 
 impl Picture {
     /// A picture of `width` by `height` dots, given as RGBA.
+    #[cfg(not(target_arch = "wasm32"))]
     fn new(width: usize, height: usize, rgba: &[u8]) -> Option<Self> {
+        use std::sync::atomic::AtomicU32;
         static NEXT: AtomicU32 = AtomicU32::new(0);
         if width == 0 || height == 0 || rgba.len() < width * height * 4 {
             return None;
