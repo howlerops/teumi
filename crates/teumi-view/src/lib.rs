@@ -21,6 +21,7 @@ pub mod errors;
 pub mod export;
 pub mod gen_ui;
 pub mod slash;
+pub mod steps;
 
 pub use errors::{error_detail_rows, provider_error_line};
 
@@ -129,6 +130,9 @@ pub struct ToolEvent {
     /// the client from the call's arguments; empty for other tools.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<String>,
+    /// The files the call changed, with their line counts ([`steps`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<steps::FileChange>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -218,6 +222,9 @@ pub fn fill_tool_output(event: &mut ToolEvent, content: &str) {
         if let Some(at) = lines.iter().rposition(|l| *l == BASH_CHANGES_MARKER) {
             if event.changes.is_empty() {
                 event.changes = bash_change_rows(&lines[at + 1..]);
+            }
+            if event.files.is_empty() {
+                event.files = steps::section_changes(&lines[at + 1..]);
             }
             lines.truncate(at);
         }

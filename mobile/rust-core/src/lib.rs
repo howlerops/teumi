@@ -36,6 +36,7 @@
 //! The nsh shell that consumes this lives in `mobile/app` (Track 2 of the
 //! mobile spike); the findings live in `mobile/SPIKE.md`.
 
+pub mod ask;
 pub mod attach;
 pub mod client;
 pub mod error;
