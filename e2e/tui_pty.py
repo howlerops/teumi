@@ -83,7 +83,10 @@ def pump(seconds):
 # The first answer of an approval, the first-run page, and the empty message box.
 ASKS = "yesthisonce"
 FIRST_RUN = "useanapikey"
-EMPTY = ("What should we work on?", "Ask for the next change", "Add something while it works")
+EMPTY = (
+    "What should we work on?", "Ask for the next change", "Add something while it works",
+    "Say what to do instead",  # after a turn you stopped
+)
 
 
 def recent():
