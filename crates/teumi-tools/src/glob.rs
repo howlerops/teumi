@@ -1,12 +1,14 @@
 //! `glob` tool (LEDGER T1) — gitignore-aware file listing.
 
-use crate::common::{arg_str, gitignore_matcher, tool_err, walk_builder};
+use crate::common::{arg_str, gitignore_matcher, tool_err};
 use crate::reduce::reduce_output;
 use crate::validate::validate_args;
+use crate::walk::{self, Walk};
 use async_trait::async_trait;
 use ignore::gitignore::Gitignore;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use teumi_core::{Result, Tool, ToolCtx, ToolOutcome, ToolSpec};
 
 /// Maximum number of paths returned per call.
@@ -60,25 +62,35 @@ impl Tool for GlobTool {
             Err(message) => return Ok(tool_err(NAME, message, MAX_BYTES)),
         };
 
-        // The walk is sync/blocking; park it on the blocking pool (see rustdoc).
-        let walk_root = root.clone();
-        let mut paths = tokio::task::spawn_blocking(move || collect_matches(walk_root, matcher))
+        // The walk blocks, and may block for good: see `walk`.
+        let found: Found = Arc::default();
+        let walked = {
+            let (root, found) = (root.clone(), Arc::clone(&found));
+            let named = walk::named_folder(&root, pattern);
+            walk::watch(&ctx.working_dir, walk::Limits::default(), move |walk| {
+                collect_matches(walk, &root, &named, &matcher, &found);
+            })
             .await
-            .map_err(|e| crate::common::internal_tool_error(NAME, format!("walk failed: {e}")))?;
+        };
+        let gaps = walked.gaps(&root).join("\n");
+        let mut paths = std::mem::take(&mut *lock(&found));
         paths.sort();
 
         if paths.is_empty() {
-            return Ok(tool_err(
-                NAME,
-                format!("no files match `{pattern}`"),
-                MAX_BYTES,
-            ));
+            let mut message = format!("no files match `{pattern}`");
+            if !gaps.is_empty() {
+                message.push_str(&format!("\n{gaps}"));
+            }
+            return Ok(tool_err(NAME, message, MAX_BYTES));
         }
         let truncated = paths.len() > MAX_ENTRIES;
         paths.truncate(MAX_ENTRIES);
         let mut body = paths.join("\n");
         if truncated {
             body.push_str("\n… [more entries elided]");
+        }
+        if !gaps.is_empty() {
+            body.push_str(&format!("\n{gaps}"));
         }
         Ok(ToolOutcome::ok(reduce_output(body, MAX_BYTES)))
     }
@@ -89,53 +101,47 @@ impl Tool for GlobTool {
 /// matches half the tree does not list all of it.
 const STOP_AFTER: usize = 4000;
 
-/// Walks the tree in parallel and returns the matching paths (relative to
-/// `root`), in no particular order.
-fn collect_matches(root: PathBuf, matcher: Gitignore) -> Vec<String> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
-    let out: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let found = AtomicUsize::new(0);
-    let mut builder = walk_builder(&root);
+/// The matching paths so far, relative to the root. Shared, so that a walk
+/// that is cut short still leaves what it found.
+type Found = Arc<Mutex<Vec<String>>>;
+
+fn lock(found: &Mutex<Vec<String>>) -> MutexGuard<'_, Vec<String>> {
+    found.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Walks the tree in parallel and adds the matching paths (relative to
+/// `root`) to `out`, in no particular order.
+fn collect_matches(
+    walk: &Arc<Walk>,
+    root: &Path,
+    named: &Path,
+    matcher: &Gitignore,
+    out: &Mutex<Vec<String>>,
+) {
+    let mut builder = walk.builder(root, Some(named));
     builder.threads(crate::common::walk_threads());
     builder.build_parallel().run(|| {
-        // Each worker batches locally and merges when it is done.
-        struct Batch<'a> {
-            local: Vec<String>,
-            out: &'a Mutex<Vec<String>>,
-        }
-        impl Drop for Batch<'_> {
-            fn drop(&mut self) {
-                let mut out = self
-                    .out
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                out.append(&mut self.local);
-            }
-        }
-        let mut batch = Batch {
-            local: Vec::new(),
-            out: &out,
-        };
-        let (root, matcher, found) = (&root, &matcher, &found);
-        Box::new(move |entry| {
-            if found.load(Ordering::Relaxed) >= STOP_AFTER {
+        Box::new(|entry| {
+            if walk.stopped() {
                 return ignore::WalkState::Quit;
             }
             let Ok(entry) = entry else {
                 return ignore::WalkState::Continue;
             };
+            walk.visited(&entry);
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
             if !is_dir && matcher.matched(entry.path(), is_dir).is_ignore() {
                 let rel = entry.path().strip_prefix(root).unwrap_or(entry.path());
-                batch.local.push(rel.to_string_lossy().into_owned());
-                found.fetch_add(1, Ordering::Relaxed);
+                let rel = rel.to_string_lossy().into_owned();
+                let mut out = lock(out);
+                out.push(rel);
+                if out.len() >= STOP_AFTER {
+                    return ignore::WalkState::Quit;
+                }
             }
             ignore::WalkState::Continue
         })
     });
-    out.into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]

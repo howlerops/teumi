@@ -11,7 +11,9 @@
 //!
 //! Intervals below [`MIN_INTERVAL_MINUTES`] are rejected on add and clamped
 //! up on load. The scheduler wakes every 30 seconds, fires anything due, and
-//! skips an automation whose previous run is still active.
+//! skips an automation whose previous run is still active. Of several servers
+//! on one folder (one per terminal window), one fires: the holder of the
+//! `<registry>.lock` file, which the next one takes when it exits.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -21,6 +23,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use teumi_core::instances::FileLock;
 use teumi_core::SessionId;
 use teumi_protocol::AutomationWire;
 
@@ -43,6 +46,11 @@ pub struct Automation {
     /// `now + interval` at serve start so nothing mass-fires on restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_due_epoch: Option<u64>,
+    /// Added by a client at this machine. Only then do its runs start in the
+    /// default yolo mode; an entry added from elsewhere, or by a version that
+    /// did not record this, asks (`SessionHandle::hold_for_guest`).
+    #[serde(default)]
+    pub added_here: bool,
 }
 
 /// The registry file for this server's working dir. The teumi home is the
@@ -269,6 +277,14 @@ fn select_due(
     due
 }
 
+/// The lock that makes this server the one that fires the folder's
+/// automations; `None` while another server holds it.
+fn scheduler_turn(state: &ServerState) -> Option<FileLock> {
+    let path = registry_path(state).ok()?;
+    crate::pairing::create_private_dir(path.parent()?).ok()?;
+    FileLock::try_take(&path.with_extension("lock"))
+}
+
 /// The scheduler loop: wakes every 30 seconds, fires due automations.
 /// Each fire creates a FRESH session (the automation prompt is the task)
 /// so results accumulate in the normal store and every client can open
@@ -280,8 +296,17 @@ pub fn spawn_scheduler(state: Arc<ServerState>) {
         // wake that came due while the server was down fires now, once.
         crate::wake::rearm_all(&state, crate::wake::system_clock()).await;
         let mut running: HashMap<String, SessionId> = HashMap::new();
+        let mut turn = None;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            // Wakes a closed window left behind.
+            crate::wake::rearm_all(&state, crate::wake::system_clock()).await;
+            if turn.is_none() {
+                turn = scheduler_turn(&state);
+            }
+            if turn.is_none() {
+                continue;
+            }
             let due = select_due(&load(&state), now_epoch(), &mut running, |session| {
                 session_busy(&state, session)
             });
@@ -310,6 +335,9 @@ async fn fire(state: &Arc<ServerState>, automation: &Automation) -> Result<Sessi
     // transcript (dispatch's adoption path never pre-appends either;
     // cycle-2 audit L3).
     let handle = state.hub.ensure_session(meta.id, Some(meta.id));
+    if !automation.added_here {
+        handle.hold_for_guest();
+    }
     let engine = handle.engine_cell().clone();
     // Scheduler runs carry no frame sinks; results persist in the store.
     let run: crate::hub::RunFuture = {
@@ -480,6 +508,7 @@ mod tests {
             interval_minutes: interval,
             last_run: String::new(),
             next_due_epoch: due,
+            added_here: true,
         }
     }
 
@@ -509,6 +538,14 @@ mod tests {
         for repo_file in &repo_files {
             assert_eq!(std::fs::read_to_string(repo_file).unwrap(), shipped);
         }
+    }
+
+    /// An entry on disk that does not say where it was added asks, as it did
+    /// before yolo was the default.
+    #[test]
+    fn an_older_entry_does_not_count_as_added_here() {
+        let old = r#"{"name":"n","prompt":"p","interval_minutes":5}"#;
+        assert!(!serde_json::from_str::<Automation>(old).unwrap().added_here);
     }
 
     #[tokio::test]

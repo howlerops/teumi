@@ -154,6 +154,20 @@ pub async fn spawn_server_with(
     delay_ms: u64,
     tweak: impl FnOnce(&mut ServeOptions),
 ) -> TestServer {
+    let policy = ApprovalPolicy {
+        mode: ApprovalMode::Ask,
+        ..Default::default()
+    };
+    spawn_server_policy(script, delay_ms, policy, tweak).await
+}
+
+/// Like [`spawn_server_with`], with the approval policy of the engine.
+pub async fn spawn_server_policy(
+    script: Vec<TurnResponse>,
+    delay_ms: u64,
+    approvals: ApprovalPolicy,
+    tweak: impl FnOnce(&mut ServeOptions),
+) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
     let socket_dir = tempfile::tempdir().unwrap();
     let clients_dir = tempfile::tempdir().unwrap();
@@ -166,13 +180,7 @@ pub async fn spawn_server_with(
         default_model: "mock-model".into(),
         default_provider: "mock".into(),
         max_turns: 8,
-        approvals: ApprovalPolicy {
-            mode: ApprovalMode::Ask,
-            non_interactive: false,
-            allow: vec![],
-            deny: vec![],
-            ..Default::default()
-        },
+        approvals,
         self_check_on_finish: false,
         ..EngineConfig::default()
     };
@@ -187,6 +195,7 @@ pub async fn spawn_server_with(
     let mut registry = ToolRegistry::new();
     registry.register(Arc::new(TestBashTool));
     registry.register(Arc::new(TestReadTool));
+    registry.register(Arc::new(teumi_tools::WriteTool));
     let engine = Engine {
         selector: Arc::new(teumi_core::testing::StaticSelector::new(
             "mock-model",

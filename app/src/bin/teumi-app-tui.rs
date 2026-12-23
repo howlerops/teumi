@@ -1,14 +1,16 @@
 //! Real-terminal host for the unified client app: crossterm events in,
 //! ratatui frames out.
 //!
-//! With no flags it connects to the local server (`TEUMI_URL`, else
-//! `ws://127.0.0.1:7699`). When nothing answers there it starts `teumi serve`
-//! as its own child and stops it on exit (`--keep-server` leaves it running).
+//! With no flags it starts `teumi serve` as its own child and stops it on exit
+//! (`--keep-server` leaves it running), so every window has its own server and
+//! windows run side by side; a server the user started in the same folder is
+//! used instead. `TEUMI_URL` names a server to use, or where to start one.
 //! `--url <ws url>` connects to that server, `--demo` plays the built-in
 //! script. See `teumi_app::startup` for the order and the flags.
 //! Ctrl+C interrupts a running turn; a second Ctrl+C within two seconds, or
 //! Ctrl+C when idle, exits. Esc also exits while the connection is being
 //! retried. Bracketed paste is on, so a pasted block arrives as one input.
+//! The mouse is on: the wheel scrolls and a drag copies (`teumi_app::mouse`).
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
@@ -33,8 +35,8 @@ mod terminal {
     use crossterm::{
         event::{self, Event, KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as M},
         event::{
-            DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-            PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+            DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+            KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
         },
         execute,
         terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
@@ -44,11 +46,19 @@ mod terminal {
     use teumi_app::{
         chat::link,
         demo::Player,
+        mouse::{self, Capture, Select, Selected},
+        outbox,
+        painter::{rewrite, CellBackend, Repair, Rows},
         session::{self, Live, LiveOptions, Status},
         startup::{self, Args, Plan, ServerChild, ServerSpec},
         App,
     };
     use teumi_mobile_core::{default_socket_path, device_token_from_env};
+    use teumi_protocol::ConfigPatch;
+    use teumi_types::{
+        instances::{held_sessions, lease_holder, FileLock, ServerRecord},
+        update::{StagedUpdate, UPDATED_FROM_ENV, UPDATE_NOTICE_ENV},
+    };
     use uuid::Uuid;
 
     /// Ctrl+J (a raw line feed) and Ctrl+Enter are the newline keys: they
@@ -139,8 +149,12 @@ mod terminal {
         RawOn,
         AltOn,
         PasteOn,
+        FocusOn,
+        MouseOn(Capture),
         KeysOn,
         KeysOff,
+        MouseOff(Capture),
+        FocusOff,
         PasteOff,
         AltOff,
         RawOff,
@@ -149,8 +163,8 @@ mod terminal {
     /// The steps after raw mode is on, in order. Raw mode comes first because
     /// the keyboard query reads the terminal's reply; the enhancement flags
     /// only when the terminal reports it can take them.
-    fn setup_steps(keyboard: bool) -> Vec<Step> {
-        let mut steps = vec![Step::AltOn, Step::PasteOn];
+    fn setup_steps(keyboard: bool, capture: Capture) -> Vec<Step> {
+        let mut steps = vec![Step::AltOn, Step::PasteOn, Step::FocusOn, Step::MouseOn(capture)];
         if keyboard {
             steps.push(Step::KeysOn);
         }
@@ -158,18 +172,22 @@ mod terminal {
     }
 
     /// The restore steps, in the order they run: the reverse of the setup,
-    /// with the keyboard flags popped only when they were pushed.
-    fn restore_steps(keyboard: bool) -> Vec<Step> {
+    /// with the keyboard flags popped and the mouse given back only when the
+    /// setup took them.
+    fn restore_steps(keyboard: bool, capture: Option<Capture>) -> Vec<Step> {
         let mut steps = Vec::new();
         if keyboard {
             steps.push(Step::KeysOff);
         }
-        steps.extend([Step::PasteOff, Step::AltOff, Step::RawOff]);
+        steps.extend(capture.map(Step::MouseOff));
+        steps.extend([Step::FocusOff, Step::PasteOff, Step::AltOff, Step::RawOff]);
         steps
     }
 
     /// Whether the keyboard enhancement flags are pushed (restored on exit).
     static KEYS_PUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// What was asked of the mouse (given back on exit).
+    static CAPTURED: std::sync::Mutex<Option<Capture>> = std::sync::Mutex::new(None);
 
     fn run_steps(steps: &[Step]) -> io::Result<()> {
         let mut out = io::stdout();
@@ -185,6 +203,10 @@ mod terminal {
                     )
                 )?,
                 Step::KeysOff => execute!(out, PopKeyboardEnhancementFlags)?,
+                Step::MouseOn(capture) => execute!(out, mouse::Start(*capture))?,
+                Step::MouseOff(capture) => execute!(out, mouse::Stop(*capture))?,
+                Step::FocusOn => execute!(out, EnableFocusChange)?,
+                Step::FocusOff => execute!(out, DisableFocusChange)?,
                 Step::PasteOff => execute!(out, DisableBracketedPaste)?,
                 Step::AltOff => execute!(out, LeaveAlternateScreen)?,
                 Step::RawOff => terminal::disable_raw_mode()?,
@@ -193,13 +215,15 @@ mod terminal {
         Ok(())
     }
 
-    /// Raw mode, alternate screen, bracketed paste, and (when the terminal
-    /// supports it, silently otherwise) the keyboard flags that make Shift+Enter
-    /// reportable. Returns whether the flags were pushed.
-    fn enter_terminal() -> io::Result<bool> {
+    /// Raw mode, alternate screen, bracketed paste, the mouse, and (when the
+    /// terminal supports it, silently otherwise) the keyboard flags that make
+    /// Shift+Enter reportable. Returns whether the flags were pushed.
+    fn enter_terminal(capture: Capture) -> io::Result<bool> {
         run_steps(&[Step::RawOn])?;
         let keyboard = terminal::supports_keyboard_enhancement().unwrap_or(false);
-        run_steps(&setup_steps(keyboard))?;
+        // Before the steps: a failure half way still gives the mouse back.
+        *CAPTURED.lock().unwrap_or_else(|e| e.into_inner()) = Some(capture);
+        run_steps(&setup_steps(keyboard, capture))?;
         KEYS_PUSHED.store(keyboard, std::sync::atomic::Ordering::SeqCst);
         Ok(keyboard)
     }
@@ -209,7 +233,53 @@ mod terminal {
     /// panic hook calls it too).
     fn restore_terminal() {
         let keyboard = KEYS_PUSHED.swap(false, std::sync::atomic::Ordering::SeqCst);
-        let _ = run_steps(&restore_steps(keyboard));
+        let capture = CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let _ = run_steps(&restore_steps(keyboard, capture));
+    }
+
+    /// A suspend from outside (SIGTSTP). Without a handler it would leave the
+    /// shell with the mouse still reporting, which types junk into it at
+    /// every press. SIGTERM and SIGHUP are `startup::stop_on_signal`'s.
+    #[derive(Default)]
+    struct Suspend(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Suspend {
+        fn install() -> io::Result<Self> {
+            let this = Self::default();
+            signal_hook::flag::register(signal_hook::consts::SIGTSTP, Arc::clone(&this.0))?;
+            Ok(this)
+        }
+
+        /// Stops when asked to, with the shell's terminal back, and takes the
+        /// terminal again on the way back. True when it did.
+        fn stopped(&self, capture: Capture) -> io::Result<bool> {
+            if !self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Ok(false);
+            }
+            restore_terminal();
+            signal_hook::low_level::emulate_default_handler(signal_hook::consts::SIGTSTP)?;
+            enter_terminal(capture)?;
+            Ok(true)
+        }
+    }
+
+    /// Copies a selection (`outbox::copy`, as `/copy` does) on a thread of its
+    /// own: a clipboard tool that hangs must not hold the screen.
+    fn copy_aside(text: String) -> mpsc::Receiver<Result<(), String>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(outbox::copy(&text));
+        });
+        rx
+    }
+
+    /// The next event: the one kept from the last round, else what arrives
+    /// within `wait`.
+    fn next_event(kept: &mut Option<Event>, wait: Duration) -> io::Result<Option<Event>> {
+        if let Some(event) = kept.take() {
+            return Ok(Some(event));
+        }
+        Ok(if event::poll(wait)? { Some(event::read()?) } else { None })
     }
 
     /// Restores the terminal before the default panic report is printed, so
@@ -259,7 +329,7 @@ mod terminal {
 
     fn fatal_lines(reason: &str, log: &Path) -> Vec<String> {
         vec![
-            "teumi-app could not reach a server.".into(),
+            "teumi-app could not open a session.".into(),
             String::new(),
             reason.to_string(),
             String::new(),
@@ -286,6 +356,17 @@ mod terminal {
                 dir("XDG_CONFIG_HOME").as_deref(),
             );
         }
+        // Read once and taken out: the server and the commands it runs are not
+        // the app these were meant for.
+        let mut given = [startup::RESTART_CONFIG_ENV, UPDATED_FROM_ENV, UPDATE_NOTICE_ENV]
+            .into_iter()
+            .map(|name| {
+                let value = std::env::var(name).ok().filter(|v| !v.is_empty());
+                std::env::remove_var(name);
+                value
+            });
+        let (restart_config, updated_from, notice) =
+            (given.next().flatten(), given.next().flatten(), given.next().flatten());
         let args = match startup::parse_args(std::env::args().skip(1)) {
             Ok(args) => args,
             Err(message) => {
@@ -297,15 +378,28 @@ mod terminal {
             println!("{}", startup::USAGE);
             return ExitCode::SUCCESS;
         }
+        teumi_app::chat::set_notice(updated_from.map(|_| updated_note()).or(notice));
+        let mut patches = startup::startup_patches(&args);
+        patches.extend(startup::restart_patches(restart_config.as_deref()));
         let env_url = teumi_types::brand::env_var("TEUMI_URL").filter(|s| !s.is_empty());
-        let env = startup::Env { url: env_url.clone(), socket: default_socket_path() };
-        let plan = startup::decide(&args, &env, startup::probe_ws, startup::probe_unix, || {
-            let env_bin = teumi_types::brand::env_var("TEUMI_BIN");
-            let path = std::env::var("PATH").ok();
-            startup::find_bin(env_bin.as_deref(), exe_dir().as_deref(), path.as_deref(), |p| {
-                p.is_file()
-            })
-        });
+        let socket = default_socket_path();
+        let data_dir = socket.parent().map(Path::to_path_buf).unwrap_or_default();
+        let sessions_dir =
+            args.sessions_dir.as_ref().map_or_else(|| data_dir.join("sessions"), PathBuf::from);
+        // Windows opened together (a restored terminal layout) reach this at
+        // the same moment: the one with this lock may take the default
+        // address, the others start on a socket of their own.
+        let mut default_turn = FileLock::try_take(&start_lock(&data_dir));
+        let env = startup::Env {
+            url: env_url.clone(),
+            running: ServerRecord::read(&socket),
+            starting: default_turn.is_none(),
+            holder: args.session.and_then(|id| lease_holder(&sessions_dir, id).flatten()),
+            own_socket: startup::own_socket(&data_dir, std::process::id()),
+            folder: folder(&args).unwrap_or_default().into(),
+            socket,
+        };
+        let plan = startup::decide(&args, &env, startup::probe_ws, startup::probe_unix, find_teumi);
         let device = device_token_from_env();
         let token = startup::resolve_token(
             args.token.as_deref(),
@@ -313,17 +407,27 @@ mod terminal {
             device.as_deref(),
         );
         install_panic_hook();
+        // With a server of its own or not: the shell gets its terminal back.
+        startup::stop_on_signal(restore_terminal);
         let log = log_path();
         session::trace(format!("plan {plan:?}"));
-        let (live, mut server) = match plan {
+        let (live, server) = match plan {
             Plan::Demo => (None, None),
-            Plan::Connect { url, .. } => (Some(connect(&args, url, token)), None),
-            Plan::Spawn { url, listen, bin } => {
+            Plan::Connect { url, .. } => {
+                (Some(connect(&args, url, token, held_sessions(&sessions_dir), patches)), None)
+            }
+            Plan::Spawn { url, listen, socket, bin } => {
+                if socket.is_some() {
+                    default_turn = None;
+                }
                 let spec = ServerSpec {
                     bin,
                     listen,
+                    socket,
+                    for_app: !args.keep_server,
                     provider: args.provider.clone(),
                     model: args.model.clone(),
+                    approval_mode: args.approval_mode,
                     log: log.clone(),
                     dir: None,
                     home: None,
@@ -331,7 +435,15 @@ mod terminal {
                     sessions_dir: args.sessions_dir.clone(),
                 };
                 match ServerChild::start(&spec, startup::START_TIMEOUT) {
-                    Ok(child) => (Some(connect(&args, url, token)), Some(child)),
+                    Ok(mut child) => {
+                        // Before anything can end the app: it stays up then too.
+                        if args.keep_server {
+                            child.detach();
+                        }
+                        drop(default_turn);
+                        let held = held_sessions(&sessions_dir);
+                        (Some(connect(&args, url, token, held, patches)), Some(child))
+                    }
                     Err(reason) => return fatal(&reason, &log),
                 }
             }
@@ -340,18 +452,20 @@ mod terminal {
         if let (Some(live), Some(_)) = (live.as_ref(), server.as_ref()) {
             live.status.set_note(teumi_mobile_core::view::OWN_SERVER_NOTE);
         }
+        teumi_app::chat::set_owns_server(startup::owns_server());
         let outcome = run(live);
-        if args.keep_server {
-            if let Some(child) = server.as_mut() {
-                child.detach();
-            }
-        }
+        // What a restart takes along, but only from a server that forgets it.
+        let kept = startup::owns_server();
         // The app's own server stops here (unless --keep-server).
         drop(server);
-        let (outcome, session) = match outcome {
-            Ok((reason, session)) => (Ok(reason), session),
-            Err(e) => (Err(e), None),
+        let (outcome, session, changes) = match outcome {
+            Ok(Left { reason, session, changes }) => (Ok(reason), session, changes),
+            Err(e) => (Err(e), None, Vec::new()),
         };
+        if teumi_app::chat::restart_requested() && matches!(outcome, Ok(None)) {
+            let error = start_over(session, if kept { changes } else { Vec::new() });
+            eprintln!("teumi-app-tui: cannot start again: {error}");
+        }
         // The terminal is restored by now: the hint lands in the normal buffer.
         for line in exit_lines(session) {
             println!("{line}");
@@ -366,6 +480,60 @@ mod terminal {
         }
     }
 
+    /// Becomes a new app on the same session. It goes through `teumi app`,
+    /// which installs a waiting update first. Returns only when that fails.
+    fn start_over(session: Option<Uuid>, changes: Vec<ConfigPatch>) -> io::Error {
+        use std::os::unix::process::CommandExt as _;
+        let Some(teumi) = find_teumi() else {
+            return io::Error::new(io::ErrorKind::NotFound, "no teumi binary found");
+        };
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let mut command = std::process::Command::new(teumi);
+        command.arg("app").args(startup::restart_args(&args, session));
+        if let (false, Ok(json)) = (changes.is_empty(), serde_json::to_string(&changes)) {
+            command.env(startup::RESTART_CONFIG_ENV, json);
+        }
+        command.exec()
+    }
+
+    /// The `teumi` this app belongs to (see [`startup::find_bin`]).
+    fn find_teumi() -> Option<PathBuf> {
+        let env_bin = teumi_types::brand::env_var("TEUMI_BIN");
+        let path = std::env::var("PATH").ok();
+        startup::find_bin(env_bin.as_deref(), exe_dir().as_deref(), path.as_deref(), |p| {
+            p.is_file()
+        })
+    }
+
+    fn updated_note() -> String {
+        format!("updated to v{}: /release-notes", env!("CARGO_PKG_VERSION"))
+    }
+
+    /// Looks for a downloaded update that waits next to `teumi`, now and then
+    /// for as long as the app runs, and tells the composer about it once.
+    fn watch_for_update(wake: impl Fn() + Send + 'static) {
+        const EVERY: Duration = Duration::from_secs(30);
+        let Some(dir) = find_teumi()
+            .and_then(|teumi| teumi.canonicalize().ok())
+            .and_then(|teumi| teumi.parent().map(Path::to_path_buf))
+        else {
+            return;
+        };
+        std::thread::spawn(move || loop {
+            let ready = StagedUpdate::read(&dir)
+                .filter(|staged| staged.tag != concat!("v", env!("CARGO_PKG_VERSION")));
+            if let Some(staged) = ready {
+                teumi_app::chat::set_notice(Some(format!(
+                    "Teumi {} is ready: /restart to switch",
+                    staged.tag
+                )));
+                wake();
+                return;
+            }
+            std::thread::sleep(EVERY);
+        });
+    }
+
     /// Shows `reason` on a full screen, waits for a key, and fails.
     fn fatal(reason: &str, log: &Path) -> ExitCode {
         if let Err(e) = message_screen(&fatal_lines(reason, log)) {
@@ -374,23 +542,80 @@ mod terminal {
         ExitCode::FAILURE
     }
 
-    fn connect(args: &Args, url: String, token: Option<String>) -> Live {
+    /// The lock a window holds while it starts a server on the default
+    /// address.
+    fn start_lock(data_dir: &Path) -> PathBuf {
+        let _ = std::fs::create_dir_all(data_dir);
+        data_dir.join("serve.lock")
+    }
+
+    /// The folder this window works in: `--working-dir`, else the shell's.
+    fn folder(args: &Args) -> Option<String> {
+        args.working_dir
+            .as_ref()
+            .and_then(|dir| std::path::absolute(dir).ok())
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .or_else(current_dir)
+    }
+
+    /// `held`: the sessions other windows have open, which `--continue` and a
+    /// plain start pass over.
+    fn connect(
+        args: &Args,
+        url: String,
+        token: Option<String>,
+        held: Vec<Uuid>,
+        startup: Vec<ConfigPatch>,
+    ) -> Live {
         session::spawn(LiveOptions {
             url,
             token,
             session: args.session,
             resume: startup::resume_of(args),
-            cwd: current_dir(),
+            cwd: folder(args),
+            held,
             insecure_lan: args.insecure_lan,
-            startup: startup::startup_patches(args),
+            startup,
+            yolo_note: std::env::var_os("HOME")
+                .map(|home| teumi_types::brand::yolo_note_marker(Path::new(&home))),
         })
         .unwrap_or_else(|e| panic!("cannot start the session driver: {e}"))
     }
 
+    /// Writes what waits for the terminal, between two frames: clipboard text
+    /// (`/copy`), and an alert when the user is away. `focused` is what the
+    /// terminal last reported.
+    fn write_outbox(focused: Option<bool>, since_key: Duration) -> io::Result<()> {
+        use std::io::Write;
+        let mut text = outbox::take_terminal().concat();
+        // One alert is enough for several events at once: the newest.
+        if let Some(alert) = outbox::take_alerts().pop() {
+            let config = teumi_app::theme::FileStore::default_path();
+            if outbox::away(focused, since_key) && outbox::alerts_on(config.as_deref()) {
+                text.push_str(&outbox::alert_sequence(&alert, |name| std::env::var(name).ok()));
+            }
+        }
+        if !text.is_empty() {
+            let mut out = io::stdout();
+            out.write_all(text.as_bytes())?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    /// How the UI ended.
+    struct Left {
+        /// Why the driver stopped, when it did so on its own.
+        reason: Option<String>,
+        /// The session the app was on, for the resume hint.
+        session: Option<Uuid>,
+        /// The settings changed in it.
+        changes: Vec<ConfigPatch>,
+    }
+
     /// Runs the UI until Ctrl+C, Esc during a reconnect, or the driver's own
-    /// stop. `Ok(Some(reason))` when the driver stopped with a reason; the
-    /// session the app was on, for the resume hint.
-    fn run(live: Option<Live>) -> io::Result<(Option<String>, Option<Uuid>)> {
+    /// stop.
+    fn run(live: Option<Live>) -> io::Result<Left> {
         let status: Arc<Status> =
             live.as_ref().map(|live| Arc::clone(&live.status)).unwrap_or_default();
         let (mut host, client) = link();
@@ -404,6 +629,10 @@ mod terminal {
         host.restore_theme(teumi_app::theme::saved_installed());
         *teumi_app::CLIENT.lock().expect("client slot") = Some(client);
         let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let update_tx = wake_tx.clone();
+        watch_for_update(move || {
+            let _ = update_tx.send(());
+        });
         let mut options = AppOptions::default();
         options.wake = Some(Arc::new(move || {
             let _ = wake_tx.send(());
@@ -420,25 +649,57 @@ mod terminal {
         view.set_focused(true);
 
         let mut live = live;
-        enter_terminal()?;
+        let settings = mouse::Settings::load();
+        let capture = settings.capture();
+        let suspend = Suspend::install()?;
+        enter_terminal(capture)?;
         if let Ok((cols, _)) = crossterm::terminal::size() {
             teumi_app::chat::set_term_cols(usize::from(cols));
         }
         let (start, mut demo) = (Instant::now(), Player::default());
         let mut last_ctrl_c: Option<Instant> = None;
+        let mut kept: Option<Event> = None;
+        // Shared by the draw (the highlight) and the events (the drag).
+        let select = std::cell::RefCell::new(Select::default());
+        let mut copying: Option<mpsc::Receiver<Result<(), String>>> = None;
+        // For alerts: what the terminal says of its focus, and the last key.
+        let mut focused: Option<bool> = None;
+        let mut last_key = Instant::now();
+        let mut repair = Repair::default();
         let result = (|| -> io::Result<()> {
-            let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-            teumi_app::plain::run_app(&mut term, &mut view, |wait| {
+            let mut term = Terminal::new(CellBackend(CrosstermBackend::new(io::stdout())))?;
+            let paint = |frame: &mut ratatui::buffer::Buffer| select.borrow_mut().paint(frame);
+            teumi_app::plain::run_app(&mut term, &mut view, paint, |wait| {
                 if status.fatal().is_some() || teumi_app::chat::quit_requested() {
                     return Ok(RunEvent::Exit);
                 }
+                if suspend.stopped(capture)? {
+                    // The screen is a new one, and empty.
+                    select.borrow_mut().cancel();
+                    rewrite(Rows::All);
+                    return Ok(RunEvent::Redraw);
+                }
                 let mut redraw = wake_rx.try_iter().count() > 0;
                 redraw |= host.tick_now();
+                redraw |= select.borrow_mut().expire(Instant::now());
+                match copying.as_ref().map(|done| done.try_recv()) {
+                    None | Some(Err(mpsc::TryRecvError::Empty)) => {}
+                    Some(done) => {
+                        copying = None;
+                        if let Ok(Err(reason)) = done {
+                            host.note(&reason);
+                        }
+                    }
+                }
                 match live.as_mut() {
                     Some(live) => redraw |= live.pump(&mut host),
                     None => {
                         redraw |= demo.pump(&mut host, start.elapsed().as_millis() as u64);
                     }
+                }
+                write_outbox(focused, last_key.elapsed())?;
+                if let Some(rows) = repair.tick(host.running(), Instant::now()) {
+                    rewrite(rows);
                 }
                 // A running turn wakes at the animation period, so the spinner moves
                 // during silent waits; an idle app waits for input (no deadline).
@@ -447,8 +708,45 @@ mod terminal {
                     Some(tick) => wait.min(tick),
                     None => wait,
                 };
-                if !redraw && event::poll(wait)? {
-                    return Ok(match event::read()? {
+                if redraw {
+                    // Input that waits is read next round, after the frame.
+                    return Ok(RunEvent::Redraw);
+                }
+                if let Some(event) = next_event(&mut kept, wait)? {
+                    // The wheel, and all of a flick at once. It has its own
+                    // way to the host and never passes for an arrow key.
+                    if let Some(step) = mouse::wheel_step(&event) {
+                        last_key = Instant::now();
+                        let (steps, rest) =
+                            mouse::drain_wheel(step, || next_event(&mut None, Duration::ZERO))?;
+                        kept = rest;
+                        select.borrow_mut().cancel();
+                        host.wheel_steps(steps, settings.scroll_lines);
+                        return Ok(RunEvent::Redraw);
+                    }
+                    match event {
+                        Event::FocusGained => focused = Some(true),
+                        Event::FocusLost => focused = Some(false),
+                        Event::Key(_) | Event::Paste(_) => {
+                            last_key = Instant::now();
+                            select.borrow_mut().cancel();
+                        }
+                        Event::Mouse(_) => last_key = Instant::now(),
+                        _ => {}
+                    }
+                    return Ok(match event {
+                        Event::Mouse(m) => {
+                            let selected = select.borrow_mut().event(m, Instant::now());
+                            match selected {
+                                Selected::Nothing => RunEvent::Idle,
+                                Selected::Changed => RunEvent::Redraw,
+                                Selected::Copy(text) => {
+                                    host.note(&mouse::copied_note(&text));
+                                    copying = Some(copy_aside(text));
+                                    RunEvent::Redraw
+                                }
+                            }
+                        }
                         Event::Key(k)
                             if k.kind == KeyEventKind::Press
                                 && k.code == K::Char('c')
@@ -474,24 +772,37 @@ mod terminal {
                         {
                             RunEvent::Exit
                         }
+                        // Ctrl+L: the shell's "clean up the screen" key.
+                        Event::Key(k)
+                            if k.kind == KeyEventKind::Press
+                                && k.code == K::Char('l')
+                                && k.modifiers == M::CONTROL =>
+                        {
+                            rewrite(Rows::All);
+                            RunEvent::Redraw
+                        }
                         Event::Key(k) if k.kind == KeyEventKind::Press => {
+                            if let Some(rows) = repair.key(Instant::now()) {
+                                rewrite(rows);
+                            }
                             host.filter(key_input(k)).map_or(RunEvent::Redraw, RunEvent::Input)
                         }
                         Event::Paste(text) => RunEvent::Input(Input::Paste(text)),
                         Event::Resize(cols, _) => {
+                            select.borrow_mut().cancel();
                             host.resized(usize::from(cols));
                             RunEvent::Redraw
                         }
                         _ => RunEvent::Idle,
                     });
                 }
-                Ok(if redraw { RunEvent::Redraw } else { RunEvent::Idle })
+                Ok(RunEvent::Idle)
             })
         })();
-        let session = host.session();
+        let (session, changes) = (host.session(), host.config_changes());
         restore_terminal();
         result?;
-        Ok((status.fatal(), session))
+        Ok(Left { reason: status.fatal(), session, changes })
     }
 
     #[cfg(test)]
@@ -548,11 +859,12 @@ mod terminal {
 
         #[test]
         fn the_terminal_is_restored_in_the_mirror_order_of_its_setup() {
-            for keyboard in [false, true] {
+            let modes = [Capture::Mouse, Capture::Off];
+            for (keyboard, capture) in [false, true].into_iter().zip(modes) {
                 // Setup is raw mode, then setup_steps; restore must undo each
                 // of them, in reverse order, and pop only what was pushed.
                 let mut setup = vec![Step::RawOn];
-                setup.extend(setup_steps(keyboard));
+                setup.extend(setup_steps(keyboard, capture));
                 let undone: Vec<Step> = setup
                     .iter()
                     .rev()
@@ -560,15 +872,21 @@ mod terminal {
                         Step::RawOn => Step::RawOff,
                         Step::AltOn => Step::AltOff,
                         Step::PasteOn => Step::PasteOff,
+                        Step::MouseOn(capture) => Step::MouseOff(*capture),
+                        Step::FocusOn => Step::FocusOff,
                         Step::KeysOn => Step::KeysOff,
                         other => panic!("setup has a restore step: {other:?}"),
                     })
                     .collect();
-                assert_eq!(restore_steps(keyboard), undone, "keyboard={keyboard}");
+                assert_eq!(
+                    restore_steps(keyboard, Some(capture)),
+                    undone,
+                    "keyboard={keyboard} {capture:?}"
+                );
             }
             // Without the terminal's support nothing is pushed or popped.
-            assert!(!setup_steps(false).contains(&Step::KeysOn));
-            assert!(!restore_steps(false).contains(&Step::KeysOff));
+            assert!(!setup_steps(false, Capture::Mouse).contains(&Step::KeysOn));
+            assert!(!restore_steps(false, None).contains(&Step::KeysOff));
         }
 
         #[test]

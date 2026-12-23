@@ -89,12 +89,43 @@ fn alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+/// The process leads a session of its own, so it has no terminal another
+/// process (or the kernel) could write to on its behalf.
+fn assert_no_terminal(pid: u32) {
+    let pid = pid as libc::pid_t;
+    // SAFETY: getsid only reads the process table.
+    assert_eq!(unsafe { libc::getsid(pid) }, pid, "the server is in the app's session");
+}
+
+/// Needs no server binary: a script that listens on the port stands in.
+#[test]
+fn a_server_the_app_starts_has_no_terminal() {
+    let dir = std::env::temp_dir().join(format!("teumi-tty-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("dir");
+    let bin = dir.join("fake-serve");
+    // ServerChild waits for the port, not the process, so the test listens.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let listen = listener.local_addr().expect("addr").to_string();
+    fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").expect("script");
+    let mut mode = fs::metadata(&bin).expect("meta").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+    fs::set_permissions(&bin, mode).expect("chmod");
+    let spec = ServerSpec { bin, listen, log: dir.join("log"), ..ServerSpec::default() };
+    let server = ServerChild::start(&spec, Duration::from_secs(5)).expect("starts");
+    assert_no_terminal(server.pid());
+    drop(server);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn spec(bin: PathBuf, listen: &str) -> ServerSpec {
     ServerSpec {
         bin,
         listen: listen.into(),
+        socket: None,
+        for_app: true,
         provider: Some("mock".into()),
         model: None,
+        approval_mode: None,
         log: PathBuf::from(HOME).join("serve.log"),
         dir: Some(REPO.into()),
         home: Some(HOME.into()),
@@ -114,6 +145,7 @@ fn owned_server_is_started_connected_and_stopped_on_exit() {
         ServerChild::start(&spec(bin, &listen), Duration::from_secs(10)).expect("server starts");
     let pid = server.pid();
     assert!(alive(pid), "the server child is running");
+    assert_no_terminal(pid);
 
     let mut live =
         session::spawn(LiveOptions { url: url.clone(), ..Default::default() }).expect("driver");
@@ -153,7 +185,11 @@ fn a_running_server_is_reused_and_not_stopped() {
         .expect("external server starts");
     let pid = external.pid();
 
-    let env = startup::Env { url: Some(url.clone()), socket: PathBuf::from(HOME).join("no.sock") };
+    let env = startup::Env {
+        url: Some(url.clone()),
+        socket: PathBuf::from(HOME).join("no.sock"),
+        ..Default::default()
+    };
     let plan = startup::decide(
         &Args::default(),
         &env,
@@ -224,6 +260,8 @@ fn start_flaky_server(session: Uuid) -> (String, mpsc::Receiver<Payload>) {
                             server_version: "0.1.3".into(),
                             protocol: PROTOCOL_VERSION,
                             commands: Vec::new(),
+                            approval_mode: None,
+                            command_rows: Vec::new(),
                         },
                     ),
                 )

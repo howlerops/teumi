@@ -724,7 +724,7 @@ fn the_board_file_is_never_a_workspace_change() {
     board.claim(&p1, "base.txt", true).unwrap();
     assert!(board.path().exists());
     assert!(
-        snapshot.changes().is_none(),
+        snapshot.changes().section.is_none(),
         "bash change detection ignores the board"
     );
     let status = std::process::Command::new("git")

@@ -36,7 +36,7 @@ Sources of truth in the code:
   ignored. A non-numeric value in a numeric environment variable is ignored
   with a warning.
 - These values are checked at startup, and a bad value stops the run with an
-  error that names it: `effort`, every `[permissions]` rule, `[router] mode`,
+  error that names it: `effort`, `[permissions] mode` and every `[permissions]` rule, `[router] mode`,
   `[judge] mode`, `[kev] mode`, `[compaction] threshold_frac` (must be greater
   than 0 and less than 1), and an `[mcp.servers.<name>]` entry that sets both or
   neither of `command` and `url`, or sets `headers` without `url`.
@@ -53,6 +53,7 @@ Sources of truth in the code:
 | `effort` | string | unset (provider default) | Reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. Sent on main-loop and escalation requests and inherited by sub-agents. Not sent on compaction, reviewer or router calls. `--effort` overrides it. |
 | `reasoning_summary` | boolean | `false` | Ask the provider for a readable summary of the model's reasoning on main-loop, self-check and escalation requests, and have sub-agents inherit it. Anthropic only, and only for models that accept adaptive thinking with `display: "summarized"`: `claude-fable-5*`, `claude-mythos-5*`, `claude-opus-5*`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-sonnet-5*`, `claude-sonnet-4-6` and `claude-haiku-5*` (an `anthropic.` or `anthropic/` namespace prefix is accepted). Other models, including Haiku 4.5, Sonnet 4.5 and Opus 4.5 and earlier, get no `thinking` field, as before. Other providers ignore it. This changes only whether the reasoning text is returned for display. It does not change billing, because the model thinks the same way either way. A session can switch it with a `ConfigPatch`; a client's reasoning display still needs its own opt-in. This has not been exercised against the live Anthropic API in this repository, so the exact response shape is unverified here. |
 | `max_output_tokens` | integer | unset | Output-token cap per model response, reasoning included. Unset: the catalog's limit for the model when it lists one (none does today), else 8192. A response cut off at the cap is continued, at most three times per run. |
+| `output_style` | string | unset (none) | The output style every session starts with; `/style` changes one session's. See "Skills and output styles". |
 | `escalate_on_check_failure` | string (model id) | unset (off) | When the finish gate runs out of rounds with verification still failing, one extra turn runs on this model. Its answer replaces the run answer if that turn succeeds. |
 | `review_model` | string (model id) | unset (no review) | When a run finishes with a diff, one tool-less review of that diff runs on this model. NeedsFix findings are fed back to the main model. Takes precedence over `[roles] critic`. |
 | `review_max_rounds` | integer | `1` | How many NeedsFix rounds the reviewer may request per run. Used only with `review_model`. |
@@ -65,11 +66,12 @@ run is pinned to one model for every turn.
 
 ## [permissions]
 
-Rules that decide, per tool call, whether it runs, asks or is refused. Each key
-is a list of rule strings.
+The approval mode, and rules that decide, per tool call, whether it runs, asks or
+is refused. `allow`, `ask` and `deny` are lists of rule strings.
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
+| `mode` | string | `yolo` | Approval mode for gated tools: `yolo` runs them without asking, `ask` asks before each one, `deny` refuses them. `--approval-mode` overrides it. See [Approval mode](#approval-mode). |
 | `allow` | list of strings | `[]` | Matching calls run without a prompt, except in deny mode. |
 | `ask` | list of strings | `[]` | Matching calls are sent to the approver, even for ungated tools and in yolo mode. With no approver attached, the call is refused. |
 | `deny` | list of strings | `[]` | Matching calls are refused. The tool error names the rule. |
@@ -79,6 +81,39 @@ Precedence: any matching `deny`, else any matching `ask`, else any matching
 
 The order of the whole gate is: `--deny` list, then plan phase (gated tools are
 refused), then `[permissions]`, then the `--allow` list and the approval mode.
+
+### Approval mode
+
+Out of the box Teumi runs in yolo mode: commands and edits run without asking, with
+the access your user account has. A line says so once (`~/.teumi/yolo-note-shown`
+records that it was shown).
+
+Where the mode comes from, first match wins:
+
+1. `--approval-mode ask|yolo|deny`, or `--yolo` / `--approve-all`.
+2. A stricter mode saved with the session. `/mode ask`, `/mode deny` and Shift+Tab
+   save it, resuming keeps it, forks and handoffs carry it, and `/mode yolo` clears it.
+   It never makes a session looser than the next step would.
+3. `[permissions] mode`.
+4. `yolo`, the built-in default.
+
+What yolo does not lift: `deny` and `ask` rules, `--deny`, plan phase, the protected
+paths of the file tools, the sandbox, and token and spend limits. The sandbox is off
+unless you turn it on, and the protected paths bind the file tools, not `bash`. Only
+a typed `/init` or `/learn` lets those tools write its own files there, and it asks
+before each write in any mode. No
+file in a repository sets the mode: only your own config, an overlay you name, or a flag.
+
+Yolo as the default (step 4) is for the person at the machine:
+
+- Someone who acts through a share link, the portal or a paired device puts the
+  session back to `ask`. See
+  [remote-control.md](remote-control.md#approvals-from-elsewhere).
+- `teumi acp` (editors) keeps asking.
+
+Yolo that you chose (steps 1 and 3, or `/mode yolo`) applies there too.
+
+### Rules
 
 Rule syntax, from `permissions.rs`:
 
@@ -105,6 +140,46 @@ deny  = ["read(.env*)", "bash(rm -rf*)"]
 
 Rules are inherited by sub-agents. The same rule set applies to sessions run
 by `teumi serve`, the daemon and `teumi acp`.
+
+### Commands you always allow
+
+An approval for a shell command can offer `always allow <command> in this
+project`. The answer is kept in `~/.teumi/allowed-commands.json`, under the
+project's folder (the main work tree of its git repository, so worktrees share
+it). It is never read from the project itself. Settings lists the entries and
+removes them.
+
+- An entry is the first words of a command: `cargo test` covers
+  `cargo test -p core`, not `cargo publish`. Commands that can do anything
+  with their arguments (`rm`, `git push`, `python`, `sh -c`, `curl`, ...) are
+  remembered as the whole command only, and `sudo`, `eval` and the like never.
+- Each part of a command joined with `&&`, `||`, `;` or `|` needs an entry of
+  its own; `head`, `tail`, `wc`, `cat` and `grep` at the end of a pipe do not.
+  A command with `$(...)`, backticks, a redirect to a file or a trailing `&`
+  always asks.
+- The deny list, the plan phase and `[permissions]` come first: an `ask` rule
+  still asks, and deny mode still refuses.
+
+An entry trusts what the command does with the project's own files, as
+`cargo test` runs the project's tests. Answer `allow once` when you do not.
+
+### Session secrets
+
+`/secret NAME` gives the session a value under a variable name. Its `bash`
+commands, and those of its sub-agents, get it as `$NAME`. The model is told the
+name. Everything sent to a model, written to the session log or shown by a
+client has the value replaced by `[secret NAME]`, also where it stands in JSON
+or a URL, and line by line for a value of several lines.
+
+- The value is kept in the server's memory only: a restart, or a new session,
+  does not have it. It needs at least 8 characters. It cannot be set over
+  remote control, where it would pass the bridge.
+- What was in the session log before the value became a secret stays in the
+  file; Teumi says so when it finds it there. The copy of a file taken before
+  the agent changes it, which a rewind puts back, and the full log of a
+  background command under `~/.teumi` are kept as they are.
+- It keeps honest work from leaking a value. A command can still send it
+  anywhere, or print it in a form that is not recognized (reversed, encoded).
 
 ## [hooks]
 
@@ -210,6 +285,12 @@ OpenAI-compatible providers are unaffected.
 | Key | Type | Default | Effect |
 |---|---|---|---|
 | `ttl_days` | integer | unset (never) | At startup, deletes sessions not updated for this many days. `teumi sessions vacuum` still works without it. |
+
+## [update]
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `auto` | bool | `true` | Starting the terminal app looks for a newer release in the background (at most once a day), downloads and checks it, and the next start or `/restart` installs it. `false`: only `teumi upgrade` does. A Homebrew install is only told about it; a build from source never looks. |
 
 ## [handoff]
 
@@ -418,6 +499,45 @@ defined in a file or the config, where it came from. On the agent screen
 (Ctrl+A), `o` opens a finished subagent's own session to read its whole
 transcript.
 
+## Skills and output styles
+
+**Skills** are `SKILL.md` folders (the open standard). Lookup, first match
+wins: the project's `.teumi/skills` and `.claude/skills`, your own
+`~/.teumi/skills` and `~/.claude/skills`, then the ones that ship with Teumi.
+Your own work in every repository. A project's skill may only link to files
+inside the project; your own may link anywhere.
+
+Typing `/<skill-name> <args>` runs a skill: its instructions follow the line
+you typed, with every `$ARGUMENTS` replaced, and the chat shows only your
+line. The model sees names and descriptions in every request (3 KB at most:
+long descriptions shorten together) and loads the instructions when it needs
+them. `/skills` shows both costs per skill, and Enter keeps one from the
+model:
+
+```toml
+[skills]
+hidden = ["writing-plans"]   # written by /skills; /writing-plans still runs it
+```
+
+A file can say so itself with `disable-model-invocation: true`, and
+`user-invocable: false` leaves it out of the slash commands (both as in Claude
+Code).
+
+**Output styles** change how answers are written, not what the agent may do.
+Built in: `concise`, `explanatory`, `learning`. Your own are markdown files
+with a `name` and a `description` whose body joins the system prompt:
+`~/.claude/output-styles`, `~/.teumi/output-styles`, then the project's
+`.claude/output-styles` and `.teumi/output-styles` (later wins). `/style`
+picks one for the session, `output_style` for all of them. Sub-agents do not
+take it.
+
+**`/reload`** reads config.toml (agents, permissions, hooks, skills) and the
+agent files again and starts every MCP server afresh. A session keeps its
+model, mode and any rules it was given; a run in progress ends with what it
+started with. If the config does not parse or a server does not start, nothing
+changes. Rules files, `AGENTS.md`, skills and project commands need no reload:
+they are read at every task.
+
 ## `[mcp.servers.<name>]`
 
 Each server is either a stdio child or a Streamable HTTP endpoint. Set exactly
@@ -486,13 +606,14 @@ at 48 KB; a cut is marked `[truncated: ...]` in the prompt.
 
 **Commands.** Each `.claude/commands/<name>.md` is a prompt template. A task
 that starts with `/<name>` is replaced by the file body, with every
-`$ARGUMENTS` replaced by the text after the command word. The expansion runs
+`$ARGUMENTS` replaced by the text after the command word. Frontmatter is
+left out; its `description` shows in the slash popup. The expansion runs
 in the engine when a task is submitted, so `teumi "/triage 42"` and any client
 that sends the line works. The template is capped at 16 KB. A name that is not
 a file stays a plain task. Built-in commands (`/model`, `/review`, ...) are
 handled by the client before a task is sent, so a project file cannot replace
-them from the app. The app's composer does not list project commands yet and
-rejects an unknown `/word` before sending it.
+them from the app. The app lists project commands and skills after the
+built-in ones and rejects an unknown `/word` before sending it.
 
 **MCP servers.** `.mcp.json` and `.cursor/mcp.json` in the workspace declare
 servers in the common shape:
@@ -641,6 +762,7 @@ its subdomains. Results are returned as numbered entries marked as untrusted web
 |---|---|---|
 | `TEUMI_GITHUB_TOKEN` | `teumi upgrade` | GitHub token for release downloads. Tried before `GITHUB_TOKEN` and the `gh` keyring. |
 | `GITHUB_TOKEN` | `teumi upgrade` | Fallback GitHub token for release downloads. |
+| `TEUMI_NO_UPDATE` | `teumi` | Any value: no update downloads or installs itself (as `[update] auto = false`). `CI` does the same. |
 
 ### Terminal app (`teumi app`)
 
@@ -659,7 +781,8 @@ These are set for hooks and tool-hook children. Do not set them yourself. See
 ## Sandbox (command line only)
 
 There is no `sandbox` key. Use `--sandbox off|seatbelt|bubblewrap`. The default
-is `off`, where the approval gate is the only control. `seatbelt` is for macOS.
+is `off`, where the approval mode and the `[permissions]` rules are the only control,
+and the mode is `yolo` by default. `seatbelt` is for macOS.
 `bubblewrap` is for Linux and needs `bwrap` on the `PATH`. A value that the
 platform does not support stops startup. The `webfetch` and `web_search` tools
 refuse to run while any sandbox is active.
@@ -674,8 +797,10 @@ refuse to run while any sandbox is active.
 | `~/.teumi/memory/` | Workspace memory. Sits beside the sessions directory. |
 | `~/.teumi/daemon.sock` | Daemon socket. |
 | `~/.teumi/serve.sock` | Unix socket of `teumi serve`. |
+| `~/.teumi/run/` | Sockets of further servers: one per extra terminal window. |
 | `~/.teumi/bench/*.jsonl` | `teumi bench` baselines. |
 | `~/.teumi/evals/*.jsonl` | `teumi eval` records, one row per task run (`edit_tool`, edit calls, edit errors and retries, `arm`, `repeat`, `cost_usd`, `partner_cost_usd` and `handoffs` per row). |
 | `~/.teumi/logs/teumi.log` | Log file for interactive `teumi` runs, which keeps stderr clear. |
+| `~/.teumi/yolo-note-shown` | Marks that the one-time note about yolo mode was shown. |
 | `~/.teumi/update-check.json` | Cache for the once-a-day update check. |
 | `.teumi/worktrees/` | Git worktrees for `delegate` with `isolate`, under the working directory. |

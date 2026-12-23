@@ -483,7 +483,9 @@ impl teumi_core::Tool for TestDelegateTool {
             .and_then(|name| engine.config.personas.get(name));
         let report = teumi_core::subagent::delegate(
             engine,
-            "implement the fix",
+            args.get("task")
+                .and_then(|v| v.as_str())
+                .unwrap_or("implement the fix"),
             persona,
             Some(&["write".to_string()]),
             30_000,
@@ -510,10 +512,9 @@ async fn parallel_delegates_run_concurrently() {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn SessionStore> = Arc::new(kestrel_shim_store());
 
-    // Script: parent turn 1 = TWO delegate calls; then one child answer per
-    // child (shared provider, order: children first? No — children run
-    // concurrently but the shared mock pops sequentially: child A, child B);
-    // then the parent's final answer.
+    // Parent turn 1 = TWO delegate calls; each child answers for its own task
+    // (they run concurrently, so either may ask first); then the parent's
+    // final answer.
     let twin_delegates = TurnResponse {
         text: String::new(),
         tool_calls: vec![
@@ -558,11 +559,37 @@ async fn parallel_delegates_run_concurrently() {
         stop_reason: StopReason::EndTurn,
         provider_blocks: Vec::new(),
     };
-    let provider = MockProvider::new()
-        .then_response(twin_delegates)
-        .then_response(child_answer("A"))
-        .then_response(child_answer("B"))
-        .then_response(parent_final);
+    /// Answers by what is asked, not by who asks first.
+    struct ByTask {
+        parent: MockProvider,
+        children: Vec<(&'static str, TurnResponse)>,
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for ByTask {
+        fn id(&self) -> &str {
+            "mock"
+        }
+        async fn turn(
+            &self,
+            req: Arc<teumi_core::TurnRequest>,
+        ) -> teumi_core::Result<TurnResponse> {
+            let asked = req.messages.iter().find(|m| m.role == Role::User);
+            let child = asked.and_then(|asked| {
+                let mut children = self.children.iter();
+                children.find(|(task, _)| asked.content.contains(task))
+            });
+            match child {
+                Some((_, answer)) => Ok(answer.clone()),
+                None => self.parent.turn(req).await,
+            }
+        }
+    }
+    let provider = ByTask {
+        parent: MockProvider::new()
+            .then_response(twin_delegates)
+            .then_response(parent_final),
+        children: vec![("do A", child_answer("A")), ("do B", child_answer("B"))],
+    };
     let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
     providers.insert("anthropic".to_string(), Arc::new(provider));
 
@@ -763,6 +790,7 @@ async fn run_single_named_call(
         config: EngineConfig {
             working_dir: dir.path().to_path_buf(),
             approvals: ApprovalPolicy {
+                mode_defaulted: false,
                 rules: Default::default(),
                 mode,
                 non_interactive: false,

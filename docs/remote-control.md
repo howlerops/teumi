@@ -27,7 +27,10 @@ One vocabulary for both transports: `teumi-protocol::Frame`, tagged
 - WebSocket: one JSON `Frame` per text message (default
   `ws://127.0.0.1:7699`, override with `--listen <ADDR>` or disable with
   `--listen disabled`).
-- Unix socket: one JSON `Frame` per line (NDJSON) on `~/.teumi/serve.sock`.
+- Unix socket: one JSON `Frame` per line (NDJSON) on `~/.teumi/serve.sock`
+  (`--socket <PATH>` picks another). When a server already answers there, the
+  next one listens on `~/.teumi/run/serve-<pid>.sock` instead. The `.json`
+  file next to a socket names the server's process and folder.
 
 Every connection starts with a `hello` frame and gets `welcome`:
 
@@ -98,8 +101,12 @@ The token lives in `~/.teumi/clients/<name>.token` as
 ```
 
 Tokens are shown once at mint time; revoke stops the device at the next
-hello. `teumi serve` writes `~/.teumi/serve.pid` and removes the socket
-+ pid file on ctrl+c.
+hello. `teumi serve` on the default socket writes `~/.teumi/serve.pid`, and
+removes the socket + pid file on ctrl+c.
+
+Servers share the sessions directory. The one a session is open in holds
+`<sessions dir>/<id>.lock`; another refuses to attach to or run it (error kind
+`conflict`) until that server stops or deletes the session.
 
 ## Runbooks
 
@@ -168,6 +175,27 @@ watch the shared session and submit, interrupt, and answer approvals on
 it - treat the URL like a password and share it only over a private
 channel. A share link cannot change configuration, set API keys, manage
 automations, delete or list other sessions, or open further tunnels.
+
+### Approvals from elsewhere
+
+Teumi runs in yolo mode by default on your own machine. That default does not
+extend to people or devices that are somewhere else. A connection counts as
+elsewhere when it comes through a tunnel (a share link or the portal, whatever
+the role) or when it had to present a device token (any non-loopback address,
+and every connection under `--require-token`, including one from this machine).
+
+- **Watching changes nothing.** The session keeps its mode.
+- **Acting makes the session ask.** When someone elsewhere submits, steers, queues,
+  starts a subtask or a review, runs a shell line, decides a plan, sets a goal or arms a wake in a session that is in
+  yolo only by default, the session switches to `ask` for everyone, also in a run already
+  under way. Everyone attached sees a note, and the mode is saved with the session.
+- **What they create asks.** New sessions, forks, handoffs and worktree tasks started from
+  elsewhere are in `ask`, and so are automations added from elsewhere.
+- **To go back,** use `/mode yolo` or Shift+Tab at your machine.
+
+If you chose yolo yourself (`--yolo`, `--approval-mode yolo`, `[permissions] mode =
+"yolo"` or `/mode yolo`), it covers remote clients too. Anyone with the share link can
+then run commands on your machine without being asked, so choose it with that in mind.
 
 The bridge URL must be `wss://` (or `https://` for publishing) for any
 host. Plaintext `ws://` (or `http://`) is accepted only when the host is

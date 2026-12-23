@@ -592,6 +592,7 @@ pub async fn import(
         store
             .replace_transcript(id, &incoming, bundle.title.as_deref())
             .map_err(anyhow::Error::from)?;
+        keep_approval_mode(&store, id, bundle.approval_mode.as_deref())?;
         if let Some(rewind) = incoming_rewind {
             std::fs::write(store_root.join(format!("{id}.rewind")), rewind)?;
         }
@@ -611,6 +612,26 @@ pub(crate) struct Bundle {
     pub log: String,
     pub rewind: Option<String>,
     pub title: Option<String>,
+    /// The approval mode saved with the session (`ask` or `deny`).
+    pub approval_mode: Option<String>,
+}
+
+/// Keeps a handed-off session's saved approval mode on this host. It can only
+/// make the session ask more (`save_approval_mode` drops yolo), so a bundle
+/// can never loosen anything here.
+pub(crate) fn keep_approval_mode(
+    store: &JsonlSessionStore,
+    id: SessionId,
+    word: Option<&str>,
+) -> Result<()> {
+    use teumi_core::{ApprovalMode, SessionStore as _};
+    if let Some(word) = word {
+        let mode = ApprovalMode::parse(word).unwrap_or(ApprovalMode::Ask);
+        store
+            .save_approval_mode(id, mode)
+            .map_err(anyhow::Error::from)?;
+    }
+    Ok(())
 }
 
 /// Unpacks the bundle at `tar_path` into `extract`. Only the allow-listed
@@ -648,14 +669,16 @@ pub(crate) fn unpack_bundle(tar_path: &Path, id: SessionId, extract: &Path) -> R
     Ok(Bundle {
         log,
         rewind: std::fs::read_to_string(extract.join(format!("{id}.rewind"))).ok(),
-        title: incoming_title(extract, id),
+        title: incoming_meta(extract, id, "title"),
+        approval_mode: incoming_meta(extract, id, "approval_mode"),
     })
 }
 
-fn incoming_title(extract: &Path, id: SessionId) -> Option<String> {
+/// A text field of the bundled session row.
+fn incoming_meta(extract: &Path, id: SessionId, key: &str) -> Option<String> {
     let text = std::fs::read_to_string(extract.join(format!("{id}.meta.json"))).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value.get("title")?.as_str().map(str::to_string)
+    value.get(key)?.as_str().map(str::to_string)
 }
 
 /// The environment variable `teumi serve` reads its git token from when it
@@ -769,6 +792,7 @@ mod reference_tests {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use teumi_core::ApprovalMode;
 
     /// T12: the scratch dir is new, private, and never an existing path.
     #[test]
@@ -956,6 +980,9 @@ mod tests {
         std::fs::write(a.join("debug.log"), "ignored\n").unwrap();
 
         let id = seed_session(&fx.store_a, &["fix the readme"]).await;
+        JsonlSessionStore::new(&fx.store_a)
+            .save_approval_mode(id, ApprovalMode::Ask)
+            .unwrap();
         let before = (
             git_ok(a, &["status", "--porcelain"]),
             git_ok(a, &["rev-parse", "HEAD"]),
@@ -999,6 +1026,11 @@ mod tests {
         assert!(!import_report.still_handed_off);
         assert_eq!(git_ok(b, &["symbolic-ref", "HEAD"]), "refs/heads/main");
 
+        assert_eq!(
+            JsonlSessionStore::new(&fx.store_b).saved_approval_mode(id),
+            Some(ApprovalMode::Ask),
+            "a session that asks still asks after a handoff"
+        );
         assert_eq!(snapshot(a), snapshot(b), "working trees must match");
         assert!(
             !b.join("target/build.bin").exists(),

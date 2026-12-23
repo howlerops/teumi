@@ -1,0 +1,291 @@
+//! Work beside a session's conversation, for the user: side questions,
+//! recaps, handoffs and subtasks (the engine's half is `teumi_core::side`).
+
+use crate::hub::{SessionHandle, SubtaskSlot};
+use crate::ServerState;
+use std::sync::Arc;
+use teumi_core::changes::{self, Checkout};
+use teumi_core::review::{self, Focus};
+use teumi_core::subagent::{self, ExploreReport};
+use teumi_core::{Engine, Message, SessionEvent, SessionId};
+use teumi_protocol::{ConfigPatch, Payload};
+use teumi_types::SideTurn;
+
+/// Characters of a title or a task quoted in a note.
+const QUOTED_CHARS: usize = 60;
+
+/// Answer a side question. A failure is an answer too: the client shows it
+/// where the question waits.
+pub async fn btw(
+    state: &Arc<ServerState>,
+    id: SessionId,
+    question: String,
+    earlier: &[SideTurn],
+) -> Payload {
+    let answered = async {
+        if question.trim().is_empty() {
+            return Err("the question is empty".to_string());
+        }
+        let engine = opened(state, id).await?.engine_cell().clone();
+        engine
+            .side_question(id, earlier, &question)
+            .await
+            .map_err(plain)
+    }
+    .await;
+    let (answer, error) = match answered {
+        Ok(answer) => (answer, None),
+        Err(error) => (String::new(), Some(error)),
+    };
+    Payload::BtwAnswer {
+        question,
+        answer,
+        error,
+    }
+}
+
+pub async fn recap(state: &Arc<ServerState>, id: SessionId) -> Result<Payload, String> {
+    let engine = opened(state, id).await?.engine_cell().clone();
+    let text = engine.recap(id).await.map_err(plain)?;
+    Ok(Payload::Note { text })
+}
+
+/// Make a fresh session that starts from a summary of this one, on the same
+/// model, effort and style, and in the stricter approval mode when the session
+/// was put in one. A `guest` (somebody not at this machine) gets one that asks.
+pub async fn handoff(
+    state: &Arc<ServerState>,
+    id: SessionId,
+    focus: Option<&str>,
+    guest: bool,
+) -> Result<Payload, String> {
+    if state.tasks.get(&id).is_some() {
+        return Err("this session works in its own worktree; use /compact here".to_string());
+    }
+    let engine = opened(state, id).await?.engine_cell().clone();
+    let summary = engine.handoff_state(id, focus).await.map_err(plain)?;
+    let metas = state.store.list().await.map_err(plain)?;
+    let old = metas
+        .into_iter()
+        .find(|meta| meta.id == id)
+        .map(|meta| meta.title)
+        .unwrap_or_default();
+    let title = match focus {
+        Some(focus) => quoted(focus),
+        None => format!(
+            "{} (continued)",
+            quoted(old.trim_end_matches(" (continued)"))
+        ),
+    };
+    let fresh = state.store.create_session(&title).await.map_err(plain)?.id;
+    state.store.append(fresh, &summary).await.map_err(plain)?;
+    let handle = crate::dispatch::ensure_session_for(state, fresh);
+    let config = &engine.config;
+    let patch = ConfigPatch {
+        model: engine
+            .selector
+            .pinned()
+            .then(|| config.default_model.clone()),
+        provider: engine
+            .selector
+            .pinned()
+            .then(|| config.default_provider.clone()),
+        style: config.style.as_ref().map(|style| style.name.clone()),
+        effort: config.effort,
+        approval_mode: state
+            .store
+            .saved_approval_mode(id)
+            .map(crate::hub::mode_wire),
+        ..ConfigPatch::default()
+    };
+    if let Err(error) = handle.apply_config(&patch) {
+        tracing::warn!(session = %fresh, %error, "a handoff keeps the default settings");
+    }
+    if guest {
+        handle.hold_for_guest();
+    }
+    Ok(Payload::HandoffReady {
+        session_id: fresh,
+        text: format!("fresh session, with a summary of `{}`", quoted(&old)),
+    })
+}
+
+/// Start a copy of the session's agent on `task`, beside it.
+pub async fn subtask(
+    state: &Arc<ServerState>,
+    id: SessionId,
+    task: &str,
+) -> Result<String, String> {
+    let task = task.trim();
+    if task.is_empty() {
+        return Err("say what the subtask is to do".to_string());
+    }
+    let handle = opened(state, id).await?;
+    if state.store.event_count(id).await.map_err(plain)? == 0 {
+        return Err("there is no conversation to know yet; just send the task".to_string());
+    }
+    let label = subagent::subtask_label(task);
+    let slot = handle.subtask_slot(label.clone())?;
+    let copy = state.store.fork(id).await.map_err(plain)?;
+    if let Err(error) = state.store.update_meta(copy, Some(label), None).await {
+        tracing::warn!(session = %copy, %error, "a subtask keeps its fork title");
+    }
+    let engine = handle.engine_cell().clone();
+    let note = format!("subtask started: {}", quoted(task));
+    tokio::spawn(work(handle, engine, slot, copy, task.to_string()));
+    Ok(note)
+}
+
+async fn work(
+    handle: Arc<SessionHandle>,
+    engine: Engine,
+    slot: SubtaskSlot,
+    copy: SessionId,
+    task: String,
+) {
+    let done = subagent::subtask(&engine, handle.id, copy, &slot.label, &task).await;
+    drop(slot);
+    let text = match &done {
+        Ok(report) if report.killed => format!("[subtask stopped by the user] {task}"),
+        Ok(report) => format!("[subtask finished] {task}\n\n{}", report.brief),
+        Err(error) => format!("[subtask failed] {task}\n\n{error}"),
+    };
+    settle(&handle, &engine, "subtask", done.ok(), text).await;
+}
+
+/// Tell the conversation what came of work beside it, and log its cost.
+async fn settle(
+    handle: &Arc<SessionHandle>,
+    engine: &Engine,
+    what: &str,
+    report: Option<ExploreReport>,
+    text: String,
+) {
+    let id = handle.id;
+    let cost = report.map(|report| SessionEvent::Usage {
+        model: format!("{what} ({})", report.model),
+        usage: report.usage,
+    });
+    // Between runs the result joins the conversation at once; a run hears of
+    // it before its next model request.
+    let fence = handle.fence_for_rewind();
+    let message = match fence {
+        Ok(_) => Some(SessionEvent::Message {
+            parent_id: None,
+            message: Message::user(text),
+        }),
+        Err(_) => {
+            teumi_core::jobs::tell(id, text);
+            None
+        }
+    };
+    for event in cost.iter().chain(&message) {
+        if let Err(error) = engine.store.append(id, event).await {
+            tracing::warn!(session = %id, %error, "a side result is not saved");
+        }
+    }
+}
+
+/// The word that makes a `/review` look for security problems only.
+const SECURITY: &str = "security";
+/// Bytes of a diff a reviewer reads.
+const REVIEW_DIFF_BYTES: usize = 200 * 1024;
+
+/// Start a reviewer on the change `what` names, beside the session.
+pub async fn review(
+    state: &Arc<ServerState>,
+    id: SessionId,
+    what: &str,
+) -> Result<Payload, String> {
+    let handle = opened(state, id).await?;
+    let engine = handle.engine_cell().clone();
+    let dir = engine.config.working_dir.clone();
+    let (focus, what) = match what.trim().split_once(char::is_whitespace) {
+        Some((SECURITY, rest)) => (Focus::Security, rest),
+        None if what.trim() == SECURITY => (Focus::Security, ""),
+        _ => (Focus::Everything, what),
+    };
+    let (target, note) = changes::split_target(&dir, what).await;
+    let change = changes::read(&dir, &target, REVIEW_DIFF_BYTES).await?;
+    let label = subagent::child_label(teumi_types::REVIEW_AGENT, Some(&change.title), "");
+    let slot = handle.subtask_slot(label)?;
+    // Another commit's files are read from a checkout of their own.
+    let checkout = match &change.head {
+        Some(sha) => Some(Checkout::of(&dir, sha).await?),
+        None => None,
+    };
+    let kind = match focus {
+        Focus::Security => "security review",
+        Focus::Everything => "review",
+    };
+    let text = format!("{kind} started: {}", quoted(&change.title));
+    tokio::spawn(async move {
+        let done = subagent::target_review(
+            &engine,
+            id,
+            &slot.label,
+            &review::target_review_prompt(&change, &note),
+            focus,
+            checkout.as_ref().map_or(dir.as_path(), Checkout::path),
+            // Tests and builds run only on what is on disk here already.
+            checkout.is_none(),
+        )
+        .await;
+        drop((slot, checkout));
+        let text = match &done {
+            Ok(report) if report.killed => {
+                format!("[review stopped by the user] {}", change.title)
+            }
+            Ok(report) => review::target_review_report(&change, &report.brief),
+            Err(error) => format!("[review failed] {}\n\n{error}", change.title),
+        };
+        settle(&handle, &engine, "/review", done.ok(), text).await;
+    });
+    Ok(Payload::Note { text })
+}
+
+/// Bytes of a diff a client shows.
+const SHOWN_DIFF_BYTES: usize = 400 * 1024;
+
+pub async fn diff(state: &Arc<ServerState>, id: SessionId, what: &str) -> Result<Payload, String> {
+    let dir = known(state, id).await?.working_dir();
+    let change = changes::read(&dir, what, SHOWN_DIFF_BYTES).await?;
+    Ok(Payload::Diff {
+        title: change.title,
+        diff: change.diff,
+        cut: change.cut,
+    })
+}
+
+/// The session's handle, when there is such a session and a model to ask.
+async fn opened(state: &Arc<ServerState>, id: SessionId) -> Result<Arc<SessionHandle>, String> {
+    match state.hub.provider_setup() {
+        Some(setup) => Err(setup.reason),
+        None => known(state, id).await,
+    }
+}
+
+async fn known(state: &Arc<ServerState>, id: SessionId) -> Result<Arc<SessionHandle>, String> {
+    state
+        .store
+        .event_count(id)
+        .await
+        .map_err(|e| format!("no such session {id}: {e}"))?;
+    Ok(crate::dispatch::ensure_session_for(state, id))
+}
+
+fn plain(error: teumi_core::Error) -> String {
+    match error {
+        teumi_core::Error::Session(text) => text,
+        other => other.to_string(),
+    }
+}
+
+fn quoted(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= QUOTED_CHARS {
+        return line;
+    }
+    let cut: String = line.chars().take(QUOTED_CHARS).collect();
+    format!("{}...", cut.trim_end())
+}

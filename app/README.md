@@ -14,16 +14,21 @@ client core (`mobile/rust-core`), with two hosts.
 
 With no flags the app picks its server in this order:
 
-1. The default unix socket (`~/.teumi/serve.sock`, the old terminal's
-   default) accepts a connection, when `TEUMI_URL` is unset: connect to it.
-2. `TEUMI_URL` (default `ws://127.0.0.1:7699`) answers a websocket
-   handshake within 500 ms: connect to it.
-3. Nothing answers and the address is loopback: start `teumi serve
-   --listen 127.0.0.1:<port>` as a child of the app, wait up to 5 s for the
-   port, connect. The app stops that child on exit (SIGTERM, SIGKILL after
-   2 s), also on Ctrl+C and on panic. A server that was already running is
+1. `TEUMI_URL` is set: connect to it when it answers a websocket handshake
+   within 500 ms, else start a server there (loopback only).
+2. `--session` names a session open in another window: join it there.
+3. A server the user started (`teumi serve`) answers on
+   `~/.teumi/serve.sock` and serves this folder: use it. With `--provider`,
+   `--model` or `--sessions-dir` the app starts its own instead.
+4. Start `teumi serve` as a child of the app, wait up to 5 s for it, connect:
+   on `127.0.0.1:7699` and `~/.teumi/serve.sock` when they are free, else on
+   a socket of this window's own (`~/.teumi/run/app-<pid>.sock`, no port).
+   So every window has its own server and folder, and none depends on
+   another. The app stops that child on exit (SIGTERM, SIGKILL after 2 s),
+   also on Ctrl+C and on panic, and the child stops by itself when the app is
+   gone without a word (`--for-app`). A server that was already running is
    never touched.
-4. Otherwise (remote address, or no binary): a full-screen message with the
+5. Otherwise (remote address, or no binary): a full-screen message with the
    reason and the two ways out. Any key exits non-zero.
 
 `--url` connects to that server without probing; `--socket PATH` connects to
@@ -41,14 +46,16 @@ Flags:
 - Default (no session flag): the most recently updated session whose folder
   is the current directory; with none, a new session on the first submit.
 - `--continue`: the most recently updated session of any folder; with none,
-  a message screen that exits non-zero.
+  a message screen that exits non-zero. Both pass over sessions that are open
+  in another window; `--session` joins one of those.
 - `--provider P`, `--model M`: passed to a server the app starts.
 - `--working-dir DIR`, `--sessions-dir DIR`: passed to a server the app
-  starts (`teumi serve` takes both); refused when attaching to a server that
-  is already running.
+  starts (`teumi serve` takes both); refused with `--url`, `--socket`, or a
+  `TEUMI_URL` server that is already running.
 - `--keep-server`: leave a server the app started running after exit.
 - Config flags, sent to the attached session after attach (future turns
-  only): `--yolo` (alias `--approve-all`), `--effort low|medium|high|xhigh|max`,
+  only): `--approval-mode ask|yolo|deny` (also passed to a server the app starts),
+  `--yolo` (alias `--approve-all`, short for `--approval-mode yolo`), `--effort low|medium|high|xhigh|max`,
   `--goal TEXT`, `--agent NAME`, `--sandbox off|seatbelt|bwrap`, `--allow TOOL`
   and `--deny TOOL` (both repeatable). With no session attached yet, the app
   starts a new one so the config has a session to apply to.
@@ -62,6 +69,25 @@ Environment:
 - `XDG_STATE_HOME`, `HOME`: the log of a server the app starts goes to
   `$XDG_STATE_HOME/teumi/app-serve.log`, or `~/.local/state/teumi/app-serve.log`.
   Server output never reaches the terminal UI.
+
+- `TEUMI_MOUSE`: `0` leaves the mouse to the terminal, `1` takes it, over the
+  `mouse` line of `app.toml` (below).
+
+Mouse (`src/mouse.rs`): the wheel scrolls what is on screen (the transcript,
+the tool panel, the help rows; on a list it moves the selection). Drag to
+select, or double-click a word: the text is on the clipboard when the button
+comes up (`pbcopy`, `wl-copy` or `xclip`; over SSH, or without one of them,
+the terminal is asked with OSC 52, which some terminals refuse). The screen
+holds still while the button is down. For the terminal's own selection hold
+its modifier while dragging: Shift in most, Option in iTerm2, Fn in
+Terminal.app. Two lines in `$XDG_CONFIG_HOME/teumi/app.toml` (or
+`~/.config/teumi/app.toml`) change this, from the next start:
+
+```toml
+mouse = false      # the terminal keeps the mouse: plain drags select there,
+                   # and the wheel does nothing here
+scroll_lines = 3   # rows a wheel step scrolls, 1 to 20
+```
 
 Connection line: `connected` / `connecting` / `disconnected` (the core's
 words), then the address, then `started by teumi-app` when the app started
@@ -89,13 +115,20 @@ and its provider as the server's default for future sessions
 (`persist_default_model`). A refusal (for example over a portal tunnel) shows
 through the status line's error.
 
-Pickers: `/mode`, `/sandbox`, `/effort`, `/agent` and `/theme` with no argument
+Pickers: `/mode`, `/sandbox`, `/effort`, `/agent`, `/style` and `/theme` with no argument
 open one list screen (`nav.rs` `Screen::Picker`, `picker_rows`). The current
 value carries a dot. Type to filter, Up/Down move, Enter applies and closes,
-Esc clears the filter, then closes. The Settings rows for approval mode,
+Esc clears the filter, then closes. `/rewind` lists your messages and the
+branches you left; if files changed since, a second list asks whether the
+conversation, the files or both go back. `/skills` is the same list with a dot on
+each skill the model sees; Enter turns one over and the list stays open. A list
+longer than the screen scrolls with the selection. `/secret NAME` opens a masked
+field on Settings for the value of a session secret; bare `/secret` goes to
+their rows, where Enter replaces a value and `d` takes one away. The Settings rows for approval mode,
 effort, sandbox, theme and agent open the same pickers on Enter (the old
 terminal's bare commands opened the same menus). `/mode yolo` and the other
-arguments still apply directly. Shift+Tab still flips the approval mode.
+arguments still apply directly. Shift+Tab steps the approval mode: yolo
+(the default), ask, deny, then yolo again.
 Agent lists the server's personas: the picker opens with `personas_req`, and each
 row is the core's `name - summary` text verbatim, the current one marked. Enter
 sends `set_config` with that persona. Until the list arrives, or when the server
@@ -168,7 +201,9 @@ of: deny a pending approval, keep a pending plan, close suggestions, interrupt
 a running turn, clear a non-empty draft, return a scrolled transcript to the
 live tail ("esc live"). y/a/s/n decide approvals (`y` allow once, `a` allow all
 for the run, `s` allow that tool for the session, `n` or Esc deny) and y/r a
-plan. With an approval pending, text typed in the composer is a steer: Enter
+plan. `c`, on a row of its own, always allows a shell command in this project;
+it is there only when the command can be remembered (`teumi_types::remember`),
+and Settings lists what was allowed, `d` takes one away. With an approval pending, text typed in the composer is a steer: Enter
 denies the call and sends the text to the model (a slash command or `!` line
 keeps its own meaning, and y/a/s/n are plain letters once the composer has
 text). The approval type-ahead guard (below) ignores the decision keys for
@@ -177,9 +212,10 @@ text). The approval type-ahead guard (below) ignores the decision keys for
 default, `TEUMI_APPROVAL_TIMEOUT_SECS`).
 Up/Down
 recall sent inputs (last 200) on an empty or recalled one-line composer.
-PageUp/PageDown page the transcript; Home/End jump when the composer is
-empty; a scrolled view stays put and shows "new output below". Shift+Tab
-flips the approval mode. Ctrl+C interrupts a running turn; a second press
+The wheel, PageUp and PageDown scroll the transcript; Home/End jump when the
+composer is empty; a scrolled view stays put and shows "new output below".
+The wheel never reaches the composer: only the Up and Down keys recall. Shift+Tab
+steps the approval mode. Ctrl+C interrupts a running turn; a second press
 within two seconds, or Ctrl+C when idle, quits. On exit the app prints the
 session id and the `teumi-app-tui --session` command to resume it. The
 approval type-ahead guard (`chat::route_key`, `APPROVAL_KEY_GUARD`, the old
@@ -198,8 +234,8 @@ The agent picker says there is no row that clears a persona (the server refuses
 an empty name). The
 help screen (F1, `?`, `/help`) has three tabs, General, Commands and
 Shortcuts (the old terminal's tabs). Tab and Shift+Tab, or Left and Right,
-switch tabs; Up and Down, PgUp and PgDn, Home and End scroll (the wheel on
-the web); Esc closes. Shortcut rows come from the key table in `src/help.rs`,
+switch tabs; the wheel, Up and Down, PgUp and PgDn, Home and End scroll; Esc
+closes. Shortcut rows come from the key table in `src/help.rs`,
 command rows from the shared slash table. `/reasoning` shows the live
 reasoning tail.
 
@@ -231,8 +267,36 @@ has no remove. The refreshed rows and the server's note (a refusal for a sign-in
 that another tool owns, for example) arrive through the snapshot, not by a local
 change.
 
-Task commands: `/review`, `/btw <text>`, `/learn [title]` and `/plan <task>`
-submit the canned task text the old terminal sent (shared in
+`/btw <question>` asks on the side: the question and its answer stand in for
+the transcript (`ViewModelSnapshot.side`), Enter asks on, and Esc or the web's
+`back to the conversation` control returns. A run goes on meanwhile, and its
+approvals still show. The client holds the side conversation until another
+session opens; bare `/btw` shows it again. `/subtask <task>` starts a copy of
+the agent, a row like any sub-agent. `/recap` answers with a note, `/handoff
+[focus]` opens the fresh session when its summary is written, and `/pause`
+holds the session or lets it go on (`paused` on the status line).
+
+`/review [security] [what]` has a fresh reviewer read a change (a pull request,
+branch, commit or range; bare: the uncommitted changes, else the branch) and
+puts its findings into the conversation. `/diff [what]` opens the same change on
+the diff screen (`src/diff.rs`): the arrows, PgUp, PgDn, Home and End move, `]`
+and `[` jump between files, `n` or Enter pins a note on the selected line, `d`
+takes it off, `s` sends the notes as one message. On the web a tap selects a
+line and the controls under the rows do the rest. Leaving with unsent notes
+asks first.
+
+`/release-notes` opens a page on the same screen, wrapped to the terminal and
+without notes. `/feedback <text>` opens a list: the issues that may say the same,
+a new issue, or nothing. Above it is the exact text; only a picked row posts.
+
+`/restart` (terminal) leaves and becomes `teumi app` again on the same session.
+A server of the window's own forgets a session's settings, so the ones changed
+in it travel along (`TEUMI_RESTART_CONFIG`). It waits for a running task, and
+background commands need `/restart now`. An update that waits next to `teumi`
+shows in the empty composer's hint.
+
+`/init` and `/learn [title]` are skills the server runs. Task commands: `/plan
+<task>` submits the canned task text the old terminal sent (shared in
 `mobile/rust-core` `view.rs`); `/plan <task>` switches to the plan phase and
 submits. `/goal <text>` sets the stop condition; `/goal` alone clears it.
 `/agent <name>` sets the persona. `/exit`, `/quit` and `/q` leave the

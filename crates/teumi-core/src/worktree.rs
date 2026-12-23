@@ -6,6 +6,7 @@
 
 use crate::brand;
 use crate::hooks::scrub_tokio_command;
+use crate::instances::FileLock;
 use std::path::{Path, PathBuf};
 
 /// A `git` command rooted at `dir` with provider credentials removed from
@@ -95,6 +96,38 @@ pub async fn commit_all(worktree: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&head.stdout).trim().to_string())
 }
 
+/// How long a merge waits for another session's merge into the same checkout.
+const MERGE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Take the turn to merge into the checkout at `main`, held until the result
+/// is dropped. Sessions in other windows merge into the same checkout, and a
+/// merge that fails is aborted: without the turn, that abort could end
+/// another session's merge. Refused when a merge is already open there (the
+/// user's own, or one an agent started with git), for the same reason.
+pub async fn begin_merge(main: &Path) -> Result<FileLock, String> {
+    let out = git(main)
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let git_dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let lock_file = git_dir.join("teumi-merge.lock");
+    let turn = tokio::task::spawn_blocking(move || FileLock::take(&lock_file, MERGE_WAIT))
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("another session is still merging into {}", main.display()))?;
+    if git_dir.join("MERGE_HEAD").exists() {
+        return Err(format!(
+            "a merge is already open in {}; finish or abort it first",
+            main.display()
+        ));
+    }
+    Ok(turn)
+}
+
 /// The result of merging one worktree commit into the main checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeOutcome {
@@ -107,6 +140,7 @@ pub enum MergeOutcome {
 /// (`--no-ff`). A merge that does not apply is aborted and reported as
 /// [`MergeOutcome::Conflict`]; the agent never force-resolves.
 pub async fn merge_into(main: &Path, sha: &str, message: &str) -> Result<MergeOutcome, String> {
+    let _turn = begin_merge(main).await?;
     let merge = git(main)
         .args(["merge", "--no-ff", "-m", message, sha])
         .output()
@@ -119,6 +153,56 @@ pub async fn merge_into(main: &Path, sha: &str, message: &str) -> Result<MergeOu
     Ok(MergeOutcome::Conflict(
         String::from_utf8_lossy(&merge.stdout).trim().to_string(),
     ))
+}
+
+/// Files one merge records for `/rewind`; a larger one is git's to undo.
+const MAX_MERGED_FILES: usize = 200;
+
+/// What the files a merge commit (the checkout's `HEAD`) changed held before
+/// it. Merging leaves local changes alone (git refuses otherwise), so that is
+/// their content at the first parent.
+pub async fn files_before_merge(main: &Path) -> Vec<crate::rewind::PriorFile> {
+    use crate::rewind::{Before, PriorFile};
+    let run = |args: Vec<String>| async move {
+        let out = git(main).args(&args).output().await.ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    let args = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let Some(root) = run(args(&["rev-parse", "--show-toplevel"])).await else {
+        return Vec::new();
+    };
+    let root = std::path::PathBuf::from(String::from_utf8_lossy(&root).trim());
+    let Some(changed) = run(args(&[
+        "diff",
+        "--name-status",
+        "--no-renames",
+        "-z",
+        "HEAD^1",
+        "HEAD",
+    ]))
+    .await
+    else {
+        return Vec::new();
+    };
+    let changed = String::from_utf8_lossy(&changed).into_owned();
+    let fields: Vec<&str> = changed.split('\0').filter(|f| !f.is_empty()).collect();
+    let mut files = Vec::new();
+    for [status, path] in fields.as_chunks().0.iter().take(MAX_MERGED_FILES) {
+        let before = if *status == "A" {
+            Before::Absent
+        } else {
+            let spec = format!("HEAD^1:{path}");
+            match run(args(&["cat-file", "--filters", &spec])).await {
+                Some(bytes) => Before::Content(bytes),
+                None => Before::Unknown,
+            }
+        };
+        files.push(PriorFile {
+            path: root.join(path),
+            before,
+        });
+    }
+    files
 }
 
 /// One file a three-way merge could not combine: what each side did, in a
@@ -154,6 +238,10 @@ pub enum ThreeWay {
 /// the result lists each conflicting file with a summary of both sides, and
 /// nothing in `main` is overwritten.
 pub async fn merge_three_way(main: &Path, sha: &str, message: &str) -> Result<ThreeWay, String> {
+    let _turn = match begin_merge(main).await {
+        Ok(turn) => turn,
+        Err(reason) => return Ok(ThreeWay::Refused(reason)),
+    };
     let merge = git(main)
         .args(["merge", "--no-ff", "-m", message, sha])
         .output()
@@ -406,6 +494,7 @@ pub async fn is_dirty(main: &Path) -> Result<bool, String> {
 /// Fast-forward the checkout at `main` to `branch`. Refused (an error with
 /// git's report) when the checkout's branch has moved or cannot fast-forward.
 pub async fn fast_forward(main: &Path, branch: &str) -> Result<(), String> {
+    let _turn = begin_merge(main).await?;
     let out = git(main)
         .args(["merge", "--ff-only", "--no-edit", branch])
         .output()
@@ -584,6 +673,59 @@ mod team_tests {
         git_run(dir.path(), &["add", "-A"]);
         git_run(dir.path(), &["commit", "-qm", "init"]);
         dir
+    }
+
+    /// Sessions in several windows merge their worktrees into one checkout at
+    /// the same moment: every merge lands, and no worktree but its own moves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn worktrees_of_many_sessions_merge_at_once() {
+        let main = repo();
+        let root = main.path().to_path_buf();
+        let runs = (0..6).map(|n| {
+            let root = root.clone();
+            tokio::spawn(async move {
+                let path = path_for(&root, &crate::subagent::new_worktree_id());
+                create(&root, &path).await.unwrap();
+                std::fs::write(path.join(format!("f{n}.txt")), "x\n").unwrap();
+                let sha = commit_all(&path).await.unwrap();
+                let out = merge_into(&root, &sha, &format!("merge {n}")).await;
+                assert_eq!(out.unwrap(), MergeOutcome::Merged, "session {n}");
+                assert_eq!(head_sha(&path).await.unwrap(), sha);
+            })
+        });
+        for run in runs.collect::<Vec<_>>() {
+            run.await.unwrap();
+        }
+        for n in 0..6 {
+            assert!(root.join(format!("f{n}.txt")).is_file(), "f{n}.txt landed");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_merge_in_the_checkout_is_left_alone() {
+        let main = repo();
+        let root = main.path();
+        let path = path_for(root, "abcd1234");
+        create(root, &path).await.unwrap();
+        std::fs::write(path.join("README.md"), "theirs\n").unwrap();
+        let sha = commit_all(&path).await.unwrap();
+        std::fs::write(root.join("README.md"), "ours\n").unwrap();
+        git_run(root, &["commit", "-qam", "ours"]);
+        // The user is halfway through resolving a merge.
+        assert!(!git_sync(root, &["merge", "--no-ff", &sha]));
+        std::fs::write(root.join("README.md"), "resolved by hand\n").unwrap();
+
+        assert!(merge_into(root, &sha, "m").await.is_err());
+        assert!(fast_forward(root, "HEAD").await.is_err());
+        assert!(matches!(
+            merge_three_way(root, &sha, "m").await,
+            Ok(ThreeWay::Refused(_))
+        ));
+        assert!(root.join(".git/MERGE_HEAD").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("README.md")).unwrap(),
+            "resolved by hand\n"
+        );
     }
 
     fn branches(dir: &Path) -> String {

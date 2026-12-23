@@ -78,8 +78,10 @@ One line per feature. The detail is in the linked document.
 curl -fsSL https://raw.githubusercontent.com/howlerops/teumi/main/install.sh | bash
 # or from source:
 cargo install --locked --git https://github.com/howlerops/teumi teumi-cli
-# Homebrew (a local tap for now, see packaging/teumi.rb):
-brew install jbeck018/local/teumi
+# Homebrew (Apple silicon macOS, x86_64 Linux):
+brew tap howlerops/tap
+brew trust --formula howlerops/tap/teumi   # Homebrew 7+ asks once before loading a third-party tap's formula
+brew install howlerops/tap/teumi
 ```
 
 The installer puts `teumi` and `teumi-app-tui` in `~/.local/bin` (or
@@ -172,11 +174,18 @@ inlined as documents. PDF extraction uses `pdftotext` (`brew install poppler`).
 
 ## Upgrade
 
+Teumi updates itself. Starting it also looks for a newer release in the
+background, at most once a day, downloads it and checks it. The next start
+installs it; `/restart` does so at once and keeps the session. Nothing is
+replaced while it runs. `[update] auto = false` or `TEUMI_NO_UPDATE=1` turns
+this off. A Homebrew install only says when there is something new, and a build
+from source is left alone. `/release-notes` shows what the last versions changed.
+
 ```sh
 teumi upgrade
 ```
 
-Checks the latest GitHub release, downloads the platform archive and installs
+does it now (on a Homebrew install it runs `brew upgrade`). It checks the latest GitHub release, downloads the platform archive and installs
 both binaries it ships, `teumi` and `teumi-app-tui`, next to the running `teumi`.
 Previous files are kept as `teumi.bak` and `teumi-app-tui.bak`. Both binaries must
 be in the archive and the new `teumi` must run before anything is replaced, and a
@@ -188,7 +197,7 @@ a digest mismatch aborts the upgrade and leaves the installed binaries untouched
 This catches a corrupted or truncated download and an archive replaced without the
 manifest changing. It does NOT protect against an attacker who can replace both the
 archive and `SHA256SUMS` in the release; that needs signed releases, which this project
-does not have yet. Downgrades are refused, and redirects are followed only to https.
+does not have yet. The same checks hold for an update that downloads itself. Downgrades are refused, and redirects are followed only to https.
 When the latest release is the version already running but `teumi-app-tui` cannot
 be found, `teumi upgrade` installs that release again to repair the install.
 
@@ -264,10 +273,36 @@ You get the assistant's answer on stdout, then a usage table with the estimated
 cost and cache-hit rate, and a session transcript on disk. Progress (turn starts,
 tool calls, compactions) streams to stderr. Add `--verbose` for debug detail.
 
-Mutating tools (`bash`, `write`, `edit`, `edit_lines`) are **blocked by default**
-(Ask mode). With a terminal attached, Ask **prompts** (`y` once, `a` for the rest
-of the run, `n` to refuse). Without one it blocks with an explanation.
-`--approve-all` (alias `--yolo`) lets them run without asking.
+### Approvals: yolo by default
+
+On your own machine Teumi starts in **yolo** mode: it runs commands and changes files
+without asking first, with the same access your user account has. Teumi says so once, the
+first time, and the status bar always shows the mode.
+
+To be asked before each command or edit instead:
+
+- **For one run:** `--approval-mode ask`.
+- **For good:** `mode = "ask"` under `[permissions]` in `~/.config/teumi/config.toml`.
+- **In the terminal app:** Shift+Tab, or `/mode ask`. The session keeps it when you resume it.
+
+Ask **prompts** (`y` once, `a` for the rest of the run, `n` to refuse). Without a terminal it
+refuses and says why. `--approval-mode deny` refuses commands and edits outright.
+
+Yolo lifts only the question. These still hold: `deny` and `ask` rules in `[permissions]`,
+`--deny`, plan mode, the paths the file tools never write (`AGENTS.md`, `CLAUDE.md`, `.git`,
+`.teumi`, `.claude`), the sandbox when you turn it on (it is off by default), and token and
+`--max-cost` limits. A repository cannot
+turn yolo on for you.
+
+Yolo is the default for you, at your machine, and not for anyone else. When someone sends work
+through a share link, the portal, or a paired device, the session goes back to asking, unless you
+chose yolo yourself. Editors that drive Teumi over ACP also keep asking. See
+[docs/CONFIG.md](docs/CONFIG.md#approval-mode) and
+[docs/remote-control.md](docs/remote-control.md#approvals-from-elsewhere).
+
+In the app an approval also offers `always allow cargo test in this project` (`c`)
+for shell commands it can describe that way. See
+[docs/CONFIG.md](docs/CONFIG.md#commands-you-always-allow).
 
 ### Interactive chat
 
@@ -284,12 +319,19 @@ line with the exchange count and the cumulative total follows each answer.
 
 `teumi tui`, and bare `teumi` in a terminal, start the terminal target of the NSH
 app (`teumi-app-tui`; see `teumi app` and [app/README.md](app/README.md) for its
-flags, keys and server choice). It takes over the terminal and connects to a running
-`teumi serve`, or starts one. The old built-in terminal UI (`crates/modron-tui`) was
+flags, keys and server choice). It takes over the terminal and starts a `teumi serve` of
+its own, or uses one you started yourself in the same folder. The old built-in terminal UI (`crates/modron-tui`) was
 deleted on 2026-11-16; git history at commit `0ac5423` has it.
 
+**Side by side.** Open as many windows as you like, in one folder or in several: each
+runs its own session in its own folder and stops only itself. They share your sessions,
+memory and sign-ins. A session is open in one window at a time;
+`teumi --resume=<id>` joins it from another, and plain `--resume` picks the newest one
+that is not open. Worktrees of all windows merge into a checkout one at a time, and a
+merge you have open there is never aborted.
+
 Old flags map to the app: `--resume` and `--connect` pick the session and the server;
-`--yolo`, `--effort`, `--goal`, `--agent`, `--sandbox`, `--allow` and `--deny` reach the
+`--approval-mode`, `--yolo`, `--effort`, `--goal`, `--agent`, `--sandbox`, `--allow` and `--deny` reach the
 app's config. Flags with no app equivalent (`--max-turns`, `--max-cost`, `--attach`,
 compaction flags) are named on stderr and ignored.
 
@@ -358,7 +400,8 @@ described in [docs/CONFIG.md](docs/CONFIG.md).
 | `--provider` | `anthropic`, `openai-compat`, `chatgpt`, `zai` or `mock` | config `default_provider`, else `anthropic` |
 | `--model` | model name sent to the provider. Pins every turn only together with `--provider`; otherwise the router picks models per turn | config `default_model`; see CONFIG.md |
 | `--effort` | reasoning effort: `low`, `medium`, `high`, `xhigh`, `max` | config `effort`, else provider default |
-| `--approve-all` / `--yolo` | let `bash`, `write`, `edit` and the other gated tools run without asking | off (Ask mode) |
+| `--approval-mode <ask\|yolo\|deny>` | whether `bash`, `write`, `edit` and the other gated tools ask first, run without asking, or are refused | config `[permissions] mode`, else `yolo` |
+| `--yolo` / `--approve-all` | short for `--approval-mode yolo`: a yolo you chose, so it also covers remote clients and editors | none |
 | `--allow <tool>` / `--deny <tool>` | per-run tool permissions, repeatable. Deny is checked first | none |
 | `--agent <name>` | run as a persona from `[agents.*]` (prompt, model, tool lists) | none |
 | `--goal "<condition>"` | keep iterating in one session until the model reports the goal met or a cap trips. Iteration cap from `TEUMI_GOAL_MAX_ITERATIONS` | cap 10 |
@@ -403,7 +446,9 @@ teumi sessions vacuum --older-than-days N [--dry-run]
                                   # delete stale sessions ([sessions] ttl_days in config)
 teumi sessions restart <id>    # same session id, fresh context
 teumi traces <session>         # per-turn TurnTrace rows for one session
-teumi rewind [--session ID]    # undo the last checkpointed file mutation
+teumi rewind [--session ID]    # undo the last tool call that changed files
+teumi rewind --list            # your messages, numbered; then go back to before one:
+teumi rewind --turn N [--files-only|--conversation-only]
 teumi memory list|show|forget|stats|curate
                                 # inspect and forget the workspace's persistent memory
 teumi daemon start|status|stop # background engine (see Daemon)
@@ -459,6 +504,8 @@ switching branches, and restores the log. The cloud container accepts
   or `CLAUDE.md` when there is no `AGENTS.md`. The agent can persist durable facts with the
   `remember` tool (available on demand), and every later session in the same workspace
   sees them. Memory is inspectable and forgettable (`teumi memory ...`), so nothing is silent.
+  The file tools refuse to write `AGENTS.md`, `CLAUDE.md` and `.teumi/`; only a run you start
+  with `/init` or `/learn` may, and it asks before each write in every approval mode.
 - **Prompt caching:** Anthropic requests carry explicit `cache_control` breakpoints on the
   stable prefix (system and tools). The prefix is byte-stable across turns (asserted by tests),
   and the usage table shows the provider-reported cache-hit rate.
@@ -478,6 +525,12 @@ switching branches, and restores the log. The cloud container accepts
   version, provider and model, a sha256 over the prompt prefix (cache-stability auditing),
   latency, cost, usage, the finish gate's verdict, and a stop label (`end_turn`, `max_turns`,
   `spend_cap`, `budget_exhausted`). Read them with `teumi traces <session>`.
+- **Background commands:** a command that outlives its time limit (2 minutes unless the model
+  asks for more, up to 10) moves to the background instead of being killed, and the model can start
+  servers and long builds there (`bash` with `background: true`). Output goes to a private log file.
+  The agent is told when a command ends, between turns or by waking an idle session; a one-shot
+  `teumi "task"` run stops its commands when it ends and says so first. `/tasks` lists them, shows
+  the end of their output and stops them (`x`).
 - **Patient retries:** provider transport errors (429, 5xx, timeouts, connection errors) are
   attempted up to 5 times in total, with exponential backoff (500ms base, factor 4).
 - **Empty-stream replay:** a stream that dies before emitting anything observable is replayed
@@ -532,7 +585,13 @@ key may be omitted, which is what makes Ollama keyless), and `ZAI_API_KEY` (plus
 
 Sessions are append-only JSONL transcripts: one `{uuid}.jsonl` plus a `.meta.json` per
 session under `~/.teumi/sessions/` (override with `--sessions-dir`). A `{uuid}.rewind`
-marker stores the truncation point that a rewind created. Workspace memory lives under
+marker stores the truncation point that `teumi rewind` created. `/rewind` and `teumi
+rewind --turn` write into the log instead: nothing is deleted, the log becomes a tree and
+every branch can be returned to. They put back files that Teumi's tools, its shell
+commands and its merges changed, up to 256 KB each. Left to git: commits and branches
+themselves, ignored files, and in repositories above about 20,000 files the edits a shell
+command made to files it did not name; a rewind names every file it knows of and could
+not put back. Changes a background command makes later are not seen at all. Workspace memory lives under
 `~/.teumi/memory/<workspace-slug>/`.
 
 ## Clients
@@ -561,8 +620,39 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   starts the built-in UI.
 
   In the terminal app, Enter sends (steers while a run is active), Alt+Enter queues, Esc
-  interrupts, y/a/n decide approvals, and `/compact` compacts. The web bundle needs the NSH
-  CLI (0.6.0), the wasm32 target and wasm-bindgen CLI 0.2.130:
+  interrupts, y/a/n decide approvals. Everyday commands, on the terminal and the web:
+
+  | Command | What it does |
+  |---|---|
+  | `/model opus`, Alt+P or F3 | switch this session's model by any part of its name; the picker opens when several match (Shift+S there saves a default) |
+  | `/compact [focus]` | compact now; the focus says what the summary keeps in detail |
+  | `/retry` | go on with the last turn after it failed or was interrupted |
+  | `/copy`, `/copy code` | the last answer, or its last code block, to the clipboard (over SSH through the terminal) |
+  | `/export [file]` | save the session as Markdown; also `teumi sessions export <id>` |
+  | `/rename <title>`, `/pin` | name the session; keep it at the top of the list (`p` there) and out of `sessions vacuum` |
+  | `/rewind` | go back to before one of your messages: the conversation, the files or both, shell edits included. The message returns to the composer. What you leave stays in the list (also `/undo`, `/tree`) |
+  | `/btw <question>` | ask on the side, also while a run goes on: answered from the conversation, never part of it. Enter asks on, Esc goes back, bare `/btw` reopens it |
+  | `/subtask <task>` | a copy of the agent that knows the conversation does this in the background, next to whatever the agent does; stop or steer it like any sub-agent. Its result joins the conversation |
+  | `/handoff [focus]` | go on in a fresh session that starts from a summary of this one |
+  | `/recap` | where the conversation stands, in one sentence |
+  | `/pause` | hold the agent and its sub-agents before their next step; again lets them go on |
+  | `/review [security] [what]` | a reviewer in a fresh context reads the uncommitted changes, or a pull request, branch or commit, and its findings join the conversation, numbered, worst first: say which to fix |
+  | `/diff [what]` | read the same change here: `]` and `[` jump between files, `n` pins a note on a line, `s` sends the notes to the agent |
+  | `/simplify [what]` | make the changed code smaller and clearer without changing what it does |
+  | `/commit [what]` | commit what the agent changed, one commit per change, in the repo's message style; what you staged yourself is committed as it is |
+  | `/ship [draft \| merge when green]` | commit, push, open the pull request, follow its checks in the background and fix what this change broke |
+  | `/init [what to add]` | write `AGENTS.md` for the repo, or bring it up to date; you are asked before each write |
+  | `/learn [title]` | turn what worked in this session into a skill in `.teumi/skills`; you are asked before each write |
+  | `/secret NAME` | give the session's commands a value as `$NAME`: you paste it into a field that hides it, and the agent, the transcript and the screen show `[secret NAME]` instead. Kept in memory until the server stops; bare `/secret` lists them, `d` takes one away |
+  | `/skills` | what each skill costs in tokens; Enter keeps one from the model (saved for every session), `/skill-name` still runs it |
+  | `/style [name]` | how answers are written: `concise`, `explanatory`, `learning`, or your own `output-styles/*.md` |
+  | `/reload` | read config, agents, skills and MCP servers again without a restart |
+  | `/restart` | terminal only: start Teumi again in this session, with its settings; installs an update that waits. It does not cut off a running task, and asks before it stops background commands |
+  | `/release-notes` | what the last versions of Teumi changed |
+  | `/feedback <text>` | tell Teumi's makers. It looks for issues on GitHub that say the same, shows exactly what would be posted, and posts nothing until you pick: add it to one of them, or open a new one. Uses your `gh` sign-in, else your browser |
+  | `/alerts on\|off` | terminal only: a desktop notification or the bell when a turn ends or needs you while you are in another window |
+
+  The web bundle needs the NSH CLI (0.6.0), the wasm32 target and wasm-bindgen CLI 0.2.130:
 
   ```sh
   cd app && nsh package --target web -o dist    # writes dist/Teumi/
@@ -580,7 +670,9 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
 ## Remote access
 
 - **`teumi serve`** runs the session server. It listens on a WebSocket at `--listen`
-  (default `127.0.0.1:7699`; `disabled` keeps only the Unix socket, `~/.teumi/serve.sock`).
+  (default `127.0.0.1:7699`; `disabled` keeps only the Unix socket, `~/.teumi/serve.sock`,
+  or `--socket PATH`). A second server leaves the first one's socket alone and listens on
+  one of its own under `~/.teumi/run/`.
   Sessions live in the server, so they keep running with no client attached.
 - **Who may connect.** Loopback clients are trusted. Any other address needs a paired device
   token: `teumi pair <name>` mints one, `teumi pair list` lists them, and `teumi pair revoke

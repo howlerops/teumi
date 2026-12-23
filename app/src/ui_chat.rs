@@ -20,7 +20,7 @@ use teumi_mobile_core::view::{
 use teumi_view::{QUEUE_LABEL, STOP_LABEL};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::chat::{self, Model, Style, UiAction};
+use crate::chat::{self, ApprovalSlot, Model, Style, UiAction};
 use crate::clock::Instant;
 use crate::nav::{NavStep, NavView, Screen};
 use crate::suggest;
@@ -778,20 +778,26 @@ fn suggestions(
 }
 
 /// The approval sheet: the tool and its summary, then the four decisions in
-/// a row (allow once, allow all, allow the tool for the session, deny). The type-ahead guard applies, as to
+/// a row (allow once, allow all, allow the tool for the session, deny), and
+/// under them the one that remembers the command, when the call offers it.
+/// The type-ahead guard applies, as to
 /// the keys: a press in the first 300 ms of a prompt decides nothing.
 fn approval_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
-    let option = move |i: usize| {
+    let option = move |slot: ApprovalSlot| {
         let actions = actions.clone();
-        let variant = match i {
-            0 => Variant::Default,
-            1 | 2 => Variant::Secondary,
-            _ => Variant::Destructive,
+        let at = move || model.with(|m| m.approval.as_ref().and_then(|a| slot.index(&a.labels)));
+        let variant = match slot {
+            ApprovalSlot::Once => Variant::Default,
+            ApprovalSlot::Deny => Variant::Destructive,
+            _ => Variant::Secondary,
         };
         ui::button_text(
             move || {
                 model.with(|m| {
-                    m.approval.as_ref().and_then(|a| a.labels.get(i).cloned()).unwrap_or_default()
+                    m.approval
+                        .as_ref()
+                        .and_then(|a| a.labels.get(slot.index(&a.labels)?).cloned())
+                        .unwrap_or_default()
                 })
             },
             variant,
@@ -800,14 +806,16 @@ fn approval_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
                 if chat::prompt_guard_open(Instant::now()) {
                     return;
                 }
-                if let Some(action) = model.with(|m| m.approval.as_ref().and_then(|a| a.decide(i)))
-                {
+                let action = at()
+                    .and_then(|i| model.with(|m| m.approval.as_ref().and_then(|a| a.decide(i))));
+                if let Some(action) = action {
                     let _ = actions.send(action);
                 }
             },
         )
         .flex_1()
     };
+    let command = option.clone();
     ui::card_list(
         view()
             .flex_col()
@@ -827,13 +835,23 @@ fn approval_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
     )
     .child(ui::card_footer(
         view()
-            .flex_row()
+            .flex_col()
             .gap(px(8.0))
             .w_full()
-            .child(option(0))
-            .child(option(1))
-            .child(option(2))
-            .child(option(3)),
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .w_full()
+                    .child(option(ApprovalSlot::Once))
+                    .child(option(ApprovalSlot::All))
+                    .child(option(ApprovalSlot::Tool))
+                    .child(option(ApprovalSlot::Deny)),
+            )
+            .child(when(
+                move || chat::offers_command(model),
+                move || command(ApprovalSlot::Command),
+            )),
     ))
 }
 
@@ -987,6 +1005,9 @@ pub fn transcript_px(
     reserve += live_text_px(&streamed, 24.0, 44) + live_text_px(&reasoned, 20.0, 56);
     if scrolled {
         reserve += 20.0;
+    }
+    if model.with(|m| m.side) {
+        reserve += chat::SIDE_TITLE_H;
     }
     let (turn, tools, swarm) = live;
     if turn {

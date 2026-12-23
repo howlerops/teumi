@@ -13,17 +13,16 @@ use nsh_core::element::input;
 use nsh_core::prelude::*;
 use teumi_mobile_core::view::{
     AGENT_ENDED_LABEL, AGENT_KILL_LABEL, AGENT_NONE_LABEL, AGENT_OPEN_LABEL, APPROVER_LABEL,
-    AUTH_KEY_HINT, AUTH_KEY_PLACEHOLDER, AUTH_NO_PROVIDERS_LABEL, AUTH_ROW_KEY_LABEL,
-    AUTH_ROW_REUSE_LABEL, AUTH_ROW_SIGN_IN_LABEL, AUTOMATIONS_EMPTY_LABEL,
-    AUTOMATIONS_NO_MATCH_LABEL, AUTOMATION_ADD_LABEL, CLOUD_ACCOUNTS_EMPTY_LABEL,
-    CLOUD_ACCOUNTS_LABEL, CLOUD_ACCOUNT_ADD_LABEL, CLOUD_ACCOUNT_PICK_LABEL, CLOUD_BRANCH_LABEL,
-    CLOUD_NO_ACCOUNT_LABEL, CLOUD_OPEN_LABEL, CLOUD_REPOS_EMPTY_LABEL, CLOUD_REPO_PICK_LABEL,
-    CLOUD_RUNS_EMPTY_LABEL, CLOUD_RUNS_LABEL, CLOUD_RUN_LABEL, CLOUD_START_LABEL, CLOUD_STOP_LABEL,
-    CLOUD_TOKEN_HINT, CLOUD_TOKEN_PLACEHOLDER, CLOUD_WAKE_LABEL, CONFIRM_NO_LABEL,
-    CONFIRM_YES_LABEL, COPIED_LABEL, COPY_LABEL, DELETE_LABEL, MODELS_EMPTY_LABEL,
-    NO_INVITES_LABEL, PUSH_LABEL, REMOVE_LABEL, REVOKE_LABEL, SAVE_DEFAULT_LABEL, SHARE_LABEL,
-    TASKS_EMPTY_LABEL, TASKS_NO_MATCH_LABEL, TASK_MERGE_LABEL, TASK_NEW_LABEL, VAULT_NOTE_LABEL,
-    VIEWER_LABEL,
+    AUTH_NO_PROVIDERS_LABEL, AUTH_ROW_KEY_LABEL, AUTH_ROW_REUSE_LABEL, AUTH_ROW_SIGN_IN_LABEL,
+    AUTOMATIONS_EMPTY_LABEL, AUTOMATIONS_NO_MATCH_LABEL, AUTOMATION_ADD_LABEL,
+    CLOUD_ACCOUNTS_EMPTY_LABEL, CLOUD_ACCOUNTS_LABEL, CLOUD_ACCOUNT_ADD_LABEL,
+    CLOUD_ACCOUNT_PICK_LABEL, CLOUD_BRANCH_LABEL, CLOUD_NO_ACCOUNT_LABEL, CLOUD_OPEN_LABEL,
+    CLOUD_REPOS_EMPTY_LABEL, CLOUD_REPO_PICK_LABEL, CLOUD_RUNS_EMPTY_LABEL, CLOUD_RUNS_LABEL,
+    CLOUD_RUN_LABEL, CLOUD_START_LABEL, CLOUD_STOP_LABEL, CLOUD_TOKEN_HINT,
+    CLOUD_TOKEN_PLACEHOLDER, CLOUD_WAKE_LABEL, CONFIRM_NO_LABEL, CONFIRM_YES_LABEL, COPIED_LABEL,
+    COPY_LABEL, DELETE_LABEL, MODELS_EMPTY_LABEL, NO_INVITES_LABEL, PIN_LABEL, PUSH_LABEL,
+    REMOVE_LABEL, REVOKE_LABEL, SAVE_DEFAULT_LABEL, SHARE_LABEL, TASKS_EMPTY_LABEL,
+    TASKS_NO_MATCH_LABEL, TASK_NEW_LABEL, UNPIN_LABEL, VAULT_NOTE_LABEL, VIEWER_LABEL,
 };
 use teumi_mobile_core::{
     FILTER_LABEL, NEW_SESSION_LABEL, SESSIONS_EMPTY_LABEL, SESSIONS_NO_MATCH_LABEL,
@@ -34,10 +33,10 @@ use crate::chat::UiAction;
 use crate::help::{shown_tabs, HELP_VISIBLE};
 use crate::nav::{NavStep, NavView, Screen};
 use crate::screens::{
-    auth_progress, send_key, send_token, AUTH_SLOTS, AUTOMATION_SLOTS, CLOUD_ACCOUNT_SLOTS,
-    CLOUD_REPO_SLOTS, CLOUD_RUN_SLOTS, FORM_CANCEL_LABEL, FORM_SAVE_LABEL, FORM_SLOTS,
-    INVITE_SLOTS, MODEL_SLOTS, MONO_STACK, PICKER_CURRENT, PICKER_SLOTS, SESSION_SLOTS,
-    SETTING_SLOTS, TASK_SLOTS,
+    auth_progress, has_control, key_placeholder, key_title, send_key, send_token, AUTH_SLOTS,
+    AUTOMATION_SLOTS, CLOUD_ACCOUNT_SLOTS, CLOUD_REPO_SLOTS, CLOUD_RUN_SLOTS, FORM_CANCEL_LABEL,
+    FORM_SAVE_LABEL, FORM_SLOTS, INVITE_SLOTS, JOB_OUTPUT_SLOTS, MODEL_SLOTS, MONO_STACK,
+    PICKER_CURRENT, PICKER_SLOTS, SESSION_SLOTS, SETTING_SLOTS, TASK_CONTROLS, TASK_SLOTS,
 };
 use crate::ui::{self, tok, Size, Tone, Variant};
 
@@ -57,6 +56,7 @@ pub(crate) fn settings(
     }
     let push_actions = actions.clone();
     let share_actions = actions.clone();
+    let key_actions = actions.clone();
     let push =
         when(move || nav.with(|n| n.push.is_some()), move || push_row(nav, push_actions.clone()));
     view()
@@ -66,6 +66,10 @@ pub(crate) fn settings(
         .child(when(
             move || nav.with(|n| n.share.is_some()),
             move || share_section(nav, share_actions.clone()),
+        ))
+        .child(when(
+            move || nav.with(|n| n.secret_key.is_some()),
+            move || key_entry(nav, key_actions.clone()),
         ))
         .child(confirm(nav, actions))
 }
@@ -373,7 +377,7 @@ fn key_entry(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl I
         .masked(true)
         .auto_focus(true)
         .submit_behavior(SubmitBehavior::Submit)
-        .placeholder(AUTH_KEY_PLACEHOLDER)
+        .placeholder(key_placeholder(nav))
         .value(move || key.get())
         .on_change(move |s: &str| key.set(s.to_string()))
         .on_submit(move |s: &str| {
@@ -386,22 +390,11 @@ fn key_entry(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl I
         send_key(&press, nav, &value);
     })
     .w_full();
-    let title = move || {
-        nav.with(|n| {
-            let label = n
-                .auth_key
-                .as_ref()
-                .and_then(|id| n.auth.iter().find(|r| &r.id == id))
-                .map(|r| r.label.clone())
-                .unwrap_or_default();
-            format!("{label}: {AUTH_KEY_HINT}")
-        })
-    };
     ui::card(ui::card_content(
         view()
             .flex_col()
             .gap(px(12.0))
-            .child(ui::caption(title))
+            .child(ui::caption(move || key_title(nav)))
             .child(ui::text_field("", "", field))
             .child(save),
     ))
@@ -442,11 +435,12 @@ fn picker_row(
     ui::choice_row(
         PICKER_CURRENT.trim(),
         move || nav.with(|n| n.picker.get(i).is_some_and(|r| r.current)),
-        move || nav.with(|n| n.selected == i),
+        move || nav.with(|n| n.selected == n.picker_start + i),
         move || nav.with(|n| n.picker.get(i).is_some_and(|r| !r.enabled)),
         label,
         move || {
-            let _ = actions.send(UiAction::Nav(NavStep::PickRow(i)));
+            let row = nav.with_untracked(|n| n.picker_start) + i;
+            let _ = actions.send(UiAction::Nav(NavStep::PickRow(row)));
         },
     )
 }
@@ -612,7 +606,18 @@ fn session_row(
             let _ = actions.send(UiAction::Nav(NavStep::AskDelete(i)));
         }
     });
-    ui::row(view().flex_1().child(ui::body(line)), Some(ui::trailing(delete, true)), move || {
+    let pin_label = move || {
+        let pinned = nav.with(|n| n.sessions.get(i).is_some_and(|r| r.pinned));
+        SharedString::from(if pinned { UNPIN_LABEL } else { PIN_LABEL })
+    };
+    let pin = ui::button_text(pin_label, Variant::Outline, Size::Sm, {
+        let actions = actions.clone();
+        move || {
+            let _ = actions.send(UiAction::Nav(NavStep::TogglePin(i)));
+        }
+    });
+    let controls = view().flex_row().gap(px(8.0)).child(pin).child(delete);
+    ui::row(view().flex_1().child(ui::body(line)), Some(ui::trailing(controls, true)), move || {
         if let Some(id) = nav.with(|n| n.sessions.get(i).map(|r| r.id)) {
             let _ = actions.send(UiAction::Nav(NavStep::Attach(id)));
         }
@@ -648,6 +653,7 @@ pub(crate) fn tasks(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) ->
             move || ui::empty_state(TASKS_NO_MATCH_LABEL, "", None),
         ))
         .child(when(move || nav.with(|n| !n.tasks.is_empty()), move || ui::card_list(rows())))
+        .child(when(move || nav.with(|n| !n.job_output.is_empty()), move || job_output(nav)))
         .child(when(
             move || nav.with(|n| n.note.is_some()),
             move || ui::caption(move || nav.with(|n| n.note.clone().unwrap_or_default())),
@@ -667,6 +673,20 @@ pub(crate) fn tasks(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) ->
         .child(confirm(nav, actions))
 }
 
+/// The end of the selected background command's output.
+fn job_output(nav: Signal<NavView>) -> impl IntoElement {
+    let mut lines = view().flex_col();
+    for i in 0..JOB_OUTPUT_SLOTS {
+        lines = lines.child(when(
+            move || nav.with(|n| n.job_output.len() > i),
+            move || {
+                ui::caption(move || nav.with(|n| n.job_output.get(i).cloned().unwrap_or_default()))
+            },
+        ));
+    }
+    lines
+}
+
 fn task_row(
     nav: Signal<NavView>,
     i: usize,
@@ -675,19 +695,26 @@ fn task_row(
     let title = move || nav.with(|n| n.tasks.get(i).map(|r| r.text.clone()).unwrap_or_default());
     let summary =
         move || nav.with(|n| n.tasks.get(i).map(|r| r.summary.clone()).unwrap_or_default());
-    let merge = ui::button(TASK_MERGE_LABEL, Variant::Outline, Size::Sm, {
+    let mut controls = view().flex_row();
+    for (label, step) in TASK_CONTROLS {
         let actions = actions.clone();
-        move || {
-            let _ = actions.send(UiAction::Nav(NavStep::AskMerge(i)));
-        }
-    });
+        controls = controls.child(when(
+            move || nav.with(|n| has_control(n, i, label)),
+            move || {
+                let actions = actions.clone();
+                ui::button(label, Variant::Outline, Size::Sm, move || {
+                    let _ = actions.send(UiAction::Nav(step(i)));
+                })
+            },
+        ));
+    }
     let content = view().flex_col().gap(px(2.0)).flex_1().child(ui::body(title)).child(when(
         move || nav.with(|n| n.tasks.get(i).is_some_and(|r| !r.summary.is_empty())),
         move || ui::caption(summary),
     ));
-    ui::row(content, Some(ui::trailing(merge, true)), move || {
-        if let Some(id) = nav.with(|n| n.tasks.get(i).map(|r| r.id)) {
-            let _ = actions.send(UiAction::Nav(NavStep::Attach(id)));
+    ui::row(content, Some(ui::trailing(controls, true)), move || {
+        if let Some(step) = nav.with(|n| n.tasks.get(i).map(|r| r.tap_step(i))) {
+            let _ = actions.send(UiAction::Nav(step));
         }
     })
 }
@@ -755,7 +782,10 @@ fn automation_row(
 /// The open inline form (automations and tasks): one field per line, the
 /// refusal, and the save and cancel controls. The form's keyboard hint is not
 /// drawn: the two buttons are the same actions.
-fn form_card(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
+pub(crate) fn form_card(
+    nav: Signal<NavView>,
+    actions: UnboundedSender<UiAction>,
+) -> impl IntoElement {
     when(
         move || nav.with(|n| n.form.is_some()),
         move || {

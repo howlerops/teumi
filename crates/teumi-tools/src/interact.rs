@@ -21,6 +21,15 @@ const NAME: &str = "interact";
 const MAX_BYTES: usize = 8 * 1024;
 const DEFAULT_SESSION: &str = "teumi-interact";
 
+/// The tmux session used when the call names none: one per Teumi session, so
+/// two sessions side by side never type into each other's program.
+fn default_session(ctx: &ToolCtx) -> String {
+    match ctx.session_id {
+        Some(id) => format!("{DEFAULT_SESSION}-{}", &id.simple().to_string()[..8]),
+        None => DEFAULT_SESSION.to_string(),
+    }
+}
+
 pub struct InteractTool;
 
 impl InteractTool {
@@ -59,7 +68,7 @@ impl Tool for InteractTool {
                     "enter": {"type": "boolean",
                               "description": "(send) press Enter after the keys."},
                     "session": {"type": "string",
-                                "description": "Session name (default teumi-interact)."}
+                                "description": "Session name (default: this session's own)."}
                 },
                 "required": ["action"]
             }),
@@ -78,7 +87,8 @@ impl Tool for InteractTool {
         let session = args
             .get("session")
             .and_then(|v| v.as_str())
-            .unwrap_or(DEFAULT_SESSION);
+            .map_or_else(|| default_session(ctx), str::to_string);
+        let session = session.as_str();
         let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
         // D6: a tmux session runs under the tmux server, outside any OS
         // sandbox, so it is not offered while a sandbox policy is active.

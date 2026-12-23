@@ -7,8 +7,13 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod branch;
 pub mod brand;
+pub mod instances;
+pub mod remember;
+pub mod secret;
 mod timestamp;
+pub mod update;
 pub use timestamp::{whole_days, Timestamp};
 
 /// Session identifier (uuid v4 at creation time).
@@ -87,13 +92,17 @@ pub fn replayable_blocks<'a>(
 }
 
 impl SessionEvent {
-    /// Drop the provider-native blocks of a message before the event leaves
-    /// the server (H7b-2, PLAN 10.7 rule 6). Clients never see
-    /// `provider_blocks`: snapshots, live frames and ACP call this at the
-    /// send boundary; the stored line keeps them.
+    /// Drop what only the server needs before the event leaves it (H7b-2,
+    /// PLAN 10.7 rule 6): the provider-native blocks of a message, and the
+    /// file content a checkpoint keeps. Snapshots, live frames and ACP call
+    /// this at the send boundary; the stored line keeps them.
     pub fn strip_provider_blocks(&mut self) {
-        if let SessionEvent::Message { message, .. } = self {
-            message.provider_blocks.clear();
+        match self {
+            SessionEvent::Message { message, .. } => message.provider_blocks.clear(),
+            SessionEvent::Checkpoint {
+                prior_content_b64, ..
+            } => *prior_content_b64 = None,
+            _ => {}
         }
     }
 }
@@ -308,6 +317,16 @@ pub struct SessionMeta {
     /// and absent on every other session, including all older meta files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<ForkOrigin>,
+    /// The approval mode somebody chose for this session, kept only when it
+    /// is stricter than yolo (`ask` or `deny`), so a resumed session does
+    /// not fall back to a looser default. Absent otherwise. Text, so a word
+    /// from a newer version never makes the row unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<String>,
+    /// The user pinned the session (additive): clients list it first and the
+    /// clean-up of old sessions leaves it alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 /// Where a forked session came from: the parent session and the number of
@@ -425,7 +444,8 @@ pub enum SessionEvent {
     ///   a regular file, exceeded the 256KB snapshot cap, or was unreadable;
     ///   rewind refuses and changes nothing.
     ///
-    /// Bash mutations are a documented v1 limitation — use git.
+    /// A shell command's and a merge's files are recorded once it has ended,
+    /// before its `ToolResult`.
     Checkpoint {
         path: String,
         prior_content_b64: Option<String>,
@@ -468,6 +488,23 @@ pub enum SessionEvent {
     /// corrupt one (the store's usual warn-and-skip).
     Progress {
         text: String,
+    },
+    /// The user rewound the session (additive): the conversation, the files
+    /// or both. The log keeps everything; see [`branch`].
+    ///
+    /// `at` is the log index whose earlier state the conversation goes on
+    /// from; `None` leaves the conversation alone (only files went back).
+    /// `files` are the paths put back. `note` is for the model: what it must
+    /// know about the files that the conversation does not say; empty = the
+    /// two match. The files' content just before the rewind is in the
+    /// `Checkpoint` events right above, so a rewind can be undone.
+    Rewound {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        note: String,
     },
 }
 
@@ -722,6 +759,105 @@ pub enum ToolActivity {
         ok: bool,
         brief: String,
     },
+    /// A background shell command started or settled (see
+    /// [`BackgroundJob`]). Not a swarm-row or tool-strip change.
+    Job { job: BackgroundJob },
+}
+
+/// How a background shell command stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JobState {
+    Running,
+    /// It ended by itself; `code` is `None` when a signal ended it.
+    Exited {
+        code: Option<i32>,
+    },
+    /// The user, or the end of the session, stopped it.
+    Stopped,
+}
+
+/// One shell command that runs beside the agent: started with `background`,
+/// or moved there when it outlived its `timeout_ms`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundJob {
+    /// `bg1`, `bg2`, ... per session.
+    pub id: String,
+    pub command: String,
+    pub started_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_unix: Option<u64>,
+    /// The file on the server's machine that holds its output.
+    pub log: String,
+    pub state: JobState,
+}
+
+/// One answered question of a side conversation (`/btw`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideTurn {
+    pub question: String,
+    pub answer: String,
+}
+
+/// The agent name of a `/subtask`: it leads its row's label. It works beside
+/// the session's run, so its frames say nothing about one.
+pub const SUBTASK_AGENT: &str = "subtask";
+
+/// The agent name of a `/review`; as [`SUBTASK_AGENT`].
+pub const REVIEW_AGENT: &str = "review";
+
+/// How the message starts that tells a conversation what became of a
+/// `/subtask` or a `/review`; its first line names it, the answer follows.
+pub const SUBTASK_NOTICE_PREFIXES: [&str; 2] = ["[subtask ", "[review "];
+
+/// Whether a sub-agent's row label is one of the user's own, a `/subtask` or
+/// a `/review`, which work without a run.
+pub fn is_beside_run(label: &str) -> bool {
+    let agent = label.split_whitespace().next().unwrap_or_default();
+    agent == SUBTASK_AGENT || agent == REVIEW_AGENT
+}
+
+/// What a request beside the conversation (`/btw`, `/recap`, `/handoff`, a
+/// `/subtask`) is logged as: `<what> (<model>)`. It is no part of a turn.
+pub const SIDE_USAGE: [&str; 5] = ["btw", "recap", "handoff", SUBTASK_AGENT, "/review"];
+
+/// Whether a usage label is one of [`SIDE_USAGE`].
+pub fn is_side_usage(label: &str) -> bool {
+    label
+        .split_once(" (")
+        .is_some_and(|(what, _)| SIDE_USAGE.contains(&what))
+}
+
+/// How every message the harness writes about a background command starts.
+/// Clients show such a message as a harness note, not as the user's words.
+pub const JOB_NOTICE_PREFIX: &str = "[background command";
+
+/// How the task that `/retry` sends begins. Clients show it as a harness
+/// note, not as the user's words.
+pub const RETRY_PREFIX: &str = "[retry]";
+
+/// An output style's name as `/style` takes it: lower case, spaces as dashes.
+pub fn style_name(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_lowercase()
+}
+
+/// The opening tag of a skill inside an expanded `/skill-name` task. Clients
+/// show the task up to it: the line the user typed (see [`typed_task`]).
+pub const SKILL_BLOCK_OPEN: &str = "\n\n<skill name=\"";
+/// What closes it; the expanded task ends here.
+pub const SKILL_BLOCK_CLOSE: &str = "\n</skill>";
+
+/// What a client shows of a task: the typed line of an expanded
+/// `/skill-name`, any other task unchanged.
+pub fn typed_task(text: &str) -> &str {
+    if !text.starts_with('/') || !text.trim_end().ends_with(SKILL_BLOCK_CLOSE) {
+        return text;
+    }
+    text.split_once(SKILL_BLOCK_OPEN)
+        .map_or(text, |(typed, _)| typed)
 }
 
 #[derive(Clone, Debug)]

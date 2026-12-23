@@ -95,3 +95,107 @@ fn fix_cycle_batching_guidance_lives_in_tool_descriptions() {
     assert!(desc("edit").contains("run in parallel"), "{}", desc("edit"));
     assert!(desc("read").contains("run in parallel"), "{}", desc("read"));
 }
+
+/// The gates above count the assembled system text, which names each tool on
+/// one line. The request a model is billed for also carries every visible
+/// tool's full description and schema, more than twice as much. This gate
+/// runs the real binary in an empty directory against a local endpoint and
+/// measures what it sends first, so nothing can be left out of the count.
+/// The ceiling sits just above the size of 2026-12-22; raise it only for
+/// text that earns its cost on every request.
+const FIRST_REQUEST_BUDGET: u64 = 4_800;
+
+#[test]
+fn the_whole_first_request_stays_under_budget() {
+    let request = first_request();
+    let system: String = request["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|m| m["role"] == "system")
+        .map(|m| m["content"].to_string())
+        .collect();
+    let tools = request["tools"].as_array().expect("tools");
+    let tool_tokens = |tool: &serde_json::Value| estimate_tokens(&tool.to_string());
+    let spent = estimate_tokens(&system) + tools.iter().map(tool_tokens).sum::<u64>();
+    let mut sizes: Vec<(u64, String)> = tools
+        .iter()
+        .map(|t| (tool_tokens(t), t["function"]["name"].to_string()))
+        .collect();
+    sizes.sort_by(|a, b| b.cmp(a));
+    assert!(
+        spent < FIRST_REQUEST_BUDGET,
+        "the first request costs {spent} est. tokens (budget {FIRST_REQUEST_BUDGET}): \
+         system {}, tools {sizes:?}",
+        estimate_tokens(&system)
+    );
+    assert!(
+        spent > FIRST_REQUEST_BUDGET - 700,
+        "the first request shrank to {spent} est. tokens: lower FIRST_REQUEST_BUDGET to keep it"
+    );
+}
+
+/// The body of the first chat request `teumi "hi"` makes.
+fn first_request() -> serde_json::Value {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 16384];
+            let body = loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                raw.extend_from_slice(&chunk[..n]);
+                let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    if n == 0 {
+                        break None;
+                    }
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                    .unwrap_or(0);
+                if raw.len() >= end + 4 + length || n == 0 {
+                    break Some(raw[end + 4..].to_vec());
+                }
+            };
+            let reply = r#"{"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            if let Some(json) = body.and_then(|b| serde_json::from_slice(&b).ok()) {
+                let _ = tx.send(json);
+                return;
+            }
+        }
+    });
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_teumi"))
+        .arg("hi")
+        .args(["--provider", "openai-compat", "--model", "budget-model"])
+        .args(["--working-dir", work.path().to_str().unwrap()])
+        // A fresh user: no memory, config or personal files in the prompt.
+        .env("HOME", home.path())
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env("OPENAI_BASE_URL", format!("http://127.0.0.1:{port}/v1"))
+        .env_remove("OPENAI_API_KEY")
+        .output()
+        .expect("run teumi");
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap_or_else(|_| {
+            panic!(
+                "no request arrived: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+}

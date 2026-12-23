@@ -28,7 +28,7 @@ use teumi_mobile_core::{
     approval_mode_next, connection_label, retrying_label, sandbox_next, ClientError, ConfigPatch,
     ConnectOptions, ConnectionState, Phase, RemoteClient, ViewModelSnapshot, PLAN_DECISION_LABELS,
 };
-use teumi_protocol::SessionMetaWire;
+use teumi_protocol::{ApprovalModeWire, SessionMetaWire};
 use tokio::sync::mpsc::{
     error::TryRecvError, unbounded_channel, UnboundedReceiver, UnboundedSender,
 };
@@ -100,11 +100,18 @@ pub struct LiveOptions {
     /// The folder `Resume::Latest` matches against (the session's
     /// `working_dir`).
     pub cwd: Option<String>,
+    /// Sessions open in other windows: `Latest` and `Continue` pass over
+    /// them (an exact `session` joins one).
+    pub held: Vec<Uuid>,
     /// The LAN `ws://` opt-in (`--insecure-lan`).
     pub insecure_lan: bool,
     /// The config the startup flags ask for, sent in order once a session is
     /// attached (and again after a reconnect), so it applies to future turns.
     pub startup: Vec<ConfigPatch>,
+    /// The marker file of the one-time note about yolo mode. The note shows
+    /// when a session would start in yolo and the file does not exist yet.
+    /// `None` (the web page, tests) never shows it.
+    pub yolo_note: Option<std::path::PathBuf>,
 }
 
 impl LiveOptions {
@@ -283,14 +290,21 @@ pub fn spawn(options: LiveOptions) -> std::io::Result<Live> {
 
 /// Picks the session a connection resumes: the most recently updated row
 /// (`updated_at` is RFC 3339 from the server, so text order is time order),
-/// among the rows in `cwd` for [`Resume::Latest`]. `None` for `New`.
-pub fn pick_session(rows: &[SessionMetaWire], resume: Resume, cwd: Option<&str>) -> Option<Uuid> {
+/// among the rows in `cwd` for [`Resume::Latest`], without the `held` ones
+/// (open in another window). `None` for `New`.
+pub fn pick_session(
+    rows: &[SessionMetaWire],
+    resume: Resume,
+    cwd: Option<&str>,
+    held: &[Uuid],
+) -> Option<Uuid> {
     let folder = match resume {
         Resume::New => return None,
         Resume::Latest => cwd,
         Resume::Continue => None,
     };
     rows.iter()
+        .filter(|row| !held.contains(&row.id))
         .filter(|row| folder.is_none_or(|dir| row.working_dir.as_deref() == Some(dir)))
         .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
         .map(|row| row.id)
@@ -344,6 +358,8 @@ pub struct Driver {
     /// subscribing this connection, so the driver attaches once the id
     /// arrives (see [`Driver::attach_asked`]).
     session_asked: bool,
+    /// The file name `/export` was given, until the export arrives.
+    export_to: Option<String>,
 }
 
 impl Driver {
@@ -379,6 +395,7 @@ impl Driver {
                 startup_sent: false,
                 held: Vec::new(),
                 session_asked: false,
+                export_to: None,
             }),
             Err(e) => {
                 let _ = out.send(ViewModelSnapshot {
@@ -401,16 +418,37 @@ impl Driver {
         loop {
             match self.actions.try_recv() {
                 Ok(UiAction::RetryConnection) => self.retry_now(),
-                Ok(action)
-                    if needs_session(&action) && self.client.state().session_id.is_none() =>
-                {
-                    self.held.push(action);
+                Ok(action) if self.must_wait(&action) => self.held.push(action),
+                Ok(action) => {
+                    if let UiAction::Export(target) = &action {
+                        self.export_to = target.clone();
+                    }
+                    apply(&self.client, action);
                 }
-                Ok(action) => apply(&self.client, action),
                 Err(TryRecvError::Empty) => break,
                 // The view is gone: nothing left to drive.
                 Err(TryRecvError::Disconnected) => return false,
             }
+        }
+        if let Some((name, markdown)) = self.client.take_export() {
+            match save_export(self.export_to.take().as_deref(), &name, &markdown) {
+                Ok(note) => self.client.note_local(note),
+                Err(reason) => self.client.note_local_error(reason),
+            }
+        }
+        // The message a rewind went back before is the user's to change and
+        // send again, unless they have typed something else.
+        if let Some(prompt) = self.client.take_rewind_prompt() {
+            if crate::chat::composer_text().trim().is_empty() {
+                crate::chat::offer_text(prompt);
+            }
+        }
+        if let Some(fresh) = self.client.take_opened() {
+            apply(&self.client, UiAction::Attach(fresh));
+            apply(&self.client, UiAction::ListSessions);
+        }
+        for alert in self.client.take_alerts() {
+            push_alert(alert);
         }
         let state = self.client.state();
         if self.traced != state.connection_label {
@@ -473,6 +511,7 @@ impl Driver {
                     &state.sessions,
                     self.options.resume,
                     self.options.cwd.as_deref(),
+                    &self.options.held,
                 ) {
                     Some(session) => {
                         let _ = self.client.attach(session, 0);
@@ -487,8 +526,10 @@ impl Driver {
             }
         }
         self.attach_asked(&state);
-        self.run_held(&state);
-        // The startup config waits for a session: SetConfig needs one attached.
+        self.show_yolo_note(&state);
+        // The startup config waits for a session: SetConfig needs one
+        // attached. It goes before the held actions, so a message typed while
+        // the session was being made runs under it.
         if !self.startup_sent && state.session_id.is_some() {
             self.startup_sent = true;
             for patch in self.options.startup.clone() {
@@ -497,6 +538,7 @@ impl Driver {
                 }
             }
         }
+        self.run_held(&state);
         let mut snapshot = self.client.state();
         let word = retrying_label(&snapshot.connection, self.status.reconnecting());
         snapshot.connection_label = self.label(word);
@@ -515,7 +557,36 @@ impl Driver {
         true
     }
 
-    /// Runs the held credentials actions once a session is attached. With
+    /// Whether an action waits in [`Driver::held`]: there is no session yet
+    /// and the action needs one, or it is a message and the config it must run
+    /// under (a startup flag, a mode picked before the first message) is still
+    /// on its way. Once something waits, later actions queue behind it.
+    fn must_wait(&self, action: &UiAction) -> bool {
+        if self.client.state().session_id.is_some() {
+            return false;
+        }
+        let configuring = !self.held.is_empty()
+            || self.session_asked
+            || (!self.options.startup.is_empty() && !self.startup_sent);
+        needs_session(action) || (configuring && matches!(action, UiAction::Send(_)))
+    }
+
+    /// Says once per user that sessions start in yolo mode, unless a flag
+    /// chose the mode.
+    fn show_yolo_note(&mut self, state: &ViewModelSnapshot) {
+        if state.approval_mode != Some(ApprovalModeWire::ApproveAll) {
+            return;
+        }
+        let Some(marker) = self.options.yolo_note.take() else {
+            return;
+        };
+        let chosen = self.options.startup.iter().any(|patch| patch.approval_mode.is_some());
+        if !chosen && teumi_types::brand::first_time(&marker) {
+            self.client.note_local_error(teumi_view::YOLO_FIRST_RUN_NOTE);
+        }
+    }
+
+    /// Runs the held actions once a session is attached. With
     /// none, and no session choice still pending, it asks for a new session
     /// once per connection. The driver attaches to that session before the
     /// held actions run ([`Driver::attach_asked`]): a sign-in's progress and
@@ -660,10 +731,17 @@ fn apply(client: &RemoteClient, action: UiAction) {
             // when the core accepts it (a refusal keeps the chips).
             let staged = crate::chat::staged_wire();
             let had_images = !staged.is_empty();
+            // The one-time yolo notice stays through the first message (it may
+            // have been typed before the notice came) and leaves with the next.
+            let before = client.state();
+            let notice_read = !before.history.is_empty()
+                && before.last_error.as_deref() == Some(teumi_view::YOLO_FIRST_RUN_NOTE);
             let result = client.send_message_with(text, staged);
             if result.is_ok() && had_images {
                 crate::chat::clear_staged();
-                // The "attached ..." notice referred to this message.
+            }
+            // The "attached ..." notice referred to this message.
+            if result.is_ok() && (had_images || notice_read) {
                 client.clear_local_error();
             }
             result
@@ -722,7 +800,30 @@ fn apply(client: &RemoteClient, action: UiAction) {
             client.set_show_reasoning(shown);
             client.set_reasoning_summary(shown)
         }
-        UiAction::Compact => client.compact(),
+        UiAction::Compact(focus) => client.compact(&focus),
+        UiAction::Retry => match client.retry_last_turn() {
+            Ok(None) => Ok(()),
+            Ok(Some(reason)) => {
+                client.note_local_error(reason);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        },
+        UiAction::Copy { code } => {
+            copy_answer(client, code);
+            Ok(())
+        }
+        // The driver keeps where it goes (`Driver::step`).
+        UiAction::Export(_) => client.export_session(),
+        UiAction::Rename(title) => {
+            with_session(client, |s| client.update_session(s, Some(title), None))
+        }
+        UiAction::TogglePin => client.toggle_pin(),
+        UiAction::PinSession(id, pinned) => client.update_session(id, None, Some(pinned)),
+        UiAction::Alerts(on) => {
+            client.note_local(set_alerts(on));
+            Ok(())
+        }
         UiAction::Shell { command, private: false } => client.shell(command),
         UiAction::Shell { command, private: true } => client.shell_private(command),
         UiAction::ListSessions => client.list_sessions(),
@@ -807,8 +908,37 @@ fn apply(client: &RemoteClient, action: UiAction) {
         },
         UiAction::SetGoal(goal) => client.set_goal(goal),
         UiAction::SetPersona(name) => client.set_persona(name),
+        UiAction::SetStyle(name) => client.set_style(name),
+        UiAction::ListSkills => client.request_skills(),
+        UiAction::ListRewinds => client.request_rewind_points(),
+        UiAction::Rewind { at, conversation, files } => client.rewind(at, conversation, files),
+        UiAction::SetSkillHidden { name, hidden } => client.set_skill_hidden(name, hidden),
+        UiAction::Reload => client.reload(),
+        UiAction::ShowSide(open) => {
+            client.show_side(open);
+            Ok(())
+        }
+        UiAction::AskSide(question) => with_session(client, |_| {
+            // Not asked: the words go back to where they were typed.
+            if !client.ask_side(&question)? && crate::chat::composer_text().trim().is_empty() {
+                crate::chat::offer_text(question);
+            }
+            Ok(())
+        }),
+        UiAction::Recap => with_session(client, |s| client.recap(s)),
+        UiAction::Handoff(focus) => with_session(client, |s| {
+            client.note_local(HANDOFF_WORKING);
+            client.handoff(s, focus)
+        }),
+        UiAction::Subtask(task) => with_session(client, |s| client.subtask(s, task)),
+        UiAction::Diff(what) => with_session(client, |s| client.request_diff(s, what)),
+        UiAction::Page(page) => client.request_page(client.state().session_id, page),
+        UiAction::Feedback(text) => client.feedback(client.state().session_id, text),
+        UiAction::SendFeedback(issue) => client.send_feedback(client.state().session_id, issue),
+        UiAction::Review(what) => with_session(client, |s| client.review(s, what)),
+        UiAction::Pause => with_session(client, |s| client.pause(s, !client.state().paused)),
         // The host sets the quit flag and never forwards it.
-        UiAction::Exit => Ok(()),
+        UiAction::Exit | UiAction::Restart { .. } => Ok(()),
         UiAction::AuthStart(provider) => with_session(client, |s| client.auth_start(s, &provider)),
         UiAction::AuthReuse(provider) => with_session(client, |s| client.auth_reuse(s, &provider)),
         UiAction::SetKey(secret) => {
@@ -839,7 +969,14 @@ fn apply(client: &RemoteClient, action: UiAction) {
                 client.set_tool_lists(None, Some(list))
             }
         }
+        UiAction::SetSecret(secret) => {
+            with_session(client, |s| client.set_secret(s, &secret.provider, Some(&secret.key)))
+        }
+        UiAction::ForgetSecret(name) => with_session(client, |s| client.set_secret(s, &name, None)),
+        UiAction::ForgetCommand(entry) => client.forget_command(entry),
         UiAction::MergeTask(session) => client.merge_task(session, None),
+        UiAction::JobOutput(job) => client.job_output(job),
+        UiAction::StopJob(job) => client.stop_job(job),
         UiAction::AttachFile { name, mime, bytes } => {
             // The same chip as Ctrl+V; a refusal from the core's type check is
             // the note (the chip is not staged).
@@ -885,30 +1022,114 @@ fn apply(client: &RemoteClient, action: UiAction) {
     }
 }
 
+/// `/copy`: puts the last answer (or its last code block) on the clipboard and
+/// says so on the note line.
+fn copy_answer(client: &RemoteClient, code: bool) {
+    use teumi_view::export::{
+        copied_text, last_answer, last_code_block, COPY_NOTHING, COPY_NO_CODE,
+    };
+    let state = client.state();
+    let entries = state.history.iter().map(|row| &row.entry);
+    let text =
+        if code { last_code_block(entries) } else { last_answer(entries).map(str::to_string) };
+    let Some(text) = text else {
+        client.note_local_error(if code { COPY_NO_CODE } else { COPY_NOTHING });
+        return;
+    };
+    let done = copied_text(code, text.len());
+    #[cfg(not(target_arch = "wasm32"))]
+    match crate::outbox::copy(&text) {
+        Ok(()) => client.note_local(done),
+        Err(reason) => client.note_local_error(reason),
+    }
+    #[cfg(target_arch = "wasm32")]
+    crate::web::copy_with_note(text, client.clone(), done);
+}
+
+/// Saves an arrived export: a file in this folder on the terminal, a download
+/// on the web. Returns the note line.
+fn save_export(target: Option<&str>, name: &str, markdown: &str) -> Result<String, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let saved = std::env::current_dir()
+        .map_err(|e| e.to_string())
+        .and_then(|dir| crate::outbox::save(&dir, target, name, markdown))
+        .map(|path| path.display().to_string());
+    #[cfg(target_arch = "wasm32")]
+    let saved = crate::web::download(target.unwrap_or(name), markdown);
+    saved.map(|path| format!("exported: {path}"))
+}
+
+/// The UI loop decides whether the user is away. The web has push for that.
+fn push_alert(text: String) {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::outbox::push_alert(text);
+    #[cfg(target_arch = "wasm32")]
+    drop(text);
+}
+
+/// `/alerts [on|off]` on the terminal: saves the choice; returns the note.
+fn set_alerts(on: Option<bool>) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::outbox::{alerts_on, ALERTS_KEY};
+        let path = crate::theme::FileStore::default_path();
+        if let (Some(on), Some(path)) = (on, &path) {
+            let word = if on { "on" } else { "off" };
+            if let Err(reason) = crate::prefs::set(path, ALERTS_KEY, word) {
+                return format!("could not save the setting: {reason}");
+            }
+        }
+        if alerts_on(path.as_deref()) {
+            "alerts are on: a notification or the bell while you are in another window".into()
+        } else {
+            "alerts are off".into()
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = on;
+        String::new()
+    }
+}
+
 /// The core's connect options for these live options (the LAN opt-in).
 fn connect_options(options: &LiveOptions) -> ConnectOptions {
     ConnectOptions { allow_insecure: options.insecure_lan, ..ConnectOptions::default() }
 }
 
+/// While the summary for a fresh session is written.
+const HANDOFF_WORKING: &str = "writing the summary for a fresh session...";
+
 /// The title of a shared transcript page (`/share`).
 const SHARE_TITLE: &str = "teumi session";
 
-/// Runs a call that needs the attached session. With none, the shared
-/// no-session word is the snapshot's error (the call is refused locally).
-/// The credentials actions: sign in, save a key, remove a provider. The
-/// server takes them with a session id (a sign-in streams its progress to
-/// that session), and a fresh launch has none until the first message. The
-/// driver holds them and starts a session for them instead of refusing.
+/// What starts a session when a fresh launch has none yet: a review, a diff,
+/// the credentials actions (sign in, save a key or a secret, remove a provider;
+/// a sign-in streams its progress to the session), and the ones that restrict
+/// what a run may do (approval mode, plan phase, sandbox, tool lists). The
+/// driver holds them until it is there instead of refusing: `shift+tab` before
+/// the first message must count for that message.
 fn needs_session(action: &UiAction) -> bool {
     matches!(
         action,
         UiAction::AuthStart(_)
             | UiAction::SetKey(_)
+            | UiAction::SetSecret(_)
             | UiAction::AuthRemove(_)
             | UiAction::AuthReuse(_)
+            | UiAction::Review(_)
+            | UiAction::Diff(_)
+            | UiAction::SetApprovalMode(_)
+            | UiAction::CycleMode
+            | UiAction::SetPhase(_)
+            | UiAction::SetSandbox(_)
+            | UiAction::CycleSandbox
+            | UiAction::AddToolRule { .. }
     )
 }
 
+/// Runs a call that needs the attached session. With none, the shared
+/// no-session word is the snapshot's error (the call is refused locally).
 fn with_session(
     client: &RemoteClient,
     call: impl FnOnce(Uuid) -> Result<(), ClientError>,
@@ -975,6 +1196,7 @@ mod tests {
             task_branch: None,
             task_state: None,
             working_dir: dir.map(String::from),
+            pinned: false,
         }
     }
 
@@ -985,8 +1207,11 @@ mod tests {
             row(2, "2026-11-15T09:00:00+00:00", Some("/work/b")),
             row(3, "2026-11-15T08:00:00+00:00", Some("/work/a")),
         ];
-        assert_eq!(pick_session(&rows, Resume::Latest, Some("/work/a")), Some(Uuid::from_u128(3)));
-        assert_eq!(pick_session(&rows, Resume::Latest, Some("/work/c")), None);
+        assert_eq!(
+            pick_session(&rows, Resume::Latest, Some("/work/a"), &[]),
+            Some(Uuid::from_u128(3))
+        );
+        assert_eq!(pick_session(&rows, Resume::Latest, Some("/work/c"), &[]), None);
     }
 
     #[test]
@@ -996,12 +1221,15 @@ mod tests {
             row(2, "2026-11-15T09:00:00+00:00", Some("/work/b")),
         ];
         assert_eq!(
-            pick_session(&rows, Resume::Continue, Some("/work/a")),
+            pick_session(&rows, Resume::Continue, Some("/work/a"), &[]),
             Some(Uuid::from_u128(2))
         );
-        assert_eq!(pick_session(&rows, Resume::Continue, None), Some(Uuid::from_u128(2)));
-        assert_eq!(pick_session(&rows, Resume::New, None), None);
-        assert_eq!(pick_session(&[], Resume::Continue, None), None);
+        assert_eq!(pick_session(&rows, Resume::Continue, None, &[]), Some(Uuid::from_u128(2)));
+        assert_eq!(pick_session(&rows, Resume::New, None, &[]), None);
+        assert_eq!(pick_session(&[], Resume::Continue, None, &[]), None);
+        // Open in another window: the next newest one.
+        let held = [Uuid::from_u128(2)];
+        assert_eq!(pick_session(&rows, Resume::Continue, None, &held), Some(Uuid::from_u128(1)));
     }
 
     #[test]

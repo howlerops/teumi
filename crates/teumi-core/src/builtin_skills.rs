@@ -2,6 +2,8 @@
 //! MIT — github.com/obra/superpowers), embedded so every workspace has
 //! them without repo-local files. Repo skills with the same name
 //! OVERRIDE the built-in: users can reshape the methodology per repo.
+//! `simplify`, `commit`, `ship`, `init` and `learn` are Teumi's own, and run
+//! only when the user types them.
 
 /// (name, description, body) for every built-in skill.
 pub const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
@@ -75,6 +77,31 @@ pub const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
         "emit tables, charts, and forms the clients render natively (teumi-ui fenced JSON)",
         include_str!("skills/generative-ui.md"),
     ),
+    (
+        "simplify",
+        "make the changed code smaller and clearer without changing what it does",
+        include_str!("skills/simplify.md"),
+    ),
+    (
+        "commit",
+        "commit your work, one commit per change, in the repo's message style",
+        include_str!("skills/commit.md"),
+    ),
+    (
+        "ship",
+        "commit, push, open the pull request, then follow its checks and fix what fails",
+        include_str!("skills/ship.md"),
+    ),
+    (
+        "init",
+        "write AGENTS.md for this repo, or bring the one it has up to date",
+        include_str!("skills/init.md"),
+    ),
+    (
+        "learn",
+        "turn what worked in this session into a skill for next time",
+        include_str!("skills/learn.md"),
+    ),
 ];
 
 /// Lookup a built-in skill's body by name.
@@ -88,6 +115,9 @@ pub fn builtin_skill_body(name: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Teumi's own skills: the model neither sees nor starts them.
+    const ONLY_TYPED: &str = "\ndisable-model-invocation: true\n---";
 
     #[test]
     fn builtins_are_wellformed_and_unique() {
@@ -103,7 +133,10 @@ mod tests {
                 body.contains(&format!("name: {name}")),
                 "{name} frontmatter"
             );
-            assert!(body.contains("superpowers"), "{name} keeps its attribution");
+            assert!(
+                body.contains("superpowers") || body.contains(ONLY_TYPED),
+                "{name} keeps its attribution"
+            );
         }
     }
 }

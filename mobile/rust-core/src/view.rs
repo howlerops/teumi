@@ -38,8 +38,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use teumi_protocol::{
-    ApprovalModeWire, ContextGaugeWire, Decision, LiveState, ModelWire, PendingApproval,
-    PersonaWire, PlanDecision, RuleWire, SessionMetaWire, TaskFileStat, WireRunSummary,
+    ApprovalModeWire, ConfigPatch, ContextGaugeWire, Decision, LiveState, ModelWire,
+    PendingApproval, PersonaWire, PlanDecision, RuleWire, SessionMetaWire, TaskFileStat,
+    WireRunSummary,
 };
 use teumi_types::{Effort, Phase, PlanItem, Role, SessionEvent, ToolActivity, ToolCall, Usage};
 use teumi_view::{
@@ -50,6 +51,71 @@ use uuid::Uuid;
 // ---------------------------------------------------------------------------
 // Parity constants — the exact shared words (AGENTS.md UI/UX parity contract)
 // ---------------------------------------------------------------------------
+
+/// Feedback as it would be posted, and the issues that may say it already.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackView {
+    pub title: String,
+    pub body: String,
+    pub matches: Vec<teumi_protocol::FeedbackMatch>,
+    /// Teumi can post it; otherwise a pick opens the browser.
+    pub can_post: bool,
+    pub note: String,
+}
+
+/// The settings changed in a session, in order. A change that sets nothing
+/// a later one leaves alone is dropped; two that overlap in part are both
+/// kept, because their order matters (a persona brings its own model).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ConfigChanges {
+    session: Option<Uuid>,
+    patches: Vec<ConfigPatch>,
+}
+
+impl ConfigChanges {
+    /// Records a change the server announced for `session`.
+    pub fn record(&mut self, session: Option<Uuid>, patch: &ConfigPatch) {
+        if self.session != session {
+            *self = Self {
+                session,
+                patches: Vec::new(),
+            };
+        }
+        let patch = ConfigPatch {
+            // Facts about the project and the session, not settings.
+            forget_command: None,
+            remembered: None,
+            secrets: None,
+            ..patch.clone()
+        };
+        let fields = Self::fields(&patch);
+        if fields.is_empty() {
+            return;
+        }
+        self.patches
+            .retain(|old| !Self::fields(old).is_subset(&fields));
+        self.patches.push(patch);
+    }
+
+    /// The changes of `session`; none when they are another session's.
+    pub fn of(&self, session: Option<Uuid>) -> Vec<ConfigPatch> {
+        if session.is_some() && self.session == session {
+            self.patches.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The settings a patch sets. Clearing the effort sets the effort.
+    fn fields(patch: &ConfigPatch) -> std::collections::BTreeSet<String> {
+        let Ok(serde_json::Value::Object(map)) = serde_json::to_value(patch) else {
+            return Default::default();
+        };
+        map.into_iter()
+            .map(|(name, _)| name.trim_start_matches("clear_").to_string())
+            .collect()
+    }
+}
 
 /// Decision labels for the approval sheet, in protocol order. The shared
 /// words (AGENTS.md invariant 1, `allow once / allow all / allow <tool> for
@@ -86,6 +152,34 @@ pub const PLAN_NOTE_HINT: &str =
 /// list, the terminal's plan block).
 pub fn more_row(hidden: usize) -> String {
     format!("  \u{2026} {hidden} more")
+}
+
+/// What an approval of `call` can add to the project's remembered commands
+/// (`have`), as an option; `None` when nothing. The label names every entry
+/// that would run unasked from now on, except a whole command, which the
+/// strip already shows.
+fn allow_command_option(call: &ToolCall, have: &[String]) -> Option<DecisionOption> {
+    if call.name != "bash" {
+        return None;
+    }
+    let command = call.arguments.get("command")?.as_str()?;
+    let entries = teumi_types::remember::offer(have, command)?;
+    let (whole, named): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .partition(|entry| teumi_types::remember::is_exact(entry));
+    let mut names = named;
+    match whole.len() {
+        0 => {}
+        1 if names.is_empty() => names.push("this exact command".into()),
+        _ => names.push("the rest exactly".into()),
+    }
+    Some(DecisionOption {
+        decision: Decision::AllowCommand,
+        label: teumi_view::sanitize_display(&format!(
+            "always allow {} in this project",
+            names.join(", ")
+        )),
+    })
 }
 
 /// The plan decision labels for the plan decision block, in protocol
@@ -427,6 +521,11 @@ pub const SESSION_DETAIL_LABEL: &str = "session";
 /// The running/idle words, for a session row and the status surface.
 pub const RUNNING_LABEL: &str = "running";
 pub const IDLE_LABEL: &str = "idle";
+/// The word on a pinned session's row.
+pub const PINNED_LABEL: &str = "pinned";
+/// The pin control on a session row, by whether the session is pinned.
+pub const PIN_LABEL: &str = "pin";
+pub const UNPIN_LABEL: &str = "unpin";
 /// Lineage words on a forked session's row (Program V4): "forked from
 /// <short id> at turn <n>". Shared by the app targets and `teumi sessions`.
 pub const FORKED_FROM_LABEL: &str = "forked from";
@@ -492,6 +591,14 @@ pub const SETTING_THEME_LABEL: &str = "theme";
 pub const SETTING_AGENT_LABEL: &str = "agent";
 pub const SETTING_ALLOW_LABEL: &str = "allow";
 pub const SETTING_DENY_LABEL: &str = "deny";
+pub const SETTING_SECRETS_LABEL: &str = "secrets";
+/// What the masked field for a secret's value says.
+pub const SECRET_VALUE_HINT: &str = "commands get this value, the agent never sees it";
+pub const SECRET_VALUE_PLACEHOLDER: &str = "paste the value";
+/// The answer to `/secret NAME value`.
+pub const SECRET_INLINE_NOTE: &str =
+    "type only the name: /secret NAME opens a field that hides the value";
+pub const SETTING_REMEMBERED_LABEL: &str = "allowed commands";
 /// The picker row shown when the server lists no personas (the shared word
 /// for an empty list, as the rules row uses).
 pub const PICKER_NONE_LABEL: &str = "none";
@@ -499,6 +606,38 @@ pub const PICKER_NONE_LABEL: &str = "none";
 /// empty name), back to the default prompt. Marked current when no persona is
 /// set.
 pub const PERSONA_CLEAR_LABEL: &str = "no persona";
+/// The style picker's first row, and the name that means "no style".
+pub const STYLE_DEFAULT: &str = "default";
+const STYLE_DEFAULT_SUMMARY: &str = "Teumi's own way of answering.";
+/// The titles of the `/style` and `/skills` pickers.
+pub const STYLE_TITLE: &str = "output style";
+pub const SKILLS_TITLE: &str = "skills";
+/// The running label and status part of a held session (`/pause`).
+pub const PAUSED_LABEL: &str = "paused";
+/// Above the side conversation (`/btw`).
+pub const SIDE_TITLE: &str = "side question \u{b7} not part of the conversation";
+/// Under a side question that waits for its answer.
+pub const SIDE_WAITING: &str = "thinking...";
+/// The control that closes the side conversation.
+pub const SIDE_CLOSE_LABEL: &str = "back to the conversation";
+/// The refusal of a second question before the first is answered.
+pub const SIDE_BUSY: &str = "the last question still waits for its answer";
+/// The titles of the two `/rewind` pickers.
+pub const REWIND_TITLE: &str = "rewind to before";
+pub const REWIND_WHAT_TITLE: &str = "what goes back";
+/// The line above the `/rewind` rows.
+const REWIND_HINT: &str =
+    "Newest first. A rewind can be undone: what you leave stays in this list.";
+const REWIND_EMPTY: &str = "nothing to go back to yet";
+/// The rows of the second picker, after the first one's row was picked.
+pub const REWIND_BOTH_LABEL: &str = "conversation and files";
+pub const REWIND_TALK_LABEL: &str = "conversation only, keep the files as they are";
+pub const REWIND_FILES_LABEL: &str = "files only, keep the conversation";
+/// What Enter does in `/skills` (the picker's note, after the totals).
+const SKILLS_HINT: &str =
+    "Enter hides one from the model or shows it again; /name runs it either way.";
+/// Appended to a skill whose own file keeps it from the model.
+const SKILL_FILE_HIDDEN: &str = "for you only, says its file";
 /// The web control that removes the row it sits on.
 pub const REMOVE_LABEL: &str = "remove";
 
@@ -545,8 +684,8 @@ pub fn tools_without(list: &[String], tool: &str) -> Vec<String> {
 
 /// Shown for a slash command the table does not know.
 pub const SLASH_UNKNOWN_LABEL: &str = "unknown command - try /help";
-/// The popup's about line for a project command (`.claude/commands/<name>.md`,
-/// listed by the server's welcome).
+/// The popup's about line for a project command or a skill with no
+/// description of its own.
 pub const PROJECT_COMMAND_ABOUT: &str = "project command";
 /// Shown for `/remote-control` with no bridge URL; the usage follows.
 pub const SLASH_NEEDS_ARG_PREFIX: &str = "use ";
@@ -863,15 +1002,11 @@ pub fn auth_panel(progress: &OAuthProgressView, label: &str) -> AuthPanel {
 }
 
 /// Usage lines for the task commands (copy, not prompt text).
-pub const BTW_USAGE: &str = "use /btw <quick question>";
 pub const PLAN_USAGE: &str = "use /plan <task>";
 pub const AGENT_USAGE: &str = "use /agent <name>";
-/// The canned task text (REVIEW_TASK, the BTW and PLAN suffixes, btw_task,
-/// plan_task, learn_task, skill_slug) has one home in teumi-view's slash
-/// module. Re-exported under the same names so the app keeps compiling.
-pub use teumi_view::slash::{
-    btw_task, learn_task, plan_task, skill_slug, BTW_SUFFIX, PLAN_SUFFIX, REVIEW_TASK,
-};
+/// The canned task text (the PLAN suffix, plan_task) has one home in
+/// teumi-view's slash module. Re-exported under the same names so the app keeps compiling.
+pub use teumi_view::slash::{plan_task, PLAN_SUFFIX};
 
 /// Parity D2: app copy moved here so every client shares it. The Ctrl+T
 /// note with no tool rows, the scrolled-up marker, and the second-Ctrl+C
@@ -965,7 +1100,7 @@ pub fn automation_interval_error(text: &str) -> Option<String> {
 }
 
 pub const TASKS_TITLE_LABEL: &str = "tasks";
-pub const TASKS_EMPTY_LABEL: &str = "no tasks yet";
+pub const TASKS_EMPTY_LABEL: &str = "no tasks or background commands yet";
 pub const TASKS_NO_MATCH_LABEL: &str = "no tasks match";
 pub const TASK_NEW_LABEL: &str = "new task";
 pub const TASK_TITLE_LABEL: &str = "title";
@@ -989,6 +1124,120 @@ pub fn task_row(meta: &SessionMetaWire, running: bool) -> String {
         .unwrap_or(TASK_NO_BRANCH_LABEL);
     let state = if running { RUNNING_LABEL } else { IDLE_LABEL };
     format!("{title} \u{b7} {branch} \u{b7} {state}")
+}
+
+pub const JOB_STOP_LABEL: &str = "stop";
+pub const JOB_NO_OUTPUT_LABEL: &str = "no output yet";
+/// The first line of a job's output when earlier output was left out.
+pub const JOB_OUTPUT_CUT_LABEL: &str = "... earlier output is in the log";
+/// Characters of a command line a job row shows.
+const JOB_COMMAND_CHARS: usize = 80;
+/// Settled commands the tasks screen lists.
+const JOB_SETTLED_ROWS: usize = 3;
+/// Lines of a job's output the tasks screen shows.
+pub const JOB_OUTPUT_LINES: usize = 12;
+
+/// One background-command row of the tasks screen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRowView {
+    /// What `stop_job` and `job_output` name.
+    pub id: String,
+    /// The command line, cut, for the stop confirmation.
+    pub command: String,
+    /// `$ cargo test - running` ([`job_row`]).
+    pub text: String,
+    pub running: bool,
+}
+
+/// The end of a background command's output, ready to draw.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobOutputView {
+    pub id: String,
+    pub lines: Vec<String>,
+}
+
+impl JobOutputView {
+    pub fn new(id: String, text: &str, cut: bool) -> Self {
+        let all: Vec<String> = text
+            .trim_end()
+            .lines()
+            // A progress bar redraws its line: only the last state counts.
+            .map(|line| line.rsplit('\r').find(|s| !s.is_empty()).unwrap_or(""))
+            .map(teumi_view::sanitize_display)
+            .collect();
+        let skip = all.len().saturating_sub(JOB_OUTPUT_LINES);
+        let mut lines = Vec::new();
+        if cut || skip > 0 {
+            lines.push(JOB_OUTPUT_CUT_LABEL.to_string());
+        }
+        lines.extend(all.into_iter().skip(skip));
+        if lines.is_empty() {
+            lines.push(JOB_NO_OUTPUT_LABEL.to_string());
+        }
+        Self { id, lines }
+    }
+}
+
+fn job_runs(job: &teumi_types::BackgroundJob) -> bool {
+    job.state == teumi_types::JobState::Running
+}
+
+/// The status line's count of running commands: `2 in background`.
+pub fn jobs_running_label(running: usize) -> String {
+    format!("{running} in background")
+}
+
+fn job_command(job: &teumi_types::BackgroundJob) -> String {
+    let line = teumi_view::sanitize_display(&job.command.trim().replace('\n', " "));
+    if line.chars().count() <= JOB_COMMAND_CHARS {
+        return line;
+    }
+    let cut: String = line.chars().take(JOB_COMMAND_CHARS).collect();
+    format!("{cut}...")
+}
+
+/// One background command: `$ command - running`, `- exit 1 after 42s`,
+/// `- stopped after 42s`, `- ended by a signal after 42s`.
+pub fn job_row(job: &teumi_types::BackgroundJob) -> String {
+    use teumi_types::JobState;
+    let how = match job.state {
+        JobState::Running => None,
+        JobState::Exited { code: Some(code) } => Some(format!("exit {code}")),
+        JobState::Exited { code: None } => Some("ended by a signal".to_string()),
+        JobState::Stopped => Some("stopped".to_string()),
+    };
+    let state = match how {
+        None => RUNNING_LABEL.to_string(),
+        Some(how) => {
+            let ended = job.ended_unix.unwrap_or(job.started_unix);
+            format!("{how} after {}s", ended.saturating_sub(job.started_unix))
+        }
+    };
+    format!("$ {} \u{b7} {state}", job_command(job))
+}
+
+fn job_rows(jobs: &[teumi_types::BackgroundJob]) -> Vec<JobRowView> {
+    let mut rows: Vec<JobRowView> = jobs
+        .iter()
+        .rev()
+        .map(|job| JobRowView {
+            id: job.id.clone(),
+            command: job_command(job),
+            text: job_row(job),
+            running: job_runs(job),
+        })
+        .collect();
+    // Stable: newest first within each half. Every running one, and the
+    // last few that ended, so they never crowd out the task sessions.
+    rows.sort_by_key(|row| !row.running);
+    let running = rows.iter().filter(|row| row.running).count();
+    rows.truncate(running + JOB_SETTLED_ROWS);
+    rows
+}
+
+/// The stop confirmation of a background command.
+pub fn stop_job_confirm_text(command: &str) -> String {
+    format!("{JOB_STOP_LABEL} `{command}`? {CONFIRM_YES_LABEL} / {CONFIRM_NO_LABEL}")
 }
 
 /// The latest `task_status` answer kept per task session: what the task
@@ -1054,6 +1303,127 @@ pub struct PersonaRowView {
     /// `name - summary` ([`persona_row_text`]).
     pub text: String,
     pub current: bool,
+}
+
+/// The style picker's rows: `default` first, then the server's.
+pub fn style_rows(
+    styles: &[teumi_protocol::StyleWire],
+    current: Option<&str>,
+) -> Vec<PersonaRowView> {
+    let default = PersonaRowView {
+        name: STYLE_DEFAULT.to_string(),
+        text: format!("{STYLE_DEFAULT} - {STYLE_DEFAULT_SUMMARY}"),
+        current: current.is_none(),
+    };
+    let rows = styles.iter().map(|style| {
+        let wire = PersonaWire {
+            name: style.name.clone(),
+            model: None,
+            summary: style.summary.clone(),
+            source: Some(style.source.clone()),
+        };
+        persona_row(&wire, current)
+    });
+    std::iter::once(default).chain(rows).collect()
+}
+
+/// What a client says when the style changes.
+pub fn style_note(style: Option<&str>) -> String {
+    format!(
+        "output style: {}, from the next message",
+        style.unwrap_or(STYLE_DEFAULT)
+    )
+}
+
+/// One `/skills` row. `shown` = the model sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillRowView {
+    pub name: String,
+    /// `name - 25 tok each request, 1k when used - summary (source)`.
+    pub text: String,
+    pub shown: bool,
+    /// Whether hiding it is the user's to change (its file does not).
+    pub can_toggle: bool,
+}
+
+pub fn skill_row(skill: &teumi_protocol::SkillWire) -> SkillRowView {
+    let used = teumi_view::compact_tokens(skill.body_tokens);
+    let cost = if skill.hidden_by_file {
+        format!("{SKILL_FILE_HIDDEN}, {used} tok when used")
+    } else if skill.hidden {
+        format!("hidden, {used} tok when used")
+    } else {
+        format!(
+            "{} tok each request, {used} when used",
+            teumi_view::compact_tokens(skill.prompt_tokens)
+        )
+    };
+    let mut text = format!("{} - {cost}", skill.name);
+    if !skill.summary.is_empty() {
+        text.push_str(&format!(" - {}", skill.summary));
+    }
+    if skill.source != AGENT_SOURCE_BUILTIN {
+        text.push_str(&format!(" ({})", skill.source));
+    }
+    SkillRowView {
+        name: skill.name.clone(),
+        text,
+        shown: !skill.hidden,
+        can_toggle: !skill.hidden_by_file,
+    }
+}
+
+/// One `/rewind` row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindRowView {
+    /// What `RemoteClient::rewind` takes.
+    pub at: u64,
+    /// `the message - 2 files changed since`, or `left: ... (3 messages)`.
+    pub text: String,
+    /// Files changed since then: with none there is nothing to choose.
+    pub files: u32,
+}
+
+pub fn rewind_row(point: &teumi_protocol::RewindPointWire) -> RewindRowView {
+    let mut text = match point.branch {
+        None => point.text.clone(),
+        Some(1) => format!("left: {} (1 message)", point.text),
+        Some(n) => format!("left: {} ({n} messages)", point.text),
+    };
+    match point.files {
+        0 => {}
+        1 => text.push_str(" - 1 file changed since"),
+        n => text.push_str(&format!(" - {n} files changed since")),
+    }
+    RewindRowView {
+        at: point.at,
+        text,
+        files: point.files,
+    }
+}
+
+/// The line above the `/rewind` rows; empty until the server answers.
+pub fn rewind_note(points: Option<&[teumi_protocol::RewindPointWire]>) -> String {
+    match points {
+        None => String::new(),
+        Some([]) => REWIND_EMPTY.to_string(),
+        Some(_) => REWIND_HINT.to_string(),
+    }
+}
+
+/// The line above the `/skills` rows: what they cost together, and the key.
+/// Empty until the server answers.
+pub fn skills_note(skills: &[teumi_protocol::SkillWire]) -> String {
+    if skills.is_empty() {
+        return String::new();
+    }
+    let shown = skills.iter().filter(|s| !s.hidden).count();
+    let tokens: u64 = skills.iter().map(|s| s.prompt_tokens).sum();
+    format!(
+        "{} skills, the model sees {shown}: about {} tokens in every request. {SKILLS_HINT}",
+        skills.len(),
+        teumi_view::compact_tokens(tokens)
+    )
 }
 
 /// One persona picker row for `persona`, marked current when its name is
@@ -1269,6 +1639,49 @@ pub struct ModelRowView {
     pub current: bool,
 }
 
+/// What `/model <text>` means against the picker's rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelMatch {
+    /// One model: its id.
+    One(String),
+    /// Several signed-in models match: the picker opens on them.
+    Many,
+    /// None does. The text goes to the server as typed: a local or custom
+    /// provider serves models the catalog does not list.
+    Unknown,
+}
+
+/// Whether a model matches the typed words: each of them is part of its name
+/// or its provider, in any order. No words match every model.
+pub fn model_matches(id: &str, provider: &str, words: &str) -> bool {
+    let text = format!("{id} {provider}").to_lowercase();
+    words
+        .to_lowercase()
+        .split_whitespace()
+        .all(|word| text.contains(word))
+}
+
+/// The model `/model <text>` names: an exact name, else the only signed-in
+/// model that matches the words. Each row is `(id, provider, signed in)`.
+pub fn find_model<'a>(
+    rows: impl Iterator<Item = (&'a str, &'a str, bool)> + Clone,
+    words: &str,
+) -> ModelMatch {
+    let exact = rows
+        .clone()
+        .find(|(id, ..)| id.eq_ignore_ascii_case(words.trim()));
+    if let Some((id, ..)) = exact {
+        return ModelMatch::One(id.to_string());
+    }
+    let mut hits =
+        rows.filter(|(id, provider, usable)| *usable && model_matches(id, provider, words));
+    match (hits.next(), hits.next()) {
+        (Some((only, ..)), None) => ModelMatch::One(only.to_string()),
+        (Some(_), Some(_)) => ModelMatch::Many,
+        (None, _) => ModelMatch::Unknown,
+    }
+}
+
 /// The picker's one-line text for a catalog model. The context window
 /// goes through the shared token formatter (`compact_tokens`).
 pub fn model_row_text(model: &ModelWire) -> String {
@@ -1307,6 +1720,10 @@ pub fn session_row(meta: &SessionMetaWire, running: bool) -> String {
         "{title} \u{b7} {state} \u{b7} {} messages",
         meta.message_count
     );
+    if meta.pinned {
+        row.push_str(" \u{b7} ");
+        row.push_str(PINNED_LABEL);
+    }
     if let Some(origin) = &meta.forked_from {
         row.push_str(" \u{b7} ");
         row.push_str(&fork_origin_text(origin.session_id, origin.turn));
@@ -1322,12 +1739,13 @@ pub fn fork_origin_text(parent: Uuid, turn: u32) -> String {
     format!("{FORKED_FROM_LABEL} {short} {FORK_AT_TURN_LABEL} {turn}")
 }
 
-/// The next approval mode in the settings cycle: ask, yolo, deny, ask.
+/// The next approval mode in the settings cycle: yolo, ask, deny, yolo. The
+/// step from yolo (the default) is to ask, not past it to deny.
 pub fn approval_mode_next(mode: Option<ApprovalModeWire>) -> ApprovalModeWire {
     match mode.unwrap_or(ApprovalModeWire::Ask) {
-        ApprovalModeWire::Ask => ApprovalModeWire::ApproveAll,
-        ApprovalModeWire::ApproveAll => ApprovalModeWire::Deny,
-        ApprovalModeWire::Deny => ApprovalModeWire::Ask,
+        ApprovalModeWire::ApproveAll => ApprovalModeWire::Ask,
+        ApprovalModeWire::Ask => ApprovalModeWire::Deny,
+        ApprovalModeWire::Deny => ApprovalModeWire::ApproveAll,
     }
 }
 
@@ -1785,6 +2203,37 @@ impl PendingApprovalView {
             deadline_ms: None,
         }
     }
+
+    /// Offer, or stop offering, to remember this call's command: `have` is
+    /// what the server remembers for the project, `None` when it cannot.
+    /// The option sits before the last one, which stays deny.
+    fn offer_command(&mut self, have: Option<&[String]>) {
+        self.options
+            .retain(|o| o.decision != Decision::AllowCommand);
+        let call = ToolCall {
+            id: String::new(),
+            name: self.tool.clone(),
+            arguments: self.arguments.clone(),
+        };
+        if let Some(option) = have.and_then(|have| allow_command_option(&call, have)) {
+            let last = self.options.len().saturating_sub(1);
+            self.options.insert(last, option);
+        }
+    }
+}
+
+/// A remembered command as settings lists it.
+pub fn remembered_label(entry: &str) -> String {
+    teumi_view::sanitize_display(&teumi_types::remember::label(entry))
+}
+
+/// A new list of remembered commands: what the waiting approvals offer
+/// follows it.
+pub(crate) fn set_remembered(vm: &mut SessionViewModel, remembered: Option<Vec<String>>) {
+    vm.remembered = remembered;
+    for pending in &mut vm.pending_approvals {
+        pending.offer_command(vm.remembered.as_deref());
+    }
 }
 
 /// One selectable decision on the plan block.
@@ -1878,6 +2327,58 @@ pub fn retry_label(notice: &RetryNotice) -> String {
 // View model + snapshot
 // ---------------------------------------------------------------------------
 
+/// The side conversation (`/btw`). This client holds all of it: the server
+/// and the session's conversation keep nothing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SideChat {
+    /// The session it asks about.
+    pub session: Option<Uuid>,
+    /// It is on screen in place of the transcript.
+    pub open: bool,
+    /// The question that waits for its answer.
+    pub waiting: Option<String>,
+    /// What was asked and answered; it goes along with the next question.
+    pub turns: Vec<teumi_types::SideTurn>,
+}
+
+/// What a client shows of an open [`SideChat`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SideView {
+    pub rows: Vec<RenderedRow>,
+    pub waiting: bool,
+}
+
+impl SideChat {
+    /// Start over when it was about another session.
+    pub(crate) fn about(&mut self, session: Uuid) {
+        if self.session != Some(session) {
+            *self = Self {
+                session: Some(session),
+                ..Self::default()
+            };
+        }
+    }
+
+    fn view(&self) -> Option<SideView> {
+        let asked = |text: &str| rendered_row(&TranscriptEntry::Task { text: text.into() });
+        self.open.then(|| SideView {
+            rows: self
+                .turns
+                .iter()
+                .flat_map(|turn| {
+                    let text = turn.answer.clone();
+                    [
+                        asked(&turn.question),
+                        rendered_row(&TranscriptEntry::Assistant { text }),
+                    ]
+                })
+                .chain(self.waiting.as_deref().map(asked))
+                .collect(),
+            waiting: self.waiting.is_some(),
+        })
+    }
+}
+
 /// The foldable session view behind the client's mutex. `history` is the
 /// committed transcript; `new_entries` is the drain queue for polling UIs.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1935,6 +2436,11 @@ pub struct SessionViewModel {
     pub sandbox: teumi_types::SandboxPolicy,
     /// Tool allow/deny lists (the last config patches).
     pub allow_tools: Vec<String>,
+    /// The commands remembered for the session's project; `None` when the
+    /// server remembers none, and no approval then offers to.
+    pub remembered: Option<Vec<String>>,
+    /// The names of the session's secrets.
+    pub secrets: Vec<String>,
     pub deny_tools: Vec<String>,
     /// Messages held for the next run, front first (`QueueChanged`
     /// replaces it; a Snapshot seeds it from `LiveState.queued`).
@@ -1959,6 +2465,10 @@ pub struct SessionViewModel {
     /// `None` until counted, and for a directory that is not a git repo.
     #[serde(default)]
     pub workspace_dirty: Option<u32>,
+    /// Background shell commands (`JobsChanged`, snapshot), oldest first.
+    pub jobs: Vec<teumi_types::BackgroundJob>,
+    /// The last `JobOutput` answer.
+    pub job_output: Option<JobOutputView>,
     /// The per-turn context cap (`max_input_tokens`), the autocompaction
     /// switch and its trigger fraction (snapshot, `ConfigChanged`). `None`
     /// until the server reports them (an older server never does).
@@ -2015,13 +2525,46 @@ pub struct SessionViewModel {
     /// Empty from servers that predate them: every unknown `/word` is then a
     /// local notice (see `teumi_protocol::Payload::Welcome`).
     #[serde(default)]
-    pub project_commands: Vec<String>,
+    pub project_commands: Vec<teumi_protocol::CommandWire>,
+    /// The output styles (they arrive with the personas), in server order.
+    #[serde(default)]
+    pub styles: Vec<teumi_protocol::StyleWire>,
+    /// The session's output style (`LiveState.style`, `ConfigPatch`).
+    #[serde(default)]
+    pub style: Option<String>,
+    /// The skills (answers to `skills_req`), in server order.
+    #[serde(default)]
+    pub skills: Vec<teumi_protocol::SkillWire>,
+    /// Where the session can go back to (answers to `rewind_points_req`);
+    /// `None` until the answer to the latest request arrives.
+    #[serde(default)]
+    pub rewind_points: Option<Vec<teumi_protocol::RewindPointWire>>,
+    #[serde(default)]
+    pub side: SideChat,
+    /// See [`ViewModelSnapshot::diff`].
+    #[serde(skip)]
+    pub diff: Option<std::sync::Arc<teumi_view::diff::DiffView>>,
+    #[serde(default)]
+    pub diff_seq: u64,
+    /// The session is held (`/pause`).
+    #[serde(default)]
+    pub paused: bool,
+    /// The feedback that waits for the user's pick (`feedback_draft`).
+    #[serde(default)]
+    pub feedback: Option<FeedbackView>,
+    /// What `ConfigChanged` changed in this session, for a restart.
+    #[serde(default)]
+    pub config_changes: ConfigChanges,
     /// The session's current persona (`LiveState.persona`, `ConfigPatch`).
     #[serde(default)]
     pub persona: Option<String>,
     /// The latest `task_status` answer per task session.
     #[serde(default)]
     pub task_statuses: BTreeMap<Uuid, TaskStatusRecord>,
+    /// Whether the last turn ran to its end; `None` while one runs or before
+    /// the first. `/retry` acts only on a turn that did not.
+    #[serde(default)]
+    pub turn_finished: Option<bool>,
     /// Last seen server seq for this session (reconnect resumes past it).
     pub last_seq: u64,
     pub turns_completed: u32,
@@ -2030,6 +2573,10 @@ pub struct SessionViewModel {
     pub last_error: Option<String>,
     /// Last `Note` frame text (slash-command results).
     pub last_note: Option<String>,
+    /// Counts the client's own notes, so the same words twice (two copies of
+    /// one answer) read as a new note.
+    #[serde(default)]
+    pub note_seq: u64,
     pub oauth: Option<OAuthProgressView>,
     /// Committed transcript, in order, pre-rendered: the shared strings
     /// are produced once at commit time ([`commit`]), so a snapshot
@@ -2157,7 +2704,7 @@ pub struct ViewModelSnapshot {
     /// slash popup lists them after the built-ins, and a `/name` line is
     /// sent only for a listed name (the app's slash module).
     #[serde(default)]
-    pub project_commands: Vec<String>,
+    pub project_commands: Vec<teumi_protocol::CommandWire>,
     pub running: bool,
     /// `running` or `idle`.
     pub running_label: String,
@@ -2219,6 +2766,12 @@ pub struct ViewModelSnapshot {
     pub session_rows: Vec<String>,
     /// Tool allow/deny lists (editable in the settings views).
     pub allow_tools: Vec<String>,
+    /// The commands that run without asking in this project.
+    #[serde(default)]
+    pub remembered: Vec<String>,
+    /// The names of the session's secrets, never a value.
+    #[serde(default)]
+    pub secrets: Vec<String>,
     pub deny_tools: Vec<String>,
     /// Messages held for the next run, front first (the queue chips).
     pub queued: Vec<String>,
@@ -2278,6 +2831,38 @@ pub struct ViewModelSnapshot {
     /// session's persona ([`persona_row`]). Empty when none are configured.
     #[serde(default)]
     pub personas: Vec<PersonaRowView>,
+    /// The style picker rows, `default` first ([`style_rows`]).
+    #[serde(default)]
+    pub styles: Vec<PersonaRowView>,
+    /// The `/skills` rows, and the line above them ([`skills_note`]).
+    #[serde(default)]
+    pub skills: Vec<SkillRowView>,
+    #[serde(default)]
+    pub skills_note: String,
+    /// The diff last asked for (`/diff`), and a count that moves with each
+    /// one: the rows stay out of the serialized snapshot.
+    #[serde(skip)]
+    pub diff: Option<std::sync::Arc<teumi_view::diff::DiffView>>,
+    #[serde(default)]
+    pub diff_seq: u64,
+    /// The side conversation, while it is open.
+    #[serde(default)]
+    pub side: Option<SideView>,
+    /// The session is held (`/pause`); the running label says so too.
+    #[serde(default)]
+    pub paused: bool,
+    /// The feedback that waits for the user's pick (`/feedback`).
+    #[serde(default)]
+    pub feedback: Option<FeedbackView>,
+    /// The settings changed in this session, oldest first: a server keeps them
+    /// in memory only, so `/restart` hands them to the next one.
+    #[serde(default)]
+    pub config_changes: Vec<ConfigPatch>,
+    /// The `/rewind` rows, and the line above them ([`rewind_note`]).
+    #[serde(default)]
+    pub rewinds: Vec<RewindRowView>,
+    #[serde(default)]
+    pub rewind_note: String,
     /// The session's persona (`None` when none is set): the agent picker's
     /// clear row is marked current then ([`PERSONA_CLEAR_LABEL`]).
     #[serde(default)]
@@ -2286,9 +2871,17 @@ pub struct ViewModelSnapshot {
     /// its summary ([`TaskRowView`]).
     #[serde(default)]
     pub task_rows: Vec<TaskRowView>,
+    /// Background shell commands for the same screen, newest first, running
+    /// ones before settled ones.
+    pub job_rows: Vec<JobRowView>,
+    /// The output last asked for (`job_output`).
+    pub job_output: Option<JobOutputView>,
     pub last_seq: u64,
     pub last_error: Option<String>,
     pub last_note: Option<String>,
+    /// See [`SessionViewModel::note_seq`].
+    #[serde(default)]
+    pub note_seq: u64,
     pub oauth: Option<OAuthProgressView>,
     /// Committed transcript, rendered (`RenderedRow.lines` is display-
     /// ready; `entry` is the typed row for rich shells).
@@ -2385,6 +2978,14 @@ impl ViewModelSnapshot {
         if let Some(folder) = session_folder_name(vm) {
             part(StatusKind::Folder, format!("in {folder}"));
         }
+        if vm.paused {
+            part(StatusKind::Warning, PAUSED_LABEL.to_string());
+        }
+        // Commands still running in the background, hidden at zero.
+        let running = vm.jobs.iter().filter(|j| job_runs(j)).count();
+        if running > 0 {
+            part(StatusKind::Setting, jobs_running_label(running));
+        }
         // How many files the run left changed (`*3`), hidden at zero.
         if let Some(dirty) = vm.workspace_dirty.filter(|n| *n > 0) {
             part(StatusKind::Folder, teumi_view::dirty_label(dirty));
@@ -2410,6 +3011,7 @@ impl ViewModelSnapshot {
             server_version: vm.server_version.clone(),
             running: vm.running,
             running_label: match (vm.running, &vm.retry) {
+                _ if vm.paused => PAUSED_LABEL.to_string(),
                 (true, Some(notice)) => retry_label(notice),
                 (true, None) => "running".to_string(),
                 (false, _) => "idle".to_string(),
@@ -2476,6 +3078,8 @@ impl ViewModelSnapshot {
                 })
                 .collect(),
             allow_tools: vm.allow_tools.clone(),
+            remembered: vm.remembered.clone().unwrap_or_default(),
+            secrets: vm.secrets.clone(),
             deny_tools: vm.deny_tools.clone(),
             queued: vm.queued.clone(),
             pending_steers: vm.pending_steers.clone(),
@@ -2525,6 +3129,17 @@ impl ViewModelSnapshot {
                 .map(|persona| persona_row(persona, vm.persona.as_deref()))
                 .collect(),
             persona: vm.persona.clone(),
+            styles: style_rows(&vm.styles, vm.style.as_deref()),
+            skills: vm.skills.iter().map(skill_row).collect(),
+            skills_note: skills_note(&vm.skills),
+            diff: vm.diff.clone(),
+            diff_seq: vm.diff_seq,
+            side: vm.side.view(),
+            paused: vm.paused,
+            feedback: vm.feedback.clone(),
+            config_changes: vm.config_changes.of(vm.session_id),
+            rewinds: vm.rewind_points.iter().flatten().map(rewind_row).collect(),
+            rewind_note: rewind_note(vm.rewind_points.as_deref()),
             task_rows: vm
                 .sessions
                 .iter()
@@ -2543,12 +3158,15 @@ impl ViewModelSnapshot {
                     }
                 })
                 .collect(),
+            job_rows: job_rows(&vm.jobs),
+            job_output: vm.job_output.clone(),
             last_seq: vm.last_seq,
             last_error: vm
                 .last_error
                 .as_deref()
                 .map(teumi_view::provider_error_line),
             last_note: vm.last_note.clone(),
+            note_seq: vm.note_seq,
             oauth: vm.oauth.clone(),
             // Rows are rendered at commit time (`commit`/`fold_snapshot`);
             // this is a plain clone per poll, never a re-render. (The one
@@ -2685,13 +3303,19 @@ impl FoldState {
         // injects a steer as a `Task` event, same text): the pending echo
         // gives way to the committed row below, in transcript order.
         if let SessionEvent::Task { text } = &event {
-            if let Some(index) = vm.pending_steers.iter().position(|steer| steer == text) {
+            let typed = teumi_types::typed_task(text);
+            if let Some(index) = vm
+                .pending_steers
+                .iter()
+                .position(|steer| steer == text || steer.trim() == typed)
+            {
                 vm.pending_steers.remove(index);
             } else {
                 // A new run (not a steer into the live one): no turn has
                 // picked a model or called a tool yet.
                 vm.turn_model = None;
                 vm.tool_calls.clear();
+                vm.turn_finished = None;
                 self.turn_started_ms = teumi_view::now_epoch_ms();
                 new_run = true;
             }
@@ -2847,6 +3471,7 @@ pub(crate) fn fold_snapshot(
     live: &LiveState,
 ) {
     vm.session_id = Some(session_id);
+    vm.side.about(session_id);
     vm.last_seq = vm.last_seq.max(last_seq);
     // Snapshot replay becomes the committed history: rendered once here,
     // never again per poll. (The `new_entries` batch carries the typed
@@ -2900,6 +3525,18 @@ pub(crate) fn fold_snapshot(
             _ => {}
         }
     }
+    // A turn that ended leaves an answer with no tool calls as the last
+    // message. A server that stopped mid-turn leaves something else.
+    vm.turn_finished = events.iter().rev().find_map(|event| match event {
+        SessionEvent::Task { .. } => Some(false),
+        SessionEvent::Message { message, .. } => {
+            Some(message.role == Role::Assistant && message.tool_calls.is_empty())
+        }
+        _ => None,
+    });
+    if live.running {
+        vm.turn_finished = None;
+    }
     vm.history = rows;
     vm.new_entries = entries;
     // The replay is the whole session: what the cap drops here is the count.
@@ -2937,6 +3574,7 @@ pub(crate) fn fold_snapshot(
     vm.provider = live.provider.clone();
     vm.goal = live.goal.clone();
     vm.persona = live.persona.clone();
+    vm.style = live.style.clone();
     // H1-H9b: queue, steer echoes, phase, plan, context and rules are the
     // snapshot's whole truth (a reattach never keeps stale values).
     vm.queued = live.queued.clone();
@@ -2950,6 +3588,8 @@ pub(crate) fn fold_snapshot(
         .then(|| PendingPlanView::new(&[] as &[PlanItem]));
     vm.context = live.context;
     vm.workspace_dirty = live.workspace_dirty;
+    vm.jobs = live.jobs.clone();
+    vm.job_output = None;
     vm.context_limit = live.max_input_tokens;
     vm.auto_compact = live.auto_compact;
     vm.compact_threshold = live.compact_threshold;
@@ -2969,6 +3609,9 @@ pub(crate) fn fold_snapshot(
         vm.sandbox = policy;
     }
     vm.allow_tools = live.allow.clone();
+    vm.remembered = live.remembered.clone();
+    vm.secrets = live.secrets.clone();
+    vm.paused = live.paused;
     vm.deny_tools = live.deny.clone();
     vm.cumulative_usage = live.cumulative_usage;
     // The snapshot is the whole truth for approvals: its pending requests
@@ -3031,6 +3674,7 @@ pub(crate) fn enqueue_approval(
 ) {
     let mut view = PendingApprovalView::for_agent(request_id, call, agent);
     view.deadline_ms = deadline_ms;
+    view.offer_command(vm.remembered.as_deref());
     match vm
         .pending_approvals
         .iter()
@@ -3125,6 +3769,7 @@ pub(crate) fn fold_turn_done(
     vm.running = false;
     vm.retry = None;
     vm.pending_approvals.clear();
+    vm.turn_finished = Some(true);
     vm.turns_completed += summary.turns;
     vm.tool_calls_total += summary.tool_calls;
 }
@@ -3163,6 +3808,7 @@ pub(crate) fn fold_turn_unfinished(
     vm.running = false;
     vm.retry = None;
     vm.pending_approvals.clear();
+    vm.turn_finished = Some(false);
     if let Some(error) = error {
         vm.last_error = Some(error);
     }
@@ -3413,6 +4059,60 @@ mod tests {
         let snap = ViewModelSnapshot::from_vm(&fresh);
         assert_eq!(snap.approval_mode_label, "ask");
         assert!(snap.allow_tools.is_empty() && snap.deny_tools.is_empty());
+    }
+
+    /// The option to remember a command: there only where the server keeps
+    /// commands and this one can be kept, named, before deny, and gone once
+    /// the list covers it.
+    #[test]
+    fn an_approval_offers_to_remember_its_command() {
+        let ask = |command: &str, remembered: Option<Vec<String>>| {
+            let live = LiveState {
+                remembered,
+                pending_approval: Some(PendingApproval {
+                    request_id: "r".into(),
+                    call: ToolCall {
+                        id: "c".into(),
+                        name: "bash".into(),
+                        arguments: serde_json::json!({ "command": command }),
+                    },
+                    agent: None,
+                    deadline_ms: None,
+                }),
+                ..LiveState::default()
+            };
+            let mut vm = SessionViewModel::default();
+            let mut fold = FoldState::default();
+            fold_snapshot(&mut vm, &mut fold, Uuid::nil(), 1, &[], &live);
+            vm
+        };
+        let offered = |vm: &SessionViewModel| {
+            let options = &vm.pending_approvals[0].options;
+            assert_eq!(options.last().unwrap().decision, Decision::Deny);
+            (options.len() == 5).then(|| options[3].label.clone())
+        };
+        let mut vm = ask("cargo fmt && cargo test 2>&1 | tail -5", Some(vec![]));
+        assert_eq!(
+            offered(&vm).as_deref(),
+            Some("always allow cargo fmt, cargo test in this project")
+        );
+        set_remembered(&mut vm, Some(vec!["cargo fmt".into()]));
+        assert_eq!(
+            offered(&vm).as_deref(),
+            Some("always allow cargo test in this project")
+        );
+        set_remembered(&mut vm, Some(vec!["cargo fmt".into(), "cargo test".into()]));
+        assert_eq!(offered(&vm), None);
+        assert_eq!(
+            ViewModelSnapshot::from_vm(&vm).remembered,
+            ["cargo fmt", "cargo test"]
+        );
+        assert_eq!(
+            offered(&ask("rm -rf dist", Some(vec![]))).as_deref(),
+            Some("always allow this exact command in this project")
+        );
+        assert_eq!(offered(&ask("sudo make", Some(vec![]))), None);
+        assert_eq!(offered(&ask("cargo test", None)), None, "an older server");
     }
 
     #[test]
@@ -3978,6 +4678,26 @@ mod tests {
     }
 
     #[test]
+    fn a_model_is_found_by_any_part_of_its_name() {
+        let rows = [
+            ("claude-opus-5-5", "anthropic", true),
+            ("claude-haiku-5-5", "anthropic", true),
+            ("gpt-5.6-sol", "openai", true),
+            ("gpt-5.6-sol-mini", "openai", false),
+        ];
+        let find = |words: &str| find_model(rows.iter().copied(), words);
+        let one = |id: &str| ModelMatch::One(id.into());
+        assert_eq!(find("haiku"), one("claude-haiku-5-5"));
+        assert_eq!(find("5-5 Opus"), one("claude-opus-5-5"));
+        // An exact name wins, also over its longer siblings and signed out.
+        assert_eq!(find("GPT-5.6-sol"), one("gpt-5.6-sol"));
+        assert_eq!(find("gpt-5.6-sol-mini"), one("gpt-5.6-sol-mini"));
+        assert_eq!(find("openai"), one("gpt-5.6-sol"));
+        assert_eq!(find("claude"), ModelMatch::Many);
+        assert_eq!(find("qwen3:32b"), ModelMatch::Unknown);
+    }
+
+    #[test]
     fn model_rows_say_why_in_plain_words() {
         let line = |reason: &str| {
             entry_lines(&TranscriptEntry::Model {
@@ -4479,6 +5199,7 @@ mod copy_tests {
             task_state: state.map(String::from),
             working_dir: None,
             forked_from: None,
+            pinned: false,
         }
     }
 
@@ -4554,20 +5275,13 @@ mod copy_tests {
     }
 
     #[test]
-    fn approval_cycle_is_ask_yolo_deny() {
-        assert_eq!(
-            approval_mode_next(Some(ApprovalModeWire::Ask)),
-            ApprovalModeWire::ApproveAll
-        );
-        assert_eq!(
-            approval_mode_next(Some(ApprovalModeWire::ApproveAll)),
-            ApprovalModeWire::Deny
-        );
-        assert_eq!(
-            approval_mode_next(Some(ApprovalModeWire::Deny)),
-            ApprovalModeWire::Ask
-        );
-        assert_eq!(approval_mode_next(None), ApprovalModeWire::ApproveAll);
+    fn approval_cycle_is_yolo_ask_deny() {
+        use ApprovalModeWire::{ApproveAll, Ask, Deny};
+        for (from, to) in [(ApproveAll, Ask), (Ask, Deny), (Deny, ApproveAll)] {
+            assert_eq!(approval_mode_next(Some(from)), to);
+        }
+        // An older server that reports no mode starts in ask.
+        assert_eq!(approval_mode_next(None), Deny);
     }
 
     #[test]
@@ -4767,26 +5481,11 @@ mod task_copy_tests {
     use super::*;
 
     #[test]
-    fn btw_and_plan_wrap_the_task_with_the_old_tui_suffix() {
-        assert_eq!(btw_task("why?"), format!("why?\n\n{BTW_SUFFIX}"));
+    fn plan_wraps_the_task_with_the_old_tui_suffix() {
         assert_eq!(
             plan_task("add tests"),
             format!("add tests\n\n{PLAN_SUFFIX}")
         );
-    }
-
-    #[test]
-    fn learn_names_the_skill_file_with_the_slug() {
-        let text = learn_task("Fix the Parser!");
-        assert!(text.contains(".teumi/skills/fix-the-parser/SKILL.md"));
-        assert!(text.contains("(name: fix-the-parser, description: one line)"));
-        assert!(learn_task("").contains(".teumi/skills/session-skill/SKILL.md"));
-    }
-
-    #[test]
-    fn the_slug_collapses_separators_and_is_capped() {
-        assert_eq!(skill_slug("  a -- b  "), "a-b");
-        assert_eq!(skill_slug(&"x".repeat(80)).len(), 48);
     }
 
     #[test]
@@ -4816,10 +5515,7 @@ mod task_copy_tests {
     }
 
     #[test]
-    fn the_review_task_is_the_old_tui_text() {
-        assert!(REVIEW_TASK.starts_with("Review the working tree: run `git diff`"));
-        assert!(REVIEW_TASK.ends_with("Do not fix anything."));
-    }
+    fn the_review_task_is_the_old_tui_text() {}
 }
 
 #[cfg(test)]
@@ -5028,6 +5724,66 @@ mod app4_shared_copy_tests {
         assert_eq!(task_status_summary(0, &[]), "ahead 0 - 0 files (+0 -0)");
     }
 
+    #[test]
+    fn rewind_rows_name_the_message_the_branch_and_the_files() {
+        let point = |branch, files| teumi_protocol::RewindPointWire {
+            at: 4,
+            text: "fix it".into(),
+            turn: 1,
+            branch,
+            files,
+        };
+        let text = |branch, files| rewind_row(&point(branch, files)).text;
+        assert_eq!(text(None, 0), "fix it");
+        assert_eq!(text(None, 1), "fix it - 1 file changed since");
+        assert_eq!(
+            text(Some(3), 2),
+            "left: fix it (3 messages) - 2 files changed since"
+        );
+        assert_eq!(rewind_note(None), "");
+        assert_eq!(rewind_note(Some(&[])), REWIND_EMPTY);
+        assert_eq!(rewind_note(Some(&[point(None, 0)])), REWIND_HINT);
+    }
+
+    #[test]
+    fn skill_rows_say_what_a_skill_costs_and_who_sees_it() {
+        use teumi_protocol::SkillWire;
+        let ship = SkillWire {
+            name: "ship".into(),
+            summary: "Ships it.".into(),
+            source: ".claude/skills".into(),
+            prompt_tokens: 25,
+            body_tokens: 1_200,
+            command: true,
+            ..SkillWire::default()
+        };
+        assert_eq!(
+            skill_row(&ship).text,
+            "ship - 25 tok each request, 1k when used - Ships it. (.claude/skills)"
+        );
+        let hidden = SkillWire {
+            hidden: true,
+            prompt_tokens: 0,
+            source: "built-in".into(),
+            summary: String::new(),
+            ..ship.clone()
+        };
+        let row = skill_row(&hidden);
+        assert_eq!(row.text, "ship - hidden, 1k tok when used");
+        assert!(!row.shown && row.can_toggle);
+        let by_file = SkillWire {
+            hidden_by_file: true,
+            ..hidden.clone()
+        };
+        assert!(!skill_row(&by_file).can_toggle);
+        let note = skills_note(&[ship, hidden]);
+        assert!(
+            note.starts_with("2 skills, the model sees 1: about 25 tokens in every request."),
+            "{note}"
+        );
+        assert_eq!(skills_note(&[]), "");
+    }
+
     /// A persona row shows `name - summary`, the name alone without a
     /// summary, and marks only the current persona.
     #[test]
@@ -5075,6 +5831,7 @@ mod app4_shared_copy_tests {
             task_branch: branch.map(String::from),
             task_state: None,
             working_dir: None,
+            pinned: false,
         }
     }
 

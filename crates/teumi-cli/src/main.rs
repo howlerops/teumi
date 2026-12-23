@@ -28,6 +28,7 @@ mod mcp_preset;
 mod mcp_trust;
 mod secret;
 mod toolbench;
+pub mod update;
 pub mod upgrade;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -106,6 +107,27 @@ impl SandboxChoice {
     }
 }
 
+/// `--approval-mode` choices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ApprovalChoice {
+    /// Prompt before each command, edit or MCP call.
+    Ask,
+    /// Run them without asking (default).
+    Yolo,
+    /// Refuse them.
+    Deny,
+}
+
+impl ApprovalChoice {
+    fn mode(self) -> teumi_core::ApprovalMode {
+        match self {
+            Self::Ask => teumi_core::ApprovalMode::Ask,
+            Self::Yolo => teumi_core::ApprovalMode::ApproveAll,
+            Self::Deny => teumi_core::ApprovalMode::Deny,
+        }
+    }
+}
+
 #[derive(Subcommand, Clone)]
 enum Command {
     /// Team mode: plan the task into up to N independent items, run each in
@@ -170,7 +192,11 @@ enum Command {
         repeats: u32,
     },
     /// Upgrade the binary from the latest GitHub release.
-    Upgrade,
+    Upgrade {
+        /// Only download it, for the next start (what the app does by itself).
+        #[arg(long, hide = true)]
+        stage: bool,
+    },
     /// Start the NSH terminal app (`teumi-app-tui`), a client of
     /// `teumi serve`. Every argument after `app` goes to the app unchanged.
     App {
@@ -197,6 +223,14 @@ enum Command {
         /// paired device token (`teumi pair`).
         #[arg(long, default_value = "127.0.0.1:7699")]
         listen: String,
+        /// Unix socket path. Default: ~/.teumi/serve.sock, or a socket of its
+        /// own under ~/.teumi/run/ when another server answers there.
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+        /// Set by the terminal app for the server it starts for one window:
+        /// the server stops when that window is gone.
+        #[arg(long = "for-app", hide = true)]
+        for_app: bool,
         /// Remote-control bridge base (wss://host) used by /publish.
         #[arg(long)]
         bridge: Option<String>,
@@ -307,13 +341,25 @@ enum Command {
         #[command(subcommand)]
         action: MemoryAction,
     },
-    /// Undo the last file mutation checkpoint in a session: restores the
-    /// file (or deletes it if the agent created it) and marks the transcript
-    /// for resume-from-truncation. Bash mutations are NOT checkpointed (v1).
+    /// Go back in a session. Alone it undoes the last tool call that changed
+    /// files; with `--turn` it goes back to before one of your messages, the
+    /// conversation and the files (the app's `/rewind`).
     Rewind {
         /// Session to rewind (default: the most recently updated one).
         #[arg(long)]
         session: Option<SessionId>,
+        /// List your messages, with the turn number `--turn` takes.
+        #[arg(long, conflicts_with = "turn")]
+        list: bool,
+        /// Go back to just before this message.
+        #[arg(long, value_name = "N")]
+        turn: Option<u32>,
+        /// With `--turn`: put the files back, keep the conversation.
+        #[arg(long, requires = "turn", conflicts_with = "conversation_only")]
+        files_only: bool,
+        /// With `--turn`: rewind the conversation, keep the files.
+        #[arg(long, requires = "turn")]
+        conversation_only: bool,
     },
     /// Hand a session to another host (C6c): `export` commits the working
     /// tree and the session log to git refs, `import` takes them over. See
@@ -410,6 +456,14 @@ enum SessionsAction {
     /// Restart a session: same id, fresh context (history stays on disk but
     /// never re-enters context; the next --resume starts clean).
     Restart { id: SessionId },
+    /// Print a session as Markdown (what `/export` saves), or write it to a
+    /// new file.
+    Export {
+        id: SessionId,
+        /// The file to write; an existing one is not replaced.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Clone)]
@@ -548,6 +602,9 @@ struct Cli {
     /// Working directory the tools run in.
     #[arg(long, default_value = ".", global = true)]
     working_dir: PathBuf,
+    /// Whether `--working-dir` was typed (set by `resolve_working_dir`).
+    #[arg(skip)]
+    working_dir_typed: bool,
     /// Reasoning effort for model turns: low, medium, high, xhigh or max.
     /// Overrides config `effort`; unset = the provider default.
     #[arg(long, global = true)]
@@ -579,13 +636,17 @@ struct Cli {
     /// Disable autocompaction for this run.
     #[arg(long, global = true)]
     no_compact: bool,
-    /// Approve every mutating tool (bash/write/edit) for this run. Without
-    /// it, Ask-mode prompts on the terminal when one is attached and blocks
-    /// otherwise (with an explanation on stderr).
-    #[arg(long, global = true)]
+    /// Whether commands, file edits and MCP calls run without asking.
+    /// Default: config `[permissions] mode`, else yolo. `ask` prompts on the
+    /// terminal, and blocks when there is none. `deny` and `ask` rules, plan
+    /// mode, the sandbox and budgets hold in every mode.
+    #[arg(long, value_enum, value_name = "MODE", global = true)]
+    approval_mode: Option<ApprovalChoice>,
+    /// The same as --approval-mode yolo.
+    #[arg(long, global = true, conflicts_with = "approval_mode")]
     approve_all: bool,
-    /// Alias for --approve-all (the Claude Code / Codex convention).
-    #[arg(long, global = true)]
+    /// The same as --approval-mode yolo (the Claude Code / Codex convention).
+    #[arg(long, global = true, conflicts_with = "approval_mode")]
     yolo: bool,
     /// Run as a named persona from [agents] in config (system prompt, forced
     /// model, tool lists).
@@ -618,6 +679,33 @@ struct Cli {
     attach: Vec<PathBuf>,
 }
 
+impl Cli {
+    /// The approval mode the flags ask for, if any.
+    fn approval_flag(&self) -> Option<teumi_core::ApprovalMode> {
+        if self.approve_all || self.yolo {
+            return Some(teumi_core::ApprovalMode::ApproveAll);
+        }
+        self.approval_mode.map(ApprovalChoice::mode)
+    }
+}
+
+/// Once per user: say that this run works without asking, when that is only
+/// the default. The terminal app shows its own line (same marker file).
+fn note_yolo_default(approvals: &teumi_core::ApprovalPolicy) {
+    if !approvals.mode_defaulted || approvals.mode != teumi_core::ApprovalMode::ApproveAll {
+        return;
+    }
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    if teumi_core::brand::first_time(&teumi_core::brand::yolo_note_marker(&home)) {
+        eprintln!(
+            "note: teumi runs commands and edits files without asking (yolo mode). To be asked \
+             first, use --approval-mode ask or set [permissions] mode = \"ask\" in config.toml."
+        );
+    }
+}
+
 /// Moves `~/.modron`, `~/.config/modron` and the state directory to their
 /// `teumi` names before anything else touches them (a symlink is left at each
 /// old path for an old binary). A failure is reported once and is not fatal:
@@ -644,23 +732,51 @@ fn migrate_user_dirs_at_startup() {
     }
 }
 
-#[tokio::main]
-async fn main() {
+impl Cli {
+    /// The default `--working-dir .` reached clients verbatim, so the welcome
+    /// and status line read `in .`. Make it absolute once, lexically (no
+    /// symlink resolution, no filesystem access), so every session reports
+    /// the real folder. Remembers first whether it was typed: the app is told
+    /// about a folder only then (see `app::request_from_cli`).
+    fn resolve_working_dir(&mut self) {
+        self.working_dir_typed = self.working_dir != Path::new(".");
+        if let Ok(absolute) = std::path::absolute(&self.working_dir) {
+            self.working_dir = absolute;
+        }
+    }
+}
+
+/// How long a finished process waits for work that is still blocked, such as
+/// a file on a drive that does not answer.
+const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn main() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("error: cannot start the async runtime: {e}");
+            std::process::exit(1);
+        }
+    };
+    runtime.block_on(async_main());
+    // Dropping the runtime would wait for blocked threads for as long as
+    // they are blocked.
+    runtime.shutdown_timeout(SHUTDOWN_WAIT);
+}
+
+async fn async_main() {
     // `teumi app ...` is intercepted before clap: every later argument,
     // including `--` and flags teumi also defines, reaches the app as typed.
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(rest) = app::passthrough_args(&argv) {
-        std::process::exit(app::launch(rest));
+        std::process::exit(app::launch_with(rest, &update::before_app(&argv)));
     }
     migrate_user_dirs_at_startup();
     let mut cli = Cli::parse();
-    // The default `--working-dir .` reached clients verbatim, so the welcome
-    // and status line read `in .`. Make it absolute once, lexically (no
-    // symlink resolution, no filesystem access), so every session reports
-    // the real folder.
-    if let Ok(absolute) = std::path::absolute(&cli.working_dir) {
-        cli.working_dir = absolute;
-    }
+    cli.resolve_working_dir();
     if let Some(Command::App { .. }) = &cli.command {
         eprintln!(
             "teumi app: `app` must be the first argument (`teumi app --model x`); \
@@ -698,7 +814,7 @@ fn runs_without_config(command: Option<&Command>) -> bool {
         command,
         Some(
             Command::Doctor
-                | Command::Upgrade
+                | Command::Upgrade { .. }
                 | Command::Auth { .. }
                 | Command::Pair { .. }
                 | Command::Memory { .. }
@@ -712,7 +828,9 @@ fn runs_without_config(command: Option<&Command>) -> bool {
 /// exiting (the app's exit code, or 2 when the app binary is missing).
 fn exec_app(cli: &Cli) -> ! {
     let rust_log = std::env::var_os("RUST_LOG");
-    let request = app::request_from_cli(cli, rust_log.as_deref());
+    let mut request = app::request_from_cli(cli, rust_log.as_deref());
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    request.env.extend(update::before_app(&argv));
     std::process::exit(app::launch_request(&request))
 }
 
@@ -827,10 +945,28 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     if let Some(Command::Pair { name, action }) = &cli.command {
         return run_pair(name.clone(), action.clone());
     }
-    // `teumi rewind` — restore the last checkpointed file + set the
-    // truncation point the next --resume of that session will honor.
-    if let Some(Command::Rewind { session }) = cli.command {
-        return run_rewind(session, &sessions_dir, &working_dir).await;
+    // `teumi rewind` — undo the last call that changed files, or go back to
+    // before a message.
+    if let Some(Command::Rewind {
+        session,
+        list,
+        turn,
+        files_only,
+        conversation_only,
+    }) = cli.command
+    {
+        let what = match turn {
+            _ if list => RewindWhat::List,
+            None => RewindWhat::LastCall,
+            Some(turn) => RewindWhat::Turn(
+                turn,
+                teumi_core::rewind::RewindScope {
+                    conversation: !files_only,
+                    files: !conversation_only,
+                },
+            ),
+        };
+        return run_rewind(session, what, &sessions_dir, &working_dir).await;
     }
     // `teumi sessions` — the store is inspectable (no silent state).
     if let Some(Command::Handoff { action }) = &cli.command {
@@ -849,6 +985,9 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             }
             Some(SessionsAction::Restart { id }) => {
                 return run_sessions_restart(&sessions_dir, *id).await;
+            }
+            Some(SessionsAction::Export { id, out }) => {
+                return run_sessions_export(&sessions_dir, *id, out.as_deref()).await;
             }
         }
     }
@@ -901,7 +1040,10 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     }
 
     // `teumi upgrade` — self-update from the latest release (Phase 6e).
-    if let Some(Command::Upgrade) = cli.command {
+    if let Some(Command::Upgrade { stage: true }) = cli.command {
+        return crate::update::stage().await;
+    }
+    if let Some(Command::Upgrade { .. }) = cli.command {
         return crate::upgrade::run_upgrade().await;
     }
 
@@ -911,7 +1053,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     // the one-shot path reports that itself.
     if matches!(cli.resume, Some(None)) {
         let store = JsonlSessionStore::new(&sessions_dir);
-        if let Some(meta) = latest_session(&store).await? {
+        if let Some(meta) = latest_session(&store, &sessions_dir).await? {
             eprintln!("resuming: {} ({})", meta.id, meta.title);
             cli.resume = Some(Some(meta.id));
         }
@@ -935,6 +1077,8 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     // exactly like `daemon start`: same agent path, long-lived process.
     if let Some(Command::Serve {
         listen,
+        socket,
+        for_app,
         bridge,
         require_token,
         allow_origin,
@@ -1026,13 +1170,19 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         if let Some(setup) = &provider_setup {
             eprintln!("note: {} (the app opens its setup)", setup.reason);
         }
-        let provider_reloader = serve_provider_reloader(&cli, Arc::new(mcp));
+        let mcp: SharedMcp = Arc::new(std::sync::Mutex::new(Arc::new(mcp)));
+        let provider_reloader = serve_provider_reloader(&cli, Arc::clone(&mcp));
+        let workspace_reloader = serve_workspace_reloader(&cli, mcp);
         return teumi_server::run_serve(
             agent.engine,
             &teumi_server::ServeOptions {
                 provider_setup,
                 provider_reloader: Some(provider_reloader),
+                workspace_reloader: Some(workspace_reloader),
                 listen: Some(listen.clone()),
+                socket: socket.clone(),
+                sessions_dir: Some(sessions_dir.clone()),
+                for_app: *for_app,
                 bridge_base: bridge.clone(),
                 require_token: *require_token,
                 allowed_origins: allow_origin.clone(),
@@ -1195,6 +1345,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         }),
         &mcp,
     )?;
+    note_yolo_default(&agent.engine.config.approvals);
     let compaction_tail_messages = agent.engine.config.compaction.tail_messages;
 
     // Events already in the log before this invocation — used to scope the
@@ -1218,6 +1369,11 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 None => anyhow::bail!("no sessions found — run a task first, then --resume"),
             }
         }
+        None => None,
+    };
+    // Held until the run ends.
+    let _lease = match resume_session_id {
+        Some(id) => claim_for_run(&sessions_dir, id, &working_dir)?,
         None => None,
     };
 
@@ -1559,6 +1715,30 @@ fn build_agent_opt(
         .as_ref()
         .and_then(|r| r.independent)
         .unwrap_or(config::IndependentReview::Off);
+    let approval_flag = cli.approval_flag();
+    let mut store = JsonlSessionStore::new(&sessions_dir);
+    if let Some(mode) = approval_flag {
+        // The flag's mode is kept with the sessions it starts or continues,
+        // so a later resume without the flag does not become looser.
+        store = store.with_new_session_mode(mode);
+        if let (Some(id), true) = (
+            cli.resume.flatten(),
+            mode != teumi_core::ApprovalMode::ApproveAll,
+        ) {
+            if let Err(err) = store.save_approval_mode(id, mode) {
+                tracing::warn!(error = %err, "the approval mode was not saved with the session");
+            }
+        }
+    }
+    let store = Arc::new(store);
+    let (approval_mode, mode_defaulted) = config::resolve_approval_mode(
+        approval_flag,
+        cfg.permissions.as_ref().and_then(|p| p.mode.as_deref()),
+        cli.resume
+            .flatten()
+            .and_then(|id| store.saved_approval_mode(id)),
+    )
+    .map_err(anyhow::Error::msg)?;
     let mut engine_config = EngineConfig {
         working_dir: working_dir.clone(),
         system: persona
@@ -1581,11 +1761,8 @@ fn build_agent_opt(
         memory_root: Some(memory_root.clone()),
         approvals: {
             let mut approvals = teumi_core::ApprovalPolicy {
-                mode: if cli.approve_all || cli.yolo {
-                    teumi_core::ApprovalMode::ApproveAll
-                } else {
-                    teumi_core::ApprovalMode::Ask
-                },
+                mode: approval_mode,
+                mode_defaulted,
                 non_interactive: !interactive,
                 allow: cli.allow.clone(),
                 deny: cli.deny.clone(),
@@ -1604,7 +1781,9 @@ fn build_agent_opt(
             }
             approvals
         },
+        approval_hold: Default::default(),
         max_cost_usd: cli.max_cost,
+        jobs_outlive_run: false,
         steer: None,
         phase: teumi_core::Phase::Build,
         // Flag > config.toml `effort` > provider default (H7a). Validated
@@ -1660,11 +1839,8 @@ fn build_agent_opt(
             }
             policy
         },
-        approver: if cli.approve_all || cli.yolo {
-            None
-        } else {
-            sinks.approver
-        },
+        // Attached in yolo too: an `ask` rule still prompts there.
+        approver: sinks.approver,
         async_router,
         self_check_on_finish: true,
         spec_checks: cfg
@@ -1714,6 +1890,16 @@ fn build_agent_opt(
         on_tool_event: sinks.on_tool_event,
         personas: Default::default(),
         role_prompt: String::new(),
+        style: None,
+        skills: teumi_core::skills::SkillSettings::new(
+            dirs::home_dir().as_deref(),
+            cfg.skills.clone().unwrap_or_default().hidden,
+        ),
+        remembered: dirs::home_dir()
+            .map(|home| teumi_core::remembered::RememberedCommands::of_home(&home))
+            .unwrap_or_default(),
+        secrets: Default::default(),
+        pause: Default::default(),
         keep_warm: None,
         // The session's own budget counts raw tokens and never checks in;
         // its delegated children get both (see `subagent::child_config`).
@@ -1729,6 +1915,16 @@ fn build_agent_opt(
             "working directory `{}` does not exist — pass --working-dir <path>",
             engine_config.working_dir.display()
         );
+    }
+
+    if let Some(name) = cfg.output_style.as_deref() {
+        use teumi_core::output_styles::{resolve_styles, style_name, DEFAULT_STYLE};
+        let name = style_name(name);
+        let home = engine_config.skills.home().map(Path::to_path_buf);
+        engine_config.style = resolve_styles(&working_dir, home.as_deref()).remove(&name);
+        if engine_config.style.is_none() && !name.is_empty() && name != DEFAULT_STYLE {
+            eprintln!("note: output_style = \"{name}\" in config.toml names no style; using none");
+        }
     }
 
     let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
@@ -1800,7 +1996,6 @@ fn build_agent_opt(
         }
     }
 
-    let store = Arc::new(JsonlSessionStore::new(&sessions_dir));
     let mut registry = default_registry_with_memory(&memory_root);
     if let Some(verify) = cfg.verify.as_ref().filter(|v| !v.command.trim().is_empty()) {
         registry.register(Arc::new(VerifyTool::new(&verify.command)));
@@ -1822,8 +2017,9 @@ fn build_agent_opt(
     registry.register(Arc::new(teumi_tools::MergeWorktreeTool));
     // Built-in methodology skills ship with the binary, so the tool is
     // always registered (repo skills still add/override on top).
-    registry.register(Arc::new(teumi_tools::SkillTool::for_working_dir(
+    registry.register(Arc::new(teumi_tools::SkillTool::new(
         &working_dir,
+        engine_config.skills.clone(),
     )));
     // Tool tiering: only ESSENTIAL_TOOLS stay in the prompt schema; the
     // rest (explore, delegate_status, merge_worktree, memory pair,
@@ -2046,13 +2242,11 @@ const BUILDABLE_PROVIDER_IDS: [&str; 11] = [
 /// now (a key written in the first-run setup, a finished sign-in), reading
 /// config.toml again so a default model saved since start applies. The
 /// server registers the new providers without a restart.
-fn serve_provider_reloader(
-    cli: &Cli,
-    mcp: Arc<Vec<McpRegistration>>,
-) -> teumi_server::ProviderReloader {
+fn serve_provider_reloader(cli: &Cli, mcp: SharedMcp) -> teumi_server::ProviderReloader {
     let cli = cli.clone();
     teumi_server::ProviderReloader(Arc::new(move || {
         let cfg = config::load();
+        let mcp = Arc::clone(&mcp.lock().unwrap_or_else(|e| e.into_inner()));
         let agent = build_agent_opt(
             &cli,
             &cfg,
@@ -2062,6 +2256,44 @@ fn serve_provider_reloader(
             true,
         )?;
         Ok(agent.engine)
+    }))
+}
+
+/// The MCP servers a serving process uses now; `/reload` replaces the list.
+type SharedMcp = Arc<std::sync::Mutex<Arc<Vec<McpRegistration>>>>;
+
+/// `/reload`: config.toml and the agent files read again, and every MCP
+/// server started afresh (which also brings back one that hung). The old
+/// servers stop once no run uses them. Any failure leaves everything as it
+/// was.
+fn serve_workspace_reloader(cli: &Cli, mcp: SharedMcp) -> teumi_server::WorkspaceReloader {
+    let cli = cli.clone();
+    teumi_server::WorkspaceReloader(Arc::new(move || {
+        let (cli, mcp) = (cli.clone(), Arc::clone(&mcp));
+        Box::pin(async move {
+            if let Some(problem) = config::problem() {
+                anyhow::bail!("{problem}");
+            }
+            let cfg = config::load();
+            let fresh = Arc::new(spawn_mcp_servers(&cfg, &cli.working_dir).await?);
+            let agent = build_agent_opt(
+                &cli,
+                &cfg,
+                false,
+                AgentSinks::for_mode(RunMode::HEADLESS),
+                &fresh,
+                true,
+            )?;
+            let servers: std::collections::BTreeSet<&str> =
+                fresh.iter().map(|r| r.server.as_str()).collect();
+            let (mcp_servers, mcp_tools) = (servers.len(), fresh.len());
+            *mcp.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+            Ok(teumi_server::WorkspaceReload {
+                engine: agent.engine,
+                mcp_servers,
+                mcp_tools,
+            })
+        })
     }))
 }
 
@@ -2369,6 +2601,20 @@ fn run_doctor(cfg: &config::Config, working_dir: &Path) -> anyhow::Result<()> {
             path.display()
         ),
         None => println!("  · no home directory found; config unavailable"),
+    }
+
+    println!("\napproval mode:");
+    let configured = cfg.permissions.as_ref().and_then(|p| p.mode.as_deref());
+    match config::resolve_approval_mode(None, configured, None) {
+        Ok((mode, true)) => println!(
+            "  {} (default; [permissions] mode in config.toml changes it)",
+            mode.word()
+        ),
+        Ok((mode, false)) => println!("  {} (set in config.toml)", mode.word()),
+        Err(err) => {
+            healthy = false;
+            println!("  ✗ {err}");
+        }
     }
 
     // Git (worktree isolation + checkpoints).
@@ -3039,7 +3285,8 @@ async fn run_sessions_vacuum(
         .map_err(|err| anyhow::anyhow!("cannot list sessions: {err}"))?;
     let expired: Vec<_> = sessions
         .into_iter()
-        .filter(|s| s.updated_at < cutoff)
+        // A pinned session is one the user wants to keep.
+        .filter(|s| s.updated_at < cutoff && !s.pinned)
         .collect();
     if expired.is_empty() {
         println!("nothing to vacuum (no sessions older than {older_than_days} days)");
@@ -3059,6 +3306,11 @@ async fn run_sessions_vacuum(
     }
     let mut deleted = 0usize;
     for meta in &expired {
+        // Open in a window right now: leave it.
+        if teumi_core::instances::lease_holder(sessions_dir, meta.id).is_some() {
+            println!("kept {} (open in a teumi window)", meta.id);
+            continue;
+        }
         if store.delete(meta.id).await.unwrap_or(false) {
             deleted += 1;
         }
@@ -3078,6 +3330,43 @@ pub async fn run_sessions_restart_for_test(
     id: SessionId,
 ) -> anyhow::Result<()> {
     run_sessions_restart(sessions_dir, id).await
+}
+
+/// `teumi sessions export <id>`: the same document as `/export`.
+async fn run_sessions_export(
+    sessions_dir: &Path,
+    id: SessionId,
+    out: Option<&Path>,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+    let store = JsonlSessionStore::new(sessions_dir);
+    let events = store
+        .load(id)
+        .await
+        .map_err(|err| anyhow::anyhow!("cannot load session: {err}"))?;
+    let title = store
+        .list()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .find(|meta| meta.id == id)
+        .map(|meta| meta.title)
+        .unwrap_or_default();
+    let entries = teumi_view::replay_idle(&events);
+    let text = teumi_view::export::export_markdown(&title, &id.to_string(), &entries);
+    match out {
+        None => std::io::stdout().write_all(text.as_bytes())?,
+        Some(path) => {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .map_err(|e| anyhow::anyhow!("could not write {}: {e}", path.display()))?;
+            println!("exported: {}", path.display());
+        }
+    }
+    Ok(())
 }
 
 async fn run_sessions_restart(sessions_dir: &Path, id: SessionId) -> anyhow::Result<()> {
@@ -3848,6 +4137,11 @@ async fn run_chat(cli: &Cli, cfg: &config::Config) -> anyhow::Result<()> {
         &mcp,
     )?;
     println!("teumi chat — one session, streaming answers. /exit or Ctrl-D to quit.");
+    println!(
+        "approval mode: {}",
+        agent.engine.config.approvals.mode.word()
+    );
+    note_yolo_default(&agent.engine.config.approvals);
     if let Some(tag) = crate::upgrade::startup_update_notice() {
         println!("⬆ teumi {tag} is available — run `teumi upgrade`");
     }
@@ -4054,10 +4348,6 @@ fn entry_title_cli(label: &str) -> &str {
     label.get(11..).unwrap_or(label)
 }
 
-/// `teumi rewind` (C2): restore the last checkpointed file and print the
-/// truncation point. The truncation itself takes effect on the NEXT
-/// `--resume` of that session (the engine skips abandoned events); the
-/// append-only log is never rewritten.
 /// `teumi handoff export|import` (C6c): the carrier comes from `[handoff]`.
 async fn run_handoff(
     action: HandoffAction,
@@ -4130,8 +4420,39 @@ async fn run_handoff(
     Ok(())
 }
 
+/// What `teumi rewind` was asked for.
+enum RewindWhat {
+    /// Undo the last tool call that changed files.
+    LastCall,
+    List,
+    /// Go back to before this user message.
+    Turn(u32, teumi_core::rewind::RewindScope),
+}
+
+/// A message to go back to, on one line.
+fn rewind_line(point: &teumi_core::rewind::RewindPoint) -> String {
+    let line = point.text.lines().next().unwrap_or("");
+    let mut out: String = line.chars().take(70).collect();
+    if out.len() < point.text.len() {
+        out.push_str("...");
+    }
+    if point.files > 0 {
+        out.push_str(&format!(
+            "  ({} file{} changed since)",
+            point.files,
+            if point.files == 1 { "" } else { "s" }
+        ));
+    }
+    out
+}
+
+/// `teumi rewind`: undo the last tool call that changed files (C2), list the
+/// messages, or go back to before one. The log is never rewritten; undoing a
+/// call takes effect on the next `--resume` (a marker file), going back to a
+/// message at once (it is in the log).
 async fn run_rewind(
     session: Option<SessionId>,
+    what: RewindWhat,
     sessions_dir: &Path,
     working_dir: &Path,
 ) -> anyhow::Result<()> {
@@ -4145,16 +4466,59 @@ async fn run_rewind(
             .map(|meta| meta.id)
             .ok_or_else(|| anyhow::anyhow!("no sessions found in {}", sessions_dir.display()))?,
     };
+    let to = match what {
+        RewindWhat::LastCall => None,
+        RewindWhat::List => {
+            let events = store.load(session_id).await?;
+            println!("session {session_id}");
+            for point in teumi_core::rewind::rewind_points(&events, working_dir)
+                .iter()
+                .rev()
+            {
+                if point.branch.is_none() {
+                    println!("{:>4}  {}", point.turn, rewind_line(point));
+                }
+            }
+            return Ok(());
+        }
+        RewindWhat::Turn(turn, scope) => Some((turn, scope)),
+    };
+    if let Some((turn, scope)) = to {
+        let events = store.load(session_id).await?;
+        let point = teumi_core::rewind::rewind_points(&events, working_dir)
+            .into_iter()
+            .find(|point| point.branch.is_none() && point.turn == turn)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no message {turn} in session {session_id}; see `teumi rewind --list`"
+                )
+            })?;
+        let done = teumi_core::rewind::rewind_to(&store, session_id, working_dir, point.at, scope)
+            .await
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        if scope.conversation {
+            println!(
+                "rewound session {session_id} to before message {turn}: {}",
+                rewind_line(&point)
+            );
+        }
+        for path in &done.files {
+            println!("put back {path}");
+        }
+        for path in &done.kept {
+            println!("left as it is: {path}");
+        }
+        return Ok(());
+    }
     let outcome = teumi_core::rewind::rewind_last_checkpoint(&store, session_id, working_dir)
         .await
         .map_err(|err| anyhow::anyhow!("{err}"))?;
-    if outcome.deleted {
-        println!(
-            "rewound: deleted {} (the agent created it)",
-            outcome.restored_path
-        );
-    } else {
-        println!("rewound: restored {}", outcome.restored_path);
+    for path in &outcome.restored {
+        if outcome.deleted.contains(path) {
+            println!("rewound: deleted {path} (the agent created it)");
+        } else {
+            println!("rewound: restored {path}");
+        }
     }
     println!(
         "session {} resumes from event {} ({} later events stay in the log, unused)",
@@ -4302,15 +4666,46 @@ async fn upgrade_rewind_marker(
 }
 
 /// The most recently updated session, if any (`list` sorts newest first).
+/// A session open in a terminal window (or another run) is passed over.
 async fn latest_session(
     store: &JsonlSessionStore,
+    sessions_dir: &Path,
 ) -> anyhow::Result<Option<teumi_core::SessionMeta>> {
     use teumi_core::SessionStore as _;
     let sessions = store
         .list()
         .await
         .map_err(|e| anyhow::anyhow!("cannot list sessions: {e}"))?;
-    Ok(sessions.into_iter().next())
+    Ok(sessions
+        .into_iter()
+        .find(|meta| teumi_core::instances::lease_holder(sessions_dir, meta.id).is_none()))
+}
+
+/// Claim `id` for this one-shot run. Its transcript has one writer, so a
+/// session that is open in a terminal window is refused.
+fn claim_for_run(
+    sessions_dir: &Path,
+    id: SessionId,
+    working_dir: &Path,
+) -> anyhow::Result<Option<teumi_core::instances::SessionLease>> {
+    use teumi_core::instances::{ClaimError, ServerRecord, SessionLease};
+    let me = ServerRecord {
+        pid: std::process::id(),
+        // A run answers nowhere: nobody can join it.
+        address: String::new(),
+        working_dir: working_dir.to_path_buf(),
+        for_app: false,
+    };
+    match SessionLease::claim(sessions_dir, id, &me) {
+        Ok(lease) => Ok(Some(lease)),
+        Err(ClaimError::Held(_)) => anyhow::bail!(
+            "session {id} is open in another teumi window; send the task there, or close it first"
+        ),
+        Err(ClaimError::Io(error)) => {
+            tracing::debug!(session = %id, %error, "session not claimed");
+            Ok(None)
+        }
+    }
 }
 
 /// `teumi sessions` (DX1): newest first.
@@ -4796,7 +5191,10 @@ mod tests {
         std::fs::write(dir.path().join(format!("{}.rewind", latest.id)), "2 4").unwrap();
         std::fs::write(dir.path().join(format!("{}.rewind", older.id)), "9 9").unwrap();
 
-        let picked = latest_session(&store).await.unwrap().expect("a session");
+        let picked = latest_session(&store, dir.path())
+            .await
+            .unwrap()
+            .expect("a session");
         assert_eq!(picked.id, latest.id);
         assert_eq!(read_rewind_cut(dir.path(), picked.id), Some(2));
     }
@@ -4806,7 +5204,7 @@ mod tests {
         use teumi_store::JsonlSessionStore;
         let dir = tempfile::tempdir().unwrap();
         let store = JsonlSessionStore::new(dir.path().join("missing"));
-        assert!(latest_session(&store).await.unwrap().is_none());
+        assert!(latest_session(&store, dir.path()).await.unwrap().is_none());
     }
 
     #[test]

@@ -21,7 +21,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::wake::ArmedWake;
 use async_trait::async_trait;
+use teumi_core::instances::{self, ClaimError, ServerRecord, SessionLease};
 use teumi_core::permissions::{Rule, RuleEffect, RuleSet};
+use teumi_core::secrets::SessionSecrets;
 use teumi_core::{
     ApprovalAsk, ContextGauge, Engine, Phase, PlanItem, RunSummary, SessionEvent, SessionId,
     SessionMeta, SessionStore, SteerInbox, StreamDelta, ToolActivity, ToolCall, Usage,
@@ -163,6 +165,15 @@ impl SessionStore for BroadcastingStore {
         Ok((guard, events))
     }
 
+    async fn update_meta(
+        &self,
+        id: SessionId,
+        title: Option<String>,
+        pinned: Option<bool>,
+    ) -> teumi_core::Result<SessionMeta> {
+        self.inner.update_meta(id, title, pinned).await
+    }
+
     async fn list(&self) -> teumi_core::Result<Vec<SessionMeta>> {
         self.inner.list().await
     }
@@ -179,6 +190,18 @@ impl SessionStore for BroadcastingStore {
 
     async fn event_count(&self, id: SessionId) -> teumi_core::Result<u64> {
         self.inner.event_count(id).await
+    }
+
+    fn saved_approval_mode(&self, id: SessionId) -> Option<teumi_core::ApprovalMode> {
+        self.inner.saved_approval_mode(id)
+    }
+
+    fn save_approval_mode(
+        &self,
+        id: SessionId,
+        mode: teumi_core::ApprovalMode,
+    ) -> teumi_core::Result<()> {
+        self.inner.save_approval_mode(id, mode)
     }
 
     /// Fork at a user turn (V4). The inner store creates the new transcript
@@ -255,12 +278,33 @@ impl SessionStore for PinnedCreateStore {
         self.inner.load(id).await
     }
 
+    async fn update_meta(
+        &self,
+        id: SessionId,
+        title: Option<String>,
+        pinned: Option<bool>,
+    ) -> teumi_core::Result<SessionMeta> {
+        self.inner.update_meta(id, title, pinned).await
+    }
+
     async fn list(&self) -> teumi_core::Result<Vec<SessionMeta>> {
         self.inner.list().await
     }
 
     async fn event_count(&self, id: SessionId) -> teumi_core::Result<u64> {
         self.inner.event_count(id).await
+    }
+
+    fn saved_approval_mode(&self, id: SessionId) -> Option<teumi_core::ApprovalMode> {
+        self.inner.saved_approval_mode(id)
+    }
+
+    fn save_approval_mode(
+        &self,
+        id: SessionId,
+        mode: teumi_core::ApprovalMode,
+    ) -> teumi_core::Result<()> {
+        self.inner.save_approval_mode(id, mode)
     }
 
     async fn fork_at(&self, from: SessionId, turn: Option<u32>) -> teumi_core::Result<SessionId> {
@@ -355,9 +399,14 @@ pub struct SessionHandle {
     /// Set by [`SessionHub::begin_delete`]: no run may start until the
     /// delete settles. Written and read under the run-slot lock.
     deleting: AtomicBool,
+    /// A `/rewind` is under way: no run may start.
+    rewinding: AtomicBool,
     /// The shared broadcasting store, kept so a submit can re-arm the
     /// adoption pin ([`rearm_adoption`](Self::rearm_adoption)).
     shared_store: Arc<dyn SessionStore>,
+    /// The session's secrets (`/secret`); its engine's config, providers and
+    /// store hold the same list.
+    secrets: SessionSecrets,
     /// Approval wait before an auto-deny (injectable for tests; prod = 30s).
     approval_timeout: Mutex<Option<std::time::Duration>>,
     /// Sticky approve-rest (the TUI's `a` answer): every later mutating
@@ -415,6 +464,36 @@ pub struct SessionHandle {
     /// The armed scheduled wake (H5a), if any. Written under the seq lock
     /// together with its `WakeChanged` frame (see `arm_wake`).
     wake: Mutex<Option<ArmedWake>>,
+    /// The labels of the `/subtask`s at work. The user gave them their task,
+    /// so they outlive the run beside them and may ask at any time.
+    subtasks: Mutex<Vec<String>>,
+}
+
+/// Why `pause` was refused.
+pub(crate) const NOTHING_TO_PAUSE: &str = "nothing is running";
+
+/// Subtasks a session may have at work at once.
+const MAX_SUBTASKS: usize = 4;
+
+/// One `/subtask` at work (see [`SessionHandle::subtask_slot`]).
+pub(crate) struct SubtaskSlot {
+    handle: Arc<SessionHandle>,
+    pub label: String,
+}
+
+impl Drop for SubtaskSlot {
+    fn drop(&mut self) {
+        let left = {
+            let mut subtasks = lock(&self.handle.subtasks);
+            if let Some(at) = subtasks.iter().position(|label| *label == self.label) {
+                subtasks.remove(at);
+            }
+            subtasks.len()
+        };
+        if left == 0 && !self.handle.busy.load(Ordering::Relaxed) {
+            self.handle.set_paused(false);
+        }
+    }
 }
 
 /// What a session's config held before its first persona switch, so
@@ -423,10 +502,20 @@ pub struct SessionHandle {
 #[derive(Clone, Debug)]
 struct PersonaBase {
     system: String,
+    role_prompt: String,
     model: String,
     provider: String,
     allow: Vec<String>,
     deny: Vec<String>,
+}
+
+/// Held while a session is rewound (see [`SessionHandle::fence_for_rewind`]).
+pub struct RewindFence(Arc<SessionHandle>);
+
+impl Drop for RewindFence {
+    fn drop(&mut self) {
+        self.0.rewinding.store(false, Ordering::Relaxed);
+    }
 }
 
 impl SessionHandle {
@@ -439,7 +528,12 @@ impl SessionHandle {
     fn adopt_reload(&self, fresh: &Engine) {
         let adopted = {
             let mut slot = self.engine_cell();
-            adopt_reload(&mut slot, fresh)
+            // The session's own providers sit behind its secrets.
+            let mut fresh = fresh.clone();
+            for provider in fresh.providers.values_mut() {
+                *provider = self.secrets.guard_provider(Arc::clone(provider));
+            }
+            adopt_reload(&mut slot, &fresh)
         };
         if adopted {
             *lock(&self.model) = fresh.config.default_model.clone();
@@ -455,7 +549,10 @@ impl SessionHandle {
     /// by running engines keep their own store.
     pub fn rearm_adoption(&self) {
         let mut engine = self.engine_cell();
-        engine.store = PinnedCreateStore::new(Arc::clone(&self.shared_store), Some(self.id));
+        engine.store = self.secrets.guard_store(PinnedCreateStore::new(
+            Arc::clone(&self.shared_store),
+            Some(self.id),
+        ));
     }
 
     /// Assign the next seq and broadcast. The seq lock spans the send so
@@ -475,6 +572,7 @@ impl SessionHandle {
         // count). No viewers = no serialization either.
         if self.tx.receiver_count() > 0 {
             let frame = Frame::event(Some(self.id), *seq, payload);
+            let frame = self.secrets.clean(&frame).unwrap_or(frame);
             if let Ok(json) = serde_json::to_string(&frame) {
                 let _ = self.tx.send(LiveFrame {
                     session: self.id,
@@ -482,6 +580,133 @@ impl SessionHandle {
                     json: std::sync::Arc::from(json.as_str()),
                 });
             }
+        }
+    }
+
+    /// Send every attached client the whole conversation again: a rewind
+    /// changed what came before. The caller holds the append lock, so
+    /// `events` is the log as of this frame.
+    pub fn publish_snapshot(&self, events: Vec<SessionEvent>) {
+        let mut seq = lock(&self.seq);
+        *lock(&self.plan) = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                SessionEvent::Plan { items } => Some(items.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        self.plan_pending.store(false, Ordering::Relaxed);
+        self.publish_events(&mut seq, events);
+    }
+
+    fn publish_events(&self, seq: &mut u64, events: Vec<SessionEvent>) {
+        let payload = Payload::Snapshot {
+            session_id: self.id,
+            last_seq: *seq + 1,
+            events,
+            live: self.live_state(),
+        };
+        self.publish_locked(seq, payload);
+    }
+
+    /// Send the conversation again as it is, because a value in it became a
+    /// secret: the clients still show it. `events` as for
+    /// [`publish_snapshot`](Self::publish_snapshot).
+    pub fn publish_hidden(&self, events: Vec<SessionEvent>) {
+        self.publish_events(&mut lock(&self.seq), events);
+    }
+
+    /// The session's secrets (`/secret`).
+    pub fn secrets(&self) -> &SessionSecrets {
+        &self.secrets
+    }
+
+    /// Keep runs from starting while the session is rewound; refused while
+    /// one is active. Lifted when the guard drops.
+    pub fn fence_for_rewind(self: &Arc<Self>) -> Result<RewindFence, String> {
+        let slot = lock(&self.run);
+        if slot.is_some() {
+            return Err("a run is active; stop it first, then rewind".to_string());
+        }
+        if self.deleting.load(Ordering::Relaxed) || self.rewinding.swap(true, Ordering::Relaxed) {
+            return Err("the session is being rewound or deleted".to_string());
+        }
+        Ok(RewindFence(Arc::clone(self)))
+    }
+
+    /// Room for one more `/subtask`, under `label`, until the slot drops.
+    pub(crate) fn subtask_slot(self: &Arc<Self>, label: String) -> Result<SubtaskSlot, String> {
+        let mut subtasks = lock(&self.subtasks);
+        if subtasks.len() >= MAX_SUBTASKS {
+            return Err(format!(
+                "{MAX_SUBTASKS} subtasks are at work already; wait for one or stop one in /tasks"
+            ));
+        }
+        subtasks.push(label.clone());
+        drop(subtasks);
+        Ok(SubtaskSlot {
+            handle: Arc::clone(self),
+            label,
+        })
+    }
+
+    /// Refuses what a `/subtask` at work would trip over.
+    pub(crate) fn no_subtasks(&self) -> Result<(), String> {
+        match lock(&self.subtasks).first() {
+            Some(label) => Err(format!("{label} is at work; wait for it or stop it first")),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether `agent` is a `/subtask` at work.
+    fn is_subtask(&self, agent: Option<&str>) -> bool {
+        agent.is_some_and(|agent| lock(&self.subtasks).iter().any(|label| label == agent))
+    }
+
+    /// Hold the session's agents, or let them go on (`/pause`).
+    pub fn pause(&self, paused: bool) -> Result<(), String> {
+        let slot = lock(&self.run);
+        if paused && slot.is_none() && lock(&self.subtasks).is_empty() {
+            return Err(NOTHING_TO_PAUSE.to_string());
+        }
+        self.set_paused(paused);
+        drop(slot);
+        Ok(())
+    }
+
+    fn set_paused(&self, paused: bool) {
+        let gate = self.engine_cell().config.pause.clone();
+        let mut seq = lock(&self.seq);
+        if gate.set(paused) {
+            self.publish_locked(&mut seq, Payload::PauseChanged { paused });
+        }
+    }
+
+    /// Deny the approvals that wait, but for those of a `/subtask`: it goes
+    /// on without the run (caller holds `gate_order` and the seq lock).
+    fn deny_parked_locked(&self, seq: &mut u64) {
+        let mut asked = lock(&self.live_approval);
+        asked.retain(|ask| self.is_subtask(ask.agent.as_deref()));
+        let kept: Vec<String> = asked.iter().map(|ask| ask.request_id.clone()).collect();
+        drop(asked);
+        let mut denied = Vec::new();
+        lock(&self.pending).retain(|request_id, respond| {
+            let keep = kept.contains(request_id);
+            if !keep {
+                let _ = respond.send(false);
+                denied.push(request_id.clone());
+            }
+            keep
+        });
+        for request_id in denied {
+            self.publish_locked(
+                seq,
+                Payload::ApprovalResolved {
+                    request_id,
+                    decision: Decision::Deny,
+                },
+            );
         }
     }
 
@@ -528,13 +753,8 @@ impl SessionHandle {
         let (approval_mode, sandbox, allow, deny, rules, phase, effort, reasoning_summary) = {
             let engine = self.engine_cell();
             let config = &engine.config;
-            let mode = match config.approvals.mode {
-                teumi_core::ApprovalMode::Deny => ApprovalModeWire::Deny,
-                teumi_core::ApprovalMode::Ask => ApprovalModeWire::Ask,
-                teumi_core::ApprovalMode::ApproveAll => ApprovalModeWire::ApproveAll,
-            };
             (
-                Some(mode),
+                Some(mode_wire(config.approval_mode())),
                 Some(config.sandbox),
                 config.approvals.allow.clone(),
                 config.approvals.deny.clone(),
@@ -552,18 +772,24 @@ impl SessionHandle {
         };
         // The context cap and compaction knobs, read under one engine lock
         // that is dropped before the tracker lock (as above).
-        let (max_input_tokens, auto_compact, compact_threshold) = {
+        let (max_input_tokens, auto_compact, compact_threshold, style) = {
             let config = &self.engine_cell().config;
             (
                 config.max_input_tokens,
                 config.compaction.enabled,
                 config.compaction.threshold_frac,
+                config.style.as_ref().map(|s| s.name.clone()),
             )
         };
+        let remembered = self.remembered();
+        let paused = self.engine_cell().config.pause.is_paused();
         let tracker = lock(&self.tracker);
         let approvals: Vec<PendingApproval> = lock(&self.live_approval).iter().cloned().collect();
-        LiveState {
+        let live = LiveState {
+            secrets: self.secrets.names(),
+            paused,
             approval_mode,
+            remembered,
             sandbox,
             allow,
             deny,
@@ -612,6 +838,7 @@ impl SessionHandle {
             provider: self.provider_label(),
             goal: lock(&self.goal).clone(),
             persona: lock(&self.persona).clone(),
+            style,
             queued: lock(&self.queue).iter().cloned().collect(),
             context: lock(&self.context).map(|gauge| ContextGaugeWire {
                 used: gauge.used,
@@ -619,7 +846,9 @@ impl SessionHandle {
             }),
             workspace_dirty: *lock(&self.workspace_dirty),
             wake: self.wake_wire(),
-        }
+            jobs: teumi_core::jobs::list(self.id),
+        };
+        self.secrets.clean(&live).unwrap_or(live)
     }
 
     /// Delta sink: convert to the wire form, buffer the streaming state,
@@ -739,7 +968,11 @@ impl SessionHandle {
     /// outlives its parent run is refused, never parked. Top-level asks come
     /// from the run itself, so they skip that check.
     pub fn approve_gate(&self, call: &ToolCall, agent: Option<&str>) -> bool {
-        if agent.is_none()
+        // `/init` and `/learn` ask before each write, whatever was allowed.
+        let always =
+            teumi_core::instructions::asks_first(Some(self.id), &call.name, &call.arguments);
+        if !always
+            && agent.is_none()
             && (self.allow_rest.load(Ordering::Relaxed)
                 || lock(&self.allow_tools).contains(&call.name))
         {
@@ -756,17 +989,21 @@ impl SessionHandle {
         // AFTER this publish, so the client sees request -> resolution ->
         // abort, never request-after-abort (cycle-3 F3).
         let order_guard = lock(&self.gate_order);
-        if self.aborted.load(Ordering::Relaxed) {
+        let subtask = self.is_subtask(agent);
+        if !subtask && self.aborted.load(Ordering::Relaxed) {
             // Interrupt already published its resolutions + abort: a late
             // gate must not re-open the strip (cycle-3 F3).
             return false;
         }
-        if agent.is_some() && !self.busy.load(Ordering::Relaxed) {
+        if !subtask && agent.is_some() && !self.busy.load(Ordering::Relaxed) {
             // The run ended (complete() clears `busy` under gate_order):
             // no approver may outlive its run.
             return false;
         }
-        if self.allow_rest.load(Ordering::Relaxed) || lock(&self.allow_tools).contains(&call.name) {
+        if !always
+            && (self.allow_rest.load(Ordering::Relaxed)
+                || lock(&self.allow_tools).contains(&call.name))
+        {
             // Sticky allow-all of this run covers its children too: they
             // all ask through this one gate, and so does a tool the user
             // allowed for the session.
@@ -861,16 +1098,71 @@ impl SessionHandle {
                 lock(&self.allow_tools).insert(tool);
             }
         }
+        // Saved before the call is let go, so a run of the same command
+        // right behind it already finds the entry.
+        let kept = (decision == Decision::AllowCommand).then(|| self.remember_command(request_id));
         lock(&self.live_approval).retain(|p| p.request_id != request_id);
         let _ = respond.send(decision != Decision::Deny);
         self.publish_locked(
             &mut seq,
             Payload::ApprovalResolved {
                 request_id: request_id.to_string(),
-                decision,
+                // The older word: what a client learns here is that the
+                // call runs, and one that predates remembered commands
+                // could not read the frame.
+                decision: match decision {
+                    Decision::AllowCommand => Decision::AllowOnce,
+                    other => other,
+                },
             },
         );
+        match kept {
+            Some(Ok(entries)) => self.publish_locked(
+                &mut seq,
+                Payload::ConfigChanged {
+                    patch: ConfigPatch {
+                        remembered: Some(entries),
+                        ..ConfigPatch::default()
+                    },
+                },
+            ),
+            Some(Err(why)) => self.publish_locked(
+                &mut seq,
+                Payload::Note {
+                    text: format!("allowed once, not remembered: {why}"),
+                },
+            ),
+            None => {}
+        }
         Ok(())
+    }
+
+    /// Keep the command of the waiting request `request_id` for the
+    /// project; returns the project's entries.
+    fn remember_command(&self, request_id: &str) -> Result<Vec<String>, String> {
+        let command = lock(&self.live_approval)
+            .iter()
+            .find(|p| p.request_id == request_id && p.call.name == "bash")
+            .and_then(|p| p.call.arguments.get("command")?.as_str().map(String::from))
+            .ok_or("only a shell command can be remembered")?;
+        let (store, dir) = {
+            let config = &self.engine_cell().config;
+            (config.remembered.clone(), config.working_dir.clone())
+        };
+        if store.allows(&dir, &command) {
+            return Ok(store.list(&dir));
+        }
+        store.remember(&dir, &command)
+    }
+
+    /// The commands remembered for the session's project; `None` when this
+    /// server keeps none.
+    pub fn remembered(&self) -> Option<Vec<String>> {
+        let (store, dir) = {
+            let config = &self.engine_cell().config;
+            (config.remembered.clone(), config.working_dir.clone())
+        };
+        store.is_kept().then(|| store.list(&dir))
     }
 
     /// Abort the active run. Publishes `TurnAborted` exactly once (the
@@ -903,22 +1195,12 @@ impl SessionHandle {
         // a separate concept and is not kept here).
         let _discarded = self.steer.drain();
         let mut seq = lock(&self.seq);
-        let pending = lock(&self.pending).drain().collect::<Vec<_>>();
-        for (request_id, respond) in pending {
-            let _ = respond.send(false);
-            self.publish_locked(
-                &mut seq,
-                Payload::ApprovalResolved {
-                    request_id,
-                    decision: teumi_protocol::Decision::Deny,
-                },
-            );
-        }
-        lock(&self.live_approval).clear();
+        self.deny_parked_locked(&mut seq);
         if had_run {
             self.publish_locked(&mut seq, Payload::TurnAborted {});
         }
         drop(seq);
+        self.set_paused(false);
         drop(order_guard);
         drop(slot);
         had_run
@@ -1002,18 +1284,7 @@ impl SessionHandle {
         let order_guard = lock(&self.gate_order);
         self.busy.store(false, Ordering::Relaxed);
         let mut seq = lock(&self.seq);
-        let parked = lock(&self.pending).drain().collect::<Vec<_>>();
-        for (request_id, respond) in parked {
-            let _ = respond.send(false);
-            self.publish_locked(
-                &mut seq,
-                Payload::ApprovalResolved {
-                    request_id,
-                    decision: teumi_protocol::Decision::Deny,
-                },
-            );
-        }
-        lock(&self.live_approval).clear();
+        self.deny_parked_locked(&mut seq);
         drop(order_guard);
         // The slot stays locked through the terminal frame, so a run that
         // starts next cannot publish ahead of this turn's end.
@@ -1023,6 +1294,9 @@ impl SessionHandle {
         lock(&self.text).clear();
         lock(&self.reasoning).clear();
         lock(&self.tracker).clear_turn();
+        if lock(&self.subtasks).is_empty() && self.engine_cell().config.pause.set(false) {
+            self.publish_locked(&mut seq, Payload::PauseChanged { paused: false });
+        }
         match end {
             RunEnd::Shell(Ok(outcome)) => {
                 // A refused command says why; a command that ran shows its
@@ -1041,7 +1315,7 @@ impl SessionHandle {
                         summary: shell_summary(self.id, &outcome),
                     },
                 );
-                self.pop_queued_locked(&mut seq)
+                self.next_after_run_locked(&mut seq)
             }
             RunEnd::Shell(Err(error)) => {
                 self.publish_locked(
@@ -1071,7 +1345,7 @@ impl SessionHandle {
                 if self.propose_plan_locked(&mut seq) {
                     return None;
                 }
-                self.pop_queued_locked(&mut seq)
+                self.next_after_run_locked(&mut seq)
             }
             RunEnd::Turn(Err(error)) => {
                 self.publish_locked(
@@ -1090,6 +1364,14 @@ impl SessionHandle {
                 None
             }
         }
+    }
+
+    /// What a finished run leaves to do (caller holds the seq lock): the
+    /// front queued message, else a background command that ended after the
+    /// run's last look at the notices.
+    fn next_after_run_locked(&self, seq: &mut u64) -> Option<String> {
+        self.pop_queued_locked(seq)
+            .or_else(|| teumi_core::jobs::has_notices(self.id).then(teumi_core::jobs::wake_text))
     }
 
     /// Hold a message for the next run. Only meaningful while a run is
@@ -1196,8 +1478,10 @@ impl SessionHandle {
 
     async fn refresh_workspace(&self) {
         let dir = self.working_dir();
-        let counted = tokio::task::spawn_blocking(move || changed_paths(&dir)).await;
-        let Ok(Some(dirty)) = counted else {
+        let folder = dir.clone();
+        let counted =
+            teumi_core::fsguard::run_within(&folder, WORKSPACE_LIMIT, move || changed_paths(&dir));
+        let Ok(Some(dirty)) = counted.await else {
             return;
         };
         let mut seq = lock(&self.seq);
@@ -1361,6 +1645,41 @@ impl SessionHandle {
         lock(&self.provider).clone()
     }
 
+    /// Somebody who is not at this machine is about to act in this session.
+    /// Yolo that nobody chose is meant for the person at the machine, so it
+    /// becomes `ask` here, in a run that is already going too, and stays that
+    /// way until someone sets a mode. A chosen yolo (flag, config or `/mode`)
+    /// is left alone. Tells every attached client when the mode changes.
+    pub fn hold_for_guest(&self) {
+        let defaulted_yolo = {
+            let config = &self.engine_cell().config;
+            config.approvals.mode_defaulted
+                && config.approvals.mode == teumi_core::ApprovalMode::ApproveAll
+                && !config.approval_hold.set(true)
+        };
+        if !defaulted_yolo {
+            return;
+        }
+        self.save_mode(teumi_core::ApprovalMode::Ask);
+        self.publish(Payload::ConfigChanged {
+            patch: ConfigPatch {
+                approval_mode: Some(ApprovalModeWire::Ask),
+                ..ConfigPatch::default()
+            },
+        });
+        self.publish(Payload::Note {
+            text: teumi_view::GUEST_ASK_NOTE.into(),
+        });
+    }
+
+    /// Keep the session's mode for the next time it is opened (see
+    /// `SessionStore::save_approval_mode`). A failure costs only that.
+    fn save_mode(&self, mode: teumi_core::ApprovalMode) {
+        if let Err(error) = self.shared_store.save_approval_mode(self.id, mode) {
+            tracing::warn!(session = %self.id, %error, "the approval mode was not saved with the session");
+        }
+    }
+
     /// Mutate the session's engine config for future turns (the wire's
     /// `SetConfig`). The model/provider switch follows the TUI's /model:
     /// provider follows the catalog (or the explicit patch), and the
@@ -1418,7 +1737,9 @@ impl SessionHandle {
                     teumi_core::ApprovalMode::ApproveAll
                 }
             };
+            config.approvals.mode_defaulted = false;
         }
+        let chosen_mode = patch.approval_mode.map(|_| config.approvals.mode);
         if let Some(phase) = patch.phase {
             config.phase = phase;
         }
@@ -1474,6 +1795,7 @@ impl SessionHandle {
             // replaced comes back. With no persona set this is a no-op.
             if let Some(base) = lock(&self.persona_base).clone() {
                 config.system = base.system;
+                config.role_prompt = base.role_prompt;
                 config.default_model = base.model.clone();
                 model_label = Some(base.model);
                 config.default_provider = base.provider.clone();
@@ -1502,9 +1824,13 @@ impl SessionHandle {
             })?;
             // The first switch saves what it is about to replace; later
             // switches keep that original base.
+            let base_role = lock(&self.persona_base)
+                .as_ref()
+                .map_or_else(|| config.role_prompt.clone(), |b| b.role_prompt.clone());
             if lock(&self.persona_base).is_none() {
                 persona_base_commit = Some(Some(PersonaBase {
                     system: config.system.clone(),
+                    role_prompt: config.role_prompt.clone(),
                     model: config.default_model.clone(),
                     provider: config.default_provider.clone(),
                     allow: config.approvals.allow.clone(),
@@ -1514,6 +1840,13 @@ impl SessionHandle {
             if let Some(system) = spec.system {
                 config.system = system;
             }
+            // An agent file's body joins the session's own role (pair
+            // mode's lead instructions), replacing the last agent's.
+            config.role_prompt = match (base_role.trim(), spec.instructions) {
+                (_, None) => base_role,
+                ("", Some(role)) => role,
+                (base, Some(role)) => format!("{base}\n\n{role}"),
+            };
             if let Some(model) = spec.model {
                 config.default_model = model.clone();
                 model_label = Some(model);
@@ -1525,11 +1858,39 @@ impl SessionHandle {
             config.approvals.allow.extend(spec.allow);
             config.approvals.deny.extend(spec.deny);
         }
+        if let Some(name) = &patch.style {
+            use teumi_core::output_styles::{resolve_styles, style_name, DEFAULT_STYLE};
+            let name = style_name(name);
+            config.style = if name.is_empty() || name == DEFAULT_STYLE {
+                None
+            } else {
+                let mut styles = resolve_styles(&config.working_dir, config.skills.home());
+                let known = styles.keys().cloned().collect::<Vec<_>>().join(", ");
+                Some(styles.remove(&name).ok_or_else(|| {
+                    anyhow::anyhow!("no output style `{name}`; there are: default, {known}")
+                })?)
+            };
+        }
         let goal_label = patch.goal.clone();
         let persona_label = patch.persona.clone();
 
+        // The one part that writes a file: last, so a patch rejected above
+        // removed nothing, and its own failure rejects the rest.
+        if let Some(entry) = &patch.forget_command {
+            config
+                .remembered
+                .forget(&config.working_dir, entry)
+                .map_err(anyhow::Error::msg)?;
+        }
+
         // Everything validated: commit the config, the selector and the
         // labels in one step.
+        if chosen_mode == Some(teumi_core::ApprovalMode::ApproveAll) {
+            // Yolo was chosen, so it applies to remote clients too. A choice
+            // of ask or deny leaves the hold on: a run that started before
+            // it still holds a yolo config, which must keep asking.
+            config.approval_hold.set(false);
+        }
         engine.config = config;
         *slot = engine;
         if let Some(model) = model_label {
@@ -1557,6 +1918,9 @@ impl SessionHandle {
         if let Some(on) = patch.trim_output {
             teumi_tools::compress::set_enabled(on);
         }
+        if let Some(mode) = chosen_mode {
+            self.save_mode(mode);
+        }
         Ok(())
     }
 }
@@ -1564,6 +1928,15 @@ impl SessionHandle {
 // ---------------------------------------------------------------------------
 // SessionHub — the map of live sessions
 // ---------------------------------------------------------------------------
+
+/// A core approval mode as its wire form.
+pub(crate) fn mode_wire(mode: teumi_core::ApprovalMode) -> ApprovalModeWire {
+    match mode {
+        teumi_core::ApprovalMode::Deny => ApprovalModeWire::Deny,
+        teumi_core::ApprovalMode::Ask => ApprovalModeWire::Ask,
+        teumi_core::ApprovalMode::ApproveAll => ApprovalModeWire::ApproveAll,
+    }
+}
 
 /// One core rule as its wire form: the effect word and `tool(pattern)`.
 pub(crate) fn rule_wire(rule: &Rule) -> RuleWire {
@@ -1620,6 +1993,19 @@ fn adopt_reload(engine: &mut Engine, fresh: &Engine) -> bool {
     was_empty
 }
 
+/// See [`SessionHub::apply_workspace`]. `old_rules` are the rules sessions
+/// started with: one that set its own keeps them.
+fn adopt_workspace(engine: &mut Engine, fresh: &Engine, old_rules: &RuleSet) {
+    engine.tools = Arc::clone(&fresh.tools);
+    let (config, new) = (&mut engine.config, &fresh.config);
+    config.personas = new.personas.clone();
+    config.hooks = new.hooks.clone();
+    config.skills = new.skills.clone();
+    if config.approvals.rules == *old_rules {
+        config.approvals.rules = new.approvals.rules.clone();
+    }
+}
+
 /// Cheap-cloneable map of live sessions plus the engine template every
 /// per-session engine clones from.
 ///
@@ -1639,6 +2025,22 @@ struct HubInner {
     provider_setup: Mutex<Option<teumi_protocol::ProviderSetupWire>>,
     /// Rebuilds the engine from the saved credentials (set by `teumi serve`).
     reloader: OnceLock<ProviderReloader>,
+    /// The sessions this server holds, when it shares its sessions directory
+    /// with other servers (see [`SessionHub::share_sessions`]).
+    leases: Mutex<Option<Leases>>,
+    /// Sessions whose wake this server armed, fired or cancelled: their rows
+    /// in the shared wake registry are this server's to rewrite.
+    wake_owner: Mutex<std::collections::HashSet<SessionId>>,
+    /// `/reload` (set by `teumi serve`).
+    workspace_reloader: OnceLock<crate::workspace::WorkspaceReloader>,
+}
+
+/// This server's claims on sessions in a directory it shares.
+struct Leases {
+    dir: PathBuf,
+    /// How other processes see this server.
+    me: ServerRecord,
+    held: HashMap<SessionId, SessionLease>,
 }
 
 /// Rebuilds an engine from the credentials saved now (the key file, the
@@ -1672,6 +2074,9 @@ impl SessionHub {
                 run_starter: OnceLock::new(),
                 provider_setup: Mutex::new(None),
                 reloader: OnceLock::new(),
+                leases: Mutex::new(None),
+                wake_owner: Mutex::new(std::collections::HashSet::new()),
+                workspace_reloader: OnceLock::new(),
             }),
         }
     }
@@ -1689,6 +2094,33 @@ impl SessionHub {
     /// Install the credential reloader (first one wins).
     pub fn set_provider_reloader(&self, reloader: ProviderReloader) {
         let _ = self.inner.reloader.set(reloader);
+    }
+
+    /// Install the `/reload` rebuilder (first one wins).
+    pub fn set_workspace_reloader(&self, reloader: crate::workspace::WorkspaceReloader) {
+        let _ = self.inner.workspace_reloader.set(reloader);
+    }
+
+    pub(crate) fn workspace_reloader(&self) -> Option<crate::workspace::WorkspaceReloader> {
+        self.inner.workspace_reloader.get().cloned()
+    }
+
+    /// Hand a rebuilt engine's tools (MCP servers included), agents, hooks,
+    /// skills and permission rules to the template and every live session.
+    /// The model, the mode and what a session changed for itself stay. A run
+    /// in progress ends with what it started with.
+    pub fn apply_workspace(&self, fresh: &Engine) {
+        let Some(mut template) = lock(&self.inner.template).clone() else {
+            return;
+        };
+        let old_rules = template.config.approvals.rules.clone();
+        let handles: Vec<Arc<SessionHandle>> =
+            lock(&self.inner.sessions).values().cloned().collect();
+        for handle in handles {
+            adopt_workspace(&mut handle.engine_cell(), fresh, &old_rules);
+        }
+        adopt_workspace(&mut template, fresh, &old_rules);
+        self.set_engine(template);
     }
 
     /// Rebuild the providers from the credentials saved now and register them
@@ -1794,6 +2226,19 @@ impl SessionHub {
         *lock(&self.inner.template) = Some(engine);
     }
 
+    /// The approval mode a session started now begins in, for a client at
+    /// this machine or for a `guest` (see [`SessionHandle::hold_for_guest`]).
+    /// `None` before a template is set.
+    pub fn starting_mode(&self, guest: bool) -> Option<ApprovalModeWire> {
+        let template = lock(&self.inner.template);
+        let approvals = &template.as_ref()?.config.approvals;
+        Some(if guest && approvals.mode_defaulted {
+            mode_wire(approvals.mode.stricter(teumi_core::ApprovalMode::Ask))
+        } else {
+            mode_wire(approvals.mode)
+        })
+    }
+
     /// The configured personas (`[agents.<name>]`), read from the engine
     /// template every session starts from. Empty before a template is set.
     pub fn personas(&self) -> std::collections::BTreeMap<String, teumi_core::PersonaSpec> {
@@ -1803,11 +2248,87 @@ impl SessionHub {
             .unwrap_or_default()
     }
 
+    /// The skill settings every session shares.
+    pub fn skills(&self) -> teumi_core::skills::SkillSettings {
+        lock(&self.inner.template)
+            .as_ref()
+            .map(|engine| engine.config.skills.clone())
+            .unwrap_or_default()
+    }
+
     /// The handle for a live session, if one exists.
     /// Drop a session's live handle (deleted sessions): subscribers keep
     /// their channels but no new frames flow.
     pub fn remove(&self, id: &SessionId) -> Option<Arc<SessionHandle>> {
+        if let Some(leases) = lock(&self.inner.leases).as_mut() {
+            leases.held.remove(id);
+        }
         lock(&self.inner.sessions).remove(id)
+    }
+
+    /// Other servers use the same sessions directory (one per terminal
+    /// window): from now on this server claims each session it opens, and
+    /// refuses one another server has open.
+    pub fn share_sessions(&self, dir: PathBuf, me: ServerRecord) {
+        *lock(&self.inner.leases) = Some(Leases {
+            dir,
+            me,
+            held: HashMap::new(),
+        });
+    }
+
+    /// Claims session `id` for this server until the session is removed or
+    /// the process ends. The error says where the session is open and how to
+    /// join it there. A directory whose files cannot be locked claims nothing.
+    pub fn claim(&self, id: SessionId) -> Result<(), String> {
+        let mut guard = lock(&self.inner.leases);
+        let Some(leases) = guard.as_mut() else {
+            return Ok(());
+        };
+        if leases.held.contains_key(&id) {
+            return Ok(());
+        }
+        match SessionLease::claim(&leases.dir, id, &leases.me) {
+            Ok(lease) => {
+                leases.held.insert(id, lease);
+                Ok(())
+            }
+            // Short, and the command early: clients show it on one line.
+            Err(ClaimError::Held(_)) => Err(format!(
+                "open in another window; join it with teumi --resume={id}"
+            )),
+            Err(ClaimError::Io(error)) => {
+                tracing::debug!(session = %id, %error, "session not claimed");
+                Ok(())
+            }
+        }
+    }
+
+    /// Gives every claimed session back (the server is stopping).
+    pub fn release_sessions(&self) {
+        if let Some(leases) = lock(&self.inner.leases).as_mut() {
+            leases.held.clear();
+        }
+    }
+
+    /// Interrupt every session's run, for a server that is stopping: a run
+    /// that waits for an approval blocks its thread, and the process could not
+    /// end before the approval times out.
+    pub fn interrupt_all(&self) {
+        let handles: Vec<_> = lock(&self.inner.sessions).values().cloned().collect();
+        for handle in handles {
+            handle.interrupt();
+        }
+    }
+
+    /// The server that has session `id` open, when it is another one.
+    pub fn open_elsewhere(&self, id: &SessionId) -> Option<ServerRecord> {
+        let guard = lock(&self.inner.leases);
+        let leases = guard.as_ref()?;
+        if leases.held.contains_key(id) {
+            return None;
+        }
+        instances::lease_holder(&leases.dir, *id).flatten()
     }
 
     pub fn handle(&self, id: &SessionId) -> Option<Arc<SessionHandle>> {
@@ -1831,6 +2352,11 @@ impl SessionHub {
         pinned: Option<SessionId>,
         working_dir: Option<PathBuf>,
     ) -> Arc<SessionHandle> {
+        // Callers that can refuse ask `claim` first; this covers sessions
+        // this server just created.
+        if let Err(message) = self.claim(id) {
+            tracing::warn!(session = %id, "{message}");
+        }
         let mut sessions = lock(&self.inner.sessions);
         if let Some(existing) = sessions.get(&id) {
             return existing.clone();
@@ -1844,6 +2370,8 @@ impl SessionHub {
         let shared_store = Arc::clone(&template.store);
         let mut engine = template;
         engine.store = PinnedCreateStore::new(Arc::clone(&shared_store), pinned);
+        let secrets = SessionSecrets::default();
+        secrets.guard(&mut engine);
 
         // Wire this session's sinks onto the config clone: every delta,
         // tool event, and approval routes back here by session id.
@@ -1857,7 +2385,11 @@ impl SessionHub {
         let tool_hub = self.clone();
         config.on_tool_event = Some(Arc::new(move |activity: ToolActivity| {
             if let Some(handle) = tool_hub.handle(&id) {
-                handle.on_tool_activity(activity);
+                if let ToolActivity::Job { job } = &activity {
+                    tool_hub.on_job(&handle, job);
+                } else {
+                    handle.on_tool_activity(activity);
+                }
             }
         }));
         let approval_hub = self.clone();
@@ -1870,11 +2402,26 @@ impl SessionHub {
         if let Some(dir) = working_dir {
             config.working_dir = dir;
         }
+        // Each session has its own switch (the template's is shared by
+        // clone), and a mode saved with the session applies when stricter.
+        config.approval_hold = teumi_core::ApprovalHold::default();
+        if let Some(saved) = shared_store.saved_approval_mode(id) {
+            let mode = config.approvals.mode;
+            if saved.stricter(mode) != mode {
+                config.approvals.mode = saved;
+                config.approvals.mode_defaulted = false;
+            }
+        }
         // One steer inbox per session, owned by the handle. The engine
         // drains it between model turns; `SetConfig` clones this config
         // (apply_config), so the inbox survives config patches.
         let steer = Arc::new(SteerInbox::new());
         config.steer = Some(Arc::clone(&steer));
+        // A command left in the background goes on between runs; the hub
+        // wakes the session when it ends (`on_job`).
+        config.jobs_outlive_run = true;
+        // The template's switch would hold every session.
+        config.pause = Default::default();
         engine.config = config;
 
         let (tx, _) = broadcast::channel(CHANNEL_CAPACITY);
@@ -1889,7 +2436,9 @@ impl SessionHub {
             aborted: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             deleting: AtomicBool::new(false),
+            rewinding: AtomicBool::new(false),
             shared_store,
+            secrets,
             approval_timeout: Mutex::new(default_approval_timeout()),
             allow_rest: AtomicBool::new(false),
             allow_tools: Mutex::new(std::collections::HashSet::new()),
@@ -1911,6 +2460,7 @@ impl SessionHub {
             context: Mutex::new(None),
             workspace_dirty: Mutex::new(None),
             wake: Mutex::new(None),
+            subtasks: Mutex::new(Vec::new()),
         });
         sessions.insert(id, Arc::clone(&handle));
         handle
@@ -1955,6 +2505,9 @@ impl SessionHub {
         if handle.deleting.load(Ordering::Relaxed) {
             return Err(format!("session {id} is being deleted"));
         }
+        if handle.rewinding.load(Ordering::Relaxed) {
+            return Err("the session is being rewound; send it again".to_string());
+        }
         {
             let _order = lock(&handle.gate_order);
             handle.aborted.store(false, Ordering::Relaxed);
@@ -1966,6 +2519,7 @@ impl SessionHub {
         // "Allow all" is sticky for the rest of the RUN only (AGENTS.md
         // interaction semantics): a new run starts un-approved.
         handle.allow_rest.store(false, Ordering::Relaxed);
+        handle.set_paused(false);
         // Busy before the task can run, so a child ask from its first turn
         // already sees a live run (approve_gate's run-end check).
         handle.busy.store(true, Ordering::Relaxed);
@@ -2002,6 +2556,46 @@ impl SessionHub {
         let _ = self.inner.run_starter.set(starter);
     }
 
+    /// A background shell command of this session started or settled. A
+    /// settled one notifies, and wakes the agent when no run is live to pick
+    /// the notice up. It does not wake a session whose last run the user
+    /// interrupted, one that waits on a plan decision, or one whose command
+    /// the user stopped: there the notice waits for the next message.
+    fn on_job(&self, handle: &Arc<SessionHandle>, job: &teumi_core::BackgroundJob) {
+        use teumi_core::JobState;
+        {
+            // Listed under the seq lock, so frames arrive in list order.
+            let mut seq = lock(&handle.seq);
+            let jobs = teumi_core::jobs::list(handle.id);
+            handle.publish_locked(&mut seq, Payload::JobsChanged { jobs });
+        }
+        let ok = match job.state {
+            JobState::Running | JobState::Stopped => return,
+            JobState::Exited { code } => code == Some(0),
+        };
+        handle.publish(Payload::Notify {
+            kind: if ok {
+                NotifyKind::Done
+            } else {
+                NotifyKind::Failed
+            },
+            text: notify_job_text(&job.id, ok),
+        });
+        let idle = {
+            let slot = lock(&handle.run);
+            slot.is_none()
+                && !handle.aborted.load(Ordering::Relaxed)
+                && !handle.deleting.load(Ordering::Relaxed)
+                && !handle.rewinding.load(Ordering::Relaxed)
+                && !handle.plan_pending()
+        };
+        // The notice itself stays queued until a run takes it, so losing a
+        // race against a submit here loses nothing.
+        if idle && teumi_core::jobs::has_notices(handle.id) {
+            self.start_queued(handle.id, teumi_core::jobs::wake_text());
+        }
+    }
+
     /// Whether a run starter has been installed.
     pub fn has_run_starter(&self) -> bool {
         self.inner.run_starter.get().is_some()
@@ -2031,6 +2625,16 @@ impl SessionHub {
             .values()
             .filter_map(|handle| handle.wake_wire().map(|wire| (handle.id, wire)))
             .collect()
+    }
+
+    /// This server decides about the session's row in the wake registry.
+    pub(crate) fn own_wake_row(&self, id: SessionId) {
+        lock(&self.inner.wake_owner).insert(id);
+    }
+
+    /// Whether the session's row in the wake registry is this server's.
+    pub(crate) fn owns_wake_row(&self, id: &SessionId) -> bool {
+        lock(&self.inner.wake_owner).contains(id)
     }
 
     /// Hold a message for the session's next run (see
@@ -2083,10 +2687,15 @@ impl SessionHub {
     /// check and the fence happen under one run-slot lock, so a submit
     /// cannot begin a run between the check and the removal.
     pub fn begin_delete(&self, id: SessionId) -> Result<(), String> {
+        self.claim(id)?;
         let handle = self.ensure_session(id, None);
         let slot = lock(&handle.run);
         if slot.is_some() {
             return Err("session is running - interrupt it before deleting".to_string());
+        }
+        handle.no_subtasks()?;
+        if handle.rewinding.load(Ordering::Relaxed) {
+            return Err("the session is being rewound; try again".to_string());
         }
         handle.deleting.store(true, Ordering::Relaxed);
         drop(slot);
@@ -2101,8 +2710,10 @@ impl SessionHub {
         }
     }
 
-    /// The session is gone from the store: drop its live handle.
+    /// The session is gone from the store: drop its live handle and stop
+    /// its background commands.
     pub fn finish_delete(&self, id: SessionId) {
+        teumi_core::jobs::forget(id);
         self.remove(&id);
     }
 
@@ -2122,12 +2733,17 @@ impl SessionHub {
     }
 }
 
+/// How long counting the changed paths may take.
+const WORKSPACE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The number of changed paths in `dir`'s git working tree (the lines of
 /// `git status --porcelain`), or `None` when `dir` is not a repository or
 /// git cannot run.
 fn changed_paths(dir: &std::path::Path) -> Option<u32> {
     let output = std::process::Command::new("git")
-        .args(["status", "--porcelain"])
+        .args(["status", "--porcelain", "--"])
+        // Not into network drives mounted inside the tree.
+        .args(teumi_core::fsguard::git_excludes(dir))
         .current_dir(dir)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -2204,6 +2820,13 @@ pub(crate) fn notify_failed_text(error: &str) -> String {
 /// wording, `sub-agent <label> finished` or `... failed`.
 pub(crate) fn notify_agent_text(label: &str, ok: bool) -> String {
     teumi_view::agent_finished_text(label, ok)
+}
+
+/// Notify text for a settled background command. Its command line never goes
+/// here: the text becomes a phone push.
+pub(crate) fn notify_job_text(id: &str, ok: bool) -> String {
+    let verdict = if ok { "finished" } else { "failed" };
+    format!("background command {id} {verdict}")
 }
 
 /// Notify text for a fired wake: the first 80 chars of its prompt.
@@ -2838,6 +3461,92 @@ mod tests {
         assert!(starts.try_recv().is_err(), "starter must not run");
     }
 
+    /// A background command of `id`, settled with `code` through the
+    /// session's own sink, as the `bash` tool does it.
+    fn settle_job(handle: &SessionHandle, code: i32) {
+        let (stop, _stopped) = tokio::sync::oneshot::channel();
+        let sink = handle.engine_cell().config.on_tool_event.clone();
+        let job = teumi_core::jobs::register(
+            handle.id,
+            "make all",
+            "/nonexistent.log".into(),
+            None,
+            stop,
+            sink,
+        );
+        teumi_core::jobs::settle(
+            handle.id,
+            &job,
+            teumi_core::JobState::Exited { code: Some(code) },
+        );
+    }
+
+    #[tokio::test]
+    async fn a_background_command_that_ends_wakes_an_idle_session() {
+        let hub = test_hub();
+        let mut starts = recording_starter(&hub);
+        let id = SessionId::new_v4();
+        let handle = hub.ensure_session(id, None);
+        let mut rx = handle.tx.subscribe();
+        settle_job(&handle, 1);
+        let (started, text) = starts.try_recv().expect("woken");
+        assert_eq!(started, id);
+        assert!(text.starts_with(teumi_types::JOB_NOTICE_PREFIX), "{text}");
+        assert!(
+            teumi_core::jobs::has_notices(id),
+            "the details wait for the run to take them"
+        );
+        for state in ["running", "exited"] {
+            let frame = rx.try_recv().expect("a jobs frame");
+            let json: serde_json::Value = serde_json::from_str(&frame.json).unwrap();
+            assert_eq!(json["type"], "jobs_changed");
+            assert_eq!(json["jobs"][0]["state"]["kind"], state);
+        }
+        assert_eq!(handle.live_state().jobs.len(), 1, "a late client sees it");
+        // The push names no command line: it can hold a secret.
+        let frame = rx.try_recv().expect("a notify frame");
+        let json: serde_json::Value = serde_json::from_str(&frame.json).unwrap();
+        assert_eq!(json["type"], "notify");
+        assert_eq!(json["kind"], "failed");
+        assert_eq!(json["text"], "background command bg1 failed");
+        teumi_core::jobs::forget(id);
+    }
+
+    #[tokio::test]
+    async fn a_live_run_keeps_the_notice_and_a_late_one_starts_the_next_run() {
+        let hub = test_hub();
+        let mut starts = recording_starter(&hub);
+        let id = SessionId::new_v4();
+        let handle = hub.ensure_session(id, None);
+        let (done, gate) = tokio::sync::oneshot::channel();
+        hub.start_run(id, gated_run(id, gate)).unwrap();
+        settle_job(&handle, 0);
+        assert!(starts.try_recv().is_err(), "the live run will take it");
+        // This run never looks: it was past its last look.
+        done.send(()).unwrap();
+        let (_, text) = starts.recv().await.expect("started after the run");
+        assert_eq!(text, teumi_core::jobs::wake_text());
+        teumi_core::jobs::forget(id);
+    }
+
+    #[tokio::test]
+    async fn after_an_interrupt_the_notice_waits_for_the_user() {
+        let hub = test_hub();
+        let mut starts = recording_starter(&hub);
+        let id = SessionId::new_v4();
+        let handle = hub.ensure_session(id, None);
+        hub.start_run(id, parked_run(id)).unwrap();
+        handle.interrupt();
+        settle_job(&handle, 0);
+        assert!(starts.try_recv().is_err(), "the user said stop");
+        assert!(teumi_core::jobs::has_notices(id));
+        hub.finish_delete(id);
+        assert!(
+            !teumi_core::jobs::has_notices(id),
+            "deleted with the session"
+        );
+    }
+
     fn plan_items() -> Vec<PlanItem> {
         vec![PlanItem {
             text: "add the parser".into(),
@@ -3046,6 +3755,45 @@ mod tests {
         let template = lock(&hub.inner.template).clone().expect("template");
         let choice = template.selector.select(&any_select_request());
         assert_eq!(choice.reason, teumi_core::PINNED_DEFAULT_REASON);
+    }
+
+    /// An agent file's instructions join the session's own role, the next
+    /// agent's replace them, and clearing brings the role back.
+    #[test]
+    fn an_agent_files_instructions_apply_to_the_session() {
+        let agent = |text: &str| teumi_core::PersonaSpec {
+            instructions: Some(text.into()),
+            ..Default::default()
+        };
+        let hub = SessionHub::empty();
+        hub.set_engine(Engine {
+            selector: Arc::new(StaticSelector::new("mock-model", "mock")),
+            providers: Default::default(),
+            tools: Arc::new(ToolRegistry::new()),
+            store: Arc::new(InMemoryStore::new()),
+            config: EngineConfig {
+                role_prompt: "You lead.".into(),
+                personas: [
+                    ("a".to_string(), agent("Review.")),
+                    ("b".to_string(), agent("Plan.")),
+                ]
+                .into(),
+                ..EngineConfig::default()
+            },
+        });
+        let handle = hub.ensure_session(SessionId::new_v4(), None);
+        let role_after = |name: &str| {
+            handle
+                .apply_config(&ConfigPatch {
+                    persona: Some(name.into()),
+                    ..ConfigPatch::default()
+                })
+                .unwrap();
+            handle.engine_cell().config.role_prompt.clone()
+        };
+        assert_eq!(role_after("a"), "You lead.\n\nReview.");
+        assert_eq!(role_after("b"), "You lead.\n\nPlan.");
+        assert_eq!(role_after(""), "You lead.");
     }
 
     /// A persona switch is remembered for the live state (the picker's

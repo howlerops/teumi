@@ -16,7 +16,9 @@
 //!   protocol snapshot).
 
 pub mod agents;
+pub mod diff;
 pub mod errors;
+pub mod export;
 pub mod gen_ui;
 pub mod slash;
 
@@ -59,6 +61,15 @@ pub fn wake_label(next_at_unix: u64, now_unix: u64) -> String {
 
 /// The attach control's label (web; the terminal attaches with Ctrl+V).
 pub const ATTACH_LABEL: &str = "attach";
+
+/// Shown once per session when yolo stops because somebody who is not at
+/// this machine started to use it (both targets).
+pub const GUEST_ASK_NOTE: &str =
+    "this session is in use from another device, so it asks before each step now; /mode yolo turns that off";
+
+/// Shown once per user, the first time Teumi runs in yolo mode.
+pub const YOLO_FIRST_RUN_NOTE: &str =
+    "Teumi runs commands and edits files without asking (yolo mode); /mode ask or --approval-mode ask changes that";
 
 /// The confirmation a `/model <name>` switch shows (both targets).
 pub fn model_pinned_note(model: &str) -> String {
@@ -326,6 +337,8 @@ pub fn harness_note_rows(text: &str) -> Vec<String> {
         "verification kept failing, escalated for one re-check".to_string()
     } else if trimmed.starts_with("An independent review") {
         "review found issues, the model is fixing them".to_string()
+    } else if trimmed.starts_with(teumi_types::RETRY_PREFIX) {
+        "retrying the last turn".to_string()
     } else {
         let first = trimmed.lines().next().unwrap_or_default().trim();
         let short: String = first.chars().take(100).collect();
@@ -442,6 +455,57 @@ pub fn sanitize_display(s: &str) -> String {
         .collect()
 }
 
+/// `text` with nothing in it a terminal would act on: tabs become four
+/// spaces (as in tool output), and escape sequences and the other control
+/// characters go; line breaks stay. A raw tab in a painted row moves the
+/// terminal's cursor on while the painter counts one column, so the rest
+/// of the row lands beside its cells and is never cleaned up.
+pub fn terminal_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(|c: char| c.is_control() && c != '\n') {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' => out.push(c),
+            '\t' => out.push_str("    "),
+            // CSI: `ESC [`, then everything up to its final byte.
+            '\u{1b}' if chars.peek() == Some(&'[') => {
+                chars.next();
+                while let Some(&next) = chars.peek() {
+                    if next == '\n' {
+                        break; // cut short: keep the line break
+                    }
+                    chars.next();
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            // OSC: `ESC ]` up to BEL or `ESC \`.
+            '\u{1b}' if chars.peek() == Some(&']') => {
+                while let Some(&next) = chars.peek() {
+                    if next == '\n' {
+                        break;
+                    }
+                    chars.next();
+                    if next == '\u{7}' {
+                        break;
+                    }
+                    if next == '\u{1b}' {
+                        chars.next_if_eq(&'\\');
+                        break;
+                    }
+                }
+            }
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.into()
+}
+
 /// The one-line approval prompt text (AGENTS.md D7): the essential
 /// argument first (`bash` -> the command, `write`/`edit` -> the path,
 /// anything else -> compact JSON), sanitized, capped at `max` chars. A
@@ -548,8 +612,12 @@ pub fn agent_state_word(state: AgentState) -> &'static str {
 /// (PROTOCOL_V2 section 4): `sub-agent <label> finished` or `... failed`.
 pub fn agent_finished_text(label: &str, ok: bool) -> String {
     let verdict = if ok { "finished" } else { "failed" };
-    format!("sub-agent {label} {verdict}")
+    format!("{AGENT_NOTIFY_PREFIX}{label} {verdict}")
 }
+
+/// How [`agent_finished_text`] starts, so a client can tell a sub-agent's end
+/// from an event that waits for the user.
+pub const AGENT_NOTIFY_PREFIX: &str = "sub-agent ";
 
 /// Wall-clock epoch milliseconds (elapsed-time rendering without
 /// `Instant`, which is not serde-safe).
@@ -732,7 +800,7 @@ impl ActivityTracker {
                 }
             }
             // Background settlement is a push (AgentFinished), not a row change.
-            ToolActivity::BackgroundFinished { .. } => {}
+            ToolActivity::BackgroundFinished { .. } | ToolActivity::Job { .. } => {}
         }
     }
 
@@ -1083,8 +1151,20 @@ impl ReplayFolder {
             SessionEvent::Task { text } => {
                 self.flush_tools();
                 self.flush_turn();
-                self.entries
-                    .push(TranscriptEntry::Task { text: text.clone() });
+                // A background command woke the session, or `/retry` ran the
+                // last request again: the harness speaks, not the user.
+                self.entries.push(
+                    if text.starts_with(teumi_types::JOB_NOTICE_PREFIX)
+                        || text.starts_with(teumi_types::RETRY_PREFIX)
+                    {
+                        TranscriptEntry::User { text: text.clone() }
+                    } else {
+                        // `/skill-name` shows as typed, without the skill.
+                        TranscriptEntry::Task {
+                            text: teumi_types::typed_task(text).to_string(),
+                        }
+                    },
+                );
             }
             SessionEvent::UserShell {
                 command,
@@ -1113,9 +1193,24 @@ impl ReplayFolder {
                         .content
                         .trim_start()
                         .starts_with("Before finishing:");
-                    self.entries.push(TranscriptEntry::User {
-                        text: message.content.clone(),
-                    });
+                    // What a `/subtask` answers is for the user as well.
+                    let (note, answer) = match message.content.split_once("\n\n") {
+                        Some(parts)
+                            if teumi_types::SUBTASK_NOTICE_PREFIXES
+                                .iter()
+                                .any(|prefix| parts.0.starts_with(prefix)) =>
+                        {
+                            parts
+                        }
+                        _ => (message.content.as_str(), ""),
+                    };
+                    self.entries
+                        .push(TranscriptEntry::User { text: note.into() });
+                    if !answer.is_empty() {
+                        self.entries.push(TranscriptEntry::Assistant {
+                            text: answer.into(),
+                        });
+                    }
                 }
                 teumi_types::Role::Assistant => {
                     self.flush_tools();
@@ -1194,6 +1289,8 @@ impl ReplayFolder {
                 }
                 self.shown_model = Some(model.clone());
             }
+            // Counted in the session's total, not in a turn's line.
+            SessionEvent::Usage { model, .. } if teumi_types::is_side_usage(model) => {}
             SessionEvent::Usage { model, usage } => {
                 self.flush_tools();
                 self.calls.push(TurnCall {
@@ -1235,6 +1332,13 @@ impl ReplayFolder {
                 self.flush_tools();
                 self.entries
                     .push(TranscriptEntry::Note { text: text.clone() });
+            }
+            SessionEvent::Rewound { files, .. } => {
+                self.flush_tools();
+                self.flush_turn();
+                self.entries.push(TranscriptEntry::Note {
+                    text: rewound_note(files),
+                });
             }
             // A per-call trace prices and times the call just counted; the
             // run's terminal record closes the turn's footer.
@@ -1323,7 +1427,7 @@ impl ReplayFolder {
 /// (moved doc: see [`ReplayFolder`] for the incremental form)
 pub fn replay(events: &[SessionEvent]) -> Vec<TranscriptEntry> {
     let mut folder = ReplayFolder::new();
-    for event in events {
+    for event in teumi_types::branch::live_events(events).iter() {
         folder.push(event);
     }
     folder.into_entries()
@@ -1334,11 +1438,27 @@ pub fn replay(events: &[SessionEvent]) -> Vec<TranscriptEntry> {
 /// log) still gets its footer.
 pub fn replay_idle(events: &[SessionEvent]) -> Vec<TranscriptEntry> {
     let mut folder = ReplayFolder::new();
-    for event in events {
+    for event in teumi_types::branch::live_events(events).iter() {
         folder.push(event);
     }
     folder.finish_turn();
     folder.into_entries()
+}
+
+/// The transcript row of a rewind: where the conversation goes on from is
+/// plain from the rows above it, so it names the files.
+pub fn rewound_note(files: &[String]) -> String {
+    const SHOWN: usize = 5;
+    match files.len() {
+        0 => "rewound".to_string(),
+        n => {
+            let mut names = files[..n.min(SHOWN)].join(", ");
+            if n > SHOWN {
+                names.push_str(&format!(" and {} more", n - SHOWN));
+            }
+            format!("rewound; files put back: {names}")
+        }
+    }
 }
 
 /// Sum every `Usage` event in a log (the cumulative token total a resumed
@@ -1411,6 +1531,35 @@ mod trim_stat_tests {
             call_id: "c".into(),
             outcome,
         }
+    }
+
+    #[test]
+    fn a_replay_leaves_out_what_a_rewind_left() {
+        let task = |text: &str| SessionEvent::Task { text: text.into() };
+        let events = vec![
+            task("one"),
+            task("two"),
+            SessionEvent::Rewound {
+                at: Some(1),
+                files: vec!["a.rs".into()],
+                note: String::new(),
+            },
+            task("three"),
+        ];
+        let rows: Vec<String> = replay(&events)
+            .iter()
+            .map(|entry| match entry {
+                TranscriptEntry::Task { text } | TranscriptEntry::Note { text } => text.clone(),
+                other => panic!("unexpected row {other:?}"),
+            })
+            .collect();
+        assert_eq!(rows, ["one", "rewound; files put back: a.rs", "three"]);
+        let many: Vec<String> = (0..7).map(|n| format!("f{n}")).collect();
+        assert_eq!(
+            rewound_note(&many),
+            "rewound; files put back: f0, f1, f2, f3, f4 and 2 more"
+        );
+        assert_eq!(rewound_note(&[]), "rewound");
     }
 
     #[test]
@@ -2346,10 +2495,39 @@ mod shell_tests {
     }
 
     #[test]
+    fn a_subtasks_answer_reads_as_one_and_side_costs_make_no_turn() {
+        let said = |text: &str| SessionEvent::Message {
+            parent_id: None,
+            message: teumi_types::Message::user(text),
+        };
+        let used = |model: &str| SessionEvent::Usage {
+            model: model.into(),
+            usage: Usage::default(),
+        };
+        let entries = replay(&[
+            used("btw (m)"),
+            used("subtask (m)"),
+            said("[subtask finished] add tests\n\nAdded two.\n\nBoth pass."),
+        ]);
+        assert!(
+            matches!(&entries[..], [TranscriptEntry::User { text }, TranscriptEntry::Assistant { text: answer }]
+                if text == "[subtask finished] add tests" && answer == "Added two.\n\nBoth pass."),
+            "{entries:?}"
+        );
+    }
+
+    #[test]
     fn old_task_encoded_shell_text_still_replays_as_a_task() {
         let text = "Shell command run by the user with `!` (not a model tool call):\n$ ls\nx";
         let entries = replay(&[SessionEvent::Task { text: text.into() }]);
         assert!(matches!(&entries[..], [TranscriptEntry::Task { .. }]));
+    }
+
+    #[test]
+    fn a_background_command_that_wakes_the_session_is_not_the_users_words() {
+        let text = format!("{} finished] Go on.", teumi_types::JOB_NOTICE_PREFIX);
+        let entries = replay(&[SessionEvent::Task { text: text.clone() }]);
+        assert!(matches!(&entries[..], [TranscriptEntry::User { text: t }] if *t == text));
     }
 }
 
@@ -2439,6 +2617,31 @@ mod harness_note_tests {
 #[cfg(test)]
 mod tool_block_tests {
     use super::*;
+
+    #[test]
+    fn terminal_text_drops_what_a_terminal_would_act_on() {
+        assert!(matches!(
+            terminal_text("a b\nc"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            terminal_text("\tif x {\n\t\ty\r\n}"),
+            "    if x {\n        y\n}"
+        );
+        assert_eq!(
+            terminal_text("\u{1b}[1;31mred\u{1b}[0m \u{7}bell"),
+            "red bell"
+        );
+        assert_eq!(
+            terminal_text("\u{1b}]8;;https://x\u{1b}\\link\u{1b}]8;;\u{7}!"),
+            "link!"
+        );
+        assert_eq!(terminal_text("cut \u{1b}[12\nnext"), "cut \nnext");
+        assert_eq!(
+            terminal_text("\u{26a0}\u{fe0f} kept"),
+            "\u{26a0}\u{fe0f} kept"
+        );
+    }
     use serde_json::json;
 
     #[test]

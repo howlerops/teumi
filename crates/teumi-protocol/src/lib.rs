@@ -19,8 +19,8 @@ pub mod client;
 
 use serde::{Deserialize, Serialize};
 use teumi_types::{
-    AgentState, Attachment, Effort, ModelRoles, Phase, PlanItem, RunSummary, SandboxPolicy,
-    SessionEvent, StreamDelta, ToolActivity, ToolCall, Usage,
+    AgentState, Attachment, BackgroundJob, Effort, ModelRoles, Phase, PlanItem, RunSummary,
+    SandboxPolicy, SessionEvent, SideTurn, StreamDelta, ToolActivity, ToolCall, Usage,
 };
 use teumi_view::ToolEvent;
 use uuid::Uuid;
@@ -193,6 +193,13 @@ pub enum Payload {
     /// such live child exists. A kill while an approval ask of that child is
     /// pending takes effect when the ask is answered or times out.
     KillAgent { session_id: Uuid, agent: String },
+    /// Stop one background shell command of the session (PROTOCOL_V2
+    /// section 13). `JobsChanged` follows once its processes are gone.
+    /// Errors (requester only) when it does not exist or has already ended.
+    StopJob { session_id: Uuid, job: String },
+    /// Ask for the end of a background command's output; answered by
+    /// `JobOutput` to the requester only.
+    GetJobOutput { session_id: Uuid, job: String },
     /// Send a message to a RUNNING session: it is injected at the next safe
     /// boundary (between model turns, after pending tool results) and the
     /// run continues. An idle session refuses it (submit instead). Replies
@@ -213,7 +220,13 @@ pub enum Payload {
     /// (error "session busy - compact when idle"). Replies with a correlated
     /// `Note` (`compacted: N -> M tokens`, or the nothing-to-compact note),
     /// then `ContextChanged` with the refreshed gauge.
-    Compact { session_id: Uuid },
+    /// `focus` (additive) is what the summary must keep in detail, in the
+    /// user's words; absent on older clients.
+    Compact {
+        session_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<String>,
+    },
     /// Arm a scheduled wake for the session (H5a). One wake per session: a
     /// new one replaces the old. Exactly one of `after_minutes` (one-shot,
     /// 1..=10080) or `every_minutes` (recurring, 5..=10080) must be set, and
@@ -285,6 +298,21 @@ pub enum Payload {
     /// Permanently delete a session (store-level). Refused while the
     /// session's run is active; answered by a correlated `note`.
     DeleteSession { session_id: Uuid },
+    /// The session as a Markdown document (`/export`), built from its whole
+    /// log. Answered to the requester by `session_export`.
+    ExportSession { session_id: Uuid },
+    /// Rename and/or pin a session; an absent field stays as it is. The title
+    /// is trimmed to one line of at most 120 characters and may not be empty.
+    /// Works while a run is active. Answered by a correlated `note`; the
+    /// client lists the sessions again for the new row. UI effect: the
+    /// session's row (its title, and pinned rows first).
+    UpdateSession {
+        session_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned: Option<bool>,
+    },
     /// Create a task: a new session bound to a fresh git worktree and
     /// branch off `base` (default HEAD of the server's repo). Answered by
     /// a correlated `task_created`.
@@ -361,11 +389,22 @@ pub enum Payload {
     /// any other unknown `/word` is a local notice. Absent on servers that
     /// predate it, which reads as an empty list. The list is read once per
     /// connection: a command added later shows after a reconnect.
+    /// `approval_mode` is the mode a session this connection starts would
+    /// begin in. Clients show it on the status surface until a session is
+    /// attached (its snapshot then says). Absent on servers that predate it,
+    /// which start in `ask`.
     Welcome {
         server_version: String,
         protocol: u32,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         commands: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_mode: Option<ApprovalModeWire>,
+        /// The same names with a line on what each does, and the skills a
+        /// user may start with `/name` (additive). Clients that read it use
+        /// it in place of `commands`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        command_rows: Vec<CommandWire>,
     },
     /// Full or incremental catch-up state for an `attach`: replayable
     /// persisted events plus the live (non-persisted) view.
@@ -466,6 +505,24 @@ pub enum Payload {
         ok: bool,
         brief: String,
     },
+    /// The session's background shell commands, oldest first, settled ones
+    /// included (PROTOCOL_V2 section 13); sent whenever one starts or ends.
+    /// UI effect: SET the command rows of the tasks screen and the running
+    /// count on the status surface. Snapshot's `LiveState.jobs` seeds them.
+    JobsChanged { jobs: Vec<BackgroundJob> },
+    /// Answer to `export_session`: a suggested file name (a bare name, no
+    /// folder) and the whole session as Markdown. Private (`!!`) commands and
+    /// tool output are left out. UI effect: the client saves it as a file.
+    SessionExport { name: String, markdown: String },
+    /// Answer to `get_job_output`: the last lines of the command's output,
+    /// without terminal escapes. `cut` says earlier output was left out.
+    /// UI effect: replaces the output shown under the selected command.
+    JobOutput {
+        job: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cut: bool,
+    },
     /// Config mutated (echo of the applied patch).
     /// UI effect: a `phase` in the patch updates the phase label on the
     /// status surface (`plan` / `build`); a `rules` list replaces the
@@ -554,6 +611,21 @@ pub enum Payload {
         provider: String,
         key: String,
     },
+    /// Give the session a secret (`value`), or take it away (`value`
+    /// absent). Its shell commands get it as the environment variable
+    /// `name`; the model, the session log and every client see
+    /// `[secret <name>]` where the value would stand. It is held in the
+    /// server's memory only: a restart forgets it. A value is refused over a
+    /// remote-control tunnel (it would pass the bridge); taking one away is
+    /// not. Answered by a correlated `note`, or an `error` that says why
+    /// not. UI effect (every client, through `config_changed`'s `secrets`):
+    /// the names listed under `/secret`.
+    SetSecret {
+        session_id: Uuid,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+    },
     /// Remove a provider's saved credential: the API key line in Teumi's
     /// env file and Teumi's own stored sign-in tokens. Never another
     /// tool's files; a credential that only another tool holds is refused.
@@ -602,7 +674,186 @@ pub enum Payload {
     /// empty name clears the persona (back to the default prompt and lists;
     /// a no-op when none is set).
     /// Each row carries a one-line summary, never the full system prompt.
-    Personas { personas: Vec<PersonaWire> },
+    /// `styles` (additive) are the output styles `/style` picks from, sorted
+    /// by name: switched with `ConfigPatch.style`, the current one marked
+    /// from `LiveState.style`.
+    Personas {
+        personas: Vec<PersonaWire>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        styles: Vec<StyleWire>,
+    },
+    /// Ask for the skills of a session's directory (the server's own when
+    /// `session_id` is absent), answered by `skills`. Clients send it when
+    /// the `/skills` screen opens.
+    SkillsReq {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+    },
+    /// The reply to `skills_req` and `set_skill_hidden`. UI effect (every
+    /// client): the `/skills` screen replaces its list, in the order given
+    /// (project, personal, built-in), and the slash popup takes
+    /// `command_rows` as `welcome` gives them.
+    Skills {
+        skills: Vec<SkillWire>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        command_rows: Vec<CommandWire>,
+    },
+    /// Hide a skill from the model, or show it again. Saved in config.toml
+    /// (`[skills] hidden`) and applied to every session's next run; `/name`
+    /// keeps working. Answered by `skills`.
+    SetSkillHidden {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        name: String,
+        hidden: bool,
+    },
+    /// `/reload`: read config.toml, agents and MCP servers again without a
+    /// restart. Answered by `reloaded` or `error` (nothing changed then).
+    Reload {},
+    /// The reply to `reload`. `text` says what is loaded now. UI effect
+    /// (every client): shows it as a note and takes `command_rows` as
+    /// `welcome` gives them.
+    Reloaded {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        command_rows: Vec<CommandWire>,
+    },
+    /// Ask where a session can go back to, answered by `rewind_points`.
+    /// Clients send it when the `/rewind` screen opens.
+    RewindPointsReq { session_id: Uuid },
+    /// The reply to `rewind_points_req`. UI effect (every client): the
+    /// `/rewind` screen lists `points` in the order given (the
+    /// conversation's messages, newest first, then the branches earlier
+    /// rewinds left).
+    RewindPoints {
+        session_id: Uuid,
+        points: Vec<RewindPointWire>,
+    },
+    /// Go back to just before log event `at` (a `rewind_points` row): the
+    /// conversation, the files, or both. Refused while a run is active.
+    /// Answered by `rewound`; every attached client gets a fresh `snapshot`.
+    Rewind {
+        session_id: Uuid,
+        at: u64,
+        conversation: bool,
+        files: bool,
+    },
+    /// The reply to `rewind`. UI effect: `text` as a note, and `prompt` (the
+    /// message the conversation is back before) goes into an empty composer,
+    /// to send again or change. A client that asked nothing never gets it.
+    Rewound {
+        session_id: Uuid,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+    },
+    /// Ask something beside the conversation (`/btw`): answered from what the
+    /// session knows, while a run goes on or not, without a trace in the
+    /// conversation. The server keeps nothing: `earlier` is the side
+    /// conversation so far, which the client holds. Answered by one
+    /// `btw_answer`.
+    Btw {
+        session_id: Uuid,
+        question: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        earlier: Vec<SideTurn>,
+    },
+    /// The reply to `btw`, to the asker only. `error` stands in for an
+    /// `answer` that could not be had. UI effect: the side conversation
+    /// shows it under `question`.
+    BtwAnswer {
+        question: String,
+        #[serde(default)]
+        answer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Where the conversation stands, in one sentence (`/recap`); answered
+    /// by a correlated `note`.
+    Recap { session_id: Uuid },
+    /// A fresh session that starts from a summary of this one (`/handoff`),
+    /// written with `focus` in mind when given. This session stays as it is.
+    /// Answered by `handoff_ready`.
+    Handoff {
+        session_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<String>,
+    },
+    /// The reply to `handoff`. UI effect: the client opens `session_id`, the
+    /// fresh session, and shows `text` as a note.
+    HandoffReady { session_id: Uuid, text: String },
+    /// Give `task` to a copy of the session's agent, which knows the
+    /// conversation so far and works beside it (`/subtask`). It is a swarm
+    /// row like any sub-agent (`steer_agent` and `kill_agent` take it), goes
+    /// on when the session's run ends, and settles with `agent_finished`;
+    /// the session's agent is told the result. Answered by a `note`.
+    Subtask { session_id: Uuid, task: String },
+    /// Have a change reviewed in a fresh context (`/review`), beside the
+    /// session. `what` is what the user typed: `security` first looks for
+    /// security problems only, then a pull request, a branch, a commit or a
+    /// range (nothing: the uncommitted changes, or the branch), and the rest
+    /// says what to look at. A swarm row like a `subtask`; the ranked findings
+    /// join the conversation. Answered by a `note`.
+    Review { session_id: Uuid, what: String },
+    /// Ask for a change's diff (`/diff`); `what` names it as in `review`,
+    /// without `security` or a note. Answered by `diff`.
+    DiffReq { session_id: Uuid, what: String },
+    /// The reply to `diff_req`: what the change is and its unified diff. UI
+    /// effect: the diff screen shows it. `cut` says the end is missing.
+    Diff {
+        title: String,
+        diff: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cut: bool,
+    },
+    /// Ask for a page to read (`/release-notes`). Answered by `page`. The
+    /// session is absent before the first message.
+    PageReq {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        page: PageKind,
+    },
+    /// The reply to `page_req`: lines of text, a heading starts with `#`. UI
+    /// effect: the reader screen shows it.
+    Page { title: String, text: String },
+    /// Prepare feedback about Teumi for its issues on GitHub (`/feedback`).
+    /// Posts nothing; answered by `feedback_draft`.
+    Feedback {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        text: String,
+    },
+    /// The reply to `feedback`: exactly what would be posted, and the issues
+    /// that may say it already. UI effect: a list to pick from; nothing goes
+    /// out before the user picks. Without `can_post` a pick opens the browser.
+    FeedbackDraft {
+        title: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        matches: Vec<FeedbackMatch>,
+        can_post: bool,
+        /// What went wrong while looking, if anything.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// Post the draft as a new issue, or as a comment on `issue`. It is
+    /// public and carries the user's GitHub name. Answered by a `note`.
+    SendFeedback {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        title: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issue: Option<u32>,
+    },
+    /// Hold the session's agent and every sub-agent before their next step,
+    /// or let them go on (`/pause`). Refused while nothing runs; a run that
+    /// starts, and one that ends with nothing left beside it, lifts it.
+    /// Answered to everyone by `pause_changed`.
+    Pause { session_id: Uuid, paused: bool },
+    /// The session is held, or no longer. UI effect: SET the paused label on
+    /// the status surface. Snapshot's `LiveState.paused` seeds it.
+    PauseChanged { paused: bool },
     /// An informational toast/scrollback note (slash-command results).
     Note { text: String },
     /// Answer to `ping`.
@@ -634,6 +885,14 @@ pub enum Decision {
     /// which covers every tool, for the rest of the run only. UI effect:
     /// label `allow <tool> for session`, key `s` in the terminal.
     AllowTool,
+    /// Execute this call and remember its command for the project: the same
+    /// command no longer asks, in any session there, until it is removed
+    /// (`ConfigPatch.forget_command`). Only for `bash` calls that
+    /// `teumi_types::remember::offer` has an answer for, and only where
+    /// `LiveState.remembered` is present. It is resolved as `allow_once`.
+    /// UI effect: label `always allow <command> in this project`, key `c`
+    /// in the terminal.
+    AllowCommand,
     Deny,
 }
 
@@ -648,7 +907,8 @@ pub enum PlanDecision {
 }
 
 impl Decision {
-    /// Every decision, in protocol order (approval sheet and strip rows).
+    /// The decisions every approval offers, in protocol order (approval
+    /// sheet and strip rows). `AllowCommand` is offered per call.
     pub const ALL: [Decision; 4] = [
         Decision::AllowOnce,
         Decision::AllowAll,
@@ -662,6 +922,7 @@ impl Decision {
             Decision::AllowOnce => "allow once",
             Decision::AllowAll => "allow all",
             Decision::AllowTool => "allow tool for session",
+            Decision::AllowCommand => "always allow command in this project",
             Decision::Deny => "deny",
         }
     }
@@ -699,6 +960,11 @@ pub struct ConfigPatch {
     /// Persona switch (the /agent command).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persona: Option<String>,
+    /// Output style switch (the /style command): a style's name, or
+    /// `default` (or empty) for none. An unknown name rejects the patch.
+    /// Echoed in `ConfigChanged`; `LiveState.style` reports the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
     /// Standing goal prepended to submitted tasks (the /goal command).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<String>,
@@ -761,6 +1027,21 @@ pub struct ConfigPatch {
     /// status line says `output trim off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trim_output: Option<bool>,
+    /// Removes one remembered command of the session's project (an entry
+    /// of `LiveState.remembered`, as listed there). An entry that is not
+    /// there is no error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forget_command: Option<String>,
+    /// Server to client only (a client's value is dropped): the project's
+    /// remembered commands after an `allow_command` or a `forget_command`.
+    /// UI effect: replaces the commands listed in settings and what the
+    /// approvals that wait offer to remember.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remembered: Option<Vec<String>>,
+    /// Server to client only (a client's value is dropped): the names of the
+    /// session's secrets after a `set_secret`, never a value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<Vec<String>>,
 }
 
 /// The smallest context cap a `SetConfig` may set: below this the system
@@ -823,6 +1104,9 @@ pub struct SessionMetaWire {
     /// older servers (pre-grouping wire snapshots).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
+    /// The user pinned the session (additive): clients list it first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 /// One configured persona on the wire (a `personas` row). The server sends
@@ -843,6 +1127,90 @@ pub struct PersonaWire {
     /// `.teumi/agents`, `config.toml`, ...). Absent on older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+}
+
+/// One output style on the wire (a `personas` row for `/style`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyleWire {
+    pub name: String,
+    /// One line, sanitized for display. Empty when the style has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// Where it is defined (`built-in`, `.claude/output-styles`, ...).
+    pub source: String,
+}
+
+/// One `/name` the server expands: a project command or a skill.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandWire {
+    pub name: String,
+    /// One line, sanitized for display. Empty when the file has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+}
+
+/// A page a client can ask for (`page_req`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageKind {
+    /// What the latest releases of Teumi changed.
+    ReleaseNotes,
+}
+
+/// An issue that may already say what the feedback says.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackMatch {
+    pub number: u32,
+    pub title: String,
+    pub open: bool,
+}
+
+/// One place to go back to (a `rewind_points` row).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindPointWire {
+    /// What `rewind` takes.
+    pub at: u64,
+    /// The message, on one line and cut, sanitized for display. For a
+    /// branch, its last message.
+    pub text: String,
+    /// The user turn, as `fork` counts them; 0 for a branch.
+    #[serde(default, skip_serializing_if = "is_zero_turn")]
+    pub turn: u32,
+    /// How many messages a branch that a rewind left holds; absent for a
+    /// message of the conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<u32>,
+    /// Files that differ now from how they stood then.
+    #[serde(default, skip_serializing_if = "is_zero_turn")]
+    pub files: u32,
+}
+
+fn is_zero_turn(n: &u32) -> bool {
+    *n == 0
+}
+
+/// One skill (a `skills` row).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillWire {
+    pub name: String,
+    /// One line, sanitized for display. Empty when the file has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// Where it was found (`.claude/skills`, `~/.teumi/skills`, `built-in`).
+    pub source: String,
+    /// Estimated tokens its line costs in every request, 0 while hidden.
+    pub prompt_tokens: u64,
+    /// Estimated tokens its instructions cost when it is used.
+    pub body_tokens: u64,
+    /// The model does not see it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// The skill file itself hides it: `set_skill_hidden` cannot show it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden_by_file: bool,
+    /// Whether `/name` runs it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command: bool,
 }
 
 /// One changed file in a task's diff (from `git diff --numstat`).
@@ -1026,6 +1394,19 @@ pub struct LiveState {
     /// `RuleWire`). UI effect: replaces the rules listed in settings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<RuleWire>,
+    /// The commands the user allowed for good in the session's project, in
+    /// the order they were added (`teumi_types::remember` says what an
+    /// entry covers). Absent when the server cannot remember commands:
+    /// clients then never offer `allow_command`. UI effect: listed in
+    /// settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remembered: Option<Vec<String>>,
+    /// The names of the session's secrets (`set_secret`), never a value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
+    /// The session is held by `pause`. UI effect: the paused label.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     /// The session's run phase. UI effect: sets the phase label on the
     /// status surface through the same mapping ConfigChanged uses. Absent
     /// keeps the client's default (`build`).
@@ -1072,11 +1453,19 @@ pub struct LiveState {
     /// line on the status surface. Absent when no wake is armed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<WakeWire>,
+    /// Background shell commands (see `JobsChanged`). Omitted when empty;
+    /// older peers omit it and still parse.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<BackgroundJob>,
     /// The session's current persona name (`/agent <name>`), absent when
     /// none was switched to on this server. UI effect: marks the current
     /// row in the persona picker; a Snapshot replaces the client's value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persona: Option<String>,
+    /// The session's output style (`/style <name>`), absent when none is
+    /// set. UI effect: marks the current row in the style picker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
 }
 
 /// A scheduled wake on the wire (H5a): when it next fires and what it runs.
@@ -1256,6 +1645,8 @@ pub enum WireToolActivity {
         ok: bool,
         brief: String,
     },
+    /// Mirror of core `ToolActivity::Job`.
+    Job { job: BackgroundJob },
 }
 
 impl From<&ToolActivity> for WireToolActivity {
@@ -1335,6 +1726,7 @@ impl From<&ToolActivity> for WireToolActivity {
                 ok: *ok,
                 brief: brief.clone(),
             },
+            ToolActivity::Job { job } => Self::Job { job: job.clone() },
         }
     }
 }
@@ -1411,6 +1803,7 @@ impl From<WireToolActivity> for ToolActivity {
                 ok,
                 brief,
             },
+            WireToolActivity::Job { job } => Self::Job { job },
         }
     }
 }
@@ -1537,6 +1930,7 @@ mod tests {
                 session_id: parent,
                 turn: 2,
             }),
+            pinned: false,
         };
         let back: SessionMetaWire =
             serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
@@ -1702,12 +2096,20 @@ mod tests {
             role: None,
             payload: Payload::Personas {
                 personas: rows.clone(),
+                styles: vec![StyleWire {
+                    name: "concise".into(),
+                    summary: String::new(),
+                    source: "built-in".into(),
+                }],
             },
         };
         let tag = serde_json::to_value(&reply.payload).unwrap();
         assert_eq!(tag["type"], "personas");
         match roundtrip(&reply).payload {
-            Payload::Personas { personas } => assert_eq!(personas, rows),
+            Payload::Personas { personas, styles } => {
+                assert_eq!(personas, rows);
+                assert_eq!(styles[0].name, "concise");
+            }
             other => panic!("expected personas, got {other:?}"),
         }
         // An absent model and an empty summary stay off the wire.
@@ -1827,6 +2229,8 @@ mod tests {
                 server_version: "0.1.2".into(),
                 protocol: PROTOCOL_VERSION,
                 commands: Vec::new(),
+                approval_mode: None,
+                command_rows: Vec::new(),
             },
         );
         assert_roundtrip(&welcome);
@@ -1980,6 +2384,7 @@ mod tests {
             14,
             Payload::Compact {
                 session_id: session,
+                focus: None,
             },
         );
         assert_roundtrip(&compact);

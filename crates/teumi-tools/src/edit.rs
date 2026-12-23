@@ -47,7 +47,7 @@ impl Tool for EditTool {
         // symlinks, `..` and letter case cannot route around it. bash remains
         // the documented escape hatch (and is approval-gated).
         let resolved = match args.get("path").and_then(|v| v.as_str()) {
-            Some(raw) => match check_write_path(&ctx.working_dir, raw) {
+            Some(raw) => match check_write_path(ctx, raw) {
                 Ok(path) => Some(path),
                 Err(message) => return Ok(tool_err(NAME, message, MAX_BYTES)),
             },

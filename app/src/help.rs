@@ -97,6 +97,20 @@ pub fn bindings() -> Vec<Binding> {
             expect: || Routed::Nav(NavStep::AskMerge(0)),
         },
         Binding {
+            label: "x (tasks)",
+            what: "asks to stop the selected background command (y stops, n keeps it)",
+            key: Key::Char('x'),
+            chord: false,
+            alt: false,
+            facts: || {
+                with(|f| {
+                    f.screen = Screen::Tasks;
+                })
+            },
+            draft: "",
+            expect: || Routed::Nav(NavStep::AskStopJob(0)),
+        },
+        Binding {
             label: "enter (tasks)",
             what: "attaches the selected task's session and returns to chat",
             key: Key::Enter,
@@ -112,6 +126,46 @@ pub fn bindings() -> Vec<Binding> {
             expect: || Routed::Nav(NavStep::Attach(session_id())),
         },
         Binding {
+            label: "n / enter (diff)",
+            what: "pins a note on the selected line",
+            key: Key::Char('n'),
+            chord: false,
+            alt: false,
+            facts: || with(|f| f.screen = Screen::Diff),
+            draft: "",
+            expect: || Routed::Nav(NavStep::OpenForm(FormKind::DiffNote)),
+        },
+        Binding {
+            label: "d (diff)",
+            what: "takes the selected line's note off",
+            key: Key::Char('d'),
+            chord: false,
+            alt: false,
+            facts: || with(|f| f.screen = Screen::Diff),
+            draft: "",
+            expect: || Routed::Nav(NavStep::DiffDelete),
+        },
+        Binding {
+            label: "s (diff)",
+            what: "sends the notes to the agent and returns to chat",
+            key: Key::Char('s'),
+            chord: false,
+            alt: false,
+            facts: || with(|f| f.screen = Screen::Diff),
+            draft: "",
+            expect: || Routed::Nav(NavStep::DiffSend),
+        },
+        Binding {
+            label: "] / [ (diff)",
+            what: "the next and the previous file",
+            key: Key::Char(']'),
+            chord: false,
+            alt: false,
+            facts: || with(|f| f.screen = Screen::Diff),
+            draft: "",
+            expect: || Routed::Nav(NavStep::DiffFile(1)),
+        },
+        Binding {
             label: "ctrl+v",
             what: "paste an image from the clipboard as a chip for the next message",
             key: Key::Char('v'),
@@ -120,6 +174,30 @@ pub fn bindings() -> Vec<Binding> {
             facts: chat,
             draft: "",
             expect: || Routed::Action(UiAction::Paste),
+        },
+        Binding {
+            label: "alt+p or f3",
+            what: "switch the model for this session: type part of a name, enter picks (again closes)",
+            key: Key::Char('p'),
+            chord: false,
+            alt: true,
+            facts: chat,
+            draft: "half a message",
+            expect: || Routed::Nav(NavStep::Open(Screen::Models)),
+        },
+        Binding {
+            label: "p (sessions)",
+            what: "pins the selected session to the top of the list, or lets it go",
+            key: Key::Char('p'),
+            chord: false,
+            alt: false,
+            facts: || {
+                with(|f| {
+                    f.screen = Screen::Sessions;
+                })
+            },
+            draft: "",
+            expect: || Routed::Nav(NavStep::TogglePin(0)),
         },
         Binding {
             label: "shift+s (model picker)",
@@ -252,7 +330,7 @@ pub fn bindings() -> Vec<Binding> {
         },
         Binding {
             label: "shift+tab",
-            what: "flip the approval mode (ask / yolo)",
+            what: "step the approval mode (yolo / ask / deny); the status line shows the current one",
             key: Key::BackTab,
             chord: false,
             alt: false,
@@ -281,8 +359,8 @@ pub fn bindings() -> Vec<Binding> {
             expect: || Routed::Scroll(ScrollStep::Top),
         },
         Binding {
-            label: "y / a / s / n",
-            what: "decide the pending approval",
+            label: "y / a / s / c / n",
+            what: "decide the pending approval (c when it is offered)",
             key: Key::Char('y'),
             chord: false,
             alt: false,
@@ -555,8 +633,16 @@ pub fn bindings() -> Vec<Binding> {
 /// commands (the shared table rows, then the app's local rows).
 /// Bindings the terminal host handles before the router. Help lists them;
 /// the routing test does not (it cannot name a key event the router sees).
-pub const HOST_BINDINGS: &[(&str, &str)] =
-    &[("ctrl+c", "interrupt the running turn; a second press within 2 s, or when idle, quits")];
+pub const HOST_BINDINGS: &[(&str, &str)] = &[
+    ("ctrl+c", "interrupt the running turn; a second press within 2 s, or when idle, quits"),
+    ("ctrl+l", "draw the whole screen again"),
+    ("wheel", "scrolls the chat, the tool panel or the help; it never recalls a message"),
+    ("drag", "selects text and copies it; a double-click copies the word"),
+    (
+        "shift+drag",
+        "the terminal's own selection (option in iTerm2, fn in Terminal.app); mouse = false in app.toml makes it the plain drag",
+    ),
+];
 
 /// The help tabs, in order: the old terminal's General, Commands and
 /// Shortcuts (crates/modron-tui/src/lib.rs, `HelpTab`).
@@ -625,7 +711,7 @@ pub fn tab_lines(tab: HelpTab) -> Vec<String> {
             "Enter sends a task; Alt+Enter queues it behind the running turn.".to_string(),
             "Esc interrupts a running turn. Shift+Tab flips the approval mode.".to_string(),
             "/mode, /sandbox, /effort, /agent and /theme open a list: type to filter, Enter applies, Esc closes.".to_string(),
-            "Tab or Right and Shift+Tab or Left switch tabs; Up and Down, PgUp and PgDn, Home and End scroll.".to_string(),
+            "Tab or Right and Shift+Tab or Left switch tabs; the wheel, Up and Down, PgUp and PgDn, Home and End scroll.".to_string(),
         ],
         HelpTab::Commands => {
             let mut lines: Vec<String> = Vec::new();
@@ -643,7 +729,12 @@ pub fn tab_lines(tab: HelpTab) -> Vec<String> {
             // The list screens' keys come last, as they always have.
             let (list_keys, keys): (Vec<Binding>, Vec<Binding>) = bindings()
                 .into_iter()
-                .partition(|b| matches!((b.facts)().screen, Screen::Automations | Screen::Tasks));
+                .partition(|b| {
+                    matches!(
+                        (b.facts)().screen,
+                        Screen::Automations | Screen::Tasks | Screen::Diff
+                    )
+                });
             let mut lines: Vec<String> =
                 keys.iter().map(|b| format!("{}   {}", b.label, b.what)).collect();
             lines.extend(HOST_BINDINGS.iter().map(|(label, what)| format!("{label}   {what}")));

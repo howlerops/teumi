@@ -21,6 +21,14 @@
 //! now + every (missed recurring ticks are not replayed). A wake whose
 //! session has no transcript any more is dropped.
 //!
+//! Several servers may serve one folder (one per terminal window) and share
+//! that file. A server arms only the wakes of sessions it can claim
+//! ([`SessionHub::claim`]), so one server fires each wake, and a rewrite
+//! keeps the rows of the others. [`rearm_all`] runs again on every scheduler
+//! tick, so when a window closes, another takes its wakes over.
+//!
+//! [`SessionHub::claim`]: crate::hub::SessionHub::claim
+//!
 //! Time: every due time is read through a [`Clock`] (epoch seconds), so
 //! tests inject a fake clock; production uses [`system_clock`].
 
@@ -30,6 +38,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use teumi_core::instances::FileLock;
 use teumi_core::SessionId;
 use teumi_protocol::{NotifyKind, Payload, WakeWire};
 use tokio::task::JoinHandle;
@@ -150,6 +159,7 @@ pub async fn set(
     if !has_transcript(state, session).await {
         return Err(format!("no such session {session}"));
     }
+    state.hub.claim(session)?;
     let wire = WakeWire {
         next_at_unix: clock().saturating_add(schedule.first_delay_secs()),
         every_minutes: schedule.every(),
@@ -175,10 +185,13 @@ pub fn cancel(state: &Arc<ServerState>, session: SessionId) -> Result<(), String
 /// Drop a session's wake while the session is being deleted (no effect
 /// when none is armed).
 pub fn forget(state: &Arc<ServerState>, session: SessionId) {
-    if let Some(handle) = state.hub.handle(&session) {
-        if handle.cancel_wake() {
-            persist(state);
-        }
+    let armed = state
+        .hub
+        .handle(&session)
+        .is_some_and(|handle| handle.cancel_wake());
+    if armed || load(state).iter().any(|row| row.session_id == session) {
+        state.hub.own_wake_row(session);
+        persist(state);
     }
 }
 
@@ -186,6 +199,7 @@ pub fn forget(state: &Arc<ServerState>, session: SessionId) {
 /// `WakeChanged` frame, and the registry rewrite.
 fn arm(state: &Arc<ServerState>, session: SessionId, wire: WakeWire, clock: Clock) {
     let handle = ensure_session_for(state, session);
+    state.hub.own_wake_row(session);
     let token = next_token();
     let weak = Arc::downgrade(state);
     handle.arm_wake(token, wire, move || {
@@ -291,7 +305,12 @@ fn load(state: &ServerState) -> Vec<StoredWake> {
     }
 }
 
-/// Rewrite the registry from the live armed wakes (atomic, owner-only).
+/// How long a rewrite waits for another server's.
+const REGISTRY_WAIT: Duration = Duration::from_secs(2);
+
+/// Rewrite the registry (atomic, owner-only): this server's armed wakes, and
+/// the rows of sessions it has not decided about, which belong to another
+/// server or wait to be re-armed.
 fn persist(state: &ServerState) {
     // Read-then-write under one process-wide lock: without it two persists
     // could write in the opposite order of their reads and leave the older
@@ -305,11 +324,20 @@ fn persist(state: &ServerState) {
             return;
         }
     };
-    let rows: Vec<StoredWake> = state
-        .hub
-        .armed_wakes()
+    if let Some(dir) = path.parent() {
+        let _ = crate::pairing::create_private_dir(dir);
+    }
+    let _lock = FileLock::take(&path.with_extension("lock"), REGISTRY_WAIT);
+    let rows: Vec<StoredWake> = load(state)
         .into_iter()
-        .map(|(session_id, wire)| StoredWake { session_id, wire })
+        .filter(|row| !state.hub.owns_wake_row(&row.session_id))
+        .chain(
+            state
+                .hub
+                .armed_wakes()
+                .into_iter()
+                .map(|(session_id, wire)| StoredWake { session_id, wire }),
+        )
         .collect();
     let result = serde_json::to_vec_pretty(&rows)
         .map_err(anyhow::Error::from)
@@ -319,14 +347,31 @@ fn persist(state: &ServerState) {
     }
 }
 
-/// Re-arm the registry's wakes at server start (see the module docs for the
-/// missed-firing rules). Wakes whose session has no transcript are dropped.
+/// Arm the registry's wakes that no server holds: at server start, and on
+/// every scheduler tick for those a closed server left (see the module docs
+/// for the missed-firing rules). Wakes whose session has no transcript are
+/// dropped.
 pub async fn rearm_all(state: &Arc<ServerState>, clock: Clock) {
     let now = clock();
+    let mut dropped = false;
     for stored in load(state) {
         let session = stored.session_id;
+        let armed = state
+            .hub
+            .handle(&session)
+            .is_some_and(|handle| handle.wake_wire().is_some());
+        // A row this server decided about is not up for adoption either.
+        if armed || state.hub.owns_wake_row(&session) {
+            continue;
+        }
         if !has_transcript(state, session).await {
             tracing::warn!(session = %session, "dropping wake: session has no transcript");
+            state.hub.own_wake_row(session);
+            dropped = true;
+            continue;
+        }
+        // Open in another server, which armed it.
+        if state.hub.claim(session).is_err() {
             continue;
         }
         let mut wire = stored.wire;
@@ -340,7 +385,9 @@ pub async fn rearm_all(state: &Arc<ServerState>, clock: Clock) {
         }
         arm(state, session, wire, clock.clone());
     }
-    persist(state);
+    if dropped {
+        persist(state);
+    }
 }
 
 #[cfg(test)]
@@ -715,6 +762,58 @@ mod tests {
             })
         );
         cancel(&second, later).unwrap();
+    }
+
+    /// Two servers on one folder (two windows): the wake fires in the one
+    /// that has the session, and moves to the other when that one closes.
+    #[tokio::test]
+    async fn a_wake_belongs_to_one_server_and_moves_when_it_closes() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        let share = |state: &ServerState| {
+            state.hub.share_sessions(
+                sessions.clone(),
+                teumi_core::instances::ServerRecord {
+                    pid: 1,
+                    address: String::new(),
+                    working_dir: root.path().to_path_buf(),
+                    for_app: true,
+                },
+            )
+        };
+        let (one, two) = (test_state(root.path()), test_state(root.path()));
+        share(&one);
+        share(&two);
+        let session = live_session(&one).await;
+        let other = live_session(&two).await;
+        let (_clock, clock) = fake_clock(1_000);
+        let hour = Schedule::Once { after_minutes: 60 };
+        set(&one, session, hour, "a".into(), clock.clone())
+            .await
+            .unwrap();
+        set(&two, other, hour, "b".into(), clock.clone())
+            .await
+            .unwrap();
+        // Each rewrite kept the other's row, and a tick takes nothing over.
+        assert_eq!(load(&one).len(), 2);
+        rearm_all(&two, clock.clone()).await;
+        assert!(two.hub.handle(&session).is_none());
+        assert_eq!(
+            set(&two, session, hour, "stolen".into(), clock.clone())
+                .await
+                .unwrap_err()
+                .split(';')
+                .next(),
+            Some("open in another window")
+        );
+
+        one.hub.release_sessions();
+        rearm_all(&two, clock).await;
+        let wake = two.hub.handle(&session).unwrap().live_state().wake;
+        assert_eq!(wake.map(|w| w.prompt).as_deref(), Some("a"));
+        assert_eq!(load(&two).len(), 2);
+        cancel(&two, session).unwrap();
+        assert_eq!(load(&two).len(), 1);
     }
 
     #[tokio::test]

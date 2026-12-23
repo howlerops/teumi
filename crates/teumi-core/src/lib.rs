@@ -19,22 +19,32 @@ pub mod bitmap_compact;
 pub mod board;
 pub mod budget;
 pub mod builtin_skills;
+pub mod changes;
 pub mod compact;
 pub mod context;
 pub mod credential_overlay;
 pub mod delegation;
 pub mod engine;
+pub mod fsguard;
 pub mod goal;
 pub mod handoff;
 pub mod hooks;
+pub mod instructions;
+pub mod jobs;
 pub mod judge;
 pub(crate) mod lockfile;
 pub mod memory;
+pub mod output_styles;
 pub mod parallel;
+pub mod pause;
 pub mod permissions;
+pub mod remembered;
 pub mod review;
 pub mod rewind;
 pub mod sandbox;
+pub mod secrets;
+mod side;
+pub mod skills;
 /// Speculative mid-stream execution subsystem (private to the crate; the
 /// engine's run loop is the only client).
 pub(crate) mod speculative;
@@ -72,11 +82,14 @@ pub enum Error {
 // keeps working.
 // ---------------------------------------------------------------------------
 
+pub use teumi_types::branch;
 pub use teumi_types::brand;
+pub use teumi_types::instances;
 pub use teumi_types::{
-    replayable_blocks, AgentState, Attachment, Effort, ForkOrigin, Message, ModelRoles, PlanItem,
-    ProviderBlock, Role, RunSummary, SandboxPolicy, SessionEvent, SessionId, SessionMeta,
-    StopReason, StreamDelta, ToolActivity, ToolCall, ToolOutcome, ToolSpec, ToolTiming, Usage,
+    replayable_blocks, AgentState, Attachment, BackgroundJob, Effort, ForkOrigin, JobState,
+    Message, ModelRoles, PlanItem, ProviderBlock, Role, RunSummary, SandboxPolicy, SessionEvent,
+    SessionId, SessionMeta, StopReason, StreamDelta, ToolActivity, ToolCall, ToolOutcome, ToolSpec,
+    ToolTiming, Usage,
 };
 
 /// Context handed to a tool execution.
@@ -378,6 +391,16 @@ pub trait SessionStore: Send + Sync {
         }
         Ok(new)
     }
+    /// Change what the user set about a session: its title and whether it is
+    /// pinned (`None` keeps the current value). Its last-update time stays,
+    /// so a rename does not reorder the list. Required, so a wrapping store
+    /// cannot forget to forward it.
+    async fn update_meta(
+        &self,
+        id: SessionId,
+        title: Option<String>,
+        pinned: Option<bool>,
+    ) -> Result<SessionMeta>;
     /// Append many events under ONE meta write (fork of a large session:
     /// per-event appends meant O(n) tiny meta rewrites - cycle-2 audit
     /// H5). Default: loop [`Self::append`].
@@ -400,6 +423,20 @@ pub trait SessionStore: Send + Sync {
         let guard = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
         let events = self.load(id).await?;
         Ok((guard, events))
+    }
+    /// The stricter approval mode saved with a session (`ask` or `deny`),
+    /// if any. Whoever opens the session again starts it no looser than
+    /// this. Default: nothing saved.
+    fn saved_approval_mode(&self, id: SessionId) -> Option<ApprovalMode> {
+        let _ = id;
+        None
+    }
+    /// Save the approval mode chosen for a session. Yolo clears the saved
+    /// value: a saved mode can only make a later run ask more, never less.
+    /// Default: not kept.
+    fn save_approval_mode(&self, id: SessionId, mode: ApprovalMode) -> Result<()> {
+        let _ = (id, mode);
+        Ok(())
     }
     /// Number of parsed events in a session, cheaply. Default: a full
     /// `load` (correct everywhere). Stores with an on-disk log override
@@ -647,24 +684,80 @@ impl Default for CompactionPolicy {
 /// class (`bash`, `write`, `edit`) before execution; read-only tools
 /// (`read`, `glob`, `grep`, `remember`) are never gated.
 ///
-/// v1 semantics (interactive approve UI arrives with the TUI): [`ApprovalMode::Ask`]
-/// behaves as Deny-with-message — in print mode there is no one to ask, so
-/// the tool is blocked with an actionable hint naming `--approve-all`, and
-/// the model adapts. Only an explicit override (`--approve-all`) executes
-/// mutating tools.
+/// [`ApprovalMode::Ask`] with no approver attached (a scripted run) behaves
+/// as Deny-with-message: there is no one to ask, so the tool is blocked with
+/// an actionable hint naming `--approve-all`, and the model adapts.
+///
+/// The type's default is `Ask`, the safe value for code that embeds the
+/// engine. The `teumi` binary picks its own default (`ApproveAll`, "yolo")
+/// for sessions started on the user's machine; see
+/// [`ApprovalPolicy::mode_defaulted`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalMode {
     /// Mutating tools are always blocked (the model sees the block and can
     /// adapt, e.g. propose read-only work).
     Deny,
-    /// Block mutating tools with an actionable "how to allow" message.
-    /// Default: safe in non-interactive print mode. Interactive asking is
-    /// deferred to the TUI tranche.
+    /// Ask the approver before each mutating tool; with none attached,
+    /// block with an actionable "how to allow" message.
     #[default]
     Ask,
     /// Mutating tools execute without prompting.
     ApproveAll,
+}
+
+impl ApprovalMode {
+    /// The word users type and read (`ask` / `yolo` / `deny`).
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Ask => "ask",
+            Self::ApproveAll => "yolo",
+        }
+    }
+
+    /// The mode a word names. `approve_all` is the serde name of yolo.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "deny" => Some(Self::Deny),
+            "ask" => Some(Self::Ask),
+            "yolo" | "approve_all" | "approve-all" => Some(Self::ApproveAll),
+            _ => None,
+        }
+    }
+
+    /// The stricter of two modes: deny, then ask, then yolo.
+    pub fn stricter(self, other: Self) -> Self {
+        let rank = |mode| match mode {
+            Self::Deny => 0,
+            Self::Ask => 1,
+            Self::ApproveAll => 2,
+        };
+        if rank(other) < rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// A switch the owner of an engine shares with its runs: while it is on,
+/// yolo behaves as Ask, in a run that is already going too. `teumi serve`
+/// turns it on when somebody who is not at this machine starts to act in a
+/// session whose yolo mode nobody chose (see
+/// [`ApprovalPolicy::mode_defaulted`]).
+#[derive(Clone, Debug, Default)]
+pub struct ApprovalHold(Arc<std::sync::atomic::AtomicBool>);
+
+impl ApprovalHold {
+    pub fn is_on(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Sets the switch; returns the value it had.
+    pub fn set(&self, on: bool) -> bool {
+        self.0.swap(on, std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// One approval question: the pending call plus WHO is asking. `agent` is
@@ -807,6 +900,11 @@ pub type ToolActivitySink = dyn Fn(ToolActivity) + Send + Sync;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalPolicy {
     pub mode: ApprovalMode,
+    /// True when nobody chose `mode`: no flag, no config key, no saved
+    /// session choice. Yolo by default is for the person at the machine, so
+    /// a server does not extend a defaulted yolo to remote clients.
+    #[serde(default)]
+    pub mode_defaulted: bool,
     pub non_interactive: bool,
     /// Tools explicitly allowed (bypass Ask mode; Phase 4). Deny wins.
     #[serde(default)]
@@ -947,6 +1045,9 @@ pub struct EngineConfig {
     /// default `Ask` + `non_interactive: false`, which in this tranche
     /// blocks-and-explains exactly like `Deny` — see [`ApprovalMode`]).
     pub approvals: ApprovalPolicy,
+    /// While this switch is on, yolo asks (see [`ApprovalHold`]). Shared
+    /// with running turns and with sub-agents. Off by default.
+    pub approval_hold: ApprovalHold,
     /// USD spend cap for the run (Phase-1b A3, additive). Cost is computed
     /// per turn from provider-reported usage via [`Self::price_lookup`].
     /// `None` (default) = unlimited.
@@ -1077,6 +1178,22 @@ pub struct EngineConfig {
     /// Role instructions appended to the assembled system prompt (a
     /// subagent's agent-file body; additive, empty by default).
     pub role_prompt: String,
+    /// The output style (`/style`), added to the system prompt. A subagent
+    /// does not inherit it.
+    pub style: Option<output_styles::OutputStyle>,
+    /// The user's skills: their personal folders and the names they hid
+    /// from the model. Shared by every session that clones this config.
+    pub skills: skills::SkillSettings,
+    /// Shell commands the user allowed for good, per project: a `bash` call
+    /// that would be asked about runs when they cover it. An `ask` or `deny`
+    /// rule comes first, and deny mode refuses as before.
+    pub remembered: remembered::RememberedCommands,
+    /// The session's secrets (`/secret`): `bash` gets them as environment
+    /// variables. Hiding them from the model and the log is the work of the
+    /// providers and the store ([`secrets::SessionSecrets::guard`]).
+    pub secrets: secrets::SessionSecrets,
+    /// Holds the run and its sub-agents still (`/pause`).
+    pub pause: pause::PauseGate,
     /// How deep this engine runs as a subagent: 0 for the session itself,
     /// 1 for its children, 2 for theirs. A child gets `delegate` only when
     /// its agent lists `spawns` and the next level stays within
@@ -1099,6 +1216,10 @@ pub struct EngineConfig {
     /// reads it. Engine-held so it survives across chat turns.
     pub background_subagents:
         Arc<std::sync::Mutex<std::collections::HashMap<String, BackgroundDelegate>>>,
+    /// Background shell commands (see [`jobs`]) keep running after a run
+    /// ends. Set for server sessions, whose agent is woken when one ends;
+    /// `false` (default) stops them with the run: nobody would be told.
+    pub jobs_outlive_run: bool,
     /// Steer inbox (additive): messages pushed here while a run is active
     /// are drained between model turns and appended as user messages (see
     /// `Engine::run_loop`). `None` (default) = no steering.
@@ -1216,6 +1337,17 @@ impl EngineConfig {
     }
 }
 
+impl EngineConfig {
+    /// The approval mode in force now: the configured one, except that yolo
+    /// is Ask while [`Self::approval_hold`] is on.
+    pub fn approval_mode(&self) -> ApprovalMode {
+        match self.approvals.mode {
+            ApprovalMode::ApproveAll if self.approval_hold.is_on() => ApprovalMode::Ask,
+            mode => mode,
+        }
+    }
+}
+
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
@@ -1229,6 +1361,7 @@ impl Default for EngineConfig {
             compaction: CompactionPolicy::default(),
             memory_root: None,
             approvals: ApprovalPolicy::default(),
+            approval_hold: ApprovalHold::default(),
             max_cost_usd: None,
             price_lookup: None,
             provider_lookup: None,
@@ -1260,9 +1393,15 @@ impl Default for EngineConfig {
             async_router: None,
             personas: Default::default(),
             role_prompt: String::new(),
+            style: None,
+            skills: Default::default(),
+            remembered: Default::default(),
+            secrets: Default::default(),
+            pause: Default::default(),
             subagent_depth: 0,
             tier_fallbacks: None,
             background_subagents: Arc::new(std::sync::Mutex::new(Default::default())),
+            jobs_outlive_run: false,
             steer: None,
             phase: Phase::Build,
             effort: None,

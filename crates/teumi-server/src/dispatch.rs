@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use teumi_core::{Phase, SessionId};
 use teumi_protocol::{
-    ConfigPatch, ForkOriginWire, Frame, ModelWire, Payload, PlanDecision, SessionMetaWire,
-    PROTOCOL_VERSION,
+    ConfigPatch, Decision, ForkOriginWire, Frame, ModelWire, PageKind, Payload, PlanDecision,
+    SessionMetaWire, PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
@@ -234,6 +234,11 @@ impl ConnCtx {
 fn scoped_gate(scope: SessionId, payload: &Payload) -> Result<(), &'static str> {
     match payload {
         // Detach only drops this connection's own subscription.
+        // Remembering a command outlives the shared session: the owner's.
+        Payload::Approve {
+            decision: Decision::AllowCommand,
+            ..
+        } => Err("a command can be allowed for good only by the session's owner"),
         Payload::Hello { .. } | Payload::Ping {} | Payload::Approve { .. } | Payload::Detach {} => {
             Ok(())
         }
@@ -242,6 +247,8 @@ fn scoped_gate(scope: SessionId, payload: &Payload) -> Result<(), &'static str> 
         | Payload::Steer { session_id, .. }
         | Payload::SteerAgent { session_id, .. }
         | Payload::KillAgent { session_id, .. }
+        | Payload::StopJob { session_id, .. }
+        | Payload::GetJobOutput { session_id, .. }
         | Payload::Compact { session_id, .. }
         | Payload::ExplainRule { session_id, .. }
         | Payload::Enqueue { session_id, .. }
@@ -296,12 +303,14 @@ const SERVER_WIDE: &str = "this request is not available through a remote-contro
 ///
 /// Owner (everything this session's local owner may do, nothing else):
 /// interrupt, submit to this session, steer / steer_agent / kill_agent,
+/// stop_job, get_job_output,
 /// enqueue / dequeue, compact, wake / cancel_wake, set_config (the attached
 /// session, which is `scope`), explain_rule, fork of this session,
 /// get_task_status of this session, shell, and the read requests models,
 /// router_defaults and auth_providers.
 ///
-/// Approver: approve (resolved only inside `scope`) and decide_plan.
+/// Approver: approve (resolved only inside `scope`; `allow_command` is the
+/// owner's) and decide_plan.
 ///
 /// Viewer: hello, ping, detach and attach to `scope`.
 ///
@@ -324,6 +333,11 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
                 Err(OTHER_SESSION)
             }
         }
+        // Outlives this session, unlike every other answer.
+        Payload::Approve {
+            decision: Decision::AllowCommand,
+            ..
+        } => Ok(Owner),
         Payload::Approve { .. } => Ok(Approver),
         Payload::DecidePlan { session_id, .. } => {
             if own(session_id) {
@@ -341,10 +355,15 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Shell { session_id, .. }
         | Payload::SteerAgent { session_id, .. }
         | Payload::KillAgent { session_id, .. }
+        | Payload::StopJob { session_id, .. }
+        | Payload::GetJobOutput { session_id, .. }
         | Payload::Steer { session_id, .. }
         | Payload::Enqueue { session_id, .. }
         | Payload::Dequeue { session_id, .. }
-        | Payload::Compact { session_id }
+        | Payload::Compact { session_id, .. }
+        | Payload::UpdateSession { session_id, .. }
+        | Payload::ExportSession { session_id }
+        | Payload::SetSecret { session_id, value: None, .. }
         | Payload::Wake { session_id, .. }
         | Payload::CancelWake { session_id }
         | Payload::ExplainRule { session_id, .. }
@@ -364,7 +383,29 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         // personas).
         | Payload::PersonasReq {}
         | Payload::AuthProvidersReq {} => Ok(Owner),
+        Payload::RewindPointsReq { session_id }
+        | Payload::Rewind { session_id, .. }
+        | Payload::Btw { session_id, .. }
+        | Payload::Recap { session_id }
+        | Payload::Subtask { session_id, .. }
+        | Payload::Review { session_id, .. }
+        | Payload::DiffReq { session_id, .. }
+        | Payload::Pause { session_id, .. } => {
+            if own(session_id) {
+                Ok(Owner)
+            } else {
+                Err(OTHER_SESSION)
+            }
+        }
+        Payload::SkillsReq { session_id }
+        | Payload::PageReq { session_id, .. }
+        | Payload::Feedback { session_id, .. }
+        | Payload::SendFeedback { session_id, .. } => match session_id {
+            Some(id) if own(id) => Ok(Owner),
+            _ => Err(OTHER_SESSION),
+        },
         Payload::NewSession { .. }
+        | Payload::Handoff { .. }
         | Payload::ListSessions {}
         | Payload::DeleteSession { .. }
         | Payload::CreateTask { .. }
@@ -376,10 +417,14 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::PublishPage { .. }
         | Payload::AuthStart { .. }
         | Payload::AuthSetKey { .. }
+        // Its value would pass the bridge; without one, see below.
+        | Payload::SetSecret { value: Some(_), .. }
         | Payload::AuthRemove { .. }
         | Payload::AuthReuse { .. }
         | Payload::PersistRouter { .. }
-        | Payload::PersistDefaultModel { .. } => Err(SERVER_WIDE),
+        | Payload::PersistDefaultModel { .. }
+        | Payload::SetSkillHidden { .. }
+        | Payload::Reload {} => Err(SERVER_WIDE),
         Payload::Welcome { .. }
         | Payload::Snapshot { .. }
         | Payload::Event { .. }
@@ -394,6 +439,9 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::WakeChanged { .. }
         | Payload::Notify { .. }
         | Payload::AgentFinished { .. }
+        | Payload::JobsChanged { .. }
+        | Payload::JobOutput { .. }
+        | Payload::SessionExport { .. }
         | Payload::ConfigChanged { .. }
         | Payload::PlanProposed { .. }
         | Payload::PlanDecided { .. }
@@ -412,6 +460,16 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::RouterDefaults { .. }
         | Payload::Models { .. }
         | Payload::Personas { .. }
+        | Payload::Skills { .. }
+        | Payload::RewindPoints { .. }
+        | Payload::Rewound { .. }
+        | Payload::BtwAnswer { .. }
+        | Payload::Diff { .. }
+        | Payload::Page { .. }
+        | Payload::FeedbackDraft { .. }
+        | Payload::HandoffReady { .. }
+        | Payload::PauseChanged { .. }
+        | Payload::Reloaded { .. }
         | Payload::Note { .. }
         | Payload::Pong {}
         | Payload::Error { .. } => Err("frames of this type are server-to-client"),
@@ -451,6 +509,52 @@ pub(crate) fn relay_gate(
             RelayTier::Viewer => "this role may not send this request",
         })
     }
+}
+
+/// Whether the person on this connection may be somewhere else: a
+/// remote-control tunnel (share link or portal), or a client that had to
+/// present a device token. The Unix socket and a trusted loopback listener
+/// are the user at this machine.
+fn is_guest(ctx: &ConnCtx, trusted: bool) -> bool {
+    ctx.scope.is_some() || !trusted
+}
+
+/// The existing session a frame puts work or text into. For a guest it stops
+/// defaulted yolo there first ([`crate::hub::SessionHandle::hold_for_guest`]).
+/// Frames that only read, stop or answer something name none, and frames
+/// that start a new session are held where the session is created. A new
+/// payload that can make the model or a shell do something belongs here.
+fn acts_in(ctx: &ConnCtx, payload: &Payload) -> Option<SessionId> {
+    match payload {
+        Payload::Submit { session_id, .. } => *session_id,
+        Payload::Steer { session_id, .. }
+        | Payload::SteerAgent { session_id, .. }
+        | Payload::Enqueue { session_id, .. }
+        | Payload::DecidePlan { session_id, .. }
+        | Payload::Shell { session_id, .. }
+        | Payload::Subtask { session_id, .. }
+        | Payload::Review { session_id, .. }
+        | Payload::Wake { session_id, .. } => Some(*session_id),
+        // The goal is text the next run gets. A patch that sets a mode is a
+        // choice of its own.
+        Payload::SetConfig { patch } if patch.goal.is_some() && patch.approval_mode.is_none() => {
+            ctx.subscription.as_ref().map(|sub| sub.session)
+        }
+        _ => None,
+    }
+}
+
+/// Stop defaulted yolo in `session` for a guest. A session that is only on
+/// disk is opened first; an unknown id is left for the handler to refuse.
+async fn hold_for_guest(state: &Arc<ServerState>, session: SessionId) {
+    let handle = match state.hub.handle(&session) {
+        Some(handle) => handle,
+        None if state.store.event_count(session).await.is_ok() => {
+            ensure_session_for(state, session)
+        }
+        None => return,
+    };
+    handle.hold_for_guest();
 }
 
 impl Drop for ConnCtx {
@@ -589,6 +693,12 @@ async fn dispatch_frame(
     frame: Frame,
 ) -> Flow {
     let request_id = frame.id;
+    let guest = is_guest(ctx, trusted);
+    if guest && ctx.authed {
+        if let Some(session) = acts_in(ctx, &frame.payload) {
+            hold_for_guest(state, session).await;
+        }
+    }
     match frame.payload {
         Payload::Hello {
             protocol, token, ..
@@ -623,6 +733,11 @@ async fn dispatch_frame(
                         // The project commands of the served directory (the
                         // engine expands the same files on a run).
                         commands: teumi_core::context::project_command_names(&state.working_dir),
+                        approval_mode: state.hub.starting_mode(guest),
+                        command_rows: crate::workspace::command_rows(
+                            &state.working_dir,
+                            &state.hub.skills(),
+                        ),
                     },
                 ),
             );
@@ -663,13 +778,19 @@ async fn dispatch_frame(
                         // The folder the session runs in: the hub handle
                         // holds the engine's resolved working dir (a
                         // worktree task runs in its worktree); a session
-                        // with no live handle ran in the served repo or
-                        // its worktree from an earlier run.
+                        // with no live handle is open in another server
+                        // (its folder is that server's), or ran in the
+                        // served repo or its worktree from an earlier run.
                         let working_dir = match state.hub.handle(&meta.id) {
                             Some(handle) => Some(handle.working_dir().display().to_string()),
-                            None => task
-                                .as_ref()
-                                .map(|record| record.worktree.display().to_string())
+                            None => state
+                                .hub
+                                .open_elsewhere(&meta.id)
+                                .map(|other| other.working_dir.display().to_string())
+                                .or_else(|| {
+                                    task.as_ref()
+                                        .map(|record| record.worktree.display().to_string())
+                                })
                                 .or_else(|| Some(state.working_dir.display().to_string())),
                         };
                         SessionMetaWire {
@@ -681,6 +802,7 @@ async fn dispatch_frame(
                             task_branch: task.as_ref().map(|r| r.branch.clone()),
                             task_state,
                             working_dir,
+                            pinned: meta.pinned,
                             forked_from: meta.forked_from.map(|origin| ForkOriginWire {
                                 session_id: origin.parent,
                                 turn: origin.turn,
@@ -698,6 +820,16 @@ async fn dispatch_frame(
         Payload::DeleteSession { session_id } => {
             handle_delete_session(state, ctx, request_id, session_id).await;
         }
+        Payload::UpdateSession {
+            session_id,
+            title,
+            pinned,
+        } => {
+            update_session(state, ctx, request_id, session_id, title, pinned).await;
+        }
+        Payload::ExportSession { session_id } => {
+            export_session(state, ctx, request_id, session_id).await;
+        }
         Payload::CreateTask { title, base } => {
             match crate::tasks::create_task(
                 state,
@@ -709,6 +841,9 @@ async fn dispatch_frame(
             .await
             {
                 Ok(record) => {
+                    if guest {
+                        hold_for_guest(state, record.session_id).await;
+                    }
                     send(
                         ctx,
                         reply(
@@ -777,6 +912,7 @@ async fn dispatch_frame(
                     interval_minutes,
                     last_run: String::new(),
                     next_due_epoch: None,
+                    added_here: !guest,
                 },
             )
             .await;
@@ -833,6 +969,169 @@ async fn dispatch_frame(
         }
         Payload::PersonasReq {} => {
             handle_personas_req(state, ctx, request_id);
+        }
+        Payload::RewindPointsReq { session_id } => {
+            let answer = match crate::rewind::point_rows(state, session_id).await {
+                Ok(points) => reply(
+                    request_id,
+                    Some(session_id),
+                    Payload::RewindPoints { session_id, points },
+                ),
+                Err(e) => error(request_id, e.to_string()),
+            };
+            send(ctx, answer);
+        }
+        Payload::Rewind {
+            session_id,
+            at,
+            conversation,
+            files,
+        } => {
+            let scope = teumi_core::rewind::RewindScope {
+                conversation,
+                files,
+            };
+            let answer = match crate::rewind::rewind(state, session_id, at, scope).await {
+                Ok(payload) => reply(request_id, Some(session_id), payload),
+                Err(text) => error(request_id, text),
+            };
+            send(ctx, answer);
+        }
+        // These wait for a model, so this connection goes on meanwhile.
+        Payload::Btw {
+            session_id,
+            question,
+            earlier,
+        } => answer_later(
+            ctx,
+            state,
+            request_id,
+            session_id,
+            move |state| async move {
+                Ok(crate::side::btw(&state, session_id, question, &earlier).await)
+            },
+        ),
+        Payload::Recap { session_id } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::side::recap(&state, session_id).await },
+            );
+        }
+        Payload::Handoff { session_id, focus } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move {
+                    crate::side::handoff(&state, session_id, focus.as_deref(), guest).await
+                },
+            );
+        }
+        Payload::Subtask { session_id, task } => {
+            let answer = match crate::side::subtask(state, session_id, &task).await {
+                Ok(text) => reply(request_id, Some(session_id), Payload::Note { text }),
+                Err(text) => error(request_id, text),
+            };
+            send(ctx, answer);
+        }
+        Payload::Review { session_id, what } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::side::review(&state, session_id, &what).await },
+            );
+        }
+        Payload::DiffReq { session_id, what } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::side::diff(&state, session_id, &what).await },
+            );
+        }
+        Payload::PageReq { session_id, page } => {
+            answer_later(ctx, state, request_id, session_id, move |_| async move {
+                match page {
+                    PageKind::ReleaseNotes => crate::github::release_notes().await,
+                }
+            });
+        }
+        Payload::Feedback { session_id, text } => {
+            answer_later(ctx, state, request_id, session_id, move |_| async move {
+                crate::github::feedback(&text).await
+            });
+        }
+        Payload::SendFeedback {
+            session_id,
+            title,
+            body,
+            issue,
+        } => {
+            answer_later(ctx, state, request_id, session_id, move |_| async move {
+                crate::github::send_feedback(&title, &body, issue).await
+            });
+        }
+        Payload::Pause { session_id, paused } => {
+            let done = match state.hub.handle(&session_id) {
+                Some(handle) => handle.pause(paused),
+                None => Err(crate::hub::NOTHING_TO_PAUSE.to_string()),
+            };
+            if let Err(text) = done {
+                send(ctx, error(request_id, text));
+            }
+        }
+        Payload::SkillsReq { session_id } => {
+            send_skills(state, ctx, request_id, session_id);
+        }
+        Payload::SetSkillHidden {
+            session_id,
+            name,
+            hidden,
+        } => {
+            let skills = state.hub.skills();
+            let dir = session_dir(state, session_id);
+            // A name left over from a skill that is gone can still be shown
+            // again, never hidden.
+            if hidden && !skills.list(&dir).iter().any(|s| s.name == name) {
+                send(ctx, error(request_id, format!("no skill named `{name}`")));
+                return Flow::Continue;
+            }
+            let was = skills.hidden().contains(&name);
+            skills.set_hidden(&name, hidden);
+            match crate::tasks::persist_hidden_skills(&skills.hidden()) {
+                Ok(()) => send_skills(state, ctx, request_id, session_id),
+                Err(e) => {
+                    skills.set_hidden(&name, was);
+                    send(ctx, error(request_id, format!("could not save it: {e:#}")));
+                }
+            }
+        }
+        Payload::Reload {} => {
+            // MCP servers can take seconds to start: this connection goes on
+            // meanwhile.
+            let (state, out, backlog) = (Arc::clone(state), ctx.out.clone(), ctx.backlog.clone());
+            tokio::spawn(async move {
+                let dir = state.working_dir.clone();
+                let payload = match crate::workspace::reload(&state.hub, &dir).await {
+                    Ok(text) => Payload::Reloaded {
+                        text,
+                        command_rows: crate::workspace::command_rows(&dir, &state.hub.skills()),
+                    },
+                    Err(e) => Payload::Error {
+                        message: format!("nothing reloaded: {e:#}"),
+                        kind: None,
+                    },
+                };
+                let frame = Outbound::Reply(Box::new(reply(request_id, None, payload)));
+                let _ = enqueue_on(&out, backlog.as_deref(), frame);
+            });
         }
         Payload::AuthProvidersReq {} | Payload::AuthProviders { .. } => {
             // AuthProvidersReq is the documented request shape; the
@@ -924,11 +1223,14 @@ async fn dispatch_frame(
         }
         Payload::NewSession { title } => match state
             .store
-            .create_session(title.as_deref().unwrap_or("remote session"))
+            .create_session(title.as_deref().unwrap_or(NEW_SESSION_TITLE))
             .await
         {
             Ok(meta) => {
-                state.hub.ensure_session(meta.id, Some(meta.id));
+                let handle = state.hub.ensure_session(meta.id, Some(meta.id));
+                if guest {
+                    handle.hold_for_guest();
+                }
                 // Direct, correlated reply: the requester cannot be
                 // subscribed to a session it just created.
                 send(
@@ -955,7 +1257,7 @@ async fn dispatch_frame(
                 send(ctx, error(request_id, setup.reason));
                 return Flow::Continue;
             }
-            submit(state, ctx, request_id, session_id, task, attachments).await;
+            submit(state, ctx, guest, request_id, session_id, task, attachments).await;
         }
         Payload::Interrupt { session_id } => {
             match state.hub.handle(&session_id) {
@@ -1064,8 +1366,46 @@ async fn dispatch_frame(
                 );
             }
         }
-        Payload::Compact { session_id } => {
-            compact(state, ctx, request_id, session_id).await;
+        Payload::StopJob { session_id, job } => {
+            if let Err(message) = teumi_core::jobs::stop(session_id, &job) {
+                send(
+                    ctx,
+                    error_kind(request_id, message, teumi_protocol::ErrorKind::NotFound),
+                );
+            }
+        }
+        Payload::SetSecret {
+            session_id,
+            name,
+            value,
+        } => {
+            let answer = match set_secret(state, session_id, &name, value).await {
+                Ok(text) => reply(request_id, Some(session_id), Payload::Note { text }),
+                Err(message) => error(request_id, message),
+            };
+            send(ctx, answer);
+        }
+        Payload::GetJobOutput { session_id, job } => {
+            let secrets = state.hub.handle(&session_id).map(|h| h.secrets().clone());
+            let answer = tokio::task::spawn_blocking(move || {
+                let payload = job_output(session_id, job)?;
+                Ok::<_, String>(match secrets {
+                    Some(secrets) => secrets.clean(&payload).unwrap_or(payload),
+                    None => payload,
+                })
+            })
+            .await;
+            match answer {
+                Ok(Ok(payload)) => send(ctx, reply(request_id, Some(session_id), payload)),
+                Ok(Err(message)) => send(
+                    ctx,
+                    error_kind(request_id, message, teumi_protocol::ErrorKind::NotFound),
+                ),
+                Err(join) => send(ctx, error(request_id, join.to_string())),
+            }
+        }
+        Payload::Compact { session_id, focus } => {
+            compact(state, ctx, request_id, session_id, focus).await;
         }
         Payload::Wake {
             session_id,
@@ -1116,7 +1456,16 @@ async fn dispatch_frame(
                 }
             } else {
                 // Idle (or unknown) session: exactly the Submit path.
-                submit(state, ctx, request_id, Some(session_id), text, Vec::new()).await;
+                submit(
+                    state,
+                    ctx,
+                    guest,
+                    request_id,
+                    Some(session_id),
+                    text,
+                    Vec::new(),
+                )
+                .await;
             }
         }
         Payload::Dequeue { session_id, index } => {
@@ -1183,6 +1532,12 @@ async fn dispatch_frame(
                     {
                         patch.provider = Some(handle.provider_label());
                     }
+                    // The list is the server's to say, never the client's.
+                    patch.secrets = None;
+                    patch.remembered = match patch.forget_command {
+                        Some(_) => handle.remembered(),
+                        None => None,
+                    };
                     handle.publish(Payload::ConfigChanged { patch });
                     // A new cap moves the meter's window now, not after the
                     // next run.
@@ -1217,7 +1572,7 @@ async fn dispatch_frame(
             ),
         },
         Payload::Fork { session_id, turn } => {
-            handle_fork(state, ctx, request_id, session_id, turn).await;
+            handle_fork(state, ctx, guest, request_id, session_id, turn).await;
         }
         Payload::Attach { session_id, .. } => {
             attach(state, ctx, request_id, session_id).await;
@@ -1254,6 +1609,7 @@ async fn compact(
     ctx: &mut ConnCtx,
     request_id: Option<u64>,
     session_id: SessionId,
+    focus: Option<String>,
 ) {
     let Some(handle) = state.hub.handle(&session_id) else {
         send(
@@ -1278,7 +1634,7 @@ async fn compact(
         return;
     }
     let engine = handle.engine_cell().clone();
-    match engine.compact_session(session_id).await {
+    match engine.compact_session(session_id, focus.as_deref()).await {
         Ok(outcome) => send(
             ctx,
             reply(
@@ -1316,7 +1672,34 @@ fn handle_models_req(_state: &Arc<ServerState>, ctx: &mut ConnCtx, request_id: O
 /// prompt never leaves the server.
 fn handle_personas_req(state: &Arc<ServerState>, ctx: &mut ConnCtx, request_id: Option<u64>) {
     let personas = persona_rows(&state.hub.personas());
-    send(ctx, reply(request_id, None, Payload::Personas { personas }));
+    let styles = crate::workspace::style_rows(&state.working_dir, &state.hub.skills());
+    send(
+        ctx,
+        reply(request_id, None, Payload::Personas { personas, styles }),
+    );
+}
+
+/// Where a session works; the server's own directory for an unknown one.
+fn session_dir(state: &ServerState, session_id: Option<SessionId>) -> std::path::PathBuf {
+    session_id
+        .and_then(|id| state.hub.handle(&id))
+        .map(|handle| handle.engine_cell().config.working_dir.clone())
+        .unwrap_or_else(|| state.working_dir.clone())
+}
+
+fn send_skills(
+    state: &ServerState,
+    ctx: &mut ConnCtx,
+    request_id: Option<u64>,
+    session_id: Option<SessionId>,
+) {
+    let dir = session_dir(state, session_id);
+    let settings = state.hub.skills();
+    let payload = Payload::Skills {
+        skills: crate::workspace::skill_rows(&dir, &settings),
+        command_rows: crate::workspace::command_rows(&dir, &settings),
+    };
+    send(ctx, reply(request_id, session_id, payload));
 }
 
 /// The wire rows for a persona map (the map is already sorted by name).
@@ -1437,9 +1820,32 @@ async fn handle_router_defaults_req(
     );
 }
 
+/// Send `work`'s answer when it is there, without holding the connection.
+fn answer_later<F, W>(
+    ctx: &ConnCtx,
+    state: &Arc<ServerState>,
+    request_id: Option<u64>,
+    session_id: impl Into<Option<SessionId>>,
+    work: W,
+) where
+    W: FnOnce(Arc<ServerState>) -> F,
+    F: std::future::Future<Output = Result<Payload, String>> + Send + 'static,
+{
+    let (out, backlog) = (ctx.out.clone(), ctx.backlog.clone());
+    let (work, session_id) = (work(Arc::clone(state)), session_id.into());
+    tokio::spawn(async move {
+        let frame = match work.await {
+            Ok(payload) => reply(request_id, session_id, payload),
+            Err(text) => error(request_id, text),
+        };
+        enqueue_on(&out, backlog.as_deref(), Outbound::Reply(Box::new(frame)));
+    });
+}
+
 async fn handle_fork(
     state: &Arc<ServerState>,
     ctx: &mut ConnCtx,
+    guest: bool,
     request_id: Option<u64>,
     session_id: SessionId,
     turn: Option<u32>,
@@ -1459,7 +1865,8 @@ async fn handle_fork(
         Ok(events) => {
             // An out-of-range turn is refused before any copy, with the
             // plain core message (the turn list is the caller's own input).
-            if let Err(e) = teumi_core::rewind::fork_cut(&events, turn) {
+            let live = teumi_core::branch::live_events(&events);
+            if let Err(e) = teumi_core::rewind::fork_cut(&live, turn) {
                 let message = match e {
                     teumi_core::Error::Session(text) => text,
                     other => other.to_string(),
@@ -1469,7 +1876,10 @@ async fn handle_fork(
             }
             match state.store.fork_at(session_id, turn).await {
                 Ok(new_id) => {
-                    state.hub.ensure_session(new_id, None);
+                    let forked = state.hub.ensure_session(new_id, None);
+                    if guest {
+                        forked.hold_for_guest();
+                    }
                     let note = Payload::Note {
                         text: format!("forked {session_id} -> {new_id}"),
                     };
@@ -1506,6 +1916,75 @@ pub(crate) fn ensure_session_for(
     }
     let worktree = state.tasks.get(&id).map(|record| record.worktree);
     state.hub.ensure_session_in(id, Some(id), worktree)
+}
+
+/// Set or take away a secret of the session (`set_secret`); returns what to
+/// tell the user.
+async fn set_secret(
+    state: &Arc<ServerState>,
+    session_id: SessionId,
+    name: &str,
+    value: Option<String>,
+) -> Result<String, String> {
+    let handle = state
+        .hub
+        .handle(&session_id)
+        .ok_or("open the session before you give it a secret")?;
+    let secrets = handle.secrets();
+    let announce = || {
+        handle.publish(Payload::ConfigChanged {
+            patch: ConfigPatch {
+                secrets: Some(secrets.names()),
+                ..ConfigPatch::default()
+            },
+        });
+    };
+    let Some(value) = value else {
+        if !secrets.remove(name) {
+            return Err(format!("this session has no secret {name}"));
+        }
+        announce();
+        return Ok(format!("{name} is forgotten"));
+    };
+    secrets.set(name, &value)?;
+    announce();
+    let ready = format!(
+        "commands in this session now get ${name}; the agent and the transcript see `{}`",
+        teumi_core::secrets::marker(name)
+    );
+    // It may have been pasted into the conversation before. From here on it
+    // is hidden there too, but the log keeps what it has.
+    let (_guard, events) = state
+        .store
+        .load_snapshot_locked(session_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !events.iter().any(|event| secrets.clean(event).is_some()) {
+        return Ok(ready);
+    }
+    handle.publish_hidden(crate::rewind::wire_events(&events));
+    Ok(format!(
+        "{ready}. The value was already in this conversation: it is hidden from now on, but \
+         earlier model calls had it and this session's saved transcript still does, so replace \
+         it if that matters"
+    ))
+}
+
+/// Bytes of a background command's output one `get_job_output` returns.
+const JOB_OUTPUT_BYTES: u64 = 16 * 1024;
+
+/// The end of a background command's log, fit for a screen.
+fn job_output(session: SessionId, id: String) -> Result<Payload, String> {
+    let job = teumi_core::jobs::list(session)
+        .into_iter()
+        .find(|job| job.id == id)
+        .ok_or_else(|| format!("no background command `{id}` in this session"))?;
+    let (text, cut) = teumi_core::jobs::log_tail(std::path::Path::new(&job.log), JOB_OUTPUT_BYTES);
+    Ok(Payload::JobOutput {
+        job: id,
+        text: teumi_tools::reduce_output(text, usize::MAX),
+        cut,
+    })
 }
 
 /// Answer a proposed plan (H2b). `Approve` flips the session to `build`
@@ -1644,6 +2123,87 @@ fn resume_run(
                 .await
         })
     }
+}
+
+/// The longest session title a rename keeps.
+const MAX_SESSION_TITLE: usize = 120;
+
+/// The title `new_session` gives a session until its first task names it.
+const NEW_SESSION_TITLE: &str = "remote session";
+
+/// Rename and/or pin a session (`update_session`).
+async fn update_session(
+    state: &Arc<ServerState>,
+    ctx: &mut ConnCtx,
+    request_id: Option<u64>,
+    session_id: SessionId,
+    title: Option<String>,
+    pinned: Option<bool>,
+) {
+    let title = title.map(|text| {
+        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        line.chars().take(MAX_SESSION_TITLE).collect::<String>()
+    });
+    if title.as_deref() == Some("") || (title.is_none() && pinned.is_none()) {
+        send(ctx, error(request_id, "a session needs a name"));
+        return;
+    }
+    match state
+        .store
+        .update_meta(session_id, title.clone(), pinned)
+        .await
+    {
+        Ok(meta) => {
+            let text = match (title, pinned) {
+                (Some(title), _) => format!("session renamed: {title}"),
+                (None, Some(true)) => format!("session pinned: {}", meta.title),
+                (None, _) => format!("session unpinned: {}", meta.title),
+            };
+            send(
+                ctx,
+                reply(request_id, Some(session_id), Payload::Note { text }),
+            );
+        }
+        Err(e) => send(ctx, error(request_id, e.to_string())),
+    }
+}
+
+/// Answer `export_session`: the whole log as Markdown, through the shared
+/// formatter.
+async fn export_session(
+    state: &Arc<ServerState>,
+    ctx: &mut ConnCtx,
+    request_id: Option<u64>,
+    session_id: SessionId,
+) {
+    let events = match state.store.load(session_id).await {
+        Ok(events) => events,
+        Err(e) => {
+            send(ctx, error(request_id, e.to_string()));
+            return;
+        }
+    };
+    let title = session_meta(state, session_id)
+        .await
+        .map(|meta| meta.title)
+        .unwrap_or_default();
+    let id = session_id.to_string();
+    let secrets = state.hub.handle(&session_id);
+    let events = secrets
+        .and_then(|handle| handle.secrets().clean(&events))
+        .unwrap_or(events);
+    let entries = teumi_view::replay_idle(&events);
+    let payload = Payload::SessionExport {
+        name: teumi_view::export::export_file_name(&title, &id),
+        markdown: teumi_view::export::export_markdown(&title, &id, &entries),
+    };
+    send(ctx, reply(request_id, Some(session_id), payload));
+}
+
+/// The stored meta of one session.
+async fn session_meta(state: &Arc<ServerState>, id: SessionId) -> Option<teumi_core::SessionMeta> {
+    let rows = state.store.list().await.ok()?;
+    rows.into_iter().find(|meta| meta.id == id)
 }
 
 async fn handle_delete_session(
@@ -2302,6 +2862,7 @@ async fn handle_persist_router(
 async fn submit(
     state: &Arc<ServerState>,
     ctx: &mut ConnCtx,
+    guest: bool,
     request_id: Option<u64>,
     session_id: Option<SessionId>,
     task: String,
@@ -2323,9 +2884,15 @@ async fn submit(
                 }
             };
             let handle = ensure_session_for(state, meta.id);
+            if guest {
+                handle.hold_for_guest();
+            }
             let engine = handle.engine_cell().clone();
-            let run =
-                Box::pin(async move { engine.run_task_with_attachments(&task, attachments).await });
+            let id = meta.id;
+            let run = Box::pin(async move {
+                let _writes = engine.instruction_writes(id, &task);
+                engine.run_task_with_attachments(&task, attachments).await
+            });
             (handle, run)
         }
         Some(id) => {
@@ -2349,8 +2916,24 @@ async fn submit(
                     return;
                 }
             };
+            if let Err(message) = state.hub.claim(id) {
+                send(
+                    ctx,
+                    error_kind(request_id, message, teumi_protocol::ErrorKind::Conflict),
+                );
+                return;
+            }
             let handle = ensure_session_for(state, id);
+            if event_count == 0 {
+                name_new_session(state, id, &task).await;
+            }
+            let (engine, typed) = (handle.engine_cell().clone(), task.clone());
             let run = resume_run(&handle, task, attachments, event_count > 0);
+            // What the user typed, not what a wake or an automation starts.
+            let run = Box::pin(async move {
+                let _writes = engine.instruction_writes(id, &typed);
+                run.await
+            });
             (handle, run)
         }
     };
@@ -2363,6 +2946,20 @@ async fn submit(
     // would never reach the submitter — there is no submit-ack frame).
     if ctx.subscription.is_none() {
         attach(state, ctx, None, handle.id).await;
+    }
+}
+
+/// A session made empty by `new_session` takes its first task as its title,
+/// as a session made by `submit` does. A title the client chose stays.
+async fn name_new_session(state: &Arc<ServerState>, id: SessionId, task: &str) {
+    let unnamed = session_meta(state, id)
+        .await
+        .is_some_and(|meta| meta.title == NEW_SESSION_TITLE);
+    if unnamed {
+        let title = session_title(task);
+        if let Err(e) = state.store.update_meta(id, Some(title), None).await {
+            tracing::warn!(session = %id, error = %e, "could not name the session");
+        }
     }
 }
 
@@ -2379,6 +2976,22 @@ async fn attach(
     request_id: Option<u64>,
     session_id: SessionId,
 ) {
+    // Open in another window's server: refused before anything changes, so
+    // the client keeps the session it is on. An unknown id claims nothing
+    // (it is reported below).
+    let known = state.hub.handle(&session_id).is_some()
+        || state.store.event_count(session_id).await.is_ok();
+    if let Err(message) = if known {
+        state.hub.claim(session_id)
+    } else {
+        Ok(())
+    } {
+        send(
+            ctx,
+            error_kind(request_id, message, teumi_protocol::ErrorKind::Conflict),
+        );
+        return;
+    }
     // Detach any previous subscription (one live subscription per
     // connection; re-attach switches).
     if let Some(old) = ctx.subscription.take() {
@@ -2462,11 +3075,8 @@ async fn attach(
     // watermark; the append lock still held makes the persisted log match it.
     let (watermark, live) = handle.snapshot_point();
     drop(append_guard);
-    // Provider blocks never leave the server (H7b-2): strip at the send.
-    let mut events = events;
-    events
-        .iter_mut()
-        .for_each(teumi_core::SessionEvent::strip_provider_blocks);
+    let events = crate::rewind::wire_events(&events);
+    let events = handle.secrets().clean(&events).unwrap_or(events);
     let snapshot = Frame {
         id: request_id,
         session: Some(session_id),
@@ -2571,6 +3181,10 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::SteerAgent { .. } => "steer_agent",
         Payload::KillAgent { .. } => "kill_agent",
         Payload::AgentFinished { .. } => "agent_finished",
+        Payload::StopJob { .. } => "stop_job",
+        Payload::GetJobOutput { .. } => "get_job_output",
+        Payload::JobsChanged { .. } => "jobs_changed",
+        Payload::JobOutput { .. } => "job_output",
         Payload::Steered { .. } => "steered",
         Payload::Enqueue { .. } => "enqueue",
         Payload::Dequeue { .. } => "dequeue",
@@ -2592,6 +3206,9 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::NewSession { .. } => "new_session",
         Payload::ListSessions {} => "list_sessions",
         Payload::DeleteSession { .. } => "delete_session",
+        Payload::UpdateSession { .. } => "update_session",
+        Payload::ExportSession { .. } => "export_session",
+        Payload::SessionExport { .. } => "session_export",
         Payload::AuthStart { .. } => "auth_start",
         Payload::RouterDefaultsReq { .. } => "router_defaults_req",
         Payload::RouterDefaults { .. } => "router_defaults",
@@ -2599,7 +3216,33 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Models { .. } => "models",
         Payload::PersonasReq {} => "personas_req",
         Payload::Personas { .. } => "personas",
+        Payload::RewindPointsReq { .. } => "rewind_points_req",
+        Payload::RewindPoints { .. } => "rewind_points",
+        Payload::Rewind { .. } => "rewind",
+        Payload::Rewound { .. } => "rewound",
+        Payload::Btw { .. } => "btw",
+        Payload::BtwAnswer { .. } => "btw_answer",
+        Payload::Recap { .. } => "recap",
+        Payload::Handoff { .. } => "handoff",
+        Payload::HandoffReady { .. } => "handoff_ready",
+        Payload::Subtask { .. } => "subtask",
+        Payload::Review { .. } => "review",
+        Payload::DiffReq { .. } => "diff_req",
+        Payload::Diff { .. } => "diff",
+        Payload::PageReq { .. } => "page_req",
+        Payload::Page { .. } => "page",
+        Payload::Feedback { .. } => "feedback",
+        Payload::FeedbackDraft { .. } => "feedback_draft",
+        Payload::SendFeedback { .. } => "send_feedback",
+        Payload::Pause { .. } => "pause",
+        Payload::PauseChanged { .. } => "pause_changed",
+        Payload::SkillsReq { .. } => "skills_req",
+        Payload::Skills { .. } => "skills",
+        Payload::SetSkillHidden { .. } => "set_skill_hidden",
+        Payload::Reload {} => "reload",
+        Payload::Reloaded { .. } => "reloaded",
         Payload::AuthSetKey { .. } => "auth_set_key",
+        Payload::SetSecret { .. } => "set_secret",
         Payload::AuthRemove { .. } => "auth_remove",
         Payload::AuthReuse { .. } => "auth_reuse",
         Payload::AuthProviders { .. } | Payload::AuthProvidersReq {} => "auth_providers",
@@ -3081,7 +3724,7 @@ mod tests {
     /// `relay_table_covers_every_client_variant`, and the exhaustive match in
     /// `relay_tier` fails to compile first.
     fn relay_rows(own: SessionId, other: SessionId) -> Vec<(&'static str, Payload, [bool; 4])> {
-        use teumi_protocol::{Decision, PlanDecision};
+        use teumi_protocol::PlanDecision;
         let text = || "text".to_string();
         vec![
             (
@@ -3118,6 +3761,14 @@ mod tests {
                     decision: Decision::AllowOnce,
                 },
                 [true, true, true, false],
+            ),
+            (
+                "approve for good",
+                Payload::Approve {
+                    request_id: "r".into(),
+                    decision: Decision::AllowCommand,
+                },
+                [false, true, false, false],
             ),
             (
                 "decide_plan own",
@@ -3196,6 +3847,22 @@ mod tests {
                 [true, true, false, false],
             ),
             (
+                "stop_job own",
+                Payload::StopJob {
+                    session_id: own,
+                    job: "bg1".into(),
+                },
+                [true, true, false, false],
+            ),
+            (
+                "get_job_output own",
+                Payload::GetJobOutput {
+                    session_id: own,
+                    job: "bg1".into(),
+                },
+                [true, true, false, false],
+            ),
+            (
                 "steer own",
                 Payload::Steer {
                     session_id: own,
@@ -3221,7 +3888,10 @@ mod tests {
             ),
             (
                 "compact own",
-                Payload::Compact { session_id: own },
+                Payload::Compact {
+                    session_id: own,
+                    focus: None,
+                },
                 [true, true, false, false],
             ),
             (
@@ -3285,6 +3955,20 @@ mod tests {
                 "delete_session own",
                 Payload::DeleteSession { session_id: own },
                 [false, false, false, false],
+            ),
+            (
+                "export_session own",
+                Payload::ExportSession { session_id: own },
+                [false, true, false, false],
+            ),
+            (
+                "update_session own",
+                Payload::UpdateSession {
+                    session_id: own,
+                    title: Some(text()),
+                    pinned: None,
+                },
+                [false, true, false, false],
             ),
             (
                 "create_task",
@@ -3366,6 +4050,24 @@ mod tests {
                 [false, false, false, false],
             ),
             (
+                "set_secret",
+                Payload::SetSecret {
+                    session_id: own,
+                    name: "N".into(),
+                    value: Some("v".into()),
+                },
+                [false, false, false, false],
+            ),
+            (
+                "set_secret, taken away",
+                Payload::SetSecret {
+                    session_id: own,
+                    name: "N".into(),
+                    value: None,
+                },
+                [false, true, false, false],
+            ),
+            (
                 "auth_remove",
                 Payload::AuthRemove {
                     session_id: own,
@@ -3414,12 +4116,125 @@ mod tests {
                 Payload::PersonasReq {},
                 [false, true, false, false],
             ),
+            (
+                "rewind_points_req",
+                Payload::RewindPointsReq { session_id: own },
+                [false, true, false, false],
+            ),
+            (
+                "rewind",
+                Payload::Rewind {
+                    session_id: own,
+                    at: 0,
+                    conversation: true,
+                    files: true,
+                },
+                [false, true, false, false],
+            ),
+            (
+                "btw",
+                Payload::Btw {
+                    session_id: own,
+                    question: text(),
+                    earlier: Vec::new(),
+                },
+                [false, true, false, false],
+            ),
+            (
+                "recap",
+                Payload::Recap { session_id: own },
+                [false, true, false, false],
+            ),
+            (
+                "handoff",
+                Payload::Handoff {
+                    session_id: own,
+                    focus: None,
+                },
+                [false, false, false, false],
+            ),
+            (
+                "subtask",
+                Payload::Subtask {
+                    session_id: own,
+                    task: text(),
+                },
+                [false, true, false, false],
+            ),
+            (
+                "review",
+                Payload::Review {
+                    session_id: own,
+                    what: text(),
+                },
+                [false, true, false, false],
+            ),
+            (
+                "diff_req",
+                Payload::DiffReq {
+                    session_id: own,
+                    what: text(),
+                },
+                [false, true, false, false],
+            ),
+            (
+                "page_req",
+                Payload::PageReq {
+                    session_id: Some(own),
+                    page: PageKind::ReleaseNotes,
+                },
+                [false, true, false, false],
+            ),
+            (
+                "feedback",
+                Payload::Feedback {
+                    session_id: Some(own),
+                    text: text(),
+                },
+                [false, true, false, false],
+            ),
+            (
+                "send_feedback",
+                Payload::SendFeedback {
+                    session_id: Some(own),
+                    title: text(),
+                    body: text(),
+                    issue: None,
+                },
+                [false, true, false, false],
+            ),
+            (
+                "pause",
+                Payload::Pause {
+                    session_id: own,
+                    paused: true,
+                },
+                [false, true, false, false],
+            ),
+            (
+                "skills_req",
+                Payload::SkillsReq {
+                    session_id: Some(own),
+                },
+                [false, true, false, false],
+            ),
+            (
+                "set_skill_hidden",
+                Payload::SetSkillHidden {
+                    session_id: None,
+                    name: "s".into(),
+                    hidden: true,
+                },
+                [false, false, false, false],
+            ),
+            ("reload", Payload::Reload {}, [false, false, false, false]),
         ]
     }
 
     /// Every client-to-server frame name the protocol has, and therefore every
     /// name the table above must cover.
     const CLIENT_FRAME_NAMES: &[&str] = &[
+        "set_secret",
         "hello",
         "attach",
         "detach",
@@ -3428,6 +4243,8 @@ mod tests {
         "shell",
         "steer_agent",
         "kill_agent",
+        "stop_job",
+        "get_job_output",
         "steer",
         "enqueue",
         "dequeue",
@@ -3442,6 +4259,8 @@ mod tests {
         "new_session",
         "list_sessions",
         "delete_session",
+        "update_session",
+        "export_session",
         "create_task",
         "get_task_status",
         "merge_task",
@@ -3460,6 +4279,21 @@ mod tests {
         "router_defaults_req",
         "models_req",
         "personas_req",
+        "rewind_points_req",
+        "rewind",
+        "btw",
+        "recap",
+        "handoff",
+        "subtask",
+        "review",
+        "diff_req",
+        "page_req",
+        "feedback",
+        "send_feedback",
+        "pause",
+        "skills_req",
+        "set_skill_hidden",
+        "reload",
         "persist_default_model",
     ];
 
@@ -3988,6 +4822,213 @@ mod tests {
         restore("GROQ_API_KEY", saved_key);
     }
 
+    /// A template whose yolo is only the default.
+    fn defaulted_yolo() -> teumi_core::ApprovalPolicy {
+        teumi_core::ApprovalPolicy {
+            mode_defaulted: true,
+            ..allow_all()
+        }
+    }
+
+    fn mode_in(state: &ServerState, id: SessionId) -> Option<teumi_protocol::ApprovalModeWire> {
+        state.hub.handle(&id).unwrap().live_state().approval_mode
+    }
+
+    /// Every request a tunnel's owner may send either stops defaulted yolo
+    /// (`acts_in`) or is on this list of requests that start no work with a
+    /// guest's text. A new payload fails here until it is put on one side.
+    #[test]
+    fn every_guest_request_is_known_to_act_or_not() {
+        let (own, other) = (SessionId::new_v4(), SessionId::new_v4());
+        let (ctx, _rx) = authed_ctx();
+        let idle: Vec<&str> = relay_rows(own, other)
+            .into_iter()
+            .filter(|(_, payload, allowed)| allowed[1] && acts_in(&ctx, payload).is_none())
+            .map(|(label, ..)| label)
+            .collect();
+        assert_eq!(
+            idle,
+            [
+                "hello",
+                "ping",
+                "detach",
+                "attach own",
+                "approve",
+                "approve for good",
+                "interrupt own",
+                "kill_agent own",
+                "stop_job own",
+                "get_job_output own",
+                "dequeue own",
+                "compact own",
+                "cancel_wake own",
+                "set_config",
+                "explain_rule own",
+                // Held on the new session, in its own arm.
+                "fork own",
+                "export_session own",
+                "update_session own",
+                "get_task_status own",
+                "auth_providers_req",
+                "set_secret, taken away",
+                "router_defaults_req",
+                "models_req",
+                "personas_req",
+                "rewind_points_req",
+                "rewind",
+                // Side questions and recaps run no tools.
+                "btw",
+                "recap",
+                "diff_req",
+                "page_req",
+                "feedback",
+                "send_feedback",
+                "pause",
+                "skills_req",
+            ]
+        );
+    }
+
+    /// Remote control: a share link and a portal owner both stop defaulted
+    /// yolo when they act, a viewer's refused request does not, and the local
+    /// client that opened the session is not a guest.
+    #[tokio::test]
+    async fn a_tunnel_that_acts_stops_defaulted_yolo() {
+        use teumi_protocol::{ApprovalModeWire::*, RelayRole};
+        let steer = |session_id| Payload::Steer {
+            session_id,
+            text: "also".into(),
+        };
+        for (trusted, role, want) in [
+            (false, None, Ask),
+            (true, Some(RelayRole::Owner), Ask),
+            (true, Some(RelayRole::Viewer), ApproveAll),
+        ] {
+            let (state, _dir) = test_state_with(vec![], defaulted_yolo());
+            let id = state.store.create_session("s").await.unwrap().id;
+            let (mut local, _local_rx) = authed_ctx();
+            handle_frame(&state, &mut local, true, Frame::request(1, attach_to(id))).await;
+            handle_frame(&state, &mut local, true, Frame::request(2, steer(id))).await;
+            assert_eq!(mode_in(&state, id), Some(ApproveAll), "the local client");
+
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut tunnel = if trusted {
+                ConnCtx::trusted_tunnel(tx, id)
+            } else {
+                ConnCtx::scoped(tx, id)
+            };
+            let mut attach = Frame::request(3, attach_to(id));
+            attach.role = role;
+            handle_relayed_frame(&state, &mut tunnel, attach).await;
+            assert_eq!(mode_in(&state, id), Some(ApproveAll), "only watching");
+            let mut frame = Frame::request(4, steer(id));
+            frame.role = role;
+            handle_relayed_frame(&state, &mut tunnel, frame).await;
+            assert_eq!(mode_in(&state, id), Some(want), "{role:?}");
+            // Kept with the session, so a restarted server asks there too.
+            let saved = (want == Ask).then_some(teumi_core::ApprovalMode::Ask);
+            assert_eq!(state.store.saved_approval_mode(id), saved);
+            state.hub.remove(&id);
+            assert_eq!(
+                ensure_session_for(&state, id).live_state().approval_mode,
+                Some(want),
+                "reopened"
+            );
+        }
+    }
+
+    fn attach_to(session_id: SessionId) -> Payload {
+        Payload::Attach {
+            session_id,
+            last_seq: 0,
+        }
+    }
+
+    /// Sessions a remote client starts, forks or schedules ask; the same
+    /// requests from this machine keep the default.
+    #[tokio::test]
+    async fn what_a_remote_client_creates_asks() {
+        use teumi_protocol::ApprovalModeWire::*;
+        for (trusted, want) in [(true, ApproveAll), (false, Ask)] {
+            let (state, _dir) = test_state_with(vec![], defaulted_yolo());
+            let source = state.store.create_session("s").await.unwrap().id;
+            let task = teumi_core::SessionEvent::Task { text: "t".into() };
+            state.store.append(source, &task).await.unwrap();
+            let (mut ctx, _rx) = authed_ctx();
+            for payload in [
+                Payload::NewSession { title: None },
+                Payload::Fork {
+                    session_id: source,
+                    turn: None,
+                },
+                Payload::AutomationAdd {
+                    name: "a".into(),
+                    prompt: "p".into(),
+                    interval_minutes: 5,
+                },
+            ] {
+                handle_frame(&state, &mut ctx, trusted, Frame::request(1, payload)).await;
+            }
+            let ids: Vec<SessionId> = state
+                .store
+                .list()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|meta| meta.id)
+                .filter(|id| *id != source)
+                .collect();
+            assert_eq!(ids.len(), 2, "the new session and the fork");
+            for id in ids {
+                assert_eq!(mode_in(&state, id), Some(want), "local: {trusted}");
+            }
+            assert_eq!(crate::automations::load(&state)[0].added_here, trusted);
+        }
+    }
+
+    /// `/mode ask` survives a reopened session and is copied to a fork, and
+    /// `/mode yolo` clears it. A saved mode never loosens a stricter start.
+    #[tokio::test]
+    async fn a_chosen_mode_stays_with_the_session() {
+        use teumi_protocol::ApprovalModeWire::*;
+        let (state, _dir) = test_state_with(vec![], defaulted_yolo());
+        let id = state.store.create_session("s").await.unwrap().id;
+        let choose = |mode| ConfigPatch {
+            approval_mode: Some(mode),
+            ..ConfigPatch::default()
+        };
+        let reopen = || {
+            state.hub.remove(&id);
+            ensure_session_for(&state, id)
+        };
+        let handle = ensure_session_for(&state, id);
+        for (chosen, reopened) in [(Ask, Ask), (Deny, Deny), (ApproveAll, ApproveAll)] {
+            handle.apply_config(&choose(chosen)).unwrap();
+            assert_eq!(reopen().live_state().approval_mode, Some(reopened));
+        }
+        handle.apply_config(&choose(Ask)).unwrap();
+        let fork = state.store.fork_at(id, None).await.unwrap();
+        assert_eq!(
+            ensure_session_for(&state, fork).live_state().approval_mode,
+            Some(Ask)
+        );
+
+        let deny = teumi_core::ApprovalPolicy {
+            mode: teumi_core::ApprovalMode::Deny,
+            ..Default::default()
+        };
+        let (state, _dir) = test_state_with(vec![], deny);
+        let id = state.store.create_session("s").await.unwrap().id;
+        state
+            .store
+            .save_approval_mode(id, teumi_core::ApprovalMode::Ask)
+            .unwrap();
+        assert_eq!(
+            ensure_session_for(&state, id).live_state().approval_mode,
+            Some(Deny)
+        );
+    }
+
     /// On a trusted tunnel the relayed role decides: a viewer may ping but
     /// not configure, an approver may not run a shell, the owner passes the
     /// gate and reaches the session (NotFound: the session does not exist).
@@ -4171,7 +5212,13 @@ mod tests {
             &state,
             &mut ctx,
             true,
-            Frame::request(1, Payload::Compact { session_id: id }),
+            Frame::request(
+                1,
+                Payload::Compact {
+                    session_id: id,
+                    focus: None,
+                },
+            ),
         )
         .await;
         match next_outbound(&mut rx).await {
@@ -4321,7 +5368,13 @@ mod tests {
             &state,
             &mut ctx,
             true,
-            Frame::request(2, Payload::Compact { session_id: id }),
+            Frame::request(
+                2,
+                Payload::Compact {
+                    session_id: id,
+                    focus: None,
+                },
+            ),
         )
         .await;
         match next_outbound(&mut rx).await {

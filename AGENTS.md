@@ -46,7 +46,8 @@ rule, not by memory.
 1. **Copy and microcopy.** Labels, hints and formatted strings come from
    teumi-view or mobile/rust-core: tool summary lines, per-event rows, swarm
    rows, byte formatting, the interrupt affordance, approval decisions (allow
-   once / allow all / allow <tool> for session / deny), mode names (ask / yolo / deny). Grep the constants;
+   once / allow all / allow <tool> for session / deny, and always allow
+   <command> in this project when offered), mode names (ask / yolo / deny). Grep the constants;
    do not retype them.
 2. **Grouping and replay.** Tool activity is grouped by teumi-view's
    ActivityTracker (one summary line per turn, plus an expandable detail
@@ -54,7 +55,9 @@ rule, not by memory.
    reimplements grouping or replay.
 3. **Interaction semantics.** Submit sends the task; interrupt aborts the
    active run; approvals resolve on four decisions (allow once, allow all,
-   allow <tool> for session, deny), with allow-all sticky for the rest of the
+   allow <tool> for session, deny) and, for a shell command that can be
+   remembered, a fifth before deny (always allow it in this project), with
+   allow-all sticky for the rest of the
    run and allow-tool sticky for the session; text typed while an approval
    is pending denies it and steers the model; Esc backs out one screen; type-to-filter filters,
    and Esc clears the filter before closing; a model switch pins the model AND
@@ -73,8 +76,8 @@ rule, not by memory.
 
 | Concern | Terminal target (`teumi-app-tui`) | Web target (`app/src/web.rs`) |
 |---|---|---|
-| Input | Terminal keys (Esc, Ctrl+T, Shift+Tab, Ctrl+J newline, Ctrl+V image paste, `!` and `!!` shell passthrough) | Mouse and native shortcuts; a stop control instead of Esc; an attach control for images |
-| Scrollback and selection | Alt screen; PgUp/PgDn/Home/End scroll; terminal selection; wraps at terminal width | Wheel and native scrolling; reflows with the window (content model stays width-independent) |
+| Input | Terminal keys (Esc, Ctrl+T, Shift+Tab, Ctrl+J newline, Ctrl+V image paste, Ctrl+L full redraw, `!` and `!!` shell passthrough) | Mouse and native shortcuts; a stop control instead of Esc; an attach control for images |
+| Scrollback and selection | Alt screen; the wheel and PgUp/PgDn/Home/End scroll; the app takes the mouse, so a drag or a double-click selects and copies in the app (`app/src/mouse.rs`; `mouse = false` in `app.toml` gives it back to the terminal); wraps at terminal width | Wheel and native scrolling; reflows with the window (content model stays width-independent) |
 | Approval surface | Inline status strip, y / a / s / n keys; typing text and Enter denies and steers | Strip with buttons; the composer steers the same way |
 | Live todo list | The newest plan sits over the composer as "Plan n/m" and its items with coloured marks; past six items it folds finished ones into one row and the tail into "N more" (`teumi_mobile_core::view::todo_rows`, `app/src/chat.rs` `todo_token`); hidden once every item is done and the run has ended | Not shown; the plan stays in the transcript |
 | Committed tool groups | Each call is a titled block (`teumi_view::tool_block_title`: mark, tool, what it acted on, nonzero exit, time); bash and failed calls preview three dim output lines with a "more lines" fold, other calls a line count; a bash call that changed files also shows a folded per-file diff under its title (the tool appends a `files changed by this command:` section to its result; `teumi_view::fill_tool_output` turns it into the block's change rows); groups over eight calls keep their summary line and show failures and the last three (`app/src/chat.rs` `tool_blocks`) | One collapsed summary row per group |
@@ -95,7 +98,9 @@ rule, not by memory.
 | Credentials rows | Enter does the row's default; `k` opens key entry; `d` signs out; the selected row's hint names what each key does on that row; the sign-in panel ends with `esc goes back to the list` while it waits | `sign in` and `api key` buttons on a row that can sign in; no key hints |
 | Help | General, Commands and Shortcuts tabs | General and Commands only (the shortcuts are terminal keys) |
 | Empty session | Welcome banner lines | One empty-state block with the same title, tagline and model line |
-| Push notifications | None (a terminal has no push service) | "notify this device" row in settings, web push through the bridge |
+| Alerts and push | `/alerts` (on by default): OSC 9 or the bell, only while the window has no focus | "notify this device" row in settings, web push through the bridge |
+| `/copy` and `/export` | Clipboard tool, or OSC 52 over SSH; a file in the current folder | Browser clipboard; a download |
+| Quick model switch | Alt+P or F3 (a Mac's Option may type a letter instead) | The same keys |
 | Cloud runs and vault keys (owner, bridge-served) | None: no Cloud entry, `/cloud` not offered, key entry stays on the session socket | Cloud screen from the portal list and `/cloud`; key rows write to the vault over HTTPS |
 
 Divergence covers PRESENTATION and KEYS only. The words, the states, the

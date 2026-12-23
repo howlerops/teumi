@@ -26,13 +26,17 @@
 
 pub mod automations;
 pub mod dispatch;
+mod github;
 pub mod hub;
 pub mod pairing;
 pub mod rc;
+pub mod rewind;
 pub mod serve;
+mod side;
 pub mod tasks;
 pub mod unix;
 pub mod wake;
+pub mod workspace;
 pub mod ws;
 
 pub use dispatch::{ConnCtx, Flow, ServerState};
@@ -45,3 +49,4 @@ pub use serve::{
     ServeOptions, DEFAULT_HANDOFF_TIMEOUT,
 };
 pub use teumi_protocol::ProviderSetupWire;
+pub use workspace::{WorkspaceReload, WorkspaceReloader};

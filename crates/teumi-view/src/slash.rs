@@ -9,7 +9,7 @@
 //! [`SlashSpec::aliases`]; the TUI-only words are listed, with reasons, in
 //! the test `every_tui_catalog_command_is_shared_or_tui_only`.
 //!
-//! The canned task text that `/review`, `/btw`, `/plan <task>` and `/learn`
+//! The canned task text that `/plan <task>` and `/learn`
 //! submit also lives here, so every client sends the same words.
 
 /// One slash command.
@@ -44,8 +44,8 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "model",
         usage: "/model [name]",
-        about: "switch the model for this session; bare opens the picker",
-        aliases: &[],
+        about: "switch the model for this session by any part of its name; bare opens the picker",
+        aliases: &["switch"],
         scope: Scope::Session,
     },
     SlashSpec {
@@ -77,6 +77,34 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Client,
     },
     SlashSpec {
+        name: "rename",
+        usage: "/rename <title>",
+        about: "name this session",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "pin",
+        usage: "/pin",
+        about: "keep this session at the top of the list, or let it go again",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "retry",
+        usage: "/retry",
+        about: "go on with the last turn after it failed or was interrupted",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "rewind",
+        usage: "/rewind",
+        about: "go back to before one of your messages (conversation, files or both), or to a branch you left",
+        aliases: &["undo", "tree"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
         name: "fork",
         usage: "/fork [turn]",
         about: "branch the session log after a turn (default: the tip); the original is untouched",
@@ -86,7 +114,7 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "tasks",
         usage: "/tasks",
-        about: "status of background delegates and worktree tasks",
+        about: "background commands and worktree tasks: output, stop, merge",
         aliases: &[],
         scope: Scope::Session,
     },
@@ -99,10 +127,24 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "compact",
-        usage: "/compact",
-        about: "compact this session's context now",
+        usage: "/compact [focus]",
+        about: "compact this session's context now; a focus says what to keep in detail",
         aliases: &["compress"],
         scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "copy",
+        usage: "/copy [code]",
+        about: "copy the last answer, or its last code block, to the clipboard",
+        aliases: &[],
+        scope: Scope::Client,
+    },
+    SlashSpec {
+        name: "export",
+        usage: "/export [file]",
+        about: "save this session as a Markdown file",
+        aliases: &[],
+        scope: Scope::Client,
     },
     SlashSpec {
         name: "autocompact",
@@ -169,22 +211,78 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "btw",
-        usage: "/btw <quick question>",
-        about: "quick side question, no tools",
+        usage: "/btw [question]",
+        about: "ask on the side: answered from the conversation, never part of it; bare reopens it",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "subtask",
+        usage: "/subtask <task>",
+        about: "a copy of the agent that knows the conversation does this in the background",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "recap",
+        usage: "/recap",
+        about: "where the conversation stands, in one sentence",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "handoff",
+        usage: "/handoff [focus]",
+        about: "go on in a fresh session that starts from a summary of this one",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "pause",
+        usage: "/pause",
+        about: "hold the agent and its sub-agents before their next step; again lets them go on",
         aliases: &[],
         scope: Scope::Session,
     },
     SlashSpec {
         name: "review",
-        usage: "/review",
-        about: "review the working diff",
+        usage: "/review [security] [pull request, branch or commit]",
+        about: "a reviewer in a fresh context ranks what is wrong; bare: the uncommitted changes, or the branch",
         aliases: &["code-review"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "release-notes",
+        usage: "/release-notes",
+        about: "what the latest versions of Teumi changed",
+        aliases: &["changelog"],
+        scope: Scope::Server,
+    },
+    SlashSpec {
+        name: "feedback",
+        usage: "/feedback <text>",
+        about: "tell Teumi's makers: looks for an issue like it first, and posts only what you pick",
+        aliases: &[],
+        scope: Scope::Server,
+    },
+    SlashSpec {
+        name: "diff",
+        usage: "/diff [pull request, branch or commit]",
+        about: "read a change here, pin notes on its lines and send them; bare: the uncommitted changes, or the branch",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "init",
+        usage: "/init [what to add]",
+        about: "write AGENTS.md for this repo, or bring it up to date; asks before each write",
+        aliases: &[],
         scope: Scope::Session,
     },
     SlashSpec {
         name: "learn",
         usage: "/learn [title]",
-        about: "distill this session into a SKILL.md",
+        about: "turn what worked in this session into a skill for next time",
         aliases: &[],
         scope: Scope::Session,
     },
@@ -193,6 +291,27 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         usage: "/agent [name]",
         about: "switch persona (picker)",
         aliases: &["persona", "agents"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "style",
+        usage: "/style [name]",
+        about: "how answers are written: concise, explanatory, learning or your own (picker)",
+        aliases: &["output-style"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "skills",
+        usage: "/skills",
+        about: "what each skill costs, and which ones the model may use",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "reload",
+        usage: "/reload",
+        about: "read config, agents, skills and MCP servers again without a restart",
+        aliases: &[],
         scope: Scope::Session,
     },
     SlashSpec {
@@ -207,6 +326,13 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         usage: "/deny [tool]",
         about: "deny a tool (picker)",
         aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "secret",
+        usage: "/secret [name]",
+        about: "give commands a value the agent never sees (bare: list)",
+        aliases: &["secrets"],
         scope: Scope::Session,
     },
     SlashSpec {
@@ -340,22 +466,29 @@ pub fn suggestions(token: &str) -> Vec<&'static str> {
 // byte-identical to the TUI's.
 // ---------------------------------------------------------------------------
 
-/// `/review`: the review task (findings only, nothing fixed).
-pub const REVIEW_TASK: &str = "Review the working tree: run `git diff` (and `git status`), then report findings only \u{2014} bugs, risks, and gaps, each with file:line references. Do not fix anything.";
-/// The suffix `/btw` appends to the question.
-pub const BTW_SUFFIX: &str =
-    "(Quick side question: answer directly from what you already know \u{2014} do not use tools.)";
 /// The suffix `/plan <task>` appends to the task.
 pub const PLAN_SUFFIX: &str = "(Plan first: produce a concrete, step-by-step plan with file references. Do NOT edit any files yet \u{2014} wait for approval.)";
-
-/// `/btw <question>`: the question with the no-tools suffix.
-pub fn btw_task(question: &str) -> String {
-    format!("{question}\n\n{BTW_SUFFIX}")
-}
 
 /// `/plan <task>`: the task with the plan-first suffix.
 pub fn plan_task(task: &str) -> String {
     format!("{task}\n\n{PLAN_SUFFIX}")
+}
+
+/// What `/retry` says when the last turn finished.
+pub const RETRY_NOTHING: &str = "nothing to retry: the last turn finished";
+
+/// What `/retry` says during a turn.
+pub const RETRY_RUNNING: &str = "a turn is running: stop it first (Esc), then /retry";
+
+/// `/retry`: go on with the last request after a failed or interrupted turn.
+/// The request is repeated, so model routing and the finish check see it;
+/// what the turn already did is in the history.
+pub fn retry_task(request: &str) -> String {
+    format!(
+        "{} The last turn stopped before it finished. Go on from where it stopped; do not redo \
+         finished work. The request was:\n\n{request}",
+        teumi_types::RETRY_PREFIX
+    )
 }
 
 /// The skill-name slug `/learn` uses: ASCII letters and digits lowercased,
@@ -370,19 +503,6 @@ pub fn skill_slug(text: &str) -> String {
         }
     }
     out.trim_matches('-').chars().take(48).collect()
-}
-
-/// `/learn [title]`: distil the session into a skill file (the old TUI's
-/// wording; an empty title names it `session-skill`).
-pub fn learn_task(title: &str) -> String {
-    let slug = skill_slug(if title.is_empty() {
-        "session-skill"
-    } else {
-        title
-    });
-    format!(
-        "Distill this session into a reusable skill. Write the file .teumi/skills/{slug}/SKILL.md with `---` frontmatter (name: {slug}, description: one line) followed by a concise, step-by-step workflow capturing what actually worked here (commands, file paths, pitfalls). Create the directories. Then reply with just the path you wrote."
-    )
 }
 
 #[cfg(test)]
@@ -572,7 +692,7 @@ mod tests {
     fn new_remote_commands_lookup_with_scope_and_usage() {
         let cases: &[(&str, &str, Scope)] = &[
             ("sessions", "/sessions", Scope::Client),
-            ("compact", "/compact", Scope::Session),
+            ("compact", "/compact [focus]", Scope::Session),
             (
                 "autocompact",
                 "/autocompact [on|off|<percent>]",
@@ -613,7 +733,10 @@ mod tests {
         // Shared prefixes keep canonical table order.
         assert_eq!(
             suggestions("/s"),
-            vec!["sandbox", "sessions", "share", "settings"]
+            vec![
+                "model", "sandbox", "sessions", "subtask", "style", "skills", "secret", "share",
+                "settings"
+            ]
         );
         assert!(suggestions("/zzz").is_empty());
         assert_eq!(suggestions("").len(), SLASH_COMMANDS.len());
@@ -622,7 +745,7 @@ mod tests {
     #[test]
     fn suggestions_match_aliases_and_return_each_command_once() {
         // Name and alias both match the prefix: one canonical row.
-        assert_eq!(suggestions("/co"), vec!["compact", "review"]);
+        assert_eq!(suggestions("/co"), vec!["compact", "copy", "review"]);
         assert_eq!(suggestions("/compr"), vec!["compact"]);
         assert_eq!(suggestions("/comp"), vec!["compact"]);
         assert_eq!(suggestions("/exit"), vec!["exit"]);
@@ -647,24 +770,11 @@ mod tests {
     #[test]
     fn canned_prompts_match_the_old_tui_text() {
         // Literal copies of the old TUI's task text (crates/modron-tui/src/
-        // lib.rs, CodeReview / Btw / Plan / Learn arms, ~2570-2715).
-        assert_eq!(
-            REVIEW_TASK,
-            "Review the working tree: run `git diff` (and `git status`), then report findings only \u{2014} bugs, risks, and gaps, each with file:line references. Do not fix anything."
-        );
-        assert_eq!(
-            btw_task("why?"),
-            "why?\n\n(Quick side question: answer directly from what you already know \u{2014} do not use tools.)"
-        );
+        // lib.rs, Plan / Learn arms, ~2570-2715).
         assert_eq!(
             plan_task("add tests"),
             "add tests\n\n(Plan first: produce a concrete, step-by-step plan with file references. Do NOT edit any files yet \u{2014} wait for approval.)"
         );
-        assert_eq!(
-            learn_task("Fix the Parser!"),
-            "Distill this session into a reusable skill. Write the file .teumi/skills/fix-the-parser/SKILL.md with `---` frontmatter (name: fix-the-parser, description: one line) followed by a concise, step-by-step workflow capturing what actually worked here (commands, file paths, pitfalls). Create the directories. Then reply with just the path you wrote."
-        );
-        assert!(learn_task("").contains(".teumi/skills/session-skill/SKILL.md"));
         assert_eq!(skill_slug("  a -- b  "), "a-b");
         assert_eq!(skill_slug(&"x".repeat(80)).len(), 48);
     }

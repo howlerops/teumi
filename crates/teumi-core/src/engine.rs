@@ -10,6 +10,7 @@ use crate::bitmap_compact;
 use crate::budget::BudgetGovernor;
 use crate::compact;
 use crate::context;
+use crate::fsguard;
 use crate::hooks;
 use crate::parallel::{self, CallClass};
 use crate::permissions::{RuleEffect, RuleSet, Verdict};
@@ -507,12 +508,44 @@ fn is_short_ack(text: &str) -> bool {
     text.lines().count() <= 1 && text.chars().count() <= 200
 }
 
+/// Held while a checkpoint reads the log length and appends.
+static CHECKPOINT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A checkpoint's path, prior content and "not captured" flag.
+type PriorEvent = (String, Option<String>, bool);
+
+/// The checkpoints for `files`, without those outside `working_dir`.
+fn prior_events(
+    working_dir: &std::path::Path,
+    files: Vec<crate::rewind::PriorFile>,
+) -> Result<Vec<PriorEvent>> {
+    use crate::rewind::Before;
+    let base = std::fs::canonicalize(working_dir)
+        .map_err(|e| Error::Session(format!("the project folder is not readable: {e}")))?;
+    let mut events = Vec::new();
+    for file in files {
+        let Some(path) = resolve_inside(&base, &file.path.to_string_lossy()) else {
+            continue;
+        };
+        let path = path.strip_prefix(&base).unwrap_or(&path);
+        let (prior, uncaptured) = match file.before {
+            Before::Absent => (None, false),
+            Before::Content(bytes) if bytes.len() as u64 <= SNAPSHOT_CAP => {
+                (Some(crate::b64::encode(&bytes)), false)
+            }
+            Before::Content(_) | Before::Unknown => (None, true),
+        };
+        events.push((path.to_string_lossy().into_owned(), prior, uncaptured));
+    }
+    Ok(events)
+}
+
 /// Largest file whose prior bytes a checkpoint captures (D8).
 const SNAPSHOT_CAP: u64 = 256 * 1024;
 
 /// The state of a file before a checkpointed mutation (D8).
 #[derive(Debug, PartialEq, Eq)]
-enum PriorState {
+pub(crate) enum PriorState {
     /// The file did not exist: rewind deletes what the tool creates.
     Absent,
     /// The file's bytes, base64-encoded: rewind restores them.
@@ -525,7 +558,7 @@ enum PriorState {
 /// Decide a file's prior state. The file type and size are checked with
 /// `symlink_metadata` BEFORE any read, so a FIFO, device or huge file is
 /// never opened for content.
-fn prior_state(path: &std::path::Path) -> PriorState {
+pub(crate) fn prior_state(path: &std::path::Path) -> PriorState {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PriorState::Absent,
@@ -563,7 +596,10 @@ fn prior_state(path: &std::path::Path) -> PriorState {
 /// location is inside `working_dir` (A3). The `..` components are resolved
 /// by the kernel through the existing prefix, never folded lexically, so a
 /// symlink followed by `..` cannot make a path look inside.
-fn resolve_inside(working_dir: &std::path::Path, path: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn resolve_inside(
+    working_dir: &std::path::Path,
+    path: &str,
+) -> Option<std::path::PathBuf> {
     use std::path::{Component, Path, PathBuf};
     let base = std::fs::canonicalize(working_dir).ok()?;
     let raw = Path::new(path);
@@ -613,6 +649,13 @@ fn rewind_view<'a>(
         ranges.push((start, end.map_or(len, clamp).max(start)));
     }
     ranges.retain(|&(start, end)| start < end);
+    // `/rewind`s are in the log itself (see `teumi_types::branch`).
+    if let Some(mut on) = teumi_types::branch::live_flags(events) {
+        for (start, end) in ranges {
+            on[start..end].fill(false);
+        }
+        return Cow::Owned(teumi_types::branch::keep(events, &on));
+    }
     match ranges.as_slice() {
         [] => Cow::Borrowed(events),
         // One range reaching the log end: a plain prefix, no copy.
@@ -767,7 +810,31 @@ const REVIEW_LIST_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// or exits non-zero. Output past `cap` bytes stops the producer and returns
 /// `cap + 1` bytes, so the caller can tell the output was cut.
 /// Stdout is read incrementally so a huge output is never buffered whole.
-async fn git_stdout(dir: &std::path::Path, args: &[&str], cap: usize) -> Option<Vec<u8>> {
+///
+/// A `git` that waits on a drive that does not answer is given up after
+/// [`REVIEW_DIFF_TIMEOUT`].
+pub(crate) async fn git_stdout(
+    dir: &std::path::Path,
+    args: &[&str],
+    cap: usize,
+) -> Option<Vec<u8>> {
+    folder_answers(dir).await.ok()?;
+    tokio::time::timeout(REVIEW_DIFF_TIMEOUT, git_stdout_unbounded(dir, args, cap))
+        .await
+        .ok()?
+}
+
+/// Whether `dir` answers. Starting a process in a folder that does not
+/// blocks the calling thread until it does, so this comes first.
+async fn folder_answers(dir: &std::path::Path) -> std::result::Result<(), fsguard::Stalled> {
+    let folder = dir.to_path_buf();
+    fsguard::run(dir, fsguard::CHECK_LIMIT, move || {
+        let _ = std::fs::metadata(folder);
+    })
+    .await
+}
+
+async fn git_stdout_unbounded(dir: &std::path::Path, args: &[&str], cap: usize) -> Option<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     let mut child = tokio::process::Command::new("git")
         .args(args)
@@ -860,21 +927,32 @@ async fn committed_paths_since(dir: &std::path::Path, head: &str) -> Vec<String>
 }
 
 async fn git_diff_text(dir: &std::path::Path) -> Option<String> {
-    let read = async {
-        let tracked =
-            match git_stdout(dir, &["diff", "--no-color", "HEAD"], REVIEW_DIFF_MAX_BYTES).await {
-                Some(text) => text,
-                // No HEAD yet (a repository without commits): plain diff.
-                None => git_stdout(dir, &["diff", "--no-color"], REVIEW_DIFF_MAX_BYTES).await?,
-            };
-        let mut text = String::from_utf8_lossy(&tracked).into_owned();
-        let listing = git_stdout(
-            dir,
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-            REVIEW_LIST_MAX_BYTES,
-        )
+    working_diff(dir, REVIEW_DIFF_MAX_BYTES)
         .await
-        .unwrap_or_default();
+        .map(truncate_review_diff)
+}
+
+/// [`git_diff_text`] without its marker: about `cap` bytes of tracked changes,
+/// then the new files.
+pub(crate) async fn working_diff(dir: &std::path::Path, cap: usize) -> Option<String> {
+    let read = async {
+        let tracked = match git_stdout(dir, &["diff", "--no-color", "HEAD"], cap).await {
+            Some(text) => text,
+            // No HEAD yet (a repository without commits): plain diff.
+            None => git_stdout(dir, &["diff", "--no-color"], cap).await?,
+        };
+        let mut text = String::from_utf8_lossy(&tracked).into_owned();
+        let base = dir.to_path_buf();
+        let excludes = fsguard::run_within(dir, REVIEW_DIFF_TIMEOUT, move || {
+            fsguard::git_excludes(&base)
+        })
+        .await
+        .ok()?;
+        let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
+        args.extend(excludes.iter().map(String::as_str));
+        let listing = git_stdout(dir, &args, REVIEW_LIST_MAX_BYTES)
+            .await
+            .unwrap_or_default();
         if listing.len() <= REVIEW_LIST_MAX_BYTES {
             let paths: Vec<String> = listing
                 .split(|byte| *byte == 0)
@@ -882,10 +960,16 @@ async fn git_diff_text(dir: &std::path::Path) -> Option<String> {
                 .map(|path| String::from_utf8_lossy(path).into_owned())
                 .collect();
             let (paths, left_out) = review::select_untracked(paths);
-            let files: Vec<review::UntrackedFile> = paths
-                .into_iter()
-                .map(|path| read_untracked(dir, path))
-                .collect();
+            let base = dir.to_path_buf();
+            let files: Vec<review::UntrackedFile> =
+                fsguard::run_within(dir, REVIEW_DIFF_TIMEOUT, move || {
+                    paths
+                        .into_iter()
+                        .map(|path| read_untracked(&base, path))
+                        .collect()
+                })
+                .await
+                .ok()?;
             let section = review::render_new_files(&files, left_out);
             if !section.is_empty() {
                 if !text.is_empty() && !text.ends_with('\n') {
@@ -896,10 +980,7 @@ async fn git_diff_text(dir: &std::path::Path) -> Option<String> {
         }
         Some(text)
     };
-    let text = tokio::time::timeout(REVIEW_DIFF_TIMEOUT, read)
-        .await
-        .ok()??;
-    Some(truncate_review_diff(text))
+    tokio::time::timeout(REVIEW_DIFF_TIMEOUT, read).await.ok()?
 }
 
 /// Finish-gate bound: verification feedback rounds before the run may end
@@ -1055,6 +1136,9 @@ struct RunLoopState {
     /// on the compact-state message from then on (see
     /// [`carry_attachments`]).
     summarized_images: Vec<crate::Attachment>,
+    job_marks: std::collections::HashMap<String, u32>,
+    /// The "your background commands stop with this run" note was sent.
+    warned_unfinished_jobs: bool,
     /// Facts for the cheap claim checks on the final answer (H4b): bash
     /// commands that ran and the outcome of the last verify run.
     run_facts: review::RunFacts,
@@ -1187,6 +1271,8 @@ impl RunLoopState {
             plan_only_turns: 0,
             plan_nudges: 0,
             summarized_images: Vec::new(),
+            job_marks: Default::default(),
+            warned_unfinished_jobs: false,
             review_feedback_rounds: 0,
             stop_label: "end_turn",
             tool_timings: Vec::new(),
@@ -1236,9 +1322,9 @@ impl Engine {
             })?;
             return self.run_team_in(None, &goal, opts).await;
         }
-        // A `/<name>` task naming `.claude/commands/<name>.md` is expanded
-        // here, so every client that submits the line gets the template (V1).
-        let expanded = context::expand_project_command(&self.config.working_dir, task);
+        // A `/<name>` task naming a project command or a skill is expanded
+        // here, so every client that submits the line gets it (V1).
+        let expanded = self.expand_command(task).await;
         let task = expanded.as_deref().unwrap_or(task);
         let meta = self.store.create_session(&session_title(task)).await?;
         self.store
@@ -1300,7 +1386,7 @@ impl Engine {
             })?;
             return self.run_team_in(Some(session_id), &goal, opts).await;
         }
-        let expanded = context::expand_project_command(&self.config.working_dir, task);
+        let expanded = self.expand_command(task).await;
         let task = expanded.as_deref().unwrap_or(task);
         if events.is_empty() {
             return Err(Error::Session(format!(
@@ -1360,8 +1446,9 @@ impl Engine {
     ) -> Result<RunSummary> {
         // H3c: the run is live until this guard drops, on every exit path.
         let _run = crate::run_scope().begin(session_id);
+        let _jobs = crate::jobs::RunJobs::new(session_id, self.config.jobs_outlive_run);
         let tool_specs = self.tools.specs_prompt();
-        let system = self.assemble_system(&tool_specs);
+        let system = self.system_prompt(&tool_specs).await?;
         // Cache-discipline audit key: one hash over the exact wire prefix
         // (system + tool specs) — a change across turns means prefix
         // instability (cache busts), visible in TurnTrace records.
@@ -1390,9 +1477,13 @@ impl Engine {
                 break;
             }
 
+            // Held by the user (`/pause`): nothing new starts until released.
+            self.config.pause.wait().await;
+
             // Steer inbox: messages typed while the run was active become
             // user messages between model turns, before the next route.
             self.drain_steer_inbox(session_id, &mut state).await?;
+            self.drain_job_notices(session_id, &mut state).await?;
             self.inject_board_digest(session_id, &mut state).await?;
 
             // Route FIRST (Phase 5i): the selected model's context window
@@ -1580,7 +1671,10 @@ impl Engine {
                     // still waiting keeps the run going (the next iteration
                     // drains it and the model answers). Checked before the
                     // escalation so the escalation's one-shot bound holds.
-                    if self.steer_pending() {
+                    if self.steer_pending() || crate::jobs::has_notices(session_id) {
+                        continue;
+                    }
+                    if self.warn_unfinished_jobs(session_id, &mut state).await? {
                         continue;
                     }
                     // Spec-check turn (G4, opt-in): spec-driven runs verify
@@ -1853,7 +1947,7 @@ impl Engine {
         &self,
         session_id: SessionId,
     ) -> Result<Option<Vec<teumi_types::PlanItem>>> {
-        let events = self.store.load(session_id).await?;
+        let events = self.rewound_events(session_id).await?;
         Ok(latest_plan(&events).filter(|items| !items.is_empty()))
     }
 
@@ -1893,11 +1987,79 @@ impl Engine {
             return Ok(());
         };
         for text in inbox.drain() {
+            let text = self.expand_command(&text).await.unwrap_or(text);
             self.store
                 .append(session_id, &SessionEvent::Task { text: text.clone() })
                 .await?;
             state.transcript.push(Message::user(text));
         }
+        Ok(())
+    }
+
+    /// Tell the model about background commands that ended since its last
+    /// turn, one user message each (persisted as a harness message, not a
+    /// `Task`: the user typed nothing). A check that passed in the
+    /// background is evidence like a foreground one, when no file changed
+    /// since it started.
+    async fn drain_job_notices(
+        &self,
+        session_id: SessionId,
+        state: &mut RunLoopState,
+    ) -> Result<()> {
+        for notice in crate::jobs::take_notices(session_id) {
+            let unchanged = state
+                .job_marks
+                .remove(&notice.id)
+                .is_some_and(|mark| mark == state.file_mutations);
+            if unchanged && review::is_verification_command(&notice.command) {
+                let ok = notice.state == teumi_types::JobState::Exited { code: Some(0) };
+                state.passing_check_since_mutation =
+                    review::verification_passed(&notice.command, &notice.tail, !ok);
+            }
+            self.push_harness_message(session_id, notice.text, state)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Once per run: a run that ends takes its background commands with it
+    /// (see `jobs_outlive_run`), so say so while the model can still wait.
+    async fn warn_unfinished_jobs(
+        &self,
+        session_id: SessionId,
+        state: &mut RunLoopState,
+    ) -> Result<bool> {
+        if self.config.jobs_outlive_run || state.warned_unfinished_jobs {
+            return Ok(false);
+        }
+        let running = crate::jobs::running(session_id);
+        if running.is_empty() || state.turns >= self.config.max_turns {
+            return Ok(false);
+        }
+        state.warned_unfinished_jobs = true;
+        self.push_harness_message(session_id, crate::jobs::unfinished_text(&running), state)
+            .await?;
+        Ok(true)
+    }
+
+    /// Append a user message the harness wrote to the log and the transcript.
+    async fn push_harness_message(
+        &self,
+        session_id: SessionId,
+        text: String,
+        state: &mut RunLoopState,
+    ) -> Result<()> {
+        let message = Message::user(text);
+        self.store
+            .append(
+                session_id,
+                &SessionEvent::Message {
+                    parent_id: None,
+                    message: message.clone(),
+                },
+            )
+            .await?;
+        state.transcript.push(message);
         Ok(())
     }
 
@@ -1919,18 +2081,7 @@ impl Engine {
         else {
             return Ok(());
         };
-        let message = Message::user(text);
-        self.store
-            .append(
-                session_id,
-                &SessionEvent::Message {
-                    parent_id: None,
-                    message: message.clone(),
-                },
-            )
-            .await?;
-        state.transcript.push(message);
-        Ok(())
+        self.push_harness_message(session_id, text, state).await
     }
 
     /// Route/decide phase of one loop iteration (Phase 5i): estimate the
@@ -2299,15 +2450,20 @@ impl Engine {
     /// Prompting calls, `bash`, `verify`, a directory-wide `replace` and any
     /// mutation while a `pre_tool`/`post_tool` hook is configured (a hook
     /// may assume one call at a time) run alone.
-    fn parallel_class(&self, call: &ToolCall, prompts: bool) -> CallClass {
+    ///
+    /// Resolving a path asks the file system. When that does not answer, the
+    /// call runs on its own terms: a read overlaps, a mutation runs alone.
+    async fn parallel_class(&self, call: &ToolCall, prompts: bool) -> CallClass {
         if prompts {
             return CallClass::Barrier;
         }
         let name = call.name.as_str();
         if !FILE_MUTATING_TOOLS.contains(&name) {
             return match (name, call.arguments.get("path").and_then(|v| v.as_str())) {
-                ("read", Some(path)) => resolve_inside(&self.config.working_dir, path)
-                    .map_or(CallClass::ReadOpaque, CallClass::ReadFile),
+                ("read", Some(path)) => self
+                    .resolve_for_plan(path)
+                    .await
+                    .map_or(CallClass::ReadOpaque, |(path, _)| CallClass::ReadFile(path)),
                 _ => CallClass::ReadOpaque,
             };
         }
@@ -2318,15 +2474,47 @@ impl Engine {
         let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) else {
             return CallClass::Barrier;
         };
-        let Some(resolved) = resolve_inside(&self.config.working_dir, path) else {
+        let Some((resolved, is_file)) = self.resolve_for_plan(path).await else {
             return CallClass::Barrier;
         };
         // A sweep is one-file only when it names a file; a directory (or no
         // path) searches an unknown set.
-        if name == "replace" && !resolved.is_file() {
+        if name == "replace" && !is_file {
             return CallClass::Barrier;
         }
         CallClass::WriteFile(resolved)
+    }
+
+    /// [`crate::delegation::scan_contract_files`] in the working dir; nothing
+    /// when it does not answer.
+    async fn scan_contract_files(
+        &self,
+        paths: Vec<String>,
+    ) -> Vec<crate::delegation::ContractFlag> {
+        let dir = self.config.working_dir.clone();
+        fsguard::run_within(&self.config.working_dir, fsguard::CHECK_LIMIT, move || {
+            crate::delegation::scan_contract_files(&dir, &paths)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// [`resolve_inside`] for the wave planner, and whether the path is a
+    /// file. `None` also when the file system takes its time: the plan does
+    /// without, and the tool call itself, which the user can see, does the
+    /// waiting.
+    async fn resolve_for_plan(&self, path: &str) -> Option<(std::path::PathBuf, bool)> {
+        const PLAN_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+        let (dir, raw) = (self.config.working_dir.clone(), path.to_string());
+        fsguard::run_within(&dir.join(path), PLAN_LIMIT, move || {
+            resolve_inside(&dir, &raw).map(|resolved| {
+                let is_file = resolved.is_file();
+                (resolved, is_file)
+            })
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn dispatch_turn_tools(
@@ -2379,12 +2567,12 @@ impl Engine {
             // Refused delegates keep the sequential path, as before.
             if call.name == "delegate" {
                 return !matches!(
-                    self.admission_for_call(&call.name, &call.arguments),
+                    self.admission_for_call(session_id, &call.name, &call.arguments),
                     Admission::Run
                 );
             }
             is_gated(&call.name)
-                && self.config.approvals.mode != ApprovalMode::ApproveAll
+                && self.config.approval_mode() != ApprovalMode::ApproveAll
                 && !self.config.approvals.allow.iter().any(|a| a == &call.name)
         };
         let speculation_ok = speculation_validity(tool_calls);
@@ -2407,10 +2595,14 @@ impl Engine {
         // Waves (see `parallel`): neighbours that cannot affect each other
         // run concurrently, everything else runs in order. Results stay in
         // call order either way.
-        let classes: Vec<CallClass> = tool_calls
-            .iter()
-            .map(|call| self.parallel_class(call, prompts(call)))
-            .collect();
+        let prompting: Vec<bool> = tool_calls.iter().map(&prompts).collect();
+        let classes: Vec<CallClass> = futures::future::join_all(
+            tool_calls
+                .iter()
+                .zip(prompting)
+                .map(|(call, prompts)| self.parallel_class(call, prompts)),
+        )
+        .await;
         let mut dispatched: Vec<(ToolOutcome, bool)> = Vec::with_capacity(tool_calls.len());
         for (start, end) in parallel::plan_waves(&classes) {
             if end - start == 1 {
@@ -2465,11 +2657,22 @@ impl Engine {
                 state.file_mutations += 1;
                 state.only_small_writes &= is_small_file_write(call);
             }
+            // Still running in the background: no result to judge yet.
+            let job = outcome
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("job"))
+                .and_then(|job| job.as_str());
+            if let Some(job) = job {
+                state
+                    .job_marks
+                    .insert(job.to_string(), state.file_mutations);
+            }
             match call.name.as_str() {
                 "bash" => {
                     if let Some(command) = call.arguments.get("command").and_then(|c| c.as_str()) {
                         state.run_facts.commands.push(command.to_string());
-                        if review::is_verification_command(command) {
+                        if job.is_none() && review::is_verification_command(command) {
                             state.passing_check_since_mutation = review::verification_passed(
                                 command,
                                 &outcome.content,
@@ -2631,7 +2834,7 @@ impl Engine {
         // Spec-aware routing: which of the candidate files carry contracts.
         let contracts = if signals.units() > 0 && signals.units() >= policy.min_units {
             let tokens = crate::delegation::path_tokens(&signals.failing_units.join("\n"));
-            crate::delegation::scan_contract_files(&self.config.working_dir, &tokens)
+            self.scan_contract_files(tokens).await
         } else {
             Vec::new()
         };
@@ -2741,6 +2944,35 @@ impl Engine {
         lookup(model).map_or(0.0, |price| crate::usage_cost_usd(price, usage))
     }
 
+    /// [`Self::assemble_system`], for a working dir that may not answer: it
+    /// reads the project's instruction files.
+    async fn system_prompt(&self, tools: &[ToolSpec]) -> Result<String> {
+        let (engine, tools) = (self.clone(), tools.to_vec());
+        fsguard::run_within(&self.config.working_dir, fsguard::CHECK_LIMIT, move || {
+            engine.assemble_system(&tools)
+        })
+        .await
+        .map_err(|stalled| Error::Other(stalled.into()))
+    }
+
+    /// The task behind a typed `/<name>`: a project command
+    /// (`.claude/commands/<name>.md`) first, then a skill. `None` for any
+    /// other task, and when the files do not answer.
+    async fn expand_command(&self, task: &str) -> Option<String> {
+        if !task.trim_start().starts_with('/') {
+            return None;
+        }
+        let (dir, task) = (self.config.working_dir.clone(), task.to_string());
+        let skills = self.config.skills.clone();
+        fsguard::run_within(&self.config.working_dir, fsguard::CHECK_LIMIT, move || {
+            context::expand_project_command(&dir, &task)
+                .or_else(|| skills.expand_command(&dir, &task))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// System prompt for the whole run: `config.system` if the caller set one,
     /// otherwise the budgeted default from [`context::build_system_prompt`].
     /// AGENTS.md/CLAUDE.md memory from the working directory is appended in
@@ -2749,7 +2981,7 @@ impl Engine {
     /// ([`context::with_user_memory`]). Stable prefix: assembled once, reused
     /// across turns; an empty/missing memory contributes nothing, so the
     /// prompt is byte-identical to the memory-less assembly then.
-    fn assemble_system(&self, tools: &[ToolSpec]) -> String {
+    pub(crate) fn assemble_system(&self, tools: &[ToolSpec]) -> String {
         let memory = context::load_memory(&self.config.working_dir);
         let base = if self.config.system.is_empty() {
             context::build_system_prompt(tools, "")
@@ -2759,6 +2991,10 @@ impl Engine {
         let base = match self.config.role_prompt.trim() {
             "" => base,
             role => format!("{base}\n\n## Your role\n{role}"),
+        };
+        let base = match &self.config.style {
+            None => base,
+            Some(style) => format!("{base}\n\n{}", style.section()),
         };
         let memory_block = context::memory_section(&memory);
         let system = if memory_block.is_empty() {
@@ -2774,12 +3010,13 @@ impl Engine {
         );
         // Skills index (Phase 4): names + descriptions only; the model loads
         // a body via the `skill` tool when it wants the workflow.
-        let system = match context::load_skills_index(&self.config.working_dir) {
+        let system = match self.config.skills.index(&self.config.working_dir) {
             index if index.is_empty() => system,
             index => format!(
                 "{system}\n\n## Skills\n{index}\nCall the `skill` tool to load full instructions before following one."
             ),
         };
+        let system = format!("{system}{}", self.config.secrets.section());
         // Subagents (first-class delegation): the named agents `delegate`
         // can start, with their one-line descriptions, so the model can
         // pick one. Only when the tool is registered.
@@ -2980,7 +3217,7 @@ impl Engine {
     /// Apply a role to a routed `choice` unless the selector is a pin (H7c
     /// precedence: pin > role > router). Returns `choice` unchanged when the
     /// role is unset or does not resolve.
-    fn with_role(
+    pub(crate) fn with_role(
         &self,
         choice: crate::ModelChoice,
         role_model: Option<&str>,
@@ -3021,7 +3258,10 @@ impl Engine {
         })
     }
 
-    fn resolve_provider(&self, choice: &ModelChoice) -> Result<(Arc<dyn ModelProvider>, String)> {
+    pub(crate) fn resolve_provider(
+        &self,
+        choice: &ModelChoice,
+    ) -> Result<(Arc<dyn ModelProvider>, String)> {
         if let Some(provider) = self.providers.get(&choice.provider) {
             return Ok((provider.clone(), choice.model.clone()));
         }
@@ -3051,8 +3291,8 @@ impl Engine {
     /// approval gate first (A1): anything short of `ApproveAll` blocks the
     /// execution and hands the model an error outcome it can adapt to.
     /// Build the pre-mutation `Checkpoint` event for a tool call (C1): only
-    /// `write`/`edit` are checkpointed in v1 (bash mutations are a documented
-    /// limitation — use git). `event_index` is the log position the following
+    /// `write`/`edit` are checkpointed here (`bash` and merges record theirs
+    /// when they end, see [`Self::record_prior_files`]). `event_index` is the log position the following
     /// `ToolResult` will occupy, computed from a fresh store load so the
     /// count stays correct across compactions and resumes.
     async fn checkpoint_for(
@@ -3078,11 +3318,17 @@ impl Engine {
     ) -> Result<Option<SessionEvent>> {
         // Only paths that resolve inside the working dir are checkpointed
         // (A3): anything else records nothing.
-        let Some(resolved) = resolve_inside(&self.config.working_dir, path) else {
+        let (dir, raw) = (self.config.working_dir.clone(), path.to_string());
+        let prior = fsguard::run(&dir.join(path), fsguard::CHECK_LIMIT, move || {
+            resolve_inside(&dir, &raw).map(|resolved| prior_state(&resolved))
+        })
+        .await
+        .map_err(|stalled| Error::Other(stalled.into()))?;
+        let Some(prior) = prior else {
             tracing::warn!(path = %path, "checkpoint skipped: path resolves outside the working dir");
             return Ok(None);
         };
-        let (prior_content_b64, uncaptured) = match prior_state(&resolved) {
+        let (prior_content_b64, uncaptured) = match prior {
             PriorState::Absent => (None, false),
             PriorState::Captured(encoded) => (Some(encoded), false),
             PriorState::Uncaptured => (None, true),
@@ -3113,7 +3359,20 @@ impl Engine {
         call: &ToolCall,
         ctx: &ToolCtx,
     ) -> Result<()> {
-        static CHECKPOINT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        // Ask for the file once before taking the lock: a drive that does not
+        // answer must not hold up every other session's checkpoints.
+        if let ("write" | "edit" | "edit_lines", Some(path)) = (
+            call.name.as_str(),
+            call.arguments.get("path").and_then(|v| v.as_str()),
+        ) {
+            let file = self.config.working_dir.join(path);
+            let asked = file.clone();
+            fsguard::run(&file, fsguard::CHECK_LIMIT, move || {
+                let _ = std::fs::symlink_metadata(asked);
+            })
+            .await
+            .map_err(|stalled| Error::Other(stalled.into()))?;
+        }
         let _guard = CHECKPOINT_LOCK.lock().await;
         if call.name == "replace" {
             let paths = match self.tools.get("replace") {
@@ -3129,6 +3388,47 @@ impl Engine {
         }
         if let Some(checkpoint) = self.checkpoint_for(session_id, call).await? {
             self.store.append(session_id, &checkpoint).await?;
+        }
+        Ok(())
+    }
+
+    /// Record what files held before a step that is already done: a shell
+    /// command or a merge, whose files are known only afterwards. All of
+    /// them carry the log position of the step's `ToolResult`, so `teumi
+    /// rewind` puts them back together. Best effort: a file outside the
+    /// working dir is left out, one whose content is not known is recorded
+    /// as such.
+    pub async fn record_prior_files(
+        &self,
+        session_id: SessionId,
+        files: Vec<crate::rewind::PriorFile>,
+    ) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        // Paths are resolved before the lock is taken: see
+        // `record_checkpoint`.
+        let dir = self.config.working_dir.clone();
+        let events =
+            fsguard::run_within(&self.config.working_dir, fsguard::CHECK_LIMIT, move || {
+                prior_events(&dir, files)
+            })
+            .await
+            .map_err(|stalled| Error::Other(stalled.into()))??;
+        let _guard = CHECKPOINT_LOCK.lock().await;
+        let event_index = self.store.event_count(session_id).await? + events.len() as u64;
+        for (path, prior_content_b64, uncaptured) in events {
+            self.store
+                .append(
+                    session_id,
+                    &SessionEvent::Checkpoint {
+                        path,
+                        prior_content_b64,
+                        event_index,
+                        uncaptured,
+                    },
+                )
+                .await?;
         }
         Ok(())
     }
@@ -3275,14 +3575,62 @@ impl Engine {
     /// path, then Ask-with-approver (a prompt), otherwise refused. Pure rules:
     /// model-issued calls and the finish gate both route through here.
     fn admission(&self, name: &str) -> Admission {
-        self.admission_under(name, None)
+        self.admission_under(name, None, &|| false)
     }
 
     /// [`Engine::admission`] for one concrete call: the permission rules are
     /// evaluated against its arguments (see `ApprovalPolicy::rules`).
-    fn admission_for_call(&self, name: &str, args: &serde_json::Value) -> Admission {
+    fn admission_for_call(
+        &self,
+        session: SessionId,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> Admission {
         let verdict = self.config.approvals.rules.evaluate(name, args);
-        self.admission_under(name, verdict)
+        match self.admission_under(name, verdict, &|| self.is_remembered(name, args)) {
+            // `/init` and `/learn`: nothing allows these writes for good.
+            Admission::Run if crate::instructions::asks_first(Some(session), name, args) => {
+                match self.config.approver {
+                    Some(_) => Admission::Ask,
+                    None => Admission::Refused(
+                        "the user has to allow this write, and nobody can be asked in this run; \
+                         show the text in your answer instead"
+                            .to_string(),
+                    ),
+                }
+            }
+            admission => admission,
+        }
+    }
+
+    /// The permission a typed `/init` or `/learn` gives its run in `session`.
+    /// `None` for anything else, also when the project has a command or skill
+    /// of its own by that name: its text did not come from Teumi. Only for a
+    /// task the user typed; hold it while the run goes on.
+    pub fn instruction_writes(
+        &self,
+        session: SessionId,
+        typed: &str,
+    ) -> Option<crate::instructions::InstructionWrites> {
+        let word = typed.trim().strip_prefix('/')?.split_whitespace().next()?;
+        let writes = crate::instructions::Writes::of_command(word)?;
+        let dir = &self.config.working_dir;
+        let own = context::expand_project_command(dir, typed).is_none()
+            && self.config.skills.is_builtin(dir, word);
+        own.then(|| crate::instructions::InstructionWrites::open(session, writes, dir))?
+    }
+
+    /// Whether the user allowed this shell command for good in this project.
+    fn is_remembered(&self, name: &str, args: &serde_json::Value) -> bool {
+        name == "bash"
+            && args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .is_some_and(|command| {
+                    self.config
+                        .remembered
+                        .allows(&self.config.working_dir, command)
+                })
     }
 
     /// The only gates a user-typed `!` / `!!` command passes (decision 2).
@@ -3303,7 +3651,14 @@ impl Engine {
         }
     }
 
-    fn admission_under(&self, name: &str, verdict: Option<Verdict>) -> Admission {
+    /// `remembered`: whether the user allowed this very call for good. It is
+    /// looked up only when nothing before it decides.
+    fn admission_under(
+        &self,
+        name: &str,
+        verdict: Option<Verdict>,
+        remembered: &dyn Fn() -> bool,
+    ) -> Admission {
         // `edit_lines` is the same capability as `edit`: an allow or deny
         // entry for `edit` covers both, so an existing `--deny edit` is
         // not bypassed by the anchored variant.
@@ -3335,7 +3690,7 @@ impl Engine {
                 // gated tool reach the approver there (falls through to
                 // the mode's refusal).
                 RuleEffect::Ask
-                    if self.config.approvals.mode == ApprovalMode::Deny && is_gated(name) => {}
+                    if self.config.approval_mode() == ApprovalMode::Deny && is_gated(name) => {}
                 RuleEffect::Ask => {
                     // Forced to the approver even when ungated, allow-listed
                     // or ApproveAll. Without an approver it cannot be asked.
@@ -3347,7 +3702,7 @@ impl Engine {
                         verdict.rule
                     ));
                 }
-                RuleEffect::Allow if self.config.approvals.mode != ApprovalMode::Deny => {
+                RuleEffect::Allow if self.config.approval_mode() != ApprovalMode::Deny => {
                     return Admission::Run;
                 }
                 RuleEffect::Allow => {}
@@ -3356,11 +3711,14 @@ impl Engine {
         let explicitly_allowed = listed(&self.config.approvals.allow);
         if !is_gated(name)
             || explicitly_allowed
-            || self.config.approvals.mode == ApprovalMode::ApproveAll
+            || self.config.approval_mode() == ApprovalMode::ApproveAll
         {
             return Admission::Run;
         }
-        if self.config.approvals.mode == ApprovalMode::Ask && self.config.approver.is_some() {
+        if self.config.approval_mode() == ApprovalMode::Ask && remembered() {
+            return Admission::Run;
+        }
+        if self.config.approval_mode() == ApprovalMode::Ask && self.config.approver.is_some() {
             // `delegate` starts no prompt of its own (H3b): the child's
             // gated calls are what the approver sees, each tagged with the
             // child's label. Deny entries, deny rules and ask rules have
@@ -3370,7 +3728,7 @@ impl Engine {
             }
             return Admission::Ask;
         }
-        let mode = self.config.approvals.mode;
+        let mode = self.config.approval_mode();
         tracing::warn!(
             tool = %name,
             mode = ?mode,
@@ -3451,6 +3809,24 @@ impl Engine {
             );
         };
 
+        self.config.pause.wait().await;
+
+        // A call built from text a secret was hidden in: run as it is, it
+        // would put the marker where the value belongs.
+        if !user_typed && FILE_MUTATING_TOOLS.contains(&call.name.as_str()) {
+            if let Some(name) = self.config.secrets.marker_in(&call.arguments) {
+                return (
+                    ToolOutcome::err(format!(
+                        "refused: `{}` stands for a value you cannot see, and would be written \
+                         as it is. In `bash`, use the variable ${name}. In a file, edit around \
+                         it, or have `bash` write it from the variable.",
+                        crate::secrets::marker(&name)
+                    )),
+                    false,
+                );
+            }
+        }
+
         // Plain file IO through the shell is pointed at the file tools,
         // before any approval prompt: their diffs are what the user reviews.
         // A redirect costs no turn: plain reads and heredoc writes are
@@ -3471,9 +3847,15 @@ impl Engine {
         // cannot work is refused before any approval prompt, with one line.
         if !user_typed && call.name == "bash" && self.config.shell_preflight {
             if let Some(command) = call.arguments.get("command").and_then(|c| c.as_str()) {
-                if let Some(reason) =
-                    crate::bash_preflight::preflight(command, &self.config.working_dir)
-                {
+                // A drive that does not answer refuses nothing: `bash` has
+                // its own time limit.
+                let (text, dir) = (command.to_string(), self.config.working_dir.clone());
+                let refusal = fsguard::run_within(
+                    &self.config.working_dir,
+                    fsguard::CHECK_LIMIT,
+                    move || crate::bash_preflight::preflight(&text, &dir),
+                );
+                if let Some(reason) = refusal.await.ok().flatten() {
                     return (
                         ToolOutcome::err(format!("refused before running (preflight): {reason}")),
                         false,
@@ -3490,7 +3872,7 @@ impl Engine {
                 None => Admission::Run,
             }
         } else {
-            self.admission_for_call(&call.name, &call.arguments)
+            self.admission_for_call(session_id, &call.name, &call.arguments)
         };
         match admission {
             Admission::Run => {}
@@ -3529,7 +3911,13 @@ impl Engine {
 
         // From here the tool runs, whatever it returns: a bash call that
         // wrote before failing has still mutated the workspace.
-        let mut outcome = match tool.execute(call.arguments.clone(), ctx).await {
+        if call.name == "bash" {
+            if let Err(stalled) = folder_answers(&ctx.working_dir).await {
+                return (ToolOutcome::err(format!("bash: {stalled}")), false);
+            }
+        }
+        let run = fsguard::execute_tool(&tool, &call.name, call.arguments.clone(), ctx);
+        let mut outcome = match run.await {
             Ok(outcome) => outcome,
             Err(err) => ToolOutcome::err(format!("tool `{}` failed to run: {err}", call.name)),
         };
@@ -3612,7 +4000,7 @@ impl Engine {
             Redirect::Edit => {
                 // Ask mode keeps the refusal: the user should see a diff in
                 // the approval. Elsewhere bash reports the changed files.
-                match self.admission_for_call(&call.name, &call.arguments) {
+                match self.admission_for_call(session_id, &call.name, &call.arguments) {
                     Admission::Run => Served::RunWithHint(EDIT_HINT),
                     _ => Served::Refuse,
                 }
@@ -3777,11 +4165,18 @@ impl Engine {
             }
             // One small file write, nothing delegated, and a task that names
             // no check: there is nothing to re-check that the model did not
-            // just type, so the forced turn would only re-read the file.
+            // just type, so the forced turn would only re-read the file. A
+            // run that started a check of its own is not that case: the
+            // check has not passed (the branch above), so the turn stays.
             if state.file_mutations == 1
                 && state.only_small_writes
                 && !state.delegated_work
                 && !task_names_a_check(task)
+                && !state
+                    .run_facts
+                    .commands
+                    .iter()
+                    .any(|command| review::is_verification_command(command))
             {
                 state.mutated_this_run = false;
                 return Ok(false);
@@ -3980,7 +4375,7 @@ impl Engine {
         ordered.extend(lead.iter().take(SPEC_SHARE).cloned());
         ordered.extend(delegated.iter().skip(SPEC_SHARE).cloned());
         ordered.extend(lead.iter().skip(SPEC_SHARE).cloned());
-        let flags = crate::delegation::scan_contract_files(&self.config.working_dir, &ordered);
+        let flags = self.scan_contract_files(ordered).await;
         let spec_driven = review::task_cites_spec(task) || !flags.is_empty();
         if !spec_driven {
             return Ok(false);
@@ -4385,7 +4780,13 @@ impl Engine {
             persona.provider = Some(provider_id);
         }
 
-        let specs = self.collect_spec_docs(task, diff);
+        let (engine, task_text, diff_text) = (self.clone(), task.to_string(), diff.to_string());
+        let specs =
+            fsguard::run_within(&self.config.working_dir, fsguard::CHECK_LIMIT, move || {
+                engine.collect_spec_docs(&task_text, &diff_text)
+            })
+            .await
+            .unwrap_or_default();
         let specs_text = review::render_spec_context(&specs);
         let prompt = match &scope {
             Some(files) => review::build_delegated_prompt(task, diff, &specs_text, files),
@@ -4571,11 +4972,9 @@ impl Engine {
             return None;
         }
         let paths = review::changed_paths(&diff);
-        let spec = gate != crate::ReviewGate::Delegated
-            && (review::task_cites_spec(task)
-                || !crate::delegation::scan_contract_files(&self.config.working_dir, &paths)
-                    .is_empty());
         let wide = gate == crate::ReviewGate::Auto && paths.len() > self.config.review_min_files;
+        let spec = gate != crate::ReviewGate::Delegated
+            && (review::task_cites_spec(task) || !self.scan_contract_files(paths).await.is_empty());
         match gate {
             crate::ReviewGate::Spec => spec.then_some(ReviewScope::Full),
             crate::ReviewGate::Delegated => Some(ReviewScope::Files(state.delegated_files.clone())),
@@ -4866,13 +5265,13 @@ impl Engine {
         next_model: &str,
     ) -> Result<Option<CompactionOutcome>> {
         let events = self.rewound_events(session_id).await?;
-        self.compact_events(session_id, task, &events, next_model)
+        self.compact_events(session_id, task, &events, next_model, None)
             .await
     }
 
     /// The session's event log as a resume sees it: the rewind view applied,
     /// so a rewound range is never summarized back into context.
-    async fn rewound_events(&self, session_id: SessionId) -> Result<Vec<SessionEvent>> {
+    pub(crate) async fn rewound_events(&self, session_id: SessionId) -> Result<Vec<SessionEvent>> {
         let events = self.store.load(session_id).await?;
         Ok(rewind_view(
             &events,
@@ -4894,6 +5293,7 @@ impl Engine {
         task: &str,
         events: &[SessionEvent],
         next_model: &str,
+        focus: Option<&str>,
     ) -> Result<Option<CompactionOutcome>> {
         let (older, _) = compact::split_older_tail(events, self.config.compaction.tail_messages);
         let summarized_count = older
@@ -4922,7 +5322,7 @@ impl Engine {
 
         let request = std::sync::Arc::new(TurnRequest {
             model: model.clone(),
-            system: compact::summarizer_prompt().to_string(),
+            system: compact::summarizer_prompt_for(focus),
             messages: vec![Message::user(older_text.as_str())],
             tools: Vec::new(),
             max_tokens: COMPACTION_MAX_OUTPUT_TOKENS,
@@ -5019,7 +5419,13 @@ impl Engine {
     ///
     /// The caller must ensure no run is active on the session; this method
     /// does not take a run lock.
-    pub async fn compact_session(&self, session_id: SessionId) -> Result<CompactOutcome> {
+    ///
+    /// `focus` is what the user wants kept in detail (`/compact <focus>`).
+    pub async fn compact_session(
+        &self,
+        session_id: SessionId,
+        focus: Option<&str>,
+    ) -> Result<CompactOutcome> {
         if let Ok(stored) = self.store.load(session_id).await {
             if let Some(refusal) = crate::handoff::run_refusal(session_id, &stored) {
                 return Err(Error::Session(refusal));
@@ -5027,7 +5433,7 @@ impl Engine {
         }
         let events = self.rewound_events(session_id).await?;
         let tool_specs = self.tools.specs_prompt();
-        let system = self.assemble_system(&tool_specs);
+        let system = self.system_prompt(&tool_specs).await?;
         let tokens_before = estimate_context_tokens(
             &system,
             &tool_specs,
@@ -5037,7 +5443,7 @@ impl Engine {
         // is the session's model when no run has selected another.
         let next_model = self.config.default_model.clone();
         match self
-            .compact_events(session_id, "", &events, &next_model)
+            .compact_events(session_id, "", &events, &next_model, focus)
             .await?
         {
             None => Ok(CompactOutcome {
@@ -5069,7 +5475,7 @@ impl Engine {
     pub async fn context_gauge(&self, session_id: SessionId) -> Result<ContextGauge> {
         let events = self.rewound_events(session_id).await?;
         let tool_specs = self.tools.specs_prompt();
-        let system = self.assemble_system(&tool_specs);
+        let system = self.system_prompt(&tool_specs).await?;
         let used = estimate_context_tokens(
             &system,
             &tool_specs,
@@ -5092,7 +5498,7 @@ impl Engine {
 /// The transcript a resume rebuilds from a (rewound) event log: orphaned
 /// tool calls pruned, then the compaction-aware reconstruction. Shared by
 /// [`Engine::compact_session`] and [`Engine::context_gauge`].
-fn resumed_transcript(events: &[SessionEvent], tail_messages: usize) -> Vec<Message> {
+pub(crate) fn resumed_transcript(events: &[SessionEvent], tail_messages: usize) -> Vec<Message> {
     let (summary, tail, after) = context_parts(events, tail_messages);
     let mut messages: Vec<Message> = summary.map(compact_state_message).into_iter().collect();
     // Pruned per part: a call and its result are always on the same side of
@@ -5159,7 +5565,7 @@ fn compact_state_message(summary: &str) -> Message {
 const COMPACT_STATE_PREFIX: &str = "Conversation compacted; summary of earlier work:";
 
 /// Whether the event carries transcript content (counts toward the tail).
-fn is_transcript_item(event: &SessionEvent) -> bool {
+pub(crate) fn is_transcript_item(event: &SessionEvent) -> bool {
     matches!(
         event,
         SessionEvent::Task { .. }
@@ -5295,6 +5701,11 @@ fn events_to_messages<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
             SessionEvent::Plan { .. } => {}
             // A team stage note is for the transcript only (never a message).
             SessionEvent::Progress { .. } => {}
+            SessionEvent::Rewound { note, .. } => {
+                if !note.is_empty() {
+                    messages.push(Message::user(note.clone()));
+                }
+            }
         }
     }
     messages
@@ -5374,7 +5785,11 @@ fn derive_action(messages: &[Message]) -> ActionKind {
 /// estimate stays on the safe side.
 const IMAGE_TOKEN_CEILING: u64 = 6_000;
 
-fn estimate_context_tokens(system: &str, tools: &[ToolSpec], messages: &[Message]) -> u64 {
+pub(crate) fn estimate_context_tokens(
+    system: &str,
+    tools: &[ToolSpec],
+    messages: &[Message],
+) -> u64 {
     let mut tokens = estimate_tokens(system);
     if let Ok(json) = serde_json::to_string(tools) {
         tokens += estimate_tokens(&json);
@@ -7099,13 +7514,17 @@ mod tests {
             ..EngineConfig::default()
         };
         let engine = engine_over(Vec::new(), config, Vec::new());
-        let admission = engine.admission_for_call("bash", &json!({"command": "rm -rf /tmp/x"}));
+        let admission = engine.admission_for_call(
+            SessionId::new_v4(),
+            "bash",
+            &json!({"command": "rm -rf /tmp/x"}),
+        );
         assert_eq!(
             admission_tag(&admission),
             "refused: tool `bash` denied by rule `deny bash(rm -rf*)`"
         );
         // A non-matching call still gets the mode's verdict.
-        let ok = engine.admission_for_call("bash", &json!({"command": "ls"}));
+        let ok = engine.admission_for_call(SessionId::new_v4(), "bash", &json!({"command": "ls"}));
         assert_eq!(admission_tag(&ok), "run");
     }
 
@@ -7131,10 +7550,12 @@ mod tests {
             config,
             vec![read as Arc<dyn Tool>],
         );
-        let admission = engine.admission_for_call("read", &json!({"path": ".env"}));
+        let admission =
+            engine.admission_for_call(SessionId::new_v4(), "read", &json!({"path": ".env"}));
         assert_eq!(admission_tag(&admission), "ask");
         // Other paths stay on the ungated fast path.
-        let plain = engine.admission_for_call("read", &json!({"path": "src/lib.rs"}));
+        let plain =
+            engine.admission_for_call(SessionId::new_v4(), "read", &json!({"path": "src/lib.rs"}));
         assert_eq!(admission_tag(&plain), "run");
 
         engine.run_task("read the secrets").await.unwrap();
@@ -7167,7 +7588,8 @@ mod tests {
             config,
             vec![read as Arc<dyn Tool>],
         );
-        let admission = engine.admission_for_call("read", &json!({"path": ".env"}));
+        let admission =
+            engine.admission_for_call(SessionId::new_v4(), "read", &json!({"path": ".env"}));
         assert_eq!(
             admission_tag(&admission),
             "refused: tool `read` requires approval by rule `ask read(.env*)`"
@@ -7203,7 +7625,8 @@ mod tests {
             config,
             vec![write as Arc<dyn Tool>],
         );
-        let admission = engine.admission_for_call("write", &json!({"path": "src/a.rs"}));
+        let admission =
+            engine.admission_for_call(SessionId::new_v4(), "write", &json!({"path": "src/a.rs"}));
         assert_eq!(admission_tag(&admission), "run");
         engine.run_task("edit").await.unwrap();
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -7564,7 +7987,8 @@ mod tests {
             ..EngineConfig::default()
         };
         let engine = engine_over(Vec::new(), config, Vec::new());
-        let admission = engine.admission_for_call("write", &json!({"path": "a"}));
+        let admission =
+            engine.admission_for_call(SessionId::new_v4(), "write", &json!({"path": "a"}));
         assert_eq!(
             admission_tag(&admission),
             "refused: blocked by approval mode: deny"
@@ -7584,7 +8008,11 @@ mod tests {
             ..EngineConfig::default()
         };
         let engine = engine_over(Vec::new(), config, Vec::new());
-        let admission = engine.admission_for_call("bash", &json!({"command": "cargo test"}));
+        let admission = engine.admission_for_call(
+            SessionId::new_v4(),
+            "bash",
+            &json!({"command": "cargo test"}),
+        );
         assert_eq!(
             admission_tag(&admission),
             "refused: tool `bash` denied by configuration (--deny)"
@@ -7614,7 +8042,7 @@ mod tests {
             for name in ["read", "write", "bash", "edit_lines", "mcp__fs__x"] {
                 let args = json!({"path": "src/a.rs", "command": "ls"});
                 assert_eq!(
-                    admission_tag(&engine.admission_for_call(name, &args)),
+                    admission_tag(&engine.admission_for_call(SessionId::new_v4(), name, &args)),
                     admission_tag(&engine.admission(name)),
                     "{name} under {mode:?} allow={allow:?} deny={deny:?}"
                 );
@@ -7994,7 +8422,11 @@ mod tests {
     fn plan_phase_refuses_gated_tools_even_under_approve_all_and_allow_rules() {
         let approve_all_plan = admission_engine(plan_config(approve_all()));
         assert_eq!(
-            admission_tag(&approve_all_plan.admission_for_call("write", &json!({}))),
+            admission_tag(&approve_all_plan.admission_for_call(
+                SessionId::new_v4(),
+                "write",
+                &json!({})
+            )),
             format!("refused: {PLAN_PHASE_REFUSAL}")
         );
         assert_eq!(
@@ -8008,7 +8440,11 @@ mod tests {
             ..crate::ApprovalPolicy::default()
         }));
         assert_eq!(
-            admission_tag(&allow_rule_plan.admission_for_call("write", &json!({"path": "a"}))),
+            admission_tag(&allow_rule_plan.admission_for_call(
+                SessionId::new_v4(),
+                "write",
+                &json!({"path": "a"})
+            )),
             format!("refused: {PLAN_PHASE_REFUSAL}"),
             "an allow rule cannot lift the plan-phase refusal"
         );
@@ -8577,6 +9013,28 @@ mod claim_pass_tests {
             .find("## Your role\nYou review code.")
             .expect("role section");
         assert!(tools_at < role_at);
+    }
+
+    /// The picked output style and the user's skill settings reach the
+    /// prompt; a skill hidden during a session leaves the next one.
+    #[test]
+    fn the_style_and_only_the_shown_skills_reach_the_prompt() {
+        let home = tempfile::tempdir().unwrap();
+        let skill = home.path().join(".claude/skills/mine");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\ndescription: M.\n---\nx").unwrap();
+        let config = EngineConfig {
+            style: crate::output_styles::builtin_styles().into_iter().next(),
+            skills: crate::skills::SkillSettings::new(Some(home.path()), []),
+            ..EngineConfig::default()
+        };
+        let skills = config.skills.clone();
+        let h = build(vec![], config, vec![]);
+        let system = h.engine.assemble_system(&[]);
+        assert!(system.contains("## Output style: concise\n"), "{system}");
+        assert!(system.contains("- mine: M."), "{system}");
+        skills.set_hidden("mine", true);
+        assert!(!h.engine.assemble_system(&[]).contains("- mine"));
     }
 
     /// Named agents reach the system prompt only when `delegate` is there to
@@ -10541,7 +10999,7 @@ OPEN ITEMS: write the fix.";
         let summary = engine.run_task(TASK).await.unwrap();
         let id = summary.session_id;
 
-        let outcome = engine.compact_session(id).await.unwrap();
+        let outcome = engine.compact_session(id, None).await.unwrap();
         assert!(outcome.compacted, "long history compacts: {outcome:?}");
         assert!(
             outcome.tokens_after < outcome.tokens_before,
@@ -10593,7 +11051,7 @@ OPEN ITEMS: write the fix.";
         let id = summary.session_id;
         let before = store.load(id).await.unwrap().len();
 
-        let outcome = engine.compact_session(id).await.unwrap();
+        let outcome = engine.compact_session(id, None).await.unwrap();
         assert!(!outcome.compacted, "two items fit in the kept tail");
         assert_eq!(outcome.tokens_after, outcome.tokens_before);
         assert!(!outcome.note.is_empty());
@@ -10629,7 +11087,7 @@ OPEN ITEMS: write the fix.";
         );
         assert!(grown.window <= engine.config.max_input_tokens);
 
-        engine.compact_session(id).await.unwrap();
+        engine.compact_session(id, None).await.unwrap();
         let compacted = engine.context_gauge(id).await.unwrap();
         assert!(
             compacted.used < grown.used,
@@ -10756,7 +11214,11 @@ mod delegate_approval_tests {
             .unwrap()]);
         let ruled = engine_with(ruled, vec![], script());
         // Rules are evaluated per call (admission_for_call), not by admission().
-        let verdict = ruled.admission_for_call("delegate", &serde_json::json!({}));
+        let verdict = ruled.admission_for_call(
+            crate::SessionId::new_v4(),
+            "delegate",
+            &serde_json::json!({}),
+        );
         assert_eq!(tag(verdict), "ask");
 
         let mut denied = asking_config(ApprovalMode::Ask, true);
@@ -11064,7 +11526,7 @@ mod model_role_tests {
             },
         );
         let run = engine.run_task("task").await.unwrap();
-        let outcome = engine.compact_session(run.session_id).await.unwrap();
+        let outcome = engine.compact_session(run.session_id, None).await.unwrap();
         assert!(outcome.compacted, "long history compacts: {outcome:?}");
         let requests = mock.requests();
         assert_eq!(requests[0].model, "mock-model", "run turns use the router");

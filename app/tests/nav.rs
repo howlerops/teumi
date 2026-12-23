@@ -142,6 +142,7 @@ fn meta(n: u128, title: &str, running: bool) -> SessionMetaWire {
         task_branch: None,
         task_state: running.then(|| "running".to_string()),
         working_dir: None,
+        pinned: false,
     }
 }
 
@@ -266,6 +267,38 @@ fn settings_shows_the_core_labels_and_enter_on_approval_mode_sends_the_mode() {
     h.type_text("yolo");
     h.key("Enter");
     assert_eq!(h.action(), Some(UiAction::SetApprovalMode(ApprovalModeWire::ApproveAll)));
+}
+
+/// `/secret NAME` ends in a field on Settings that shows no letter of the
+/// value, and removing a row asks where it can be read.
+#[test]
+fn a_secret_is_typed_hidden_and_its_removal_asks() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    snapshot.secrets = vec!["OLD_TOKEN".into()];
+    h.push(&snapshot);
+    h.wait_for("chat", |s| s.contains(CHAT_MARK));
+    h.type_text("/secret DEPLOY_TOKEN");
+    h.wait_for("the draft", |_| teumi_app::chat::composer_text() == "/secret DEPLOY_TOKEN");
+    h.key("Enter");
+    // The host applies the step that opens the screen.
+    assert_eq!(h.action(), None);
+    h.wait_for("the field", |s| s.contains("DEPLOY_TOKEN: commands get this value"));
+    h.type_text("hunter2x");
+    h.wait_for("a masked value", |s| s.contains("\u{2022}") && !s.contains("hunter2x"));
+    h.key("Enter");
+    match h.action() {
+        Some(UiAction::SetSecret(secret)) => {
+            assert_eq!((&*secret.provider, &*secret.key), ("DEPLOY_TOKEN", "hunter2x"));
+        }
+        other => panic!("expected the secret, got {other:?}"),
+    }
+    assert_eq!(h.action(), None);
+    h.wait_for("the rows", |s| s.contains("> secrets: OLD_TOKEN") && !s.contains("\u{2022}"));
+    h.key("d");
+    h.wait_for("the question", |s| s.contains("remove secrets: OLD_TOKEN? y / n"));
+    h.key("y");
+    assert_eq!(h.action(), Some(UiAction::ForgetSecret("OLD_TOKEN".into())));
 }
 
 #[test]

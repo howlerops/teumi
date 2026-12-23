@@ -11,19 +11,22 @@ use teumi_mobile_core::client::TASK_STATUS_REFRESH_BATCH;
 use teumi_mobile_core::view::setup_reuse_line;
 use teumi_mobile_core::view::{
     auth_is_signed_in, auth_row_line, auth_state, delete_confirm_text, kill_confirm_text,
-    remove_confirm_text, sandbox_label, setup_step_line, AgentRowView, AuthState,
+    remembered_label, remove_confirm_text, sandbox_label, setup_step_line, AgentRowView, AuthState,
     OAuthProgressView, MODEL_ROLE_CHEAP, MODEL_ROLE_CURRENT, MODEL_ROLE_FALLBACK,
     MODEL_ROLE_STRONG, PERSONA_CLEAR_LABEL, PICKER_NONE_LABEL, SETTING_AGENT_LABEL,
-    SETTING_ALLOW_LABEL, SETTING_AUTH_LABEL, SETTING_DENY_LABEL, SETTING_THEME_LABEL,
-    SETUP_MODEL_HINT, SETUP_PROVIDER_HINT,
+    SETTING_ALLOW_LABEL, SETTING_AUTH_LABEL, SETTING_DENY_LABEL, SETTING_REMEMBERED_LABEL,
+    SETTING_SECRETS_LABEL, SETTING_THEME_LABEL, SETUP_MODEL_HINT, SETUP_PROVIDER_HINT,
 };
 use teumi_mobile_core::view::{
-    automation_interval_error, automation_row, merge_confirm_text, AUTOMATION_FIELDS_NEEDED,
-    AUTOMATION_INTERVAL_LABEL, AUTOMATION_NAME_LABEL, AUTOMATION_PROMPT_LABEL, TASK_TITLE_LABEL,
-    TASK_TITLE_NEEDED,
+    automation_interval_error, automation_row, merge_confirm_text, stop_job_confirm_text,
+    JobOutputView, AUTOMATION_FIELDS_NEEDED, AUTOMATION_INTERVAL_LABEL, AUTOMATION_NAME_LABEL,
+    AUTOMATION_PROMPT_LABEL, JOB_STOP_LABEL, TASK_MERGE_LABEL, TASK_TITLE_LABEL, TASK_TITLE_NEEDED,
 };
 use teumi_mobile_core::view::{
-    cloud_account_remove_text, credential_remove_confirm_text, PersonaRowView,
+    cloud_account_remove_text, credential_remove_confirm_text, find_model, model_matches,
+    FeedbackView, ModelMatch, PersonaRowView, RewindRowView, SkillRowView, REWIND_BOTH_LABEL,
+    REWIND_FILES_LABEL, REWIND_TALK_LABEL, REWIND_TITLE, REWIND_WHAT_TITLE, SKILLS_TITLE,
+    STYLE_TITLE,
 };
 use teumi_mobile_core::{
     phase_next, ApprovalModeWire, Effort, SandboxPolicy, ViewModelSnapshot, EFFORT_UNSET_LABEL,
@@ -31,7 +34,7 @@ use teumi_mobile_core::{
     SETTING_EFFORT_LABEL, SETTING_MODEL_LABEL, SETTING_PHASE_LABEL, SETTING_PROVIDER_LABEL,
     SETTING_RULES_LABEL, SETTING_SANDBOX_LABEL,
 };
-use teumi_protocol::AutomationWire;
+use teumi_protocol::{AutomationWire, PageKind};
 
 use crate::clock::Instant;
 
@@ -44,6 +47,7 @@ use crate::cloud::{self, AccountRow, CloudView, RepoRow, RunRow};
 use crate::help::{self, HelpTab, HELP_VISIBLE};
 use crate::portal::{self, PortalLine, PortalRow};
 use crate::push::PushView;
+use crate::screens::{PICKER_SLOTS, SETTING_ROWS};
 use crate::slash;
 use crate::theme::{Choice, CHOICES};
 
@@ -74,6 +78,8 @@ pub enum Screen {
     /// Task sessions (`/tasks`, `/worktree`): the list, the inline create
     /// form, attach, and the inline merge confirmation.
     Tasks,
+    /// A change's diff (`/diff`), with notes to pin on its lines.
+    Diff,
     /// A list of values (`/mode`, `/sandbox`, `/effort`, `/agent`, `/theme`,
     /// or their Settings rows): type to filter, Enter applies and closes.
     Picker,
@@ -94,6 +100,22 @@ pub enum NavStep {
     Open(Screen),
     /// Open the agent screen for a sub-agent id (Chat only).
     OpenAgent(String),
+    /// `/diff [what]`: open the diff screen and ask for that change.
+    OpenDiff(String),
+    /// Read a page (`/release-notes`) on the diff's screen.
+    OpenPage(PageKind),
+    /// `/feedback <text>`: the list of where it could go.
+    Feedback(String),
+    /// A tap on a line of the diff: select its row.
+    DiffSelect(usize),
+    /// The next (1) or the previous (-1) file of the diff.
+    DiffFile(isize),
+    /// Takes the note off the selected row.
+    DiffDelete,
+    /// Sends the notes to the agent and returns to the chat.
+    DiffSend,
+    /// The unsent notes may go: leave the diff.
+    DiffLeave,
     /// Esc with no filter text: back one screen (never past Chat).
     Back,
     /// Esc with filter text: clear the filter first.
@@ -111,6 +133,11 @@ pub enum NavStep {
     NewSession,
     /// Enter or a tap on a model row: switch to it and go to Chat.
     PickModel(String),
+    /// `/model <text>`: switch when the text names one model, else open the
+    /// picker filtered to the ones it matches.
+    SwitchModel(String),
+    /// `p` on a session row, or its pin control: pin or unpin it.
+    TogglePin(usize),
     /// Enter or a tap on a portal row (index into the visible rows): open it
     /// when it is online.
     OpenPortal(usize),
@@ -168,12 +195,19 @@ pub enum NavStep {
     AskRemove(usize),
     /// `m` on a task row (or its merge control): ask first (row index).
     AskMerge(usize),
+    /// Ask to stop the background command of a tasks row.
+    AskStopJob(usize),
+    /// Select a background command's row and ask for its output.
+    ShowJob(usize),
     /// Open a picker over the screen beneath it (the bare command, or the
     /// Settings row).
     OpenPicker(PickerKind),
     /// Bare `/allow` (true) or `/deny` (false): Settings with the cursor on
     /// that list's rows, where `d` removes an entry (the removal flow).
     OpenToolList(bool),
+    /// `/secret`: Settings on the secrets' rows, where `d` takes one away;
+    /// with a name, the masked field for its value opens there.
+    OpenSecrets(Option<String>),
     /// `/auth <provider>`: the credentials screen, on that provider's row,
     /// starting key entry or sign-in for it once its row is known.
     AuthFor(String),
@@ -229,7 +263,27 @@ pub enum PickerKind {
     Agent,
     /// Theme: oculus dark, oculus light, system.
     Theme,
+    /// Output styles (`/style <name>` applies directly).
+    Style,
+    /// Skills (`/skills`): a dot marks the ones the model sees, Enter turns
+    /// one over and the list stays open.
+    Skills,
+    /// Where to go back to (`/rewind`): this session's messages, then the
+    /// branches earlier rewinds left. Enter asks what goes back.
+    Rewind,
+    /// The answer to that: conversation, files or both, back to before the
+    /// log event `at`.
+    RewindWhat { at: u64 },
+    /// Where feedback goes (`/feedback`): an issue that says the same, a new
+    /// one, or nowhere.
+    Feedback,
 }
+
+/// App copy: `/feedback`.
+pub const FEEDBACK_TITLE: &str = "feedback about Teumi";
+pub const FEEDBACK_LOOKING: &str = "looking for issues that say the same...";
+pub const FEEDBACK_PUBLIC: &str = "Public on GitHub, under your name there, exactly this:";
+pub const FEEDBACK_CANCEL_LABEL: &str = "do not send it";
 
 /// One picker row: its label, whether it is the current value (drawn with a
 /// dot), whether Enter may pick it, and the action Enter sends.
@@ -238,6 +292,7 @@ pub struct PickerRow {
     pub label: String,
     pub current: bool,
     pub enabled: bool,
+    /// `None` closes the picker and does nothing else.
     pub action: Option<UiAction>,
 }
 
@@ -252,6 +307,11 @@ pub struct PickerNow {
     pub personas: Vec<PersonaRowView>,
     /// The session's persona (`None` when none is set): the clear row's mark.
     pub persona: Option<String>,
+    pub styles: Vec<PersonaRowView>,
+    pub skills: Vec<SkillRowView>,
+    pub rewinds: Vec<RewindRowView>,
+    /// The feedback to place, once the server has looked for issues like it.
+    pub feedback: Option<FeedbackView>,
 }
 
 /// The theme change the view applies once: `seq` rises by one per change, and
@@ -271,7 +331,27 @@ pub fn picker_title(kind: PickerKind) -> &'static str {
         PickerKind::Effort => SETTING_EFFORT_LABEL,
         PickerKind::Agent => SETTING_AGENT_LABEL,
         PickerKind::Theme => SETTING_THEME_LABEL,
+        PickerKind::Style => STYLE_TITLE,
+        PickerKind::Skills => SKILLS_TITLE,
+        PickerKind::Rewind => REWIND_TITLE,
+        PickerKind::RewindWhat { .. } => REWIND_WHAT_TITLE,
+        PickerKind::Feedback => FEEDBACK_TITLE,
     }
+}
+
+/// Above `/feedback`'s rows: the text that would go out, word for word.
+fn feedback_note(draft: Option<&FeedbackView>, error: Option<&str>) -> String {
+    /// So that the rows stay on the screen.
+    const SHOWN: usize = 700;
+    let Some(draft) = draft else {
+        return error.unwrap_or(FEEDBACK_LOOKING).to_string();
+    };
+    let mut out = format!("{FEEDBACK_PUBLIC}\n\n{}\n\n", draft.title);
+    out.push_str(&teumi_view::short(&draft.body, SHOWN));
+    if !draft.note.is_empty() {
+        out.push_str(&format!("\n\n({})", draft.note));
+    }
+    out
 }
 
 /// The rows of one picker, with the current value marked. Agent lists the
@@ -355,6 +435,74 @@ pub fn picker_rows(kind: PickerKind, now: &PickerNow) -> Vec<PickerRow> {
             };
             std::iter::once(clear).chain(rest).collect()
         }
+        PickerKind::Style => now
+            .styles
+            .iter()
+            .map(|style| {
+                row(style.text.clone(), style.current, UiAction::SetStyle(style.name.clone()))
+            })
+            .collect(),
+        PickerKind::Skills => now
+            .skills
+            .iter()
+            .map(|skill| PickerRow {
+                label: skill.text.clone(),
+                current: skill.shown,
+                enabled: skill.can_toggle,
+                action: Some(UiAction::SetSkillHidden {
+                    name: skill.name.clone(),
+                    hidden: skill.shown,
+                }),
+            })
+            .collect(),
+        PickerKind::Rewind => now
+            .rewinds
+            .iter()
+            .map(|point| {
+                // With no file changed since, only the conversation can go.
+                let action = if point.files == 0 {
+                    UiAction::Rewind { at: point.at, conversation: true, files: false }
+                } else {
+                    UiAction::Nav(NavStep::OpenPicker(PickerKind::RewindWhat { at: point.at }))
+                };
+                row(point.text.clone(), false, action)
+            })
+            .collect(),
+        PickerKind::RewindWhat { at } => [
+            (REWIND_BOTH_LABEL, true, true),
+            (REWIND_TALK_LABEL, true, false),
+            (REWIND_FILES_LABEL, false, true),
+        ]
+        .into_iter()
+        .map(|(label, conversation, files)| {
+            row(label.to_string(), false, UiAction::Rewind { at, conversation, files })
+        })
+        .collect(),
+        PickerKind::Feedback => now
+            .feedback
+            .iter()
+            .flat_map(|draft| {
+                let there = if draft.can_post { "" } else { " in the browser" };
+                let matches = draft.matches.iter().map(move |issue| {
+                    let closed = if issue.open { "" } else { " (closed)" };
+                    let label = if draft.can_post { "add it to" } else { "open" };
+                    row(
+                        format!("{label} #{}{closed}{there}: {}", issue.number, issue.title),
+                        false,
+                        UiAction::SendFeedback(Some(issue.number)),
+                    )
+                });
+                matches.chain([
+                    row(format!("post a new issue{there}"), false, UiAction::SendFeedback(None)),
+                    PickerRow {
+                        label: FEEDBACK_CANCEL_LABEL.to_string(),
+                        current: false,
+                        enabled: true,
+                        action: None,
+                    },
+                ])
+            })
+            .collect(),
         PickerKind::Theme => CHOICES
             .into_iter()
             .map(|choice| {
@@ -375,6 +523,8 @@ pub enum FormKind {
     Automation,
     /// The task title.
     Task,
+    /// The note on the selected line of a diff.
+    DiffNote,
 }
 
 impl FormKind {
@@ -384,6 +534,7 @@ impl FormKind {
                 vec![AUTOMATION_NAME_LABEL, AUTOMATION_PROMPT_LABEL, AUTOMATION_INTERVAL_LABEL]
             }
             FormKind::Task => vec![TASK_TITLE_LABEL],
+            FormKind::DiffNote => vec![crate::diff::DIFF_NOTE_LABEL],
         }
     }
 }
@@ -407,16 +558,45 @@ pub struct AutomationRow {
     pub text: String,
 }
 
-/// One task row: the session id (attach, status, merge), the branch (the
-/// merge confirmation) and the shared row text.
+/// What a row of the tasks screen stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskTarget {
+    /// A task session (attach, status) and its branch (the merge
+    /// confirmation).
+    Session { id: Uuid, branch: String },
+    /// A background shell command of this session: its id and command line.
+    Job { id: String, command: String, running: bool },
+}
+
+/// One row of the tasks screen: a background command or a task session, and
+/// the shared row text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskRow {
-    pub id: Uuid,
-    pub branch: String,
+    pub target: TaskTarget,
     pub text: String,
     /// The latest status summary (`ahead 3 - 1 file (+120 -14)`), empty until
     /// one arrives.
     pub summary: String,
+}
+
+impl TaskRow {
+    /// What a tap on row `i` does: attach the task, or show the command's
+    /// output.
+    pub fn tap_step(&self, i: usize) -> NavStep {
+        match self.target {
+            TaskTarget::Session { id, .. } => NavStep::Attach(id),
+            TaskTarget::Job { .. } => NavStep::ShowJob(i),
+        }
+    }
+
+    /// The label of the row's control (web). A command that has ended has
+    /// none.
+    pub fn control(&self) -> Option<&'static str> {
+        match self.target {
+            TaskTarget::Session { .. } => Some(TASK_MERGE_LABEL),
+            TaskTarget::Job { running, .. } => running.then_some(JOB_STOP_LABEL),
+        }
+    }
 }
 
 /// One credentials row: the core's label and status (shown verbatim), and
@@ -458,6 +638,7 @@ pub struct SessionRow {
     pub id: Uuid,
     pub title: String,
     pub text: String,
+    pub pinned: bool,
 }
 
 /// One settings row: a core label, its value, and the action a press sends
@@ -598,6 +779,8 @@ pub struct NavView {
     pub auth: Vec<AuthRow>,
     /// The provider whose key entry is open (masked input), if any.
     pub auth_key: Option<String>,
+    /// The secret whose value entry is open (masked input), if any.
+    pub secret_key: Option<String>,
     /// The latest browser sign-in progress from the snapshot.
     pub auth_progress: Option<OAuthProgressView>,
     /// The automation rows that match the filter, in the server's order.
@@ -607,6 +790,10 @@ pub struct NavView {
     /// The task rows that match the filter, and every task's count.
     pub tasks: Vec<TaskRow>,
     pub tasks_total: usize,
+    /// The end of the selected background command's output.
+    pub job_output: Vec<String>,
+    /// The diff on show.
+    pub diff: crate::diff::DiffPane,
     /// The inline form, while one is open.
     pub form: Option<FormView>,
     /// The snapshot's last note (a task's status or merge result) while it
@@ -616,6 +803,12 @@ pub struct NavView {
     pub picker_title: String,
     /// A note under the picker's filter line (the agent picker's clear note).
     pub picker_note: String,
+    /// The first settings row on the terminal's screen, which holds
+    /// [`SETTING_ROWS`]; the rest scrolls with the selection.
+    pub settings_start: usize,
+    /// The first row on screen: a list longer than the window scrolls with
+    /// the selection.
+    pub picker_start: usize,
     pub picker: Vec<PickerRow>,
     /// The theme in use, and the change the view applies once.
     pub theme: Choice,
@@ -701,6 +894,10 @@ pub struct Nav {
     all: Vec<SessionRow>,
     settings: Vec<SettingRow>,
     models: Vec<ModelRow>,
+    /// `models` holds the server's catalog, not only the router's defaults.
+    catalog: bool,
+    /// A `/model <text>` that waits for the catalog.
+    switch_to: Option<String>,
     agents: Vec<AgentRowView>,
     agent_id: Option<String>,
     agent_row: Option<AgentRowView>,
@@ -725,6 +922,8 @@ pub struct Nav {
     auth_progress: Option<OAuthProgressView>,
     /// The provider whose masked key entry is open.
     auth_key: Option<String>,
+    /// The secret whose masked value entry is open, on Settings.
+    secret_key: Option<String>,
     /// The provider `/auth <provider>` named, until its row is on screen.
     auth_target: Option<String>,
     /// The first-run check ran (see [`Nav::first_run`]).
@@ -732,10 +931,20 @@ pub struct Nav {
     automations: Vec<AutomationWire>,
     /// Sessions that carry a task branch (the Tasks screen's rows).
     tasks: Vec<TaskRow>,
+    job_output: Option<JobOutputView>,
     /// The personas the core lists (the agent picker's rows).
     personas: Vec<PersonaRowView>,
     /// The session's persona (`None` when none is set).
     persona: Option<String>,
+    /// The `/style` and `/skills` rows, and the line above the skills.
+    styles: Vec<PersonaRowView>,
+    skills: Vec<SkillRowView>,
+    skills_note: String,
+    /// The `/rewind` rows, and the line above them.
+    feedback: Option<FeedbackView>,
+    rewinds: Vec<RewindRowView>,
+    rewind_note: String,
+    diff: crate::diff::DiffState,
     /// When the last task status refresh was asked for (Tasks only).
     task_refresh_at: Option<Instant>,
     /// How many task rows the refreshes so far have been asked to cover.
@@ -916,9 +1125,14 @@ impl Nav {
         self.push = row;
     }
 
-    /// Whether the credentials screen has a key entry open.
+    /// Whether a masked entry is open: a key on the credentials screen, or a
+    /// secret's value on Settings.
     pub fn auth_keying(&self) -> bool {
-        self.top() == Screen::Auth && self.auth_key.is_some()
+        match self.top() {
+            Screen::Auth => self.auth_key.is_some(),
+            Screen::Settings => self.secret_key.is_some(),
+            _ => false,
+        }
     }
 
     /// The session the page is attached to (from the latest snapshot).
@@ -957,22 +1171,21 @@ impl Nav {
     /// the same in both targets.
     fn window_slots(&self) -> usize {
         use crate::screens::{
-            AUTH_SLOTS, AUTOMATION_SLOTS, CLOUD_REPO_SLOTS, MODEL_SLOTS, PICKER_SLOTS,
-            PORTAL_SLOTS, SESSION_SLOTS, SETTING_SLOTS, TASK_SLOTS,
+            AUTH_SLOTS, AUTOMATION_SLOTS, CLOUD_REPO_SLOTS, MODEL_SLOTS, PORTAL_SLOTS,
+            SESSION_SLOTS, TASK_SLOTS,
         };
         match self.top() {
             Screen::Sessions => SESSION_SLOTS,
             Screen::Models => MODEL_SLOTS,
-            Screen::Settings => SETTING_SLOTS,
             Screen::Auth => AUTH_SLOTS,
             Screen::Portal => PORTAL_SLOTS,
             Screen::Automations => AUTOMATION_SLOTS,
             Screen::Tasks => TASK_SLOTS,
-            Screen::Picker => PICKER_SLOTS,
             Screen::CloudRepos => CLOUD_REPO_SLOTS,
-            Screen::Chat | Screen::Help | Screen::Agent | Screen::SignIn | Screen::Cloud => {
-                usize::MAX
-            }
+            // Settings and the pickers keep their own window
+            // (`settings_start`, `picker_start`): their rows are sent whole
+            // or cut there, and `selected` stays a list row.
+            _ => usize::MAX,
         }
     }
 
@@ -1020,6 +1233,7 @@ impl Nav {
     /// then keeps the selection inside the list it now shows.
     pub fn observe(&mut self, snapshot: &ViewModelSnapshot) {
         self.last_error = snapshot.last_error.clone();
+        self.diff.observe(snapshot.diff_seq, snapshot.diff.as_ref());
         self.all = snapshot
             .sessions
             .iter()
@@ -1028,8 +1242,11 @@ impl Nav {
                 id: meta.id,
                 title: meta.title.clone(),
                 text: text.clone(),
+                pinned: meta.pinned,
             })
             .collect();
+        // Pinned rows first; the server's order (newest first) within each.
+        self.all.sort_by_key(|row| !row.pinned);
         self.session = snapshot.session_id;
         self.settings = settings_rows(snapshot);
         self.set_theme_row();
@@ -1040,16 +1257,32 @@ impl Nav {
         self.apply_vault();
         self.auth_progress = snapshot.oauth.clone();
         self.models = model_rows(snapshot);
+        self.catalog = !snapshot.models.is_empty();
         self.agents = snapshot.agents.clone();
         self.automations = snapshot.automations.clone();
         self.last_note = snapshot.last_note.clone();
         self.personas = snapshot.personas.clone();
         self.persona = snapshot.persona.clone();
-        // The core's rows (text and summary); the branch comes from the session.
-        self.tasks = snapshot
-            .task_rows
-            .iter()
-            .map(|row| TaskRow {
+        self.styles = snapshot.styles.clone();
+        self.skills = snapshot.skills.clone();
+        self.skills_note = snapshot.skills_note.clone();
+        self.rewinds = snapshot.rewinds.clone();
+        self.rewind_note = snapshot.rewind_note.clone();
+        self.feedback = snapshot.feedback.clone();
+        // The core's rows (text and summary): this session's background
+        // commands, then the task sessions, whose branch comes from the
+        // session list.
+        let jobs = snapshot.job_rows.iter().map(|row| TaskRow {
+            target: TaskTarget::Job {
+                id: row.id.clone(),
+                command: row.command.clone(),
+                running: row.running,
+            },
+            text: row.text.clone(),
+            summary: String::new(),
+        });
+        let sessions = snapshot.task_rows.iter().map(|row| TaskRow {
+            target: TaskTarget::Session {
                 id: row.session_id,
                 branch: snapshot
                     .sessions
@@ -1057,10 +1290,12 @@ impl Nav {
                     .find(|meta| meta.id == row.session_id)
                     .and_then(|meta| meta.task_branch.clone())
                     .unwrap_or_default(),
-                text: row.text.clone(),
-                summary: row.summary.clone(),
-            })
-            .collect();
+            },
+            text: row.text.clone(),
+            summary: row.summary.clone(),
+        });
+        self.tasks = jobs.chain(sessions).collect();
+        self.job_output = snapshot.job_output.clone();
         if let Some(id) = &self.agent_id {
             if let Some(row) = self.agents.iter().find(|a| &a.id == id) {
                 self.agent_row = Some(row.clone());
@@ -1090,7 +1325,7 @@ impl Nav {
         self.models
             .iter()
             .filter(|row| only.as_ref().is_none_or(|p| &row.provider == p))
-            .filter(|row| needle.is_empty() || row.model.to_lowercase().contains(&needle))
+            .filter(|row| model_matches(&row.model, &row.provider, &needle))
             .collect()
     }
 
@@ -1150,6 +1385,7 @@ impl Nav {
         // opens on top of the chat.
         self.stack.clear();
         self.auth_key = None;
+        self.secret_key = None;
         self.apply(NavStep::Open(Screen::Models))
     }
 
@@ -1172,9 +1408,10 @@ impl Nav {
             .collect()
     }
 
-    /// Whether an inline form is open on the automations or tasks screen.
+    /// Whether an inline form is open on the automations, tasks or diff screen.
     pub fn form_open(&self) -> bool {
-        self.form.is_some() && matches!(self.top(), Screen::Automations | Screen::Tasks)
+        self.form.is_some()
+            && matches!(self.top(), Screen::Automations | Screen::Tasks | Screen::Diff)
     }
 
     /// Whether the Tasks screen is on top.
@@ -1205,12 +1442,39 @@ impl Nav {
         if self.top() != Screen::Tasks {
             return None;
         }
-        self.visible_tasks().get(self.selected).map(|row| row.id)
+        match &self.visible_tasks().get(self.selected)?.target {
+            TaskTarget::Session { id, .. } => Some(*id),
+            TaskTarget::Job { .. } => None,
+        }
     }
 
-    /// The status request for the selected task row (Tasks on top only).
+    /// The background command of the selected row (Tasks on top only).
+    pub fn selected_job(&self) -> Option<String> {
+        if self.top() != Screen::Tasks {
+            return None;
+        }
+        match &self.visible_tasks().get(self.selected)?.target {
+            TaskTarget::Job { id, .. } => Some(id.clone()),
+            TaskTarget::Session { .. } => None,
+        }
+    }
+
+    /// The output shown under the list: the selected command's, once it came.
+    fn shown_job_output(&self) -> Vec<String> {
+        let selected = self.selected_job();
+        self.job_output
+            .as_ref()
+            .filter(|output| Some(&output.id) == selected.as_ref())
+            .map(|output| output.lines.clone())
+            .unwrap_or_default()
+    }
+
+    /// What the selected row of the tasks screen needs from the server: a
+    /// task's status, a background command's output.
     fn status_for_selected(&self) -> Option<UiAction> {
-        self.selected_task().map(UiAction::TaskStatusOf)
+        self.selected_task()
+            .map(UiAction::TaskStatusOf)
+            .or_else(|| self.selected_job().map(UiAction::JobOutput))
     }
 
     /// True on the screens with a filter line.
@@ -1414,6 +1678,7 @@ impl Nav {
             Screen::Settings => self.settings.len(),
             Screen::Automations => self.visible_automations().len(),
             Screen::Tasks => self.visible_tasks().len(),
+            Screen::Diff => self.diff.len(),
             Screen::Picker => self.visible_picker().len(),
             Screen::Cloud => 0,
             Screen::CloudRepos => self.cloud.repos.len(),
@@ -1437,6 +1702,7 @@ impl Nav {
     fn leave_to_chat(&mut self) {
         self.setup = None;
         self.stack.clear();
+        self.diff.close();
         self.picker = None;
         self.filter.clear();
         self.selected = 0;
@@ -1444,6 +1710,7 @@ impl Nav {
         self.agent_id = None;
         self.agent_row = None;
         self.auth_key = None;
+        self.secret_key = None;
         self.form = None;
         self.form_error = None;
     }
@@ -1487,6 +1754,11 @@ impl Nav {
                 self.leave_to_chat();
                 vec![UiAction::CreateTask(title)]
             }
+            FormKind::DiffNote => {
+                self.form = None;
+                self.diff.set_note(self.selected, &form.values[0]);
+                Vec::new()
+            }
         }
     }
 
@@ -1498,6 +1770,34 @@ impl Nav {
     /// queue). The view applies it once per call.
     pub fn set_text(&mut self, text: &str) {
         self.completion = (self.completion.0 + 1, text.to_string());
+    }
+
+    /// `/model <text>` against the catalog: one match switches, several open
+    /// the picker filtered to them, none goes to the server as typed (a local
+    /// provider's model).
+    fn switch_model(&mut self, text: String) -> Vec<UiAction> {
+        let rows = self
+            .models
+            .iter()
+            .map(|row| (row.model.as_str(), row.provider.as_str(), row.available));
+        match find_model(rows, &text) {
+            ModelMatch::One(model) => vec![UiAction::SelectModel(model)],
+            ModelMatch::Unknown => vec![UiAction::SelectModel(text)],
+            ModelMatch::Many => {
+                let actions = self.apply(NavStep::Open(Screen::Models));
+                self.filter = text;
+                self.selected = 0;
+                actions
+            }
+        }
+    }
+
+    /// The switch that waited for the catalog, once it has arrived.
+    pub fn switch_when_listed(&mut self) -> Vec<UiAction> {
+        match self.switch_to.take_if(|_| self.catalog) {
+            Some(text) => self.switch_model(text),
+            None => Vec::new(),
+        }
     }
 
     /// Performs one step and returns the core calls it implies. The host
@@ -1577,12 +1877,61 @@ impl Nav {
                 }
                 _ => {}
             },
+            NavStep::OpenDiff(what) => {
+                if self.top() != Screen::Diff {
+                    self.push(Screen::Diff);
+                }
+                self.selected = 0;
+                self.diff.open();
+                return vec![UiAction::Diff(what)];
+            }
+            NavStep::OpenPage(page) => {
+                if self.top() != Screen::Diff {
+                    self.push(Screen::Diff);
+                }
+                self.selected = 0;
+                self.diff.open_page();
+                return vec![UiAction::Page(page)];
+            }
+            NavStep::Feedback(text) => {
+                self.apply(NavStep::OpenPicker(PickerKind::Feedback));
+                self.feedback = None;
+                self.last_error = None;
+                return vec![UiAction::Feedback(text)];
+            }
+            NavStep::DiffSelect(row) if self.top() == Screen::Diff && self.form.is_none() => {
+                self.selected = row.min(self.list_len().saturating_sub(1));
+            }
+            NavStep::DiffFile(delta) if self.top() == Screen::Diff => {
+                self.selected = self.diff.file_from(self.selected, delta);
+                self.diff.reveal();
+            }
+            NavStep::DiffDelete if self.top() == Screen::Diff => {
+                self.diff.set_note(self.selected, "");
+            }
+            NavStep::DiffSend if self.top() == Screen::Diff => {
+                if let Some(message) = self.diff.message() {
+                    self.leave_to_chat();
+                    return vec![UiAction::Send(message)];
+                }
+            }
+            NavStep::DiffLeave if self.top() == Screen::Diff => {
+                self.diff.close();
+                return self.apply(NavStep::Back);
+            }
+            NavStep::Back if self.top() == Screen::Diff && self.diff.has_notes() => {
+                self.pending = Some(Pending {
+                    text: self.diff.drop_question(),
+                    actions: vec![UiAction::Nav(NavStep::DiffLeave)],
+                });
+            }
             NavStep::Back => {
                 if self.top() == Screen::Agent {
                     self.agent_id = None;
                     self.agent_row = None;
                 }
                 self.auth_key = None;
+                self.secret_key = None;
                 self.form = None;
                 self.form_error = None;
                 if self.top() == Screen::Picker {
@@ -1616,6 +1965,9 @@ impl Nav {
                 let last = self.list_len().saturating_sub(1) as isize;
                 self.selected = (self.selected as isize + delta).clamp(0, last) as usize;
                 let mut actions: Vec<UiAction> = self.status_for_selected().into_iter().collect();
+                if self.top() == Screen::Diff {
+                    self.diff.reveal();
+                }
                 // Past the rows the refreshes covered so far: ask for the next batch.
                 if self.top() == Screen::Tasks && self.selected >= self.task_covered {
                     actions.push(UiAction::RefreshTaskStatuses);
@@ -1627,10 +1979,16 @@ impl Nav {
             NavStep::OpenForm(kind) => {
                 let fits = matches!(
                     (kind, self.top()),
-                    (FormKind::Automation, Screen::Automations) | (FormKind::Task, Screen::Tasks)
-                );
+                    (FormKind::Automation, Screen::Automations)
+                        | (FormKind::Task, Screen::Tasks)
+                        | (FormKind::DiffNote, Screen::Diff)
+                ) && (kind != FormKind::DiffNote || self.diff.takes_notes());
                 if fits {
-                    self.form = Some(Form::new(kind));
+                    let mut form = Form::new(kind);
+                    if kind == FormKind::DiffNote {
+                        form.values[0] = self.diff.note(self.selected).to_string();
+                    }
+                    self.form = Some(form);
                     self.form_error = None;
                 }
             }
@@ -1675,13 +2033,29 @@ impl Nav {
                 }
             }
             NavStep::AskMerge(index) if self.top() == Screen::Tasks => {
-                if let Some(row) = self.visible_tasks().get(index).map(|r| (*r).clone()) {
+                let target = self.visible_tasks().get(index).map(|r| r.target.clone());
+                if let Some(TaskTarget::Session { id, branch }) = target {
                     self.selected = index;
                     self.pending = Some(Pending {
-                        text: merge_confirm_text(&row.branch),
-                        actions: vec![UiAction::MergeTask(row.id), UiAction::ListSessions],
+                        text: merge_confirm_text(&branch),
+                        actions: vec![UiAction::MergeTask(id), UiAction::ListSessions],
                     });
                 }
+            }
+            NavStep::AskStopJob(index) if self.top() == Screen::Tasks => {
+                let target = self.visible_tasks().get(index).map(|r| r.target.clone());
+                if let Some(TaskTarget::Job { id, command, running: true }) = target {
+                    self.selected = index;
+                    self.pending = Some(Pending {
+                        text: stop_job_confirm_text(&command),
+                        actions: vec![UiAction::StopJob(id)],
+                    });
+                }
+            }
+            // A tap on a command row (web): select it and ask for its output.
+            NavStep::ShowJob(index) if self.top() == Screen::Tasks => {
+                self.selected = index;
+                return self.status_for_selected().into_iter().collect();
             }
             NavStep::CloudEsc => {
                 if self.cloud.adding {
@@ -1759,6 +2133,18 @@ impl Nav {
                 actions.extend(save);
                 return actions;
             }
+            // The names come from the server's catalog, asked for when first
+            // needed; `switch_when_listed` goes on once it is here.
+            NavStep::SwitchModel(text) if !self.catalog => {
+                self.switch_to = Some(text);
+                return vec![UiAction::ListModels];
+            }
+            NavStep::SwitchModel(text) => return self.switch_model(text),
+            NavStep::TogglePin(index) if self.top() == Screen::Sessions => {
+                if let Some(row) = self.visible().get(index) {
+                    return vec![UiAction::PinSession(row.id, !row.pinned)];
+                }
+            }
             NavStep::AskDelete(index) if self.top() == Screen::Sessions => {
                 if let Some(row) = self.visible().get(index).map(|r| (*r).clone()) {
                     self.selected = index;
@@ -1809,6 +2195,26 @@ impl Nav {
                 }
                 return actions;
             }
+            NavStep::OpenSecrets(name) => {
+                let mut actions = Vec::new();
+                if self.top() != Screen::Settings {
+                    actions = self.apply(NavStep::Open(Screen::Settings));
+                }
+                let row = self
+                    .settings
+                    .iter()
+                    .position(|row| {
+                        row.label == SETTING_SECRETS_LABEL && name.as_ref() == Some(&row.value)
+                    })
+                    .or_else(|| {
+                        self.settings.iter().position(|row| row.label == SETTING_SECRETS_LABEL)
+                    });
+                if let Some(index) = row {
+                    self.selected = index;
+                }
+                self.secret_key = name;
+                return actions;
+            }
             NavStep::ActivateRow(index) if self.top() == Screen::Auth => {
                 self.selected = index.min(self.auth.len().saturating_sub(1));
                 return self.step(NavStep::Activate);
@@ -1831,19 +2237,39 @@ impl Nav {
                     return vec![UiAction::AuthReuse(row.id.clone())];
                 }
             }
-            NavStep::AuthCancelKey | NavStep::AuthKeyDone => self.auth_key = None,
+            NavStep::AuthCancelKey | NavStep::AuthKeyDone => {
+                self.auth_key = None;
+                self.secret_key = None;
+            }
             NavStep::OpenPicker(kind) => {
                 self.push(Screen::Picker);
                 self.picker = Some(kind);
                 let now = self.picker_now();
                 self.selected = picker_rows(kind, &now).iter().position(|r| r.current).unwrap_or(0);
-                if kind == PickerKind::Agent {
-                    return vec![UiAction::ListPersonas];
+                match kind {
+                    PickerKind::Agent | PickerKind::Style => return vec![UiAction::ListPersonas],
+                    PickerKind::Skills => {
+                        // Every skill the model sees is marked: start at the top.
+                        self.selected = 0;
+                        return vec![UiAction::ListSkills];
+                    }
+                    PickerKind::Rewind => {
+                        // The rows of an earlier look are not shown.
+                        self.rewinds.clear();
+                        self.rewind_note.clear();
+                        return vec![UiAction::ListRewinds];
+                    }
+                    _ => {}
                 }
             }
             NavStep::PickRow(index) if self.top() == Screen::Picker => {
                 let rows = self.visible_picker();
-                let picked = rows.get(index).filter(|r| r.enabled).and_then(|r| r.action.clone());
+                let picked = rows.get(index).filter(|r| r.enabled).map(|r| r.action.clone());
+                if let (Some(Some(action)), Some(PickerKind::Skills)) = (&picked, self.picker) {
+                    // The list stays open: the server's answer turns the row.
+                    self.selected = index;
+                    return vec![action.clone()];
+                }
                 if let Some(action) = picked {
                     // The picker closes first: the screen beneath it (Chat or
                     // Settings) is on top when the choice takes effect.
@@ -1852,8 +2278,10 @@ impl Nav {
                     self.filter.clear();
                     self.selected = 0;
                     return match action {
-                        UiAction::Nav(step) => self.step(step),
-                        other => vec![other],
+                        Some(UiAction::Nav(step)) => self.step(step),
+                        Some(other) => vec![other],
+                        // The row that picks nothing.
+                        None => Vec::new(),
                     };
                 }
             }
@@ -1919,6 +2347,29 @@ impl Nav {
             .collect()
     }
 
+    /// The line above a picker's rows: what `/skills` costs, and that a long
+    /// list goes on past the rows on screen.
+    fn picker_note(&self, rows: usize) -> String {
+        let mut parts = Vec::new();
+        let feedback;
+        let note = match self.picker {
+            Some(PickerKind::Skills) => &self.skills_note,
+            Some(PickerKind::Rewind) => &self.rewind_note,
+            Some(PickerKind::Feedback) => {
+                feedback = feedback_note(self.feedback.as_ref(), self.last_error.as_deref());
+                &feedback
+            }
+            _ => "",
+        };
+        if !note.is_empty() {
+            parts.push(note.to_string());
+        }
+        if rows > PICKER_SLOTS {
+            parts.push(format!("{rows} rows: type to filter."));
+        }
+        parts.join(" ")
+    }
+
     /// The values the pickers mark as current.
     fn picker_now(&self) -> PickerNow {
         PickerNow {
@@ -1928,6 +2379,10 @@ impl Nav {
             theme: self.theme,
             personas: self.personas.clone(),
             persona: self.persona.clone(),
+            styles: self.styles.clone(),
+            skills: self.skills.clone(),
+            rewinds: self.rewinds.clone(),
+            feedback: self.feedback.clone(),
         }
     }
 
@@ -1979,6 +2434,9 @@ impl Nav {
         let mut cloud = self.cloud.clone();
         cloud.repos =
             cut(std::mem::take(&mut cloud.repos), top == Screen::CloudRepos, first, slots);
+        let picker_all = if top == Screen::Picker { self.visible_picker() } else { Vec::new() };
+        // The window of rows on screen follows the selection.
+        let picker_start = (self.selected + 1).saturating_sub(PICKER_SLOTS).min(picker_all.len());
         NavView {
             screen: top,
             filter: self.filter.clone(),
@@ -1991,7 +2449,8 @@ impl Nav {
                 first,
                 slots,
             ),
-            settings: cut(self.settings.clone(), top == Screen::Settings, first, slots),
+            settings: self.settings.clone(),
+            settings_start: (self.selected + 1).saturating_sub(SETTING_ROWS),
             models: cut(
                 self.visible_models().into_iter().cloned().collect(),
                 top == Screen::Models,
@@ -2029,6 +2488,7 @@ impl Nav {
             setup_lines: self.setup_lines(),
             auth: cut(self.auth.clone(), top == Screen::Auth, first, slots),
             auth_key: self.auth_key.clone(),
+            secret_key: self.secret_key.clone(),
             auth_progress: self.auth_progress.clone(),
             automations: cut(
                 self.visible_automations()
@@ -2047,19 +2507,21 @@ impl Nav {
                 slots,
             ),
             tasks_total: self.tasks.len(),
+            job_output: self.shown_job_output(),
             note: self.last_note.clone(),
             picker_title: self
                 .picker
                 .map(|kind| picker_title(kind).to_string())
                 .unwrap_or_default(),
-            picker_note: String::new(),
-            picker: if top == Screen::Picker {
-                cut(self.visible_picker(), true, first, slots)
-            } else {
-                Vec::new()
-            },
+            picker_note: self.picker_note(picker_all.len()),
+            picker_start,
+            picker: picker_all.into_iter().skip(picker_start).take(PICKER_SLOTS).collect(),
             theme: self.theme,
             theme_change: self.theme_change,
+            diff: match self.top() {
+                Screen::Diff => self.diff.pane(self.selected, self.last_error.as_deref()),
+                _ => crate::diff::DiffPane::default(),
+            },
             help_tab: self.help_tab,
             help_rows: help::rows_for(self.help_tab),
             help_scroll: self.help_scroll.min(self.help_max_scroll()),
@@ -2184,7 +2646,7 @@ pub fn settings_rows(s: &ViewModelSnapshot) -> Vec<SettingRow> {
             Some(UiAction::Nav(NavStep::OpenPicker(PickerKind::Sandbox))),
         ),
         row(SETTING_CONTEXT_LABEL, s.context_label.clone(), None),
-        row(SETTING_COMPACT_LABEL, String::new(), Some(UiAction::Compact)),
+        row(SETTING_COMPACT_LABEL, String::new(), Some(UiAction::Compact(String::new()))),
         row(SETTING_AUTH_LABEL, String::new(), Some(UiAction::Nav(NavStep::Open(Screen::Auth)))),
         row(
             SETTING_THEME_LABEL,
@@ -2222,6 +2684,26 @@ pub fn settings_rows(s: &ViewModelSnapshot) -> Vec<SettingRow> {
             }));
         }
     }
+    if s.secrets.is_empty() {
+        rows.push(row(SETTING_SECRETS_LABEL, RULES_NONE_LABEL.to_string(), None));
+    } else {
+        // Enter gives the secret a new value.
+        rows.extend(s.secrets.iter().map(|name| SettingRow {
+            action: Some(UiAction::Nav(NavStep::OpenSecrets(Some(name.clone())))),
+            ..removable(SETTING_SECRETS_LABEL, name.clone(), UiAction::ForgetSecret(name.clone()))
+        }));
+    }
+    if s.remembered.is_empty() {
+        rows.push(row(SETTING_REMEMBERED_LABEL, RULES_NONE_LABEL.to_string(), None));
+    } else {
+        rows.extend(s.remembered.iter().map(|entry| {
+            removable(
+                SETTING_REMEMBERED_LABEL,
+                remembered_label(entry),
+                UiAction::ForgetCommand(entry.clone()),
+            )
+        }));
+    }
     rows
 }
 
@@ -2245,6 +2727,7 @@ mod tests {
             task_branch: None,
             task_state: None,
             working_dir: None,
+            pinned: false,
         };
         let sessions = vec![meta(1, "Router fix"), meta(2, "docs"), meta(3, "router tests")];
         ViewModelSnapshot {
@@ -2297,6 +2780,20 @@ mod tests {
     }
 
     #[test]
+    fn pinned_sessions_lead_and_p_toggles_the_selected_row() {
+        let mut nav = Nav::default();
+        let mut snap = snapshot();
+        snap.sessions[2].pinned = true;
+        open_sessions(&mut nav, &snap);
+        let titles: Vec<_> = nav.view().sessions.iter().map(|r| r.title.clone()).collect();
+        assert_eq!(titles, ["router tests", "Router fix", "docs"]);
+        let id = |n: u128| Uuid::from_u128(n);
+        assert_eq!(nav.apply(NavStep::TogglePin(0)), vec![UiAction::PinSession(id(3), false)]);
+        assert_eq!(nav.apply(NavStep::TogglePin(1)), vec![UiAction::PinSession(id(1), true)]);
+        assert!(nav.apply(NavStep::TogglePin(9)).is_empty());
+    }
+
+    #[test]
     fn attach_returns_to_chat_and_clears_the_filter() {
         let mut nav = Nav::default();
         open_sessions(&mut nav, &snapshot());
@@ -2336,11 +2833,14 @@ mod tests {
         assert_eq!(lines[2], "approval mode: ask");
         assert_eq!(lines[4], "effort: unset");
         assert_eq!(lines[9], "theme: system");
-        assert_eq!(lines[lines.len() - 3..], ["rules: none", "allow: none", "deny: none"]);
+        assert_eq!(
+            lines[lines.len() - 4..],
+            ["allow: none", "deny: none", "secrets: none", "allowed commands: none"]
+        );
         assert_eq!(rows[2].action, Some(UiAction::Nav(NavStep::OpenPicker(PickerKind::Mode))));
         assert_eq!(rows[4].action, Some(UiAction::Nav(NavStep::OpenPicker(PickerKind::Effort))));
         assert_eq!(rows[5].action, Some(UiAction::Nav(NavStep::OpenPicker(PickerKind::Sandbox))));
-        assert_eq!(rows[7].action, Some(UiAction::Compact));
+        assert_eq!(rows[7].action, Some(UiAction::Compact(String::new())));
         assert_eq!(rows[9].action, Some(UiAction::Nav(NavStep::OpenPicker(PickerKind::Theme))));
         // The model row opens the picker (Packet C3f); provider stays read-only.
         assert_eq!(rows[0].action, Some(UiAction::Nav(NavStep::Open(Screen::Models))));
@@ -3028,6 +3528,34 @@ mod model_mark_tests {
     }
 
     #[test]
+    fn switch_model_picks_the_only_match_and_opens_the_picker_for_more() {
+        let mut nav = Nav::default();
+        // The first one asks for the catalog and goes on when it is here.
+        let typed = |text: &str| vec![UiAction::SelectModel(text.into())];
+        let ask = nav.apply(NavStep::SwitchModel("one".into()));
+        assert_eq!(ask, vec![UiAction::ListModels]);
+        assert!(nav.switch_when_listed().is_empty());
+        nav.observe(&ViewModelSnapshot {
+            models: vec![
+                model("claude-one", true, ""),
+                model("claude-two", true, ""),
+                model("other", true, ""),
+            ],
+            ..ViewModelSnapshot::default()
+        });
+        assert_eq!(nav.switch_when_listed(), typed("claude-one"));
+        assert!(nav.switch_when_listed().is_empty());
+        assert_eq!(nav.apply(NavStep::SwitchModel("oth".into())), typed("other"));
+        assert_eq!(nav.apply(NavStep::SwitchModel("local:7b".into())), typed("local:7b"));
+        assert_eq!(nav.top(), Screen::Chat);
+        let asked = nav.apply(NavStep::SwitchModel("claude".into()));
+        assert_eq!(asked, vec![UiAction::ListModels]);
+        assert_eq!((nav.top(), nav.filter()), (Screen::Models, "claude"));
+        assert_eq!(nav.view().models.len(), 2);
+        assert_eq!(nav.selected_model().as_deref(), Some("claude-one"));
+    }
+
+    #[test]
     fn the_current_model_is_marked_and_preselected_when_the_picker_opens() {
         let snap = ViewModelSnapshot {
             model: "beta".into(),
@@ -3080,6 +3608,7 @@ mod list_screen_tests {
             task_branch: branch.map(String::from),
             task_state: state.map(String::from),
             working_dir: None,
+            pinned: false,
         }
     }
 
@@ -3234,6 +3763,45 @@ mod list_screen_tests {
     }
 
     #[test]
+    fn a_background_command_shows_its_output_and_stops_only_after_a_yes() {
+        use teumi_mobile_core::view::{JobOutputView, JobRowView};
+        let mut snap = snapshot();
+        let row = |id: &str, running| JobRowView {
+            id: id.into(),
+            command: "npm run dev".into(),
+            text: format!("$ npm run dev {id}"),
+            running,
+        };
+        snap.job_rows = vec![row("bg2", true), row("bg1", false)];
+        let mut nav = Nav::default();
+        nav.observe(&snap);
+        // Opening the screen asks for the first row's output.
+        let opened = nav.apply(NavStep::Open(Screen::Tasks));
+        assert!(opened.contains(&UiAction::JobOutput("bg2".into())), "{opened:?}");
+        assert_eq!(nav.view().tasks.len(), 3, "commands first, then task sessions");
+        assert_eq!(nav.selected_task(), None, "enter attaches nothing here");
+        assert!(nav.view().job_output.is_empty());
+        snap.job_output = Some(JobOutputView::new("bg2".into(), "ready on :3000\n", false));
+        nav.observe(&snap);
+        assert_eq!(nav.view().job_output, vec!["ready on :3000".to_string()]);
+        // Another row does not show this one's output.
+        assert_eq!(nav.apply(NavStep::Move(1)), vec![UiAction::JobOutput("bg1".into())]);
+        assert!(nav.view().job_output.is_empty());
+
+        nav.apply(NavStep::AskStopJob(1));
+        assert_eq!(nav.view().confirm, None, "it has already ended");
+        nav.apply(NavStep::AskMerge(0));
+        assert_eq!(nav.view().confirm, None, "a command has no branch");
+        nav.apply(NavStep::AskStopJob(0));
+        assert_eq!(nav.view().confirm, Some(stop_job_confirm_text("npm run dev")));
+        assert_eq!(nav.apply(NavStep::Confirm), vec![UiAction::StopJob("bg2".into())]);
+        let view = nav.view();
+        assert_eq!(view.tasks[0].control(), Some("stop"));
+        assert_eq!(view.tasks[1].control(), None);
+        assert_eq!(view.tasks[2].control(), Some("merge"));
+    }
+
+    #[test]
     fn enter_attaches_the_selected_task_and_the_filter_types() {
         let mut nav = nav_on(Screen::Tasks);
         nav.apply(NavStep::Filter('p'));
@@ -3345,6 +3913,155 @@ mod picker_tests {
     }
 
     #[test]
+    fn feedback_shows_what_goes_out_and_goes_only_where_it_is_picked() {
+        let mut nav = Nav::default();
+        nav.observe(&ViewModelSnapshot::default());
+        let asked = nav.apply(NavStep::Feedback("copy fails".into()));
+        assert_eq!(asked, [UiAction::Feedback("copy fails".into())]);
+        assert_eq!(nav.view().picker_note, FEEDBACK_LOOKING);
+        assert!(nav.view().picker.is_empty(), "nothing to press while it looks");
+
+        let draft = FeedbackView {
+            title: "copy fails".into(),
+            body: "copy fails\n\nTeumi 1".into(),
+            matches: vec![teumi_protocol::FeedbackMatch {
+                number: 7,
+                title: "Copy".into(),
+                open: false,
+            }],
+            can_post: true,
+            note: String::new(),
+        };
+        let shown = |draft: &FeedbackView| ViewModelSnapshot {
+            feedback: Some(draft.clone()),
+            ..Default::default()
+        };
+        nav.observe(&shown(&draft));
+        let view = nav.view();
+        assert!(view.picker_note.contains(&draft.body), "{}", view.picker_note);
+        let labels: Vec<&str> = view.picker.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["add it to #7 (closed): Copy", "post a new issue", FEEDBACK_CANCEL_LABEL]
+        );
+        assert!(nav.apply(NavStep::PickRow(2)).is_empty(), "the last row sends nothing");
+        assert_eq!(nav.top(), Screen::Chat);
+        nav.apply(NavStep::Feedback("copy fails".into()));
+        nav.observe(&shown(&draft));
+        assert_eq!(nav.apply(NavStep::PickRow(0)), [UiAction::SendFeedback(Some(7))]);
+        assert_eq!(nav.top(), Screen::Chat);
+
+        let mut nav = Nav::default();
+        nav.apply(NavStep::Feedback("copy fails".into()));
+        nav.observe(&shown(&FeedbackView { can_post: false, ..draft }));
+        assert!(nav.view().picker[1].label.ends_with("in the browser"));
+    }
+
+    #[test]
+    fn rewind_asks_what_goes_back_only_when_files_changed() {
+        let row = |at, text: &str, files| RewindRowView { at, text: text.into(), files };
+        let mut snap = base();
+        snap.rewinds = vec![row(9, "old rows", 1)];
+        let mut nav = Nav::default();
+        nav.observe(&snap);
+        let asked = nav.apply(NavStep::OpenPicker(PickerKind::Rewind));
+        assert_eq!(asked, vec![UiAction::ListRewinds]);
+        assert!(labels(&nav).is_empty(), "an earlier look's rows are gone");
+        snap.rewinds = vec![row(12, "second - 2 files changed since", 2), row(0, "first", 0)];
+        snap.rewind_note = "Newest first.".into();
+        nav.observe(&snap);
+        assert_eq!(nav.view().picker_note, "Newest first.");
+
+        // Nothing but the conversation can go back: no second question.
+        let sent = nav.apply(NavStep::PickRow(1));
+        assert_eq!(sent, vec![UiAction::Rewind { at: 0, conversation: true, files: false }]);
+        assert_eq!(nav.top(), Screen::Chat);
+
+        nav.apply(NavStep::OpenPicker(PickerKind::Rewind));
+        nav.observe(&snap);
+        assert!(nav.apply(NavStep::PickRow(0)).is_empty());
+        assert_eq!(nav.top(), Screen::Picker);
+        assert_eq!(labels(&nav), [REWIND_BOTH_LABEL, REWIND_TALK_LABEL, REWIND_FILES_LABEL]);
+        assert_eq!(nav.view().selected, 0);
+        let sent = nav.apply(NavStep::PickRow(0));
+        assert_eq!(sent, vec![UiAction::Rewind { at: 12, conversation: true, files: true }]);
+        assert_eq!(nav.top(), Screen::Chat);
+    }
+
+    #[test]
+    fn the_skills_list_stays_open_and_turns_each_skill_over() {
+        let skill = |name: &str, shown, can_toggle| SkillRowView {
+            name: name.into(),
+            text: format!("{name} - 20 tok each request"),
+            shown,
+            can_toggle,
+        };
+        let mut snap = base();
+        snap.skills = vec![skill("ship", true, true), skill("own", false, false)];
+        snap.skills_note = "2 skills".into();
+        let mut nav = Nav::default();
+        nav.observe(&snap);
+        let asked = nav.apply(NavStep::OpenPicker(PickerKind::Skills));
+        assert_eq!(asked, vec![UiAction::ListSkills]);
+        assert_eq!(nav.view().picker_title, SKILLS_TITLE);
+        assert_eq!(nav.view().picker_note, "2 skills");
+        let hide = |hidden| vec![UiAction::SetSkillHidden { name: "ship".into(), hidden }];
+        assert_eq!(nav.apply(NavStep::PickRow(0)), hide(true));
+        assert_eq!(nav.top(), Screen::Picker);
+        // A skill its own file keeps for the user cannot be turned over.
+        assert!(nav.apply(NavStep::PickRow(1)).is_empty());
+        snap.skills[0].shown = false;
+        nav.observe(&snap);
+        assert_eq!(nav.apply(NavStep::PickRow(0)), hide(false));
+    }
+
+    #[test]
+    fn a_long_picker_scrolls_with_the_selection() {
+        let mut snap = base();
+        snap.skills = (0..PICKER_SLOTS + 4)
+            .map(|i| SkillRowView {
+                name: format!("s{i}"),
+                text: format!("s{i}"),
+                shown: true,
+                can_toggle: true,
+            })
+            .collect();
+        let mut nav = Nav::default();
+        nav.observe(&snap);
+        nav.apply(NavStep::OpenPicker(PickerKind::Skills));
+        assert_eq!(nav.view().picker.len(), PICKER_SLOTS);
+        assert!(nav.view().picker_note.contains("type to filter"));
+        nav.apply(NavStep::Move(PICKER_SLOTS as isize + 1));
+        let view = nav.view();
+        assert_eq!(view.picker_start, 2);
+        assert_eq!(view.picker[view.selected - view.picker_start].label, "s17");
+        // Enter acts on the selected row, a tap on the row it shows.
+        let sent = nav.apply(NavStep::PickRow(view.selected));
+        assert_eq!(sent, vec![UiAction::SetSkillHidden { name: "s17".into(), hidden: true }]);
+    }
+
+    #[test]
+    fn the_style_picker_lists_default_first_and_applies_on_enter() {
+        let mut snap = base();
+        snap.styles = teumi_mobile_core::view::style_rows(
+            &[teumi_protocol::StyleWire {
+                name: "concise".into(),
+                summary: "Short.".into(),
+                source: "built-in".into(),
+            }],
+            Some("concise"),
+        );
+        let mut nav = Nav::default();
+        nav.observe(&snap);
+        let asked = nav.apply(NavStep::OpenPicker(PickerKind::Style));
+        assert_eq!(asked, vec![UiAction::ListPersonas]);
+        assert_eq!(nav.view().selected, 1, "the current style is preselected");
+        assert_eq!(labels(&nav)[1], "concise - Short.");
+        assert_eq!(nav.apply(NavStep::PickRow(0)), vec![UiAction::SetStyle("default".into())]);
+        assert_eq!(nav.top(), Screen::Chat);
+    }
+
+    #[test]
     fn the_theme_picker_applies_once_and_restore_is_not_remembered() {
         let mut nav = settings_nav(&base());
         nav.apply(NavStep::OpenPicker(PickerKind::Theme));
@@ -3415,6 +4132,64 @@ mod picker_tests {
     }
 
     #[test]
+    fn long_settings_scroll_with_the_selection() {
+        let mut s = base();
+        s.remembered = (0..40).map(|i| format!("tool{i} run")).collect();
+        let mut nav = settings_nav(&s);
+        assert_eq!(nav.view().settings_start, 0);
+        nav.apply(NavStep::Move(100));
+        let view = nav.view();
+        assert_eq!(view.selected, view.settings.len() - 1);
+        assert_eq!(view.settings_start + SETTING_ROWS, view.settings.len());
+    }
+
+    #[test]
+    fn a_secret_opens_its_field_on_settings_and_the_field_closes_first() {
+        let mut s = base();
+        s.secrets = vec!["A_TOKEN".into(), "B_TOKEN".into()];
+        let mut nav = Nav::default();
+        nav.observe(&s);
+        nav.apply(NavStep::OpenSecrets(None));
+        assert_eq!(nav.settings[nav.selected()].line(), "secrets: A_TOKEN");
+        assert!(!nav.auth_keying());
+        // Enter on a row replaces its value; `d` takes it away.
+        assert_eq!(
+            nav.settings[nav.selected()].action,
+            Some(UiAction::Nav(NavStep::OpenSecrets(Some("A_TOKEN".into()))))
+        );
+        nav.apply(NavStep::OpenSecrets(Some("B_TOKEN".into())));
+        assert_eq!(nav.settings[nav.selected()].line(), "secrets: B_TOKEN");
+        assert!(nav.auth_keying());
+        nav.apply(NavStep::AuthCancelKey);
+        assert_eq!((nav.top(), nav.auth_keying()), (Screen::Settings, false));
+        nav.apply(NavStep::AskSettingRemove(nav.selected()));
+        assert_eq!(nav.apply(NavStep::Confirm), vec![UiAction::ForgetSecret("B_TOKEN".into())]);
+        // One that does not exist yet, then back to the chat.
+        nav.apply(NavStep::OpenSecrets(Some("NEW".into())));
+        assert_eq!(nav.view().secret_key.as_deref(), Some("NEW"));
+        nav.apply(NavStep::Back);
+        assert_eq!((nav.top(), nav.view().secret_key), (Screen::Chat, None));
+    }
+
+    #[test]
+    fn a_remembered_command_is_listed_in_words_and_removed_by_its_entry() {
+        let mut s = base();
+        s.remembered = vec!["cargo test".into(), "=rm -rf dist".into()];
+        let mut nav = settings_nav(&s);
+        let row = nav
+            .settings
+            .iter()
+            .position(|r| r.line() == "allowed commands: rm -rf dist (exactly)")
+            .expect("the command's row");
+        nav.apply(NavStep::Move(row as isize - nav.selected() as isize));
+        nav.apply(NavStep::AskSettingRemove(row));
+        assert_eq!(
+            nav.apply(NavStep::Confirm),
+            vec![UiAction::ForgetCommand("=rm -rf dist".into())]
+        );
+    }
+
+    #[test]
     fn the_help_tabs_switch_and_the_rows_scroll_within_the_tab() {
         let mut nav = Nav::default();
         nav.apply(NavStep::Open(Screen::Help));
@@ -3462,6 +4237,7 @@ mod persona_task_auth_tests {
                 working_dir: None,
                 task_branch: Some(format!("task/{n}")),
                 task_state: Some("idle".into()),
+                pinned: false,
             })
             .collect();
         s.task_rows = (1..=count)
@@ -3799,6 +4575,7 @@ mod review_tests {
                 task_branch: None,
                 task_state: None,
                 working_dir: None,
+                pinned: false,
             })
             .collect();
         ViewModelSnapshot {

@@ -120,6 +120,13 @@ pub struct Config {
     /// startup error rather than a silently ignored file.
     #[serde(default)]
     pub permissions: Option<PermissionsConfig>,
+    /// `[skills]`: which skills the model does not see. `/skills` writes it.
+    #[serde(default)]
+    pub skills: Option<SkillsConfig>,
+    /// The output style every session starts with (`/style` changes one
+    /// session's). Unset or `default` = none.
+    #[serde(default)]
+    pub output_style: Option<String>,
     /// `[handoff]`: how a session moves between hosts (C6c). See
     /// docs/HANDOFF.md.
     #[serde(default)]
@@ -131,6 +138,8 @@ pub struct Config {
     /// into the startup error for everything that runs the model.
     #[serde(skip)]
     pub load_error: Option<String>,
+    #[serde(default)]
+    pub update: Option<UpdateConfig>,
 }
 
 impl Config {
@@ -146,6 +155,37 @@ impl Config {
             None => Ok(()),
         }
     }
+}
+
+/// `[update]` section.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+pub struct UpdateConfig {
+    /// Download new releases in the background and start them next time
+    /// (default true). `teumi upgrade` works either way.
+    pub auto: Option<bool>,
+}
+
+/// `[skills]` section.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+pub struct SkillsConfig {
+    /// Names the model does not see; `/name` still runs them.
+    #[serde(default)]
+    pub hidden: Vec<String>,
+}
+
+/// What stops a config file from being read, for `/reload`: a running
+/// server must keep its settings rather than reload a file that does not
+/// parse.
+pub fn problem() -> Option<String> {
+    let mut files: Vec<PathBuf> = config_path().into_iter().collect();
+    files.extend(CLI_OVERLAY.get().cloned());
+    files.iter().find_map(|path| match read_config_file(path) {
+        Err(error) => Some(error),
+        Ok(None) => None,
+        Ok(Some(src)) => toml::from_str::<Config>(&src)
+            .err()
+            .map(|e| format!("{}: {}", path.display(), e.message())),
+    })
 }
 
 /// Resolve the reasoning effort: the `--effort` flag wins over the config
@@ -171,12 +211,47 @@ pub fn resolve_effort(
 /// defaults; [`PermissionsConfig::rule_set`] parses them.
 #[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
 pub struct PermissionsConfig {
+    /// `"yolo"` (the built-in default), `"ask"` or `"deny"`: the approval
+    /// mode a session starts in. Raw text, checked by
+    /// [`resolve_approval_mode`] so a typo stops startup with a clear error.
+    #[serde(default)]
+    pub mode: Option<String>,
     #[serde(default)]
     pub allow: Vec<String>,
     #[serde(default)]
     pub ask: Vec<String>,
     #[serde(default)]
     pub deny: Vec<String>,
+}
+
+/// The approval mode a run starts in, and whether it is only the built-in
+/// default (`mode_defaulted`): nobody chose it.
+///
+/// Order: the `--approval-mode` / `--yolo` flag, else `[permissions] mode`,
+/// else yolo. Without a flag, a mode saved with the resumed session applies
+/// when it is stricter; it never loosens what the config asks for.
+pub fn resolve_approval_mode(
+    flag: Option<teumi_core::ApprovalMode>,
+    configured: Option<&str>,
+    saved: Option<teumi_core::ApprovalMode>,
+) -> Result<(teumi_core::ApprovalMode, bool), String> {
+    use teumi_core::ApprovalMode;
+    // Checked even when the flag wins, like every other bad value.
+    let configured = configured
+        .map(|word| {
+            ApprovalMode::parse(word).ok_or_else(|| {
+                format!("[permissions].mode must be \"yolo\", \"ask\" or \"deny\", got \"{word}\"")
+            })
+        })
+        .transpose()?;
+    if let Some(mode) = flag {
+        return Ok((mode, false));
+    }
+    let mode = configured.unwrap_or(ApprovalMode::ApproveAll);
+    match saved {
+        Some(saved) if saved.stricter(mode) != mode => Ok((saved, false)),
+        _ => Ok((mode, configured.is_none())),
+    }
 }
 
 impl PermissionsConfig {
@@ -1244,6 +1319,33 @@ mod tests {
             .validate("stdio")
             .unwrap_err();
         assert!(err.contains("requires `url`"), "{err}");
+    }
+
+    #[test]
+    fn the_approval_mode_comes_from_the_flag_the_config_then_the_default() {
+        use teumi_core::ApprovalMode::{ApproveAll, Ask, Deny};
+        let resolve = |flag, file, saved| resolve_approval_mode(flag, file, saved).unwrap();
+        for (flag, file, saved, want) in [
+            (None, None, None, (ApproveAll, true)),
+            (None, Some("yolo"), None, (ApproveAll, false)),
+            (None, Some("ask"), None, (Ask, false)),
+            (Some(ApproveAll), Some("ask"), None, (ApproveAll, false)),
+            (Some(Ask), Some("yolo"), None, (Ask, false)),
+            // A saved mode tightens, never loosens, and yields to a flag.
+            (None, None, Some(Ask), (Ask, false)),
+            (None, Some("yolo"), Some(Deny), (Deny, false)),
+            (None, Some("deny"), Some(Ask), (Deny, false)),
+            (None, Some("ask"), Some(ApproveAll), (Ask, false)),
+            (Some(ApproveAll), None, Some(Ask), (ApproveAll, false)),
+        ] {
+            assert_eq!(
+                resolve(flag, file, saved),
+                want,
+                "{flag:?} {file:?} {saved:?}"
+            );
+        }
+        let err = resolve_approval_mode(Some(Ask), Some("maybe"), None).unwrap_err();
+        assert!(err.contains("maybe") && err.contains("\"ask\""), "{err}");
     }
 
     #[test]

@@ -23,8 +23,9 @@
 use crate::error::ClientError;
 use crate::transport;
 use crate::view::{
-    fold_snapshot, fold_turn_done, fold_turn_unfinished, FoldState, OAuthProgressView,
-    PendingApprovalView, PendingPlanView, SessionViewModel, TaskStatusRecord, ViewModelSnapshot,
+    fold_snapshot, fold_turn_done, fold_turn_unfinished, FoldState, JobOutputView,
+    OAuthProgressView, PendingApprovalView, PendingPlanView, SessionViewModel, TaskStatusRecord,
+    ViewModelSnapshot,
 };
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -384,7 +385,20 @@ struct CoreState {
     /// that frame (an `Error` echoing the id) puts the request back, so the
     /// strip returns instead of the run hanging on an unanswered request.
     answered: Vec<(u64, crate::view::PendingApprovalView)>,
+    /// See [`RemoteClient::take_export`].
+    export: Option<(String, String)>,
+    /// See [`RemoteClient::take_opened`].
+    opened: Option<Uuid>,
+    /// The `NewSession` request whose answer names the session to open.
+    creating: Option<u64>,
+    /// See [`RemoteClient::take_rewind_prompt`].
+    rewind_prompt: Option<String>,
+    /// See [`RemoteClient::take_alerts`].
+    alerts: Vec<String>,
 }
+
+/// How many undelivered alerts the client keeps (the newest ones).
+const ALERTS_KEEP: usize = 8;
 
 /// How many answered approvals the client remembers for a refusal.
 const ANSWERED_KEEP: usize = 16;
@@ -799,6 +813,15 @@ impl RemoteClient {
         self.shared.state.lock().unwrap().vm.last_error = Some(text.into());
     }
 
+    /// The outcome of something the client did itself (a copy, a saved file),
+    /// shown where the server's notes are, not as an error.
+    pub fn note_local(&self, text: impl Into<String>) {
+        let mut st = self.shared.state.lock().unwrap();
+        st.vm.last_note = Some(text.into());
+        st.vm.note_seq += 1;
+        st.vm.last_error = None;
+    }
+
     /// Clears a notice set with [`Self::note_local_error`] once it no
     /// longer applies (for example "attached ..." after the message it
     /// refers to has been sent). Server errors arriving later set it again.
@@ -846,6 +869,41 @@ impl RemoteClient {
         }
     }
 
+    /// `/retry`: go on with the last request after a failed or interrupted
+    /// turn. `Ok(Some(reason))` says why there is nothing to do.
+    pub fn retry_last_turn(&self) -> Result<Option<&'static str>, ClientError> {
+        let request = {
+            let st = self.shared.state.lock().unwrap();
+            if st.vm.running {
+                return Ok(Some(teumi_view::slash::RETRY_RUNNING));
+            }
+            let request = st.vm.history.iter().rev().find_map(|row| match &row.entry {
+                TranscriptEntry::Task { text } => Some(text.clone()),
+                _ => None,
+            });
+            request.filter(|_| st.vm.turn_finished == Some(false))
+        };
+        match request {
+            Some(text) => self
+                .send_message(teumi_view::slash::retry_task(&text))
+                .map(|()| None),
+            None => Ok(Some(teumi_view::slash::RETRY_NOTHING)),
+        }
+    }
+
+    /// `/pin`: pin the attached session, or unpin it when it is pinned.
+    pub fn toggle_pin(&self) -> Result<(), ClientError> {
+        let session_id = self.require_session()?;
+        let pinned = {
+            let st = self.shared.state.lock().unwrap();
+            st.vm
+                .sessions
+                .iter()
+                .any(|meta| meta.id == session_id && meta.pinned)
+        };
+        self.update_session(session_id, None, Some(!pinned))
+    }
+
     /// Steer a running session: the text joins the active run at the next
     /// safe boundary. Errors when no session is attached.
     pub fn steer(&self, text: impl Into<String>) -> Result<(), ClientError> {
@@ -886,6 +944,31 @@ impl RemoteClient {
             Payload::KillAgent {
                 session_id,
                 agent: agent.into(),
+            },
+        ))
+    }
+
+    /// Stop one background shell command of the attached session.
+    pub fn stop_job(&self, job: impl Into<String>) -> Result<(), ClientError> {
+        let session_id = self.require_session()?;
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::StopJob {
+                session_id,
+                job: job.into(),
+            },
+        ))
+    }
+
+    /// Ask for the end of a background command's output; the answer lands in
+    /// `state().job_output`.
+    pub fn job_output(&self, job: impl Into<String>) -> Result<(), ClientError> {
+        let session_id = self.require_session()?;
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::GetJobOutput {
+                session_id,
+                job: job.into(),
             },
         ))
     }
@@ -961,12 +1044,58 @@ impl RemoteClient {
 
     /// Compact the attached session now (idle sessions only; the server
     /// refuses while a run is active).
-    pub fn compact(&self) -> Result<(), ClientError> {
+    ///
+    /// `focus` is what the summary must keep in detail (empty: none).
+    pub fn compact(&self, focus: &str) -> Result<(), ClientError> {
+        let session_id = self.require_session()?;
+        let focus = Some(focus.trim())
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Compact { session_id, focus },
+        ))
+    }
+
+    /// Rename and/or pin a session (`None` keeps the value). The outcome
+    /// lands in `state().last_note`; the refreshed rows are asked for too.
+    pub fn update_session(
+        &self,
+        session_id: Uuid,
+        title: Option<String>,
+        pinned: Option<bool>,
+    ) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::UpdateSession {
+                session_id,
+                title,
+                pinned,
+            },
+        ))?;
+        self.list_sessions()
+    }
+
+    /// Ask for the attached session as Markdown; the answer waits in
+    /// [`Self::take_export`].
+    pub fn export_session(&self) -> Result<(), ClientError> {
         let session_id = self.require_session()?;
         self.send_frame(Frame::request(
             self.next_request_id(),
-            Payload::Compact { session_id },
+            Payload::ExportSession { session_id },
         ))
+    }
+
+    /// The export that arrived, once: `(suggested file name, markdown)`. It
+    /// stays out of the snapshot, which is copied on every poll.
+    pub fn take_export(&self) -> Option<(String, String)> {
+        self.shared.state.lock().unwrap().export.take()
+    }
+
+    /// The alerts that arrived since the last call, oldest first: what a
+    /// client tells a user who is looking elsewhere (its bell, a toast).
+    pub fn take_alerts(&self) -> Vec<String> {
+        std::mem::take(&mut self.shared.state.lock().unwrap().alerts)
     }
 
     /// Set the reasoning effort for future turns. `None` clears it back to
@@ -1075,6 +1204,15 @@ impl RemoteClient {
         self.set_config(ConfigPatch {
             allow,
             deny,
+            ..ConfigPatch::default()
+        })
+    }
+
+    /// Take one command off the project's remembered ones (an entry as the
+    /// snapshot's `remembered` lists it): it asks again.
+    pub fn forget_command(&self, entry: impl Into<String>) -> Result<(), ClientError> {
+        self.set_config(ConfigPatch {
+            forget_command: Some(entry.into()),
             ..ConfigPatch::default()
         })
     }
@@ -1222,6 +1360,24 @@ impl RemoteClient {
         ))
     }
 
+    /// Give the session a secret, or take it away (`value` absent). The
+    /// outcome arrives as a note, the names in the snapshot's `secrets`.
+    pub fn set_secret(
+        &self,
+        session_id: Uuid,
+        name: &str,
+        value: Option<&str>,
+    ) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::SetSecret {
+                session_id,
+                name: name.into(),
+                value: value.map(String::from),
+            },
+        ))
+    }
+
     /// Reuse a sign-in another tool on the server's machine holds (listed in
     /// the setup mark's `reusable`); the outcome arrives as a note and the
     /// refreshed rows land in `state().providers`.
@@ -1251,8 +1407,10 @@ impl RemoteClient {
     /// Create an empty session without submitting a task.
     pub fn new_session(&self, title: Option<&str>) -> Result<(), ClientError> {
         self.explicit_session();
+        let request = self.next_request_id();
+        self.shared.state.lock().unwrap().creating = Some(request);
         self.send_frame(Frame::request(
-            self.next_request_id(),
+            request,
             Payload::NewSession {
                 title: title.map(Into::into),
             },
@@ -1334,6 +1492,236 @@ impl RemoteClient {
             self.next_request_id(),
             Payload::PersonasReq {},
         ))
+    }
+
+    /// Request the skills of this session's directory for the `/skills`
+    /// screen; the rows land in `state().skills`.
+    pub fn request_skills(&self) -> Result<(), ClientError> {
+        let session_id = self.shared.state.lock().unwrap().vm.session_id;
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::SkillsReq { session_id },
+        ))
+    }
+
+    /// Ask where this session can go back to, for the `/rewind` screen; the
+    /// rows land in `state().rewinds`.
+    pub fn request_rewind_points(&self) -> Result<(), ClientError> {
+        let session_id = {
+            let mut st = self.shared.state.lock().unwrap();
+            // Old rows name places in a log that has moved on.
+            st.vm.rewind_points = None;
+            let Some(id) = st.vm.session_id else {
+                st.vm.rewind_points = Some(Vec::new());
+                return Ok(());
+            };
+            id
+        };
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::RewindPointsReq { session_id },
+        ))
+    }
+
+    /// Go back to a `state().rewinds` row: the conversation, the files, or
+    /// both. The answer is a note, a fresh snapshot, and the message that is
+    /// back in the user's hands ([`Self::take_rewind_prompt`]).
+    pub fn rewind(&self, at: u64, conversation: bool, files: bool) -> Result<(), ClientError> {
+        let Some(session_id) = self.shared.state.lock().unwrap().vm.session_id else {
+            return Ok(());
+        };
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Rewind {
+                session_id,
+                at,
+                conversation,
+                files,
+            },
+        ))
+    }
+
+    /// The message a rewind of this client went back before, once: a client
+    /// puts it into an empty composer.
+    pub fn take_rewind_prompt(&self) -> Option<String> {
+        self.shared.state.lock().unwrap().rewind_prompt.take()
+    }
+
+    /// Ask on the side (`/btw`): the question and its answer show in
+    /// `state().side`, which this opens. Whether it was asked: one question
+    /// waits for an answer at a time.
+    pub fn ask_side(&self, question: &str) -> Result<bool, ClientError> {
+        let question = question.trim().to_string();
+        let (session_id, earlier) = {
+            let mut st = self.shared.state.lock().unwrap();
+            let vm = &mut st.vm;
+            let Some(session_id) = vm.session_id else {
+                return Ok(false);
+            };
+            if vm.side.waiting.is_some() {
+                vm.last_error = Some(crate::view::SIDE_BUSY.into());
+                return Ok(false);
+            }
+            vm.side.about(session_id);
+            vm.side.open = true;
+            vm.side.waiting = Some(question.clone());
+            vm.last_error = None;
+            (session_id, vm.side.turns.clone())
+        };
+        let sent = self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Btw {
+                session_id,
+                question,
+                earlier,
+            },
+        ));
+        if sent.is_err() {
+            self.shared.state.lock().unwrap().vm.side.waiting = None;
+        }
+        sent.map(|()| true)
+    }
+
+    /// Show the side conversation, or go back to the transcript. It keeps
+    /// what was said until another session opens.
+    pub fn show_side(&self, open: bool) {
+        self.shared.state.lock().unwrap().vm.side.open = open;
+    }
+
+    /// Where the conversation stands, in one sentence, as a note (`/recap`).
+    pub fn recap(&self, session_id: Uuid) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Recap { session_id },
+        ))
+    }
+
+    /// Go on in a fresh session that starts from a summary (`/handoff`). It
+    /// is ready in [`Self::take_opened`].
+    pub fn handoff(&self, session_id: Uuid, focus: Option<String>) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Handoff { session_id, focus },
+        ))
+    }
+
+    /// The session that a handoff, a new session or a new task of this client
+    /// made, once: the client attaches to it.
+    pub fn take_opened(&self) -> Option<Uuid> {
+        self.shared.state.lock().unwrap().opened.take()
+    }
+
+    /// Give `task` to a copy of the agent, beside the conversation.
+    pub fn subtask(&self, session_id: Uuid, task: String) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Subtask { session_id, task },
+        ))
+    }
+
+    /// Have a change reviewed beside the conversation; `what` is as typed
+    /// after `/review`.
+    pub fn review(&self, session_id: Uuid, what: String) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Review { session_id, what },
+        ))
+    }
+
+    /// Ask for a change's diff; it lands in `state().diff`.
+    pub fn request_diff(&self, session_id: Uuid, what: String) -> Result<(), ClientError> {
+        // The screen shows a refusal in place of the diff, so not an old one.
+        self.clear_local_error();
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::DiffReq { session_id, what },
+        ))
+    }
+
+    /// Ask for a page; it lands in `state().diff`, as a diff does.
+    pub fn request_page(
+        &self,
+        session_id: Option<Uuid>,
+        page: teumi_protocol::PageKind,
+    ) -> Result<(), ClientError> {
+        self.clear_local_error();
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::PageReq { session_id, page },
+        ))
+    }
+
+    /// Prepare feedback about Teumi: `state().feedback` gets what would be
+    /// posted and the issues like it. Posts nothing.
+    pub fn feedback(&self, session_id: Option<Uuid>, text: String) -> Result<(), ClientError> {
+        self.clear_local_error();
+        self.shared.state.lock().unwrap().vm.feedback = None;
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Feedback { session_id, text },
+        ))
+    }
+
+    /// Post the draft in `state().feedback`: as a new issue, or as a comment
+    /// on `issue`.
+    pub fn send_feedback(
+        &self,
+        session_id: Option<Uuid>,
+        issue: Option<u32>,
+    ) -> Result<(), ClientError> {
+        let Some(draft) = self.shared.state.lock().unwrap().vm.feedback.take() else {
+            return Ok(());
+        };
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::SendFeedback {
+                session_id,
+                title: draft.title,
+                body: draft.body,
+                issue,
+            },
+        ))
+    }
+
+    /// Hold the session's agents, or let them go on.
+    pub fn pause(&self, session_id: Uuid, paused: bool) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Pause { session_id, paused },
+        ))
+    }
+
+    /// Hide a skill from the model (every session, saved in config.toml), or
+    /// show it again. The reply refreshes `state().skills`.
+    pub fn set_skill_hidden(
+        &self,
+        name: impl Into<String>,
+        hidden: bool,
+    ) -> Result<(), ClientError> {
+        let session_id = self.shared.state.lock().unwrap().vm.session_id;
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::SetSkillHidden {
+                session_id,
+                name: name.into(),
+                hidden,
+            },
+        ))
+    }
+
+    /// Switch the session's output style; an empty name or `default` clears
+    /// it.
+    pub fn set_style(&self, style: impl Into<String>) -> Result<(), ClientError> {
+        self.set_config(ConfigPatch {
+            style: Some(style.into()),
+            ..ConfigPatch::default()
+        })
+    }
+
+    /// `/reload`: config.toml, agents and MCP servers read again. What is
+    /// loaded lands in `last_note`.
+    pub fn reload(&self) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(self.next_request_id(), Payload::Reload {}))
     }
 
     /// Ask for the status of the task sessions, at most
@@ -1485,6 +1873,7 @@ async fn establish(
                     st.vm.connection = crate::view::ConnectionState::Connected;
                     st.vm.server_version = welcome.server_version;
                     st.vm.project_commands = welcome.commands;
+                    starting_mode(&mut st.vm, welcome.approval_mode);
                     true
                 }
             };
@@ -1670,11 +2059,14 @@ fn implies_run(payload: &Payload) -> bool {
                 WireDelta::Text { .. } | WireDelta::Reasoning { .. } | WireDelta::Retrying { .. }
             )
         }
-        Payload::Tool { activity } => matches!(
-            activity,
-            WireToolActivity::Start { .. } | WireToolActivity::SubagentStarted { .. }
-        ),
-        Payload::ApprovalRequested { .. } => true,
+        Payload::Tool { activity } => match activity {
+            WireToolActivity::Start { .. } => true,
+            WireToolActivity::SubagentStarted { label, .. } => !teumi_types::is_beside_run(label),
+            _ => false,
+        },
+        Payload::ApprovalRequested { agent, .. } => {
+            !agent.as_deref().is_some_and(teumi_types::is_beside_run)
+        }
         _ => false,
     }
 }
@@ -1705,6 +2097,11 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
         fold,
         adopted,
         answered,
+        export,
+        rewind_prompt,
+        opened,
+        creating,
+        alerts,
         ..
     } = &mut *st;
 
@@ -1758,11 +2155,16 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
             server_version,
             protocol,
             commands,
+            approval_mode,
+            command_rows,
         } => {
             if protocol == PROTOCOL_VERSION {
                 vm.connection = crate::view::ConnectionState::Connected;
+                // Its answer went to the connection that is gone.
+                vm.side.waiting = None;
                 vm.server_version = server_version;
-                vm.project_commands = commands;
+                starting_mode(vm, approval_mode);
+                vm.project_commands = teumi_protocol::client::command_list(commands, command_rows);
             }
         }
         Payload::Snapshot {
@@ -1828,6 +2230,20 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
         Payload::WorkspaceChanged { dirty } => vm.workspace_dirty = Some(dirty),
         // The status surface's wake line: set, replaced, or cleared.
         Payload::WakeChanged { wake } => vm.wake = wake,
+        Payload::JobsChanged { jobs } => vm.jobs = jobs,
+        Payload::JobOutput { job, text, cut } => {
+            vm.job_output = Some(JobOutputView::new(job, &text, cut));
+        }
+        Payload::SessionExport { name, markdown } => *export = Some((name, markdown)),
+        // An event worth looking up for. A sub-agent's end is not one: the
+        // run it belongs to goes on.
+        Payload::Notify { text, .. } => {
+            if !text.starts_with(teumi_view::AGENT_NOTIFY_PREFIX) {
+                alerts.push(text);
+                let extra = alerts.len().saturating_sub(ALERTS_KEEP);
+                alerts.drain(..extra);
+            }
+        }
         Payload::ConfigChanged { patch } => apply_config(vm, &patch),
         Payload::Sessions { sessions } => vm.sessions = sessions,
         Payload::Automations { rows } => vm.automations = rows,
@@ -1853,7 +2269,96 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
         Payload::Models { models } => vm.models = models,
         // The persona picker's rows; the current marker comes from the
         // session's persona, not from this list.
-        Payload::Personas { personas } => vm.personas = personas,
+        Payload::Personas { personas, styles } => {
+            vm.personas = personas;
+            vm.styles = styles;
+        }
+        // The `/skills` screen's rows, and the slash popup with them.
+        Payload::Skills {
+            skills,
+            command_rows,
+        } => {
+            vm.skills = skills;
+            vm.project_commands = command_rows;
+        }
+        Payload::RewindPoints { session_id, points } => {
+            if vm.session_id == Some(session_id) {
+                vm.rewind_points = Some(points);
+            }
+        }
+        Payload::Rewound {
+            session_id,
+            text,
+            prompt,
+        } => {
+            if vm.session_id == Some(session_id) {
+                vm.last_note = Some(text);
+                *rewind_prompt = prompt;
+            }
+        }
+        Payload::BtwAnswer {
+            question,
+            answer,
+            error,
+        } => {
+            // An answer to a side conversation that is gone has no place.
+            if vm
+                .side
+                .waiting
+                .take_if(|asked| *asked == question)
+                .is_some()
+            {
+                match error {
+                    Some(error) => vm.last_error = Some(error),
+                    None => vm
+                        .side
+                        .turns
+                        .push(teumi_types::SideTurn { question, answer }),
+                }
+            }
+        }
+        Payload::Diff { title, diff, cut } => {
+            vm.diff = Some(Arc::new(teumi_view::diff::DiffView {
+                title,
+                rows: teumi_view::diff::diff_rows(&diff),
+                cut,
+                page: false,
+            }));
+            vm.diff_seq += 1;
+        }
+        Payload::Page { title, text } => {
+            vm.diff = Some(Arc::new(teumi_view::diff::DiffView {
+                title,
+                rows: teumi_view::diff::page_rows(&text),
+                cut: false,
+                page: true,
+            }));
+            vm.diff_seq += 1;
+        }
+        Payload::FeedbackDraft {
+            title,
+            body,
+            matches,
+            can_post,
+            note,
+        } => {
+            vm.feedback = Some(crate::view::FeedbackView {
+                title,
+                body,
+                matches,
+                can_post,
+                note: note.unwrap_or_default(),
+            });
+        }
+        Payload::HandoffReady { session_id, text } => {
+            vm.last_note = Some(text);
+            *opened = Some(session_id);
+        }
+        Payload::PauseChanged { paused } => vm.paused = paused,
+        Payload::Reloaded { text, command_rows } => {
+            vm.project_commands = command_rows;
+            vm.last_note = Some(text);
+        }
         // A task creation adopts the fresh session (the desktop does the
         // same); status and merge answers land as scrollback notes.
         Payload::TaskCreated {
@@ -1863,6 +2368,7 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
         } => {
             vm.session_id = Some(session_id);
             *adopted = false;
+            *opened = Some(session_id);
             vm.last_note = Some(format!("task created: {branch} in {worktree}"));
         }
         Payload::TaskStatus {
@@ -1901,7 +2407,14 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
         Payload::TurnDone { summary } => fold_turn_done(vm, fold, &summary),
         Payload::TurnFailed { error } => fold_turn_unfinished(vm, fold, Some(error)),
         Payload::TurnAborted {} => fold_turn_unfinished(vm, fold, None),
-        Payload::Note { text } => vm.last_note = Some(text),
+        Payload::Note { text } => {
+            if frame.id.is_some() && frame.id == *creating {
+                *creating = None;
+                // With none attached, the session was taken as it came.
+                *opened = frame.session.filter(|id| vm.session_id != Some(*id));
+            }
+            vm.last_note = Some(text);
+        }
         // H3d: a background sub-agent settled. The shared view wording goes
         // to the last-note line; the label comes from its swarm row.
         Payload::AgentFinished { agent, ok, .. } => {
@@ -1955,9 +2468,18 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
     None
 }
 
+/// Before a session is attached the status surface shows the mode the next
+/// one starts in. An attached session's own mode comes with its snapshot.
+fn starting_mode(vm: &mut SessionViewModel, mode: Option<ApprovalModeWire>) {
+    if vm.session_id.is_none() && mode.is_some() {
+        vm.approval_mode = mode;
+    }
+}
+
 /// Config labels update immediately; the server applies the patch to
 /// future turns only.
 fn apply_config(vm: &mut SessionViewModel, patch: &ConfigPatch) {
+    vm.config_changes.record(vm.session_id, patch);
     if let Some(model) = &patch.model {
         if !model.is_empty() {
             vm.last_note = Some(teumi_view::model_pinned_note(model));
@@ -1979,12 +2501,25 @@ fn apply_config(vm: &mut SessionViewModel, patch: &ConfigPatch) {
     if let Some(deny) = &patch.deny {
         vm.deny_tools = deny.clone();
     }
+    if let Some(remembered) = &patch.remembered {
+        crate::view::set_remembered(vm, Some(remembered.clone()));
+    }
+    if let Some(secrets) = &patch.secrets {
+        vm.secrets = secrets.clone();
+    }
     if let Some(goal) = &patch.goal {
         vm.goal = goal.clone();
     }
     if let Some(persona) = &patch.persona {
         // An empty name is the clear: no persona, same as a fresh snapshot.
         vm.persona = Some(persona.clone()).filter(|p| !p.is_empty());
+    }
+    if let Some(style) = &patch.style {
+        // The server takes any case and "" or "default" for none.
+        vm.style = Some(teumi_types::style_name(style))
+            .filter(|s| !s.is_empty() && s != crate::view::STYLE_DEFAULT);
+        // No status line shows the style, so the change says so itself.
+        vm.last_note = Some(crate::view::style_note(vm.style.as_deref()));
     }
     if let Some(phase) = patch.phase {
         vm.phase = phase;
@@ -2080,10 +2615,17 @@ mod tests {
                 server_version: "0.2.0".into(),
                 protocol: PROTOCOL_VERSION,
                 commands,
+                approval_mode: Some(ApprovalModeWire::ApproveAll),
+                command_rows: Vec::new(),
             },
         };
         let snap = folded_all(vec![welcome(vec!["deploy".into(), "triage".into()])]);
-        assert_eq!(snap.project_commands, vec!["deploy", "triage"]);
+        let names: Vec<&str> = snap
+            .project_commands
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["deploy", "triage"]);
         assert_eq!(snap.server_version, "0.2.0");
         // A welcome from a server that predates the list reads as none.
         assert!(folded_all(vec![welcome(Vec::new())])
@@ -2130,6 +2672,7 @@ mod tests {
                         source: None,
                     },
                 ],
+                styles: Vec::new(),
             },
         };
         let snap = folded_all(vec![snapshot.clone(), catalog.clone()]);
@@ -2173,6 +2716,38 @@ mod tests {
         assert_eq!(snap.persona, None);
     }
 
+    #[test]
+    fn a_style_change_marks_its_row_and_says_so() {
+        let style = |name: &str, summary: &str| teumi_protocol::StyleWire {
+            name: name.into(),
+            summary: summary.into(),
+            source: "built-in".into(),
+        };
+        let event = |payload| Frame::event(None, 0, payload);
+        let list = event(Payload::Personas {
+            personas: Vec::new(),
+            styles: vec![style("concise", "Short."), style("pirate-talk", "")],
+        });
+        let set = |name: &str| {
+            event(Payload::ConfigChanged {
+                patch: ConfigPatch {
+                    style: Some(name.into()),
+                    ..ConfigPatch::default()
+                },
+            })
+        };
+        let current = |snap: &ViewModelSnapshot| {
+            let row = snap.styles.iter().find(|s| s.current).unwrap();
+            row.name.clone()
+        };
+        let snap = folded_all(vec![list.clone(), set("Pirate Talk")]);
+        assert_eq!(current(&snap), "pirate-talk");
+        let note = snap.last_note.unwrap();
+        assert_eq!(note, "output style: pirate-talk, from the next message");
+        let snap = folded_all(vec![list, set("concise"), set("default")]);
+        assert_eq!(current(&snap), "default");
+    }
+
     /// The batch helper asks for at most ten tasks per call, round robin:
     /// a 25-task list is covered over three calls, the last one wrapping.
     #[test]
@@ -2200,6 +2775,59 @@ mod tests {
     /// and a task with no status yet has an empty summary. Non-task sessions
     /// get no row.
     #[test]
+    fn background_commands_fold_into_rows_a_count_and_the_asked_output() {
+        use teumi_types::{BackgroundJob, JobState};
+        let job = |n: u32, state: JobState| BackgroundJob {
+            id: format!("bg{n}"),
+            command: "make\nall".into(),
+            started_unix: 100,
+            ended_unix: (state != JobState::Running).then_some(142),
+            log: "/tmp/x.log".into(),
+            state,
+        };
+        let mut jobs: Vec<BackgroundJob> = (1..=5)
+            .map(|n| job(n, JobState::Exited { code: Some(1) }))
+            .collect();
+        jobs.push(job(6, JobState::Running));
+        jobs.push(job(7, JobState::Stopped));
+        let text: String = (0..40).map(|n| format!("line {n}\n")).collect();
+        let snap = folded_all(vec![
+            Frame::event(None, 0, Payload::JobsChanged { jobs }),
+            Frame::event(
+                None,
+                0,
+                Payload::JobOutput {
+                    job: "bg6".into(),
+                    text: text + "10%\r55%\r100%\r\n",
+                    cut: false,
+                },
+            ),
+        ]);
+        let rows: Vec<&str> = snap.job_rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            rows,
+            [
+                "$ make all \u{b7} running",
+                "$ make all \u{b7} stopped after 42s",
+                "$ make all \u{b7} exit 1 after 42s",
+                "$ make all \u{b7} exit 1 after 42s",
+            ],
+            "running first, then the last three that ended"
+        );
+        assert!(
+            snap.status_line.contains("1 in background"),
+            "{}",
+            snap.status_line
+        );
+
+        let output = snap.job_output.expect("output");
+        assert_eq!(output.id, "bg6");
+        assert!(output.lines[0].starts_with("..."), "says it was cut");
+        assert_eq!(output.lines.last().map(String::as_str), Some("100%"));
+        assert!(!snap.last_note.unwrap_or_default().contains("bg6"));
+    }
+
+    #[test]
     fn task_status_folds_into_the_task_rows() {
         use teumi_protocol::{SessionMetaWire, TaskFileStat};
         let meta = |n: u128, branch: Option<&str>| SessionMetaWire {
@@ -2212,6 +2840,7 @@ mod tests {
             task_branch: branch.map(String::from),
             task_state: None,
             working_dir: None,
+            pinned: false,
         };
         let listed = Frame {
             id: Some(3),
@@ -2315,6 +2944,257 @@ mod tests {
         fold_frame(&shared, frame);
         let st = shared.state.lock().unwrap();
         ViewModelSnapshot::from_vm(&st.vm)
+    }
+
+    /// Alerts and an export wait outside the snapshot, each delivered once. A
+    /// sub-agent's end alerts nobody.
+    #[test]
+    fn alerts_and_an_export_are_taken_once() {
+        use teumi_protocol::NotifyKind;
+        let client = RemoteClient {
+            shared: Arc::new(Shared::new(ConnectOptions::default())),
+        };
+        let session = Uuid::new_v4();
+        let notify = |text: String| {
+            let kind = NotifyKind::Done;
+            Frame::event(Some(session), 1, Payload::Notify { kind, text })
+        };
+        fold_frame(
+            &client.shared,
+            notify(teumi_view::agent_finished_text("scan", true)),
+        );
+        for i in 0..10 {
+            fold_frame(&client.shared, notify(format!("done: {i}")));
+        }
+        let alerts = client.take_alerts();
+        assert_eq!(alerts.len(), ALERTS_KEEP);
+        assert_eq!(alerts.last().map(String::as_str), Some("done: 9"));
+        assert!(client.take_alerts().is_empty());
+
+        fold_frame(
+            &client.shared,
+            Frame::event(
+                Some(session),
+                0,
+                Payload::SessionExport {
+                    name: "a.md".into(),
+                    markdown: "# a".into(),
+                },
+            ),
+        );
+        assert_eq!(client.take_export(), Some(("a.md".into(), "# a".into())));
+        assert_eq!(client.take_export(), None);
+    }
+
+    /// `/retry` acts on a turn that failed, was interrupted, or was cut off
+    /// by a server stop, and on nothing else.
+    #[test]
+    fn retry_is_offered_only_for_an_unfinished_turn() {
+        use teumi_protocol::LiveState;
+        use teumi_types::Message;
+        let session = Uuid::new_v4();
+        let after = |frames: Vec<Payload>| {
+            let client = RemoteClient {
+                shared: Arc::new(Shared::new(ConnectOptions::default())),
+            };
+            for payload in frames {
+                fold_frame(&client.shared, Frame::event(Some(session), 1, payload));
+            }
+            client
+        };
+        let task = || SessionEvent::Task {
+            text: "fix it".into(),
+        };
+        let said = |text: &str| SessionEvent::Message {
+            parent_id: None,
+            message: Message::assistant(text),
+        };
+        let snapshot = |events: Vec<SessionEvent>, running| Payload::Snapshot {
+            session_id: session,
+            last_seq: 1,
+            events,
+            live: LiveState {
+                running,
+                ..LiveState::default()
+            },
+        };
+        let nothing = Ok(Some(teumi_view::slash::RETRY_NOTHING));
+        let answer = |client: &RemoteClient| client.retry_last_turn().map_err(|e| e.to_string());
+        assert_eq!(answer(&after(vec![])), nothing);
+        assert_eq!(
+            answer(&after(vec![snapshot(vec![task(), said("done")], false)])),
+            nothing
+        );
+        assert_eq!(
+            answer(&after(vec![snapshot(vec![task()], true)])),
+            Ok(Some(teumi_view::slash::RETRY_RUNNING))
+        );
+        // Not connected here, so an accepted retry fails to send.
+        let closed = Err(ClientError::Closed.to_string());
+        assert_eq!(answer(&after(vec![snapshot(vec![task()], false)])), closed);
+        let failed = after(vec![
+            Payload::Event { event: task() },
+            Payload::TurnFailed {
+                error: "boom".into(),
+            },
+        ]);
+        assert_eq!(answer(&failed), closed);
+    }
+
+    /// A rewind's snapshot takes away what was left, and its message is
+    /// handed out once.
+    #[test]
+    fn a_rewind_replaces_the_transcript_and_hands_the_message_back() {
+        let session = Uuid::new_v4();
+        let client = RemoteClient {
+            shared: Arc::new(Shared::new(ConnectOptions::default())),
+        };
+        let task = |text: &str| SessionEvent::Task { text: text.into() };
+        let snapshot = |events: Vec<SessionEvent>, seq| {
+            Frame::event(
+                Some(session),
+                seq,
+                Payload::Snapshot {
+                    session_id: session,
+                    last_seq: seq,
+                    events,
+                    live: Default::default(),
+                },
+            )
+        };
+        fold_frame(&client.shared, snapshot(vec![task("one"), task("two")], 1));
+        assert_eq!(client.state().history.len(), 2);
+        fold_frame(&client.shared, snapshot(vec![task("one")], 5));
+        fold_frame(
+            &client.shared,
+            Frame::event(
+                Some(session),
+                0,
+                Payload::Rewound {
+                    session_id: session,
+                    text: "conversation rewound".into(),
+                    prompt: Some("two".into()),
+                },
+            ),
+        );
+        let state = client.state();
+        assert_eq!(state.history.len(), 1);
+        assert_eq!(state.last_note.as_deref(), Some("conversation rewound"));
+        assert_eq!(client.take_rewind_prompt().as_deref(), Some("two"));
+        assert_eq!(client.take_rewind_prompt(), None);
+    }
+
+    /// The side conversation lives in the client: the answer joins its
+    /// question, a failure leaves neither, another session starts over.
+    #[test]
+    fn a_side_question_waits_for_its_answer_and_is_not_in_the_transcript() {
+        let client = RemoteClient {
+            shared: Arc::new(Shared::new(ConnectOptions::default())),
+        };
+        let session = Uuid::new_v4();
+        let answer = |text: &str, error: Option<&str>| {
+            let payload = Payload::BtwAnswer {
+                question: "why?".into(),
+                answer: text.into(),
+                error: error.map(Into::into),
+            };
+            fold_frame(&client.shared, Frame::event(Some(session), 0, payload));
+        };
+        let ask = || {
+            let mut st = client.shared.state.lock().unwrap();
+            st.vm.side.about(session);
+            st.vm.side.open = true;
+            st.vm.side.waiting = Some("why?".into());
+        };
+        let snapshot = |id: Uuid| {
+            let payload = Payload::Snapshot {
+                session_id: id,
+                last_seq: 1,
+                events: Vec::new(),
+                live: Default::default(),
+            };
+            fold_frame(&client.shared, Frame::event(Some(id), 1, payload));
+        };
+        snapshot(session);
+        assert!(!client.ask_side("why?").is_ok_and(|asked| asked));
+        ask();
+        assert!(client.state().side.unwrap().waiting);
+        answer("because", None);
+        let side = client.state().side.unwrap();
+        assert_eq!((side.rows.len(), side.waiting), (2, false));
+        assert!(client.state().history.is_empty());
+        ask();
+        answer("", Some("no such model"));
+        let state = client.state();
+        assert_eq!(state.last_error.as_deref(), Some("no such model"));
+        assert_eq!(state.side.unwrap().rows.len(), 2);
+        // Nobody waits for this one.
+        answer("late", None);
+        client.show_side(false);
+        assert!(client.state().side.is_none());
+        client.show_side(true);
+        assert_eq!(client.state().side.unwrap().rows.len(), 2);
+        client.explicit_session();
+        snapshot(Uuid::new_v4());
+        assert!(client.state().side.is_none());
+    }
+
+    #[test]
+    fn a_subtask_does_not_make_an_idle_session_running() {
+        let session = Uuid::new_v4();
+        let started = |label: &str| {
+            let activity = WireToolActivity::SubagentStarted {
+                id: "a".into(),
+                label: label.into(),
+                agent: None,
+                parent_id: None,
+                task: None,
+            };
+            folded(Frame::event(Some(session), 1, Payload::Tool { activity })).running
+        };
+        assert!(!started("subtask \u{b7} add tests"));
+        assert!(started("explore \u{b7} add tests"));
+    }
+
+    /// `/new` while a session is attached goes to the new one.
+    #[test]
+    fn a_new_session_is_opened_when_another_is_attached() {
+        let client = RemoteClient {
+            shared: Arc::new(Shared::new(ConnectOptions::default())),
+        };
+        let created = |id: Uuid| {
+            // The answer to the request just made.
+            let request = client.shared.state.lock().unwrap().creating;
+            let mut frame = Frame::event(
+                Some(id),
+                0,
+                Payload::Note {
+                    text: "session created".into(),
+                },
+            );
+            frame.id = request;
+            fold_frame(&client.shared, frame);
+        };
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let _ = client.new_session(None);
+        created(first);
+        assert_eq!(client.take_opened(), None);
+        assert_eq!(client.state().session_id, Some(first));
+        let _ = client.new_session(None);
+        created(second);
+        assert_eq!(client.take_opened(), Some(second));
+        assert_eq!(client.take_opened(), None);
+    }
+
+    #[test]
+    fn a_held_session_says_so_until_it_is_released() {
+        let session = Uuid::new_v4();
+        let paused =
+            |seq, paused| Frame::event(Some(session), seq, Payload::PauseChanged { paused });
+        let held = folded_all(vec![paused(1, true)]);
+        assert!(held.paused && held.running_label == "paused");
+        assert!(held.status_line.contains("paused"));
+        assert!(!folded_all(vec![paused(1, true), paused(2, false)]).paused);
     }
 
     /// H3d: a background settlement folds into last_note with the shared
@@ -2643,6 +3523,55 @@ mod tests {
             Payload::WorkspaceChanged { dirty: 0 },
         )]);
         assert!(!clean.status_line.contains('*'), "{}", clean.status_line);
+    }
+
+    #[test]
+    fn the_settings_changed_in_a_session_are_kept_for_a_restart() {
+        let session = Some(Uuid::from_u128(1));
+        let mut changes = crate::view::ConfigChanges::default();
+        let effort = |effort| ConfigPatch {
+            effort: Some(effort),
+            ..ConfigPatch::default()
+        };
+        let persona = ConfigPatch {
+            persona: Some("reviewer".into()),
+            provider: Some("anthropic".into()),
+            ..ConfigPatch::default()
+        };
+        let model = ConfigPatch {
+            model: Some("m".into()),
+            provider: Some("openai".into()),
+            ..ConfigPatch::default()
+        };
+        changes.record(session, &effort(Effort::High));
+        changes.record(session, &persona);
+        changes.record(session, &model);
+        changes.record(session, &effort(Effort::Low));
+        // Not a setting.
+        changes.record(
+            session,
+            &ConfigPatch {
+                secrets: Some(vec!["TOKEN".into()]),
+                ..ConfigPatch::default()
+            },
+        );
+        assert_eq!(
+            changes.of(session),
+            vec![persona, model, effort(Effort::Low)]
+        );
+        let cleared = ConfigPatch {
+            clear_effort: true,
+            ..ConfigPatch::default()
+        };
+        changes.record(session, &cleared);
+        assert_eq!(changes.of(session).last(), Some(&cleared));
+        assert_eq!(changes.of(session).len(), 3);
+
+        let other = Some(Uuid::from_u128(2));
+        assert_eq!(changes.of(other), vec![]);
+        changes.record(other, &cleared);
+        assert_eq!(changes.of(other), vec![cleared]);
+        assert_eq!(changes.of(None), vec![]);
     }
 
     #[test]

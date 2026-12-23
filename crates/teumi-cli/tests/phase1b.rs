@@ -338,8 +338,8 @@ async fn checkpoint_then_rewind_restores_file_and_truncates_transcript() {
         teumi_core::rewind::rewind_last_checkpoint(store.as_ref(), summary.session_id, dir.path())
             .await
             .unwrap();
-    assert_eq!(outcome.restored_path, "cfg.txt");
-    assert!(!outcome.deleted);
+    assert_eq!(outcome.restored, ["cfg.txt"]);
+    assert!(outcome.deleted.is_empty());
     assert_eq!(
         std::fs::read_to_string(dir.path().join("cfg.txt")).unwrap(),
         "original"
@@ -407,7 +407,7 @@ async fn rewind_deletes_files_the_agent_created() {
         teumi_core::rewind::rewind_last_checkpoint(store.as_ref(), summary.session_id, dir.path())
             .await
             .unwrap();
-    assert!(outcome.deleted);
+    assert_eq!(outcome.deleted, outcome.restored);
     assert!(!dir.path().join("new.txt").exists());
 }
 
@@ -422,4 +422,118 @@ fn zai_factory_without_key_names_the_env_var() {
         text.contains("ZAI_API_KEY"),
         "error must name the env var: {text}"
     );
+}
+
+/// Yolo skips the question, nothing else: plan phase, write-protected files
+/// and the spend cap stop a run in the default mode as they always did, and an
+/// `ask` rule still asks whoever is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn yolo_by_default_lifts_no_other_guard() {
+    use teumi_core::permissions::{Rule, RuleEffect, RuleSet};
+    let write = |path: &str| {
+        MockProvider::new()
+            .then_response(tool_call_response(
+                "c1",
+                "write",
+                json!({"path": path, "content": "hi"}),
+            ))
+            .then_response(text_response("done"))
+    };
+    let yolo = |cfg: &mut EngineConfig| {
+        cfg.approvals.mode = ApprovalMode::ApproveAll;
+        cfg.approvals.mode_defaulted = true;
+    };
+    let run = |provider: MockProvider, tweak: Box<dyn FnOnce(&mut EngineConfig)>| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> =
+            Arc::new(JsonlSessionStore::new(dir.path().join("sessions")));
+        let engine = engine_with(provider, store, dir.path(), |cfg| {
+            yolo(cfg);
+            tweak(cfg);
+        });
+        let _ = engine.run_task("write a file").await;
+        dir
+    };
+
+    let dir = run(write("x.txt"), Box::new(|_| {})).await;
+    assert!(dir.path().join("x.txt").exists(), "the control case writes");
+
+    let dir = run(
+        write("x.txt"),
+        Box::new(|cfg| cfg.phase = teumi_core::Phase::Plan),
+    )
+    .await;
+    assert!(!dir.path().join("x.txt").exists(), "plan phase");
+
+    let dir = run(write("AGENTS.md"), Box::new(|_| {})).await;
+    assert!(!dir.path().join("AGENTS.md").exists(), "write-protected");
+
+    // The first turn already costs more than the cap, so the write of the
+    // second turn never runs.
+    let provider = MockProvider::new()
+        .then_response(tool_call_response("c0", "read", json!({"path": "nope"})))
+        .then_response(tool_call_response(
+            "c1",
+            "write",
+            json!({"path": "x.txt", "content": "hi"}),
+        ))
+        .then_response(text_response("done"));
+    let dir = run(
+        provider,
+        Box::new(|cfg| {
+            cfg.max_cost_usd = Some(0.000_001);
+            cfg.price_lookup = Some(Arc::new(|_: &str| Some((1000.0, 1000.0))));
+        }),
+    )
+    .await;
+    assert!(!dir.path().join("x.txt").exists(), "spend cap");
+
+    for answer in [true, false] {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&asked);
+        let dir = run(
+            write("x.txt"),
+            Box::new(move |cfg| {
+                cfg.approvals.rules =
+                    RuleSet::new(vec![Rule::parse(RuleEffect::Ask, "write(*.txt)").unwrap()]);
+                cfg.approver = Some(Arc::new(move |_| {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    answer
+                }));
+            }),
+        )
+        .await;
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(dir.path().join("x.txt").exists(), answer, "ask rule");
+    }
+}
+
+/// The hold is live: a run that is already going asks from the next call on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_turned_on_during_a_run_makes_it_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> =
+        Arc::new(JsonlSessionStore::new(dir.path().join("sessions")));
+    let call = |id: &str, path: &str| {
+        tool_call_response(id, "write", json!({"path": path, "content": "hi"}))
+    };
+    let provider = MockProvider::new()
+        .then_response(call("c1", "before.txt"))
+        .then_response(call("c2", "after.txt"))
+        .then_response(text_response("done"));
+    let hold = teumi_core::ApprovalHold::default();
+    let (switch, first) = (hold.clone(), dir.path().join("before.txt"));
+    let engine = engine_with(provider, store, dir.path(), move |cfg| {
+        cfg.approvals.mode = ApprovalMode::ApproveAll;
+        cfg.approval_hold = hold;
+        cfg.approver = Some(Arc::new(|_| false));
+        cfg.on_tool_event = Some(Arc::new(move |_| {
+            if first.exists() {
+                switch.set(true);
+            }
+        }));
+    });
+    engine.run_task("two files").await.unwrap();
+    assert!(dir.path().join("before.txt").exists());
+    assert!(!dir.path().join("after.txt").exists(), "asked, and refused");
 }

@@ -29,6 +29,25 @@ restated tool output. Keep exact file paths and identifiers. Never invent \
 facts not present in the transcript."
 }
 
+/// The most characters of a `/compact <focus>` the summarizer is given.
+const FOCUS_MAX_CHARS: usize = 500;
+
+/// [`summarizer_prompt`] with the user's focus after it, when there is one.
+/// The fixed part leads, so its shape rules hold either way.
+pub fn summarizer_prompt_for(focus: Option<&str>) -> String {
+    let base = summarizer_prompt();
+    match focus.map(str::trim).filter(|text| !text.is_empty()) {
+        None => base.to_string(),
+        Some(focus) => {
+            let focus: String = focus.chars().take(FOCUS_MAX_CHARS).collect();
+            format!(
+                "{base}\n\nThe user asked for this focus. Keep every fact about it, in the same \
+                 four sections, and shorten the rest first:\n{focus}"
+            )
+        }
+    }
+}
+
 /// Render the transcript-to-summarize deterministically (X2): every
 /// transcript-bearing event EXCEPT the last `skip_last_messages` items, in
 /// event order.
@@ -185,6 +204,12 @@ fn render_events<'a>(
             SessionEvent::Compaction { summary, .. } => {
                 if !skip_compactions {
                     push_line(&mut out, &format!("[COMPACTED] {summary}"));
+                }
+            }
+            // What the model must know of files the user put back.
+            SessionEvent::Rewound { note, .. } => {
+                if !note.is_empty() {
+                    push_line(&mut out, &format!("[USER] {note}"));
                 }
             }
             // Checkpoints carry no transcript content the summarizer needs —
@@ -472,6 +497,17 @@ mod tests {
             tokens < 512,
             "summarizer prompt too expensive: {tokens} tokens"
         );
+    }
+
+    #[test]
+    fn a_focus_follows_the_fixed_prompt_and_is_capped() {
+        assert_eq!(summarizer_prompt_for(None), summarizer_prompt());
+        assert_eq!(summarizer_prompt_for(Some("  ")), summarizer_prompt());
+        let focused = summarizer_prompt_for(Some(" the retry bug "));
+        assert!(focused.starts_with(summarizer_prompt()));
+        assert!(focused.ends_with("\nthe retry bug"), "{focused}");
+        let long = summarizer_prompt_for(Some(&"x".repeat(10_000)));
+        assert!(estimate_tokens(&long) < 512);
     }
 
     #[test]

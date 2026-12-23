@@ -28,6 +28,7 @@ use nsh_core::prelude::*;
 use nsh_platform_tui::{Input, Modifiers};
 use teumi_mobile_core::view::{idle_hint, spinner_frame, RUNNING_HINT};
 use teumi_mobile_core::view::{scrolled_up_hint, NEW_OUTPUT_BELOW_LABEL, NO_TOOLS_NOTE};
+use teumi_mobile_core::view::{SIDE_CLOSE_LABEL, SIDE_TITLE, SIDE_WAITING};
 use teumi_mobile_core::Attachment;
 use teumi_mobile_core::{
     parse_shell_input, ApprovalModeWire, Effort, Phase, RenderedRow, SandboxPolicy,
@@ -84,8 +85,24 @@ pub enum UiAction {
     /// The banner's `retry now` (web): try a dropped link again at once,
     /// instead of at the driver's next backoff step.
     RetryConnection,
-    /// `/compact` in the composer.
-    Compact,
+    /// `/compact [focus]`: what the summary keeps in detail (empty: none).
+    Compact(String),
+    /// `/retry`: go on after a failed or interrupted turn.
+    Retry,
+    /// `/copy [code]`: the last answer, or its last code block.
+    Copy {
+        code: bool,
+    },
+    /// `/export [file]`: save the session as Markdown.
+    Export(Option<String>),
+    /// `/rename <title>`: the attached session.
+    Rename(String),
+    /// `/pin`: pin the attached session, or unpin it.
+    TogglePin,
+    /// The pin control or key on a sessions row.
+    PinSession(Uuid, bool),
+    /// `/alerts [on|off]` (terminal): None shows the setting.
+    Alerts(Option<bool>),
     /// Sessions screen: refresh the list (the core's `list_sessions`).
     ListSessions,
     /// Attach to a session from its start (the core's `attach`).
@@ -219,9 +236,54 @@ pub enum UiAction {
     SetGoal(String),
     /// `/agent <name>`: switch persona for future turns.
     SetPersona(String),
+    /// Switch the output style; `default` clears it.
+    SetStyle(String),
+    /// Ask for the `/skills` rows.
+    ListSkills,
+    /// Hide a skill from the model, or show it again.
+    SetSkillHidden {
+        name: String,
+        hidden: bool,
+    },
+    /// Ask for the `/rewind` rows.
+    ListRewinds,
+    /// Go back to before the log event `at`.
+    Rewind {
+        at: u64,
+        conversation: bool,
+        files: bool,
+    },
+    /// `/reload`: config, agents and MCP servers, without a restart.
+    Reload,
+    /// `/btw <question>`: ask on the side (see `RemoteClient::ask_side`).
+    AskSide(String),
+    /// Bare `/btw`, and Esc in it: the side conversation, or the transcript.
+    ShowSide(bool),
+    /// `/recap`, `/handoff [focus]`, `/subtask <task>`; `/pause` holds the
+    /// session, or lets it go on.
+    Recap,
+    Handoff(Option<String>),
+    Subtask(String),
+    /// `/review [security] [target] [note]`, as typed after the command.
+    Review(String),
+    /// `/diff`: read a change for the diff screen (`NavStep::OpenDiff` asks).
+    Diff(String),
+    /// Read a page for the reader screen (`NavStep::OpenPage` asks).
+    Page(teumi_protocol::PageKind),
+    /// `/feedback`: prepare it and look for issues like it. Posts nothing.
+    Feedback(String),
+    /// Post the prepared feedback: a new issue, or a comment on this one.
+    SendFeedback(Option<u32>),
+    Pause,
     /// `/exit`, `/quit`, `/q`: leave the app. The host sets the quit flag
     /// ([`quit_requested`]) and the terminal loop exits; never sent on.
     Exit,
+    /// `/restart`: leave the app and start it again in the same session. The
+    /// host checks what that would stop; `now` skips the check for background
+    /// commands. Never sent on.
+    Restart {
+        now: bool,
+    },
     /// The attach control (web): a picked image file, read by the page. The
     /// driver stages it as a chip, like Ctrl+V does on the terminal.
     AttachFile {
@@ -248,6 +310,9 @@ pub enum UiAction {
     /// the merge of its branch into the base (the core's `merge_task`).
     TaskStatusOf(Uuid),
     MergeTask(Uuid),
+    /// Tasks screen: ask for a background command's output, or stop it.
+    JobOutput(String),
+    StopJob(String),
     /// Settings: remove a permission rule by its row index (after y); the
     /// remaining rules are sent as the whole set.
     RemoveRule(usize),
@@ -265,6 +330,12 @@ pub enum UiAction {
         allow: bool,
         tool: String,
     },
+    /// The value for the session's secret `provider` (`set_secret`).
+    SetSecret(SecretKey),
+    /// Take the session's secret of this name away.
+    ForgetSecret(String),
+    /// Settings: a remembered command asks again (its entry, as listed).
+    ForgetCommand(String),
 }
 
 /// Set by `/exit` (see [`UiAction::Exit`]); the terminal loop checks it.
@@ -275,7 +346,55 @@ pub fn quit_requested() -> bool {
     QUIT.load(Ordering::SeqCst)
 }
 
-/// A pasted API key and its provider, for `auth_set_key`. Its `Debug` is
+/// Set by `/restart`: quit, then start again.
+static RESTART: AtomicBool = AtomicBool::new(false);
+/// Whether the server stops with this window.
+static OWNS_SERVER: AtomicBool = AtomicBool::new(false);
+/// A line the empty composer shows in place of the idle hints: an update that
+/// waits, or the one this start installed.
+static NOTICE: Mutex<Option<String>> = Mutex::new(None);
+/// Set with it, until the host has drawn it.
+static NOTICE_NEW: AtomicBool = AtomicBool::new(false);
+
+/// Whether the app left to start again (`/restart`).
+pub fn restart_requested() -> bool {
+    RESTART.load(Ordering::SeqCst)
+}
+
+/// The terminal host started a server that stops with it.
+pub fn set_owns_server(owns: bool) {
+    OWNS_SERVER.store(owns, Ordering::SeqCst);
+}
+
+/// Shows `text` in the empty composer instead of the idle hints.
+pub fn set_notice(text: Option<String>) {
+    *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = text;
+    NOTICE_NEW.store(true, Ordering::SeqCst);
+}
+
+fn notice() -> Option<String> {
+    NOTICE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Why `/restart` waits, when it does. It only matters to a server that stops
+/// with this window; any other goes on without it.
+fn restart_blocked(owns_server: bool, running: bool, jobs: usize, now: bool) -> Option<String> {
+    if !owns_server {
+        return None;
+    }
+    if running {
+        return Some("a task is running: let it finish or press esc, then /restart".into());
+    }
+    match jobs {
+        0 => None,
+        _ if now => None,
+        1 => Some("a background command would stop: /restart now to go ahead".into()),
+        n => Some(format!("{n} background commands would stop: /restart now to go ahead")),
+    }
+}
+
+/// A pasted API key and its provider, for `auth_set_key`, or a session
+/// secret and its name, for `set_secret`. Its `Debug` is
 /// redacted, so a logged action never shows the key.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretKey {
@@ -343,7 +462,14 @@ impl UiAction {
 
 /// Key hints for the approval options, in protocol order. Keys are TUI
 /// presentation (AGENTS.md divergence table); the labels are the core's.
-const DECISION_KEYS: [&str; 4] = ["y", "a", "s", "n"];
+/// `c` (always allow the command) is there only when the call offers it.
+fn decision_keys(options: usize) -> &'static [&'static str] {
+    if options > 4 {
+        &["y", "a", "s", "c", "n"]
+    } else {
+        &["y", "a", "s", "n"]
+    }
+}
 
 /// Key hints for the plan options, in protocol order (approve, revise).
 const PLAN_KEYS: [&str; 2] = ["y", "r"];
@@ -439,6 +565,8 @@ const TOOL_PANEL_H: f32 = (TOOL_PANEL_SLOTS + 1) as f32 * COMPOSER_LINE_H;
 pub const COMPOSER_MAX_LINES: usize = 6;
 /// One composer line in logical pixels.
 const COMPOSER_LINE_H: f32 = 18.0;
+/// One terminal row in logical pixels (NSH's default cell height).
+const CELL_H: f32 = 16.0;
 
 /// The composer text, mirrored from the view so the host can read it for a
 /// revise note (the host filters keys before the composer sees them).
@@ -460,6 +588,8 @@ static NEW_BELOW: AtomicBool = AtomicBool::new(false);
 /// The transcript's line count, as the view last laid it out (the host
 /// needs it to place the top of the transcript).
 static LINE_TOTAL: AtomicUsize = AtomicUsize::new(0);
+/// The terminal width those lines were wrapped for.
+static LINE_COLS: AtomicUsize = AtomicUsize::new(0);
 
 /// Sent inputs kept for recall.
 use crate::clock::Instant;
@@ -505,6 +635,8 @@ pub enum Key {
     F2,
     /// F1: help from any screen.
     F1,
+    /// F3: the model picker (Alt+P, for a terminal whose Alt types letters).
+    F3,
     /// Tab: completes the selected command suggestion.
     Tab,
     /// Shift+Tab: flips the approval mode.
@@ -521,7 +653,7 @@ pub enum Key {
     /// PageUp and PageDown: page the transcript.
     PageUp,
     PageDown,
-    /// Any other key (dead keys, F-keys other than F1 and F2): always the
+    /// Any other key (dead keys, F-keys other than F1 to F3): always the
     /// composer's.
     Other,
 }
@@ -553,6 +685,7 @@ pub fn host_key(name: &str) -> Key {
         "ArrowDown" => Key::Down,
         "F2" => Key::F2,
         "F1" => Key::F1,
+        "F3" => Key::F3,
         "Tab" => Key::Tab,
         "BackTab" => Key::BackTab,
         "ArrowLeft" => Key::Left,
@@ -608,6 +741,8 @@ pub struct KeyFacts {
     pub confirming: bool,
     /// Whether a turn is running (Esc interrupts it).
     pub running: bool,
+    /// The side conversation (`/btw`) is in place of the transcript.
+    pub side: bool,
     /// Whether a sent input is recalled into the composer.
     pub recalling: bool,
     /// How many sent inputs can be recalled.
@@ -616,7 +751,8 @@ pub struct KeyFacts {
     pub tool_panel: bool,
     /// The suggestions are `@file` completions.
     pub file_mode: bool,
-    /// The credentials screen has a key entry open (Esc closes it first).
+    /// The credentials screen has a key entry open, or the settings screen
+    /// the one for a secret (Esc closes it first).
     pub auth_keying: bool,
     /// Image chips staged for the next submit (Backspace removes one first).
     pub attachments: usize,
@@ -790,6 +926,15 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
     {
         return Routed::Ignored;
     }
+    // The quick model switch: Alt+P or F3 opens the picker from the chat and
+    // closes it again. A Mac's Option+P arrives as the letter it types.
+    let switch = key == Key::F3 || (alt && matches!(key, Key::Char('p' | '\u{3c0}')));
+    if switch && matches!(facts.screen, Screen::Chat | Screen::Models) {
+        return Routed::Nav(match facts.screen {
+            Screen::Models => NavStep::Back,
+            _ => NavStep::Open(Screen::Models),
+        });
+    }
     match key {
         Key::F2 => return Routed::Nav(NavStep::Open(Screen::Settings)),
         Key::F1 => return Routed::Nav(NavStep::Open(Screen::Help)),
@@ -867,6 +1012,7 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
         | Key::Tab
         | Key::F1
         | Key::F2
+        | Key::F3
         | Key::Left
         | Key::Right
         | Key::Delete
@@ -886,7 +1032,7 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
         if !draft.is_empty() {
             return composer;
         }
-        return match DECISION_KEYS.iter().position(|k| *k == name) {
+        return match decision_keys(count).iter().position(|k| *k == name) {
             Some(index) if index < count => Routed::Decide(index),
             _ => composer,
         };
@@ -914,9 +1060,10 @@ fn is_decision_key(key: Key, facts: &KeyFacts, draft: &str) -> bool {
         Key::Escape => facts.approval_options.is_some(),
         Key::Char(c) => {
             let name = c.to_string();
-            (facts.approval_options.is_some()
-                && draft.is_empty()
-                && DECISION_KEYS.contains(&name.as_str()))
+            (facts
+                .approval_options
+                .is_some_and(|count| decision_keys(count).contains(&name.as_str()))
+                && draft.is_empty())
                 || (facts.plan_pending && draft.is_empty() && PLAN_KEYS.contains(&name.as_str()))
         }
         _ => false,
@@ -958,16 +1105,15 @@ pub fn submit_action(task: &str) -> UiAction {
     }
 }
 
-/// Esc, in precedence order: a pending approval is denied (its last option,
-/// the third decision); a pending plan stays pending; open command suggestions
-/// close; a running turn is interrupted; an idle composer with text is
+/// Esc, in precedence order: a pending approval is denied (its last option); a pending plan stays pending; open command suggestions
+/// close; an open side conversation closes; a running turn is interrupted; an idle composer with text is
 /// cleared; a scrolled-up transcript returns to the live tail; otherwise
 /// nothing happens (staged image chips are never cleared by Esc).
 fn escape_route(facts: &KeyFacts, draft: &str) -> Routed {
     if let Some(count) = facts.approval_options {
         return match count {
             0 => Routed::Ignored,
-            n => Routed::Decide(n.min(DECISION_KEYS.len()) - 1),
+            n => Routed::Decide(n - 1),
         };
     }
     if facts.plan_pending {
@@ -976,7 +1122,11 @@ fn escape_route(facts: &KeyFacts, draft: &str) -> Routed {
     if facts.slash_len > 0 {
         return Routed::Nav(NavStep::SlashHide);
     }
-    if facts.running {
+    // Esc leaves the side conversation; the run beside it goes on.
+    if facts.side && draft.is_empty() {
+        return Routed::Action(UiAction::ShowSide(false));
+    }
+    if facts.running && !facts.side {
         return Routed::Action(UiAction::Interrupt);
     }
     if !draft.is_empty() {
@@ -1106,6 +1256,7 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
             };
         }
         Screen::Automations | Screen::Tasks => return route_list_screen_key(key, facts),
+        Screen::Diff => return route_diff_key(key, facts),
         Screen::Cloud => {
             // The masked token entry and the branch field have the DOM focus
             // and take their own keys (the composer passes them through).
@@ -1144,6 +1295,13 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
         Screen::Chat | Screen::Sessions | Screen::Settings | Screen::SignIn | Screen::Portal => {}
     }
     let sessions = facts.screen == Screen::Sessions;
+    // The masked value of a secret, on the settings screen, has the focus.
+    if facts.auth_keying {
+        return match key {
+            Key::Escape => Routed::Nav(NavStep::AuthCancelKey),
+            _ => composer,
+        };
+    }
     match key {
         Key::Escape if facts.filter_active => Routed::Nav(NavStep::ClearFilter),
         Key::Escape => Routed::Nav(NavStep::Back),
@@ -1164,6 +1322,9 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
         Key::Char('d') if sessions && !facts.filter_active => {
             Routed::Nav(NavStep::AskDelete(facts.selected_index))
         }
+        Key::Char('p') if sessions && !facts.filter_active => {
+            Routed::Nav(NavStep::TogglePin(facts.selected_index))
+        }
         Key::Char('j') if sessions && !facts.filter_active => Routed::Nav(NavStep::Move(1)),
         Key::Char('k') if sessions && !facts.filter_active => Routed::Nav(NavStep::Move(-1)),
         Key::Char(c) if sessions => Routed::Nav(NavStep::Filter(c)),
@@ -1180,14 +1341,7 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
 fn route_list_screen_key(key: Key, facts: &KeyFacts) -> Routed {
     use crate::nav::FormKind;
     if facts.form_open {
-        return match key {
-            Key::Escape => Routed::Nav(NavStep::FormCancel),
-            Key::Enter => Routed::Nav(NavStep::FormEnter),
-            Key::Tab => Routed::Nav(NavStep::FormNext),
-            Key::Backspace => Routed::Nav(NavStep::FormBack),
-            Key::Char(c) => Routed::Nav(NavStep::FormChar(c)),
-            _ => Routed::Ignored,
-        };
+        return route_form_key(key);
     }
     let automations = facts.screen == Screen::Automations;
     let tasks = facts.screen == Screen::Tasks;
@@ -1213,9 +1367,49 @@ fn route_list_screen_key(key: Key, facts: &KeyFacts) -> Routed {
         Key::Char('m') if tasks && !facts.filter_active => {
             Routed::Nav(NavStep::AskMerge(facts.selected_index))
         }
+        Key::Char('x') if tasks && !facts.filter_active => {
+            Routed::Nav(NavStep::AskStopJob(facts.selected_index))
+        }
         Key::Char(c) => Routed::Nav(NavStep::Filter(c)),
         _ => Routed::Ignored,
     }
+}
+
+/// The keys while an inline form is open.
+fn route_form_key(key: Key) -> Routed {
+    match key {
+        Key::Escape => Routed::Nav(NavStep::FormCancel),
+        Key::Enter => Routed::Nav(NavStep::FormEnter),
+        Key::Tab => Routed::Nav(NavStep::FormNext),
+        Key::Backspace => Routed::Nav(NavStep::FormBack),
+        Key::Char(c) => Routed::Nav(NavStep::FormChar(c)),
+        _ => Routed::Ignored,
+    }
+}
+
+/// The diff screen: move by line, page or file, and keep notes.
+fn route_diff_key(key: Key, facts: &KeyFacts) -> Routed {
+    const PAGE: isize = SCROLL_PAGE as isize;
+    /// More rows than a diff has.
+    const EDGE: isize = 1 << 30;
+    if facts.form_open {
+        return route_form_key(key);
+    }
+    Routed::Nav(match key {
+        Key::Escape | Key::Char('q') => NavStep::Back,
+        Key::Up | Key::Char('k') => NavStep::Move(-1),
+        Key::Down | Key::Char('j') => NavStep::Move(1),
+        Key::PageUp => NavStep::Move(-PAGE),
+        Key::PageDown | Key::Char(' ') => NavStep::Move(PAGE),
+        Key::Home => NavStep::Move(-EDGE),
+        Key::End => NavStep::Move(EDGE),
+        Key::Char(']') | Key::Tab => NavStep::DiffFile(1),
+        Key::Char('[') | Key::BackTab => NavStep::DiffFile(-1),
+        Key::Enter | Key::Char('n') => NavStep::OpenForm(crate::nav::FormKind::DiffNote),
+        Key::Char('d') => NavStep::DiffDelete,
+        Key::Char('s') => NavStep::DiffSend,
+        _ => return Routed::Ignored,
+    })
 }
 
 /// The plan answer for `approve`. A revise carries the trimmed draft as its
@@ -1347,6 +1541,8 @@ pub struct Model {
     /// bar colours them). Empty: the bar shows `status_line` as one part.
     pub status_parts: Vec<teumi_mobile_core::view::StatusPart>,
     pub lines: Vec<Line>,
+    /// `lines` are the side conversation's (`/btw`), not the transcript.
+    pub side: bool,
     pub streaming: String,
     pub approval: Option<Approval>,
     /// Messages held for the next run, front first (the queue chips).
@@ -1393,7 +1589,40 @@ pub struct Model {
 
 impl Model {
     pub fn from_snapshot(s: &ViewModelSnapshot) -> Self {
+        let model = Self::of_transcript(s);
+        match &s.side {
+            Some(side) => model.with_side(side),
+            None => model,
+        }
+    }
+
+    /// The side conversation (`/btw`) in place of the transcript and of what
+    /// the run beside it streams. What waits for an answer stays.
+    fn with_side(self, side: &teumi_mobile_core::view::SideView) -> Self {
+        let mut lines = transcript_lines(&side.rows);
+        if !WEB_CONTROLS {
+            lines = terminal_turns(lines, &side.rows);
+        }
+        if side.waiting {
+            lines.push(Line::new(Style::Dim, SIDE_WAITING));
+        }
         Self {
+            lines,
+            side: true,
+            streaming: String::new(),
+            reasoning: String::new(),
+            todo: Vec::new(),
+            turn_summary: None,
+            swarm_rows: Vec::new(),
+            pending_steers: Vec::new(),
+            hint: String::new(),
+            ..self
+        }
+    }
+
+    fn of_transcript(s: &ViewModelSnapshot) -> Self {
+        Self {
+            side: false,
             attachments: staged_labels(),
             goal: teumi_mobile_core::view::goal_label(&s.goal),
             spinner: spinner_text(s.running, ANIM_TICK.load(Ordering::SeqCst)),
@@ -1443,7 +1672,7 @@ impl Model {
             } else {
                 terminal_turns(transcript_lines(&s.history), &s.history)
             },
-            streaming: s.streaming_text.clone(),
+            streaming: shown(&s.streaming_text),
             approval: s.pending_approval.as_ref().map(|p| Approval {
                 request_id: p.request_id.clone(),
                 decisions: p.options.iter().map(|o| o.decision).collect(),
@@ -1467,15 +1696,15 @@ impl Model {
             }),
             summary_line: if WEB_CONTROLS { last_summary_line(&s.history) } else { None },
             turn_summary: s.turn_summary_line.clone(),
-            tool_rows: s.tool_lines.clone(),
-            swarm_rows: s.subagent_rows.clone(),
+            tool_rows: aged_rows(&TOOL_ROWS_SEEN, &s.tool_lines, s.running, Instant::now()),
+            swarm_rows: aged_rows(&SWARM_ROWS_SEEN, &s.subagent_rows, s.running, Instant::now()),
             notes: s.last_note.iter().chain(s.last_error.iter()).cloned().collect(),
             reasoning: if s.show_reasoning {
-                reasoning_tail(&s.streaming_reasoning, 2)
+                reasoning_tail(&shown(&s.streaming_reasoning), 2)
             } else {
                 String::new()
             },
-            tool_detail: s.tool_detail.clone(),
+            tool_detail: s.tool_detail.iter().map(|row| shown(row)).collect(),
             tool_title: s.tool_detail_title.clone(),
             session: s
                 .session_id
@@ -1591,6 +1820,17 @@ pub fn style_of(entry: &TranscriptEntry) -> Style {
     }
 }
 
+/// `text` as this target can draw it: the terminal takes it without tabs
+/// and control characters ([`teumi_view::terminal_text`]), before it is
+/// wrapped; the browser takes it as it is.
+pub(crate) fn shown(text: &str) -> String {
+    if WEB_CONTROLS {
+        text.to_string()
+    } else {
+        teumi_view::terminal_text(text).into_owned()
+    }
+}
+
 /// Splits each rendered row into its visual lines, keeping row order.
 pub fn transcript_lines(history: &[RenderedRow]) -> Vec<Line> {
     history
@@ -1606,7 +1846,7 @@ pub fn transcript_lines(history: &[RenderedRow]) -> Vec<Line> {
                     (true, _) => Style::Dim,
                     _ => style,
                 };
-                Line::new(style, text.clone())
+                Line::new(style, shown(text))
             })
         })
         .collect()
@@ -1634,7 +1874,7 @@ pub fn set_term_cols(cols: usize) -> bool {
     TERM_COLS.swap(cols, Ordering::SeqCst) != cols
 }
 
-fn term_cols() -> usize {
+pub(crate) fn term_cols() -> usize {
     TERM_COLS.load(Ordering::SeqCst)
 }
 
@@ -1831,9 +2071,13 @@ pub fn assistant_marked(text: &str) -> String {
 /// `last_error` is not a note and never expires.
 pub const NOTE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long one with a link stays: long enough to open or copy it.
+pub const LINK_NOTE_TTL: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Whether a note that appeared at `since` has expired by `now`.
-pub fn note_expired(since: Instant, now: Instant) -> bool {
-    now >= since + NOTE_TTL
+pub fn note_expired(text: &str, since: Instant, now: Instant) -> bool {
+    let ttl = if text.contains("https://") { LINK_NOTE_TTL } else { NOTE_TTL };
+    now >= since + ttl
 }
 
 /// The snapshot the view shows: the session's first `cleared` transcript
@@ -1854,7 +2098,8 @@ pub fn shown_copy(raw: &ViewModelSnapshot, cleared: u64, note_gone: bool) -> Vie
 
 /// Clipboard text for the composer (Ctrl+V with no image): the driver reads
 /// the clipboard and offers the text here; the host appends it on its next
-/// pass (see `Host::try_action`).
+/// pass (see `Host::try_action`). A rewind offers the message it went back
+/// before the same way.
 static OFFERED_TEXT: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn offer_text(text: String) {
@@ -1898,6 +2143,8 @@ pub struct Host {
     queued: usize,
     /// Whether a turn is running (Esc interrupts it).
     running: bool,
+    /// Whether the side conversation is open (Esc closes it).
+    side: bool,
     /// Rows the snapshot held at the last push (new output while scrolled).
     seen_rows: usize,
     nav: Nav,
@@ -1918,6 +2165,7 @@ pub struct Host {
     view_session: Option<Uuid>,
     /// The last note's text, when it appeared, and whether it has expired.
     note_text: Option<String>,
+    note_seq: u64,
     note_since: Instant,
     note_gone: bool,
     /// A local note (`/context`) and when it was shown; it wins the note slot
@@ -1939,6 +2187,7 @@ pub fn link() -> (Host, Client) {
     set_scroll_offset(0);
     track_prompt(None, Instant::now());
     QUIT.store(false, Ordering::SeqCst);
+    RESTART.store(false, Ordering::SeqCst);
     NEW_BELOW.store(false, Ordering::SeqCst);
     LINE_TOTAL.store(0, Ordering::SeqCst);
     let (snap_tx, snap_rx) = unbounded_channel();
@@ -1954,6 +2203,7 @@ pub fn link() -> (Host, Client) {
             plan_pending: false,
             queued: 0,
             running: false,
+            side: false,
             seen_rows: 0,
             nav: Nav::default(),
             portal: VecDeque::new(),
@@ -1964,6 +2214,7 @@ pub fn link() -> (Host, Client) {
             clear_floor: 0,
             view_session: None,
             note_text: None,
+            note_seq: 0,
             note_since: Instant::now(),
             note_gone: false,
             answered: None,
@@ -1989,6 +2240,11 @@ impl Host {
         self.plan_pending = snapshot.plan_pending.is_some();
         self.queued = snapshot.queued.len();
         self.running = snapshot.running;
+        if self.side != snapshot.side.is_some() {
+            self.side = !self.side;
+            // The other text opens at its newest row.
+            self.scroll(ScrollStep::Bottom);
+        }
         self.tool_len = snapshot.tool_detail.len();
         if self.tool_len == 0 {
             self.tool_panel = None;
@@ -2007,7 +2263,8 @@ impl Host {
         slash::set_project_commands(&snapshot.project_commands);
         let shown = self.presented(snapshot);
         self.nav.observe(&shown);
-        for action in self.nav.first_run(&shown) {
+        let waiting = self.nav.switch_when_listed();
+        for action in self.nav.first_run(&shown).into_iter().chain(waiting) {
             self.act(action);
         }
         let _ = self.snapshots.send(shown);
@@ -2023,9 +2280,14 @@ impl Host {
         {
             self.clear_floor = 0;
         }
+        if raw.session_id != self.view_session && scroll_offset() > 0 {
+            // Another session's transcript opens at its newest row.
+            self.scroll(ScrollStep::Bottom);
+        }
         self.view_session = raw.session_id;
-        if raw.last_note != self.note_text {
+        if raw.last_note != self.note_text || raw.note_seq != self.note_seq {
             self.note_text = raw.last_note.clone();
+            self.note_seq = raw.note_seq;
             self.note_since = Instant::now();
             self.note_gone = false;
         }
@@ -2093,6 +2355,9 @@ impl Host {
         // request goes to the driver through the host's own loopback).
         if self.nav.task_refresh_due(now) {
             let _ = self.loopback.send(UiAction::RefreshTaskStatuses);
+            if let Some(job) = self.nav.selected_job() {
+                let _ = self.loopback.send(UiAction::JobOutput(job));
+            }
         }
         {
             let mut next = ANIM_NEXT.lock().unwrap_or_else(|e| e.into_inner());
@@ -2120,6 +2385,10 @@ impl Host {
 
     /// [`Host::tick`] on the app clock (the terminal loop and the web frame).
     pub fn tick_now(&mut self) -> bool {
+        if NOTICE_NEW.swap(false, Ordering::SeqCst) {
+            self.republish();
+            return true;
+        }
         self.tick(Instant::now())
     }
 
@@ -2146,13 +2415,13 @@ impl Host {
 
     /// Expires the last note after [`NOTE_TTL`]; `last_error` never expires.
     fn expire_note(&mut self) {
-        if self.local_note.as_ref().is_some_and(|(_, since)| note_expired(*since, Instant::now())) {
+        let gone = |text: &str, since| note_expired(text, since, Instant::now());
+        if self.local_note.as_ref().is_some_and(|(text, since)| gone(text, *since)) {
             self.local_note = None;
             self.republish();
         }
         if self.note_gone
-            || self.note_text.is_none()
-            || !note_expired(self.note_since, Instant::now())
+            || !self.note_text.as_ref().is_some_and(|text| gone(text, self.note_since))
         {
             return;
         }
@@ -2185,6 +2454,26 @@ impl Host {
         self.republish();
     }
 
+    /// `/restart`: quits with the restart flag set, or says what it would stop.
+    fn restart(&mut self, now: bool) {
+        let jobs = self
+            .raw
+            .as_ref()
+            .map_or(0, |raw| raw.job_rows.iter().filter(|job| job.running).count());
+        match restart_blocked(OWNS_SERVER.load(Ordering::SeqCst), self.running, jobs, now) {
+            Some(why) => self.note(&why),
+            None => {
+                RESTART.store(true, Ordering::SeqCst);
+                QUIT.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// The settings changed in this session (see `ViewModelSnapshot`).
+    pub fn config_changes(&self) -> Vec<teumi_protocol::ConfigPatch> {
+        self.raw.as_ref().map(|raw| raw.config_changes.clone()).unwrap_or_default()
+    }
+
     /// `/clear`: hides the rows on screen now.
     fn clear_view(&mut self) {
         self.clear_floor =
@@ -2209,6 +2498,7 @@ impl Host {
                 UiAction::Clear => self.clear_view(),
                 UiAction::Context => self.context_note(),
                 UiAction::Exit => QUIT.store(true, Ordering::SeqCst),
+                UiAction::Restart { now } => self.restart(now),
                 action if action.is_portal() || (self.vault_on && action.is_vault()) => {
                     self.portal.push_back(action)
                 }
@@ -2419,6 +2709,7 @@ impl Host {
             agent_transcript: self.nav.agent_transcript(),
             confirming: self.nav.confirming(),
             running: self.running,
+            side: self.side,
             recalling: history_pos().is_some(),
             history_len: HISTORY.lock().map(|h| h.len()).unwrap_or(0),
             auth_keying: self.nav.auth_keying(),
@@ -2537,6 +2828,46 @@ impl Host {
         }
     }
 
+    /// The terminal's wheel: `steps` wheel events (positive toward the older
+    /// end), each worth `lines` rows of text. It scrolls what is on screen
+    /// and never reaches the composer, so a recalled or typed message stays
+    /// as it is: the transcript on Chat and Agent, the open tool panel, the
+    /// help rows; on a list it moves the selection one row a step, as the
+    /// list has no scroll position of its own. A question, a form or a key
+    /// entry on a list holds the selection still.
+    pub fn wheel_steps(&mut self, steps: isize, lines: usize) {
+        if steps == 0 {
+            return;
+        }
+        let rows = steps.saturating_mul(lines.max(1) as isize);
+        match self.nav.top() {
+            Screen::Chat if self.tool_panel.is_some() => self.tools_step(ToolsStep::Move(-rows)),
+            Screen::Chat | Screen::Agent => self.scroll(ScrollStep::Lines(rows)),
+            Screen::Help => self.nav_step(NavStep::HelpScroll(-rows)),
+            Screen::Diff if !self.nav.confirming() && !self.nav.form_open() => {
+                self.nav_step(NavStep::Move(-rows))
+            }
+            Screen::Sessions
+            | Screen::Settings
+            | Screen::Models
+            | Screen::Picker
+            | Screen::Auth
+            | Screen::Automations
+            | Screen::Tasks
+                if !self.nav.confirming() && !self.nav.form_open() && !self.nav.auth_keying() =>
+            {
+                self.nav_step(NavStep::Move(-steps));
+            }
+            _ => {}
+        }
+    }
+
+    /// A short note in the status rows, gone by itself after a while.
+    pub fn note(&mut self, text: &str) {
+        self.local_note = Some((text.to_string(), Instant::now()));
+        self.republish();
+    }
+
     /// Shows the theme in use at startup (the saved choice, not saved again).
     pub fn restore_theme(&mut self, choice: Choice) {
         self.nav.restore_theme(choice);
@@ -2547,22 +2878,31 @@ impl Host {
     /// the newest row. The view scrolls to it once per step (SCROLL_SEQ).
     fn scroll(&mut self, step: ScrollStep) {
         let total = LINE_TOTAL.load(Ordering::SeqCst);
-        let current = scroll_offset();
-        let next = match step {
-            ScrollStep::Up => current.saturating_add(SCROLL_PAGE).min(total.saturating_sub(1)),
-            ScrollStep::Down => current.saturating_sub(SCROLL_PAGE),
-            ScrollStep::Top => total.saturating_sub(1),
-            ScrollStep::Bottom => 0,
-            ScrollStep::Lines(rows) => {
-                let moved = current as isize + rows;
-                moved.clamp(0, total.saturating_sub(1) as isize) as usize
+        let top = top_offset(total, VISIBLE_ROWS.load(Ordering::SeqCst), WEB_CONTROLS);
+        // One lock for the read and the write: the view moves the offset too,
+        // when rows arrive ([`set_line_total`]).
+        let next = {
+            let mut offset = SCROLL_OFFSET.lock().unwrap_or_else(|e| e.into_inner());
+            let next = match step {
+                ScrollStep::Up => offset.saturating_add(SCROLL_PAGE).min(top),
+                ScrollStep::Down => offset.saturating_sub(SCROLL_PAGE),
+                ScrollStep::Top => top,
+                ScrollStep::Bottom => 0,
+                ScrollStep::Lines(rows) => {
+                    (*offset as isize).saturating_add(rows).clamp(0, top as isize) as usize
+                }
+            };
+            // The wheel turned on at the newest row: nothing to draw.
+            if matches!(step, ScrollStep::Lines(_)) && next == 0 && *offset == 0 {
+                return;
             }
+            *offset = next;
+            SCROLL_SEQ.fetch_add(1, Ordering::SeqCst);
+            next
         };
-        set_scroll_offset(next);
         if next == 0 {
             NEW_BELOW.store(false, Ordering::SeqCst);
         }
-        SCROLL_SEQ.fetch_add(1, Ordering::SeqCst);
         self.notify();
     }
 
@@ -2642,9 +2982,66 @@ pub(crate) fn record_sent(text: &str) {
     set_history_pos(None);
 }
 
-/// The view reports how many lines the transcript holds now.
-pub(crate) fn set_line_total(lines: usize) {
-    LINE_TOTAL.store(lines, Ordering::SeqCst);
+/// The offset that shows the first row: the terminal's rows are one line
+/// each, so it is the rows that do not fit. The web's rows differ in height,
+/// so there it is the last row at the bottom edge.
+fn top_offset(total: usize, visible: usize, web: bool) -> usize {
+    total.saturating_sub(if web { 1 } else { visible.max(1) })
+}
+
+/// Where a view scrolled up by `offset` rows is once the transcript went from
+/// `old` to `new` lines. The view itself stays put, so the rows between it
+/// and the newest one change with the total; counting from the new end
+/// without this made the next scroll step jump down by all that had arrived.
+/// A new width wraps every row again: the offset keeps its share.
+/// `top` is the most the new transcript can scroll ([`top_offset`]).
+fn rebased_offset(offset: usize, old: usize, new: usize, same_width: bool, top: usize) -> usize {
+    if offset == 0 || old == 0 || new == old {
+        return offset;
+    }
+    if top == 0 {
+        // Everything fits (after /clear): nothing to scroll back to.
+        return 0;
+    }
+    let moved = if !same_width {
+        offset.saturating_mul(new) / old
+    } else if new > old {
+        offset + (new - old)
+    } else {
+        offset.saturating_sub(old - new)
+    };
+    // Still scrolled up: only the user goes back to following.
+    moved.clamp(1, top)
+}
+
+/// The terminal's list reports where it is: `visible` rows, the first of them
+/// `first` rows down a content of `total`. The offset is counted from there,
+/// because a strip that opens under the list takes a row from it without a
+/// scroll step. A step the view has not drawn yet (`applied` is behind) is
+/// newer than this report and stays. Returns the offset now.
+fn sync_view(first: usize, visible: usize, total: usize, applied: u64) -> usize {
+    VISIBLE_ROWS.store(visible, Ordering::SeqCst);
+    let mut offset = SCROLL_OFFSET.lock().unwrap_or_else(|e| e.into_inner());
+    if *offset > 0
+        && applied == SCROLL_SEQ.load(Ordering::SeqCst)
+        && total == LINE_TOTAL.load(Ordering::SeqCst)
+    {
+        // At least one: only the user goes back to following.
+        *offset = total.saturating_sub(first + visible).max(1);
+    }
+    *offset
+}
+
+/// The view reports how many lines the transcript holds now. Returns the
+/// scroll offset that goes with them.
+pub(crate) fn set_line_total(lines: usize) -> usize {
+    let cols = term_cols();
+    let same_width = LINE_COLS.swap(cols, Ordering::SeqCst) == cols;
+    let mut offset = SCROLL_OFFSET.lock().unwrap_or_else(|e| e.into_inner());
+    let old = LINE_TOTAL.swap(lines, Ordering::SeqCst);
+    let top = top_offset(lines, VISIBLE_ROWS.load(Ordering::SeqCst), WEB_CONTROLS);
+    *offset = rebased_offset(*offset, old, lines, same_width, top);
+    *offset
 }
 
 /// Rows the transcript shows at its current height (the view reports it).
@@ -2684,7 +3081,7 @@ pub fn hint_text(running: bool, composer_empty: bool, tick: u64) -> String {
     if running {
         RUNNING_HINT.to_string()
     } else if composer_empty {
-        idle_hint(tick).to_string()
+        notice().unwrap_or_else(|| idle_hint(tick).to_string())
     } else {
         String::new()
     }
@@ -2702,6 +3099,46 @@ fn run_elapsed(running: bool, now: Instant) -> String {
         return String::new();
     }
     elapsed_label(now.since(*started.get_or_insert(now)))
+}
+
+/// The live rows on screen (position and text) and when each was first drawn.
+type RowsSeen = Mutex<Vec<(usize, String, Instant)>>;
+static TOOL_ROWS_SEEN: RowsSeen = Mutex::new(Vec::new());
+static SWARM_ROWS_SEEN: RowsSeen = Mutex::new(Vec::new());
+
+/// `rows` with the time added to each live one that has not changed for a
+/// while (`teumi_view::agents::long_step_note`), so that a step that is stuck
+/// does not look like one that works. A row's clock starts when its text
+/// changes.
+fn aged_rows(seen: &RowsSeen, rows: &[String], running: bool, now: Instant) -> Vec<String> {
+    use teumi_view::agents::{live_row_tool, long_step_note};
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if !running {
+        seen.clear();
+        return rows.to_vec();
+    }
+    let mut next = Vec::new();
+    let out = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let Some(tool) = live_row_tool(row) else {
+                return row.clone();
+            };
+            let since = seen
+                .iter()
+                .find(|(at, text, _)| *at == i && text == row)
+                .map_or(now, |(_, _, since)| *since);
+            next.push((i, row.clone(), since));
+            let ms = u64::try_from(now.since(since).as_millis()).unwrap_or(u64::MAX);
+            match long_step_note(tool, ms) {
+                Some(note) => format!("{row} · {note}"),
+                None => row.clone(),
+            }
+        })
+        .collect();
+    *seen = next;
+    out
 }
 
 /// A turn's running time in short words: "8s", then "1m 05s".
@@ -3224,7 +3661,9 @@ fn note_rows(m: &Model) -> Vec<String> {
     m.notes
         .iter()
         .map(|n| {
-            if m.error.as_deref() == Some(n.as_str()) {
+            // The yolo notice sits in the error slot so that it does not
+            // expire after two seconds; it is no error.
+            if m.error.as_deref() == Some(n.as_str()) && n != teumi_view::YOLO_FIRST_RUN_NOTE {
                 format!("{ERROR_MARK}{n}")
             } else {
                 n.clone()
@@ -3293,6 +3732,31 @@ fn live_column(child: impl IntoElement) -> AnyElement {
 /// The tool detail panel. On the web it is a card: the title in caption type,
 /// the detail rows in mono and indented (DESIGN.md). The terminal's rows are
 /// unchanged.
+/// The line above the side conversation (`/btw`): what it is, and the way
+/// back to the transcript.
+fn side_title(actions: UnboundedSender<UiAction>) -> AnyElement {
+    let close = move || {
+        let _ = actions.send(UiAction::ShowSide(false));
+    };
+    if WEB_CONTROLS {
+        let back = ui::button(SIDE_CLOSE_LABEL, ui::Variant::Outline, ui::Size::Sm, close);
+        return ui::gutter(view().flex_row().items_center().gap(px(8.0)).h(px(SIDE_TITLE_H)))
+            .child(ui::caption(SIDE_TITLE).flex_1())
+            .child(back)
+            .into_element();
+    }
+    view()
+        .on_press(close)
+        .child(
+            text(format!("{SIDE_TITLE} \u{b7} esc goes back"))
+                .text_color(move || token_ink("warning")),
+        )
+        .into_element()
+}
+
+/// The web height of [`side_title`].
+pub(crate) const SIDE_TITLE_H: f32 = 40.0;
+
 fn tool_panel(
     model: Signal<Model>,
     nav: Signal<NavView>,
@@ -3419,33 +3883,36 @@ fn plan_block(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl 
 }
 
 fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
-    let option = move |i: usize| {
+    let option = move |slot: ApprovalSlot| {
+        let at = move || model.with(|m| m.approval.as_ref().and_then(|a| slot.index(&a.labels)));
         let label = move || {
             model.with(|m| {
                 m.approval
                     .as_ref()
-                    .and_then(|a| a.labels.get(i))
-                    .map(|label| {
-                        if WEB_CONTROLS {
+                    .and_then(|a| {
+                        let i = slot.index(&a.labels)?;
+                        let label = a.labels.get(i)?;
+                        Some(if WEB_CONTROLS {
                             label.clone()
                         } else {
-                            format!("{} {label}", DECISION_KEYS[i])
-                        }
+                            format!("{} {label}", decision_keys(a.labels.len()).get(i)?)
+                        })
                     })
                     .unwrap_or_default()
             })
         };
-        // Deny is the last option: the destructive token marks it.
-        let token = match i {
-            0 => style_token(Style::Bold),
-            3 => "destructive",
+        let token = match slot {
+            ApprovalSlot::Once => style_token(Style::Bold),
+            ApprovalSlot::Deny => "destructive",
             _ => style_token(Style::Plain),
         };
         let actions = actions.clone();
+        // A slot with no option is not on screen, so it cannot be pressed.
         option_cell(label, token, actions, move || {
-            model.with(|m| m.approval.as_ref().and_then(|a| a.decide(i)))
+            at().and_then(|i| model.with(|m| m.approval.as_ref().and_then(|a| a.decide(i))))
         })
     };
+    let command = option.clone();
     view()
         .flex_col()
         .child(text(move || {
@@ -3462,21 +3929,61 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
             .text_color(move || token_ink(style_token(Style::Meta))),
         )
         .child(if WEB_CONTROLS {
-            view().flex_row().child(option(0)).child(option(1)).child(option(2)).child(option(3))
+            view()
+                .flex_row()
+                .child(option(ApprovalSlot::Once))
+                .child(option(ApprovalSlot::All))
+                .child(option(ApprovalSlot::Tool))
+                .child(option(ApprovalSlot::Deny))
         } else {
             // The terminal has no gap between flex children: a spacer keeps
             // `y allow once`, `a allow all`, `s allow <tool> for session`
             // and `n deny` apart.
             view()
                 .flex_row()
-                .child(option(0))
+                .child(option(ApprovalSlot::Once))
                 .child(text(APPROVAL_OPTION_GAP))
-                .child(option(1))
+                .child(option(ApprovalSlot::All))
                 .child(text(APPROVAL_OPTION_GAP))
-                .child(option(2))
+                .child(option(ApprovalSlot::Tool))
                 .child(text(APPROVAL_OPTION_GAP))
-                .child(option(3))
+                .child(option(ApprovalSlot::Deny))
         })
+        // On its own row: it names the command, and would push deny off a
+        // narrow terminal.
+        .child(when(move || offers_command(model), move || command(ApprovalSlot::Command)))
+}
+
+/// One place on the approval prompt. The options come in protocol order and
+/// a call may offer five instead of four, so each place finds its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApprovalSlot {
+    Once,
+    All,
+    Tool,
+    /// Always allow this command: the fourth of five.
+    Command,
+    /// Always the last.
+    Deny,
+}
+
+impl ApprovalSlot {
+    pub(crate) fn index(self, labels: &[String]) -> Option<usize> {
+        match self {
+            ApprovalSlot::Once => Some(0),
+            ApprovalSlot::All => Some(1),
+            ApprovalSlot::Tool => Some(2),
+            ApprovalSlot::Command => (labels.len() > 4).then_some(3),
+            ApprovalSlot::Deny => labels.len().checked_sub(1),
+        }
+    }
+}
+
+/// Whether the pending approval offers to remember its command.
+pub(crate) fn offers_command(model: Signal<Model>) -> bool {
+    model.with(|m| {
+        m.approval.as_ref().is_some_and(|a| ApprovalSlot::Command.index(&a.labels).is_some())
+    })
 }
 
 /// The hint row of an approval: the steer hint, then the time left when the
@@ -3632,22 +4139,55 @@ pub fn screen(
     let submit_actions = actions.clone();
     let list_ref = element_ref();
     // The last scroll step the view applied (SCROLL_SEQ).
-    let applied_scroll = std::cell::Cell::new(0u64);
+    let applied_scroll = Rc::new(std::cell::Cell::new(0u64));
     let height = move || transcript_height(window_h.get(), model, nav, draft, details.get());
-    effect(move || {
-        let rows = height() / COMPOSER_LINE_H;
-        VISIBLE_ROWS.store(rows.max(1.0) as usize, Ordering::SeqCst);
-    });
+    let visible_rows = signal(VISIBLE_ROWS.load(Ordering::SeqCst));
+    // The rows between the view and the newest one now (the nav view holds
+    // the count of the last scroll step; rows may have arrived since).
+    let offset_now = signal(0usize);
+    if WEB_CONTROLS {
+        effect(move || {
+            let rows = (height() / COMPOSER_LINE_H).max(1.0) as usize;
+            VISIBLE_ROWS.store(rows, Ordering::SeqCst);
+            visible_rows.set(rows);
+        });
+    } else {
+        // The terminal gives the list the rows the chrome leaves, so where it
+        // is comes from the layout. Its rows are one cell high each.
+        let applied = applied_scroll.clone();
+        watch_scroll(
+            move || list_ref.node(),
+            move |at| {
+                let rows = |points: Points| (points.0 / CELL_H).round().max(0.0) as usize;
+                let visible = rows(at.size.height).max(1);
+                let (first, total) = (rows(at.offset.y), rows(at.content_size.height));
+                let offset = sync_view(first, visible, total, applied.get());
+                if visible_rows.get_untracked() != visible {
+                    visible_rows.set(visible);
+                }
+                if offset_now.get_untracked() != offset {
+                    offset_now.set(offset);
+                }
+            },
+        );
+    }
     effect(move || {
         let lines = model.with(|m| m.lines.len());
-        set_line_total(lines);
-        let (seq, offset) = nav.with(|n| (n.scroll_seq, n.scroll_offset));
+        let seq = nav.with(|n| n.scroll_seq);
+        let offset = set_line_total(lines);
+        if offset_now.get_untracked() != offset {
+            offset_now.set(offset);
+        }
         if seq == applied_scroll.get() {
             return;
         }
         applied_scroll.set(seq);
         if offset == 0 {
             list_ref.scroll_to_end(false);
+        } else if !WEB_CONTROLS && offset + visible_rows.get_untracked() >= lines {
+            // The hint row appears with the first step up and takes a row
+            // from the list: at the top, the first row leads.
+            list_ref.scroll_to_index(0, Percentage(0.0), Points(0.0), false);
         } else {
             // The row `offset` lines above the newest sits at the bottom edge.
             let index = (lines.saturating_sub(1)).saturating_sub(offset);
@@ -3681,6 +4221,13 @@ pub fn screen(
             }
             if !task.is_empty() {
                 record_sent(&task);
+            }
+            // With the side conversation open, words are its next question.
+            if model.with(|m| m.side) && !task.starts_with('/') {
+                if !task.is_empty() {
+                    let _ = actions.send(UiAction::AskSide(task));
+                }
+                return;
             }
             // A pending approval and plain text: deny the call and steer.
             // Slash commands and `!` shell lines keep their own meaning.
@@ -3744,28 +4291,36 @@ pub fn screen(
     // The web's rows differ in height (cards, code blocks) and the dock
     // grows by more than a line at once (the approval sheet), so it follows
     // from further away than the terminal's one-line rows need.
-    .follow_end(px(if WEB_CONTROLS { 320.0 } else { 24.0 }))
+    // Less than a row there: one row up is scrolled up, and stays.
+    .follow_end(px(if WEB_CONTROLS { 320.0 } else { CELL_H / 2.0 }))
+    // The terminal's rows are a line each, so its estimate is the size: the
+    // list can say where it is (`sync_view`) before it has drawn every row.
+    .estimated_item_size(px(if WEB_CONTROLS { 50.0 } else { CELL_H }))
     // An explicit height: a flex-grown virtual list gets zero rows in NSH
     // 0.5.1 (spikes/nsh-tui/RESULTS.md, section 4). On the web it follows the
     // window less the chrome, so the composer stays on screen (the page
     // itself does not scroll).
     .h(move || px(height()));
     let scroll_hint = when(
-        move || nav.with(|n| n.scroll_offset > 0),
+        move || offset_now.get() > 0,
         move || {
             text(move || {
-                let offset = nav.with(|n| n.scroll_offset);
+                let offset = offset_now.get();
                 let total = model.with(|m| m.lines.len());
-                let visible = VISIBLE_ROWS.load(Ordering::SeqCst);
+                let visible = visible_rows.get();
                 scrolled_up_hint(lines_above(total, offset, visible))
             })
             .text_color(move || token_ink("muted-foreground"))
         },
     );
     let new_below = when(
-        move || nav.with(|n| n.new_below && n.scroll_offset > 0),
+        move || nav.with(|n| n.new_below) && offset_now.get() > 0,
         move || text(NEW_OUTPUT_BELOW_LABEL).text_color(move || token_ink("warning")),
     );
+    let side_panel = when(move || model.with(|m| m.side), {
+        let actions = actions.clone();
+        move || side_title(actions.clone())
+    });
     let agent_panel = when(move || nav.with(|n| n.screen == Screen::Agent), {
         let actions = actions.clone();
         move || crate::screens::agent_panel(nav, actions.clone())
@@ -3775,6 +4330,7 @@ pub fn screen(
             .flex_col()
             .size_full()
             .child(agent_panel)
+            .child(side_panel)
             .child(list)
             .child(scroll_hint)
             .child(new_below)
@@ -3810,6 +4366,7 @@ pub fn screen(
         .flex_col()
         .size_full()
         .child(agent_panel)
+        .child(side_panel)
         .child(list)
         .child(scroll_hint)
         .child(new_below)
@@ -4236,6 +4793,7 @@ mod tests {
         agent_transcript: None,
         confirming: false,
         running: false,
+        side: false,
         recalling: false,
         history_len: 0,
         tool_panel: false,
@@ -4664,6 +5222,27 @@ mod tests {
         }
     }
 
+    /// Code in a reply is often tab-indented; a tab in a drawn row leaves
+    /// characters behind on the terminal (`crate::painter`).
+    #[test]
+    fn replies_reach_the_terminal_without_tabs_or_escapes() {
+        let reply = "```go\n\tif err {\n```\na\tb \u{1b}[31mred";
+        let s = ViewModelSnapshot {
+            streaming_text: reply.into(),
+            history: vec![RenderedRow {
+                lines: vec![reply.into()],
+                entry: TranscriptEntry::Assistant { text: reply.into() },
+            }],
+            ..ViewModelSnapshot::default()
+        };
+        let m = Model::from_snapshot(&s);
+        assert_eq!(m.streaming, "```go\n    if err {\n```\na    b red");
+        let lines: Vec<&str> = m.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(lines, ["\u{25cf}     if err {", "  a    b red"]);
+        let spans = m.lines.iter().flat_map(|l| &l.spans);
+        assert!(!spans.map(|s| s.text.as_str()).any(|t| t.contains(char::is_control)));
+    }
+
     #[test]
     fn the_reasoning_tail_is_the_last_two_lines_and_only_when_opted_in() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -4768,6 +5347,29 @@ mod tests {
     }
 
     #[test]
+    fn a_live_row_that_does_not_change_says_for_how_long() {
+        use std::time::Duration;
+        let seen: RowsSeen = Mutex::new(Vec::new());
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let rows = |tool: &str| {
+            vec![
+                "✓ explore · a · done · 1 turn · 5 tok".to_string(),
+                format!("⏵ explore · b · 1 turn · 9 tok · now {tool}"),
+            ]
+        };
+        assert_eq!(aged_rows(&seen, &rows("read"), true, at(0)), rows("read"));
+        assert_eq!(aged_rows(&seen, &rows("read"), true, at(4)), rows("read"));
+        let stuck = aged_rows(&seen, &rows("read"), true, at(344));
+        assert_eq!(stuck[0], rows("read")[0], "a finished row has no clock");
+        assert!(stuck[1].ends_with("now read · no answer for 5m 44s"), "{stuck:?}");
+        // The next step starts a new clock, and so does the next run.
+        assert_eq!(aged_rows(&seen, &rows("thinking"), true, at(345)), rows("thinking"));
+        aged_rows(&seen, &[], false, at(400));
+        assert_eq!(aged_rows(&seen, &rows("thinking"), true, at(500)), rows("thinking"));
+    }
+
+    #[test]
     fn the_elapsed_label_counts_seconds_then_minutes() {
         use std::time::Duration;
         assert_eq!(elapsed_label(Duration::from_millis(900)), "0s");
@@ -4784,6 +5386,19 @@ mod tests {
         assert_eq!(hint_text(false, false, 8), "", "typing hides the idle hint");
         assert_eq!(spinner_text(false, 3), "", "the spinner stops when idle");
         assert_eq!(spinner_text(true, 1), spinner_frame(1));
+    }
+
+    #[test]
+    fn a_restart_waits_for_what_it_would_stop_and_only_then() {
+        let says = |owns, running, jobs, now, words: &str| {
+            let why = restart_blocked(owns, running, jobs, now);
+            assert!(why.as_ref().is_some_and(|why| why.contains(words)), "{why:?}");
+        };
+        assert_eq!(restart_blocked(true, false, 0, false), None);
+        says(true, true, 0, true, "a task is running");
+        says(true, false, 2, false, "/restart now");
+        assert_eq!(restart_blocked(true, false, 2, true), None);
+        assert_eq!(restart_blocked(false, true, 2, false), None, "that server goes on");
     }
 
     #[test]
@@ -4880,6 +5495,23 @@ mod tests {
         assert_eq!(host_key("BackTab"), Key::BackTab);
         assert_eq!(host_key("F1"), Key::F1);
         assert_eq!(host_key("F5"), Key::Other);
+    }
+
+    #[test]
+    fn alt_p_and_f3_switch_the_model_from_the_chat_and_back() {
+        let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(host_key("F3"), Key::F3);
+        let open = Routed::Nav(NavStep::Open(Screen::Models));
+        let models = KeyFacts { screen: Screen::Models, ..KeyFacts::default() };
+        for (key, alt) in [(Key::Char('p'), true), (Key::Char('\u{3c0}'), true), (Key::F3, false)] {
+            // The web counts Alt as a chord; the terminal does not.
+            for chord in [false, alt] {
+                assert_eq!(route_key(key, alt, chord, NONE, "half a message"), open);
+                let back = Routed::Nav(NavStep::Back);
+                assert_eq!(route_key(key, alt, chord, models.clone(), ""), back);
+            }
+        }
+        assert_eq!(route_key(Key::Char('p'), false, false, NONE, ""), Routed::Composer);
     }
 
     #[test]
@@ -5122,6 +5754,61 @@ mod wheel_tests {
         assert_eq!(rows_for_pixels(-3.0), 1);
         assert_eq!(rows_for_pixels(3.0), -1);
     }
+
+    #[test]
+    fn a_scrolled_view_keeps_its_place_as_the_transcript_changes() {
+        // Rows arrive or go below the view: the distance to the end follows.
+        assert_eq!(rebased_offset(10, 100, 160, true, 130), 70);
+        assert_eq!(rebased_offset(70, 160, 150, true, 120), 60);
+        // Following stays following, and only the user goes back to it.
+        assert_eq!(rebased_offset(0, 100, 160, true, 130), 0);
+        assert_eq!(rebased_offset(3, 100, 90, true, 60), 1);
+        // Never past the first row; nothing to scroll when all of it fits.
+        assert_eq!(rebased_offset(65, 100, 40, true, 5), 5);
+        assert_eq!(rebased_offset(10, 100, 4, true, 0), 0);
+        // A narrower window wraps the rows into twice as many.
+        assert_eq!(rebased_offset(10, 100, 200, false, 170), 20);
+    }
+
+    #[test]
+    fn the_first_row_is_as_far_as_the_terminal_scrolls() {
+        assert_eq!(top_offset(100, 35, false), 65);
+        assert_eq!(top_offset(20, 35, false), 0);
+        assert_eq!(top_offset(100, 35, true), 99, "the web's rows differ in height");
+    }
+
+    #[test]
+    fn the_wheel_moves_a_list_a_row_a_step_and_waits_for_an_answer() {
+        let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut host, _client) = link();
+        let ids: Vec<uuid::Uuid> = (1..=9).map(uuid::Uuid::from_u128).collect();
+        let sessions = ids.iter().map(|id| teumi_mobile_core::SessionMetaWire {
+            forked_from: None,
+            id: *id,
+            title: format!("s{id}"),
+            created_at: String::new(),
+            updated_at: String::new(),
+            message_count: 1,
+            task_branch: None,
+            task_state: None,
+            working_dir: None,
+            pinned: false,
+        });
+        let mut snapshot = ViewModelSnapshot { sessions: sessions.collect(), ..Default::default() };
+        snapshot.session_rows = snapshot.sessions.iter().map(|s| s.title.clone()).collect();
+        host.push(&snapshot);
+        host.nav_step(NavStep::Open(Screen::Sessions));
+        host.wheel_steps(-3, 3);
+        assert_eq!(host.nav.selected_session(), Some(ids[3]), "one row a step, not three");
+        host.wheel_steps(1, 3);
+        assert_eq!(host.nav.selected_session(), Some(ids[2]));
+        // While it asks about this session, the wheel does not pick another.
+        host.nav_step(NavStep::AskDelete(2));
+        assert!(host.nav.confirming());
+        host.wheel_steps(-4, 3);
+        assert_eq!(host.nav.selected_session(), Some(ids[2]));
+        assert_eq!(scroll_offset(), 0, "the chat behind the list stays");
+    }
 }
 
 #[cfg(test)]
@@ -5282,8 +5969,9 @@ mod view_floor_tests {
     fn a_note_lasts_two_seconds_and_an_error_never_expires() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let start = Instant::now();
-        assert!(!note_expired(start, start + Duration::from_millis(1999)));
-        assert!(note_expired(start, start + Duration::from_millis(2000)));
+        assert!(!note_expired("saved", start, start + Duration::from_millis(1999)));
+        assert!(note_expired("saved", start, start + Duration::from_millis(2000)));
+        assert!(!note_expired("posted: https://x", start, start + Duration::from_secs(19)));
 
         let raw = ViewModelSnapshot {
             last_note: Some("task created".into()),
@@ -5294,6 +5982,18 @@ mod view_floor_tests {
         let expired = shown_copy(&raw, 0, true);
         assert_eq!(expired.last_note, None);
         assert_eq!(expired.last_error.as_deref(), Some("refused"));
+    }
+
+    #[test]
+    fn the_yolo_notice_carries_no_error_mark() {
+        let row = |text: &str| {
+            let snapshot =
+                ViewModelSnapshot { last_error: Some(text.into()), ..Default::default() };
+            note_rows(&Model::from_snapshot(&snapshot)).pop().unwrap()
+        };
+        assert_eq!(row("refused"), format!("{ERROR_MARK}refused"));
+        assert_eq!(row(teumi_view::YOLO_FIRST_RUN_NOTE), teumi_view::YOLO_FIRST_RUN_NOTE);
+        assert_eq!(note_token(teumi_view::YOLO_FIRST_RUN_NOTE), style_token(Style::Meta));
     }
 
     #[test]

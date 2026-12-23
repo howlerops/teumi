@@ -140,11 +140,6 @@ pub fn launch_with(args: &[OsString], extra_env: &[(&str, OsString)]) -> i32 {
     }
 }
 
-/// `teumi app ...` with no interception: the app's own arguments.
-pub fn launch(args: &[OsString]) -> i32 {
-    launch_with(args, &[])
-}
-
 /// Start the app for a mapped request (see [`request_from_cli`]): print the
 /// notes for old flags first, then launch.
 pub fn launch_request(request: &AppRequest) -> i32 {
@@ -196,7 +191,7 @@ pub struct AppRequest {
 /// - `--provider`, `--model`, `--working-dir`, `--sessions-dir`: the app passes
 ///   them to a server it starts. With `--connect` no server is started, so
 ///   they are dropped with a note.
-/// - `--yolo` / `--approve-all`, `--effort`, `--goal`, `--agent`, `--sandbox`,
+/// - `--approval-mode` (also `--yolo` / `--approve-all`), `--effort`, `--goal`, `--agent`, `--sandbox`,
 ///   `--allow`, `--deny`: the app's own config flags (`--sandbox bubblewrap`
 ///   is `--sandbox bwrap`).
 /// - `--verbose`: `RUST_LOG=debug` for the server the app starts (unless set).
@@ -240,7 +235,7 @@ pub(crate) fn request_from_cli(cli: &crate::Cli, rust_log: Option<&OsStr>) -> Ap
     let remote = cli.connect.is_some();
 
     let working_dir = cli.working_dir.as_os_str();
-    let working_dir_typed = working_dir != OsStr::new(".");
+    let working_dir_typed = cli.working_dir_typed;
     if remote {
         if cli.provider.is_some() || cli.model.is_some() || cli.pair || cli.no_pair {
             notes.push(
@@ -257,7 +252,7 @@ pub(crate) fn request_from_cli(cli: &crate::Cli, rust_log: Option<&OsStr>) -> Ap
     } else {
         if cli.provider.is_some() || cli.model.is_some() {
             notes.push(
-                "note: --provider, --model and --pair apply when teumi app starts the server; a running server keeps its own"
+                "note: --provider, --model and --pair apply when teumi app starts the server; a server named by TEUMI_URL keeps its own"
                     .into(),
             );
         }
@@ -285,8 +280,13 @@ pub(crate) fn request_from_cli(cli: &crate::Cli, rust_log: Option<&OsStr>) -> Ap
         }
     }
 
-    if cli.approve_all || cli.yolo {
-        args.push("--yolo".into());
+    match cli.approval_flag() {
+        None => {}
+        Some(teumi_core::ApprovalMode::ApproveAll) => args.push("--yolo".into()),
+        Some(mode) => {
+            args.push("--approval-mode".into());
+            args.push(mode.word().into());
+        }
     }
     if let Some(effort) = &cli.effort {
         args.push("--effort".into());
@@ -508,7 +508,9 @@ mod tests {
     }
 
     fn mapped(line: &[&str], rust_log: Option<&str>) -> AppRequest {
-        let cli = Cli::try_parse_from(line).expect("parses");
+        let mut cli = Cli::try_parse_from(line).expect("parses");
+        // As `main` does before it hands the line to the app.
+        cli.resolve_working_dir();
         request_from_cli(&cli, rust_log.map(OsStr::new))
     }
 
@@ -663,6 +665,14 @@ mod tests {
                 None
             ))[1],
             "--yolo"
+        );
+        assert_eq!(
+            words(&mapped(&["teumi", "--approval-mode", "ask"], None)),
+            ["--new", "--approval-mode", "ask"]
+        );
+        assert_eq!(
+            words(&mapped(&["teumi", "--approval-mode", "yolo"], None)),
+            ["--new", "--yolo"]
         );
     }
 

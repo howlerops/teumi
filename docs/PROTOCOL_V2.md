@@ -434,11 +434,26 @@ Welcome { server_version, protocol, commands?: [name] }
   show them in the slash popup after the built-ins, send a `/name` line only
   for a listed name, and show the local unknown-command notice for any other
   `/word`. Absent (an older server) reads as none. The list is read once per
-  connection.
+  connection. `welcome.command_rows` (section 15) replaces it where present.
 
 Persisted meta (`SessionMeta.forked_from`, store `{id}.meta.json`): the
 parent id and the kept turn count. Absent on sessions that were not forked,
 so older meta files load unchanged.
+
+Approval mode (additive):
+
+```
+Welcome { approval_mode?: "ask" | "yolo" | "deny" }
+SessionMeta.approval_mode?: "ask" | "deny"          // store only
+```
+
+- `welcome.approval_mode` is the mode a session this client creates starts in, so a
+  client can show it before the first session exists. For a remote client it is `ask`
+  when yolo is only the default. Absent on older servers: show nothing.
+- The meta key keeps a stricter mode across resume, fork and handoff. It is absent in
+  yolo, and an unknown word reads as `ask`.
+- A session put back to `ask` because a remote client acted in it sends the usual
+  `config_changed` frame and a `note`.
 
 ## 10. Team stage notes (F1, additive)
 
@@ -521,3 +536,221 @@ Release assets: `teumi-<target>.tar.gz` (`teumi`, `teumi-app-tui`) and, for the
 transition, `modron-<target>.tar.gz` (`modron`, `modron-app-tui`, copies of the
 new binaries) so that an installed `modron upgrade` keeps working;
 `SHA256SUMS` covers both.
+
+## 13. Background shell commands (additive)
+
+A `bash` call with `background: true`, or one that outlives its `timeout_ms`,
+runs on beside the agent. The session's list is one value, always sent whole:
+
+```
+{"type":"jobs_changed","jobs":[{"id":"bg1","command":"cargo test",
+ "started_unix":1797980000,"log":"/run/user/1000/teumi-relay/x.log",
+ "state":{"kind":"running"}}]}
+```
+
+- `state` is `{"kind":"running"}`, `{"kind":"exited","code":0}` (`code` null
+  when a signal ended it) or `{"kind":"stopped"}` (a client stopped it).
+  `ended_unix` is set once it is not running.
+- Server frame `JobsChanged { jobs }` on every start and end;
+  `LiveState.jobs` on attach (omitted when empty). Effect: SET the command
+  rows of the tasks screen and the status line's `N in background`.
+- `GetJobOutput { session_id, job }` is answered to the requester by
+  `JobOutput { job, text, cut }`: the last 16 KB of the log without terminal
+  escapes. Effect: the output under the selected row.
+- `StopJob { session_id, job }` ends its process group; `JobsChanged`
+  follows. An unknown or ended command is an `Error` to the requester.
+- Both requests are session-scoped and Owner-only over a relayed tunnel.
+
+A command that ends sends `Notify` (`done` for exit 0, else `failed`, text
+`background command bg1 finished` or `... failed`; never the command line,
+because the text becomes a phone push). If no run is live the server starts
+one for it: its `Task` event begins with `[background command` and shows as a
+harness note. It does not start one after an interrupt, while a plan waits for
+its decision, or for a command a client stopped; the agent then hears of it
+with the next message.
+
+## 14. Session name, pin, export and compaction focus
+
+All additive. The two requests are session-scoped, Owner-only over a relayed
+tunnel, and refused on a share link.
+
+- `UpdateSession { session_id, title?, pinned? }` renames and/or pins; an
+  absent field stays. The title is folded to one line of at most 120
+  characters and may not be empty. Allowed during a run. Answered by a `Note`;
+  the client asks for the list again. `SessionMeta.pinned` (omitted when
+  false) reaches clients in `Sessions`: they list pinned rows first, and
+  `teumi sessions vacuum` keeps them. The last-update time does not change.
+- `ExportSession { session_id }` is answered to the requester by
+  `SessionExport { name, markdown }`: a bare file name and the whole log as
+  Markdown, without tool output and private (`!!`) commands. Effect: the
+  client saves it as a file. A client never uses `name` as a path.
+- `Compact { session_id, focus? }`: what the summary keeps in detail, at most
+  500 characters.
+- `Notify` on an attached client: an alert when the user is away (the
+  terminal), unless it is about a sub-agent. Clients on the web use push.
+- A `Task` event that begins with `[retry]` (`/retry`) shows as a harness
+  note, like `[background command`.
+
+## 15. Skills, output styles and reload
+
+All additive.
+
+- `welcome.command_rows`: the project commands, then the skills a user may
+  start with `/name`, each `{name, summary?}`. A client that reads it uses it
+  in place of `commands`.
+- `SkillsReq { session_id? }` is answered by `Skills { skills, command_rows }`.
+  A row has `name`, `summary`, `source`, `prompt_tokens` (its line in every
+  request, 0 while hidden), `body_tokens` (when used), `hidden`,
+  `hidden_by_file` and `command`. Effect: the `/skills` list.
+- `SetSkillHidden { session_id?, name, hidden }` saves `[skills] hidden` in
+  config.toml, applies to every session's next run and is answered by
+  `Skills`. A skill whose file hides it stays hidden.
+- A `Task` event for `/name args` holds the typed line, then
+  `<skill name="...">` and the instructions, then `</skill>` as its last line.
+  Clients show the typed line only (`teumi_types::typed_task`), and settle a
+  pending steer by it.
+- `Personas.styles`: `{name, summary?, source}` per output style.
+  `ConfigPatch.style` switches one (`default` or empty clears; an unknown name
+  rejects the patch) and `LiveState.style` names the current one.
+- `Reload {}` rebuilds agents, permissions, hooks, skills and MCP servers and
+  is answered by `Reloaded { text, command_rows }`, or by `Error` with nothing
+  changed. Effect: `text` as a note.
+
+`SkillsReq` is Owner-only for the tunnel's own session; `SetSkillHidden` and
+`Reload` act on the whole server and are refused through a tunnel. All three
+are refused on a share link.
+
+## 16. Rewind and the session tree
+
+All additive.
+
+- `RewindPointsReq { session_id }` is answered by `RewindPoints { session_id,
+  points }`: the conversation's messages, newest first, then the branches that
+  earlier rewinds left. A point has `at` (what `Rewind` takes), `text` (one
+  line, cut), `turn` (0 for a branch), `branch?` (how many messages a branch
+  holds) and `files` (how many differ now from then). Effect: the `/rewind` list.
+- `Rewind { session_id, at, conversation, files }` goes back to just before log
+  event `at`. Refused while a run is active, and for a session handed to
+  another host. Answered by `Rewound { session_id, text, prompt? }`: `text` as
+  a note, `prompt` (the message the conversation is back before) into an empty
+  composer.
+- After a rewind every attached client gets a `Snapshot` it did not ask for,
+  with a new `last_seq`. It replaces the transcript.
+- `Snapshot.events` is the conversation as it stands. What a rewind left is not
+  in it, and a `Checkpoint` in it has no file content.
+- `SessionEvent::Rewound { at?, files?, note? }`: `files` are the paths put
+  back, shown as a transcript note. `at` names a place in the stored log and is
+  absent in a snapshot. `note` is what the model is told when the files and the
+  conversation no longer match.
+
+The stored log only grows. Each event follows the one before it, except that
+`Rewound { at }` follows whatever event `at` followed, so the log is a tree and
+a later rewind can return to a branch (`teumi_types::branch`). Before files are
+put back, their present content is stored as `Checkpoint` events, so the files
+of a branch return with it.
+
+Both requests are Owner-only for the tunnel's own session and are refused on a
+share link.
+
+## 17. Remembered commands and session secrets
+
+All additive.
+
+- `Decision::AllowCommand` (`allow_command`) allows the call and remembers its
+  command for the project. Clients offer it, before `deny`, only for a `bash`
+  call that `teumi_types::remember::offer` has entries for, given
+  `LiveState.remembered`; an absent `remembered` means the server keeps none.
+  Its label names the entries (`always allow cargo test in this project`).
+- The server resolves it as `ApprovalResolved { decision: allow_once }`, a word
+  every client knows, then publishes `ConfigChanged` with
+  `patch.remembered`, the project's whole list. When the command cannot be
+  remembered it still runs, and a `Note` says why it will ask again.
+- `SetConfig { patch: { forget_command } }` removes one entry; the echo carries
+  `remembered`. Effect of both: the commands listed in settings, and what the
+  waiting approvals offer.
+- `SetSecret { session_id, name, value? }` sets a session secret, or takes it
+  away when `value` is absent. Answered by a `Note`, or an `Error` that says why
+  not. Every client gets `ConfigChanged` with `patch.secrets`, the names.
+  `LiveState.secrets` has them too. No frame ever carries a value back.
+- From then on every frame of the session has the value replaced by
+  `[secret <name>]`. When the value already stood in the conversation, attached
+  clients get a `Snapshot` they did not ask for, without it.
+
+On a tunnel `allow_command` is Owner-only, unlike the other decisions, and
+refused on a share link. A `SetSecret` with a value is refused for every role,
+since it would pass the bridge; without one it is Owner-only.
+
+## 18. Work beside the conversation
+
+All additive.
+
+- `Btw { session_id, question, earlier? }` asks something on the side, while a
+  run goes on or not. `earlier` is the side conversation so far
+  (`{ question, answer }` each), which the client holds: the server keeps
+  nothing, and the session's log gets only the cost. Answered to the asker by
+  `BtwAnswer { question, answer, error? }`. Effect: the side conversation,
+  which stands in for the transcript while it is open.
+- `Recap { session_id }` is answered by a `Note`: where the conversation
+  stands, in one sentence.
+- `Handoff { session_id, focus? }` makes a fresh session whose log starts with a
+  summary of this one, written with `focus` in mind, on the same model, effort
+  and style. Answered by `HandoffReady { session_id, text }`: the client
+  attaches to `session_id`, the fresh one, and shows `text` as a note. Refused
+  for a task's session, which stays in its worktree.
+- `Subtask { session_id, task }` gives `task` to a copy of the session's agent
+  that knows the conversation so far, at most four at a time. Answered by a
+  `Note`. It is a swarm row (`steer_agent`, `kill_agent`) and a session of its
+  own, goes on when the session's run ends or is interrupted, may ask for
+  approvals at any time, and settles with `agent_finished`. Its result joins the
+  conversation as a message that starts with `[subtask finished]`: at once
+  between runs, before the next model request during one.
+- `Pause { session_id, paused }` holds the session's agent and every sub-agent
+  before their next model request or tool call, or lets them go on. Refused
+  while nothing runs. Every client gets `PauseChanged { paused }`, and
+  `LiveState.paused` says it too. Interrupting, a new run, and the end of a run
+  with no subtask left beside it lift the hold.
+
+On a tunnel all of them are Owner-only and refused on a share link, but for
+`Handoff`, which is refused for every role like `new_session`: a tunnel serves
+one session.
+
+## 19. Review and diff
+
+All additive. `what` names a change as the user types it: a pull request
+(`#12`, `12` or its URL), a branch (against the commit it left the default
+branch at), a commit, or a range. Nothing: the uncommitted changes and new
+files, or the branch when there are none.
+
+- `Review { session_id, what }` starts a reviewer with a fresh context on that
+  change. `what` may start with `security`, and may end with a note for the
+  reviewer. Answered by a `Note`, or by an `Error` when there is no such change.
+  It works like a `Subtask` (section 18): a swarm row, and a result that joins
+  the conversation as a message, here one that starts with `[review finished]`
+  and numbers the findings, the worst first. A change that is not checked out is
+  read in a worktree of its own, where the reviewer runs nothing.
+- `DiffReq { session_id, what }` is answered to the asker by
+  `Diff { title, diff, cut }`: what the change is and its unified diff, up to
+  400 KB; `cut` says that there is more. Effect: the diff screen. The notes a
+  user pins there stay in the client and go out as an ordinary message.
+
+On a tunnel both are Owner-only and refused on a share link.
+
+## 20. Pages and feedback
+
+All additive. `session_id` is absent before the first message of a client.
+
+- `PageReq { session_id?, page }` is answered to the asker by
+  `Page { title, text }`: lines of text, where a line that starts with `# ` is a
+  heading. Effect: the reader screen (the diff screen without notes). `page` is
+  `release_notes`: what the last ten releases changed, from GitHub.
+- `Feedback { session_id?, text }` prepares feedback about Teumi and posts
+  nothing. Answered by `FeedbackDraft { title, body, matches, can_post, note? }`:
+  exactly what would be posted, and up to four issues (`{ number, title, open }`)
+  that share its words. `note` says why it could not look. `can_post` is whether
+  the server's `gh` is signed in. Effect: a list to pick from.
+- `SendFeedback { session_id?, title, body, issue? }` posts it, as a comment on
+  `issue` or as a new issue, under the user's GitHub name. A client sends it
+  only for a row the user picked. Answered by a `Note` with the link. Without
+  `gh` the server opens the browser on the issue form, filled in.
+
+On a tunnel all three are Owner-only and refused on a share link.

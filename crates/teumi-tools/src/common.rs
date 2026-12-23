@@ -142,10 +142,8 @@ pub(crate) fn claim_gate(ctx: &ToolCtx, path: &Path) -> std::result::Result<(), 
 /// Gate for `write` and `edit`: returns the resolved path to write, or the
 /// message to report. Refuses symlink-mediated escapes out of the workspace
 /// and protected targets; plain absolute paths outside it are not refused.
-pub(crate) fn check_write_path(
-    working_dir: &Path,
-    raw: &str,
-) -> std::result::Result<PathBuf, String> {
+pub(crate) fn check_write_path(ctx: &ToolCtx, raw: &str) -> std::result::Result<PathBuf, String> {
+    let working_dir = &ctx.working_dir;
     let tool_path =
         resolve_tool_path(working_dir, raw).map_err(|e| format!("cannot resolve `{raw}`: {e}"))?;
     let canonical_wd =
@@ -155,10 +153,14 @@ pub(crate) fn check_write_path(
             "path resolves outside the workspace through a symlink: {raw}"
         ));
     }
-    if is_protected_path(&tool_path.path, &canonical_wd) {
+    if is_protected_path(&tool_path.path, &canonical_wd)
+        && teumi_core::instructions::may_write(ctx.session_id, raw).as_ref()
+            != Some(&tool_path.path)
+    {
         return Err(format!(
-            "`{raw}` is write-protected (instruction/memory source); \
-             edit it yourself outside the agent"
+            "`{raw}` is write-protected (it steers the agent). Only a run the user starts with \
+             `/init` (AGENTS.md) or `/learn` (.teumi/skills) may write it; otherwise the user \
+             edits it, so show them the text"
         ));
     }
     Ok(tool_path.path)
@@ -224,10 +226,14 @@ pub(crate) fn tool_err(
 /// A `WalkBuilder` used by `glob` and `grep`: skips hidden entries, honors
 /// `.gitignore` even outside git repositories, and never descends into
 /// build/vendor directories.
-pub(crate) fn walk_builder(root: &Path) -> ignore::WalkBuilder {
+/// `enter` decides about each entry that is left (below the root).
+pub(crate) fn walk_builder_with(
+    root: &Path,
+    enter: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
+) -> ignore::WalkBuilder {
     let mut builder = ignore::WalkBuilder::new(root);
     builder.hidden(true).git_ignore(true).require_git(false);
-    builder.filter_entry(|entry| {
+    builder.filter_entry(move |entry| {
         if entry.depth() == 0 {
             return true;
         }
@@ -235,7 +241,7 @@ pub(crate) fn walk_builder(root: &Path) -> ignore::WalkBuilder {
             && SKIPPED_DIRS
                 .iter()
                 .any(|d| entry.file_name().to_string_lossy() == *d);
-        !skip
+        !skip && enter(entry)
     });
     builder
 }
@@ -370,6 +376,20 @@ async fn create_unique_temp(target: &Path) -> std::io::Result<(PathBuf, tokio::f
 
 /// A tool context whose engine carries a real (empty) registry, so the
 /// read gate is live. Tests only.
+/// Keep what files held before the step this call just finished, for
+/// `/rewind`. A failure costs only that, never the call.
+pub(crate) async fn record_prior_files(
+    ctx: &teumi_core::ToolCtx,
+    files: Vec<teumi_core::rewind::PriorFile>,
+) {
+    let (Some(engine), Some(session)) = (&ctx.engine, ctx.session_id) else {
+        return;
+    };
+    if let Err(e) = engine.record_prior_files(session, files).await {
+        tracing::warn!(error = %e, "cannot record files for /rewind");
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn gated_ctx(dir: &Path) -> teumi_core::ToolCtx {
     use std::collections::HashMap;
