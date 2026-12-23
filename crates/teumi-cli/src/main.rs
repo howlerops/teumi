@@ -1073,22 +1073,23 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             teumi_core::credential_overlay::enable();
             teumi_server::rc::refresh_portal_credentials_logged(bridge, token).await;
         }
-        let mcp = spawn_mcp_servers(&cfg, &working_dir).await?;
+        let mcp = spawn_mcp_servers(&cfg, &working_dir).await;
         // No usable provider is not fatal here: the app opens its first-run
         // setup against this server (see `serve_provider_setup`).
-        let agent = build_agent_opt(
+        let mut agent = build_agent_opt(
             &cli,
             &cfg,
             false,
             AgentSinks::for_mode(RunMode::HEADLESS),
-            &mcp,
+            &mcp.tools,
             true,
         )?;
+        agent.engine.config.mcp = Arc::new(mcp.status);
         let provider_setup = serve_provider_setup(&agent.engine);
         if let Some(setup) = &provider_setup {
             eprintln!("note: {} (the app opens its setup)", setup.reason);
         }
-        let mcp: SharedMcp = Arc::new(std::sync::Mutex::new(Arc::new(mcp)));
+        let mcp: SharedMcp = Arc::new(std::sync::Mutex::new(Arc::new(mcp.tools)));
         let provider_reloader = serve_provider_reloader(&cli, Arc::clone(&mcp));
         let workspace_reloader = serve_workspace_reloader(&cli, mcp);
         return teumi_server::run_serve(
@@ -1251,7 +1252,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     };
 
     let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let mcp = spawn_mcp_servers(&cfg, &working_dir).await?;
+    let mcp = spawn_mcp_servers(&cfg, &working_dir).await;
     let agent = build_agent_with(
         &cli,
         &cfg,
@@ -1261,7 +1262,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         } else {
             RunMode::HEADLESS
         }),
-        &mcp,
+        &mcp.tools,
     )?;
     let compaction_tail_messages = agent.engine.config.compaction.tail_messages;
 
@@ -2163,8 +2164,9 @@ fn serve_workspace_reloader(cli: &Cli, mcp: SharedMcp) -> teumi_server::Workspac
                 anyhow::bail!("{problem}");
             }
             let cfg = config::load();
-            let fresh = Arc::new(spawn_mcp_servers(&cfg, &cli.working_dir).await?);
-            let agent = build_agent_opt(
+            let set = start_mcp_servers(&cfg, &cli.working_dir).await;
+            let fresh = Arc::new(set.tools);
+            let mut agent = build_agent_opt(
                 &cli,
                 &cfg,
                 false,
@@ -2176,6 +2178,7 @@ fn serve_workspace_reloader(cli: &Cli, mcp: SharedMcp) -> teumi_server::Workspac
                 fresh.iter().map(|r| r.server.as_str()).collect();
             let (mcp_servers, mcp_tools) = (servers.len(), fresh.len());
             *mcp.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+            agent.engine.config.mcp = Arc::new(set.status);
             Ok(teumi_server::WorkspaceReload {
                 engine: agent.engine,
                 mcp_servers,
@@ -2632,13 +2635,13 @@ async fn run_daemon(action: DaemonAction, cli: &Cli, cfg: &config::Config) -> an
                 return Ok(());
             }
             // Build the engine with the current config.
-            let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await?;
+            let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await;
             let agent = build_agent_with(
                 cli,
                 cfg,
                 false,
                 AgentSinks::for_mode(RunMode::HEADLESS),
-                &mcp,
+                &mcp.tools,
             )?;
             let daemon = teumi_daemon::Daemon::new(agent.engine);
             println!("starting daemon (ctrl+c to stop)…");
@@ -2655,51 +2658,112 @@ pub struct McpRegistration {
     pub info: teumi_mcp::McpToolInfo,
 }
 
-/// Spawn every configured MCP server and collect its tools (Phase 5a).
-/// Per-server schema cost is enforced here — a server whose tools would
-/// fatten the prompt past its budget is refused with an actionable error.
-async fn spawn_mcp_servers(
-    cfg: &config::Config,
-    working_dir: &Path,
-) -> anyhow::Result<Vec<McpRegistration>> {
+/// What starting the MCP servers came to.
+#[derive(Default)]
+pub struct McpSet {
+    pub tools: Vec<McpRegistration>,
+    pub status: Vec<teumi_core::McpServerStatus>,
+}
+
+/// Start every configured MCP server, all at once, and collect their tools
+/// (Phase 5a). One that does not start, wants a sign-in or costs more than its
+/// budget is left out and says why; the others and the run go on.
+async fn spawn_mcp_servers(cfg: &config::Config, working_dir: &Path) -> McpSet {
+    let set = start_mcp_servers(cfg, working_dir).await;
+    for status in &set.status {
+        let reason = match &status.state {
+            teumi_core::McpState::Ready { .. } => continue,
+            teumi_core::McpState::SignIn => format!(
+                "it wants a sign-in: `teumi mcp login {}`, or /mcp login in the app",
+                status.name
+            ),
+            teumi_core::McpState::Failed { reason } => reason.clone(),
+        };
+        eprintln!("note: MCP server `{}` is left out: {reason}", status.name);
+    }
+    set
+}
+
+async fn start_mcp_servers(cfg: &config::Config, working_dir: &Path) -> McpSet {
     // Teumi's own [mcp.servers] first, then project servers the user trusted
     // for this workspace (V1). A name clash keeps the config entry. The
     // workspace is the effective working dir (`--working-dir`), never the
     // process cwd.
-    let mut servers: Vec<(String, config::McpServerConfig)> = cfg
+    let mut servers: Vec<(String, config::McpServerConfig, bool)> = cfg
         .mcp
         .as_ref()
         .map(|mcp| {
             mcp.servers
                 .iter()
-                .map(|(n, s)| (n.clone(), s.clone()))
+                .map(|(n, s)| (n.clone(), s.clone(), false))
                 .collect()
         })
         .unwrap_or_default();
     let configured = mcp_trust::configured_names(cfg);
-    servers.extend(mcp_trust::trusted_servers(working_dir, &configured));
-    let mut out = Vec::new();
-    for (name, server) in &servers {
-        let (handle, tools) = connect_mcp_server(name, server).await?;
-        let total: u64 = tools.iter().map(|t| t.schema_tokens).sum();
-        let cap = server.max_schema_tokens.unwrap_or(20_000);
-        if total > cap {
-            return Err(anyhow::anyhow!(
-                "MCP server `{name}` tool schemas cost {total} est. tokens (cap {cap}) — \
-                 drop tools from the server or raise max_schema_tokens"
-            ));
-        }
-        tracing::info!(server = %name, tools = tools.len(), schema_tokens = total,
-            "mcp server ready");
-        for info in tools {
-            out.push(McpRegistration {
-                server: name.clone(),
-                handle: Arc::clone(&handle),
-                info,
+    let trusted = mcp_trust::trusted_servers(working_dir, &configured);
+    servers.extend(trusted.into_iter().map(|(n, s)| (n, s, true)));
+    let started: Vec<_> = servers
+        .into_iter()
+        .map(|(name, server, from_project)| {
+            let task = tokio::spawn({
+                let (name, server) = (name.clone(), server.clone());
+                async move { connect_mcp_server(&name, &server).await }
             });
-        }
+            (name, server, from_project, task)
+        })
+        .collect();
+    let mut set = McpSet::default();
+    for (name, server, from_project, task) in started {
+        let connected = task.await.unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+        let state = match connected {
+            Ok((handle, tools)) => {
+                let total: u64 = tools.iter().map(|t| t.schema_tokens).sum();
+                let cap = server.max_schema_tokens.unwrap_or(20_000);
+                if total > cap {
+                    teumi_core::McpState::Failed {
+                        reason: format!(
+                            "its tool schemas cost {total} est. tokens (cap {cap}): drop tools \
+                             from the server or raise max_schema_tokens"
+                        ),
+                    }
+                } else {
+                    tracing::info!(server = %name, tools = tools.len(), schema_tokens = total,
+                        "mcp server ready");
+                    let names = tools.iter().map(|t| t.name.clone()).collect();
+                    set.tools
+                        .extend(tools.into_iter().map(|info| McpRegistration {
+                            server: name.clone(),
+                            handle: Arc::clone(&handle),
+                            info,
+                        }));
+                    teumi_core::McpState::Ready {
+                        tools: names,
+                        tokens: total,
+                    }
+                }
+            }
+            Err(e) if e.is::<teumi_mcp::NeedsSignIn>() => teumi_core::McpState::SignIn,
+            Err(e) => teumi_core::McpState::Failed {
+                reason: e.to_string(),
+            },
+        };
+        let signed_in = server.url.as_deref().is_some_and(|url| {
+            mcp_sign_ins().is_some_and(|store| store.load(&name, url).is_some())
+        });
+        set.status.push(teumi_core::McpServerStatus {
+            remote: server.url.is_some(),
+            from_project,
+            signed_in,
+            state,
+            name,
+        });
     }
-    Ok(out)
+    set
+}
+
+/// Where browser sign-ins to MCP servers are kept.
+fn mcp_sign_ins() -> Option<teumi_mcp::oauth::TokenStore> {
+    teumi_mcp::oauth::TokenStore::default_store().ok()
 }
 
 /// The selector plus the auth-fallback candidates derived alongside it
@@ -3513,7 +3577,13 @@ async fn connect_mcp_server(
             .unwrap_or_default()
             .into_iter()
             .collect();
-        return teumi_mcp::McpServerHandle::connect_http(name, url, &headers).await;
+        return teumi_mcp::McpServerHandle::connect_http_signed_in(
+            name,
+            url,
+            &headers,
+            mcp_sign_ins(),
+        )
+        .await;
     }
     let env: Vec<(String, String)> = server.env.clone().unwrap_or_default().into_iter().collect();
     let args = server.args.clone().unwrap_or_default();
@@ -3616,7 +3686,7 @@ async fn run_bench(
         anyhow::bail!("--models parsed to an empty list");
     }
     let suite = bench_suite();
-    let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await?;
+    let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await;
 
     // Multi-provider support: each model's provider comes from the catalog;
     // the union of providers is built once. Free tiers all speak
@@ -3704,7 +3774,7 @@ async fn run_bench(
                 cfg,
                 false,
                 AgentSinks::for_mode(RunMode::HEADLESS),
-                &mcp,
+                &mcp.tools,
             )?;
             // Re-wire the engine onto the multi-provider map (the builder
             // only registers the run's default provider).
@@ -3971,7 +4041,7 @@ async fn run_team_cli(
     // Refused before any provider or MCP server is set up.
     opts.check().map_err(anyhow::Error::msg)?;
     let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await?;
+    let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await;
     let agent = build_agent_with(
         cli,
         cfg,
@@ -3981,7 +4051,7 @@ async fn run_team_cli(
         } else {
             RunMode::HEADLESS
         }),
-        &mcp,
+        &mcp.tools,
     )?;
     let summary = agent.engine.run_team(task, opts).await?;
     println!("{}", summary.answer);
@@ -3995,13 +4065,13 @@ async fn run_team_cli(
 
 async fn run_chat(cli: &Cli, cfg: &config::Config) -> anyhow::Result<()> {
     use std::io::Write as _;
-    let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await?;
+    let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await;
     let agent = build_agent_with(
         cli,
         cfg,
         true,
         AgentSinks::for_mode(RunMode::INTERACTIVE_STREAM),
-        &mcp,
+        &mcp.tools,
     )?;
     println!("teumi chat — one session, streaming answers. /exit or Ctrl-D to quit.");
     if let Some(tag) = crate::upgrade::startup_update_notice() {
