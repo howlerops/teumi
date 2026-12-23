@@ -54,7 +54,7 @@ pub fn provider_registry() -> Vec<ProviderInfo> {
             provider_id: "google",
             env_var: "GEMINI_API_KEY",
             key_url: "https://aistudio.google.com/apikey",
-            note: "free tier (2.5 Flash, 1M context)",
+            note: "free tier (Flash models, 1M context)",
         },
         ProviderInfo {
             name: "Groq",

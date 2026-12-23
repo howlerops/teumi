@@ -421,7 +421,7 @@ fn with_nothing_chosen_the_bar_names_the_lead_or_says_the_router_picks() {
     let rig = Rig::new(&BOTH, "");
     let mut s = rig.serve(&[]);
     s.new_session();
-    s.ask("say hi").all("google/gemini-4-argon");
+    s.ask("say hi").all("google/gemini-4-carbon");
     drop(s);
 
     let mut s = rig.serve(&["--no-pair"]);
@@ -458,11 +458,11 @@ fn a_chosen_model_answers_every_turn() {
     drop(s);
 
     // The flag wins over the config's lead; the lead wins over a default.
-    let lead = "default_model = \"glm-5.4\"\n[pair]\nlead = \"gemini-4-argon\"\n";
+    let lead = "default_model = \"glm-5.4\"\n[pair]\nlead = \"gemini-4-carbon\"\n";
     let lead = Rig::new(&BOTH, lead);
     let mut s = lead.serve(&[]);
     s.new_session();
-    s.ask("say hi").all("google/gemini-4-argon");
+    s.ask("say hi").all("google/gemini-4-carbon");
     drop(s);
     let mut s = lead.serve(&["--model", "glm-5.4"]);
     s.new_session();
@@ -499,6 +499,33 @@ fn a_default_saved_in_the_app_holds_after_a_restart() {
     s.ask("implement a parser").all("zai/glm-5.3-flash");
 }
 
+/// A saved model its provider took away runs on its successor, a family word
+/// on the family's newest model, and the picker takes both.
+#[test]
+fn retired_and_short_names_run_on_todays_model() {
+    let retired = "default_model = \"gemini-4-argon\"\ndefault_provider = \"google\"\n";
+    let rig = Rig::new(&BOTH, retired);
+    let mut s = rig.serve(&["--no-pair"]);
+    s.new_session();
+    s.ask("say hi").all("google/gemini-4-carbon");
+    s.app()
+        .set_config(ConfigPatch {
+            model: Some("gemini-3.7-flash".into()),
+            ..ConfigPatch::default()
+        })
+        .unwrap();
+    wait(s.app(), "the successor", |s| s.model == "gemini-3.8-flash");
+    s.ask("say hi").all("google/gemini-3.8-flash");
+    drop(s);
+    assert!(rig
+        .read_log()
+        .contains("gemini-4-argon is no longer offered by google; using gemini-4-carbon instead"));
+
+    let mut s = rig.serve(&["--model", "carbon"]);
+    s.new_session();
+    s.ask("say hi").all("google/gemini-4-carbon");
+}
+
 /// One name, two providers: the request goes to the one that was chosen.
 #[test]
 fn a_name_two_providers_serve_goes_to_the_chosen_one() {
@@ -525,7 +552,7 @@ fn a_default_nobody_can_serve_gives_way_and_is_not_shown() {
     let rig = Rig::new(&["google"], config);
     let mut s = rig.serve(&[]);
     s.new_session();
-    s.ask("say hi").all("google/gemini-4-argon");
+    s.ask("say hi").all("google/gemini-4-carbon");
 }
 
 /// An agent with a model of its own answers on it; leaving the agent brings
@@ -546,7 +573,7 @@ fn an_agents_model_answers_while_the_agent_is_on() {
         s.agent("");
         assert_eq!(bar(&s.app().state()), before, "no agent");
         let sent = s.ask("implement x").sent;
-        assert_eq!(sent, ["google/gemini-4-argon"]);
+        assert_eq!(sent, ["google/gemini-4-carbon"]);
         s.agent("writer");
         s.pick("glm-5.4");
         s.agent("writer");
@@ -559,14 +586,14 @@ fn an_agents_model_answers_while_the_agent_is_on() {
 #[test]
 fn the_plan_role_is_shown_while_it_applies() {
     let config =
-        format!("{SAVED_CHEAP}[pair]\nenabled = false\n[roles]\nplan = \"gemini-4-argon\"\n");
+        format!("{SAVED_CHEAP}[pair]\nenabled = false\n[roles]\nplan = \"gemini-4-carbon\"\n");
     let rig = Rig::new(&BOTH, &config);
     let mut s = rig.serve(&[]);
     s.new_session();
     s.ask("say hi").all("zai/glm-5.3-flash");
     s.app().set_phase(Phase::Plan).unwrap();
-    wait(s.app(), "the plan role", |s| s.model == "gemini-4-argon");
-    s.ask("say hi").all("google/gemini-4-argon");
+    wait(s.app(), "the plan role", |s| s.model == "gemini-4-carbon");
+    s.ask("say hi").all("google/gemini-4-carbon");
     s.pick("glm-5.4");
     s.ask("say hi").all("zai/glm-5.4");
 }
@@ -582,7 +609,7 @@ fn a_pick_stays_with_its_session() {
     s.pick("glm-5.3-flash");
     s.ask("say hi").all("zai/glm-5.3-flash");
     s.new_session();
-    s.ask("say hi").all("google/gemini-4-argon");
+    s.ask("say hi").all("google/gemini-4-carbon");
     s.open(picked);
     s.ask("say hi").all("zai/glm-5.3-flash");
     drop(s);
@@ -618,12 +645,12 @@ fn a_pick_during_a_run_starts_with_the_next_message() {
 
     s.app().send_message("SLOW say hi").unwrap();
     wait(s.app(), "the running model", |s| {
-        s.running && name(&bar(s)) == "gemini-4-argon"
+        s.running && name(&bar(s)) == "gemini-4-carbon"
     });
     s.app().select_model("glm-5.4").unwrap();
     let now = wait(s.app(), "the pick", |s| s.model == "glm-5.4");
     assert!(now.running, "still the first run");
-    assert_eq!(name(&bar(&now)), "gemini-4-argon");
+    assert_eq!(name(&bar(&now)), "gemini-4-carbon");
     assert_eq!(
         now.last_note.as_deref(),
         Some("model: glm-5.4 from your next message (pinned)")
@@ -634,7 +661,7 @@ fn a_pick_during_a_run_starts_with_the_next_message() {
     }
     assert_eq!(
         rig.models.take(),
-        [("google".into(), "gemini-4-argon".into())]
+        [("google".into(), "gemini-4-carbon".into())]
     );
     s.ask("say hi").all("zai/glm-5.4");
 }
@@ -647,7 +674,7 @@ fn the_bar_names_the_lead_while_a_partner_works() {
     let mut s = rig.serve(&[]);
     s.new_session();
     let asked = s.ask("CALL delegate {\"task\": \"look around\"}");
-    let lead = "google/gemini-4-argon";
+    let lead = "google/gemini-4-carbon";
     assert!(asked.running.iter().all(|m| m == lead), "{asked:?}");
     assert_eq!(asked.sent.first().map(String::as_str), Some(lead));
     assert_eq!(asked.sent.last().map(String::as_str), Some(lead));
@@ -666,12 +693,12 @@ fn a_refused_key_never_swaps_a_picked_model() {
     s.new_session();
     rig.models.refuse.lock().unwrap().insert("google".into());
     let asked = s.ask("say hi");
-    assert_eq!(asked.sent, ["google/gemini-4-argon", "zai/glm-5.4"]);
+    assert_eq!(asked.sent, ["google/gemini-4-carbon", "zai/glm-5.4"]);
     assert_eq!(asked.running.last().map(|m| name(m)), Some("glm-5.4"));
 
-    s.pick("gemini-4-argon");
+    s.pick("gemini-4-carbon");
     let asked = s.ask("say hi");
-    asked.all("google/gemini-4-argon");
+    asked.all("google/gemini-4-carbon");
     let error = s.app().state().last_error.expect("the refusal is shown");
     assert!(error.contains("401"), "{error}");
 

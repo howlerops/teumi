@@ -7,7 +7,7 @@ Everything is optional. Teumi reads `~/.config/teumi/config.toml`, and with no f
 
 ```toml ~/.config/teumi/config.toml
 default_provider = "anthropic"
-default_model = "claude-sonnet-5-5"
+default_model = "claude-sonnet-5-6"
 effort = "medium"
 
 [verify]

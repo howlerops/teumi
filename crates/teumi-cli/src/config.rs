@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     /// Provider id, e.g. "anthropic", "openai-compat", "mock".
     pub default_provider: Option<String>,
-    /// Model name, e.g. "claude-sonnet-5-5".
+    /// Model name, e.g. "claude-sonnet-5-6".
     pub default_model: Option<String>,
     /// Per-turn assembled-context cap (pre-flight token estimate).
     pub max_input_tokens: Option<u64>,
@@ -57,7 +57,7 @@ pub struct Config {
     #[serde(default)]
     pub reasoning_summary: bool,
     /// Output-token cap per model response (reasoning included). Unset =
-    /// the catalog's `max_output_tokens` for the model, else 8192.
+    /// the catalog's limit for the model (at most 64000), else 8192.
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
     /// Fix rounds the reviewer may request per run (default 1).
@@ -143,6 +143,8 @@ pub struct Config {
     pub load_error: Option<String>,
     #[serde(default)]
     pub update: Option<UpdateConfig>,
+    #[serde(default)]
+    pub models: Option<ModelsConfig>,
 }
 
 impl Config {
@@ -158,6 +160,14 @@ impl Config {
             None => Ok(()),
         }
     }
+}
+
+/// `[models]` section.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+pub struct ModelsConfig {
+    /// Ask each provider with an API key for its model list once a day, in
+    /// the background of `teumi serve` (default true).
+    pub refresh: Option<bool>,
 }
 
 /// `[update]` section.
@@ -505,7 +515,7 @@ pub struct PairConfig {
 pub struct RouterConfig {
     /// Cheap-tier model (default: claude-haiku-5-5).
     pub cheap_model: Option<String>,
-    /// Strong-tier model (default: claude-sonnet-5-5).
+    /// Strong-tier model (default: claude-sonnet-5-6).
     pub strong_model: Option<String>,
     /// "learned" (default; corpus centroids with heuristic fallback) or
     /// "heuristic" (rules only).

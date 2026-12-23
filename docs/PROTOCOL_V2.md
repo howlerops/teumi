@@ -234,8 +234,9 @@ ModelWire { id, provider, label, context_window, available, tier }
 PersistDefaultModel { model, provider }        // client, local only
 ```
 
-`ModelsReq` is answered from the router catalog; `available` is true when
-the model's provider is signed in. UI effect: the model picker lists these
+`ModelsReq` is answered from the router catalog and the providers' own lists
+(CONFIG.md, `[models]`), one row per id; `available` is true when the model's
+provider is signed in. UI effect: the model picker lists these
 rows; unavailable rows are shown but cannot be selected.
 
 **The model a session shows** is the server's to say, read from the engine that

@@ -1398,7 +1398,7 @@ impl Default for EngineConfig {
         Self {
             working_dir: PathBuf::from("."),
             system: String::new(),
-            default_model: "claude-sonnet-5-5".to_string(),
+            default_model: "claude-sonnet-5-6".to_string(),
             default_provider: "anthropic".to_string(),
             model_flagged: false,
             max_turns: 40,
