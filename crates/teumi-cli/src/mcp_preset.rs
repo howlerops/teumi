@@ -22,12 +22,25 @@ pub struct Preset {
 }
 
 /// Every preset `teumi mcp add` knows.
-pub const PRESETS: &[Preset] = &[Preset {
-    name: "playwright",
-    command: "npx",
-    args: &["-y", "@playwright/mcp@latest"],
-    about: "browser automation through the Playwright MCP server (needs Node.js; npx fetches it on first run)",
-}];
+pub const PRESETS: &[Preset] = &[
+    Preset {
+        name: "chrome",
+        command: "npx",
+        args: &[
+            "-y",
+            "chrome-devtools-mcp@latest",
+            "--autoConnect",
+            "--no-usage-statistics",
+        ],
+        about: "your own running Chrome, through Google's MCP server (needs Node.js, Chrome 144 or newer, and remote debugging allowed at chrome://inspect/#remote-debugging)",
+    },
+    Preset {
+        name: "playwright",
+        command: "npx",
+        args: &["-y", "@playwright/mcp@latest"],
+        about: "browser automation through the Playwright MCP server (needs Node.js; npx fetches it on first run)",
+    },
+];
 
 /// The preset named `name`, if any.
 pub fn find(name: &str) -> Option<&'static Preset> {
@@ -90,6 +103,70 @@ pub fn with_preset(
         toml::to_string_pretty(&table).map_err(|e| format!("cannot serialize config.toml: {e}"))?;
     verify(&text, preset)?;
     Ok((text, Written::Replaced))
+}
+
+/// Whether the config text has a server entry `name`.
+pub fn has_entry(text: &str, name: &str) -> bool {
+    text.parse::<Table>().is_ok_and(|table| {
+        let servers = table.get("mcp").and_then(|m| m.get("servers"));
+        servers.and_then(|s| s.get(name)).is_some()
+    })
+}
+
+/// Takes the entry `name` out of the config file at `path`. Only an entry that
+/// is a block of its own goes; everything else stays as it was.
+pub fn remove_preset(path: &Path, name: &str) -> anyhow::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let left = without_entry(&text, name).ok_or_else(|| {
+        anyhow!(
+            "take [mcp.servers.{name}] out of {} yourself: it is not a plain block",
+            path.display()
+        )
+    })?;
+    std::fs::write(path, left)?;
+    Ok(())
+}
+
+fn without_entry(text: &str, name: &str) -> Option<String> {
+    let header = format!("[mcp.servers.{name}]");
+    let under = format!("[mcp.servers.{name}.");
+    let mut left = String::new();
+    let mut inside = false;
+    for line in text.split_inclusive('\n') {
+        let start = line.trim_start();
+        if start.starts_with('[') {
+            inside = start.starts_with(&header) || start.starts_with(&under);
+        }
+        if !inside {
+            left.push_str(line);
+        }
+    }
+    if inside {
+        // It was the last block: so was the empty line before it.
+        let end = left.trim_end().len();
+        left.truncate(end);
+        if end > 0 {
+            left.push('\n');
+        }
+    }
+    // The rest has to read the same without the entry.
+    let mut was: Table = text.parse().ok()?;
+    was.get_mut("mcp")?
+        .get_mut("servers")?
+        .as_table_mut()?
+        .remove(name)?;
+    let mut now: Table = left.parse().ok()?;
+    let servers = |table: &Table| -> Table {
+        let servers = table.get("mcp").and_then(|m| m.get("servers"));
+        servers
+            .and_then(Value::as_table)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let same = servers(&was) == servers(&now);
+    was.remove("mcp");
+    now.remove("mcp");
+    (same && was == now).then_some(left)
 }
 
 /// The text block appended for a new entry.
@@ -275,7 +352,10 @@ mod tests {
     fn unknown_preset_names_the_available_ones() {
         let dir = tempdir().expect("tempdir");
         let err = add_preset(&dir.path().join("c.toml"), "nope", false).expect_err("unknown");
-        assert!(err.to_string().contains("available: playwright"), "{err}");
+        assert!(
+            err.to_string().contains("available: chrome, playwright"),
+            "{err}"
+        );
         assert!(!dir.path().join("c.toml").exists());
     }
 }

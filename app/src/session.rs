@@ -912,6 +912,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::Rewind { at, conversation, files } => client.rewind(at, conversation, files),
         UiAction::SetSkillHidden { name, hidden } => client.set_skill_hidden(name, hidden),
         UiAction::Reload => client.reload(),
+        UiAction::Mcp(action, name) => client.mcp(action, name),
         UiAction::ShowSide(open) => {
             client.show_side(open);
             Ok(())

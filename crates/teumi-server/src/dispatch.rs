@@ -409,6 +409,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::PersistRouter { .. }
         | Payload::PersistDefaultModel { .. }
         | Payload::SetSkillHidden { .. }
+        | Payload::Mcp { .. }
         | Payload::Reload {} => Err(SERVER_WIDE),
         Payload::Welcome { .. }
         | Payload::Snapshot { .. }
@@ -1090,6 +1091,17 @@ async fn dispatch_frame(
                     send(ctx, error(request_id, format!("could not save it: {e:#}")));
                 }
             }
+        }
+        Payload::Mcp { action, name } => {
+            let (out, backlog) = (ctx.out.clone(), ctx.backlog.clone());
+            // Seconds to minutes: a sign-in waits for the browser.
+            let say: crate::mcp::Say = Arc::new(move |text| {
+                let frame = reply(request_id, None, Payload::Note { text });
+                enqueue_on(&out, backlog.as_deref(), Outbound::Reply(Box::new(frame)));
+            });
+            answer_later(ctx, state, request_id, None, move |state| async move {
+                crate::mcp::act(&state, action, name, say).await
+            });
         }
         Payload::Reload {} => {
             // MCP servers can take seconds to start: this connection goes on
@@ -3187,6 +3199,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::SkillsReq { .. } => "skills_req",
         Payload::Skills { .. } => "skills",
         Payload::SetSkillHidden { .. } => "set_skill_hidden",
+        Payload::Mcp { .. } => "mcp",
         Payload::Reload {} => "reload",
         Payload::Reloaded { .. } => "reloaded",
         Payload::AuthSetKey { .. } => "auth_set_key",

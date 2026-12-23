@@ -1165,6 +1165,8 @@ pub struct EngineConfig {
     /// The user's skills: their personal folders and the names they hid
     /// from the model. Shared by every session that clones this config.
     pub skills: skills::SkillSettings,
+    /// The MCP servers and how each one stands (`/mcp`).
+    pub mcp: Arc<Vec<McpServerStatus>>,
     /// Shell commands the user allowed for good, per project: a `bash` call
     /// that would be asked about runs when they cover it. An `ask` or `deny`
     /// rule comes first, and deny mode refuses as before.
@@ -1368,6 +1370,7 @@ impl Default for EngineConfig {
             role_prompt: String::new(),
             style: None,
             skills: Default::default(),
+            mcp: Default::default(),
             remembered: Default::default(),
             secrets: Default::default(),
             pause: Default::default(),
@@ -1471,6 +1474,33 @@ impl std::fmt::Debug for Engine {
             .field("config", &self.config)
             .finish()
     }
+}
+
+/// One configured MCP server, as it was when it was last started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpServerStatus {
+    pub name: String,
+    /// Reached over HTTP, else a program on this machine.
+    pub remote: bool,
+    /// From the project's files, else from config.toml.
+    pub from_project: bool,
+    /// The user signed in to it in the browser.
+    pub signed_in: bool,
+    pub state: McpState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpState {
+    Ready {
+        tools: Vec<String>,
+        /// What the tools' descriptions cost when all are read.
+        tokens: u64,
+    },
+    /// It wants a sign-in: `/mcp login <name>`.
+    SignIn,
+    Failed {
+        reason: String,
+    },
 }
 
 /// Marks how long a provider asked to wait, at the end of its error's text:

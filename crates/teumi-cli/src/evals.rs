@@ -560,7 +560,7 @@ pub(crate) async fn run_evals(
     };
     let repeats = repeats.max(1);
 
-    let mcp = crate::spawn_mcp_servers(cfg, &cli.working_dir).await?;
+    let mcp = crate::spawn_mcp_servers(cfg, &cli.working_dir).await;
     let stamp = teumi_types::Timestamp::now()
         .to_rfc3339()
         .replace([':', '+'], "-");
@@ -594,7 +594,7 @@ pub(crate) async fn run_evals(
                 &arm_cfg,
                 false,
                 AgentSinks::for_mode(crate::RunMode::HEADLESS),
-                &mcp,
+                &mcp.tools,
             )?;
             if arm.is_pair()
                 && !agent

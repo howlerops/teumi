@@ -717,6 +717,14 @@ pub enum Payload {
         name: String,
         hidden: bool,
     },
+    /// `/mcp` and `/browser`: act on the MCP servers. `name` is the server's,
+    /// and for `browser` what the user typed. Notes tell how it goes; the
+    /// answer is a `note` or an `error`.
+    Mcp {
+        action: McpAction,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        name: String,
+    },
     /// `/reload`: read config.toml, agents and MCP servers again without a
     /// restart. Answered by `reloaded` or `error` (nothing changed then).
     Reload {},
@@ -1169,6 +1177,20 @@ pub struct CommandWire {
     pub summary: String,
 }
 
+/// What `mcp` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAction {
+    /// Start every server again, reading the config afresh.
+    Reconnect,
+    /// Sign in to a server in the browser of the server's machine.
+    Login,
+    /// Forget that sign-in.
+    Logout,
+    /// `/browser`: give the agent a browser, or take it away.
+    Browser,
+}
+
 /// A page a client can ask for (`page_req`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1185,6 +1207,8 @@ pub enum PageKind {
     Todo,
     /// Versions, settings and the last model calls (`/debug`).
     Debug,
+    /// The MCP servers and how they stand (`/mcp`).
+    Mcp,
 }
 
 /// An issue that may already say what the feedback says.

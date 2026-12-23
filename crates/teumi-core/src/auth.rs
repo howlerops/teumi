@@ -1571,7 +1571,7 @@ pub mod oauth {
     /// port when all are taken — the listener bind then surfaces the
     /// address-in-use error, which is at least honest). The probe releases
     /// the socket; `wait_for_callback` binds it again moments later.
-    fn probe_callback_port() -> u16 {
+    pub fn probe_callback_port() -> u16 {
         for port in CALLBACK_PORT..CALLBACK_PORT + 40 {
             if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
                 return port;
@@ -2205,6 +2205,11 @@ body{background:#f7f7f8;color:#121214}
             .map_err(|e| anyhow!("cannot read /dev/urandom: {e}"))?;
         f.read_exact(&mut buf)?;
         Ok(buf)
+    }
+
+    /// A value nobody can guess, for a sign-in's `state`.
+    pub fn random_token() -> anyhow::Result<String> {
+        Ok(base64url_nopad(&rand_bytes()?))
     }
 
     /// Build the authorize URL the user opens in a browser.
