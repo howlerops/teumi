@@ -317,6 +317,12 @@ pub struct SessionMeta {
     /// and absent on every other session, including all older meta files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<ForkOrigin>,
+    /// The approval mode somebody chose for this session, kept only when it
+    /// is stricter than yolo (`ask` or `deny`), so a resumed session does
+    /// not fall back to a looser default. Absent otherwise. Text, so a word
+    /// from a newer version never makes the row unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<String>,
     /// The user pinned the session (additive): clients list it first and the
     /// clean-up of old sessions leaves it alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

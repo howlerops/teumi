@@ -28,7 +28,7 @@ use teumi_mobile_core::{
     approval_mode_next, connection_label, retrying_label, sandbox_next, ClientError, ConfigPatch,
     ConnectOptions, ConnectionState, Phase, RemoteClient, ViewModelSnapshot, PLAN_DECISION_LABELS,
 };
-use teumi_protocol::SessionMetaWire;
+use teumi_protocol::{ApprovalModeWire, SessionMetaWire};
 use tokio::sync::mpsc::{
     error::TryRecvError, unbounded_channel, UnboundedReceiver, UnboundedSender,
 };
@@ -108,6 +108,10 @@ pub struct LiveOptions {
     /// The config the startup flags ask for, sent in order once a session is
     /// attached (and again after a reconnect), so it applies to future turns.
     pub startup: Vec<ConfigPatch>,
+    /// The marker file of the one-time note about yolo mode. The note shows
+    /// when a session would start in yolo and the file does not exist yet.
+    /// `None` (the web page, tests) never shows it.
+    pub yolo_note: Option<std::path::PathBuf>,
 }
 
 impl LiveOptions {
@@ -414,11 +418,7 @@ impl Driver {
         loop {
             match self.actions.try_recv() {
                 Ok(UiAction::RetryConnection) => self.retry_now(),
-                Ok(action)
-                    if needs_session(&action) && self.client.state().session_id.is_none() =>
-                {
-                    self.held.push(action);
-                }
+                Ok(action) if self.must_wait(&action) => self.held.push(action),
                 Ok(action) => {
                     if let UiAction::Export(target) = &action {
                         self.export_to = target.clone();
@@ -526,8 +526,10 @@ impl Driver {
             }
         }
         self.attach_asked(&state);
-        self.run_held(&state);
-        // The startup config waits for a session: SetConfig needs one attached.
+        self.show_yolo_note(&state);
+        // The startup config waits for a session: SetConfig needs one
+        // attached. It goes before the held actions, so a message typed while
+        // the session was being made runs under it.
         if !self.startup_sent && state.session_id.is_some() {
             self.startup_sent = true;
             for patch in self.options.startup.clone() {
@@ -536,6 +538,7 @@ impl Driver {
                 }
             }
         }
+        self.run_held(&state);
         let mut snapshot = self.client.state();
         let word = retrying_label(&snapshot.connection, self.status.reconnecting());
         snapshot.connection_label = self.label(word);
@@ -554,7 +557,36 @@ impl Driver {
         true
     }
 
-    /// Runs the held credentials actions once a session is attached. With
+    /// Whether an action waits in [`Driver::held`]: there is no session yet
+    /// and the action needs one, or it is a message and the config it must run
+    /// under (a startup flag, a mode picked before the first message) is still
+    /// on its way. Once something waits, later actions queue behind it.
+    fn must_wait(&self, action: &UiAction) -> bool {
+        if self.client.state().session_id.is_some() {
+            return false;
+        }
+        let configuring = !self.held.is_empty()
+            || self.session_asked
+            || (!self.options.startup.is_empty() && !self.startup_sent);
+        needs_session(action) || (configuring && matches!(action, UiAction::Send(_)))
+    }
+
+    /// Says once per user that sessions start in yolo mode, unless a flag
+    /// chose the mode.
+    fn show_yolo_note(&mut self, state: &ViewModelSnapshot) {
+        if state.approval_mode != Some(ApprovalModeWire::ApproveAll) {
+            return;
+        }
+        let Some(marker) = self.options.yolo_note.take() else {
+            return;
+        };
+        let chosen = self.options.startup.iter().any(|patch| patch.approval_mode.is_some());
+        if !chosen && teumi_types::brand::first_time(&marker) {
+            self.client.note_local_error(teumi_view::YOLO_FIRST_RUN_NOTE);
+        }
+    }
+
+    /// Runs the held actions once a session is attached. With
     /// none, and no session choice still pending, it asks for a new session
     /// once per connection. The driver attaches to that session before the
     /// held actions run ([`Driver::attach_asked`]): a sign-in's progress and
@@ -699,10 +731,17 @@ fn apply(client: &RemoteClient, action: UiAction) {
             // when the core accepts it (a refusal keeps the chips).
             let staged = crate::chat::staged_wire();
             let had_images = !staged.is_empty();
+            // The one-time yolo notice stays through the first message (it may
+            // have been typed before the notice came) and leaves with the next.
+            let before = client.state();
+            let notice_read = !before.history.is_empty()
+                && before.last_error.as_deref() == Some(teumi_view::YOLO_FIRST_RUN_NOTE);
             let result = client.send_message_with(text, staged);
             if result.is_ok() && had_images {
                 crate::chat::clear_staged();
-                // The "attached ..." notice referred to this message.
+            }
+            // The "attached ..." notice referred to this message.
+            if result.is_ok() && (had_images || notice_read) {
                 client.clear_local_error();
             }
             result
@@ -1060,10 +1099,12 @@ const HANDOFF_WORKING: &str = "writing the summary for a fresh session...";
 /// The title of a shared transcript page (`/share`).
 const SHARE_TITLE: &str = "teumi session";
 
-/// What starts a session when a fresh launch has none yet: a review, a diff and the
-/// credentials actions (sign in, save a key or a secret, remove a provider;
-/// a sign-in streams its progress to the session). The driver holds them
-/// until it is there instead of refusing.
+/// What starts a session when a fresh launch has none yet: a review, a diff,
+/// the credentials actions (sign in, save a key or a secret, remove a provider;
+/// a sign-in streams its progress to the session), and the ones that restrict
+/// what a run may do (approval mode, plan phase, sandbox, tool lists). The
+/// driver holds them until it is there instead of refusing: `shift+tab` before
+/// the first message must count for that message.
 fn needs_session(action: &UiAction) -> bool {
     matches!(
         action,
@@ -1074,6 +1115,12 @@ fn needs_session(action: &UiAction) -> bool {
             | UiAction::AuthReuse(_)
             | UiAction::Review(_)
             | UiAction::Diff(_)
+            | UiAction::SetApprovalMode(_)
+            | UiAction::CycleMode
+            | UiAction::SetPhase(_)
+            | UiAction::SetSandbox(_)
+            | UiAction::CycleSandbox
+            | UiAction::AddToolRule { .. }
     )
 }
 

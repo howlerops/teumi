@@ -780,13 +780,19 @@ where
 pub(crate) async fn run_acp(cli: &Cli, cfg: &config::Config) -> anyhow::Result<()> {
     let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await?;
     let (hub, events) = AcpHub::new();
-    let agent = build_agent_with(
+    let mut agent = build_agent_with(
         cli,
         cfg,
         true, // the editor is the approver
         hub.sinks(),
         &mcp,
     )?;
+    // An editor has its own permission prompt, and its user expects it: the
+    // default yolo does not apply here. A chosen mode (flag or config) does.
+    let approvals = &mut agent.engine.config.approvals;
+    if approvals.mode_defaulted {
+        approvals.mode = approvals.mode.stricter(teumi_core::ApprovalMode::Ask);
+    }
     serve(
         tokio::io::BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),

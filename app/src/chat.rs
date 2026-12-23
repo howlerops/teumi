@@ -3546,7 +3546,9 @@ fn note_rows(m: &Model) -> Vec<String> {
     m.notes
         .iter()
         .map(|n| {
-            if m.error.as_deref() == Some(n.as_str()) {
+            // The yolo notice sits in the error slot so that it does not
+            // expire after two seconds; it is no error.
+            if m.error.as_deref() == Some(n.as_str()) && n != teumi_view::YOLO_FIRST_RUN_NOTE {
                 format!("{ERROR_MARK}{n}")
             } else {
                 n.clone()
@@ -5855,6 +5857,18 @@ mod view_floor_tests {
         let expired = shown_copy(&raw, 0, true);
         assert_eq!(expired.last_note, None);
         assert_eq!(expired.last_error.as_deref(), Some("refused"));
+    }
+
+    #[test]
+    fn the_yolo_notice_carries_no_error_mark() {
+        let row = |text: &str| {
+            let snapshot =
+                ViewModelSnapshot { last_error: Some(text.into()), ..Default::default() };
+            note_rows(&Model::from_snapshot(&snapshot)).pop().unwrap()
+        };
+        assert_eq!(row("refused"), format!("{ERROR_MARK}refused"));
+        assert_eq!(row(teumi_view::YOLO_FIRST_RUN_NOTE), teumi_view::YOLO_FIRST_RUN_NOTE);
+        assert_eq!(note_token(teumi_view::YOLO_FIRST_RUN_NOTE), style_token(Style::Meta));
     }
 
     #[test]

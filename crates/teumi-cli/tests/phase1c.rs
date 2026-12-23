@@ -11,14 +11,14 @@ fn teumi_bin() -> &'static str {
 
 /// I3: the chat REPL drives multiple exchanges through ONE session; answers
 /// stream (the delta sink prints them); a cumulative usage line appears per
-/// exchange; `/exit` ends cleanly with a resume hint. Stdin is piped, so the
-/// interactive approver is absent and Ask mode blocks the demo's bash call —
-/// the conversation continues anyway.
+/// exchange; `/exit` ends cleanly with a resume hint. The demo's commands and
+/// its file write run (yolo is the default), so the run has its own folder.
 #[test]
 fn chat_repl_runs_multi_turn_through_one_session() {
     let dir = tempfile::tempdir().unwrap();
     let sessions = dir.path().join("sessions");
     let mut child = Command::new(teumi_bin())
+        .current_dir(dir.path())
         .args([
             "chat",
             "--provider",
@@ -71,6 +71,7 @@ fn sessions_list_shows_tokens_and_cost() {
     let dir = tempfile::tempdir().unwrap();
     let sessions = dir.path().join("sessions");
     let out = Command::new(teumi_bin())
+        .current_dir(dir.path())
         .args([
             "demo",
             "--provider",
@@ -104,6 +105,7 @@ fn sessions_list_shows_tokens_and_cost() {
 fn one_shot_print_mode_does_not_double_print() {
     let dir = tempfile::tempdir().unwrap();
     let out = Command::new(teumi_bin())
+        .current_dir(dir.path())
         .args([
             "demo",
             "--provider",

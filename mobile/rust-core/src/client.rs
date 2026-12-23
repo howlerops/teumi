@@ -1860,6 +1860,7 @@ async fn establish(
                     st.vm.connection = crate::view::ConnectionState::Connected;
                     st.vm.server_version = welcome.server_version;
                     st.vm.project_commands = welcome.commands;
+                    starting_mode(&mut st.vm, welcome.approval_mode);
                     true
                 }
             };
@@ -2100,6 +2101,7 @@ fn fold_frame(shared: &Shared, frame: Frame) {
             server_version,
             protocol,
             commands,
+            approval_mode,
             command_rows,
         } => {
             if protocol == PROTOCOL_VERSION {
@@ -2107,6 +2109,7 @@ fn fold_frame(shared: &Shared, frame: Frame) {
                 // Its answer went to the connection that is gone.
                 vm.side.waiting = None;
                 vm.server_version = server_version;
+                starting_mode(vm, approval_mode);
                 vm.project_commands = teumi_protocol::client::command_list(commands, command_rows);
             }
         }
@@ -2408,6 +2411,14 @@ fn fold_frame(shared: &Shared, frame: Frame) {
     }
 }
 
+/// Before a session is attached the status surface shows the mode the next
+/// one starts in. An attached session's own mode comes with its snapshot.
+fn starting_mode(vm: &mut SessionViewModel, mode: Option<ApprovalModeWire>) {
+    if vm.session_id.is_none() && mode.is_some() {
+        vm.approval_mode = mode;
+    }
+}
+
 /// Config labels update immediately; the server applies the patch to
 /// future turns only.
 fn apply_config(vm: &mut SessionViewModel, patch: &ConfigPatch) {
@@ -2543,6 +2554,7 @@ mod tests {
                 server_version: "0.2.0".into(),
                 protocol: PROTOCOL_VERSION,
                 commands,
+                approval_mode: Some(ApprovalModeWire::ApproveAll),
                 command_rows: Vec::new(),
             },
         };

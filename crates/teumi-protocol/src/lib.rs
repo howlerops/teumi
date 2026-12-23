@@ -389,11 +389,17 @@ pub enum Payload {
     /// any other unknown `/word` is a local notice. Absent on servers that
     /// predate it, which reads as an empty list. The list is read once per
     /// connection: a command added later shows after a reconnect.
+    /// `approval_mode` is the mode a session this connection starts would
+    /// begin in. Clients show it on the status surface until a session is
+    /// attached (its snapshot then says). Absent on servers that predate it,
+    /// which start in `ask`.
     Welcome {
         server_version: String,
         protocol: u32,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         commands: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_mode: Option<ApprovalModeWire>,
         /// The same names with a line on what each does, and the skills a
         /// user may start with `/name` (additive). Clients that read it use
         /// it in place of `commands`.
@@ -2210,6 +2216,7 @@ mod tests {
                 server_version: "0.1.2".into(),
                 protocol: PROTOCOL_VERSION,
                 commands: Vec::new(),
+                approval_mode: None,
                 command_rows: Vec::new(),
             },
         );

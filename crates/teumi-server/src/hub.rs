@@ -192,6 +192,18 @@ impl SessionStore for BroadcastingStore {
         self.inner.event_count(id).await
     }
 
+    fn saved_approval_mode(&self, id: SessionId) -> Option<teumi_core::ApprovalMode> {
+        self.inner.saved_approval_mode(id)
+    }
+
+    fn save_approval_mode(
+        &self,
+        id: SessionId,
+        mode: teumi_core::ApprovalMode,
+    ) -> teumi_core::Result<()> {
+        self.inner.save_approval_mode(id, mode)
+    }
+
     /// Fork at a user turn (V4). The inner store creates the new transcript
     /// and copies the kept prefix; this wrapper only forwards it. The copy
     /// bypasses `append`, so attached clients of the fork get the full log
@@ -281,6 +293,18 @@ impl SessionStore for PinnedCreateStore {
 
     async fn event_count(&self, id: SessionId) -> teumi_core::Result<u64> {
         self.inner.event_count(id).await
+    }
+
+    fn saved_approval_mode(&self, id: SessionId) -> Option<teumi_core::ApprovalMode> {
+        self.inner.saved_approval_mode(id)
+    }
+
+    fn save_approval_mode(
+        &self,
+        id: SessionId,
+        mode: teumi_core::ApprovalMode,
+    ) -> teumi_core::Result<()> {
+        self.inner.save_approval_mode(id, mode)
     }
 
     async fn fork_at(&self, from: SessionId, turn: Option<u32>) -> teumi_core::Result<SessionId> {
@@ -717,13 +741,8 @@ impl SessionHandle {
         let (approval_mode, sandbox, allow, deny, rules, phase, effort, reasoning_summary) = {
             let engine = self.engine_cell();
             let config = &engine.config;
-            let mode = match config.approvals.mode {
-                teumi_core::ApprovalMode::Deny => ApprovalModeWire::Deny,
-                teumi_core::ApprovalMode::Ask => ApprovalModeWire::Ask,
-                teumi_core::ApprovalMode::ApproveAll => ApprovalModeWire::ApproveAll,
-            };
             (
-                Some(mode),
+                Some(mode_wire(config.approval_mode())),
                 Some(config.sandbox),
                 config.approvals.allow.clone(),
                 config.approvals.deny.clone(),
@@ -1592,6 +1611,41 @@ impl SessionHandle {
         lock(&self.provider).clone()
     }
 
+    /// Somebody who is not at this machine is about to act in this session.
+    /// Yolo that nobody chose is meant for the person at the machine, so it
+    /// becomes `ask` here, in a run that is already going too, and stays that
+    /// way until someone sets a mode. A chosen yolo (flag, config or `/mode`)
+    /// is left alone. Tells every attached client when the mode changes.
+    pub fn hold_for_guest(&self) {
+        let defaulted_yolo = {
+            let config = &self.engine_cell().config;
+            config.approvals.mode_defaulted
+                && config.approvals.mode == teumi_core::ApprovalMode::ApproveAll
+                && !config.approval_hold.set(true)
+        };
+        if !defaulted_yolo {
+            return;
+        }
+        self.save_mode(teumi_core::ApprovalMode::Ask);
+        self.publish(Payload::ConfigChanged {
+            patch: ConfigPatch {
+                approval_mode: Some(ApprovalModeWire::Ask),
+                ..ConfigPatch::default()
+            },
+        });
+        self.publish(Payload::Note {
+            text: teumi_view::GUEST_ASK_NOTE.into(),
+        });
+    }
+
+    /// Keep the session's mode for the next time it is opened (see
+    /// `SessionStore::save_approval_mode`). A failure costs only that.
+    fn save_mode(&self, mode: teumi_core::ApprovalMode) {
+        if let Err(error) = self.shared_store.save_approval_mode(self.id, mode) {
+            tracing::warn!(session = %self.id, %error, "the approval mode was not saved with the session");
+        }
+    }
+
     /// Mutate the session's engine config for future turns (the wire's
     /// `SetConfig`). The model/provider switch follows the TUI's /model:
     /// provider follows the catalog (or the explicit patch), and the
@@ -1649,7 +1703,9 @@ impl SessionHandle {
                     teumi_core::ApprovalMode::ApproveAll
                 }
             };
+            config.approvals.mode_defaulted = false;
         }
+        let chosen_mode = patch.approval_mode.map(|_| config.approvals.mode);
         if let Some(phase) = patch.phase {
             config.phase = phase;
         }
@@ -1795,6 +1851,12 @@ impl SessionHandle {
 
         // Everything validated: commit the config, the selector and the
         // labels in one step.
+        if chosen_mode == Some(teumi_core::ApprovalMode::ApproveAll) {
+            // Yolo was chosen, so it applies to remote clients too. A choice
+            // of ask or deny leaves the hold on: a run that started before
+            // it still holds a yolo config, which must keep asking.
+            config.approval_hold.set(false);
+        }
         engine.config = config;
         *slot = engine;
         if let Some(model) = model_label {
@@ -1822,6 +1884,9 @@ impl SessionHandle {
         if let Some(on) = patch.trim_output {
             teumi_tools::compress::set_enabled(on);
         }
+        if let Some(mode) = chosen_mode {
+            self.save_mode(mode);
+        }
         Ok(())
     }
 }
@@ -1829,6 +1894,15 @@ impl SessionHandle {
 // ---------------------------------------------------------------------------
 // SessionHub — the map of live sessions
 // ---------------------------------------------------------------------------
+
+/// A core approval mode as its wire form.
+pub(crate) fn mode_wire(mode: teumi_core::ApprovalMode) -> ApprovalModeWire {
+    match mode {
+        teumi_core::ApprovalMode::Deny => ApprovalModeWire::Deny,
+        teumi_core::ApprovalMode::Ask => ApprovalModeWire::Ask,
+        teumi_core::ApprovalMode::ApproveAll => ApprovalModeWire::ApproveAll,
+    }
+}
 
 /// One core rule as its wire form: the effect word and `tool(pattern)`.
 pub(crate) fn rule_wire(rule: &Rule) -> RuleWire {
@@ -2118,6 +2192,19 @@ impl SessionHub {
         *lock(&self.inner.template) = Some(engine);
     }
 
+    /// The approval mode a session started now begins in, for a client at
+    /// this machine or for a `guest` (see [`SessionHandle::hold_for_guest`]).
+    /// `None` before a template is set.
+    pub fn starting_mode(&self, guest: bool) -> Option<ApprovalModeWire> {
+        let template = lock(&self.inner.template);
+        let approvals = &template.as_ref()?.config.approvals;
+        Some(if guest && approvals.mode_defaulted {
+            mode_wire(approvals.mode.stricter(teumi_core::ApprovalMode::Ask))
+        } else {
+            mode_wire(approvals.mode)
+        })
+    }
+
     /// The configured personas (`[agents.<name>]`), read from the engine
     /// template every session starts from. Empty before a template is set.
     pub fn personas(&self) -> std::collections::BTreeMap<String, teumi_core::PersonaSpec> {
@@ -2280,6 +2367,16 @@ impl SessionHub {
         }));
         if let Some(dir) = working_dir {
             config.working_dir = dir;
+        }
+        // Each session has its own switch (the template's is shared by
+        // clone), and a mode saved with the session applies when stricter.
+        config.approval_hold = teumi_core::ApprovalHold::default();
+        if let Some(saved) = shared_store.saved_approval_mode(id) {
+            let mode = config.approvals.mode;
+            if saved.stricter(mode) != mode {
+                config.approvals.mode = saved;
+                config.approvals.mode_defaulted = false;
+            }
         }
         // One steer inbox per session, owned by the handle. The engine
         // drains it between model turns; `SetConfig` clones this config

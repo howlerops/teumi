@@ -330,7 +330,7 @@ pub fn bindings() -> Vec<Binding> {
         },
         Binding {
             label: "shift+tab",
-            what: "flip the approval mode (ask / yolo)",
+            what: "step the approval mode (yolo / ask / deny); the status line shows the current one",
             key: Key::BackTab,
             chord: false,
             alt: false,
