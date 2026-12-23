@@ -1984,6 +1984,7 @@ struct HubInner {
     wake_owner: Mutex<std::collections::HashSet<SessionId>>,
     /// `/reload` (set by `teumi serve`).
     workspace_reloader: OnceLock<crate::workspace::WorkspaceReloader>,
+    mcp_control: OnceLock<crate::mcp::McpControl>,
 }
 
 /// This server's claims on sessions in a directory it shares.
@@ -2028,6 +2029,7 @@ impl SessionHub {
                 leases: Mutex::new(None),
                 wake_owner: Mutex::new(std::collections::HashSet::new()),
                 workspace_reloader: OnceLock::new(),
+                mcp_control: OnceLock::new(),
             }),
         }
     }
@@ -2050,6 +2052,15 @@ impl SessionHub {
     /// Install the `/reload` rebuilder (first one wins).
     pub fn set_workspace_reloader(&self, reloader: crate::workspace::WorkspaceReloader) {
         let _ = self.inner.workspace_reloader.set(reloader);
+    }
+
+    /// Install what `/mcp login` and `/browser` do (first one wins).
+    pub fn set_mcp_control(&self, control: crate::mcp::McpControl) {
+        let _ = self.inner.mcp_control.set(control);
+    }
+
+    pub(crate) fn mcp_control(&self) -> Option<crate::mcp::McpControl> {
+        self.inner.mcp_control.get().cloned()
     }
 
     pub(crate) fn workspace_reloader(&self) -> Option<crate::workspace::WorkspaceReloader> {

@@ -633,6 +633,8 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/todo` | the agent's whole list for this session, with what makes each step done |
   | `/debug` | versions, settings, tools and the last model calls with their time, tokens and cost |
   | `/statusline [command\|off]` | terminal only: a status line of your own, see [app/README.md](app/README.md) |
+  | `/browser [on\|chrome\|playwright\|off]` | give the agent a browser. `on` takes your own running Chrome (144 or newer, with your sign-ins; allow remote debugging once at `chrome://inspect/#remote-debugging`, and Chrome asks each time), or a separate one through Playwright. Needs Node.js |
+  | `/mcp` | the MCP servers: which run, why one does not, and their tools. `/mcp login <name>` signs in to one with a `url` in the browser, `/mcp logout <name>` forgets it, `/mcp reconnect` starts them again |
   | `/reload` | read config, agents, skills and MCP servers again without a restart |
   | `/restart` | terminal only: start Teumi again in this session, with its settings; installs an update that waits. It does not cut off a running task, and asks before it stops background commands |
   | `/release-notes` | what the last versions of Teumi changed |

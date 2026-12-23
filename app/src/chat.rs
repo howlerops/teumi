@@ -258,6 +258,8 @@ pub enum UiAction {
     Recap,
     Handoff(Option<String>),
     Subtask(String),
+    /// `/mcp login`, `logout`, `reconnect` and `/browser`.
+    Mcp(teumi_protocol::McpAction, String),
     /// `/loop` (true) or `/schedule`, with what follows it.
     Timer(bool, String),
     /// `/review [security] [target] [note]`, as typed after the command.

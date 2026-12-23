@@ -530,7 +530,10 @@ mod tests {
             ]
         );
         let header = r#"Bearer error="x", resource_metadata="https://a.test/meta""#;
-        assert_eq!(resource_metadata(header).as_deref(), Some("https://a.test/meta"));
+        assert_eq!(
+            resource_metadata(header).as_deref(),
+            Some("https://a.test/meta")
+        );
         assert_eq!(resource_metadata("Bearer"), None);
         assert!(safe_url("http://a.test/token", "address", true).is_err());
         assert!(safe_url("http://127.0.0.1:9/token", "address", true).is_ok());
@@ -543,7 +546,7 @@ mod tests {
         let store = TokenStore::new(&dir);
         let tokens = Tokens {
             url: "https://a.test/mcp".into(),
-            access_token: "one".into(),
+            access_token: "s3cret".into(),
             refresh_token: Some("again".into()),
             expires_at: None,
             token_endpoint: "https://a.test/token".into(),
@@ -551,11 +554,15 @@ mod tests {
             client_secret: None,
         };
         store.save("../a b", &tokens).unwrap();
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "inside its folder");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "inside its folder"
+        );
         let load = |url: &str| store.load("../a b", url).map(|t| t.access_token);
-        assert_eq!(load("https://a.test/mcp").as_deref(), Some("one"));
+        assert_eq!(load("https://a.test/mcp").as_deref(), Some("s3cret"));
         assert_eq!(load("https://evil.test/mcp"), None);
-        assert!(!format!("{tokens:?}").contains("one"));
+        assert!(!format!("{tokens:?}").contains("s3cret"));
 
         let renewed = with_answer(tokens, &json!({"access_token": "two", "expires_in": 60}));
         let renewed = renewed.unwrap();

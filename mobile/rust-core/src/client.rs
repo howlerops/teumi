@@ -32,8 +32,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use teumi_protocol::{
-    ApprovalModeWire, ConfigPatch, ContextGaugeWire, Decision, ErrorKind, Frame, Payload,
-    PlanDecision, WireDelta, WireToolActivity, DEFAULT_PORT, PROTOCOL_VERSION,
+    ApprovalModeWire, ConfigPatch, ContextGaugeWire, Decision, ErrorKind, Frame, McpAction,
+    Payload, PlanDecision, WireDelta, WireToolActivity, DEFAULT_PORT, PROTOCOL_VERSION,
 };
 use teumi_types::{Attachment, Effort, Phase, SandboxPolicy, SessionEvent, ToolActivity};
 use teumi_view::TranscriptEntry;
@@ -1683,6 +1683,16 @@ impl RemoteClient {
                 body: draft.body,
                 issue,
             },
+        ))
+    }
+
+    /// `/mcp login`, `logout` and `reconnect`, and `/browser`. Notes tell how
+    /// it goes.
+    pub fn mcp(&self, action: McpAction, name: impl Into<String>) -> Result<(), ClientError> {
+        let name = name.into();
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Mcp { action, name },
         ))
     }
 

@@ -745,7 +745,8 @@ All additive. `session_id` is absent before the first message of a client.
   - `usage`: tokens, cache and cost of the session by model, and by day;
   - `memory`: the instruction files and the remembered facts;
   - `todo`: the agent's list in full;
-  - `debug`: versions, settings, tools and the last model calls.
+  - `debug`: versions, settings, tools and the last model calls;
+  - `mcp`: the MCP servers, how each stands and its tools.
 - `DropOutput { session_id }` takes old tool output out of what the model reads,
   without a model call. The newest five results, short ones, and those of
   `skill`, `ask_user` and `delegate` stay. Refused while a run goes on. The log
@@ -754,6 +755,12 @@ All additive. `session_id` is absent before the first message of a client.
 - `ForgetFact { session_id?, title }` removes a remembered fact, from the
   project's memory or else from the one every project shares. Answered by a
   `Note`.
+- `Mcp { action: reconnect | login | logout | browser, name }` acts on the MCP
+  servers; `name` is the server's, and for `browser` what the user typed
+  (`on`, `chrome`, `playwright`, `off`, or empty to ask). `login` opens the
+  browser on the server's machine and waits for it. `Note`s tell how it goes; the
+  answer is a `Note` or an `Error`. Refused on every tunnel and share link, like
+  `Reload`.
 - `Feedback { session_id?, text }` prepares feedback about Teumi and posts
   nothing. Answered by `FeedbackDraft { title, body, matches, can_post, note? }`:
   exactly what would be posted, and up to four issues (`{ number, title, open }`)

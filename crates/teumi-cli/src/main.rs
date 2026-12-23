@@ -24,6 +24,7 @@ mod checksums;
 pub mod config;
 mod error_line;
 pub mod evals;
+mod mcp_admin;
 mod mcp_preset;
 mod mcp_trust;
 mod secret;
@@ -466,6 +467,10 @@ enum McpAction {
         /// The resource URI to read.
         uri: String,
     },
+    /// Sign in to a configured server with a `url`, in the browser.
+    Login { name: String },
+    /// Forget that sign-in.
+    Logout { name: String },
     /// Trust a project MCP server (`.mcp.json` or `.cursor/mcp.json`) for the
     /// current workspace, or every one with `--all`. Undeclared servers never
     /// start; a changed definition needs trust again.
@@ -1098,6 +1103,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 provider_setup,
                 provider_reloader: Some(provider_reloader),
                 workspace_reloader: Some(workspace_reloader),
+                mcp_control: Some(mcp_admin::control(working_dir.clone())),
                 listen: Some(listen.clone()),
                 socket: socket.clone(),
                 sessions_dir: Some(sessions_dir.clone()),
@@ -1131,6 +1137,23 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("no home directory: cannot find config.toml"))?;
         println!("{}", crate::mcp_preset::add_preset(&path, preset, *force)?);
         return Ok(());
+    }
+
+    match &cli.command {
+        Some(Command::Mcp {
+            action: McpAction::Login { name },
+        }) => {
+            let say: teumi_server::Say = Arc::new(|text| println!("{text}"));
+            println!("{}", mcp_admin::login(&cli.working_dir, name, say).await?);
+            return Ok(());
+        }
+        Some(Command::Mcp {
+            action: McpAction::Logout { name },
+        }) => {
+            println!("{}", mcp_admin::logout(&cli.working_dir, name)?);
+            return Ok(());
+        }
+        _ => {}
     }
 
     // `teumi mcp info …` — server inspection (Phase 5e).
@@ -1631,6 +1654,7 @@ fn build_agent_opt(
         .and_then(|r| r.independent)
         .unwrap_or(config::IndependentReview::Off);
     let mut engine_config = EngineConfig {
+        mcp: Default::default(),
         working_dir: working_dir.clone(),
         system: persona
             .as_ref()
@@ -3740,10 +3764,10 @@ async fn run_bench(
         suite.len(),
         models.len(),
         cli.provider.map(|p| p.id()).unwrap_or("zai (default)"),
-        if mcp.is_empty() {
+        if mcp.status.is_empty() {
             String::new()
         } else {
-            format!(", {} mcp servers", mcp.len())
+            format!(", {} mcp servers", mcp.status.len())
         }
     );
 

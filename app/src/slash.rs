@@ -21,7 +21,7 @@ use teumi_mobile_core::view::{
     SLASH_UNKNOWN_LABEL,
 };
 use teumi_mobile_core::{ApprovalModeWire, Effort, Phase, SandboxPolicy};
-use teumi_protocol::{CommandWire, PageKind, MIN_CONTEXT_LIMIT};
+use teumi_protocol::{CommandWire, McpAction, PageKind, MIN_CONTEXT_LIMIT};
 use teumi_view::slash::{slash_lookup, SLASH_COMMANDS};
 
 use crate::chat::{UiAction, WEB_CONTROLS};
@@ -143,6 +143,16 @@ pub const LOCAL: &[Entry] = &[
         about: Cow::Borrowed(
             "versions, settings and the last model calls, to find out what went wrong",
         ),
+    },
+    Entry {
+        name: Cow::Borrowed("mcp"),
+        usage: Cow::Borrowed("/mcp [login <name> | logout <name> | reconnect]"),
+        about: Cow::Borrowed("the MCP servers: which run, their tools, and signing in to them"),
+    },
+    Entry {
+        name: Cow::Borrowed("browser"),
+        usage: Cow::Borrowed("/browser [on | chrome | playwright | off]"),
+        about: Cow::Borrowed("give the agent a browser: your own Chrome first"),
     },
     Entry {
         name: Cow::Borrowed("theme"),
@@ -403,6 +413,18 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "style" => UiAction::SetStyle(args.to_string()),
         "skills" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Skills)),
         "reload" => UiAction::Reload,
+        "browser" => UiAction::Mcp(McpAction::Browser, args.to_string()),
+        "mcp" => {
+            let (what, name) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+            let act = |action| UiAction::Mcp(action, name.trim().to_string());
+            match what {
+                "" => page(PageKind::Mcp),
+                "login" => act(McpAction::Login),
+                "logout" => act(McpAction::Logout),
+                "reconnect" => act(McpAction::Reconnect),
+                _ => usage("mcp"),
+            }
+        }
         "rewind" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Rewind)),
         "exit" | "quit" | "q" => UiAction::Exit,
         "clear" => UiAction::Clear,
@@ -616,6 +638,10 @@ mod tests {
         assert_eq!(run("/style Concise"), UiAction::SetStyle("Concise".into()));
         assert_eq!(run("/skills"), UiAction::Nav(NavStep::OpenPicker(PickerKind::Skills)));
         assert_eq!(run("/reload"), UiAction::Reload);
+        assert_eq!(run("/mcp"), run("/mcp "));
+        assert_eq!(run("/mcp login  jira"), UiAction::Mcp(McpAction::Login, "jira".into()));
+        assert_eq!(run("/mcp reconnect"), UiAction::Mcp(McpAction::Reconnect, "".into()));
+        assert_eq!(run("/browser on"), UiAction::Mcp(McpAction::Browser, "on".into()));
     }
 
     #[test]

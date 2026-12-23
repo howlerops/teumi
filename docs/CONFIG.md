@@ -516,6 +516,7 @@ and kept off the prompt until found with `tool_search`.
 | `env` | table | `{}` | Extra environment variables for the child process. |
 | `url` | string | required for HTTP | Streamable HTTP endpoint, for example `https://host/mcp`. Replies may be JSON or SSE. |
 | `headers` | table of strings | `{}` | Request headers for an HTTP server. Values may contain `${NAME}`, expanded at connect time. An unset or empty variable is an error. The error names the server, never a value. |
+| `oauth_client_id` | string | registered by itself | The client id `teumi mcp login` uses, for a server that does not register clients. Its redirect address is `http://127.0.0.1:<port>/callback`. |
 | `max_schema_tokens` | integer | `20000` | The server is refused if the schemas of its tools exceed this many estimated tokens. |
 
 Keep secrets in the environment and reference them as `${NAME}`:
@@ -528,8 +529,34 @@ headers = { Authorization = "Bearer ${TEUMI_MCP_TOKEN}" }
 
 `TEUMI_MCP_TOKEN` is an example name chosen by you. The binary does not read it.
 
-Not supported over HTTP: the legacy SSE transport, OAuth, and server-initiated
-requests.
+A server that answers 401 and has no `Authorization` header here wants a sign-in:
+`/mcp login <name>` in the app or `teumi mcp login <name>` opens the browser
+(OAuth 2.1 with PKCE). The tokens go to `~/.teumi/auth/mcp/<name>.json`, readable
+by you only, are renewed by themselves, and are sent only to the `url` they were
+given for. `logout` removes them from this machine.
+
+The servers start at the same time. One that does not start, wants a sign-in or
+costs too many tokens is left out with a note, and `/mcp` says why; the others
+run. `/mcp reconnect` starts them all again.
+
+Not supported over HTTP: the legacy SSE transport and server-initiated requests.
+
+### Built-in preset: `chrome`
+
+`/browser on` in the app, or `teumi mcp add chrome`, writes Google's MCP server
+for Chrome:
+
+```toml
+[mcp.servers.chrome]
+command = "npx"
+args = ["-y", "chrome-devtools-mcp@latest", "--autoConnect", "--no-usage-statistics"]
+```
+
+It joins the Chrome you have open (144 or newer), so the agent sees your tabs and
+acts with the accounts you are signed in to. Allow remote debugging once at
+`chrome://inspect/#remote-debugging`; Chrome then asks each time. Teumi asks
+before each of its tools runs, as for every MCP tool, unless your rules or yolo
+mode say otherwise. Without such a Chrome `/browser on` takes Playwright, below.
 
 ### Built-in preset: `playwright`
 

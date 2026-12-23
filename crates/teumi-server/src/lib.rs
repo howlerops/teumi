@@ -28,6 +28,7 @@ pub mod automations;
 pub mod dispatch;
 mod github;
 pub mod hub;
+mod mcp;
 mod pages;
 pub mod pairing;
 pub mod rc;
@@ -44,6 +45,7 @@ pub mod ws;
 
 pub use dispatch::{ConnCtx, Flow, ServerState};
 pub use hub::{BroadcastingStore, ProviderReloader, RunFuture, SessionHandle, SessionHub};
+pub use mcp::{McpControl, McpDone, Say};
 pub use pairing::{
     check_token, default_clients_dir, generate_token, grant, list, revoke, DeviceToken,
 };
@@ -51,5 +53,6 @@ pub use serve::{
     bind_server, run_handoff_on_exit, run_serve, BoundServer, HandoffExit, HandoffOnExit,
     ServeOptions, DEFAULT_HANDOFF_TIMEOUT,
 };
+pub use teumi_protocol::McpAction;
 pub use teumi_protocol::ProviderSetupWire;
 pub use workspace::{WorkspaceReload, WorkspaceReloader};

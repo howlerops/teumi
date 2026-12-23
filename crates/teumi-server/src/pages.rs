@@ -36,6 +36,10 @@ pub async fn read(
         PageKind::Memory => ("memory", memory(&engine(state, session).await?)),
         PageKind::Todo => ("to-do list", todo(state, session).await?),
         PageKind::Debug => ("debug", debug(state, session).await?),
+        PageKind::Mcp => {
+            let engine = state.hub.template().ok_or("no engine yet")?;
+            ("MCP servers", crate::mcp::page(&engine.config.mcp))
+        }
     };
     Ok(Payload::Page {
         title: title.into(),

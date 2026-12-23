@@ -78,7 +78,11 @@ impl HttpLink {
         store: Option<TokenStore>,
     ) -> anyhow::Result<Self> {
         let bearer = store
-            .filter(|_| !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("authorization")))
+            .filter(|_| {
+                !headers
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case("authorization"))
+            })
             .map(|store| Bearer::new(store, server_name, url));
         // The url itself may carry secrets in its query, so it never appears
         // in an error message.
