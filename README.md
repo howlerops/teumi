@@ -277,7 +277,7 @@ tool calls, compactions) streams to stderr. Add `--verbose` for debug detail.
 
 On your own machine Teumi starts in **yolo** mode: it runs commands and changes files
 without asking first, with the same access your user account has. Teumi says so once, the
-first time, and the status bar always shows the mode.
+first time, and the bottom line always shows the mode.
 
 To be asked before each command or edit instead:
 
@@ -689,7 +689,9 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   starts the built-in UI.
 
   In the terminal app, Enter sends (steers while a run is active), Alt+Enter queues, Esc
-  interrupts, y/a/n decide approvals. Everyday commands, on the terminal and the web:
+  stops it, and a question is answered with Up, Down and Enter or its letter. From 110
+  columns a side panel shows the steps, the plan and the changed files (`/panel` turns it
+  off). Press `?` for the keys. Everyday commands, on the terminal and the web:
 
   | Command | What it does |
   |---|---|
@@ -736,6 +738,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/release-notes` | what the last versions of Teumi changed |
   | `/feedback <text>` | tell Teumi's makers. It looks for issues on GitHub that say the same, shows exactly what would be posted, and posts nothing until you pick: add it to one of them, or open a new one. Uses your `gh` sign-in, else your browser |
   | `/voice` or F4 | terminal only: say your message. F4 listens, F4 again writes it into the message box, unsent; Esc drops it. Speech is recognized on your own computer: `brew install sox whisper-cpp`, then `/voice setup` once. [More](app/README.md) |
+  | `/panel on\|off` | terminal only: the side panel beside the chat, when the window has 110 columns or more; also a row in Settings |
   | `/alerts on\|off` | terminal only: a desktop notification or the bell when a turn ends or needs you while you are in another window |
 
   The web bundle needs the NSH CLI (0.6.0), the wasm32 target and wasm-bindgen CLI 0.2.130:

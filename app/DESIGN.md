@@ -1,8 +1,8 @@
 # Web design standard (app/)
 
-The look of the web target. The terminal target is not restyled: every
-style applies only where `chat::WEB_CONTROLS` is true, and `ui::screen`
-returns the body unchanged on the terminal.
+The look of the web target: every style applies only where
+`chat::WEB_CONTROLS` is true. The terminal target draws itself; its rules are
+at the end of this page.
 
 ## The rule for every screen
 
@@ -266,3 +266,22 @@ Their constants stay in the shared table.
 - The terminal bodies that the web no longer draws (the old text rows in
   `screens.rs`) remain as the terminal's path; a few of their web-only branches
   are dead on the web and are kept for the terminal's shape.
+
+## The terminal (`src/term/`)
+
+- One thing at a time. The conversation has the screen; what needs an answer
+  takes the place of the message box, and nothing else asks at once.
+- Say it once, in the words a person would use: "Running cargo test", "asks
+  first", "Can't reach Teumi's server right now". No ids, addresses or units
+  that only the program needs.
+- Weight follows importance: bold for what you wrote, headings and the chosen
+  row; plain for the answer; muted for what was done on the way; faint for
+  keys. Gold is Teumi and what waits for you, red a failure, yellow a warning,
+  green done, blue what can be opened. Colour never says something alone.
+- One text column, two in from the edge, at most 96 wide, with one blank line
+  between blocks.
+- Every screen has the same frame: a top line (where you are, what is wrong), the
+  page, and a bottom line with the few keys that matter there.
+- Every screen is a pure function from state and width to rows (`row.rs`),
+  tested as text at narrow and wide sizes. Colours are names (`ink.rs`) that
+  become the terminal's own.

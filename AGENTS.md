@@ -64,7 +64,10 @@ rule, not by memory.
    follows the provider; config changes apply to future turns only.
 4. **Status surface.** These facts are visible at all times: connection state,
    current model and provider, cumulative tokens (and cache %), turn and tool
-   counts, approval mode, running or idle. The model is the one answering now,
+   counts, approval mode, running or idle. The terminal says less while all is
+   well: the connection is named only while it is not up, and tokens and steps
+   are in the side panel, `/usage` and `/context` (a context over 80 percent is
+   always on the bottom line). The model is the one answering now,
    or the one the next turn starts on (docs/PROTOCOL_V2.md section 7a), never
    a stored setting; the model picker and the credentials screen leave it and
    the provider out, since they are about to change.
@@ -79,30 +82,31 @@ rule, not by memory.
 
 | Concern | Terminal target (`teumi-app-tui`) | Web target (`app/src/web.rs`) |
 |---|---|---|
-| Input | Terminal keys (Esc, Ctrl+T, Shift+Tab, Ctrl+J newline, Ctrl+V image paste, Ctrl+L full redraw, `!` and `!!` shell passthrough) | Mouse and native shortcuts; a stop control instead of Esc; an attach control for images |
+| Input | Terminal keys (Esc, Ctrl+T, Shift+Tab, Ctrl+J newline, Ctrl+V image paste, Ctrl+L full redraw, `!` and `!!` shell passthrough). The message box is an editor (`app/src/term/editor.rs`): word and line cuts with Ctrl+Y, undo, Ctrl+R through what was sent before (kept across starts), long pastes folded to a word, Ctrl+G for `$VISUAL` or `$EDITOR`, a click puts the caret | Mouse and native shortcuts; a stop control instead of Esc; an attach control for images |
 | Scrollback and selection | Alt screen; the wheel and PgUp/PgDn/Home/End scroll; the app takes the mouse, so a drag or a double-click selects and copies in the app (`app/src/mouse.rs`; `mouse = false` in `app.toml` gives it back to the terminal); wraps at terminal width | Wheel and native scrolling; reflows with the window (content model stays width-independent) |
-| Approval surface | Inline status strip, y / a / s / n keys; typing text and Enter denies and steers | Strip with buttons; the composer steers the same way |
-| Live todo list | The newest plan sits over the composer as "Plan n/m" and its items with coloured marks; past six items it folds finished ones into one row and the tail into "N more" (`teumi_mobile_core::view::todo_rows`, `app/src/chat.rs` `todo_token`); hidden once every item is done and the run has ended | Not shown; the plan stays in the transcript |
-| Committed tool groups | Each call is a titled block (`teumi_view::tool_block_title`: mark, tool, what it acted on, nonzero exit, time); bash and failed calls preview three dim output lines with a "more lines" fold, other calls a line count; a bash call that changed files also shows a folded per-file diff under its title (the tool appends a `files changed by this command:` section to its result; `teumi_view::fill_tool_output` turns it into the block's change rows); groups over eight calls keep their summary line and show failures and the last three (`app/src/chat.rs` `tool_blocks`) | One collapsed summary row per group |
-| Tool detail panel | Ctrl+T panel, Up/Down to move a row; while it is open every other key is consumed | Tap on the turn summary toggles it: the live strip's summary while the turn runs, the newest committed summary row after it, and the open panel's own title row; Esc and Ctrl+T close it too; typing still goes to the composer, and the panel's move keys act only while the composer is empty |
-| Proposed plan block | Up to twelve plan lines; a longer plan shows eleven and the shared "N more" row (`app/src/chat.rs` `plan_rows`); y / r decide on an empty composer | A sheet with every plan line and the two words as buttons |
+| Approval surface | A card over the message box, in its place: the question in plain words ("Run this command?", "Change src/a.rs?"), the command or the change, and one answer to a row with its key (y / s / a / n, and c when offered); Up, Down and Enter or a click pick one too; typing text and Enter denies and steers. A plan and a failed turn use the same card, the failed turn with what to do next (`app/src/term/dock.rs`, words from `teumi_view::errors`) | Strip with buttons; the composer steers the same way |
+| Live todo list | The newest plan, as "Plan  n of m done" and its items with coloured marks: in the side panel, or without it at the end of the conversation while the turn runs, then where it was made (`app/src/term/talk.rs` `plan_rows`) | Not shown; the plan stays in the transcript |
+| Committed tool groups | One quiet line per group: how many steps, how long, what kinds, how many failed (`teumi_view::steps_line`); Ctrl+T opens them all, step by step. While a turn runs its newest steps show one to a line, in words ("Running cargo test", "Changed src/a.rs +3 -1"). Under the answer a line names the files the turn changed | One collapsed summary row per group |
+| Tool detail panel | Ctrl+T page with every step of the turn and what it printed, opened at the end; Up/Down to move a row; while it is open every other key is consumed | Tap on the turn summary toggles it: the live strip's summary while the turn runs, the newest committed summary row after it, and the open panel's own title row; Esc and Ctrl+T close it too; typing still goes to the composer, and the panel's move keys act only while the composer is empty |
+| Proposed plan block | The card above, with as many plan lines as fit and "N more lines"; y / r decide on an empty message box | A sheet with every plan line and the two words as buttons |
 | Sub-agent selection | Ctrl+A opens the first sub-agent (a running one first); Ctrl+A again on the agent screen opens the next one, wrapping | A tap on a sub-agent row opens that agent; Ctrl+A works the same where there is a keyboard |
 | Queue removal | Backspace on an empty composer removes the last queued message | A tap on a queue chip removes that message (any position); Backspace works the same where there is a keyboard |
 | `@file` completion | Typing `@` and part of a path lists matching files of the working directory; Tab completes (`app/src/suggest.rs` `file_items`) | None: a browser has no view of the session's working directory; `@path` is sent as typed |
-| Theming | ANSI palette, Oculus tokens | System appearance, semantic roles mapped to browser colors |
+| Theming | The terminal's own colours: its 16, or true colour with quiet grounds mixed from the ground and text colours it reports (OSC 10 and 11; without an answer, outlines instead of grounds); `NO_COLOR` leaves bold and dim (`app/src/term/ink.rs`) | System appearance, semantic roles mapped to browser colors |
 | Platform chrome | None (fullscreen terminal) | Browser chrome |
 | Remote-control registration | `/remote-control <bridge-url>` slash command, prints the share URL | The same command, from the slash popup or the share control |
-| Transcript turns | A `●` mark before assistant text (later lines indented under it), a blank line before each task after the first, the task bold on a shaded band, and assistant text that came before tool calls in its turn dim and italic (narration); committed assistant markdown is drawn by `app/src/md.rs` (headings bold, inline bold/italic/code as runs, aligned tables, code lines in the info colour, fences hidden) and wrapped to the terminal width with hanging indents under `●`, bullets, numbers and quote bars; table cells wrap inside their columns, and a table whose columns cannot fit becomes one `Header: value` block per row | A task is a card and assistant text is prose blocks |
-| First run | Until a theme is saved, the welcome adds a row naming `/theme` and `/help` | The welcome stays title, tagline and model; Settings holds the theme row |
-| Presentation of per-turn meta | One dim footer line after each user turn (`7.3s · 19k tok · cache 55% · $0.08 this turn`), plus a `model:` row only when the model changed; per-call figures are in the Ctrl+T panel | Set by the web view in app/src/chat.rs; the words are the shared ones |
-| Chat chrome | Ruled composer with a `>` prompt glyph, drawn plain (no band, reverse or underline on its rows; the cursor shows focus, `app/src/plain.rs`); one segmented colour status bar (live state, model and usage, provider and connection, hint; no server address) and openers docked under it; fallback warnings in bold yellow; Enter sends; `esc to interrupt` hint | Top bar (sessions, title and connection state with a details row, settings, help), status strip above a bordered composer, send / stop / queue / attach buttons; the Esc hint is not shown |
-| Connection loss | Status word `reconnecting` while the driver retries; no retry key (Esc leaves) | The same word in a banner with a `retry now` button |
-| Confirmations | Inline question with y / n keys | Modal dialog with the same two words as buttons |
-| Credentials rows | Enter does the row's default; `k` opens key entry; `d` signs out; the selected row's hint names what each key does on that row; the sign-in panel ends with `esc goes back to the list` while it waits | `sign in` and `api key` buttons on a row that can sign in; no key hints |
-| Help | General, Commands and Shortcuts tabs | General and Commands only (the shortcuts are terminal keys) |
-| Empty session | Welcome banner lines | One empty-state block with the same title, tagline and model line |
+| Transcript turns | One text column, two in from the edge and at most 96 wide: your message bold on a band behind a gold bar, one blank line between blocks, everything the agent says to you in full colour, with only its steps, notes and thinking quiet. Answers are markdown (`app/src/md.rs`, `app/src/term/rich.rs`): links the terminal can open (OSC 8), files that exist as links, code on its own ground with its words coloured, tables that wrap inside their columns, and `teumi-ui` charts, tables and forms drawn in place (`app/src/term/chart.rs`) | A task is a card and assistant text is prose blocks |
+| First run | The page of the AI accounts, then the model page; the welcome after them says what happens when you type and how to be asked first | The welcome stays title, tagline and model; Settings holds the theme row |
+| Presentation of per-turn meta | No row in the conversation: tokens and cost are in the side panel, `/usage` and the Ctrl+T page; a model that could not sign in is named in a warning | Set by the web view in app/src/chat.rs; the words are the shared ones |
+| Chat chrome | Top line: the folder and branch, and at the right what is wrong with the connection or how many files changed. Message box on a soft ground (or outlined). Bottom line: Teumi's badge, what goes on or the keys that matter now, and at the right the model and what it may do without asking. No server address. From 110 columns a side panel shows the plan, the steps of the turn, helpers, changed files, context and tokens; `/panel` or Settings turns it off (`app/src/term/side.rs`) | Top bar (sessions, title and connection state with a details row, settings, help), status strip above a bordered composer, send / stop / queue / attach buttons; the Esc hint is not shown |
+| Connection loss | `Reconnecting` at the right of the top line while the driver retries; no retry key (Esc leaves) | The same word in a banner with a `retry now` button |
+| Confirmations | The question at the foot of the page with y / n keys | Modal dialog with the same two words as buttons |
+| Credentials rows | Two groups: subscriptions you have (Enter opens the browser), then API keys (Enter opens the field, common ones first); `d` signs out; while a sign-in waits, a page of its own with the code large and c / o / k to copy, open or use a key instead (`app/src/term/pages.rs`) | `sign in` and `api key` buttons on a row that can sign in; no key hints |
+| Help | General, Commands and Shortcuts tabs; General is what most people need | General and Commands only (the shortcuts are terminal keys) |
+| Empty session | Teumi beside the welcome on a wide terminal, the words alone on a narrow one | One empty-state block with the same title, tagline and model line |
 | Alerts and push | `/alerts` (on by default): OSC 9 or the bell, only while the window has no focus | "notify this device" row in settings, web push through the bridge |
 | `/copy` and `/export` | Clipboard tool, or OSC 52 over SSH; a file in the current folder | Browser clipboard; a download |
+| Lists and settings | Full pages with a title, a search field where typing filters, and rows in groups (chats by folder and day, models by provider) | The web's own lists; the filter and the order of the rows are shared |
 | Quick model switch | Alt+P or F3 (a Mac's Option may type a letter instead) | The same keys |
 | Cloud runs and vault keys (owner, bridge-served) | None: no Cloud entry, `/cloud` not offered, key entry stays on the session socket | Cloud screen from the portal list and `/cloud`; key rows write to the vault over HTTPS |
 
@@ -122,9 +126,12 @@ ordering and the semantics do not diverge. A row not listed here must match.
    silent one-sided features.
 4. New protocol events get a defined effect documented in teumi-protocol's doc
    comment before any target renders them.
-5. Regression tests guard the invariants: the app's Rust tests assert AppState
+5. The terminal draws itself: `app/src/term` turns the state into rows with
+   pure functions (`term::show` takes a `Scene`), as one native component of
+   NSH. The NSH views in `chat.rs`, `screens.rs` and `ui*.rs` are the web's.
+6. Regression tests guard the invariants: the app's Rust tests assert AppState
    and terminal-view projections, and `app/web-test.js` checks the web target.
    Add the equivalent wherever a new target lands.
-6. Do not add a third client. A new client is a new target of `app/`.
-7. Comments in app/ and mobile/rust-core that cite crates/modron-tui paths are
+7. Do not add a third client. A new client is a new target of `app/`.
+8. Comments in app/ and mobile/rust-core that cite crates/modron-tui paths are
    history references (commit `0ac5423`); do not mass-edit them.

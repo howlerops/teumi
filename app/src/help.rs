@@ -644,6 +644,15 @@ pub fn bindings() -> Vec<Binding> {
 /// Bindings the terminal host handles before the router. Help lists them;
 /// the routing test does not (it cannot name a key event the router sees).
 pub const HOST_BINDINGS: &[(&str, &str)] = &[
+    ("ctrl+r", "finds a message you sent before; again goes further back, enter takes it"),
+    ("ctrl+a / ctrl+e", "start and end of the line (ctrl+a in an empty box opens a helper)"),
+    ("alt+left / alt+right", "one word back or on (also alt+b, alt+f)"),
+    ("ctrl+w / alt+d", "cut the word before or after the caret"),
+    ("ctrl+u / ctrl+k", "cut to the start or to the end of the line"),
+    ("ctrl+y", "puts back what was cut last; alt+y then steps to the cut before it"),
+    ("ctrl+z / alt+z", "undo and redo in the message box"),
+    ("ctrl+g", "writes the message in your own editor (VISUAL or EDITOR)"),
+    ("click", "opens a link, picks a row, or puts the caret in the message box"),
     ("ctrl+c", "interrupt the running turn; a second press within 2 s, or when idle, quits"),
     ("ctrl+l", "draw the whole screen again"),
     ("wheel", "scrolls the chat, the tool panel or the help; it never recalls a message"),
@@ -669,6 +678,18 @@ pub const HELP_TABS: [HelpTab; 3] = [HelpTab::General, HelpTab::Commands, HelpTa
 
 /// Rows of a help tab shown at once, and the rows a PgUp or PgDn moves.
 pub const HELP_VISIBLE: usize = 14;
+
+/// The rows the terminal's help page has room for, as last drawn.
+static VISIBLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(HELP_VISIBLE);
+
+pub fn visible() -> usize {
+    VISIBLE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn set_visible(rows: usize) {
+    VISIBLE.store(rows.max(1), std::sync::atomic::Ordering::SeqCst);
+}
+
 pub const HELP_PAGE: usize = 10;
 
 impl HelpTab {
@@ -711,18 +732,40 @@ pub fn rows_for(tab: HelpTab) -> Vec<String> {
     }
 }
 
+/// The terminal's first help page: what most people need, and no more. A row
+/// is the key, three spaces, and what it does; one without is a heading.
+const GENERAL: &[&str] = &[
+    "Talk to it",
+    "enter   sends your message, also while it works",
+    "alt+enter   keeps your message for when it is done",
+    "esc   stops it, or says no when it asks",
+    "shift+tab   lets it work without asking, or makes it ask first",
+    "@   puts a file in your message",
+    "!   runs a command in your shell (!! keeps it from the model)",
+    "",
+    "Write",
+    "shift+enter   starts a new line (ctrl+j does it in every terminal)",
+    "up   brings back what you sent before, and ctrl+r searches it",
+    "ctrl+w   cuts the last word, ctrl+u the line, and ctrl+y puts it back",
+    "ctrl+z   takes back what you just did",
+    "ctrl+g   opens your message in your own editor",
+    "ctrl+v   adds the image you copied",
+    "",
+    "Look around",
+    "ctrl+t   shows everything it did, step by step",
+    "ctrl+o   opens your earlier chats",
+    "alt+p   picks another model",
+    "f2   opens the settings",
+    "pgup   goes back in the chat, and so does the wheel",
+    "drag   copies the text you select",
+];
+
 /// The rows of one tab. Commands come from the shared slash table and the
 /// app's own rows; Shortcuts from the one key table, so help cannot drift
 /// from behaviour.
 pub fn tab_lines(tab: HelpTab) -> Vec<String> {
     match tab {
-        HelpTab::General => vec![
-            WELCOME_TAGLINE.to_string(),
-            "Enter sends a task; Alt+Enter queues it behind the running turn.".to_string(),
-            "Esc interrupts a running turn. Shift+Tab flips the approval mode.".to_string(),
-            "/mode, /sandbox, /effort, /agent and /theme open a list: type to filter, Enter applies, Esc closes.".to_string(),
-            "Tab or Right and Shift+Tab or Left switch tabs; the wheel, Up and Down, PgUp and PgDn, Home and End scroll.".to_string(),
-        ],
+        HelpTab::General => GENERAL.iter().map(|line| line.to_string()).collect(),
         HelpTab::Commands => {
             let mut lines: Vec<String> = Vec::new();
             lines.extend(slash_help_lines());
@@ -737,13 +780,9 @@ pub fn tab_lines(tab: HelpTab) -> Vec<String> {
         }
         HelpTab::Shortcuts => {
             // The list screens' keys come last, as they always have.
-            let (list_keys, keys): (Vec<Binding>, Vec<Binding>) = bindings()
-                .into_iter()
-                .partition(|b| {
-                    matches!(
-                        (b.facts)().screen,
-                        Screen::Automations | Screen::Tasks | Screen::Diff
-                    )
+            let (list_keys, keys): (Vec<Binding>, Vec<Binding>) =
+                bindings().into_iter().partition(|b| {
+                    matches!((b.facts)().screen, Screen::Automations | Screen::Tasks | Screen::Diff)
                 });
             let mut lines: Vec<String> =
                 keys.iter().map(|b| format!("{}   {}", b.label, b.what)).collect();

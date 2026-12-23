@@ -4303,6 +4303,8 @@ dependencies = [
  "teumi-view",
  "tokio",
  "tokio-tungstenite",
+ "unicode-segmentation",
+ "unicode-width",
  "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",

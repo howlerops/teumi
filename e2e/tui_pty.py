@@ -5,10 +5,11 @@ Config (JSON file path in argv[1]): bin, serve_bin, url, home, cwd, out,
 mode (t1 default, t2, t3, t4, t4b, t5, t6, t7, t7b) and marks (a directory for progress markers the
 Node side waits on in t4).
 Starts `teumi-app-tui --provider mock --approval-mode ask` with TEUMI_BIN and TEUMI_URL set and
-HOME private, then: waits for "connected", types a task, waits for the
+HOME private, then: waits until it is ready, types a task, waits for the
 approval prompt, presses Esc, presses Ctrl+C twice, and records what it saw.
 Writes a JSON result to cfg["out"]. Kills anything it left running.
 """
+import base64
 import fcntl
 import json
 import os
@@ -25,7 +26,7 @@ import time
 cfg = json.load(open(sys.argv[1]))
 port = cfg["url"].rsplit(":", 1)[1]
 # Checks read the RENDERED screen, not the byte stream: ratatui writes only the
-# cells that changed, so "connecting" -> "connected" never shows up as one
+# cells that changed, so a word that replaces another never shows up as one
 # contiguous string in the raw output (FINDINGS F14). pyte is a pure-Python
 # terminal emulator kept outside the repo (see e2e/README.md, Prerequisites).
 PYTE_DIR = cfg.get("pyte") or os.environ.get("E2E_PYTE_DIR") or "/tmp/claude-0/e2e/pyte"
@@ -79,6 +80,33 @@ def pump(seconds):
                 os.write(fd, b"\x1b[%d;%dR" % (screen.cursor.y + 1, screen.cursor.x + 1))
 
 
+# The first answer of an approval, the first-run page, and the empty message box.
+ASKS = "yesthisonce"
+FIRST_RUN = "useanapikey"
+EMPTY = ("What should we work on?", "Ask for the next change", "Add something while it works")
+
+
+def recent():
+    return squash(text())
+
+
+def ready():
+    """Connected: the top line names the connection only while it is not."""
+    return "connecting" not in recent() and (FIRST_RUN in recent() or composer() in EMPTY)
+
+
+def composer_row():
+    """The row of the message box, without what the side panel shows beside it."""
+    rows = [re.match(r" ?\u2502 \u276f .*?\u2502", r) for r in screen.display]
+    rows = [m.group(0) for m in rows if m]
+    return rows[-1] if rows else ""
+
+
+def composer():
+    """The text in the message box."""
+    return composer_row().strip(" \u2502\u276f") or None
+
+
 def wait_for(pred, timeout):
     end = time.time() + timeout
     while time.time() < end:
@@ -93,7 +121,7 @@ def wait_approval(timeout):
     end = time.time() + timeout
     while time.time() < end:
         pump(0.02)
-        if "allowonce" in squash(text()):
+        if ASKS in recent():
             return True
     return False
 
@@ -121,7 +149,7 @@ def finish():
 
 
 def denied_text():
-    return bool(re.search(r"deny|denied|refus", squash(text())))
+    return "yousaidno" in recent()
 
 
 pid, fd = pty.fork()
@@ -146,22 +174,17 @@ res = {
     "serve_left": [], "tail": "",
 }
 
-def recent():
-    return squash(text())
-
-
-res["connected"] = wait_for(lambda: bool(re.search(r"(?<!dis)connected", squash(text()))), 45)
-# A fresh HOME opens the first-run provider list ("not configured", Nav::first_run).
-# Esc backs out one screen; press it until the list is gone, and record whether it went.
+res["connected"] = wait_for(ready, 45)
+# A fresh HOME opens the page of the AI accounts (Nav::first_run). Esc backs out one screen; press it until the list is gone, and record whether it went.
 res["first_run_screen"] = False
 if res["connected"]:
     for _ in range(5):
-        if not wait_for(lambda: "notconfigured" in recent(), 2):
+        if not wait_for(lambda: FIRST_RUN in recent(), 2):
             break
         res["first_run_screen"] = True
         os.write(fd, b"\x1b")
         pump(1.5)
-    res["first_run_dismissed"] = res["first_run_screen"] and "notconfigured" not in recent()
+    res["first_run_dismissed"] = res["first_run_screen"] and FIRST_RUN not in recent()
 
 mode = res["mode"]
 reaped = None
@@ -186,7 +209,7 @@ if mode == "t2" and res["approval"]:
     os.write(fd, b"\x1b")
     res["sent"].append("esc-early")
     pump(0.6)
-    res["early_ignored"] = "allowonce" in recent()
+    res["early_ignored"] = ASKS in recent()
     res["early_tail"] = text()[-600:]
     # Past the window, the same key denies, and the screen shows the result.
     os.write(fd, b"\x1b")
@@ -194,9 +217,9 @@ if mode == "t2" and res["approval"]:
     # The mock's script asks for its next tool at once, so the prompt changes
     # (to "write demo-output.txt") rather than clears: the first call was
     # answered, and the run went on.
-    res["prompt_cleared"] = wait_for(lambda: "allowonce" not in recent() or "demooutput" in recent(), 15)
+    res["prompt_cleared"] = wait_for(lambda: ASKS not in recent() or "demooutput" in recent(), 15)
     pump(1.0)
-    res["deny_seen"] = "demooutput" in recent() or "allowonce" not in recent()
+    res["deny_seen"] = "demooutput" in recent() or ASKS not in recent()
     res["after_esc_tail"] = text()[-600:]
 
 if mode == "t3" and res["approval"]:
@@ -204,7 +227,7 @@ if mode == "t3" and res["approval"]:
     # it; the app stays open. The second press (next) quits.
     os.write(fd, b"\x03")
     res["sent"].append("ctrl-c")
-    res["interrupted"] = wait_for(lambda: "allowonce" not in recent(), 15)
+    res["interrupted"] = wait_for(lambda: ASKS not in recent(), 15)
     pump(0.3)
     done, reaped_status = os.waitpid(pid, os.WNOHANG)
     if done:
@@ -246,11 +269,6 @@ if mode == "t5" and res["connected"]:
     # Text the app did not draw must not stay on its screen. Another process
     # writes to the app's terminal, as the macOS kernel does for a process
     # that waits on a stalled mount: the row the cursor is in shows it.
-    def composer_row():
-        rows = [r.rstrip() for r in screen.display]
-        at = [i for i, r in enumerate(rows) if r.startswith("\u276f") and rows[i - 1].startswith("\u2500" * 20)]
-        return rows[at[-1]] if at else ""
-
     def outside():
         # Seen at once or not at all: the app may clean it up right after.
         for _ in range(5):
@@ -277,8 +295,10 @@ if mode == "t5" and res["connected"]:
     os.write(fd, b"\r")
     res["sent"].append("task")
     res["approval"] = wait_approval(60)
-    res["tab_row"] = [r.rstrip() for r in screen.display if "crates/k" in r]
+    # Without the side panel, which stands right of a rule.
+    res["tab_row"] = [r.split("\u2502")[0].rstrip() for r in screen.display if "crates/k" in r]
     # A turn that waits (the prompt is up): clean again with no key at all.
+    pump(0.5)
     running = composer_row()
     res["outside_running"] = outside()
     res["running_clean"] = wait_for(lambda: composer_row() == running and "alive" not in text(), 5)
@@ -303,12 +323,6 @@ MOUSE_ON = (b"\x1b[?1000h", b"\x1b[?1002h", b"\x1b[?1006h")
 MOUSE_OFF = (b"\x1b[?1000l", b"\x1b[?1002l", b"\x1b[?1006l")
 
 
-def composer():
-    """The text in the message box (the last row that starts with its mark)."""
-    rows = [r for r in screen.display if r.startswith("\u276f")]
-    return rows[-1][1:].strip() if rows else None
-
-
 def stopped():
     """Whether the app's process is stopped (state T)."""
     try:
@@ -324,9 +338,14 @@ if mode == "t7" and res["connected"]:
     os.write(fd, b"wheel task\r")
     res["sent"].append("task")
     res["approval"] = wait_approval(60)
+    # The question has the arrow keys while it waits: end the turn first.
+    os.write(fd, b"\x03")
+    res["idle"] = wait_for(lambda: composer() in EMPTY, 15)
+    empty = composer()
+    pump(2.2)  # past the time in which a second Ctrl+C quits
     os.write(fd, b"\x1b[<64;20;10M" * 40 + b"\x1b[<65;20;10M" * 40)
     pump(0.6)
-    res["after_wheel"] = composer()
+    res["after_wheel"] = composer() == empty
     os.write(fd, b"\x1b[A")
     res["recalled"] = wait_for(lambda: composer() == "wheel task", 5)
     # A burst right behind the key moves nothing in the box either.
@@ -334,12 +353,14 @@ if mode == "t7" and res["connected"]:
     pump(0.6)
     res["after_burst"] = composer()
     os.write(fd, b"\x1b[B")
-    res["draft_back"] = wait_for(lambda: composer() == "Message", 5)
-    # A drag over the mark row copies it. There is no display here, so the
-    # text goes to the terminal (OSC 52).
-    row = max(i for i, r in enumerate(screen.display) if r.startswith("\u276f")) + 1
-    os.write(fd, b"\x1b[<0;3;%dM\x1b[<32;9;%dM\x1b[<0;9;%dm" % (row, row, row))
-    res["copied"] = wait_for(lambda: b"\x1b]52;c;TWVzc2FnZQ==\x07" in buf, 5)
+    res["draft_back"] = wait_for(lambda: composer() == empty, 5)
+    # A drag over a word copies it. There is no display here, so the text goes
+    # to the terminal (OSC 52).
+    row, line = max((i, r) for i, r in enumerate(screen.display) if "wheel task" in r)
+    at = line.index("wheel task")
+    os.write(fd, b"\x1b[<0;%d;%dM\x1b[<32;%d;%dM\x1b[<0;%d;%dm" % (at + 1, row + 1, at + 10, row + 1, at + 10, row + 1))
+    said = base64.b64encode(b"wheel task")
+    res["copied"] = wait_for(lambda: b"\x1b]52;c;" + said + b"\x07" in buf, 5)
 
 if mode == "t7b" and res["connected"]:
     # Suspended and ended from outside: each gives the mouse back.
@@ -350,7 +371,7 @@ if mode == "t7b" and res["connected"]:
     at = len(buf)
     screen.reset()  # the shell draws over the app's screen meanwhile
     os.kill(pid, signal.SIGCONT)
-    res["redrawn"] = wait_for(lambda: composer() == "Message" and "connected" in recent(), 10)
+    res["redrawn"] = wait_for(lambda: ready() and composer() in EMPTY, 10)
     res["on_again"] = all(m in buf[at:] for m in MOUSE_ON)
     at = len(buf)
     os.kill(pid, signal.SIGTERM)

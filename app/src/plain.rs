@@ -1,80 +1,24 @@
-//! The terminal composer, drawn plain.
-//!
-//! NSH 0.6 marks every text field: the field the keys go to is reversed in
-//! the accent and underlined (the look of a terminal whose colors the host
-//! does not report), or a tinted band (with them), and a field without the
-//! keys is underlined along its last row. teumi's composer is already set
-//! apart by its rules and its prompt mark, and the terminal's cursor shows
-//! where the keys go, as in Claude Code and oh-my-pi. So the terminal host
-//! clears those marks from the composer's rows after each frame
-//! ([`run_app`]), and an empty composer's placeholder stays dim.
+//! The terminal's loop: NSH's own, with what a frame of Teumi's needs after
+//! it is drawn ([`finish_frame`]) and the caret put where the text is typed.
 
 use std::time::{Duration, Instant};
 
 use nsh_platform_tui::{AppView, Input, RunEvent};
 use ratatui::backend::Backend;
 use ratatui::buffer::Buffer;
-use ratatui::style::{Color, Modifier};
+use ratatui::layout::Position;
 use ratatui::Terminal;
 
-use crate::chat::{composer_text, PROMPT_GLYPH};
 use crate::painter;
+use crate::term::{self, Frame};
 
-/// The rows of the composer the most rows can take before the rule under it.
-const MAX_ROWS: u16 = 16;
-
-/// Clears the field marks from the composer's rows in `buffer`: the
-/// composer is the last row that starts with the prompt mark right under a
-/// rule across the whole width, with the rows after it up to the next rule.
-/// `empty` dims the placeholder. Returns the row of the rule above the
-/// composer, when the screen has one.
-pub fn plain_composer(buffer: &mut Buffer, empty: bool) -> Option<u16> {
-    let area = buffer.area;
-    if area.width == 0 || area.height < 2 {
-        return None;
-    }
-    let glyph = PROMPT_GLYPH.trim_end();
-    let rule = |buffer: &Buffer, y: u16| {
-        (area.x..area.right()).all(|x| buffer[(x, y)].symbol() == "\u{2500}")
-    };
-    // The last match: nothing below the composer looks like it, but a
-    // transcript row could above it.
-    let start = (area.y + 1..area.bottom()).rev().find_map(|y| {
-        let at = (area.x..area.right()).find(|&x| buffer[(x, y)].symbol() != " ")?;
-        (buffer[(at, y)].symbol() == glyph && rule(buffer, y - 1)).then_some((at, y))
-    });
-    let (at, top) = start?;
-    let ground = buffer[(at, top - 1)].bg;
-    let end = (top..area.bottom().min(top + MAX_ROWS))
-        .find(|&y| y > top && rule(buffer, y))
-        .unwrap_or(area.bottom().min(top + MAX_ROWS));
-    for y in top..end {
-        for x in at..area.right() {
-            if y == top && x == at {
-                continue;
-            }
-            let cell = &mut buffer[(x, y)];
-            if cell.modifier.contains(Modifier::REVERSED) {
-                // Reversed in the accent: its text is the accent.
-                cell.fg = Color::Reset;
-            }
-            cell.modifier -= Modifier::REVERSED | Modifier::UNDERLINED;
-            cell.bg = ground;
-            if empty && cell.symbol() != " " && x > at + 1 {
-                cell.modifier |= Modifier::DIM;
-            }
-        }
-    }
-    Some(top - 1)
-}
-
-/// Finishes a frame NSH rendered into `buffer`: no control characters, the
-/// composer drawn plain (`empty` dims its placeholder), and the rows a
+/// Finishes a frame rendered into `buffer`, where `frame` says what is where:
+/// no control characters, the links for the backend, and the rows a
 /// [`painter::rewrite`] asked for marked.
-pub fn finish_frame(buffer: &mut Buffer, empty: bool) {
+pub fn finish_frame(buffer: &mut Buffer, frame: &Frame) {
     painter::no_controls(buffer);
-    let composer = plain_composer(buffer, empty);
-    painter::mark_rewrite(buffer, composer);
+    painter::set_links(buffer, &frame.marks.links);
+    painter::mark_rewrite(buffer, frame.dock);
 }
 
 /// NSH's `run_app` loop, with [`finish_frame`] on each frame and `paint` run
@@ -99,12 +43,24 @@ pub fn run_app<B: Backend>(
                 if std::mem::take(&mut repaint) {
                     terminal.clear()?;
                 }
+                let mut park = None;
                 terminal.draw(|frame| {
                     let area = frame.area();
                     view.render(frame, area);
-                    finish_frame(frame.buffer_mut(), composer_text().is_empty());
+                    let shown = term::frame();
+                    finish_frame(frame.buffer_mut(), &shown);
                     paint(frame.buffer_mut());
+                    // The terminal's own cursor is the caret.
+                    match shown.caret {
+                        Some(at) => frame.set_cursor_position(at),
+                        None => park = Some(Position::new(area.x, shown.dock.unwrap_or(area.y))),
+                    }
                 })?;
+                // Hidden, but still where another writer's text lands: on
+                // the rows that are written again (see `painter`).
+                if let Some(at) = park {
+                    terminal.set_cursor_position(at)?;
+                }
                 redraw = false;
             }
             if view.exit_requested() {
@@ -140,46 +96,4 @@ pub fn run_app<B: Backend>(
     })();
     view.stop();
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ratatui::layout::Rect;
-
-    fn put(buffer: &mut Buffer, y: u16, text: &str) {
-        buffer.set_string(0, y, text, ratatui::style::Style::default());
-    }
-
-    #[test]
-    fn only_the_composer_under_a_full_rule_is_cleared() {
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 10, 6));
-        let rule = "\u{2500}".repeat(10);
-        // A transcript task row under a short rule keeps its marks.
-        put(&mut buffer, 0, &"\u{2500}".repeat(4));
-        put(&mut buffer, 1, "\u{276f} fix it");
-        put(&mut buffer, 2, &rule);
-        put(&mut buffer, 3, "\u{276f} hi");
-        put(&mut buffer, 4, "  there");
-        put(&mut buffer, 5, &rule);
-        for y in [1, 3, 4] {
-            for x in 0..10 {
-                let cell = &mut buffer[(x, y)];
-                cell.modifier = Modifier::REVERSED | Modifier::UNDERLINED;
-                cell.fg = Color::Blue;
-            }
-        }
-        plain_composer(&mut buffer, false);
-        assert!(buffer[(2, 1)].modifier.contains(Modifier::REVERSED), "not the composer");
-        for y in [3, 4] {
-            for x in 1..10 {
-                let cell = &buffer[(x, y)];
-                assert_eq!(cell.modifier, Modifier::empty(), "({x}, {y})");
-                assert_eq!(cell.fg, Color::Reset);
-            }
-        }
-        // The prompt mark keeps its own look; the rule under it stays.
-        assert!(buffer[(0, 3)].modifier.contains(Modifier::REVERSED));
-        assert_eq!(buffer[(0, 5)].symbol(), "\u{2500}");
-    }
 }

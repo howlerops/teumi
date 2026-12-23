@@ -943,7 +943,7 @@ if (!want('T1')) {
     const run = spawnSync('python3', ['-I', join(REPO, 'e2e/tui_pty.py'), cfgPath], { timeout: 170000, encoding: 'utf8' });
     if (!existsSync(out)) throw new Error(`pty driver produced no output: ${run.stderr || run.error}`);
     const r = JSON.parse(readFileSync(out, 'utf8'));
-    s.check(r.connected, 'the app never showed "connected"');
+    s.check(r.connected, 'the app never got ready (its server was not reached)');
     s.check(r.approval, 'the typed task never reached an approval prompt');
     s.check(r.deny_seen, 'no deny/refusal text after Esc');
     s.check(r.exit_code === 0, `the app did not exit 0 after Ctrl+C twice (exit ${r.exit_code}, still running: ${r.still_running})`);
@@ -1014,7 +1014,7 @@ async function waitFile(path, ms = 120000) {
 }
 
 function ptyChecks(s, r) {
-  s.check(r.connected, 'the app never showed "connected"');
+  s.check(r.connected, 'the app never got ready (its server was not reached)');
   s.check(r.exit_code === 0, `the app did not exit 0 after Ctrl+C twice (exit ${r.exit_code}, still running: ${r.still_running})`);
   s.check(r.resume_line, 'the resume line (--session) was not printed');
   s.check(r.serve_left.length === 0, `server process left behind: ${r.serve_left.join(' | ')}`);
@@ -1087,7 +1087,7 @@ if (!want('T2') && !want('T3') && !want('T4') && !want('T5') && !want('T6') && !
   await scenario('T6', 'terminal app: closing the terminal ends the app and the server it started', async (s) => {
     const port = await freePort();
     const r = await ptyResult(startPty('t6', port));
-    s.check(r.connected, 'the app never showed "connected"');
+    s.check(r.connected, 'the app never got ready (its server was not reached)');
     s.check(r.serve_before === 1, `expected one server while the app ran, saw ${r.serve_before}`);
     s.check(r.app_gone, 'the app still ran 10 s after its terminal closed');
     s.check(r.serve_left.length === 0, `server process left behind: ${r.serve_left.join(' | ')}`);
@@ -1097,7 +1097,8 @@ if (!want('T2') && !want('T3') && !want('T4') && !want('T5') && !want('T6') && !
     const r = await ptyResult(startPty('t7', await freePort()));
     s.check(r.mouse_on, 'the app did not ask the terminal for the mouse');
     s.check(r.approval, 'the typed task never reached an approval prompt');
-    s.check(r.after_wheel === 'Message', `the wheel changed the message box to: ${r.after_wheel}`);
+    s.check(r.idle, 'Ctrl+C did not end the waiting turn');
+    s.check(r.after_wheel, 'the wheel changed the empty message box');
     s.check(r.recalled, 'the Up key did not recall the sent task');
     s.check(r.after_burst === 'wheel task', `the wheel changed the recalled task to: ${r.after_burst}`);
     s.check(r.draft_back, 'the Down key did not bring the empty box back');

@@ -73,7 +73,8 @@ Environment:
 - `TEUMI_MOUSE`: `0` leaves the mouse to the terminal, `1` takes it, over the
   `mouse` line of `app.toml` (below).
 
-Mouse (`src/mouse.rs`): the wheel scrolls what is on screen (the transcript,
+Mouse (`src/mouse.rs`): a click opens a link, picks a row or an answer, and
+puts the caret in the message box. The wheel scrolls what is on screen (the transcript,
 the tool panel, the help rows; on a list it moves the selection). Drag to
 select, or double-click a word: the text is on the clipboard when the button
 comes up (`pbcopy`, `wl-copy` or `xclip`; over SSH, or without one of them,
@@ -232,8 +233,28 @@ Esc hides the list, Enter sends as typed. The walk starts at the app's working
 directory, respects `.gitignore`, skips hidden entries, `target` and
 `node_modules`, keeps 200 paths and stops after 400 ms, on a background thread.
 
-The multi-line composer grows to 6 lines and then scrolls inside itself; the
-transcript shrinks to match.
+The message box grows to 6 lines on the web and 12 on the terminal, and then
+scrolls inside itself; the transcript shrinks to match.
+
+On the terminal it is an editor (`src/term/editor.rs`): Ctrl+A/E, Ctrl+B/F
+and Alt+B/F or Alt with an arrow move; Ctrl+W, Alt+D, Ctrl+U and Ctrl+K cut, Ctrl+Y puts
+back and Alt+Y steps to the cut before; Ctrl+Z undoes and Alt+Z does it again;
+Ctrl+G opens the message in `$VISUAL` or `$EDITOR`. A paste of more than a few
+lines shows as `[Pasted text #1, 40 lines]` and is sent in full; one Backspace
+takes it out. Ctrl+R searches what you sent before, Ctrl+R again goes further
+back, Enter takes it to edit, Esc leaves the draft as it was. The messages sent
+from a folder are kept for the next start in `history.jsonl` beside the app's
+log, for this user only to read.
+
+Side panel (terminal, `src/term/side.rs`): from 110 columns, the plan, the
+steps of the turn, helpers, changed files, how full the context is and what was
+used. `/panel off`, `/panel on` or the Settings row change it, saved as
+`side_panel` in `app.toml`. A narrower window has the same facts in the
+conversation.
+
+Answers (terminal): links and files that exist open with a click (or as the
+terminal opens links); code is coloured; a `teumi-ui` block (the
+`generative-ui` skill) is drawn as a bar, line or share chart, a table or a form.
 
 Keys (the same on web, where the router sees DOM keys): Enter sends;
 Ctrl+J and a line ending in `\` always add a line (the `\` is replaced by
@@ -254,7 +275,7 @@ text). The approval type-ahead guard (below) ignores the decision keys for
 ("auto-denies in 42s") in the last minute of an approval's wait (10 minutes by
 default, `TEUMI_APPROVAL_TIMEOUT_SECS`).
 Up/Down
-recall sent inputs (last 200) on an empty or recalled one-line composer.
+recall sent inputs (last 200) from an empty or just recalled message box.
 The wheel, PageUp and PageDown scroll the transcript; Home/End jump when the
 composer is empty; a scrolled view stays put and shows "new output below".
 The wheel never reaches the composer: only the Up and Down keys recall. Shift+Tab
@@ -283,7 +304,8 @@ command rows from the shared slash table. `/reasoning` shows the live
 reasoning tail.
 
 Credentials (`/auth`, or the Settings auth row): the provider rows from the
-core, label and status verbatim. Enter on an OAuth-capable provider starts
+core, label and status verbatim (the terminal puts subscriptions first, then
+API keys). Enter on an OAuth-capable provider starts
 the server-side browser sign-in and shows its progress (stage, the URL, the
 device code). Enter on a key-only provider opens a masked input; Enter saves
 the key through `auth_set_key` and closes the entry, Esc closes it unsent.
@@ -292,7 +314,9 @@ snapshot after connect, the screen opens once when no provider is signed in,
 or when the server says it has none (`auth_providers.setup`, see
 docs/PROTOCOL_V2.md section 7d).
 
-First-run setup (both targets, `Nav`): two steps over the same screens. Step 1
+First-run setup (both targets, `Nav`): two steps over the same screens. The
+terminal words them "Connect an AI account" and "You're signed in to
+<provider>". On the web, step 1
 is the credentials screen headed `set up teumi - step 1 of 2: choose a
 provider`, then the server's one-line reason (`anthropic: no API key - add one
 below`), then the keys (Esc skips setup). When a key is saved or a sign-in
@@ -412,10 +436,19 @@ and page text after Enter.
 
 - `src/chat.rs`: screen, model and key routing (target-neutral).
 - `src/push.rs`: web push row state, request bodies, base64url (target-neutral).
+- `src/term/`: everything the terminal draws: `mod.rs` (the frame), `talk.rs`
+  (the conversation), `rich.rs` and `chart.rs` (answers), `dock.rs` (questions,
+  menus, the message box, the bottom line), `editor.rs`, `side.rs`, `pages.rs`
+  (lists, sign-in, settings, help), `row.rs`, `ink.rs` (colours), `words.rs`.
 - `src/session.rs`: the driver (`Driver::step`), target-neutral.
 - `nsh.json`: app id `dev.teumi.app`, theme `theme/oculus.json`.
 
 ## Status line, first screen and theme
+
+The terminal's bottom line says what goes on or which keys matter, and at the
+right who answers and what it may do; `src/term/words.rs` has its words. The
+first two items below are the web's header.
+
 
 - Context: the gauge reads `ctx 85%! (153k/180k)` from 80 percent up (the
   old TUI's `!` marker, `CONTEXT_WARNING_PCT` and `CONTEXT_WARNING_MARK` in

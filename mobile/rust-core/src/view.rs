@@ -1894,6 +1894,11 @@ pub(crate) fn fill_changes(events: &mut [ToolEvent], calls: &BTreeMap<String, To
     {
         if let Some(call) = event.call_id.as_ref().and_then(|id| calls.get(id)) {
             event.changes = tool_changes(&call.name, &call.arguments);
+            if event.files.is_empty() {
+                event.files = teumi_view::steps::call_change(&call.name, &call.arguments)
+                    .into_iter()
+                    .collect();
+            }
         }
     }
 }
@@ -2777,6 +2782,15 @@ pub struct ViewModelSnapshot {
     pub show_reasoning: bool,
     /// Per-event rows (`✓ read — 2.1 KB` / `● bash …`).
     pub tool_lines: Vec<String>,
+    /// The live turn's calls as they stand, titled and with what they
+    /// changed (the terminal's steps). Out of the serialized snapshot: the
+    /// rows above say the same to a shell that takes JSON.
+    #[serde(skip)]
+    pub live_tools: Vec<ToolEvent>,
+    /// How the last turn ended: `Some(true)` finished, `Some(false)` failed
+    /// or stopped, `None` while one runs or before the first.
+    #[serde(default)]
+    pub turn_finished: Option<bool>,
     /// The collapsed per-turn line (`⏺ 21 tools · glob ×9 …`), if any.
     pub turn_summary_line: Option<String>,
     /// The tool detail panel rows (ctrl+t in the TUI), in order: every
@@ -2925,6 +2939,10 @@ pub struct ViewModelSnapshot {
     pub job_output: Option<JobOutputView>,
     pub last_seq: u64,
     pub last_error: Option<String>,
+    /// The same error in the provider's own words, for a client that explains
+    /// it ([`teumi_view::errors::explain`]).
+    #[serde(skip)]
+    pub raw_error: Option<String>,
     pub last_note: Option<String>,
     /// See [`SessionViewModel::note_seq`].
     #[serde(default)]
@@ -2933,6 +2951,18 @@ pub struct ViewModelSnapshot {
     /// Committed transcript, rendered (`RenderedRow.lines` is display-
     /// ready; `entry` is the typed row for rich shells).
     pub history: Vec<RenderedRow>,
+}
+
+/// Whether the conversation already has the live call `event` (its message
+/// was committed while the turn goes on).
+fn committed(history: &[RenderedRow], event: &ToolEvent) -> bool {
+    event.call_id.is_some()
+        && history.iter().rev().take(200).any(|row| match &row.entry {
+            TranscriptEntry::ToolSummary { events, .. } => {
+                events.iter().any(|done| done.call_id == event.call_id)
+            }
+            _ => false,
+        })
 }
 
 impl ViewModelSnapshot {
@@ -3076,6 +3106,17 @@ impl ViewModelSnapshot {
                 .iter()
                 .map(|event| teumi_view::tool_block_title(&titled(event, &vm.tool_calls)))
                 .collect(),
+            live_tools: {
+                let mut events: Vec<ToolEvent> = vm
+                    .turn_tools
+                    .iter()
+                    .filter(|event| !committed(&vm.history, event))
+                    .map(|event| titled(event, &vm.tool_calls))
+                    .collect();
+                fill_changes(&mut events, &vm.tool_calls);
+                events
+            },
+            turn_finished: vm.turn_finished,
             turn_summary_line: vm.turn_summary_line(),
             // The raw provider error follows the tool rows, so the panel
             // keeps what the one-line error left out.
@@ -3213,6 +3254,7 @@ impl ViewModelSnapshot {
                 .last_error
                 .as_deref()
                 .map(teumi_view::provider_error_line),
+            raw_error: vm.last_error.clone(),
             last_note: vm.last_note.clone(),
             note_seq: vm.note_seq,
             oauth: vm.oauth.clone(),

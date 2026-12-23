@@ -22,7 +22,7 @@ use teumi_view::TranscriptEntry;
 
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The view reads a process-wide slot, so the tests run one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -49,6 +49,7 @@ impl Harness {
         }));
         options.cache = CacheOptions::off();
         let mut view = AppView::new(options);
+        teumi_app::term::register(&mut view);
         view.load(Root::of::<App>()).expect("load root");
         view.set_focused(true);
         let term = Terminal::new(TestBackend::new(COLS, ROWS)).expect("terminal");
@@ -165,7 +166,8 @@ fn shell_rows_render_the_command_header_and_their_output() {
     h.wait_for("shell rows", |s| s.contains("$ ls") && s.contains("HOME=/x"));
     let screen = h.screen();
     assert!(screen.contains("a.txt"), "{screen}");
-    assert!(screen.contains(&format!("$ env [{}]", teumi_view::PRIVATE_SHELL_MARK)), "{screen}");
+    let env = screen.lines().find(|line| line.contains("$ env")).unwrap_or_default();
+    assert!(env.contains("only you see this"), "{screen}");
 }
 
 #[test]

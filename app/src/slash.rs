@@ -188,6 +188,13 @@ pub fn local_entries() -> Vec<Entry> {
             ),
         });
         entries.push(Entry {
+            name: Cow::Borrowed("panel"),
+            usage: Cow::Borrowed("/panel [on|off]"),
+            about: Cow::Borrowed(
+                "the side panel: the plan, the steps and the changes, when the window is wide",
+            ),
+        });
+        entries.push(Entry {
             name: Cow::Borrowed("alerts"),
             usage: Cow::Borrowed("/alerts [on|off]"),
             about: Cow::Borrowed(
@@ -346,6 +353,12 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
             Some(("setup", model)) => Voice::Setup(model.trim().to_string()),
             _ => return usage("voice"),
         }),
+        "panel" if !WEB_CONTROLS => match args {
+            "" => UiAction::SidePanel(None),
+            "on" => UiAction::SidePanel(Some(true)),
+            "off" => UiAction::SidePanel(Some(false)),
+            _ => usage("panel"),
+        },
         "alerts" if !WEB_CONTROLS => match args {
             "" => UiAction::Alerts(None),
             "on" => UiAction::Alerts(Some(true)),
