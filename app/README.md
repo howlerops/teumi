@@ -283,8 +283,8 @@ takes it off, `s` sends the notes as one message. On the web a tap selects a
 line and the controls under the rows do the rest. Leaving with unsent notes
 asks first.
 
-Task commands: `/learn [title]` and `/plan <task>`
-submit the canned task text the old terminal sent (shared in
+`/init` and `/learn [title]` are skills the server runs. Task commands: `/plan
+<task>` submits the canned task text the old terminal sent (shared in
 `mobile/rust-core` `view.rs`); `/plan <task>` switches to the plan phase and
 submits. `/goal <text>` sets the stop condition; `/goal` alone clears it.
 `/agent <name>` sets the persona. `/exit`, `/quit` and `/q` leave the

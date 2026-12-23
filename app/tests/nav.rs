@@ -279,7 +279,7 @@ fn a_secret_is_typed_hidden_and_its_removal_asks() {
     h.push(&snapshot);
     h.wait_for("chat", |s| s.contains(CHAT_MARK));
     h.type_text("/secret DEPLOY_TOKEN");
-    h.wait_for("the draft", |s| s.contains("/secret DEPLOY_TOKEN"));
+    h.wait_for("the draft", |_| teumi_app::chat::composer_text() == "/secret DEPLOY_TOKEN");
     h.key("Enter");
     // The host applies the step that opens the screen.
     assert_eq!(h.action(), None);
