@@ -186,6 +186,16 @@ pub fn bindings() -> Vec<Binding> {
             expect: || Routed::Nav(NavStep::Open(Screen::Models)),
         },
         Binding {
+            label: "f4",
+            what: "dictate: listens until f4 again (esc drops it), then writes into the message",
+            key: Key::F4,
+            chord: false,
+            alt: false,
+            facts: chat,
+            draft: "half a message",
+            expect: || Routed::Action(UiAction::Voice(crate::chat::Voice::Toggle)),
+        },
+        Binding {
             label: "p (sessions)",
             what: "pins the selected session to the top of the list, or lets it go",
             key: Key::Char('p'),

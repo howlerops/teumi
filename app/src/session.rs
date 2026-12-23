@@ -829,6 +829,13 @@ fn apply(client: &RemoteClient, action: UiAction) {
             client.note_local(set_statusline(&command));
             Ok(())
         }
+        UiAction::Voice(what) => {
+            let note = run_voice(what);
+            if !note.is_empty() {
+                client.note_local(note);
+            }
+            Ok(())
+        }
         UiAction::Shell { command, private: false } => client.shell(command),
         UiAction::Shell { command, private: true } => client.shell_private(command),
         UiAction::ListSessions => client.list_sessions(),
@@ -1077,6 +1084,17 @@ fn push_alert(text: String) {
     crate::outbox::push_alert(text);
     #[cfg(target_arch = "wasm32")]
     drop(text);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_voice(what: crate::chat::Voice) -> String {
+    crate::voice::run(what)
+}
+
+/// A browser and a phone's keyboard have dictation of their own.
+#[cfg(target_arch = "wasm32")]
+fn run_voice(_what: crate::chat::Voice) -> String {
+    String::new()
 }
 
 #[cfg(not(target_arch = "wasm32"))]

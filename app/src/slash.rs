@@ -24,7 +24,7 @@ use teumi_mobile_core::{ApprovalModeWire, Effort, Phase, SandboxPolicy};
 use teumi_protocol::{CommandWire, McpAction, PageKind, MIN_CONTEXT_LIMIT};
 use teumi_view::slash::{slash_lookup, SLASH_COMMANDS};
 
-use crate::chat::{UiAction, WEB_CONTROLS};
+use crate::chat::{UiAction, Voice, WEB_CONTROLS};
 use crate::nav::{NavStep, PickerKind, Screen};
 use crate::theme::Choice;
 
@@ -181,6 +181,13 @@ pub fn local_entries() -> Vec<Entry> {
             ),
         });
         entries.push(Entry {
+            name: Cow::Borrowed("voice"),
+            usage: Cow::Borrowed("/voice [setup [base|small|turbo]]"),
+            about: Cow::Borrowed(
+                "say it: f4 listens, f4 again writes it into the message box, on this computer",
+            ),
+        });
+        entries.push(Entry {
             name: Cow::Borrowed("alerts"),
             usage: Cow::Borrowed("/alerts [on|off]"),
             about: Cow::Borrowed(
@@ -333,6 +340,12 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
             _ => usage("restart"),
         },
         "statusline" if !WEB_CONTROLS => UiAction::Statusline(args.to_string()),
+        "voice" if !WEB_CONTROLS => UiAction::Voice(match args.split_once(' ') {
+            None if args.is_empty() => Voice::Toggle,
+            None if args == "setup" => Voice::Setup(String::new()),
+            Some(("setup", model)) => Voice::Setup(model.trim().to_string()),
+            _ => return usage("voice"),
+        }),
         "alerts" if !WEB_CONTROLS => match args {
             "" => UiAction::Alerts(None),
             "on" => UiAction::Alerts(Some(true)),
@@ -410,7 +423,9 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "handoff" => UiAction::Handoff((!args.is_empty()).then(|| args.to_string())),
         "pause" => UiAction::Pause,
         // Skills the engine expands from the typed line.
-        "init" | "learn" | "new-workflow" | "guided-goal" => UiAction::Send(line.trim().to_string()),
+        "init" | "learn" | "new-workflow" | "guided-goal" => {
+            UiAction::Send(line.trim().to_string())
+        }
         "goal" => UiAction::SetGoal(args.to_string()),
         "agent" | "persona" if args.is_empty() => {
             UiAction::Nav(NavStep::OpenPicker(PickerKind::Agent))

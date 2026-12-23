@@ -89,6 +89,32 @@ mouse = false      # the terminal keeps the mouse: plain drags select there,
 scroll_lines = 3   # rows a wheel step scrolls, 1 to 20
 ```
 
+Dictation (`src/voice.rs`): F4 or `/voice` starts listening, F4 again writes
+what was said into the message box, unsent, and Esc drops it. A recording ends
+by itself after five minutes and its file is deleted once it is written down.
+It takes two programs: a recorder (`rec` from sox or `ffmpeg` on a Mac;
+`arecord`, `parecord`, `rec` or `ffmpeg` on Linux) and whisper.cpp
+(`whisper-cli`), on a Mac `brew install sox whisper-cpp`. `/voice setup
+[base|small|turbo]` fetches a speech model from whisper.cpp's page on Hugging
+Face into `~/.teumi/models` (60, 190 or 574 MB; `small` without a name, `turbo`
+is the most accurate) and checks it against the published SHA-1. A Mac asks
+once whether the terminal may use the microphone. Nothing is sent anywhere,
+unless you name a service of your own in `app.toml`:
+
+```toml
+voice_language = "en"     # default: found out from what you say
+voice_model = "turbo"     # which of the fetched models, or a path
+voice_record = "..."      # a command that records to {file} until Ctrl+C
+voice_transcribe = "..."  # a command that prints the words in {file}
+```
+
+A speech service instead, on one line (quotes inside the value stay as they
+are); your recordings then go to that service:
+
+```toml
+voice_transcribe = "curl -sf https://api.openai.com/v1/audio/transcriptions -H "Authorization: Bearer $OPENAI_API_KEY" -F model=whisper-1 -F response_format=text -F file=@{file}"
+```
+
 A status line of your own: `/statusline <command>` (saved as `statusline` in
 the same file; `/statusline off` removes it) shows the first line that the
 command prints above Teumi's status bar. The command runs with `sh -c` in the
