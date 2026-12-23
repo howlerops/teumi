@@ -968,6 +968,9 @@ pub fn transcript_px(
     if scrolled {
         reserve += 20.0;
     }
+    if model.with(|m| m.side) {
+        reserve += chat::SIDE_TITLE_H;
+    }
     let (turn, tools, swarm) = live;
     if turn {
         // With the detail panel open the strip shows its summary only.

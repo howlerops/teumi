@@ -1150,9 +1150,20 @@ impl ReplayFolder {
                         .content
                         .trim_start()
                         .starts_with("Before finishing:");
-                    self.entries.push(TranscriptEntry::User {
-                        text: message.content.clone(),
-                    });
+                    // What a `/subtask` answers is for the user as well.
+                    let (note, answer) = match message.content.split_once("\n\n") {
+                        Some(parts) if parts.0.starts_with(teumi_types::SUBTASK_NOTICE_PREFIX) => {
+                            parts
+                        }
+                        _ => (message.content.as_str(), ""),
+                    };
+                    self.entries
+                        .push(TranscriptEntry::User { text: note.into() });
+                    if !answer.is_empty() {
+                        self.entries.push(TranscriptEntry::Assistant {
+                            text: answer.into(),
+                        });
+                    }
                 }
                 teumi_types::Role::Assistant => {
                     self.flush_tools();
@@ -1231,6 +1242,8 @@ impl ReplayFolder {
                 }
                 self.shown_model = Some(model.clone());
             }
+            // Counted in the session's total, not in a turn's line.
+            SessionEvent::Usage { model, .. } if teumi_types::is_side_usage(model) => {}
             SessionEvent::Usage { model, usage } => {
                 self.flush_tools();
                 self.calls.push(TurnCall {
@@ -2431,6 +2444,28 @@ mod shell_tests {
                     private: true,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn a_subtasks_answer_reads_as_one_and_side_costs_make_no_turn() {
+        let said = |text: &str| SessionEvent::Message {
+            parent_id: None,
+            message: teumi_types::Message::user(text),
+        };
+        let used = |model: &str| SessionEvent::Usage {
+            model: model.into(),
+            usage: Usage::default(),
+        };
+        let entries = replay(&[
+            used("btw (m)"),
+            used("subtask (m)"),
+            said("[subtask finished] add tests\n\nAdded two.\n\nBoth pass."),
+        ]);
+        assert!(
+            matches!(&entries[..], [TranscriptEntry::User { text }, TranscriptEntry::Assistant { text: answer }]
+                if text == "[subtask finished] add tests" && answer == "Added two.\n\nBoth pass."),
+            "{entries:?}"
         );
     }
 

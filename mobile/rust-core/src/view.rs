@@ -491,6 +491,16 @@ const STYLE_DEFAULT_SUMMARY: &str = "Teumi's own way of answering.";
 /// The titles of the `/style` and `/skills` pickers.
 pub const STYLE_TITLE: &str = "output style";
 pub const SKILLS_TITLE: &str = "skills";
+/// The running label and status part of a held session (`/pause`).
+pub const PAUSED_LABEL: &str = "paused";
+/// Above the side conversation (`/btw`).
+pub const SIDE_TITLE: &str = "side question \u{b7} not part of the conversation";
+/// Under a side question that waits for its answer.
+pub const SIDE_WAITING: &str = "thinking...";
+/// The control that closes the side conversation.
+pub const SIDE_CLOSE_LABEL: &str = "back to the conversation";
+/// The refusal of a second question before the first is answered.
+pub const SIDE_BUSY: &str = "the last question still waits for its answer";
 /// The titles of the two `/rewind` pickers.
 pub const REWIND_TITLE: &str = "rewind to before";
 pub const REWIND_WHAT_TITLE: &str = "what goes back";
@@ -871,15 +881,12 @@ pub fn auth_panel(progress: &OAuthProgressView, label: &str) -> AuthPanel {
 }
 
 /// Usage lines for the task commands (copy, not prompt text).
-pub const BTW_USAGE: &str = "use /btw <quick question>";
 pub const PLAN_USAGE: &str = "use /plan <task>";
 pub const AGENT_USAGE: &str = "use /agent <name>";
-/// The canned task text (REVIEW_TASK, the BTW and PLAN suffixes, btw_task,
+/// The canned task text (REVIEW_TASK, the PLAN suffix,
 /// plan_task, learn_task, skill_slug) has one home in teumi-view's slash
 /// module. Re-exported under the same names so the app keeps compiling.
-pub use teumi_view::slash::{
-    btw_task, learn_task, plan_task, skill_slug, BTW_SUFFIX, PLAN_SUFFIX, REVIEW_TASK,
-};
+pub use teumi_view::slash::{learn_task, plan_task, skill_slug, PLAN_SUFFIX, REVIEW_TASK};
 
 /// Parity D2: app copy moved here so every client shares it. The Ctrl+T
 /// note with no tool rows, the scrolled-up marker, and the second-Ctrl+C
@@ -2199,6 +2206,58 @@ pub fn retry_label(notice: &RetryNotice) -> String {
 // View model + snapshot
 // ---------------------------------------------------------------------------
 
+/// The side conversation (`/btw`). This client holds all of it: the server
+/// and the session's conversation keep nothing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SideChat {
+    /// The session it asks about.
+    pub session: Option<Uuid>,
+    /// It is on screen in place of the transcript.
+    pub open: bool,
+    /// The question that waits for its answer.
+    pub waiting: Option<String>,
+    /// What was asked and answered; it goes along with the next question.
+    pub turns: Vec<teumi_types::SideTurn>,
+}
+
+/// What a client shows of an open [`SideChat`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SideView {
+    pub rows: Vec<RenderedRow>,
+    pub waiting: bool,
+}
+
+impl SideChat {
+    /// Start over when it was about another session.
+    pub(crate) fn about(&mut self, session: Uuid) {
+        if self.session != Some(session) {
+            *self = Self {
+                session: Some(session),
+                ..Self::default()
+            };
+        }
+    }
+
+    fn view(&self) -> Option<SideView> {
+        let asked = |text: &str| rendered_row(&TranscriptEntry::Task { text: text.into() });
+        self.open.then(|| SideView {
+            rows: self
+                .turns
+                .iter()
+                .flat_map(|turn| {
+                    let text = turn.answer.clone();
+                    [
+                        asked(&turn.question),
+                        rendered_row(&TranscriptEntry::Assistant { text }),
+                    ]
+                })
+                .chain(self.waiting.as_deref().map(asked))
+                .collect(),
+            waiting: self.waiting.is_some(),
+        })
+    }
+}
+
 /// The foldable session view behind the client's mutex. `history` is the
 /// committed transcript; `new_entries` is the drain queue for polling UIs.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -2347,6 +2406,11 @@ pub struct SessionViewModel {
     /// `None` until the answer to the latest request arrives.
     #[serde(default)]
     pub rewind_points: Option<Vec<teumi_protocol::RewindPointWire>>,
+    #[serde(default)]
+    pub side: SideChat,
+    /// The session is held (`/pause`).
+    #[serde(default)]
+    pub paused: bool,
     /// The session's current persona (`LiveState.persona`, `ConfigPatch`).
     #[serde(default)]
     pub persona: Option<String>,
@@ -2618,6 +2682,12 @@ pub struct ViewModelSnapshot {
     pub skills: Vec<SkillRowView>,
     #[serde(default)]
     pub skills_note: String,
+    /// The side conversation, while it is open.
+    #[serde(default)]
+    pub side: Option<SideView>,
+    /// The session is held (`/pause`); the running label says so too.
+    #[serde(default)]
+    pub paused: bool,
     /// The `/rewind` rows, and the line above them ([`rewind_note`]).
     #[serde(default)]
     pub rewinds: Vec<RewindRowView>,
@@ -2716,6 +2786,9 @@ impl ViewModelSnapshot {
         if let Some(folder) = session_folder_name(vm) {
             part(StatusKind::Folder, format!("in {folder}"));
         }
+        if vm.paused {
+            part(StatusKind::Warning, PAUSED_LABEL.to_string());
+        }
         // Commands still running in the background, hidden at zero.
         let running = vm.jobs.iter().filter(|j| job_runs(j)).count();
         if running > 0 {
@@ -2746,6 +2819,7 @@ impl ViewModelSnapshot {
             server_version: vm.server_version.clone(),
             running: vm.running,
             running_label: match (vm.running, &vm.retry) {
+                _ if vm.paused => PAUSED_LABEL.to_string(),
                 (true, Some(notice)) => retry_label(notice),
                 (true, None) => "running".to_string(),
                 (false, _) => "idle".to_string(),
@@ -2863,6 +2937,8 @@ impl ViewModelSnapshot {
             styles: style_rows(&vm.styles, vm.style.as_deref()),
             skills: vm.skills.iter().map(skill_row).collect(),
             skills_note: skills_note(&vm.skills),
+            side: vm.side.view(),
+            paused: vm.paused,
             rewinds: vm.rewind_points.iter().flatten().map(rewind_row).collect(),
             rewind_note: rewind_note(vm.rewind_points.as_deref()),
             task_rows: vm
@@ -3165,6 +3241,7 @@ pub(crate) fn fold_snapshot(
     live: &LiveState,
 ) {
     vm.session_id = Some(session_id);
+    vm.side.about(session_id);
     vm.last_seq = vm.last_seq.max(last_seq);
     // Snapshot replay becomes the committed history: rendered once here,
     // never again per poll. (The `new_entries` batch carries the typed
@@ -3299,6 +3376,7 @@ pub(crate) fn fold_snapshot(
     vm.allow_tools = live.allow.clone();
     vm.remembered = live.remembered.clone();
     vm.secrets = live.secrets.clone();
+    vm.paused = live.paused;
     vm.deny_tools = live.deny.clone();
     vm.cumulative_usage = live.cumulative_usage;
     // The snapshot is the whole truth for approvals: its one pending
@@ -5035,8 +5113,7 @@ mod task_copy_tests {
     use super::*;
 
     #[test]
-    fn btw_and_plan_wrap_the_task_with_the_old_tui_suffix() {
-        assert_eq!(btw_task("why?"), format!("why?\n\n{BTW_SUFFIX}"));
+    fn plan_wraps_the_task_with_the_old_tui_suffix() {
         assert_eq!(
             plan_task("add tests"),
             format!("add tests\n\n{PLAN_SUFFIX}")

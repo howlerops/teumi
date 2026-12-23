@@ -1278,6 +1278,9 @@ impl Engine {
                 break;
             }
 
+            // Held by the user (`/pause`): nothing new starts until released.
+            self.config.pause.wait().await;
+
             // Steer inbox: messages typed while the run was active become
             // user messages between model turns, before the next route.
             self.drain_steer_inbox(session_id, &mut state).await?;
@@ -2695,7 +2698,7 @@ impl Engine {
     /// ([`context::with_user_memory`]). Stable prefix: assembled once, reused
     /// across turns; an empty/missing memory contributes nothing, so the
     /// prompt is byte-identical to the memory-less assembly then.
-    fn assemble_system(&self, tools: &[ToolSpec]) -> String {
+    pub(crate) fn assemble_system(&self, tools: &[ToolSpec]) -> String {
         let memory = context::load_memory(&self.config.working_dir);
         let base = if self.config.system.is_empty() {
             context::build_system_prompt(tools, "")
@@ -2931,7 +2934,7 @@ impl Engine {
     /// Apply a role to a routed `choice` unless the selector is a pin (H7c
     /// precedence: pin > role > router). Returns `choice` unchanged when the
     /// role is unset or does not resolve.
-    fn with_role(
+    pub(crate) fn with_role(
         &self,
         choice: crate::ModelChoice,
         role_model: Option<&str>,
@@ -2972,7 +2975,10 @@ impl Engine {
         })
     }
 
-    fn resolve_provider(&self, choice: &ModelChoice) -> Result<(Arc<dyn ModelProvider>, String)> {
+    pub(crate) fn resolve_provider(
+        &self,
+        choice: &ModelChoice,
+    ) -> Result<(Arc<dyn ModelProvider>, String)> {
         if let Some(provider) = self.providers.get(&choice.provider) {
             return Ok((provider.clone(), choice.model.clone()));
         }
@@ -3484,6 +3490,8 @@ impl Engine {
                 false,
             );
         };
+
+        self.config.pause.wait().await;
 
         // A call built from text a secret was hidden in: run as it is, it
         // would put the marker where the value belongs.
@@ -4902,7 +4910,7 @@ impl Engine {
 
     /// The session's event log as a resume sees it: the rewind view applied,
     /// so a rewound range is never summarized back into context.
-    async fn rewound_events(&self, session_id: SessionId) -> Result<Vec<SessionEvent>> {
+    pub(crate) async fn rewound_events(&self, session_id: SessionId) -> Result<Vec<SessionEvent>> {
         let events = self.store.load(session_id).await?;
         Ok(rewind_view(
             &events,
@@ -5123,7 +5131,7 @@ impl Engine {
 /// The transcript a resume rebuilds from a (rewound) event log: orphaned
 /// tool calls pruned, then the compaction-aware reconstruction. Shared by
 /// [`Engine::compact_session`] and [`Engine::context_gauge`].
-fn resumed_transcript(events: &[SessionEvent], tail_messages: usize) -> Vec<Message> {
+pub(crate) fn resumed_transcript(events: &[SessionEvent], tail_messages: usize) -> Vec<Message> {
     let pruned = prune_unanswered_tool_calls(events);
     reconstruct_transcript(&pruned, tail_messages)
 }
@@ -5145,7 +5153,7 @@ fn compact_state_message(summary: &str) -> Message {
 }
 
 /// Whether the event carries transcript content (counts toward the tail).
-fn is_transcript_item(event: &SessionEvent) -> bool {
+pub(crate) fn is_transcript_item(event: &SessionEvent) -> bool {
     matches!(
         event,
         SessionEvent::Task { .. }
@@ -5372,7 +5380,11 @@ fn derive_action(messages: &[Message]) -> ActionKind {
     ActionKind::Chat
 }
 
-fn estimate_context_tokens(system: &str, tools: &[ToolSpec], messages: &[Message]) -> u64 {
+pub(crate) fn estimate_context_tokens(
+    system: &str,
+    tools: &[ToolSpec],
+    messages: &[Message],
+) -> u64 {
     let mut tokens = estimate_tokens(system);
     if let Ok(json) = serde_json::to_string(tools) {
         tokens += estimate_tokens(&json);

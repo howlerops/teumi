@@ -785,6 +785,32 @@ pub struct BackgroundJob {
     pub state: JobState,
 }
 
+/// One answered question of a side conversation (`/btw`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideTurn {
+    pub question: String,
+    pub answer: String,
+}
+
+/// The agent name of a `/subtask`: it leads its row's label. It works beside
+/// the session's run, so its frames say nothing about one.
+pub const SUBTASK_AGENT: &str = "subtask";
+
+/// How the message starts that tells a conversation what became of a
+/// `/subtask`; its first line names the task, the answer follows.
+pub const SUBTASK_NOTICE_PREFIX: &str = "[subtask ";
+
+/// What a request beside the conversation (`/btw`, `/recap`, `/handoff`, a
+/// `/subtask`) is logged as: `<what> (<model>)`. It is no part of a turn.
+pub const SIDE_USAGE: [&str; 4] = ["btw", "recap", "handoff", SUBTASK_AGENT];
+
+/// Whether a usage label is one of [`SIDE_USAGE`].
+pub fn is_side_usage(label: &str) -> bool {
+    label
+        .split_once(" (")
+        .is_some_and(|(what, _)| SIDE_USAGE.contains(&what))
+}
+
 /// How every message the harness writes about a background command starts.
 /// Clients show such a message as a harness note, not as the user's words.
 pub const JOB_NOTICE_PREFIX: &str = "[background command";
