@@ -2216,7 +2216,6 @@ fn adopt_workspace(engine: &mut Engine, fresh: &Engine, old_rules: &RuleSet) {
     config.personas = new.personas.clone();
     config.hooks = new.hooks.clone();
     config.skills = new.skills.clone();
-    config.mcp = Arc::clone(&new.mcp);
     if config.approvals.rules == *old_rules {
         config.approvals.rules = new.approvals.rules.clone();
     }
