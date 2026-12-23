@@ -594,7 +594,7 @@ pub(crate) async fn run_evals(
                 &arm_cfg,
                 false,
                 AgentSinks::for_mode(crate::RunMode::HEADLESS),
-                &mcp.tools,
+                &mcp,
             )?;
             if arm.is_pair()
                 && !agent

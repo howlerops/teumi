@@ -393,6 +393,24 @@ fn plan_tail_message(phase: Phase, plan: Option<&[teumi_types::PlanItem]>) -> Op
     }
 }
 
+/// Why the tools of `server` cannot be called. `None` when it runs: the name
+/// is wrong then.
+fn why_no_tool(server: crate::McpServerStatus) -> Option<String> {
+    let name = server.name;
+    Some(match server.state {
+        crate::McpState::Ready { .. } => return None,
+        crate::McpState::Starting => format!(
+            "the MCP server `{name}` is still starting; go on without it, or try again later"
+        ),
+        crate::McpState::SignIn => {
+            format!("the MCP server `{name}` wants the user to sign in: /mcp login {name}")
+        }
+        crate::McpState::Failed { reason } => {
+            format!("the MCP server `{name}` is not running: {reason}")
+        }
+    })
+}
+
 /// Byte cap for a user-issued command's output kept in the transcript. The
 /// bash tool already caps its own output at the same size (teumi-tools
 /// MAX_BYTES); this bounds whatever reaches the log.
@@ -1464,12 +1482,14 @@ impl Engine {
         // H3c: the run is live until this guard drops, on every exit path.
         let _run = crate::run_scope().begin(session_id);
         let _jobs = crate::jobs::RunJobs::new(session_id, self.config.jobs_outlive_run);
-        let tool_specs = self.tools.specs_prompt();
-        let system = self.system_prompt(&tool_specs).await?;
+        // Read first: what joins in between counts as new at the next turn.
+        let mut mcp_revision = self.tools.mcp().revision();
+        let mut tool_specs = self.tools.specs_prompt();
+        let mut system = self.system_prompt(&tool_specs).await?;
         // Cache-discipline audit key: one hash over the exact wire prefix
         // (system + tool specs) — a change across turns means prefix
         // instability (cache busts), visible in TurnTrace records.
-        let prompt_hash = prompt_wire_hash(&system, &tool_specs);
+        let mut prompt_hash = prompt_wire_hash(&system, &tool_specs);
         let mut state = RunLoopState::new(transcript, self.config.max_total_tokens);
         crate::rules::start(session_id);
         if self.config.weighted_budget {
@@ -1503,6 +1523,15 @@ impl Engine {
             self.drain_steer_inbox(session_id, &mut state).await?;
             self.drain_job_notices(session_id, &mut state).await?;
             self.inject_board_digest(session_id, &mut state).await?;
+
+            // The tools of an MCP server that became ready since the last turn.
+            let revision = self.tools.mcp().revision();
+            if revision != mcp_revision {
+                mcp_revision = revision;
+                tool_specs = self.tools.specs_prompt();
+                system = self.system_prompt(&tool_specs).await?;
+                prompt_hash = prompt_wire_hash(&system, &tool_specs);
+            }
 
             // Route FIRST (Phase 5i): the selected model's context window
             // (from ModelChoice) is the compaction trigger — a 128k-window
@@ -1995,11 +2024,27 @@ impl Engine {
     fn turn_messages(&self, state: &RunLoopState) -> (Vec<Message>, usize) {
         let mut messages = state.transcript.clone();
         let mut transient = 0;
-        if let Some(tail) = plan_tail_message(self.config.phase, state.current_plan.as_deref()) {
-            messages.push(tail);
+        let plan = plan_tail_message(self.config.phase, state.current_plan.as_deref());
+        let plan = plan.map(|message| message.content);
+        let lines: Vec<String> = plan.into_iter().chain(self.starting_servers()).collect();
+        if !lines.is_empty() {
+            messages.push(Message::user(lines.join("\n")));
             transient = 1;
         }
         (messages, transient)
+    }
+
+    /// What the model is told while MCP servers are still starting, so that it
+    /// does not take a tool that comes in a moment for one that is not there.
+    fn starting_servers(&self) -> Option<String> {
+        let starting = self.tools.starting_mcp();
+        (!starting.is_empty() && self.tools.get("tool_search").is_some()).then(|| {
+            format!(
+                "(MCP servers still starting: {}. Their tools join by themselves; go on without \
+                 them, and only if the task needs one, tool_search waits for it.)",
+                starting.join(", ")
+            )
+        })
     }
 
     /// True when a steer message is queued for the active run.
@@ -3880,7 +3925,10 @@ impl Engine {
     ) -> (ToolOutcome, bool) {
         let started = std::time::Instant::now();
         let mut approval_wait = std::time::Duration::ZERO;
-        let Some(tool) = self.tools.get(&call.name).cloned() else {
+        let Some(tool) = self.tools.get_when_ready(&call.name).await else {
+            if let Some(why) = self.tools.mcp().server_of(&call.name).and_then(why_no_tool) {
+                return (ToolOutcome::err(why), false);
+            }
             let available = self
                 .tools
                 .specs()

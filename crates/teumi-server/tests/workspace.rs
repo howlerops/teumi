@@ -4,9 +4,10 @@ mod common;
 
 use common::{spawn_server, spawn_server_with, text_turn, WsClient};
 use std::sync::{Arc, Mutex};
-use teumi_core::{Engine, PersonaSpec, SessionEvent, ToolRegistry};
+use teumi_core::mcp_set::McpSet;
+use teumi_core::{Engine, McpServerStatus, McpState, PersonaSpec, SessionEvent, ToolRegistry};
 use teumi_protocol::{ConfigPatch, Payload, SkillWire};
-use teumi_server::{WorkspaceReload, WorkspaceReloader};
+use teumi_server::WorkspaceReloader;
 use uuid::Uuid;
 
 /// Settings are saved to a config directory of this test binary's own.
@@ -207,16 +208,27 @@ async fn reload_hands_new_agents_and_tools_to_open_sessions() {
                 anyhow::bail!("config.toml: expected `=`");
             }
             let mut engine = from.lock().unwrap().clone().unwrap();
-            engine.tools = Arc::new(ToolRegistry::new());
+            let row = |name: &str, state| McpServerStatus {
+                name: name.into(),
+                remote: false,
+                from_project: false,
+                signed_in: false,
+                state,
+            };
+            let ready = McpState::Ready {
+                tools: ["a", "b", "c"].map(String::from).to_vec(),
+                tokens: 9,
+            };
+            let mcp = McpSet::looking();
+            mcp.list(vec![row("quick", ready), row("slow", McpState::Starting)]);
+            let mut tools = ToolRegistry::new();
+            tools.set_mcp(Arc::new(mcp));
+            engine.tools = Arc::new(tools);
             engine
                 .config
                 .personas
                 .insert("scout".into(), PersonaSpec::default());
-            Ok(WorkspaceReload {
-                engine,
-                mcp_servers: 1,
-                mcp_tools: 3,
-            })
+            Ok(engine)
         })
     }));
     let server = spawn_server_with(vec![], 0, |options| {
@@ -246,7 +258,10 @@ async fn reload_hands_new_agents_and_tools_to_open_sessions() {
     let Payload::Reloaded { text, .. } = frame.payload else {
         unreachable!()
     };
-    assert!(text.contains("1 agent, 1 MCP server (3 tools)"), "{text}");
+    assert!(
+        text.contains("1 agent, 1 MCP server (3 tools). Still starting: slow."),
+        "{text}"
+    );
     let engine = handle.engine_cell().clone();
     assert!(engine.config.personas.contains_key("scout"));
     assert!(engine.tools.specs().is_empty());

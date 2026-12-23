@@ -63,4 +63,4 @@ pub use sync::{SyncControl, SyncDone, SYNC_ALL};
 pub use teumi_protocol::McpAction;
 pub use teumi_protocol::ProviderSetupWire;
 pub use teumi_protocol::{sync_total, SyncRow, SyncState};
-pub use workspace::{WorkspaceReload, WorkspaceReloader};
+pub use workspace::WorkspaceReloader;

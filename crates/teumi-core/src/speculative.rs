@@ -94,7 +94,7 @@ impl SpeculativeDriver {
                             };
                             let outcome = match engine.tools.get(&name) {
                                 Some(tool) => crate::fsguard::execute_tool(
-                                    tool,
+                                    &tool,
                                     &name,
                                     call.arguments.clone(),
                                     &ctx,

@@ -1789,6 +1789,7 @@ dependencies = [
  "teumi-core",
  "teumi-mcp",
  "teumi-mobile-core",
+ "teumi-protocol",
  "teumi-providers",
  "teumi-router",
  "teumi-server",
