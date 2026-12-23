@@ -276,9 +276,11 @@ impl WsClient {
         self.ws.send(Message::text(json)).await.unwrap();
     }
 
-    /// Raw send for malformed-frame tests (no correlation id).
+    /// Raw send for malformed-frame tests (no correlation id). A server that
+    /// refuses a message may close before all of it is written, so a failed
+    /// write is no verdict: what comes next (`recv`, `expect_closed`) is.
     pub async fn send_raw_text(&mut self, text: &str) {
-        self.ws.send(Message::text(text.to_string())).await.unwrap();
+        let _ = self.ws.send(Message::text(text.to_string())).await;
     }
 
     /// Next server frame (5s timeout).

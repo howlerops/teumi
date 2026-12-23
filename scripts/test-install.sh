@@ -59,6 +59,12 @@ make_release() {
 }
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
+
+# The cases before the last are about other things than the signature, and
+# nobody here has the release key: they run the script without one.
+grep -q '^RELEASE_KEY="ssh-ed25519 ' "$INSTALL_SH" || fail "install.sh has no release key"
+sed 's|^RELEASE_KEY=.*|RELEASE_KEY=""|' "$INSTALL_SH" > "$ROOT/install-unsigned.sh"
+INSTALL_SH="$ROOT/install-unsigned.sh"
 run_install() { PATH="$ROOT/bin:$PATH" FIXTURES="$FIXTURES" TEUMI_INSTALL_DIR="$INSTALL" bash "$INSTALL_SH" >"$ROOT/out.txt" 2>&1 || { cat "$ROOT/out.txt" >&2; fail "install.sh exited non-zero ($1)"; }; }
 
 # 1. New repo, teumi archive: teumi + teumi-app-tui + a modron link.
