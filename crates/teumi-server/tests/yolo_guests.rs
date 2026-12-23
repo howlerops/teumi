@@ -9,7 +9,7 @@ mod common;
 
 use common::{bash_call, text_turn, TestServer, WsClient};
 use std::time::Duration;
-use teumi_core::{ApprovalMode, ApprovalPolicy, SessionId};
+use teumi_core::{ApprovalMode, ApprovalPolicy, SessionId, TurnResponse};
 use teumi_protocol::{ApprovalModeWire, ConfigPatch, Decision, Frame, Payload, PROTOCOL_VERSION};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -107,6 +107,10 @@ async fn yolo_server(runs: usize, chosen: bool) -> TestServer {
     let script = (0..runs)
         .flat_map(|n| [bash_call(&format!("c{n}")), text_turn("done")])
         .collect();
+    yolo_server_saying(script, chosen).await
+}
+
+async fn yolo_server_saying(script: Vec<TurnResponse>, chosen: bool) -> TestServer {
     let policy = ApprovalPolicy {
         mode: ApprovalMode::ApproveAll,
         mode_defaulted: !chosen,
@@ -239,5 +243,51 @@ async fn a_chosen_yolo_covers_remote_clients() {
     assert_eq!(starts_in, Some(ApprovalModeWire::ApproveAll));
     phone.send(submit(None)).await;
     assert!(!asked(&phone.recv_until(asks_or_ends).await));
+    server.server.shutdown();
+}
+
+/// A handoff keeps a session's `ask`, one made from elsewhere asks, and a
+/// subtask sent from elsewhere stops defaulted yolo like any other message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoffs_and_subtasks_follow_the_same_rule() {
+    let server = yolo_server_saying((0..5).map(|_| text_turn("ok")).collect(), false).await;
+    let state = &server.server.state;
+    let mode = |id| state.hub.handle(&id).unwrap().live_state().approval_mode;
+    let mut local = Local::connect(&server).await;
+    let (mut phone, _) = remote(&server).await;
+    local.send(submit(None)).await;
+    let id = local.recv_until(SNAPSHOT).await.session.unwrap();
+    local
+        .recv_until(|p| matches!(p, Payload::TurnDone { .. }))
+        .await;
+
+    let handoff = || Payload::Handoff {
+        session_id: id,
+        focus: None,
+    };
+    let fresh = |frame: Frame| match frame.payload {
+        Payload::HandoffReady { session_id, .. } => session_id,
+        other => panic!("no handoff: {other:?}"),
+    };
+    let ready = |p: &Payload| matches!(p, Payload::HandoffReady { .. } | Payload::Error { .. });
+    let (yolo, ask) = (ApprovalModeWire::ApproveAll, ApprovalModeWire::Ask);
+    local.send(handoff()).await;
+    assert_eq!(mode(fresh(local.recv_until(ready).await)), Some(yolo));
+    phone.send(handoff()).await;
+    assert_eq!(mode(fresh(phone.recv_until(ready).await)), Some(ask));
+    assert_eq!(mode(id), Some(yolo), "the old session is only read");
+
+    phone
+        .send(Payload::Subtask {
+            session_id: id,
+            task: "look".into(),
+        })
+        .await;
+    phone
+        .recv_until(|p| matches!(p, Payload::Note { .. } | Payload::Error { .. }))
+        .await;
+    assert_eq!(mode(id), Some(ask), "a remote subtask");
+    local.send(handoff()).await;
+    assert_eq!(mode(fresh(local.recv_until(ready).await)), Some(ask));
     server.server.shutdown();
 }

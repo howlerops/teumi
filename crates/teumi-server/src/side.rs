@@ -48,11 +48,13 @@ pub async fn recap(state: &Arc<ServerState>, id: SessionId) -> Result<Payload, S
 }
 
 /// Make a fresh session that starts from a summary of this one, on the same
-/// model, effort and style.
+/// model, effort and style, and in the stricter approval mode when the session
+/// was put in one. A `guest` (somebody not at this machine) gets one that asks.
 pub async fn handoff(
     state: &Arc<ServerState>,
     id: SessionId,
     focus: Option<&str>,
+    guest: bool,
 ) -> Result<Payload, String> {
     if state.tasks.get(&id).is_some() {
         return Err("this session works in its own worktree; use /compact here".to_string());
@@ -87,10 +89,17 @@ pub async fn handoff(
             .then(|| config.default_provider.clone()),
         style: config.style.as_ref().map(|style| style.name.clone()),
         effort: config.effort,
+        approval_mode: state
+            .store
+            .saved_approval_mode(id)
+            .map(crate::hub::mode_wire),
         ..ConfigPatch::default()
     };
     if let Err(error) = handle.apply_config(&patch) {
         tracing::warn!(session = %fresh, %error, "a handoff keeps the default settings");
+    }
+    if guest {
+        handle.hold_for_guest();
     }
     Ok(Payload::HandoffReady {
         session_id: fresh,

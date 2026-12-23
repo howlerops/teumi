@@ -505,6 +505,7 @@ fn acts_in(ctx: &ConnCtx, payload: &Payload) -> Option<SessionId> {
         | Payload::Enqueue { session_id, .. }
         | Payload::DecidePlan { session_id, .. }
         | Payload::Shell { session_id, .. }
+        | Payload::Subtask { session_id, .. }
         | Payload::Wake { session_id, .. } => Some(*session_id),
         // The goal is text the next run gets. A patch that sets a mode is a
         // choice of its own.
@@ -970,7 +971,7 @@ async fn dispatch_frame(
                 request_id,
                 session_id,
                 move |state| async move {
-                    crate::side::handoff(&state, session_id, focus.as_deref()).await
+                    crate::side::handoff(&state, session_id, focus.as_deref(), guest).await
                 },
             );
         }
@@ -4565,6 +4566,10 @@ mod tests {
                 "personas_req",
                 "rewind_points_req",
                 "rewind",
+                // Side questions and recaps run no tools.
+                "btw",
+                "recap",
+                "pause",
                 "skills_req",
             ]
         );
