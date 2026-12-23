@@ -32,12 +32,14 @@ pub mod judge;
 pub mod memory;
 pub mod output_styles;
 pub mod parallel;
+pub mod pause;
 pub mod permissions;
 pub mod remembered;
 pub mod review;
 pub mod rewind;
 pub mod sandbox;
 pub mod secrets;
+mod side;
 pub mod skills;
 /// Speculative mid-stream execution subsystem (private to the crate; the
 /// engine's run loop is the only client).
@@ -1089,6 +1091,8 @@ pub struct EngineConfig {
     /// variables. Hiding them from the model and the log is the work of the
     /// providers and the store ([`secrets::SessionSecrets::guard`]).
     pub secrets: secrets::SessionSecrets,
+    /// Holds the run and its sub-agents still (`/pause`).
+    pub pause: pause::PauseGate,
     /// How deep this engine runs as a subagent: 0 for the session itself,
     /// 1 for its children, 2 for theirs. A child gets `delegate` only when
     /// its agent lists `spawns` and the next level stays within
@@ -1272,6 +1276,7 @@ impl Default for EngineConfig {
             skills: Default::default(),
             remembered: Default::default(),
             secrets: Default::default(),
+            pause: Default::default(),
             subagent_depth: 0,
             tier_fallbacks: None,
             background_subagents: Arc::new(std::sync::Mutex::new(Default::default())),

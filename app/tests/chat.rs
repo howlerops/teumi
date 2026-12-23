@@ -536,6 +536,40 @@ fn esc_on_an_idle_composer_clears_the_text_and_sends_nothing() {
     assert_eq!(h.action(), None);
 }
 
+/// `/btw`: the side conversation stands in for the transcript, takes what is
+/// typed, and Esc leaves it while the run goes on.
+#[test]
+fn a_side_conversation_takes_the_words_and_esc_goes_back() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    h.push(&snapshot);
+    h.wait_for("transcript", |s| s.contains("fix the router crate"));
+    h.type_text("/btw why");
+    h.wait_for("the command typed", |_| teumi_app::chat::composer_text() == "/btw why");
+    h.send(key("Enter"));
+    assert_eq!(h.action(), Some(UiAction::AskSide("why".into())));
+
+    snapshot.side = Some(teumi_mobile_core::view::SideView {
+        rows: vec![row(TranscriptEntry::Task { text: "why".into() })],
+        waiting: true,
+    });
+    h.push(&snapshot);
+    h.wait_for("the question", |s| s.contains("not part of the conversation"));
+    let shown = h.screen();
+    assert!(shown.contains("why") && shown.contains("thinking..."), "{shown}");
+    assert!(!shown.contains("fix the router crate"), "{shown}");
+
+    h.type_text("and then");
+    h.wait_for("typed", |s| s.contains("and then"));
+    h.send(key("Enter"));
+    assert_eq!(h.action(), Some(UiAction::AskSide("and then".into())));
+    h.send(key("Escape"));
+    assert_eq!(h.action(), Some(UiAction::ShowSide(false)));
+    snapshot.side = None;
+    h.push(&snapshot);
+    h.wait_for("the transcript again", |s| s.contains("fix the router crate"));
+}
+
 #[test]
 fn context_command_shows_the_snapshot_numbers_as_a_note() {
     let mut h = Harness::new();

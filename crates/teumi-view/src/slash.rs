@@ -9,7 +9,7 @@
 //! [`SlashSpec::aliases`]; the TUI-only words are listed, with reasons, in
 //! the test `every_tui_catalog_command_is_shared_or_tui_only`.
 //!
-//! The canned task text that `/review`, `/btw`, `/plan <task>` and `/learn`
+//! The canned task text that `/review`, `/plan <task>` and `/learn`
 //! submit also lives here, so every client sends the same words.
 
 /// One slash command.
@@ -211,8 +211,36 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "btw",
-        usage: "/btw <quick question>",
-        about: "quick side question, no tools",
+        usage: "/btw [question]",
+        about: "ask on the side: answered from the conversation, never part of it; bare reopens it",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "subtask",
+        usage: "/subtask <task>",
+        about: "a copy of the agent that knows the conversation does this in the background",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "recap",
+        usage: "/recap",
+        about: "where the conversation stands, in one sentence",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "handoff",
+        usage: "/handoff [focus]",
+        about: "go on in a fresh session that starts from a summary of this one",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "pause",
+        usage: "/pause",
+        about: "hold the agent and its sub-agents before their next step; again lets them go on",
         aliases: &[],
         scope: Scope::Session,
     },
@@ -374,16 +402,8 @@ pub fn suggestions(token: &str) -> Vec<&'static str> {
 
 /// `/review`: the review task (findings only, nothing fixed).
 pub const REVIEW_TASK: &str = "Review the working tree: run `git diff` (and `git status`), then report findings only \u{2014} bugs, risks, and gaps, each with file:line references. Do not fix anything.";
-/// The suffix `/btw` appends to the question.
-pub const BTW_SUFFIX: &str =
-    "(Quick side question: answer directly from what you already know \u{2014} do not use tools.)";
 /// The suffix `/plan <task>` appends to the task.
 pub const PLAN_SUFFIX: &str = "(Plan first: produce a concrete, step-by-step plan with file references. Do NOT edit any files yet \u{2014} wait for approval.)";
-
-/// `/btw <question>`: the question with the no-tools suffix.
-pub fn btw_task(question: &str) -> String {
-    format!("{question}\n\n{BTW_SUFFIX}")
-}
 
 /// `/plan <task>`: the task with the plan-first suffix.
 pub fn plan_task(task: &str) -> String {
@@ -662,7 +682,10 @@ mod tests {
         // Shared prefixes keep canonical table order.
         assert_eq!(
             suggestions("/s"),
-            vec!["model", "sandbox", "sessions", "style", "skills", "secret", "share", "settings"]
+            vec![
+                "model", "sandbox", "sessions", "subtask", "style", "skills", "secret", "share",
+                "settings"
+            ]
         );
         assert!(suggestions("/zzz").is_empty());
         assert_eq!(suggestions("").len(), SLASH_COMMANDS.len());
@@ -696,14 +719,10 @@ mod tests {
     #[test]
     fn canned_prompts_match_the_old_tui_text() {
         // Literal copies of the old TUI's task text (crates/modron-tui/src/
-        // lib.rs, CodeReview / Btw / Plan / Learn arms, ~2570-2715).
+        // lib.rs, CodeReview / Plan / Learn arms, ~2570-2715).
         assert_eq!(
             REVIEW_TASK,
             "Review the working tree: run `git diff` (and `git status`), then report findings only \u{2014} bugs, risks, and gaps, each with file:line references. Do not fix anything."
-        );
-        assert_eq!(
-            btw_task("why?"),
-            "why?\n\n(Quick side question: answer directly from what you already know \u{2014} do not use tools.)"
         );
         assert_eq!(
             plan_task("add tests"),

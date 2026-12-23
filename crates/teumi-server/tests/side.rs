@@ -1,0 +1,289 @@
+//! `/btw`, `/recap`, `/handoff`, `/subtask` and `/pause` over the wire.
+
+mod common;
+
+use common::{bash_call, spawn_server, text_turn, TestServer, WsClient};
+use std::sync::Arc;
+use teumi_core::testing::MockProvider;
+use teumi_core::{SessionEvent, SessionId, TurnResponse};
+use teumi_protocol::{Decision, Payload};
+use teumi_types::SideTurn;
+
+/// A client attached to a fresh session whose model says `turns`, with the
+/// first message ("start") answered by the first of them.
+async fn started(turns: Vec<TurnResponse>) -> (TestServer, WsClient, SessionId, Arc<MockProvider>) {
+    let server = spawn_server(vec![], 0).await;
+    let mut client = WsClient::connect(server.addr).await;
+    client.send(Payload::NewSession { title: None }).await;
+    let session = client
+        .recv_until(|p| matches!(p, Payload::Note { .. }))
+        .await
+        .session
+        .unwrap();
+    let model = Arc::new(MockProvider::with_script(turns));
+    let hub = &server.server.state.hub;
+    let handle = hub.handle(&session).unwrap();
+    let mut fresh = handle.engine_cell().clone();
+    fresh.providers.insert("mock".into(), model.clone());
+    assert!(hub.apply_reload(&fresh));
+    client
+        .send(Payload::Attach {
+            session_id: session,
+            last_seq: 0,
+        })
+        .await;
+    client.send(submit(session, "start")).await;
+    client
+        .recv_until(|p| matches!(p, Payload::TurnDone { .. }))
+        .await;
+    (server, client, session, model)
+}
+
+fn submit(session: SessionId, task: &str) -> Payload {
+    Payload::Submit {
+        session_id: Some(session),
+        task: task.into(),
+        attachments: vec![],
+    }
+}
+
+fn error_text(payload: &Payload) -> &str {
+    match payload {
+        Payload::Error { message, .. } => message,
+        other => panic!("not an error: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn side_questions_a_recap_and_a_handoff_leave_the_session_alone() {
+    let (server, mut client, session, model) = started(vec![
+        text_turn("started"),
+        text_turn("about a minute"),
+        text_turn("You started it."),
+        text_turn("GOAL: start"),
+        text_turn("going on"),
+    ])
+    .await;
+    client
+        .send(Payload::Btw {
+            session_id: session,
+            question: "how long?".into(),
+            earlier: vec![SideTurn {
+                question: "hm?".into(),
+                answer: "yes".into(),
+            }],
+        })
+        .await;
+    let answer = client
+        .recv_until(|p| matches!(p, Payload::BtwAnswer { .. }))
+        .await;
+    assert_eq!(answer.session, Some(session));
+    match answer.payload {
+        Payload::BtwAnswer {
+            question,
+            answer,
+            error,
+        } => assert_eq!(
+            (question.as_str(), answer.as_str(), error),
+            ("how long?", "about a minute", None)
+        ),
+        _ => unreachable!(),
+    }
+    client
+        .send(Payload::Recap {
+            session_id: session,
+        })
+        .await;
+    let note = client
+        .recv_until(|p| matches!(p, Payload::Note { .. }))
+        .await;
+    assert!(matches!(note.payload, Payload::Note { text } if text == "You started it."));
+
+    client
+        .send(Payload::Handoff {
+            session_id: session,
+            focus: Some("the second half".into()),
+        })
+        .await;
+    let ready = client
+        .recv_until(|p| matches!(p, Payload::HandoffReady { .. }))
+        .await;
+    let Payload::HandoffReady {
+        session_id: fresh, ..
+    } = ready.payload
+    else {
+        unreachable!()
+    };
+    let store = &server.server.state.store;
+    let log = store.load(fresh).await.unwrap();
+    assert!(
+        matches!(&log[..], [SessionEvent::Compaction { summary, .. }] if summary == "GOAL: start"),
+        "{log:?}"
+    );
+    assert!(store
+        .list()
+        .await
+        .unwrap()
+        .iter()
+        .any(|m| m.id == fresh && m.title == "the second half"));
+    // The conversation goes on without any of it.
+    client.send(submit(session, "go on")).await;
+    client
+        .recv_until(|p| matches!(p, Payload::TurnDone { .. }))
+        .await;
+    let last = &model.requests()[4];
+    let said: Vec<&str> = last.messages.iter().map(|m| m.content.as_str()).collect();
+    assert_eq!(said, ["start", "started", "go on"]);
+}
+
+/// A subtask works while the session is idle, may ask the user, and its
+/// result is in the conversation for the next message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subtask_asks_on_its_own_and_reports_into_the_conversation() {
+    let (server, mut client, session, model) = started(vec![
+        text_turn("started"),
+        bash_call("c1"),
+        text_turn("the side job is done"),
+        text_turn("good"),
+    ])
+    .await;
+    client
+        .send(Payload::Subtask {
+            session_id: session,
+            task: "do the side job".into(),
+        })
+        .await;
+    let asked = client
+        .recv_until(|p| matches!(p, Payload::ApprovalRequested { .. }))
+        .await;
+    let Payload::ApprovalRequested {
+        request_id, agent, ..
+    } = asked.payload
+    else {
+        unreachable!()
+    };
+    assert_eq!(agent.as_deref(), Some("subtask \u{b7} do the side job"));
+    // Esc with no run active leaves its question standing.
+    let handle = server.server.state.hub.handle(&session).unwrap();
+    assert!(!handle.interrupt());
+    assert!(handle.live_state().pending_approval.is_some());
+    // Its files and its place in the log stay put meanwhile.
+    client
+        .send(Payload::Rewind {
+            session_id: session,
+            at: 0,
+            conversation: true,
+            files: true,
+        })
+        .await;
+    let refused = client
+        .recv_until(|p| matches!(p, Payload::Error { .. }))
+        .await;
+    assert!(error_text(&refused.payload).contains("do the side job is at work"));
+    client
+        .send(Payload::Approve {
+            request_id,
+            decision: Decision::AllowOnce,
+        })
+        .await;
+    let settled = client
+        .recv_until(|p| matches!(p, Payload::AgentFinished { .. }))
+        .await;
+    assert!(matches!(
+        settled.payload,
+        Payload::AgentFinished { ok: true, brief, .. } if brief == "the side job is done"
+    ));
+    client
+        .recv_until(|p| {
+            matches!(p, Payload::Event { event: SessionEvent::Message { message, .. } }
+                if message.content.starts_with("[subtask finished] do the side job"))
+        })
+        .await;
+    client.send(submit(session, "thanks")).await;
+    client
+        .recv_until(|p| matches!(p, Payload::TurnDone { .. }))
+        .await;
+    let last = &model.requests()[3];
+    assert!(last.messages[2].content.ends_with("the side job is done"));
+    // The copy is a session of its own, named after its task.
+    let metas = server.server.state.store.list().await.unwrap();
+    assert!(metas
+        .iter()
+        .any(|m| m.title == "subtask \u{b7} do the side job"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_holds_the_run_until_it_is_lifted_or_stopped() {
+    let (server, mut client, session, model) = started(vec![
+        text_turn("started"),
+        bash_call("c1"),
+        text_turn("done"),
+        bash_call("c2"),
+    ])
+    .await;
+    let pause = |paused| Payload::Pause {
+        session_id: session,
+        paused,
+    };
+    client.send(pause(true)).await;
+    let refused = client
+        .recv_until(|p| matches!(p, Payload::Error { .. }))
+        .await;
+    assert_eq!(error_text(&refused.payload), "nothing is running");
+
+    let handle = server.server.state.hub.handle(&session).unwrap();
+    let allow = |frame: teumi_protocol::Frame| match frame.payload {
+        Payload::ApprovalRequested { request_id, .. } => Payload::Approve {
+            request_id,
+            decision: Decision::AllowOnce,
+        },
+        _ => unreachable!(),
+    };
+    client.send(submit(session, "work")).await;
+    let ask = client
+        .recv_until(|p| matches!(p, Payload::ApprovalRequested { .. }))
+        .await;
+    client.send(pause(true)).await;
+    client
+        .recv_until(|p| matches!(p, Payload::PauseChanged { paused: true }))
+        .await;
+    assert!(handle.live_state().paused);
+    client.send(allow(ask)).await;
+    // The command it was at ends; the next request waits.
+    client
+        .recv_until(|p| {
+            matches!(
+                p,
+                Payload::Event {
+                    event: SessionEvent::ToolResult { .. }
+                }
+            )
+        })
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(model.requests().len(), 2);
+    client.send(pause(false)).await;
+    client
+        .recv_until(|p| matches!(p, Payload::TurnDone { .. }))
+        .await;
+    assert_eq!(model.requests().len(), 3);
+
+    // A stop lifts it as well.
+    client.send(submit(session, "more")).await;
+    client
+        .recv_until(|p| matches!(p, Payload::ApprovalRequested { .. }))
+        .await;
+    client.send(pause(true)).await;
+    client
+        .recv_until(|p| matches!(p, Payload::PauseChanged { paused: true }))
+        .await;
+    client
+        .send(Payload::Interrupt {
+            session_id: session,
+        })
+        .await;
+    client
+        .recv_until(|p| matches!(p, Payload::PauseChanged { paused: false }))
+        .await;
+    assert!(!handle.live_state().paused);
+}

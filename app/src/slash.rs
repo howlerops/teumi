@@ -17,8 +17,8 @@ use std::borrow::Cow;
 use std::sync::Mutex;
 
 use teumi_mobile_core::view::{
-    btw_task, learn_task, plan_task, BTW_USAGE, PROJECT_COMMAND_ABOUT, REVIEW_TASK,
-    SECRET_INLINE_NOTE, SLASH_NEEDS_ARG_PREFIX, SLASH_UNKNOWN_LABEL,
+    learn_task, plan_task, PROJECT_COMMAND_ABOUT, REVIEW_TASK, SECRET_INLINE_NOTE,
+    SLASH_NEEDS_ARG_PREFIX, SLASH_UNKNOWN_LABEL,
 };
 use teumi_mobile_core::{ApprovalModeWire, Effort, Phase, SandboxPolicy};
 use teumi_protocol::{CommandWire, MIN_CONTEXT_LIMIT};
@@ -99,11 +99,6 @@ pub const LOCAL: &[Entry] = &[
         name: Cow::Borrowed("review"),
         usage: Cow::Borrowed("/review"),
         about: Cow::Borrowed("review the working diff"),
-    },
-    Entry {
-        name: Cow::Borrowed("btw"),
-        usage: Cow::Borrowed("/btw <quick question>"),
-        about: Cow::Borrowed("quick side question, no tools"),
     },
     Entry {
         name: Cow::Borrowed("learn"),
@@ -352,8 +347,13 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "plan" if args.is_empty() => UiAction::SetPhase(Phase::Plan),
         "plan" => UiAction::Plan(plan_task(args)),
         "review" | "code-review" => UiAction::Send(REVIEW_TASK.to_string()),
-        "btw" if args.is_empty() => UiAction::Notice(BTW_USAGE.to_string()),
-        "btw" => UiAction::Send(btw_task(args)),
+        "btw" if args.is_empty() => UiAction::ShowSide(true),
+        "btw" => UiAction::AskSide(args.to_string()),
+        "subtask" if args.is_empty() => usage("subtask"),
+        "subtask" => UiAction::Subtask(args.to_string()),
+        "recap" => UiAction::Recap,
+        "handoff" => UiAction::Handoff((!args.is_empty()).then(|| args.to_string())),
+        "pause" => UiAction::Pause,
         "learn" => UiAction::Send(learn_task(args)),
         "goal" => UiAction::SetGoal(args.to_string()),
         "agent" | "persona" if args.is_empty() => {
@@ -750,8 +750,13 @@ mod tests {
         assert_eq!(run("/review"), UiAction::Send(REVIEW_TASK.into()));
         assert_eq!(run("/plan add tests"), UiAction::Plan(plan_task("add tests")));
         assert_eq!(run("/plan"), UiAction::SetPhase(Phase::Plan));
-        assert_eq!(run("/btw why"), UiAction::Send(btw_task("why")));
-        assert_eq!(run("/btw"), UiAction::Notice(BTW_USAGE.into()));
+        assert_eq!(run("/btw why"), UiAction::AskSide("why".into()));
+        assert_eq!(run("/btw"), UiAction::ShowSide(true));
+        assert_eq!(run("/subtask fix it"), UiAction::Subtask("fix it".into()));
+        assert!(matches!(run("/subtask"), UiAction::Notice(_)));
+        assert_eq!(run("/handoff"), UiAction::Handoff(None));
+        assert_eq!(run("/handoff the UI"), UiAction::Handoff(Some("the UI".into())));
+        assert_eq!(run("/pause"), UiAction::Pause);
         assert_eq!(run("/learn Fix Parser"), UiAction::Send(learn_task("Fix Parser")));
         assert_eq!(run("/remote-control ws://x"), UiAction::RemoteControl("ws://x".into()));
         assert_eq!(run("/automations"), UiAction::Nav(NavStep::Open(Screen::Automations)));
