@@ -99,7 +99,7 @@ pub fn rows(scene: &Scene, files: &[FileChange], cols: usize, rows: usize) -> Ve
         .iter()
         .filter(|agent| agent.running)
         .map(|agent| {
-            row([t(format!("{} ", scene.spinner)).gold(), t(talk::helper_text(agent))])
+            row(talk::helper_runs(agent, scene.spinner))
                 .hit(UiAction::Nav(NavStep::OpenAgent(agent.id.clone())))
         })
         .collect();

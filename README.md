@@ -703,6 +703,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/rename <title>`, `/pin` | name the session; keep it at the top of the list (`p` there) and out of `sessions vacuum` |
   | `/rewind` | go back to before one of your messages: the conversation, the files or both, shell edits included. The message returns to the composer. What you leave stays in the list (also `/undo`, `/tree`) |
   | `/btw <question>` | ask on the side, also while a run goes on: answered from the conversation, never part of it. Enter asks on, Esc goes back, bare `/btw` reopens it |
+  | `/helpers` | what each sub-agent did and does now, step by step (Ctrl+A) |
   | `/subtask <task>` | a copy of the agent that knows the conversation does this in the background, next to whatever the agent does; stop or steer it like any sub-agent. Its result joins the conversation |
   | `/research <question>` | deep research: agents look the parts of the question up side by side, another checks what they found against other sources, and the report goes to `research/`. Needs a [web search key](docs/CONFIG.md#web-search-keys) to be any good |
   | `/workflow [name] [what to give it]` | run a script that drives many agents, in the background (see [Workflows](#workflows)); bare lists them |
@@ -723,6 +724,8 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/learn [title]` | turn what worked in this session into a skill in `.teumi/skills`; you are asked before each write |
   | `/secret NAME` | give the session's commands a value as `$NAME`: you paste it into a field that hides it, and the agent, the transcript and the screen show `[secret NAME]` instead. Kept in memory until the server stops; bare `/secret` lists them, `d` takes one away |
   | `/skills` | what each skill costs in tokens; Enter keeps one from the model (saved for every session), `/skill-name` still runs it |
+  | `/rules [what the rule is]` | house rules the agent hears when it breaks them, and only then. `/rules no unwrap outside tests` works out a pattern that catches it, shows you what it would find in your code today, and saves it for this project or for all of yours; bare `/rules` lists, changes and removes them |
+  | `/sync` | what your other coding agents have (Claude Code, Codex, opencode, pi, oh my pi, Cursor and more): Enter brings in their skills, commands, agents and MCP servers, or takes them out. Nothing is copied; also `teumi sync --all` |
   | `/style [name]` | how answers are written: `concise`, `explanatory`, `learning`, or your own `output-styles/*.md` |
   | `/context` | what fills the context, part by part, and how much of it is old tool output. `/context drop` takes that output out without a model call; the log keeps it, and the newest results stay |
   | `/usage` | tokens, cache and cost of this session by model, sub-agents apart, and of the last days (also `/cost`) |

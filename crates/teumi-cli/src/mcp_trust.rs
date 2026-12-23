@@ -313,6 +313,17 @@ impl TrustStore {
             .any(|e| e.workspace == workspace && e.server == server && e.hash == hash)
     }
 
+    /// The definition that was agreed to, whatever it is now.
+    pub fn hash_of(&self, workspace: &str, server: &str) -> Option<&String> {
+        let same = |e: &&TrustEntry| e.workspace == workspace && e.server == server;
+        self.entries.iter().find(same).map(|e| &e.hash)
+    }
+
+    /// Whether anything is granted under a workspace that starts so.
+    pub fn has_scope(&self, prefix: &str) -> bool {
+        self.entries.iter().any(|e| e.workspace.starts_with(prefix))
+    }
+
     /// Grant trust for this definition, replacing any earlier grant for the
     /// same workspace and server (so an old hash cannot linger).
     pub fn trust(&mut self, workspace: &str, server: &str, hash: &str) {
@@ -473,7 +484,7 @@ pub fn doctor_lines(cfg: &config::Config, workspace: &Path) -> Vec<String> {
     } else {
         lines.push(format!("  ✓ rules: {}", rules.join(", ")));
     }
-    let commands = teumi_core::context::project_command_names(workspace);
+    let commands = teumi_core::context::project_command_names(workspace, None);
     if commands.is_empty() {
         lines.push("  · commands: none (.claude/commands/*.md)".to_string());
     } else {

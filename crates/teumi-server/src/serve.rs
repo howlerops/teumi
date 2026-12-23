@@ -76,6 +76,8 @@ pub struct ServeOptions {
     pub workspace_reloader: Option<crate::workspace::WorkspaceReloader>,
     /// What `/mcp login` and `/browser` do.
     pub mcp_control: Option<crate::mcp::McpControl>,
+    /// `/sync`: what the user's other coding agents have.
+    pub sync_control: Option<crate::sync::SyncControl>,
     /// Moves a session between hosts for `/cloud`.
     pub handoff_control: Option<crate::cloud::HandoffControl>,
     /// What the session of `remote_control` starts with (a cloud run's task).
@@ -332,6 +334,9 @@ pub async fn bind_server(engine: Engine, options: &ServeOptions) -> anyhow::Resu
     }
     if let Some(control) = &options.mcp_control {
         hub.set_mcp_control(control.clone());
+    }
+    if let Some(control) = &options.sync_control {
+        hub.set_sync_control(control.clone());
     }
     if let Some(control) = &options.handoff_control {
         hub.set_handoff_control(control.clone());

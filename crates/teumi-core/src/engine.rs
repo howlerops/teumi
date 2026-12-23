@@ -2999,7 +2999,7 @@ impl Engine {
         let (dir, task) = (self.config.working_dir.clone(), task.to_string());
         let skills = self.config.skills.clone();
         fsguard::run_within(&self.config.working_dir, fsguard::CHECK_LIMIT, move || {
-            context::expand_project_command(&dir, &task)
+            context::expand_project_command(&dir, skills.home(), &task)
                 .or_else(|| skills.expand_command(&dir, &task))
         })
         .await
@@ -3703,7 +3703,7 @@ impl Engine {
         let word = typed.trim().strip_prefix('/')?.split_whitespace().next()?;
         let writes = crate::instructions::Writes::of_command(word)?;
         let dir = &self.config.working_dir;
-        let own = context::expand_project_command(dir, typed).is_none()
+        let own = context::expand_project_command(dir, self.config.skills.home(), typed).is_none()
             && self.config.skills.is_builtin(dir, word);
         own.then(|| crate::instructions::InstructionWrites::open(session, writes, dir))?
     }

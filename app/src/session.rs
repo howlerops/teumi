@@ -737,8 +737,10 @@ fn apply(client: &RemoteClient, action: UiAction) {
             let before = client.state();
             let notice_read = !before.history.is_empty()
                 && before.last_error.as_deref() == Some(teumi_view::YOLO_FIRST_RUN_NOTE);
+            let words = if had_images { text.clone() } else { String::new() };
             let result = client.send_message_with(text, staged);
             if result.is_ok() && had_images {
+                crate::chat::keep_sent(&words);
                 crate::chat::clear_staged();
             }
             // The "attached ..." notice referred to this message.
@@ -934,6 +936,16 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::SetPersona(name) => client.set_persona(name),
         UiAction::SetStyle(name) => client.set_style(name),
         UiAction::ListSkills => client.request_skills(),
+        UiAction::ListRules => client.request_rules(),
+        UiAction::DraftRule(words) => client.draft_rule(words),
+        UiAction::SaveRule { personal } => client.save_rule(personal),
+        UiAction::DropHouseRule(source) => client.remove_rule(source),
+        UiAction::OfferText(text) => {
+            crate::chat::offer_text(text);
+            Ok(())
+        }
+        UiAction::ListSync => client.request_sync(),
+        UiAction::SyncSet { id, on } => client.sync_set(vec![id], on),
         UiAction::ListRewinds => client.request_rewind_points(),
         UiAction::Rewind { at, conversation, files } => client.rewind(at, conversation, files),
         UiAction::SetSkillHidden { name, hidden } => client.set_skill_hidden(name, hidden),
@@ -1006,16 +1018,18 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::ForgetCommand(entry) => client.forget_command(entry),
         UiAction::MergeTask(session) => client.merge_task(session, None),
         UiAction::JobOutput(job) => client.job_output(job),
+        UiAction::ReadHelper(agent) => client.read_agent(agent),
         UiAction::StopJob(job) => client.stop_job(job),
         UiAction::AttachFile { name, mime, bytes } => {
             // The same chip as Ctrl+V; a refusal from the core's type check is
             // the note (the chip is not staged).
-            match teumi_mobile_core::attachment_from_bytes(&name, &mime, &bytes) {
-                Ok(wire) => {
-                    let size = bytes.len() as u64;
-                    let label = crate::chat::chip_label(&name, size);
-                    crate::chat::stage(crate::chat::Staged { name, bytes: size, wire });
-                    client.note_local_error(teumi_mobile_core::view::attached_note(&label));
+            match crate::chat::Staged::new(name, &mime, &bytes) {
+                Ok(item) => {
+                    let note = staged_note(&item);
+                    crate::chat::stage(item);
+                    if !note.is_empty() {
+                        client.note_local_error(note);
+                    }
                 }
                 Err(reason) => client.note_local_error(reason),
             }
@@ -1028,6 +1042,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
         // Navigation is applied by the host, and the owner portal's actions
         // are the web host's (`Host::take_portal`); neither reaches here.
         UiAction::Nav(_)
+        | UiAction::Preview(_)
         | UiAction::Tools(_)
         | UiAction::SignIn(_)
         | UiAction::SignOut
@@ -1314,6 +1329,14 @@ use teumi_mobile_core::view::CLIPBOARD_EMPTY_NOTE;
 #[cfg(target_arch = "wasm32")]
 use teumi_mobile_core::view::CLIPBOARD_TEXT_NOTE;
 
+/// Says that an image goes along, unless it can be seen there.
+fn staged_note(item: &crate::chat::Staged) -> String {
+    if item.picture.is_some() {
+        return String::new();
+    }
+    teumi_mobile_core::view::attached_note(&crate::chat::chip_label(&item.name, item.bytes))
+}
+
 /// Ctrl+V: reads the clipboard and stages an image as a chip. Returns the
 /// note the status line shows. Runs the OS clipboard tools (bounded at 2 s
 /// each) on the driver's thread.
@@ -1323,12 +1346,11 @@ fn paste_clipboard() -> String {
         use crate::clipboard::{harvest, Harvest};
         match harvest() {
             Harvest::Image { name, mime, bytes } => {
-                match teumi_mobile_core::attachment_from_bytes(&name, mime, &bytes) {
-                    Ok(wire) => {
-                        let size = bytes.len() as u64;
-                        let label = crate::chat::chip_label(&name, size);
-                        crate::chat::stage(crate::chat::Staged { name, bytes: size, wire });
-                        teumi_mobile_core::view::attached_note(&label)
+                match crate::chat::Staged::new(name, mime, &bytes) {
+                    Ok(item) => {
+                        let note = staged_note(&item);
+                        crate::chat::stage(item);
+                        note
                     }
                     Err(reason) => reason,
                 }

@@ -252,6 +252,7 @@ fn scoped_gate(scope: SessionId, payload: &Payload) -> Result<(), &'static str> 
         | Payload::KillAgent { session_id, .. }
         | Payload::StopJob { session_id, .. }
         | Payload::GetJobOutput { session_id, .. }
+        | Payload::AgentLogReq { session_id, .. }
         | Payload::Compact { session_id, .. }
         | Payload::ExplainRule { session_id, .. }
         | Payload::Enqueue { session_id, .. }
@@ -388,6 +389,14 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         // personas).
         | Payload::PersonasReq {}
         | Payload::AuthProvidersReq {} => Ok(Owner),
+        // Its sub-agents' work is part of what a watcher of the session sees.
+        Payload::AgentLogReq { session_id, .. } => {
+            if own(session_id) {
+                Ok(Viewer)
+            } else {
+                Err(OTHER_SESSION)
+            }
+        }
         Payload::RewindPointsReq { session_id }
         | Payload::Rewind { session_id, .. }
         | Payload::Btw { session_id, .. }
@@ -406,6 +415,10 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         Payload::SkillsReq { session_id }
         | Payload::Workflow { session_id, .. }
         | Payload::ForgetFact { session_id, .. }
+        | Payload::RulesReq { session_id }
+        | Payload::RuleDraftReq { session_id, .. }
+        | Payload::RuleSave { session_id, .. }
+        | Payload::RuleRemove { session_id, .. }
         | Payload::Feedback { session_id, .. }
         | Payload::SendFeedback { session_id, .. } => match session_id {
             Some(id) if own(id) => Ok(Owner),
@@ -439,6 +452,8 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::SetSkillHidden { .. }
         | Payload::Mcp { .. }
         | Payload::Cloud { .. }
+        | Payload::SyncReq {}
+        | Payload::SyncSet { .. }
         | Payload::Reload {} => Err(SERVER_WIDE),
         Payload::PageReq { session_id, .. } => match session_id {
             Some(id) if own(id) => Ok(Owner),
@@ -481,11 +496,14 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Personas { .. }
         | Payload::Skills { .. }
         | Payload::RewindPoints { .. }
+        | Payload::AgentLog { .. }
+        | Payload::Sync { .. }
         | Payload::Rewound { .. }
         | Payload::BtwAnswer { .. }
         | Payload::Diff { .. }
         | Payload::Page { .. }
         | Payload::FeedbackDraft { .. }
+        | Payload::Rules { .. }
         | Payload::HandoffReady { .. }
         | Payload::PauseChanged { .. }
         | Payload::Reloaded { .. }
@@ -752,7 +770,10 @@ async fn dispatch_frame(
                         protocol: PROTOCOL_VERSION,
                         // The project commands of the served directory (the
                         // engine expands the same files on a run).
-                        commands: teumi_core::context::project_command_names(&state.working_dir),
+                        commands: teumi_core::context::project_command_names(
+                            &state.working_dir,
+                            state.hub.skills().home(),
+                        ),
                         approval_mode: state.hub.starting_mode(guest),
                         command_rows: crate::workspace::command_rows(
                             &state.working_dir,
@@ -1007,6 +1028,21 @@ async fn dispatch_frame(
         Payload::PersonasReq {} => {
             handle_personas_req(state, ctx, request_id);
         }
+        Payload::AgentLogReq {
+            session_id,
+            agent,
+            after,
+        } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move {
+                    crate::side::agent_log(&state, session_id, agent, after).await
+                },
+            );
+        }
         Payload::RewindPointsReq { session_id } => {
             let answer = match crate::rewind::point_rows(state, session_id).await {
                 Ok(points) => reply(
@@ -1132,6 +1168,48 @@ async fn dispatch_frame(
                 move |state| async move { crate::pages::forget(&state, session_id, &title).await },
             );
         }
+        Payload::RulesReq { session_id } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::rules::list(&state, session_id).await },
+            );
+        }
+        Payload::RuleDraftReq { session_id, words } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::rules::draft(&state, session_id, &words).await },
+            );
+        }
+        Payload::RuleSave {
+            session_id,
+            draft,
+            personal,
+        } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move {
+                    crate::rules::save(&state, session_id, draft, personal).await
+                },
+            );
+        }
+        Payload::RuleRemove { session_id, source } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::rules::remove(&state, session_id, &source).await },
+            );
+        }
         Payload::Feedback { session_id, text } => {
             answer_later(ctx, state, request_id, session_id, move |_| async move {
                 crate::github::feedback(&text).await
@@ -1193,6 +1271,18 @@ async fn dispatch_frame(
             let say = say_on(ctx, request_id);
             answer_later(ctx, state, request_id, None, move |state| async move {
                 crate::mcp::act(&state, action, name, say).await
+            });
+        }
+        Payload::SyncReq {} => {
+            let say = say_on(ctx, request_id);
+            answer_later(ctx, state, request_id, None, move |state| async move {
+                crate::sync::act(&state, None, say).await
+            });
+        }
+        Payload::SyncSet { ids, on } => {
+            let say = say_on(ctx, request_id);
+            answer_later(ctx, state, request_id, None, move |state| async move {
+                crate::sync::act(&state, Some((ids, on)), say).await
             });
         }
         Payload::Reload {} => {
@@ -3313,6 +3403,8 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Models { .. } => "models",
         Payload::PersonasReq {} => "personas_req",
         Payload::Personas { .. } => "personas",
+        Payload::AgentLogReq { .. } => "agent_log_req",
+        Payload::AgentLog { .. } => "agent_log",
         Payload::RewindPointsReq { .. } => "rewind_points_req",
         Payload::RewindPoints { .. } => "rewind_points",
         Payload::Rewind { .. } => "rewind",
@@ -3331,6 +3423,11 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Page { .. } => "page",
         Payload::DropOutput { .. } => "drop_output",
         Payload::ForgetFact { .. } => "forget_fact",
+        Payload::RulesReq { .. } => "rules_req",
+        Payload::RuleDraftReq { .. } => "rule_draft_req",
+        Payload::RuleSave { .. } => "rule_save",
+        Payload::RuleRemove { .. } => "rule_remove",
+        Payload::Rules { .. } => "rules",
         Payload::Feedback { .. } => "feedback",
         Payload::FeedbackDraft { .. } => "feedback_draft",
         Payload::SendFeedback { .. } => "send_feedback",
@@ -3341,6 +3438,9 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::SetSkillHidden { .. } => "set_skill_hidden",
         Payload::Mcp { .. } => "mcp",
         Payload::Cloud { .. } => "cloud",
+        Payload::SyncReq {} => "sync_req",
+        Payload::SyncSet { .. } => "sync_set",
+        Payload::Sync { .. } => "sync",
         Payload::Reload {} => "reload",
         Payload::Reloaded { .. } => "reloaded",
         Payload::AuthSetKey { .. } => "auth_set_key",
@@ -4068,6 +4168,24 @@ mod tests {
                 [false, false, false, false],
             ),
             (
+                "agent_log_req own",
+                Payload::AgentLogReq {
+                    session_id: own,
+                    agent: other,
+                    after: 0,
+                },
+                [true, true, true, true],
+            ),
+            (
+                "agent_log_req other",
+                Payload::AgentLogReq {
+                    session_id: other,
+                    agent: own,
+                    after: 0,
+                },
+                [false, false, false, false],
+            ),
+            (
                 "export_session own",
                 Payload::ExportSession { session_id: own },
                 [false, true, false, false],
@@ -4343,6 +4461,38 @@ mod tests {
                 [false, true, false, false],
             ),
             (
+                "rules_req",
+                Payload::RulesReq {
+                    session_id: Some(own),
+                },
+                [false, true, false, false],
+            ),
+            (
+                "rule_draft_req",
+                Payload::RuleDraftReq {
+                    session_id: Some(own),
+                    words: text(),
+                },
+                [false, true, false, false],
+            ),
+            (
+                "rule_save",
+                Payload::RuleSave {
+                    session_id: Some(own),
+                    draft: Default::default(),
+                    personal: true,
+                },
+                [false, true, false, false],
+            ),
+            (
+                "rule_remove",
+                Payload::RuleRemove {
+                    session_id: Some(own),
+                    source: text(),
+                },
+                [false, true, false, false],
+            ),
+            (
                 "feedback",
                 Payload::Feedback {
                     session_id: Some(own),
@@ -4385,12 +4535,30 @@ mod tests {
                 [false, false, false, false],
             ),
             ("reload", Payload::Reload {}, [false, false, false, false]),
+            (
+                "sync_req",
+                Payload::SyncReq {},
+                [false, false, false, false],
+            ),
+            (
+                "sync_set",
+                Payload::SyncSet {
+                    ids: vec!["all".into()],
+                    on: true,
+                },
+                [false, false, false, false],
+            ),
         ]
     }
 
     /// Every client-to-server frame name the protocol has, and therefore every
     /// name the table above must cover.
     const CLIENT_FRAME_NAMES: &[&str] = &[
+        "rules_req",
+        "rule_draft_req",
+        "rule_save",
+        "rule_remove",
+        "agent_log_req",
         "set_secret",
         "hello",
         "attach",
@@ -4457,6 +4625,8 @@ mod tests {
         "skills_req",
         "set_skill_hidden",
         "reload",
+        "sync_req",
+        "sync_set",
         "persist_default_model",
     ];
 
@@ -5029,6 +5199,7 @@ mod tests {
                 "explain_rule own",
                 // Held on the new session, in its own arm.
                 "fork own",
+                "agent_log_req own",
                 "export_session own",
                 "update_session own",
                 "get_task_status own",
@@ -5046,6 +5217,11 @@ mod tests {
                 "page_req",
                 "drop_output",
                 "forget_fact",
+                // A model writes the rule, without tools.
+                "rules_req",
+                "rule_draft_req",
+                "rule_save",
+                "rule_remove",
                 "feedback",
                 "send_feedback",
                 "pause",

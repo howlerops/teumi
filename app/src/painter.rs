@@ -56,6 +56,9 @@ static REWRITE: AtomicU8 = AtomicU8::new(0);
 /// Asks the next frame to write `rows` again. Nothing is cleared first, so
 /// the screen does not flicker.
 pub fn rewrite(rows: Rows) {
+    if matches!(rows, Rows::All) {
+        crate::picture::repaint();
+    }
     REWRITE.fetch_max(rows as u8, Ordering::SeqCst);
 }
 

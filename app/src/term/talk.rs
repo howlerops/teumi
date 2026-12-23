@@ -2,21 +2,24 @@
 //! text, and what it did as one quiet line you can open.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use ratatui::style::Modifier;
-use teumi_mobile_core::view::route_warning;
+use teumi_mobile_core::view::{route_warning, AgentLogView, AgentRowView};
 use teumi_mobile_core::{RenderedRow, ViewModelSnapshot};
+use teumi_types::AgentState;
 use teumi_view::steps::{
     files_changed, step_failed, step_result, step_words, steps_line, FileChange,
 };
 use teumi_view::{ToolEvent, TranscriptEntry};
 
 use super::ink::{Band, Ink};
-use super::row::{gap, row, t, wrap, wrapped, Row, Run};
+use super::row::{gap, row, t, wrap, wrapped, PictureAt, Row, Run};
 use super::{chart, rich, words};
 use crate::chat::UiAction;
 use crate::mascot::Sprite;
 use crate::nav::NavStep;
+use crate::picture::Picture;
 
 /// Columns before and after the text.
 pub const LEAD: usize = 2;
@@ -26,6 +29,8 @@ const PROMPT_ROWS: usize = 10;
 const LIVE_STEPS: usize = 6;
 /// Files named at the end of a turn.
 const FILES: usize = 6;
+/// Characters of a helper's name in the line of helpers.
+const HELPER_NAME: usize = 28;
 
 /// What the conversation is drawn for.
 pub struct At<'a> {
@@ -35,6 +40,8 @@ pub struct At<'a> {
     /// The side panel shows the steps, the plan and the helpers.
     pub panel: bool,
     pub running: bool,
+    /// Every step has its row: a page that is about the steps.
+    pub open: bool,
 }
 
 impl At<'_> {
@@ -73,6 +80,35 @@ pub fn prompt(text: &str, cols: usize) -> Vec<Row> {
         out.push(bar(vec![t(format!("\u{2026} {hidden} more lines")).muted()]));
     }
     out
+}
+
+/// The pictures you sent with it, side by side in the same band.
+fn went_along(pictures: &[Arc<Picture>], cols: usize) -> Vec<Row> {
+    const ROWS: usize = 6;
+    const WIDE: usize = 26;
+    let (mut x, mut placed) = (2, Vec::new());
+    for picture in pictures {
+        let (w, h) = picture.fit(WIDE, ROWS);
+        if x + w + 2 > cols {
+            break;
+        }
+        placed.push((picture, x, w, h));
+        x += w + 2;
+    }
+    let high = placed.iter().map(|(.., h)| *h).max().unwrap_or(0);
+    let line = |at: usize| {
+        let on_it = placed.iter().filter(|(.., h)| at < *h);
+        let pictures = on_it.map(|(picture, x, cols, rows)| PictureAt {
+            picture: (*picture).clone(),
+            x: *x,
+            cols: *cols,
+            rows: *rows,
+            at,
+        });
+        let bar = t("\u{258c} ").gold().on(Band::Soft);
+        Row { pictures: pictures.collect(), ..row([bar]).on(Band::Soft) }
+    };
+    (0..high).map(line).collect()
 }
 
 /// A step on its own row: `✓ Read src/a.js      9 lines`.
@@ -221,7 +257,11 @@ fn turn(
         i += 1;
         match entry {
             entry if silent(entry) => {}
-            TranscriptEntry::Task { text } => block(prompt(text, at.cols), out),
+            TranscriptEntry::Task { text } => {
+                let mut rows = prompt(text, at.cols);
+                rows.extend(went_along(&crate::chat::sent_pictures(text), at.cols));
+                block(rows, out);
+            }
             TranscriptEntry::Assistant { text } => {
                 // Whatever comes after it, words to you are never dimmed.
                 let rows = rich::rows(text, at.text(), at.folder);
@@ -242,8 +282,11 @@ fn turn(
                 i = end;
                 let newest = last_group.is_some_and(|at| (first..offset + end).contains(&at));
                 let open = live && newest && !at.panel;
-                let hidden =
-                    if open { events.len().saturating_sub(LIVE_STEPS) } else { events.len() };
+                let hidden = match (at.open, open) {
+                    (true, _) => 0,
+                    (false, true) => events.len().saturating_sub(LIVE_STEPS),
+                    (false, false) => events.len(),
+                };
                 let mut rows = Vec::new();
                 if hidden > 0 {
                     rows.push(folded(at, &events[..hidden], newest && !live));
@@ -282,7 +325,16 @@ fn turn(
                         wrapped(&[t(teumi_view::terminal_text(line)).muted()], at.text(), 0)
                     })
                     .collect();
-                block(pad(rows).collect(), out);
+                let mut rows: Vec<Row> = pad(rows).collect();
+                if let Some(first) = rows.first_mut().filter(|_| last) {
+                    let hint = if at.cols < 72 { "ctrl+a" } else { "ctrl+a shows their work" };
+                    let left = std::mem::take(&mut first.left).split_off(1);
+                    *first = sides(at, left, vec![t(hint).ink(Ink::Faint)]);
+                    for row in &mut rows {
+                        row.hit = Some(UiAction::Nav(NavStep::OpenHelpers));
+                    }
+                }
+                block(rows, out);
             }
             TranscriptEntry::Model { model, reason } => {
                 let text = route_warning(model, reason).unwrap_or_default();
@@ -409,8 +461,7 @@ pub fn live(s: &ViewModelSnapshot, at: &At, spinner: &str) -> Vec<Row> {
         steps.extend(live[hidden..].iter().map(|event| step(at, event, spinner)));
         blocks.push(steps);
         let helpers = s.agents.iter().filter(|agent| agent.running).map(|agent| {
-            let runs = vec![t(format!("{spinner} ")).gold(), t(helper_text(agent))];
-            sides(at, runs, vec![t("ctrl+a opens it").ink(Ink::Faint)])
+            sides(at, helper_runs(agent, spinner), vec![t("ctrl+a opens it").ink(Ink::Faint)])
                 .hit(UiAction::Nav(NavStep::OpenAgent(agent.id.clone())))
         });
         blocks.push(helpers.collect());
@@ -446,10 +497,138 @@ pub fn live(s: &ViewModelSnapshot, at: &At, spinner: &str) -> Vec<Row> {
     out
 }
 
-/// A helper's row in plain words: its core text without the state mark.
-pub fn helper_text(agent: &teumi_mobile_core::view::AgentRowView) -> String {
-    let text = agent.text.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '[');
-    teumi_view::terminal_text(text).into_owned()
+/// What a helper did and does now, and how it stands. Every step is there:
+/// this is the page to look at its work.
+pub fn helper(
+    agent: &AgentRowView,
+    log: Option<&AgentLogView>,
+    at: &At,
+    spinner: &str,
+) -> Vec<Row> {
+    let at = At { panel: false, running: agent.running, open: true, ..*at };
+    let mut out = log.map(|log| history(&log.rows, &at)).unwrap_or_default();
+    let mut end = Vec::new();
+    if agent.running {
+        end.extend(log.into_iter().flat_map(|log| &log.now).map(|e| step(&at, e, spinner)));
+    }
+    let word = match agent.state {
+        AgentState::Running if end.is_empty() => Some(t("Thinking").muted()),
+        AgentState::Running => None,
+        AgentState::WaitingApproval => Some(t("Waiting for your yes").gold()),
+        AgentState::Done => Some(t("Done").muted()),
+        AgentState::Failed => Some(t("It didn't finish").ink(Ink::Bad)),
+        AgentState::Killed => Some(t("You stopped it").muted()),
+    };
+    if let Some(word) = word {
+        let mark = helper_mark(agent, spinner);
+        end.push(sides(&at, vec![mark, word], vec![t(helper_size(agent)).muted()]));
+    }
+    if !out.is_empty() {
+        out.push(gap());
+    }
+    out.extend(end);
+    out
+}
+
+/// `explore, 3 turns, 12.4k tokens`: who a helper is and what it used.
+fn helper_size(agent: &AgentRowView) -> String {
+    let who = teumi_view::terminal_text(&agent.label);
+    let mut parts: Vec<String> =
+        who.split_once(" \u{b7} ").map(|(who, _)| who.to_string()).into_iter().collect();
+    match agent.turns {
+        0 => {}
+        1 => parts.push("1 turn".into()),
+        n => parts.push(format!("{n} turns")),
+    }
+    if agent.tokens > 0 {
+        parts.push(format!("{} tokens", teumi_view::agents::agent_tokens(agent.tokens)));
+    }
+    parts.join(", ")
+}
+
+/// What a helper is there for: `Find every caller` of `explore · Find every
+/// caller`.
+fn helper_name(agent: &AgentRowView) -> String {
+    let label = teumi_view::terminal_text(&agent.label);
+    label.split_once(" \u{b7} ").map_or(label.as_ref(), |(_, what)| what).to_string()
+}
+
+fn helper_mark(agent: &AgentRowView, spinner: &str) -> Run {
+    match agent.state {
+        AgentState::Running => t(format!("{spinner} ")).gold(),
+        AgentState::WaitingApproval => t("\u{25cf} ").gold(),
+        AgentState::Done => t("\u{2713} ").ink(Ink::Good),
+        AgentState::Failed => t("\u{2717} ").ink(Ink::Bad),
+        AgentState::Killed => t("\u{25a0} ").muted(),
+    }
+}
+
+/// A helper at work in one row: what it is there for, and what it is at.
+pub fn helper_runs(agent: &AgentRowView, spinner: &str) -> Vec<Run> {
+    let at = match (&agent.state, &agent.last_tool) {
+        (AgentState::WaitingApproval, _) => "waiting for your yes".to_string(),
+        (_, Some(tool)) => {
+            let event = ToolEvent { name: tool.clone(), ..ToolEvent::default() };
+            let (verb, what) = step_words(&event);
+            format!("{verb} {what}").trim_end().to_lowercase()
+        }
+        (_, None) => "thinking".into(),
+    };
+    vec![helper_mark(agent, spinner), t(helper_name(agent)), t(format!("  {at}")).muted()]
+}
+
+/// The helpers in one line, the open one marked: as many as fit, around it.
+pub fn helper_strip(
+    helpers: &[AgentRowView],
+    open: Option<&str>,
+    cols: usize,
+    spinner: &str,
+) -> Row {
+    let most = HELPER_NAME.min(cols.saturating_sub(24).max(6));
+    let name = |agent: &AgentRowView| {
+        let label = helper_name(agent);
+        let mut name: String = label.chars().take(most).collect();
+        if label.chars().count() > most {
+            name = format!("{}\u{2026}", name.trim_end());
+        }
+        name
+    };
+    let at = helpers.iter().position(|a| Some(a.id.as_str()) == open).unwrap_or(0);
+    let wide = |agent: &AgentRowView| super::row::width(&name(agent)) + 5;
+    let room = cols.saturating_sub(2 * LEAD + 12);
+    let (mut from, mut to) = (at, (at + 1).min(helpers.len()));
+    let mut used = helpers.get(at).map_or(0, wide);
+    // Grow to both sides while it fits.
+    loop {
+        let after = helpers.get(to).map(wide).filter(|w| used + w <= room);
+        let before = from.checked_sub(1).map(|i| wide(&helpers[i])).filter(|w| used + w <= room);
+        match (after, before) {
+            (Some(w), _) => (used, to) = (used + w, to + 1),
+            (None, Some(w)) => (used, from) = (used + w, from - 1),
+            (None, None) => break,
+        }
+    }
+    let mut left = vec![t("Helpers  ").muted()];
+    if from > 0 {
+        left.push(t("\u{2039} ").ink(Ink::Faint));
+    }
+    for (i, agent) in helpers.iter().enumerate().take(to).skip(from) {
+        let mark = helper_mark(agent, spinner);
+        let open = i == at;
+        let act = UiAction::Nav(NavStep::OpenAgent(agent.id.clone()));
+        let mut runs = vec![mark, t(name(agent))];
+        if open {
+            runs = runs.into_iter().map(|run| run.bold().on(Band::Soft)).collect();
+        } else {
+            runs = runs.into_iter().map(|run| run.muted().hit(act.clone())).collect();
+        }
+        left.extend(runs);
+        left.push(t("   "));
+    }
+    if to < helpers.len() {
+        left.push(t("\u{203a}").ink(Ink::Faint));
+    }
+    row(left).pad(LEAD)
 }
 
 /// A blank chat: the fox, where you are, and what happens when you type.
@@ -507,7 +686,7 @@ mod tests {
     use super::*;
 
     fn at(cols: usize, running: bool) -> At<'static> {
-        At { cols, folder: None, panel: false, running }
+        At { cols, folder: None, panel: false, running, open: false }
     }
 
     fn rendered(entry: TranscriptEntry) -> RenderedRow {
@@ -616,6 +795,50 @@ mod tests {
         let words = said.left.iter().filter(|run| !run.text.trim().is_empty());
         assert!(words.clone().all(|run| run.ink == Ink::Text), "{said:?}");
         assert!(words.clone().any(|run| run.mods.contains(Modifier::BOLD)));
+    }
+
+    #[test]
+    fn a_helpers_page_has_every_step_what_runs_now_and_how_it_stands() {
+        let events: Vec<ToolEvent> =
+            (1..=9).map(|n| event("read", &format!("{n}.js"), None)).collect();
+        let entries = [
+            TranscriptEntry::Task { text: "Find every caller".into() },
+            TranscriptEntry::ToolSummary { line: String::new(), events },
+        ];
+        let log = AgentLogView {
+            rows: entries.map(rendered).to_vec(),
+            now: vec![ToolEvent { done: false, ..event("bash", "npm test", None) }],
+            read: true,
+            ..Default::default()
+        };
+        let mut agent = AgentRowView {
+            id: "b".into(),
+            label: "explore \u{b7} Find every caller of the limiter in here".into(),
+            running: true,
+            turns: 3,
+            tokens: 12_400,
+            ..Default::default()
+        };
+        let out = texts(&helper(&agent, Some(&log), &at(80, false), "*"));
+        assert_eq!(out.iter().filter(|line| line.contains("Read ")).count(), 9, "{out:#?}");
+        assert_eq!(out.last().unwrap(), "  * Running npm test");
+        agent.running = false;
+        agent.state = AgentState::Done;
+        let out = texts(&helper(&agent, Some(&log), &at(80, false), "*"));
+        let last = out.last().unwrap();
+        assert!(last.starts_with("  \u{2713} Done"), "{last:?}");
+        assert!(last.ends_with("explore, 3 turns, 12.4k tokens"), "{last:?}");
+
+        // The line of helpers shows the open one whatever fits.
+        let many: Vec<AgentRowView> =
+            (0..9).map(|n| AgentRowView { id: n.to_string(), ..agent.clone() }).collect();
+        for cols in [40, 80, 140] {
+            let strip = helper_strip(&many, Some("6"), cols, "*");
+            let text = strip.text();
+            assert!(super::super::row::width(&text) <= cols, "{cols}: {text:?}");
+            let open: Vec<&Run> = strip.left.iter().filter(|r| r.band == Band::Soft).collect();
+            assert!(open.iter().any(|run| run.text.starts_with("Find every")), "{text}");
+        }
     }
 
     #[test]

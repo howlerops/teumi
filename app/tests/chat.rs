@@ -709,6 +709,7 @@ fn live_activity(snapshot: &mut ViewModelSnapshot) {
         state_word: "running".into(),
         running: true,
         session_id: None,
+        ..Default::default()
     }];
     snapshot.last_note = Some("compacted 12 events: older turns".into());
 }
@@ -727,7 +728,7 @@ fn live_steps_helpers_and_notes_stand_under_the_talk_in_order() {
         "Looking at the router now.",
         "\u{2713} Read src/router.rs",
         "Running cargo test",
-        "[reviewer]",
+        "reviewer  thinking",
         "Compacted 12 events: older turns",
         "Add something while it works",
     ];

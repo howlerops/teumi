@@ -294,6 +294,7 @@ fn ctrl_v_asks_for_a_paste_and_a_staged_image_shows_its_chip() {
     assert_eq!(action_matching(&mut h, |a| *a == UiAction::Paste), Some(UiAction::Paste));
 
     teumi_app::chat::stage(teumi_app::chat::Staged {
+        picture: None,
         name: "clipboard.png".into(),
         bytes: 2048,
         wire: teumi_mobile_core::Attachment::Image {

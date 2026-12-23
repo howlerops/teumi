@@ -2250,6 +2250,7 @@ struct HubInner {
     /// `/reload` (set by `teumi serve`).
     workspace_reloader: OnceLock<crate::workspace::WorkspaceReloader>,
     mcp_control: OnceLock<crate::mcp::McpControl>,
+    sync_control: OnceLock<crate::sync::SyncControl>,
     handoff_control: OnceLock<crate::cloud::HandoffControl>,
 }
 
@@ -2296,6 +2297,7 @@ impl SessionHub {
                 wake_owner: Mutex::new(std::collections::HashSet::new()),
                 workspace_reloader: OnceLock::new(),
                 mcp_control: OnceLock::new(),
+                sync_control: OnceLock::new(),
                 handoff_control: OnceLock::new(),
             }),
         }
@@ -2333,6 +2335,14 @@ impl SessionHub {
 
     pub(crate) fn handoff_control(&self) -> Option<crate::cloud::HandoffControl> {
         self.inner.handoff_control.get().cloned()
+    }
+
+    pub fn set_sync_control(&self, control: crate::sync::SyncControl) {
+        let _ = self.inner.sync_control.set(control);
+    }
+
+    pub(crate) fn sync_control(&self) -> Option<crate::sync::SyncControl> {
+        self.inner.sync_control.get().cloned()
     }
 
     pub(crate) fn mcp_control(&self) -> Option<crate::mcp::McpControl> {

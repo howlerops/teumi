@@ -619,6 +619,13 @@ const STYLE_DEFAULT_SUMMARY: &str = "Teumi's own way of answering.";
 /// The titles of the `/style` and `/skills` pickers.
 pub const STYLE_TITLE: &str = "output style";
 pub const SKILLS_TITLE: &str = "skills";
+pub const SYNC_TITLE: &str = "from your other coding agents";
+pub const SYNC_ALL_LABEL: &str = "Bring in all that is new";
+const SYNC_HINT: &str =
+    "Nothing is copied: a change over there counts here too, and keys stay where they are.";
+const SYNC_NONE: &str = "No other coding agent has anything here.";
+const SYNC_LOOKING: &str = "Looking at your other coding agents...";
+pub(crate) const SYNC_WORKING: &str = "On it...";
 /// The running label and status part of a held session (`/pause`).
 pub const PAUSED_LABEL: &str = "paused";
 /// Above the side conversation (`/btw`).
@@ -1386,6 +1393,59 @@ pub fn skill_row(skill: &teumi_protocol::SkillWire) -> SkillRowView {
         text,
         shown: !skill.hidden,
         can_toggle: !skill.hidden_by_file,
+    }
+}
+
+/// One `/sync` row: something another coding agent has.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRowView {
+    pub id: String,
+    /// `Codex: 12 skills - release, triage`.
+    pub text: String,
+    /// All of it is here.
+    pub on: bool,
+    pub can_toggle: bool,
+}
+
+/// The `/sync` rows: all that is new in one, then each by itself.
+pub fn sync_rows(rows: &[teumi_protocol::SyncRow]) -> Vec<SyncRowView> {
+    use teumi_protocol::SyncState;
+    let new = || rows.iter().filter(|row| row.is_new());
+    let all = new().next().is_some().then(|| {
+        let what = teumi_protocol::sync_total(new().map(|row| row.text.as_str()));
+        SyncRowView {
+            id: "all".into(),
+            text: format!("{SYNC_ALL_LABEL} - {what}"),
+            on: false,
+            can_toggle: true,
+        }
+    });
+    let one = |row: &teumi_protocol::SyncRow| {
+        let detail = match row.detail.as_str() {
+            "" => String::new(),
+            detail => format!(" - {detail}"),
+        };
+        SyncRowView {
+            id: row.id.clone(),
+            text: format!("{}: {}{detail}", row.from, row.text),
+            on: row.state == SyncState::On,
+            can_toggle: !matches!(row.state, SyncState::Fixed | SyncState::No),
+        }
+    };
+    all.into_iter().chain(rows.iter().map(one)).collect()
+}
+
+/// The line above the `/sync` rows: what the last change did, or what this is.
+pub fn sync_note(rows: Option<&[teumi_protocol::SyncRow]>, said: &str) -> String {
+    match rows {
+        _ if !said.is_empty() => {
+            let mut chars = said.chars();
+            let first = chars.next().into_iter().flat_map(char::to_uppercase);
+            first.chain(chars).collect()
+        }
+        None => SYNC_LOOKING.into(),
+        Some([]) => SYNC_NONE.into(),
+        Some(_) => SYNC_HINT.into(),
     }
 }
 
@@ -2425,6 +2485,108 @@ impl SideChat {
     }
 }
 
+/// What one sub-agent did, as far as this client has read it (its page asks
+/// for more while it works).
+#[derive(Clone, Debug, Default)]
+pub struct AgentLog {
+    /// The agent's own session.
+    pub agent: Uuid,
+    /// The part of its log read so far, and how many events that is.
+    events: Vec<SessionEvent>,
+    pub count: u64,
+    /// An answer is on its way.
+    pub waiting: bool,
+    pub view: AgentLogView,
+}
+
+/// What a client shows of an [`AgentLog`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentLogView {
+    /// The agent's own session.
+    pub agent: Uuid,
+    /// Its conversation: what it was asked, its steps, what it said.
+    pub rows: Vec<RenderedRow>,
+    /// The calls that have no result yet.
+    pub now: Vec<ToolEvent>,
+    /// The first answer has come.
+    pub read: bool,
+}
+
+impl AgentLog {
+    pub(crate) fn of(agent: Uuid) -> Self {
+        Self {
+            agent,
+            view: AgentLogView {
+                agent,
+                ..AgentLogView::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Take the events after the first `after`; ones that do not go on from
+    /// what is here are dropped, and the next answer starts over.
+    pub(crate) fn add(&mut self, after: u64, count: u64, events: Vec<SessionEvent>) {
+        self.waiting = false;
+        if after != self.count {
+            self.count = 0;
+            self.events.clear();
+            return;
+        }
+        let first = !self.view.read;
+        self.view.read = true;
+        self.count = count;
+        if events.is_empty() && !first {
+            return;
+        }
+        self.events.extend(events);
+        for event in &mut self.events {
+            if let SessionEvent::Task { text } = event {
+                *text = teumi_types::agent_task(text).to_string();
+            }
+        }
+        let mut calls: BTreeMap<String, ToolCall> = BTreeMap::new();
+        let mut open: Vec<String> = Vec::new();
+        for event in &self.events {
+            match event {
+                SessionEvent::Message { message, .. } => {
+                    open.clear();
+                    for call in &message.tool_calls {
+                        calls.insert(call.id.clone(), call.clone());
+                        open.push(call.id.clone());
+                    }
+                }
+                SessionEvent::ToolResult { call_id, .. } => {
+                    open.retain(|id| id != call_id);
+                }
+                SessionEvent::TurnTrace { .. } | SessionEvent::Task { .. } => open.clear(),
+                _ => {}
+            }
+        }
+        let mut entries = teumi_view::replay_idle(&self.events);
+        for entry in &mut entries {
+            if let TranscriptEntry::ToolSummary { events, .. } = entry {
+                fill_changes(events, &calls);
+            }
+        }
+        self.view.rows = entries.iter().map(rendered_row).collect();
+        cap_rows(&mut self.view.rows);
+        self.view.now = open
+            .iter()
+            .filter_map(|id| calls.get(id))
+            .map(|call| {
+                let event = ToolEvent {
+                    name: call.name.clone(),
+                    call_id: Some(call.id.clone()),
+                    ..ToolEvent::default()
+                };
+                titled(&event, &calls)
+            })
+            .collect();
+        fill_changes(&mut self.view.now, &calls);
+    }
+}
+
 /// The foldable session view behind the client's mutex. `history` is the
 /// committed transcript; `new_entries` is the drain queue for polling UIs.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -2585,12 +2747,26 @@ pub struct SessionViewModel {
     /// The skills (answers to `skills_req`), in server order.
     #[serde(default)]
     pub skills: Vec<teumi_protocol::SkillWire>,
+    /// What the user's other coding agents have (`/sync`; `None` until the
+    /// server answers), and what the last change did or why it did not.
+    pub sync: Option<Vec<teumi_protocol::SyncRow>>,
+    pub sync_said: String,
+    /// The rules the agent hears when it breaks them (`/rules`; `None` until
+    /// the server answers), and the one that waits for the user's yes.
+    pub house_rules: Option<Vec<teumi_protocol::HouseRule>>,
+    pub rule_draft: Option<teumi_protocol::HouseRule>,
     /// Where the session can go back to (answers to `rewind_points_req`);
     /// `None` until the answer to the latest request arrives.
     #[serde(default)]
     pub rewind_points: Option<Vec<teumi_protocol::RewindPointWire>>,
     #[serde(default)]
     pub side: SideChat,
+    /// The sub-agent whose work is being read.
+    #[serde(skip)]
+    pub agent_log: Option<AgentLog>,
+    /// The sub-agents of turns that ended, oldest first.
+    #[serde(default)]
+    pub past_agents: Vec<SwarmRow>,
     /// See [`ViewModelSnapshot::diff`].
     #[serde(skip)]
     pub diff: Option<std::sync::Arc<teumi_view::diff::DiffView>>,
@@ -2685,7 +2861,7 @@ impl SessionViewModel {
 /// text (`SwarmRow::summary`), and its lifecycle state with the shared
 /// state word. `running` is true while the agent can still take a steer or
 /// a kill; a finished row (done, failed, killed) is final.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRowView {
     pub id: String,
     pub label: String,
@@ -2697,6 +2873,13 @@ pub struct AgentRowView {
     /// to read the agent's full transcript). Absent on older cores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// What it has done and used so far, and the tool it is at.
+    #[serde(default)]
+    pub turns: u32,
+    #[serde(default)]
+    pub tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool: Option<String>,
 }
 
 impl AgentRowView {
@@ -2714,6 +2897,9 @@ impl AgentRowView {
                 teumi_types::AgentState::Running | teumi_types::AgentState::WaitingApproval
             ),
             session_id: row.session_id.clone(),
+            turns: row.turns,
+            tokens: row.tokens,
+            last_tool: row.last_tool.clone(),
         }
     }
 }
@@ -2900,6 +3086,15 @@ pub struct ViewModelSnapshot {
     pub skills: Vec<SkillRowView>,
     #[serde(default)]
     pub skills_note: String,
+    /// The `/sync` rows, and the line above them ([`sync_note`]).
+    #[serde(default)]
+    pub house_rules: Option<Vec<teumi_protocol::HouseRule>>,
+    #[serde(default)]
+    pub rule_draft: Option<teumi_protocol::HouseRule>,
+    #[serde(default)]
+    pub sync: Vec<SyncRowView>,
+    #[serde(default)]
+    pub sync_note: String,
     /// The diff last asked for (`/diff`), and a count that moves with each
     /// one: the rows stay out of the serialized snapshot.
     #[serde(skip)]
@@ -2909,6 +3104,12 @@ pub struct ViewModelSnapshot {
     /// The side conversation, while it is open.
     #[serde(default)]
     pub side: Option<SideView>,
+    /// The work of the sub-agent that is being read.
+    #[serde(default)]
+    pub agent_log: Option<AgentLogView>,
+    /// The sub-agents of turns that ended, oldest first.
+    #[serde(default)]
+    pub past_agents: Vec<AgentRowView>,
     /// The session is held (`/pause`); the running label says so too.
     #[serde(default)]
     pub paused: bool,
@@ -3221,9 +3422,15 @@ impl ViewModelSnapshot {
             styles: style_rows(&vm.styles, vm.style.as_deref()),
             skills: vm.skills.iter().map(skill_row).collect(),
             skills_note: skills_note(&vm.skills),
+            house_rules: vm.house_rules.clone(),
+            rule_draft: vm.rule_draft.clone(),
+            sync: sync_rows(vm.sync.as_deref().unwrap_or_default()),
+            sync_note: sync_note(vm.sync.as_deref(), &vm.sync_said),
             diff: vm.diff.clone(),
             diff_seq: vm.diff_seq,
             side: vm.side.view(),
+            agent_log: vm.agent_log.as_ref().map(|log| log.view.clone()),
+            past_agents: vm.past_agents.iter().map(AgentRowView::from_row).collect(),
             paused: vm.paused,
             feedback: vm.feedback.clone(),
             config_changes: vm.config_changes.of(vm.session_id),
@@ -3507,8 +3714,41 @@ impl FoldState {
     /// Fold one live `Tool` frame through the canonical tracker.
     pub fn fold_tool(&mut self, vm: &mut SessionViewModel, activity: &ToolActivity) {
         self.tracker.on_tool(activity);
+        past_agent_activity(&mut vm.past_agents, activity);
         vm.turn_tools = self.tracker.turn_tools.clone();
         vm.subagents = self.tracker.subagents.clone();
+    }
+}
+
+/// Sub-agents of ended turns a client keeps at hand.
+const PAST_AGENTS: usize = 20;
+
+/// The sub-agents of a turn that ends stay within reach, so that their work
+/// can still be read. One without a session of its own has nothing to read.
+fn keep_agents(vm: &mut SessionViewModel, rows: &[SwarmRow]) {
+    for row in rows.iter().filter(|row| row.session_id.is_some()) {
+        vm.past_agents.retain(|past| past.id != row.id);
+        vm.past_agents.push(row.clone());
+    }
+    let extra = vm.past_agents.len().saturating_sub(PAST_AGENTS);
+    vm.past_agents.drain(..extra);
+}
+
+/// One that works on after the turn it started in keeps its row up to date.
+fn past_agent_activity(past: &mut Vec<SwarmRow>, activity: &ToolActivity) {
+    let id = match activity {
+        ToolActivity::SubagentProgress { id, .. }
+        | ToolActivity::SubagentFinished { id, .. }
+        | ToolActivity::SubagentState { id, .. } => id,
+        _ => return,
+    };
+    if past.iter().any(|row| row.id == *id) {
+        let mut tracker = ActivityTracker {
+            subagents: std::mem::take(past),
+            ..ActivityTracker::default()
+        };
+        tracker.on_tool(activity);
+        *past = tracker.subagents;
     }
 }
 
@@ -3560,6 +3800,14 @@ pub(crate) fn fold_snapshot(
     events: &[SessionEvent],
     live: &LiveState,
 ) {
+    if vm.session_id != Some(session_id) {
+        vm.past_agents.clear();
+        vm.agent_log = None;
+    }
+    // An answer that a lost link swallowed is asked for again.
+    if let Some(log) = &mut vm.agent_log {
+        log.waiting = false;
+    }
     vm.session_id = Some(session_id);
     vm.side.about(session_id);
     vm.last_seq = vm.last_seq.max(last_seq);
@@ -3846,6 +4094,7 @@ pub(crate) fn fold_turn_done(
         }
     }
     vm.streaming_reasoning.clear();
+    keep_agents(vm, &fold.tracker.subagents);
     let lines = fold.tracker.take_swarm_summary();
     if !lines.is_empty() {
         commit(vm, TranscriptEntry::Swarm { lines });
@@ -3890,6 +4139,7 @@ pub(crate) fn fold_turn_unfinished(
     fold.finish_turn_footer(vm);
     vm.streaming_text.clear();
     vm.streaming_reasoning.clear();
+    keep_agents(vm, &fold.tracker.subagents);
     // The tracker is the source `fold_tool` re-syncs from: clear it with
     // the view, or the next turn's first tool event re-adds this turn's rows.
     fold.tracker.clear_turn();
@@ -5867,6 +6117,42 @@ mod app4_shared_copy_tests {
         assert_eq!(rewind_note(None), "");
         assert_eq!(rewind_note(Some(&[])), REWIND_EMPTY);
         assert_eq!(rewind_note(Some(&[point(None, 0)])), REWIND_HINT);
+    }
+
+    #[test]
+    fn sync_rows_start_with_all_that_is_new() {
+        use teumi_protocol::{SyncRow, SyncState};
+        let row = |id: &str, text: &str, state, main| SyncRow {
+            id: id.into(),
+            from: "Codex".into(),
+            text: text.into(),
+            detail: "release".into(),
+            state,
+            main,
+        };
+        let rows = [
+            row("a", "2 skills", SyncState::New, true),
+            row("b", "1 command", SyncState::Partly, true),
+            row("c", "MCP server x", SyncState::New, false),
+            row("d", "1 agent", SyncState::On, true),
+            row("e", "MCP server y", SyncState::No, true),
+        ];
+        let seen = sync_rows(&rows);
+        assert_eq!(
+            seen[0].text,
+            "Bring in all that is new - 2 skills and 1 command"
+        );
+        assert_eq!(seen[0].id, "all");
+        assert_eq!(seen[1].text, "Codex: 2 skills - release");
+        assert!(seen[4].on && seen[4].can_toggle && !seen[5].can_toggle);
+        // Nothing new, no such row.
+        assert_eq!(sync_rows(&rows[2..])[0].id, "c");
+        assert_eq!(sync_note(None, ""), SYNC_LOOKING);
+        assert_eq!(sync_note(Some(&[]), ""), SYNC_NONE);
+        assert_eq!(
+            sync_note(Some(&rows), "brought in 2 skills"),
+            "Brought in 2 skills"
+        );
     }
 
     #[test]

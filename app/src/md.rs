@@ -101,7 +101,8 @@ pub fn render_width(text: &str, width: usize) -> Vec<MdLine> {
             {
                 fence = None;
             } else {
-                for part in cut(line, width) {
+                // Code has a column of ground on each side.
+                for part in cut(line, width.saturating_sub(2).max(1)) {
                     let line = MdLine::new(LineKind::Code, vec![Span::new(SpanKind::Code, part)]);
                     out.push(MdLine { lang: lang.clone(), ..line });
                 }

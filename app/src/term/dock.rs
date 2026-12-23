@@ -11,7 +11,7 @@ use teumi_view::errors::{explain, Failure, Fix};
 use super::editor::{self, Editor};
 use super::ink::{Band, Ink, Palette};
 use super::row::{boxed, clip_text, gap, row, runs_width, t, width, wrap, wrapped, Row, Run};
-use super::{words, Scene};
+use super::{waiting, words, Scene};
 use crate::chat::UiAction;
 use crate::mascot::Sprite;
 use crate::nav::{NavStep, NavView, Screen};
@@ -570,18 +570,11 @@ pub fn dock(scene: &Scene, e: &mut Editor, cols: usize, max: usize, palette: &Pa
     if chat && !scene.nav.slash_hidden && !items.names.is_empty() && e.search.is_none() {
         out.add(menu(&items, &scene.nav, e.text(), cols));
     }
-    if !scene.staged.is_empty() {
-        let mut runs = Vec::new();
-        for name in &scene.staged {
-            let name = name.trim_matches(['[', ']']).trim_start_matches("img ");
-            runs.push(
-                t(format!(" {} ", name.replace(" \u{b7} ", ", "))).ink(Ink::Info).on(Band::Soft),
-            );
-            runs.push(t(" "));
-        }
-        let hint = if e.is_empty() { "backspace drops it" } else { "" };
-        out.add(vec![row(row(runs).right([t(hint).ink(Ink::Faint)]).flat(text)).pad(2)]);
-    }
+    // The box keeps three lines, and a part of the window is the talk's.
+    let used = out.rows.len();
+    let half = if crate::picture::large() { max } else { max * 3 / 5 };
+    let waiting = waiting::rows(&scene.staged, e, text, half.saturating_sub(used + 5));
+    out.add(waiting.into_iter().map(|r| r.pad(2)).collect());
     let lines = max.saturating_sub(out.rows.len() + 2).max(1);
     let (rows, mut typing) = typing_box(e, placeholder(scene), cols, lines, false, palette);
     typing.y += out.rows.len();
@@ -629,6 +622,17 @@ pub fn foot(scene: &Scene, e: &Editor, cols: usize) -> Row {
         } else {
             keys("\u{2191} \u{2193} choose   enter takes it   esc closes")
         }
+    } else if scene.nav.screen == Screen::Agent {
+        let more =
+            if scene.nav.helpers.len() > 1 { "\u{2190} \u{2192} other helpers   " } else { "" };
+        let own = match (&scene.nav, e.is_empty()) {
+            (nav, true) if nav.agent_live => "k stops it   ",
+            (nav, false) if nav.agent_live => "enter tells it   ",
+            (nav, _) if nav.agent_transcript.is_some() => "o opens its own chat   ",
+            _ => "",
+        };
+        let more = if e.is_empty() { more } else { "" };
+        keys(&format!("{more}{own}esc goes back"))
     } else if s.running {
         let mut runs = vec![t("Working").bold()];
         if s.running_label != "running" && !s.running_label.is_empty() {

@@ -24,9 +24,9 @@ use teumi_mobile_core::view::{
 };
 use teumi_mobile_core::view::{
     cloud_account_remove_text, credential_remove_confirm_text, find_model, model_matches,
-    FeedbackView, ModelMatch, PersonaRowView, RewindRowView, SkillRowView, REWIND_BOTH_LABEL,
-    REWIND_FILES_LABEL, REWIND_TALK_LABEL, REWIND_TITLE, REWIND_WHAT_TITLE, SKILLS_TITLE,
-    STYLE_TITLE,
+    FeedbackView, ModelMatch, PersonaRowView, RewindRowView, SkillRowView, SyncRowView,
+    REWIND_BOTH_LABEL, REWIND_FILES_LABEL, REWIND_TALK_LABEL, REWIND_TITLE, REWIND_WHAT_TITLE,
+    SKILLS_TITLE, STYLE_TITLE, SYNC_TITLE,
 };
 use teumi_mobile_core::{
     phase_next, ApprovalModeWire, Effort, SandboxPolicy, ViewModelSnapshot, EFFORT_UNSET_LABEL,
@@ -34,7 +34,7 @@ use teumi_mobile_core::{
     SETTING_EFFORT_LABEL, SETTING_MODEL_LABEL, SETTING_PHASE_LABEL, SETTING_PROVIDER_LABEL,
     SETTING_RULES_LABEL, SETTING_SANDBOX_LABEL,
 };
-use teumi_protocol::{AutomationWire, PageKind};
+use teumi_protocol::{AutomationWire, HouseRule, PageKind};
 
 use crate::clock::Instant;
 
@@ -100,12 +100,18 @@ pub enum NavStep {
     Open(Screen),
     /// Open the agent screen for a sub-agent id (Chat only).
     OpenAgent(String),
+    /// The helper to look at first: one that works, else the newest.
+    OpenHelpers,
+    /// The helper before (-1) or after (1) the open one.
+    HelperStep(isize),
     /// `/diff [what]`: open the diff screen and ask for that change.
     OpenDiff(String),
     /// Read a page (`/release-notes`) on the diff's screen.
     OpenPage(PageKind),
     /// `/feedback <text>`: the list of where it could go.
     Feedback(String),
+    /// `/rules <words>`: make a rule of them, for the user to look at.
+    Rule(String),
     /// A tap on a line of the diff: select its row.
     DiffSelect(usize),
     /// The next (1) or the previous (-1) file of the diff.
@@ -274,6 +280,15 @@ pub enum PickerKind {
     /// Skills (`/skills`): a dot marks the ones the model sees, Enter turns
     /// one over and the list stays open.
     Skills,
+    /// What the user's other coding agents have (`/sync`): Enter brings a row
+    /// in or takes it out, and the list stays open.
+    Sync,
+    /// The rules the agent hears when it breaks them (`/rules`).
+    Rules,
+    /// One of them, by its place in the list: change or remove it.
+    RuleWhat { at: usize },
+    /// A rule made out of the user's words, before it is saved.
+    RuleDraft,
     /// Where to go back to (`/rewind`): this session's messages, then the
     /// branches earlier rewinds left. Enter asks what goes back.
     Rewind,
@@ -289,6 +304,51 @@ pub enum PickerKind {
 pub const SETTING_PANEL_LABEL: &str = "side panel";
 pub const PANEL_ON: &str = "on when the window is wide";
 pub const PANEL_OFF: &str = "off";
+
+/// App copy: `/rules`.
+pub const RULES_TITLE: &str = "house rules";
+pub const RULE_TITLE: &str = "this rule";
+pub const RULE_DRAFT_TITLE: &str = "a new rule";
+const RULES_NOTE: &str = "The agent hears one of these when it breaks it, and only then.";
+const RULES_NONE: &str = "No rules yet. The agent hears a rule when it breaks it, and only then: \
+     type /rules and what it is, like /rules no unwrap outside tests";
+const RULES_LOOKING: &str = "Looking for rules...";
+const RULE_WORKING: &str = "Working out what would catch it...";
+const RULE_ADD_LABEL: &str = "add a rule - in your own words";
+const RULE_REWORD_LABEL: &str = "say it differently";
+const RULE_DROP_LABEL: &str = "do not save it";
+
+/// A rule in full: its words, then what sets it off.
+fn rule_note(rule: &HouseRule) -> String {
+    let mut out = match &rule.wrong {
+        Some(why) => format!("It is not used: {why}."),
+        None => rule.text.clone(),
+    };
+    out.push('\n');
+    let mut line = |name: &str, value: &str| {
+        if !value.is_empty() {
+            out.push_str(&format!("\n{name}: {value}"));
+        }
+    };
+    let files = rule.files.as_deref();
+    match rule.on.as_str() {
+        "edit" => line("Looks at", &format!("edits to {}", files.unwrap_or("every file"))),
+        "command" => line("Looks at", "commands"),
+        "answer" => line("Looks at", "its answers"),
+        _ => {}
+    }
+    line("Pattern", &rule.pattern);
+    line("Would catch", &rule.breaks);
+    line("In this project today", &rule.found);
+    line("File", &rule.source);
+    out
+}
+
+/// `/rules` with the words of a rule there is, to change them.
+fn reword(rule: &HouseRule) -> UiAction {
+    let words = rule.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    UiAction::OfferText(format!("/rules {}: {words}", rule.name))
+}
 
 /// App copy: `/feedback`.
 pub const FEEDBACK_TITLE: &str = "feedback about Teumi";
@@ -320,6 +380,13 @@ pub struct PickerNow {
     pub persona: Option<String>,
     pub styles: Vec<PersonaRowView>,
     pub skills: Vec<SkillRowView>,
+    pub sync: Vec<SyncRowView>,
+    pub rules: Vec<HouseRule>,
+    pub rule_draft: Option<HouseRule>,
+    /// What was typed after `/rules`.
+    pub rule_words: String,
+    /// No rule came of them: the note says why.
+    pub rule_failed: bool,
     pub rewinds: Vec<RewindRowView>,
     /// The feedback to place, once the server has looked for issues like it.
     pub feedback: Option<FeedbackView>,
@@ -344,6 +411,10 @@ pub fn picker_title(kind: PickerKind) -> &'static str {
         PickerKind::Theme => SETTING_THEME_LABEL,
         PickerKind::Style => STYLE_TITLE,
         PickerKind::Skills => SKILLS_TITLE,
+        PickerKind::Sync => SYNC_TITLE,
+        PickerKind::Rules => RULES_TITLE,
+        PickerKind::RuleWhat { .. } => RULE_TITLE,
+        PickerKind::RuleDraft => RULE_DRAFT_TITLE,
         PickerKind::Rewind => REWIND_TITLE,
         PickerKind::RewindWhat { .. } => REWIND_WHAT_TITLE,
         PickerKind::Feedback => FEEDBACK_TITLE,
@@ -466,6 +537,68 @@ pub fn picker_rows(kind: PickerKind, now: &PickerNow) -> Vec<PickerRow> {
                 }),
             })
             .collect(),
+        PickerKind::Sync => now
+            .sync
+            .iter()
+            .map(|one| PickerRow {
+                label: one.text.clone(),
+                current: one.on,
+                enabled: one.can_toggle,
+                action: Some(UiAction::SyncSet { id: one.id.clone(), on: !one.on }),
+            })
+            .collect(),
+        PickerKind::Rules => {
+            let add = row(RULE_ADD_LABEL.into(), false, UiAction::OfferText("/rules ".into()));
+            let rules = now.rules.iter().enumerate().map(|(at, rule)| {
+                let about = match &rule.wrong {
+                    Some(why) => format!("not used: {why}"),
+                    None => rule.text.split_whitespace().collect::<Vec<_>>().join(" "),
+                };
+                let whose = if rule.source.starts_with("~/") { " (every project)" } else { "" };
+                let label = format!("{} - {}{whose}", rule.name, teumi_view::short(&about, 100));
+                row(label, false, UiAction::Nav(NavStep::OpenPicker(PickerKind::RuleWhat { at })))
+            });
+            std::iter::once(add).chain(rules).collect()
+        }
+        PickerKind::RuleWhat { at } => now
+            .rules
+            .get(at)
+            .into_iter()
+            .flat_map(|rule| {
+                let change = (rule.wrong.is_none())
+                    .then(|| row(RULE_REWORD_LABEL.to_string(), false, reword(rule)));
+                let label = format!("remove it - deletes {}", rule.source);
+                let remove = row(label, false, UiAction::DropHouseRule(rule.source.clone()));
+                change.into_iter().chain([remove])
+            })
+            .collect(),
+        PickerKind::RuleDraft => {
+            let words = UiAction::OfferText(format!("/rules {}", now.rule_words));
+            let differently = row(RULE_REWORD_LABEL.to_string(), false, words);
+            let Some(rule) = &now.rule_draft else {
+                return if now.rule_failed { vec![differently] } else { Vec::new() };
+            };
+            let mut rows = Vec::new();
+            let save = |personal| UiAction::SaveRule { personal };
+            if rule.source.is_empty() {
+                let file = |place: &str| format!("{place}/rules/{}.md", rule.name);
+                let here = format!("save it for this project - {}", file(".teumi"));
+                rows.push(row(here, false, save(false)));
+                let all = format!("save it for all projects - {}", file("~/.teumi"));
+                rows.push(row(all, false, save(true)));
+            } else {
+                let label = format!("save the change - {}", rule.source);
+                rows.push(row(label, false, save(false)));
+            }
+            rows.push(differently);
+            rows.push(PickerRow {
+                label: RULE_DROP_LABEL.to_string(),
+                current: false,
+                enabled: true,
+                action: None,
+            });
+            rows
+        }
         PickerKind::Rewind => now
             .rewinds
             .iter()
@@ -792,6 +925,8 @@ pub struct NavView {
     pub save_default: Option<UiAction>,
     /// Every sub-agent of the attached session, in the core's order.
     pub agents: Vec<AgentRowView>,
+    /// The sub-agents of earlier turns, then [`NavView::agents`].
+    pub helpers: Vec<AgentRowView>,
     /// The agent the Agent screen shows (its last seen row).
     pub agent: Option<AgentRowView>,
     /// Whether the open agent still takes a steer or a kill.
@@ -930,6 +1065,19 @@ pub struct Setup {
     pub reusable: Vec<teumi_protocol::ReusableSigninWire>,
 }
 
+/// How often the work of the open sub-agent is read while it runs.
+const HELPER_READ_EVERY: Duration = Duration::from_secs(1);
+
+/// When the open sub-agent's work was last read.
+#[derive(Debug)]
+struct HelperRead {
+    session: Uuid,
+    /// Its row then, and when that last changed.
+    text: String,
+    changed: Instant,
+    at: Instant,
+}
+
 /// The navigation state the host owns.
 #[derive(Debug, Default)]
 pub struct Nav {
@@ -962,6 +1110,10 @@ pub struct Nav {
     /// A `/model <text>` that waits for the catalog.
     switch_to: Option<String>,
     agents: Vec<AgentRowView>,
+    /// The sub-agents of earlier turns, oldest first.
+    past_agents: Vec<AgentRowView>,
+    /// What was last read of the open agent's work.
+    helper_read: Option<HelperRead>,
     agent_id: Option<String>,
     agent_row: Option<AgentRowView>,
     pending: Option<Pending>,
@@ -1003,6 +1155,14 @@ pub struct Nav {
     styles: Vec<PersonaRowView>,
     skills: Vec<SkillRowView>,
     skills_note: String,
+    /// The `/rules` rows, the rule that waits for a yes, and what was typed
+    /// for it.
+    house_rules: Option<Vec<HouseRule>>,
+    rule_draft: Option<HouseRule>,
+    rule_words: String,
+    /// The `/sync` rows, and the line above them.
+    sync: Vec<SyncRowView>,
+    sync_note: String,
     /// The `/rewind` rows, and the line above them.
     feedback: Option<FeedbackView>,
     rewinds: Vec<RewindRowView>,
@@ -1414,6 +1574,7 @@ impl Nav {
         }
         self.catalog = !snapshot.models.is_empty();
         self.agents = snapshot.agents.clone();
+        self.past_agents = snapshot.past_agents.clone();
         self.automations = snapshot.automations.clone();
         self.last_note = snapshot.last_note.clone();
         self.personas = snapshot.personas.clone();
@@ -1421,6 +1582,10 @@ impl Nav {
         self.styles = snapshot.styles.clone();
         self.skills = snapshot.skills.clone();
         self.skills_note = snapshot.skills_note.clone();
+        self.house_rules = snapshot.house_rules.clone();
+        self.rule_draft = snapshot.rule_draft.clone();
+        self.sync = snapshot.sync.clone();
+        self.sync_note = snapshot.sync_note.clone();
         self.rewinds = snapshot.rewinds.clone();
         self.rewind_note = snapshot.rewind_note.clone();
         self.feedback = snapshot.feedback.clone();
@@ -1452,8 +1617,8 @@ impl Nav {
         self.tasks = jobs.chain(sessions).collect();
         self.job_output = snapshot.job_output.clone();
         if let Some(id) = &self.agent_id {
-            if let Some(row) = self.agents.iter().find(|a| &a.id == id) {
-                self.agent_row = Some(row.clone());
+            if let Some(row) = self.helper(id) {
+                self.agent_row = Some(row);
             }
         }
         self.clamp();
@@ -1705,23 +1870,74 @@ impl Nav {
         self.settings.get(self.selected).and_then(|row| row.action.clone())
     }
 
-    /// The agent Ctrl+A opens: the first running one, else the first.
+    /// Every sub-agent whose work can be looked at: those of earlier turns,
+    /// then the ones of this turn.
+    fn helpers(&self) -> impl DoubleEndedIterator<Item = &AgentRowView> {
+        let gone = |row: &&AgentRowView| !self.agents.iter().any(|a| a.id == row.id);
+        self.past_agents.iter().filter(gone).chain(&self.agents)
+    }
+
+    fn helper(&self, id: &str) -> Option<AgentRowView> {
+        self.helpers().find(|a| a.id == id).cloned()
+    }
+
+    /// The sub-agent whose page is open.
+    pub fn open_helper(&self) -> Option<String> {
+        self.agent_id.clone().filter(|_| self.top() == Screen::Agent)
+    }
+
+    /// The agent Ctrl+A opens: the first running one, else the first of this
+    /// turn, else the last one of the turns before.
     pub fn first_agent(&self) -> Option<String> {
-        self.agents.iter().find(|a| a.running).or(self.agents.first()).map(|a| a.id.clone())
+        let first = self.helpers().find(|a| a.running).or(self.agents.first());
+        first.or_else(|| self.helpers().next_back()).map(|a| a.id.clone())
     }
 
     /// The agent Ctrl+A opens from where the user is: [`Nav::first_agent`]
-    /// on Chat, and on the agent screen the agent after the open one (in the
-    /// live rows' order, wrapping), so the keys reach every agent the web
-    /// reaches by tapping its row. None when there is no other agent.
+    /// on Chat, and on the agent screen the agent after the open one
+    /// (wrapping), so the keys reach every agent the web reaches by tapping
+    /// its row. None when there is no other agent.
     pub fn next_agent(&self) -> Option<String> {
         if self.top() != Screen::Agent {
             return self.first_agent();
         }
+        self.agent_beside(1)
+    }
+
+    fn agent_beside(&self, by: isize) -> Option<String> {
+        let all: Vec<&AgentRowView> = self.helpers().collect();
         let open = self.agent_id.as_ref()?;
-        let at = self.agents.iter().position(|a| &a.id == open)?;
-        let next = &self.agents[(at + 1) % self.agents.len()];
+        let at = all.iter().position(|a| &a.id == open)?;
+        let next = all[(at as isize + by).rem_euclid(all.len() as isize) as usize];
         (&next.id != open).then(|| next.id.clone())
+    }
+
+    /// The open agent's session, when it is time to read what it did (again).
+    /// A true answer is the request, as with [`Nav::task_refresh_due`].
+    pub fn helper_due(&mut self, now: Instant) -> Option<Uuid> {
+        let row = self.agent_row.as_ref().filter(|_| self.top() == Screen::Agent)?;
+        let session = row.session_id.as_deref().and_then(|id| Uuid::parse_str(id).ok())?;
+        let mut last = self.helper_read.take().filter(|read| read.session == session);
+        let (text, running) = (row.text.clone(), row.running);
+        let due = match &mut last {
+            None => true,
+            Some(read) => {
+                if read.text != text {
+                    read.text.clone_from(&text);
+                    read.changed = now;
+                }
+                // The last events may come right after the row's last change.
+                now >= read.at + HELPER_READ_EVERY
+                    && (running || now < read.changed + 4 * HELPER_READ_EVERY)
+            }
+        };
+        let fresh = HelperRead { session, text, changed: now, at: now };
+        let mut read = last.unwrap_or(fresh);
+        if due {
+            read.at = now;
+        }
+        self.helper_read = Some(read);
+        due.then_some(session)
     }
 
     /// Whether the open agent still takes a steer or a kill.
@@ -2029,16 +2245,26 @@ impl Nav {
                     _ => {}
                 }
             }
+            NavStep::OpenHelpers => {
+                if let Some(id) = self.first_agent() {
+                    return self.apply(NavStep::OpenAgent(id));
+                }
+            }
+            NavStep::HelperStep(by) => {
+                if let Some(id) = self.agent_beside(by) {
+                    return self.apply(NavStep::OpenAgent(id));
+                }
+            }
             NavStep::OpenAgent(id) => match self.top() {
                 Screen::Chat => {
-                    self.agent_row = self.agents.iter().find(|a| a.id == id).cloned();
+                    self.agent_row = self.helper(&id);
                     self.agent_id = Some(id);
                     self.push(Screen::Agent);
                 }
                 // Another agent from the agent screen replaces the open one
                 // (Ctrl+A again): the stack stays one screen deep.
                 Screen::Agent => {
-                    if let Some(row) = self.agents.iter().find(|a| a.id == id).cloned() {
+                    if let Some(row) = self.helper(&id) {
                         self.agent_row = Some(row);
                         self.agent_id = Some(id);
                         self.pending = None;
@@ -2061,6 +2287,13 @@ impl Nav {
                 self.selected = 0;
                 self.diff.open_page();
                 return vec![UiAction::Page(page)];
+            }
+            NavStep::Rule(words) => {
+                self.apply(NavStep::OpenPicker(PickerKind::RuleDraft));
+                self.rule_draft = None;
+                self.last_error = None;
+                self.rule_words = words.clone();
+                return vec![UiAction::DraftRule(words)];
             }
             NavStep::Feedback(text) => {
                 self.apply(NavStep::OpenPicker(PickerKind::Feedback));
@@ -2098,6 +2331,7 @@ impl Nav {
                 if self.top() == Screen::Agent {
                     self.agent_id = None;
                     self.agent_row = None;
+                    self.helper_read = None;
                 }
                 self.auth_key = None;
                 self.auth_open = false;
@@ -2433,6 +2667,14 @@ impl Nav {
                         self.selected = 0;
                         return vec![UiAction::ListSkills];
                     }
+                    PickerKind::Rules => {
+                        self.selected = 0;
+                        return vec![UiAction::ListRules];
+                    }
+                    PickerKind::Sync => {
+                        self.selected = 0;
+                        return vec![UiAction::ListSync];
+                    }
                     PickerKind::Rewind => {
                         // The rows of an earlier look are not shown.
                         self.rewinds.clear();
@@ -2445,7 +2687,9 @@ impl Nav {
             NavStep::PickRow(index) if self.top() == Screen::Picker => {
                 let rows = self.visible_picker();
                 let picked = rows.get(index).filter(|r| r.enabled).map(|r| r.action.clone());
-                if let (Some(Some(action)), Some(PickerKind::Skills)) = (&picked, self.picker) {
+                if let (Some(Some(action)), Some(PickerKind::Skills | PickerKind::Sync)) =
+                    (&picked, self.picker)
+                {
                     // The list stays open: the server's answer turns the row.
                     self.selected = index;
                     return vec![action.clone()];
@@ -2534,6 +2778,24 @@ impl Nav {
         let feedback;
         let note = match self.picker {
             Some(PickerKind::Skills) => &self.skills_note,
+            Some(PickerKind::Sync) => &self.sync_note,
+            Some(PickerKind::Rules) => match self.house_rules.as_deref() {
+                None => RULES_LOOKING,
+                Some([]) => RULES_NONE,
+                Some(_) => RULES_NOTE,
+            },
+            Some(PickerKind::RuleWhat { at }) => {
+                feedback =
+                    self.house_rules.iter().flatten().nth(at).map(rule_note).unwrap_or_default();
+                &feedback
+            }
+            Some(PickerKind::RuleDraft) => {
+                feedback = match &self.rule_draft {
+                    Some(rule) => rule_note(rule),
+                    None => self.last_error.clone().unwrap_or_else(|| RULE_WORKING.into()),
+                };
+                &feedback
+            }
             Some(PickerKind::Rewind) => &self.rewind_note,
             Some(PickerKind::Feedback) => {
                 feedback = feedback_note(self.feedback.as_ref(), self.last_error.as_deref());
@@ -2561,6 +2823,11 @@ impl Nav {
             persona: self.persona.clone(),
             styles: self.styles.clone(),
             skills: self.skills.clone(),
+            sync: self.sync.clone(),
+            rules: self.house_rules.clone().unwrap_or_default(),
+            rule_draft: self.rule_draft.clone(),
+            rule_words: self.rule_words.clone(),
+            rule_failed: self.last_error.is_some(),
             rewinds: self.rewinds.clone(),
             feedback: self.feedback.clone(),
         }
@@ -2643,6 +2910,7 @@ impl Nav {
             models_total: self.models.len(),
             save_default: self.save_default_action(),
             agents: self.agents.clone(),
+            helpers: self.helpers().cloned().collect(),
             agent: if agent_open { self.agent_row.clone() } else { None },
             agent_live: self.agent_live(),
             agent_transcript: self.agent_transcript(),
@@ -4207,6 +4475,88 @@ mod picker_tests {
     }
 
     #[test]
+    fn a_rule_is_looked_at_before_it_is_saved() {
+        let rule = HouseRule {
+            name: "no-unwrap".into(),
+            text: "No unwrap:\nreturn the error.".into(),
+            on: "edit".into(),
+            pattern: "unwrap".into(),
+            files: Some("*.rs".into()),
+            breaks: "a.unwrap()".into(),
+            found: "2 places, such as a.rs:1, a.rs:2".into(),
+            ..HouseRule::default()
+        };
+        let mut nav = Nav::default();
+        nav.observe(&base());
+        let asked = nav.apply(NavStep::Rule("no unwrap".into()));
+        assert_eq!(asked, [UiAction::DraftRule("no unwrap".into())]);
+        assert_eq!(nav.view().picker_note, RULE_WORKING);
+        assert!(nav.view().picker.is_empty());
+        // Nothing came of it: the words are the user's again.
+        let words = UiAction::OfferText("/rules no unwrap".into());
+        nav.observe(&ViewModelSnapshot { last_error: Some("no pattern".into()), ..base() });
+        assert_eq!(nav.view().picker_note, "no pattern");
+        assert_eq!(nav.view().picker[0].action, Some(words.clone()));
+
+        let mut snap = base();
+        snap.rule_draft = Some(rule.clone());
+        nav.observe(&snap);
+        assert_eq!(
+            nav.view().picker_note,
+            "No unwrap:\nreturn the error.\n\nLooks at: edits to *.rs\nPattern: unwrap\n\
+             Would catch: a.unwrap()\nIn this project today: 2 places, such as a.rs:1, a.rs:2"
+        );
+        let acts: Vec<_> = nav.view().picker.iter().map(|row| row.action.clone()).collect();
+        let save = |personal| Some(UiAction::SaveRule { personal });
+        assert_eq!(acts, [save(false), save(true), Some(words), None]);
+        assert_eq!(nav.apply(NavStep::PickRow(1)), [UiAction::SaveRule { personal: true }]);
+        assert_eq!(nav.top(), Screen::Chat);
+
+        // One there is: changed in words, or removed.
+        let source = ".teumi/rules/no-unwrap.md".to_string();
+        let saved = HouseRule { source: source.clone(), ..rule };
+        let wrong = HouseRule { wrong: Some("no words".into()), name: "b".into(), ..saved.clone() };
+        snap.rule_draft = Some(saved.clone());
+        snap.house_rules = Some(vec![saved, wrong]);
+        nav.observe(&snap);
+        assert_eq!(nav.apply(NavStep::OpenPicker(PickerKind::Rules)), [UiAction::ListRules]);
+        let labels: Vec<_> = nav.view().picker.iter().map(|row| row.label.clone()).collect();
+        assert_eq!(
+            labels[1..],
+            ["no-unwrap - No unwrap: return the error.", "b - not used: no words"]
+        );
+        nav.apply(NavStep::PickRow(1));
+        assert!(nav.view().picker_note.ends_with("File: .teumi/rules/no-unwrap.md"));
+        assert_eq!(
+            nav.view().picker[0].action,
+            Some(UiAction::OfferText("/rules no-unwrap: No unwrap: return the error.".into()))
+        );
+        assert_eq!(nav.apply(NavStep::PickRow(1)), [UiAction::DropHouseRule(source)]);
+    }
+
+    #[test]
+    fn the_sync_list_stays_open_and_brings_a_row_in_or_out() {
+        let one = |id: &str, on, can_toggle| SyncRowView {
+            id: id.into(),
+            text: format!("Codex: {id}"),
+            on,
+            can_toggle,
+        };
+        let mut snap = base();
+        snap.sync = vec![one("all", false, true), one("a", true, true), one("b", false, false)];
+        snap.sync_note = "Nothing is copied".into();
+        let mut nav = Nav::default();
+        nav.observe(&snap);
+        assert_eq!(nav.apply(NavStep::OpenPicker(PickerKind::Sync)), vec![UiAction::ListSync]);
+        assert_eq!(nav.view().picker_note, "Nothing is copied");
+        let set = |id: &str, on| vec![UiAction::SyncSet { id: id.into(), on }];
+        assert_eq!(nav.apply(NavStep::PickRow(0)), set("all", true));
+        assert_eq!(nav.apply(NavStep::PickRow(1)), set("a", false));
+        assert!(nav.apply(NavStep::PickRow(2)).is_empty());
+        assert_eq!(nav.top(), Screen::Picker);
+    }
+
+    #[test]
     fn a_long_picker_scrolls_with_the_selection() {
         let mut snap = base();
         snap.skills = (0..PICKER_SLOTS + 4)
@@ -4903,6 +5253,7 @@ mod review_tests {
             state_word: String::new(),
             running,
             session_id: None,
+            ..Default::default()
         };
         let snapshot = ViewModelSnapshot {
             agents: vec![agent("a", false), agent("b", true), agent("c", true)],
@@ -4928,5 +5279,41 @@ mod review_tests {
         nav.observe(&ViewModelSnapshot { agents: vec![agent("a", true)], ..Default::default() });
         nav.apply(NavStep::OpenAgent("a".into()));
         assert_eq!(nav.next_agent(), None);
+    }
+
+    #[test]
+    fn a_helpers_work_is_read_while_it_runs_and_stays_at_hand_after_the_turn() {
+        let session = Uuid::from_u128(7);
+        let agent = |running: bool, text: &str| AgentRowView {
+            id: "a".into(),
+            text: text.into(),
+            running,
+            session_id: Some(session.to_string()),
+            ..Default::default()
+        };
+        let live =
+            |row: AgentRowView| ViewModelSnapshot { agents: vec![row], ..Default::default() };
+        let mut nav = Nav::default();
+        let at = Instant::now();
+        let after = |ms: u64| at + Duration::from_millis(ms);
+        nav.observe(&live(agent(true, "1 turn")));
+        assert_eq!(nav.helper_due(at), None, "its page is not open");
+        nav.apply(NavStep::OpenHelpers);
+        assert_eq!(nav.helper_due(at), Some(session));
+        assert_eq!(nav.helper_due(after(400)), None, "a second apart");
+        assert_eq!(nav.helper_due(after(1100)), Some(session));
+        // It ends: its last words are read too, and then no more.
+        nav.observe(&live(agent(false, "2 turns")));
+        assert_eq!(nav.helper_due(after(2200)), Some(session));
+        assert_eq!(nav.helper_due(after(9000)), None);
+        // The turn ends as well: its row moves, and its page stays open.
+        let past =
+            ViewModelSnapshot { past_agents: vec![agent(false, "2 turns")], ..Default::default() };
+        nav.observe(&past);
+        assert_eq!(nav.view().helpers.len(), 1);
+        nav.apply(NavStep::Back);
+        nav.apply(NavStep::OpenHelpers);
+        assert_eq!(nav.top(), Screen::Agent);
+        assert_eq!(nav.helper_due(after(9100)), Some(session), "opened again, read again");
     }
 }

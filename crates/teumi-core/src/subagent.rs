@@ -1470,12 +1470,8 @@ impl ChildRow {
                 agent: label_agent(label),
                 parent_id: None,
                 // The row shows the task itself, not the context ahead of it.
-                task: Some(one_line(
-                    task.rsplit_once("## Your task\n")
-                        .map_or(task, |(_, own)| own),
-                    TASK_PREVIEW_CHARS,
-                ))
-                .filter(|t| !t.is_empty()),
+                task: Some(one_line(teumi_types::agent_task(task), TASK_PREVIEW_CHARS))
+                    .filter(|t| !t.is_empty()),
             });
         }
         let meter = Arc::new(ChildMeter {
@@ -1679,8 +1675,9 @@ pub async fn subtask(
         owner: Some(lead),
     });
     let told = format!(
-        "[subtask] You are a copy of the agent above. The original goes on with the conversation \
-         in the same folder; you do only this, then report the result in a few lines:\n\n{task}"
+        "{}You are a copy of the agent above. The original goes on with the conversation \
+         in the same folder; you do only this, then report the result in a few lines:\n\n{task}",
+        teumi_types::SUBTASK_TASK_PREFIX
     );
     let outcome = row.run(child, &owner, steer, &told).await;
     report_settled(parent, &id, label, &outcome);

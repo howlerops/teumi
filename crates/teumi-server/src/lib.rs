@@ -35,9 +35,11 @@ pub mod pairing;
 pub mod rc;
 pub mod report;
 pub mod rewind;
+mod rules;
 pub mod serve;
 mod share;
 mod side;
+mod sync;
 pub mod tasks;
 pub mod unix;
 pub mod usage;
@@ -57,6 +59,8 @@ pub use serve::{
     bind_server, run_handoff_on_exit, run_serve, BoundServer, HandoffExit, HandoffOnExit,
     ServeOptions, DEFAULT_HANDOFF_TIMEOUT,
 };
+pub use sync::{SyncControl, SyncDone, SYNC_ALL};
 pub use teumi_protocol::McpAction;
 pub use teumi_protocol::ProviderSetupWire;
+pub use teumi_protocol::{sync_total, SyncRow, SyncState};
 pub use workspace::{WorkspaceReload, WorkspaceReloader};
