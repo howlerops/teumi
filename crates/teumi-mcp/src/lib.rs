@@ -1,14 +1,16 @@
 //! teumi-mcp — Model Context Protocol client (Phase 5a, HTTP transport H9d).
 //!
-//! Two client transports share one tool surface (`initialize`, `tools/list`,
+//! Three client transports share one tool surface (`initialize`, `tools/list`,
 //! `tools/call`, resources, prompts):
 //! - **stdio** (`McpServerHandle::spawn`): newline-delimited JSON-RPC 2.0 over a
 //!   child process's stdin/stdout.
 //! - **Streamable HTTP** (`McpServerHandle::connect_http`): one POST per message,
 //!   answered by JSON or SSE, with session and protocol-version headers. See
 //!   the [`http`] module for the details.
+//! - **HTTP+SSE** (`McpServerHandle::connect_sse_signed_in`): the transport
+//!   before that, for servers that have no other.
 //!
-//! Out of scope: the legacy HTTP+SSE transport, OAuth, and server-initiated
+//! Out of scope: server-initiated
 //! requests (sampling, roots, elicitation). Migrating to the official `rmcp`
 //! SDK is the documented path if the full spec surface is ever needed.
 //!
@@ -18,6 +20,7 @@
 
 mod http;
 pub mod oauth;
+mod sse;
 
 pub use http::NeedsSignIn;
 
@@ -118,6 +121,78 @@ async fn read_capped_line(
     Ok(total + u64::from(hit_newline) as usize)
 }
 
+/// Most of what a server wrote to its error output that is kept, in bytes.
+const LAST_WORDS_BYTES: usize = 4 * 1024;
+/// Most of it that is shown, in characters.
+const LAST_WORDS_CHARS: usize = 240;
+
+/// The end of what a server writes to its error output. It is read for as long
+/// as the server runs, or that would stop at a full pipe.
+fn last_words(stderr: Option<tokio::process::ChildStderr>) -> Arc<std::sync::Mutex<Vec<u8>>> {
+    let said = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (Some(mut stderr), kept) = (stderr, Arc::clone(&said)) else {
+        return said;
+    };
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; LAST_WORDS_BYTES];
+        while let Ok(n @ 1..) = stderr.read(&mut buf).await {
+            let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+            kept.extend_from_slice(&buf[..n]);
+            let over = kept.len().saturating_sub(LAST_WORDS_BYTES);
+            kept.drain(..over);
+        }
+    });
+    said
+}
+
+/// The line of a server's error output that most likely says why it did not
+/// start: the last one with an error, else the last one. What it was given to
+/// keep secret does not show.
+fn reason_in(said: &[u8], secrets: &[&str]) -> String {
+    let text = String::from_utf8_lossy(said);
+    let lines = || text.lines().rev().map(str::trim).filter(|l| !l.is_empty());
+    let tells = |line: &&str| {
+        let line = line.to_ascii_lowercase();
+        // `at Module._load (node:internal...)` is where, not what.
+        !line.starts_with("at ")
+            && [
+                "error",
+                "missing",
+                "required",
+                "not found",
+                "cannot",
+                "must ",
+            ]
+            .iter()
+            .any(|word| line.contains(word))
+    };
+    let line = lines().find(tells).or_else(|| lines().next());
+    let mut line = line.unwrap_or_default().to_string();
+    for secret in secrets.iter().filter(|secret| secret.len() >= 6) {
+        line = line.replace(secret, "***");
+    }
+    line.chars().take(LAST_WORDS_CHARS).collect()
+}
+
+/// A word on the variable that a server asks for and that Teumi has and keeps
+/// to itself.
+fn withheld(said: &str, given: &[(String, String)]) -> String {
+    let word = |c: char| !(c.is_ascii_alphanumeric() || c == '_');
+    let kept = said.split(word).find(|name| {
+        name.contains('_')
+            && teumi_core::hooks::is_secret_env(name)
+            && std::env::var_os(name).is_some()
+            && !given.iter().any(|(given, _)| given == name)
+    });
+    kept.map_or_else(String::new, |name| {
+        format!(
+            ". Teumi does not hand on {name} by itself: name it in the server's env, as \"{name}\": \
+             \"${{{name}}}\""
+        )
+    })
+}
+
 /// The `initialize` params both transports send.
 fn initialize_params(protocol_version: &str) -> Value {
     json!({
@@ -149,6 +224,7 @@ pub struct McpServerHandle {
 enum Transport {
     Stdio(StdioLink),
     Http(http::HttpLink),
+    Sse(Box<sse::SseLink>),
 }
 
 /// A spawned stdio server process.
@@ -252,6 +328,7 @@ impl Transport {
         match self {
             Transport::Stdio(link) => link.request(method, params, timeout).await,
             Transport::Http(link) => link.request(method, params, timeout).await,
+            Transport::Sse(link) => link.request(method, params, timeout).await,
         }
     }
 
@@ -259,6 +336,7 @@ impl Transport {
         match self {
             Transport::Stdio(link) => link.notify(method, params).await,
             Transport::Http(link) => link.notify(method, params, timeout).await,
+            Transport::Sse(link) => link.notify(method, params, timeout).await,
         }
     }
 
@@ -313,7 +391,7 @@ impl McpServerHandle {
             .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             // Dropping the handle kills the server — no orphaned children
             // when a registration is dropped at shutdown.
             .kill_on_drop(true);
@@ -328,6 +406,7 @@ impl McpServerHandle {
             .stdout
             .take()
             .ok_or_else(|| anyhow::anyhow!("MCP server `{server_name}` has no stdout"))?;
+        let said = last_words(child.stderr.take());
         let handle = Self {
             transport: Transport::Stdio(StdioLink {
                 child,
@@ -338,7 +417,21 @@ impl McpServerHandle {
             }),
             timeout: CALL_TIMEOUT,
         };
-        Self::connect(server_name, handle, STDIO_PROTOCOL_VERSION).await
+        let connected = Self::connect(server_name, handle, STDIO_PROTOCOL_VERSION).await;
+        let Err(error) = connected else {
+            return connected;
+        };
+        // It is stopped by now; what it said last is mostly the reason.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut secrets: Vec<&str> = env.iter().map(|(_, value)| value.as_str()).collect();
+        // An argument may be a key too; a package or a path is none.
+        secrets.extend(args.iter().filter(|a| !a.contains('/')).map(String::as_str));
+        let said = said.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let said = reason_in(&said, &secrets);
+        Err(match said.is_empty() {
+            true => error,
+            false => anyhow::anyhow!("{error}. It says: {said}{}", withheld(&said, env)),
+        })
     }
 
     /// Connect to a Streamable HTTP MCP endpoint, run the initialize
@@ -372,6 +465,22 @@ impl McpServerHandle {
             timeout: CALL_TIMEOUT,
         };
         Self::connect(server_name, handle, HTTP_PROTOCOL_VERSION).await
+    }
+
+    /// [`Self::connect_http_signed_in`] over the older HTTP+SSE transport.
+    pub async fn connect_sse_signed_in(
+        server_name: &str,
+        url: &str,
+        headers: &[(String, String)],
+        sign_ins: Option<oauth::TokenStore>,
+    ) -> anyhow::Result<(Arc<Mutex<McpServerHandle>>, Vec<McpToolInfo>)> {
+        let params = initialize_params(STDIO_PROTOCOL_VERSION);
+        let link = http::HttpLink::new(server_name, url, headers, params, sign_ins)?;
+        let handle = Self {
+            transport: Transport::Sse(Box::new(sse::SseLink::new(link))),
+            timeout: CALL_TIMEOUT,
+        };
+        Self::connect(server_name, handle, STDIO_PROTOCOL_VERSION).await
     }
 
     async fn connect(
@@ -688,5 +797,39 @@ impl Tool for McpTool {
                 message: e.to_string(),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_that_does_not_start_says_why_without_its_key() {
+        let said = "npm warn old\nError: bad key sk-123456 for ACME_KEY\n    at load (x)\n\n\
+                    Node.js v22\n";
+        assert_eq!(
+            reason_in(said.as_bytes(), &["sk-123456", "x"]),
+            "Error: bad key *** for ACME_KEY"
+        );
+        assert_eq!(reason_in(b"starting\nbye\n", &[]), "bye");
+        assert_eq!(reason_in(b"", &[]), "");
+    }
+
+    #[tokio::test]
+    async fn the_reason_of_a_failed_start_reaches_the_user() {
+        let script = "echo 'Error: TEUMI_TEST_ASKED_API_KEY is required' >&2; exit 1";
+        let args = ["-c".to_string(), script.to_string()];
+        // Unique name: no other test reads or sets it.
+        std::env::set_var("TEUMI_TEST_ASKED_API_KEY", "hidden-value");
+        let error = McpServerHandle::spawn("asks", "sh", &args, &[]).await;
+        std::env::remove_var("TEUMI_TEST_ASKED_API_KEY");
+        let error = error.err().unwrap().to_string();
+        assert!(
+            error.contains("It says: Error: TEUMI_TEST_ASKED_API_KEY is required"),
+            "{error}"
+        );
+        assert!(error.contains("name it in the server's env"), "{error}");
+        assert!(!error.contains("hidden-value"), "{error}");
     }
 }

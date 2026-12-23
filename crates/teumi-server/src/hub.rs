@@ -2238,6 +2238,8 @@ struct HubInner {
     run_starter: OnceLock<RunStarter>,
     /// Set while the server has no usable provider (first-run setup).
     provider_setup: Mutex<Option<teumi_protocol::ProviderSetupWire>>,
+    /// The user was told which MCP servers do not run.
+    mcp_trouble_told: std::sync::atomic::AtomicBool,
     /// Rebuilds the engine from the saved credentials (set by `teumi serve`).
     reloader: OnceLock<ProviderReloader>,
     /// The sessions this server holds, when it shares its sessions directory
@@ -2291,6 +2293,7 @@ impl SessionHub {
                 template: Mutex::new(None),
                 run_starter: OnceLock::new(),
                 provider_setup: Mutex::new(None),
+                mcp_trouble_told: Default::default(),
                 reloader: OnceLock::new(),
                 leases: Mutex::new(None),
                 wake_owner: Mutex::new(std::collections::HashSet::new()),
@@ -2323,6 +2326,12 @@ impl SessionHub {
     }
 
     /// Install what `/mcp login` and `/browser` do (first one wins).
+    /// Whether nobody was told yet which MCP servers do not run; now they are.
+    pub(crate) fn first_mcp_trouble(&self) -> bool {
+        let told = &self.inner.mcp_trouble_told;
+        !told.swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn set_mcp_control(&self, control: crate::mcp::McpControl) {
         let _ = self.inner.mcp_control.set(control);
     }

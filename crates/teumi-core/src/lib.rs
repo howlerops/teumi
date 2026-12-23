@@ -37,6 +37,7 @@ pub mod judge;
 pub(crate) mod lockfile;
 pub mod mcp_set;
 pub mod memory;
+pub mod other_agents;
 pub mod output_styles;
 pub mod parallel;
 pub mod pause;
@@ -236,7 +237,8 @@ pub struct ToolRegistry {
     /// The MCP servers, whose tools join while the process works. They are
     /// all on-demand, and a registered tool of the same name wins.
     mcp: Arc<mcp_set::McpSet>,
-    /// The MCP tools this registry may use; `None` = all.
+    /// The MCP tools this registry may use, by name or by server
+    /// ([`other_agents::lists_tool`]); `None` = all.
     mcp_only: Option<Arc<[String]>>,
 }
 
@@ -265,7 +267,9 @@ impl ToolRegistry {
             (None, theirs) => theirs.clone(),
             (Some(only), None) => Some(only.into()),
             (Some(only), Some(theirs)) => {
-                let both = only.iter().filter(|name| theirs.contains(name));
+                let both = only
+                    .iter()
+                    .filter(|name| other_agents::lists_tool(theirs, name));
                 Some(both.cloned().collect())
             }
         };
@@ -282,7 +286,7 @@ impl ToolRegistry {
     pub fn starting_mcp(&self) -> Vec<String> {
         let mut starting = self.mcp.starting();
         if let Some(only) = &self.mcp_only {
-            starting.retain(|server| only.iter().any(|name| mcp_set::is_of(name, server)));
+            starting.retain(|server| other_agents::lists_server(only, server));
         }
         starting
     }
@@ -291,7 +295,7 @@ impl ToolRegistry {
             && self
                 .mcp_only
                 .as_ref()
-                .is_none_or(|only| only.iter().any(|n| n == name))
+                .is_none_or(|only| other_agents::lists_tool(only, name))
     }
     /// The specs of the MCP tools here now.
     fn mcp_specs(&self) -> impl Iterator<Item = ToolSpec> + '_ {
@@ -1019,6 +1023,15 @@ pub struct ApprovalPolicy {
     pub rules: permissions::RuleSet,
 }
 
+impl ApprovalPolicy {
+    /// Whether the deny list blocks `tool`. An MCP server can be named for all
+    /// its tools ([`other_agents::lists_tool`]).
+    pub fn denies(&self, tool: &str) -> bool {
+        self.deny.iter().any(|entry| entry == tool)
+            || (tool.starts_with("mcp__") && other_agents::lists_tool(&self.deny, tool))
+    }
+}
+
 /// Pricing hook for USD spend caps (Phase-1b A3): given a model name, return
 /// `(input_usd_per_m, output_usd_per_m)`. The CLI wires the router catalog;
 /// `None` from the lookup means "no price known" — that turn counts as $0
@@ -1206,6 +1219,12 @@ pub struct EngineConfig {
     /// heredoc writes) with a pointer to `read`/`edit`/`write`
     /// ([`bash_intercept`]). `[tools] bash_interceptor = false` turns it off.
     pub bash_interceptor: bool,
+    /// Let the model start another coding agent (`claude -p`, `codex exec`)
+    /// from the shell without the user having asked for that one
+    /// ([`other_agents`]). `[tools] other_agents = true` turns it on.
+    pub other_agents: bool,
+    /// The session whose user a subagent works for; `None` = its own.
+    pub asked_in: Option<SessionId>,
     /// `[tools] preflight = true`: static checks before a model-issued bash
     /// command runs ([`bash_preflight`]); a command that cannot work is
     /// refused with a one-line reason. Default `false`.
@@ -1482,6 +1501,8 @@ impl Default for EngineConfig {
             catch_corners: false,
             spec_checks: SpecChecks::Off,
             bash_interceptor: true,
+            other_agents: false,
+            asked_in: None,
             shell_preflight: false,
             escalate_on_check_failure: None,
             reviewer: None,
@@ -1636,6 +1657,15 @@ pub enum McpState {
     SignIn,
     Failed {
         reason: String,
+    },
+    /// It is the server `name` by another name, and runs once.
+    Same {
+        name: String,
+    },
+    /// Another coding agent or this project's files have it, and the user has
+    /// not brought it in (`/sync`).
+    Known {
+        from: String,
     },
 }
 

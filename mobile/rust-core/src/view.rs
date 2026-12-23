@@ -1407,7 +1407,8 @@ pub struct SyncRowView {
     pub can_toggle: bool,
 }
 
-/// The `/sync` rows: all that is new in one, then each by itself.
+/// The `/sync` rows: all that is new in one, the sign-ins that servers wait
+/// for, then each by itself.
 pub fn sync_rows(rows: &[teumi_protocol::SyncRow]) -> Vec<SyncRowView> {
     use teumi_protocol::SyncState;
     let new = || rows.iter().filter(|row| row.is_new());
@@ -1419,6 +1420,13 @@ pub fn sync_rows(rows: &[teumi_protocol::SyncRow]) -> Vec<SyncRowView> {
             on: false,
             can_toggle: true,
         }
+    });
+    let waits = rows.iter().filter(|row| !row.sign_in.is_empty());
+    let sign_ins = waits.map(|row| SyncRowView {
+        id: format!("{}{}", teumi_protocol::SYNC_LOGIN, row.sign_in),
+        text: format!("Sign in to {} - opens your browser", row.sign_in),
+        on: false,
+        can_toggle: true,
     });
     let one = |row: &teumi_protocol::SyncRow| {
         let detail = match row.detail.as_str() {
@@ -1432,7 +1440,10 @@ pub fn sync_rows(rows: &[teumi_protocol::SyncRow]) -> Vec<SyncRowView> {
             can_toggle: !matches!(row.state, SyncState::Fixed | SyncState::No),
         }
     };
-    all.into_iter().chain(rows.iter().map(one)).collect()
+    all.into_iter()
+        .chain(sign_ins)
+        .chain(rows.iter().map(one))
+        .collect()
 }
 
 /// The line above the `/sync` rows: what the last change did, or what this is.
@@ -6157,6 +6168,7 @@ mod app4_shared_copy_tests {
             detail: "release".into(),
             state,
             main,
+            sign_in: String::new(),
         };
         let rows = [
             row("a", "2 skills", SyncState::New, true),
@@ -6173,6 +6185,18 @@ mod app4_shared_copy_tests {
         assert_eq!(seen[0].id, "all");
         assert_eq!(seen[1].text, "Codex: 2 skills - release");
         assert!(seen[4].on && seen[4].can_toggle && !seen[5].can_toggle);
+        // A server that waits for a sign-in has a row to start it.
+        let mut waits = row(
+            "mcp:sync:codex/jira",
+            "MCP server jira",
+            SyncState::On,
+            true,
+        );
+        waits.sign_in = "jira".into();
+        let seen = sync_rows(&[waits]);
+        assert_eq!(seen[0].id, "login:jira");
+        assert_eq!(seen[0].text, "Sign in to jira - opens your browser");
+        assert!(seen[0].can_toggle && !seen[0].on && seen[1].on);
         // Nothing new, no such row.
         assert_eq!(sync_rows(&rows[2..])[0].id, "c");
         assert_eq!(sync_note(None, ""), SYNC_LOOKING);

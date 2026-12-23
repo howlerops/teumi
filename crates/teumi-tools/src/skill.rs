@@ -8,7 +8,7 @@ use crate::reduce::reduce_output;
 use crate::validate::validate_args;
 use std::path::PathBuf;
 use teumi_core::skills::{Skill, SkillSettings, SKILL_TRUNCATED_MARKER};
-use teumi_core::{Tool, ToolCtx, ToolOutcome, ToolSpec};
+use teumi_core::{other_agents, Tool, ToolCtx, ToolOutcome, ToolSpec};
 
 const NAME: &str = "skill";
 const MAX_BYTES: usize = 8 * 1024;
@@ -98,11 +98,25 @@ impl Tool for SkillTool {
                 ),
                 MAX_BYTES,
             )),
-            Some(skill) => Ok(ToolOutcome::ok(format!(
-                "{}{}",
-                skill.base_dir_note(),
-                finish_body(skill.body)
-            ))),
+            Some(skill) => {
+                // Teumi's own are written for Teumi.
+                let note = match (&skill.dir, &ctx.engine) {
+                    (Some(_), Some(engine)) => other_agents::note(&skill.body, &engine.tools),
+                    _ => String::new(),
+                };
+                let more = match &skill.dir {
+                    Some(dir) if skill.body.len() > MAX_BYTES => format!(
+                        "\n\n[This is not all of it: read {} for the rest.]",
+                        dir.join("SKILL.md").display()
+                    ),
+                    _ => String::new(),
+                };
+                Ok(ToolOutcome::ok(format!(
+                    "{}{}{more}{note}",
+                    skill.base_dir_note(),
+                    finish_body(skill.body)
+                )))
+            }
             None => Ok(tool_err(
                 NAME,
                 format!(
@@ -449,8 +463,9 @@ mod bounded_read_tests {
         .unwrap();
         let outcome = execute_or_hang(dir.path().to_path_buf(), "big");
         assert!(!outcome.is_error, "{outcome:?}");
+        assert!(outcome.content.contains("SKILL.md for the rest"));
         assert!(
-            outcome.content.ends_with("[skill truncated]"),
+            outcome.content.contains("[skill truncated]"),
             "tail: {}",
             &outcome.content[outcome.content.len().saturating_sub(120)..]
         );

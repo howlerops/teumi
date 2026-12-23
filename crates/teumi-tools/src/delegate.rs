@@ -109,7 +109,8 @@ pub fn abort_background_delegates() -> usize {
 fn narrow_tools(asked: Option<Vec<String>>, allowed: Option<Vec<String>>) -> Option<Vec<String>> {
     match (asked, allowed) {
         (Some(asked), Some(allowed)) => {
-            Some(asked.into_iter().filter(|t| allowed.contains(t)).collect())
+            let may = |t: &String| teumi_core::other_agents::lists_tool(&allowed, t);
+            Some(asked.into_iter().filter(may).collect())
         }
         (Some(asked), None) => Some(asked),
         (None, allowed) => allowed,

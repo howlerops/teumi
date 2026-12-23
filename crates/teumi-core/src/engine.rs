@@ -12,6 +12,7 @@ use crate::compact;
 use crate::context;
 use crate::fsguard;
 use crate::hooks;
+use crate::other_agents;
 use crate::parallel::{self, CallClass};
 use crate::permissions::{RuleEffect, RuleSet, Verdict};
 use crate::review;
@@ -391,24 +392,6 @@ fn plan_tail_message(phase: Phase, plan: Option<&[teumi_types::PlanItem]>) -> Op
     } else {
         Some(Message::user(lines.join("\n")))
     }
-}
-
-/// Why the tools of `server` cannot be called. `None` when it runs: the name
-/// is wrong then.
-fn why_no_tool(server: crate::McpServerStatus) -> Option<String> {
-    let name = server.name;
-    Some(match server.state {
-        crate::McpState::Ready { .. } => return None,
-        crate::McpState::Starting => format!(
-            "the MCP server `{name}` is still starting; go on without it, or try again later"
-        ),
-        crate::McpState::SignIn => {
-            format!("the MCP server `{name}` wants the user to sign in: /mcp login {name}")
-        }
-        crate::McpState::Failed { reason } => {
-            format!("the MCP server `{name}` is not running: {reason}")
-        }
-    })
 }
 
 /// Byte cap for a user-issued command's output kept in the transcript. The
@@ -3043,9 +3026,17 @@ impl Engine {
         }
         let (dir, task) = (self.config.working_dir.clone(), task.to_string());
         let skills = self.config.skills.clone();
+        let tools = Arc::clone(&self.tools);
         fsguard::run_within(&self.config.working_dir, fsguard::CHECK_LIMIT, move || {
-            context::expand_project_command(&dir, skills.home(), &task)
-                .or_else(|| skills.expand_command(&dir, &task))
+            // Written for another agent, it may name what is called something
+            // else here. A skill's note stands inside its block.
+            let command = context::expand_project_command(&dir, skills.home(), &task);
+            let command = command.map(|text| {
+                let note = other_agents::note(&text, &tools);
+                text + &note
+            });
+            let note = |text: &str| other_agents::note(text, &tools);
+            command.or_else(|| skills.expand_command(&dir, &task, note))
         })
         .await
         .ok()
@@ -3107,6 +3098,19 @@ impl Engine {
                     "\n\n## Skills\n{index}\nCall the `skill` tool to load full instructions before following one."
                 ),
             },
+        ));
+        // Their names only: which run, and which are missing, so that the
+        // model says so and does not look for another way to them.
+        let servers = match tools.iter().any(|spec| spec.name == "tool_search") {
+            true => self.tools.mcp().servers(),
+            false => Vec::new(),
+        };
+        out.push((
+            "MCP servers",
+            other_agents::servers_section(&servers, |server| {
+                let mine = |spec: &ToolSpec| crate::mcp_set::is_of(&spec.name, server);
+                tools.iter().any(mine)
+            }),
         ));
         out.push(("names of secrets", config.secrets.section()));
         // Subagents (first-class delegation): the named agents `delegate`
@@ -3773,7 +3777,7 @@ impl Engine {
     /// phase and the approver restrict the model, not the user, so they are
     /// not consulted here. Returns the refusal message, or `None` to run.
     fn user_shell_refusal(&self, name: &str, args: &serde_json::Value) -> Option<String> {
-        if self.config.approvals.deny.iter().any(|entry| entry == name) {
+        if self.config.approvals.denies(name) {
             return Some(format!("tool `{name}` denied by configuration (--deny)"));
         }
         match self.config.approvals.rules.evaluate(name, args) {
@@ -3800,7 +3804,7 @@ impl Engine {
                 entry == name || (matches!(name, "edit_lines" | "replace") && entry == "edit")
             })
         };
-        if listed(&self.config.approvals.deny) {
+        if listed(&self.config.approvals.deny) || self.config.approvals.denies(name) {
             return Admission::Refused(format!("tool `{name}` denied by configuration (--deny)"));
         }
         // Plan phase (H2a): read-only by construction. Checked before the
@@ -3893,6 +3897,33 @@ impl Engine {
         }
     }
 
+    /// Why a call that starts another coding agent does not run: the user has
+    /// not asked for that one. What they brought over from it runs here.
+    async fn other_agent_refusal(&self, session: SessionId, call: &ToolCall) -> Option<String> {
+        if self.config.other_agents || !matches!(call.name.as_str(), "bash" | "interact") {
+            return None;
+        }
+        let agent = other_agents::starts(call.arguments.get("command")?.as_str()?)?;
+        // A rule of the user's that names it is their word too.
+        let rules = &self.config.approvals.rules;
+        let ruled = rules.evaluate(&call.name, &call.arguments);
+        if ruled.is_some_and(|v| v.effect == RuleEffect::Allow && v.rule.contains(agent.program)) {
+            return None;
+        }
+        // A subagent's own session has the lead's words, not the user's.
+        let session = match self.config.subagent_depth {
+            0 => Some(session),
+            _ => self.config.asked_in,
+        };
+        if let Some(session) = session {
+            let events = self.store.load(session).await.unwrap_or_default();
+            if other_agents::asked_for(&events, agent) {
+                return None;
+            }
+        }
+        Some(other_agents::refusal(agent, &self.tools.mcp().servers()))
+    }
+
     /// The interceptor's verdict on a model-issued bash call: `Some` when
     /// the command is plain file IO and the matching tool is registered
     /// (a missing tool, such as `write` in the plan phase, leaves the
@@ -3926,7 +3957,22 @@ impl Engine {
         let started = std::time::Instant::now();
         let mut approval_wait = std::time::Duration::ZERO;
         let Some(tool) = self.tools.get_when_ready(&call.name).await else {
-            if let Some(why) = self.tools.mcp().server_of(&call.name).and_then(why_no_tool) {
+            // Another agent's name for a tool that is here.
+            let names = other_agents::McpNames::of(&self.tools);
+            let here = names.find(&call.name).map(str::to_string);
+            let here = here.or_else(|| {
+                let ours = other_agents::tool_name(&call.name);
+                ours.filter(|name| self.tools.get(name).is_some())
+            });
+            if let Some(here) = here {
+                let text = format!("unknown tool `{}`: it is `{here}` here", call.name);
+                return (ToolOutcome::err(text), false);
+            }
+            let mcp = self.tools.mcp();
+            let server = mcp.server_of(&call.name);
+            if let Some(why) =
+                server.and_then(|server| other_agents::left_out_of(&server, &mcp.servers()))
+            {
                 return (ToolOutcome::err(why), false);
             }
             let available = self
@@ -3960,6 +4006,12 @@ impl Engine {
                     )),
                     false,
                 );
+            }
+        }
+
+        if !user_typed {
+            if let Some(refusal) = self.other_agent_refusal(session_id, call).await {
+                return (ToolOutcome::err(refusal), false);
             }
         }
 
@@ -5468,7 +5520,7 @@ impl Engine {
         // one in the same turn: the mid-stream result may be stale.
         if speculation_ok
             && speculative::SPECULATIVE_TOOLS.contains(&call.name.as_str())
-            && !self.config.approvals.deny.iter().any(|d| d == &call.name)
+            && !self.config.approvals.denies(&call.name)
         {
             if let Some(outcome) = speculative.get(&speculative::speculative_key(call)) {
                 // The empty error is the driver's placeholder: a task that

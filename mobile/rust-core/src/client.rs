@@ -2625,6 +2625,10 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
                 // With none attached, the session was taken as it came.
                 *opened = frame.session.filter(|id| vm.session_id != Some(*id));
             }
+            // The `/sync` screen waits: this is how far it is.
+            if vm.sync_said.starts_with(crate::view::SYNC_WORKING) {
+                vm.sync_said = format!("{} {text}", crate::view::SYNC_WORKING);
+            }
             vm.last_note = Some(text);
             vm.note_seq += 1;
         }
@@ -2673,7 +2677,7 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
                 }
             }
             // The `/sync` screen waits for an answer: this is it.
-            if vm.sync_said == crate::view::SYNC_WORKING {
+            if vm.sync_said.starts_with(crate::view::SYNC_WORKING) {
                 vm.sync_said = message.clone();
             }
             vm.last_error = Some(message.clone());

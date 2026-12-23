@@ -27,6 +27,7 @@ pub mod config;
 mod error_line;
 pub mod evals;
 mod mcp_admin;
+mod mcp_lineup;
 mod mcp_preset;
 mod mcp_trust;
 mod secret;
@@ -38,6 +39,7 @@ pub mod upgrade;
 mod workflow_cmd;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use mcp_lineup::McpStart;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -2063,6 +2065,12 @@ fn build_agent_opt(
             .as_ref()
             .and_then(|t| t.bash_interceptor)
             .unwrap_or(true),
+        other_agents: cfg
+            .tools
+            .as_ref()
+            .and_then(|t| t.other_agents)
+            .unwrap_or(false),
+        asked_in: None,
         shell_preflight: cfg
             .tools
             .as_ref()
@@ -3085,14 +3093,22 @@ fn begin_mcp_servers(cfg: &config::Config, working_dir: &Path) -> Arc<McpSet> {
     let (cfg, dir) = (cfg.clone(), working_dir.to_path_buf());
     let work = tokio::spawn(async move {
         // Reads the files of the project and of other coding agents.
-        let servers = tokio::task::spawn_blocking(move || mcp_servers_of(&cfg, &dir));
-        let servers = servers.await.unwrap_or_else(|error| {
-            tracing::error!(%error, "the MCP servers could not be looked up");
-            Vec::new()
-        });
+        let lineup = tokio::task::spawn_blocking(move || mcp_lineup::of(&cfg, &dir));
+        let (start, out) = match lineup.await {
+            Ok(lineup) => (lineup.start, lineup.out),
+            Err(error) => {
+                tracing::error!(%error, "the MCP servers could not be looked up");
+                Default::default()
+            }
+        };
         let Some(set) = filled.upgrade() else { return };
-        set.list(servers.iter().map(McpStart::row).collect());
-        for server in servers {
+        for server in &out {
+            if let teumi_core::McpState::Failed { reason } = &server.state {
+                eprintln!("note: MCP server `{}` is left out: {reason}", server.name);
+            }
+        }
+        set.list(start.iter().map(McpStart::row).chain(out).collect());
+        for server in start {
             let work = tokio::spawn(server.start(filled.clone()));
             set.own(work.abort_handle());
         }
@@ -3101,39 +3117,11 @@ fn begin_mcp_servers(cfg: &config::Config, working_dir: &Path) -> Arc<McpSet> {
     set
 }
 
-/// The MCP servers of `working_dir`: Teumi's own `[mcp.servers]` first, then
-/// project servers the user trusted for this workspace (V1), then those they
-/// brought in from their other coding agents. On a name clash the first one
-/// stays. The workspace is the effective working dir (`--working-dir`), never
-/// the process cwd.
-fn mcp_servers_of(cfg: &config::Config, working_dir: &Path) -> Vec<McpStart> {
-    let start = |from_project| {
-        move |(name, server)| McpStart {
-            name,
-            server,
-            from_project,
-        }
-    };
-    let own = cfg.mcp.iter().flat_map(|mcp| mcp.servers.clone());
-    let mut servers: Vec<McpStart> = own.map(start(false)).collect();
-    let configured = mcp_trust::configured_names(cfg);
-    let trusted = mcp_trust::trusted_servers(working_dir, &configured);
-    servers.extend(trusted.into_iter().map(start(true)));
-    if let Ok(place) = sync::Place::of(working_dir) {
-        let taken: Vec<String> = servers.iter().map(|s| s.name.clone()).collect();
-        sync::follow_plugins(&place);
-        let synced = sync::synced_servers(&place, &taken);
-        servers.extend(synced.into_iter().map(start(true)));
-    }
-    servers
-}
-
-/// One MCP server to start.
-struct McpStart {
-    name: String,
-    server: config::McpServerConfig,
-    from_project: bool,
-}
+/// Above this a server's tool schemas count as big (est. tokens).
+const BIG_SCHEMA_TOKENS: u64 = 20_000;
+/// The most tools that a big server may bring the MCP servers to: some
+/// providers take 128 in all, and Teumi has its own.
+const MAX_MCP_TOOLS: usize = 100;
 
 impl McpStart {
     fn row(&self) -> teumi_core::McpServerStatus {
@@ -3160,7 +3148,8 @@ impl McpStart {
         };
         let mut row = self.row();
         let mut tools = Vec::new();
-        row.state = self.state(connected, &mut tools);
+        let others = set.upgrade().map_or(0, |set| set.tools().len());
+        row.state = self.state(connected, others, &mut tools);
         row.signed_in = self.server.url.as_deref().is_some_and(|url| {
             mcp_sign_ins().is_some_and(|store| store.load(&self.name, url).is_some())
         });
@@ -3182,24 +3171,39 @@ impl McpStart {
     fn state(
         &self,
         connected: anyhow::Result<McpConnection>,
+        others: usize,
         joined: &mut Vec<(String, Arc<dyn teumi_core::Tool>)>,
     ) -> teumi_core::McpState {
         let (handle, tools) = match connected {
             Ok(connected) => connected,
             Err(e) if e.is::<teumi_mcp::NeedsSignIn>() => return teumi_core::McpState::SignIn,
             Err(e) => {
-                return teumi_core::McpState::Failed {
-                    reason: e.to_string(),
-                }
+                let text = e.to_string();
+                // The name stands before it wherever it shows.
+                let named = format!("MCP server `{}` ", self.name);
+                let reason = text.strip_prefix(&named).unwrap_or(&text).to_string();
+                return teumi_core::McpState::Failed { reason };
             }
         };
         let total: u64 = tools.iter().map(|t| t.schema_tokens).sum();
-        let cap = self.server.max_schema_tokens.unwrap_or(20_000);
-        if total > cap {
+        let cap = self.server.max_schema_tokens;
+        if let Some(cap) = cap.filter(|cap| total > *cap) {
             return teumi_core::McpState::Failed {
                 reason: format!(
                     "its tool schemas cost {total} est. tokens (cap {cap}): drop tools \
                      from the server or raise max_schema_tokens"
+                ),
+            };
+        }
+        // The model reads a schema when it looks the tool up, so a big one
+        // costs little. What providers do limit is the number of tools.
+        let here = tools.len();
+        if cap.is_none() && total > BIG_SCHEMA_TOKENS && others + here > MAX_MCP_TOOLS {
+            return teumi_core::McpState::Failed {
+                reason: format!(
+                    "it has {here} tools and the other MCP servers have {others}, more than a \
+                     model takes at once ({MAX_MCP_TOOLS}): switch some off at the server, or \
+                     take a server out with /sync"
                 ),
             };
         }
@@ -3515,7 +3519,11 @@ fn resolve_agent_model(name: &str, spec: &mut teumi_core::PersonaSpec) {
     if spec.provider.is_some() {
         return;
     }
-    if let Some(info) = teumi_router::lookup(&model) {
+    // opencode writes `anthropic/claude-sonnet-5`.
+    let bare = model.rsplit('/').next().unwrap_or(&model);
+    let known = [model.as_str(), bare].into_iter();
+    if let Some(info) = known.filter_map(teumi_router::lookup).next() {
+        spec.model = Some(info.name.clone());
         spec.provider = Some(info.provider.clone());
         return;
     }
@@ -3801,23 +3809,7 @@ async fn run_mcp_info(
     working_dir: &Path,
     name: String,
 ) -> anyhow::Result<()> {
-    let cfg = mcp_trust::with_project_server(cfg, working_dir, &name)?;
-    let cfg = &cfg;
-    let Some(mcp) = &cfg.mcp else {
-        anyhow::bail!("no [mcp.servers] configured");
-    };
-    let Some(server) = mcp.servers.get(&name) else {
-        let available: Vec<&str> = mcp.servers.keys().map(|s| s.as_str()).collect();
-        anyhow::bail!(
-            "unknown MCP server `{name}` — configured: {}",
-            if available.is_empty() {
-                "(none)".to_string()
-            } else {
-                available.join(", ")
-            }
-        );
-    };
-    let (handle, tools) = connect_mcp_server(&name, server).await?;
+    let (handle, tools) = one_mcp_server(cfg, working_dir, &name).await?;
     let mut handle = handle.lock().await;
 
     let total: u64 = tools.iter().map(|t| t.schema_tokens).sum();
@@ -3861,9 +3853,7 @@ async fn run_mcp_read(
     name: String,
     uri: String,
 ) -> anyhow::Result<()> {
-    let cfg = mcp_trust::with_project_server(cfg, working_dir, &name)?;
-    let cfg = &cfg;
-    let handle = mcp_handle(cfg, &name).await?;
+    let (handle, _tools) = one_mcp_server(cfg, working_dir, &name).await?;
     let mut handle = handle.lock().await;
     let text = handle.read_resource(&uri).await?;
     print!("{text}");
@@ -3873,27 +3863,18 @@ async fn run_mcp_read(
     Ok(())
 }
 
-/// Shared MCP plumbing: validate the configured server and spawn it.
-async fn mcp_handle(
+/// Starts the server called `name` alone, wherever it is set up.
+async fn one_mcp_server(
     cfg: &config::Config,
+    working_dir: &Path,
     name: &str,
-) -> anyhow::Result<Arc<tokio::sync::Mutex<teumi_mcp::McpServerHandle>>> {
-    let Some(mcp) = &cfg.mcp else {
-        anyhow::bail!("no [mcp.servers] configured");
+) -> anyhow::Result<McpConnection> {
+    mcp_trust::check_project_server(cfg, working_dir, name)?;
+    let lineup = mcp_lineup::of(cfg, working_dir);
+    let Some(start) = lineup.find(name) else {
+        anyhow::bail!("{}", lineup.missing(name));
     };
-    let Some(server) = mcp.servers.get(name) else {
-        let available: Vec<&str> = mcp.servers.keys().map(|s| s.as_str()).collect();
-        anyhow::bail!(
-            "unknown MCP server `{name}` — configured: {}",
-            if available.is_empty() {
-                "(none)".to_string()
-            } else {
-                available.join(", ")
-            }
-        );
-    };
-    let (handle, _tools) = connect_mcp_server(name, server).await?;
-    Ok(handle)
+    connect_mcp_server(&start.name, &start.server).await
 }
 
 /// `teumi traces <session>`: tabulate the session's TurnTrace rows
@@ -4048,13 +4029,17 @@ async fn connect_mcp_server(
             .unwrap_or_default()
             .into_iter()
             .collect();
-        return teumi_mcp::McpServerHandle::connect_http_signed_in(
-            name,
-            url,
-            &headers,
-            mcp_sign_ins(),
-        )
-        .await;
+        let sign_ins = mcp_sign_ins();
+        return match server.kind.as_deref() {
+            Some("sse") => {
+                teumi_mcp::McpServerHandle::connect_sse_signed_in(name, url, &headers, sign_ins)
+                    .await
+            }
+            _ => {
+                teumi_mcp::McpServerHandle::connect_http_signed_in(name, url, &headers, sign_ins)
+                    .await
+            }
+        };
     }
     let env: Vec<(String, String)> = server.env.clone().unwrap_or_default().into_iter().collect();
     let args = server.args.clone().unwrap_or_default();

@@ -2264,7 +2264,8 @@ pub fn assistant_marked(text: &str) -> String {
 /// An error is not a note: see [`error_expired`].
 pub const NOTE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How long one with a link stays: long enough to open or copy it.
+/// How long one with a link stays, or with a sign-in to start: long enough to
+/// open, copy or type it.
 pub const LINK_NOTE_TTL: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Whether a note that appeared at `since` has expired by `now`.
@@ -2273,7 +2274,7 @@ pub fn note_expired(text: &str, since: Instant, now: Instant) -> bool {
     if text.starts_with(teumi_view::LOOP_DONE) || text.starts_with(teumi_view::LOOP_ENDED) {
         return false;
     }
-    let ttl = if text.contains("https://") {
+    let ttl = if text.contains("https://") || text.contains("/mcp login ") {
         LINK_NOTE_TTL
     } else {
         // A long note takes longer to read.

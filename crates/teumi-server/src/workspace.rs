@@ -114,12 +114,12 @@ pub async fn reload(hub: &SessionHub, dir: &Path) -> anyhow::Result<String> {
         _ => None,
     });
     let ready: Vec<usize> = ready.collect();
-    let starting = match mcp.starting() {
-        names if names.is_empty() => String::new(),
-        names => format!(" Still starting: {}.", names.join(", ")),
+    let trouble = match crate::mcp::trouble_of(&mcp.servers()) {
+        none if none.is_empty() => none,
+        said => format!(" {}.", said.trim_end_matches('.')),
     };
     Ok(format!(
-        "reloaded: {}, {}, {}, {} ({}).{starting} Rules and AGENTS.md are read at every task.",
+        "reloaded: {}, {}, {}, {} ({}).{trouble} Rules and AGENTS.md are read at every task.",
         count(skills, "skill"),
         count(commands, "command"),
         count(agents, "agent"),

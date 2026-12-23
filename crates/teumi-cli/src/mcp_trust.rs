@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use teumi_core::McpState;
 
 use crate::config::{self, McpServerConfig};
 
@@ -199,51 +200,33 @@ pub fn configured_names(cfg: &config::Config) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Config for `teumi mcp info|read <name>`: when Teumi's own config does not
-/// define `name` but a project file does, add that server to a copy of the
-/// config, but only if it is trusted. An untrusted or invalid project server
-/// is an error here, so it is never started. Unknown names pass through and
-/// get the caller's usual "unknown server" error.
-pub fn with_project_server(
+/// For `teumi mcp info|read <name>`: an error when `name` is a project server
+/// that is not trusted or not valid, which then does not start.
+pub fn check_project_server(
     cfg: &config::Config,
     workspace: &Path,
     name: &str,
-) -> anyhow::Result<config::Config> {
-    if cfg
-        .mcp
-        .as_ref()
-        .is_some_and(|mcp| mcp.servers.contains_key(name))
-    {
-        return Ok(cfg.clone());
-    }
+) -> anyhow::Result<()> {
     let store = TrustStore::open(trust_store_path())
         .map_err(|err| anyhow!("MCP trust store unreadable: {err}"))?;
     let (rows, _) = statuses(workspace, &configured_names(cfg), &store);
     let Some(row) = rows.into_iter().find(|row| row.name == name) else {
-        return Ok(cfg.clone());
+        return Ok(());
     };
-    match (row.state, row.config) {
-        (State::Trusted, Some(server)) => {
-            let mut out = cfg.clone();
-            out.mcp
-                .get_or_insert_with(Default::default)
-                .servers
-                .insert(name.to_string(), server);
-            Ok(out)
-        }
-        (State::Untrusted, _) => bail!(
+    match row.state {
+        State::Untrusted => bail!(
             "MCP server `{name}` is declared in {} and is not trusted for this workspace; \
              run `teumi mcp trust {name}` to allow it",
             row.source
         ),
-        (State::Invalid(why), _) => {
+        State::Invalid(why) => {
             bail!("MCP server `{name}` in {} is invalid: {why}", row.source)
         }
-        (State::ShadowedBy(source), _) => bail!(
+        State::ShadowedBy(source) => bail!(
             "MCP server `{name}` in {} is shadowed by an earlier file ({source})",
             row.source
         ),
-        (State::ShadowedByConfig, _) | (State::Trusted, None) => Ok(cfg.clone()),
+        State::ShadowedByConfig | State::Trusted => Ok(()),
     }
 }
 
@@ -435,21 +418,22 @@ pub fn run_untrust(workspace: &Path, name: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `teumi mcp list`: every project MCP server with its trust state and the
-/// file that declares it.
+/// `teumi mcp list`: the servers that start here, those that do not and why,
+/// and every project MCP server with its trust state.
 pub fn run_list(cfg: &config::Config, workspace: &Path) -> anyhow::Result<()> {
     let store = open_store()?;
     let (rows, errors) = statuses(workspace, &configured_names(cfg), &store);
     for error in &errors {
         println!("warning: {error}");
     }
-    if rows.is_empty() {
-        println!(
-            "no project MCP servers in {} (looked at {})",
-            workspace.display(),
-            DISCOVERY_FILES.join(", ")
-        );
-        return Ok(());
+    let lineup = crate::mcp_lineup::of(cfg, workspace);
+    let project = |name: &str| rows.iter().any(|row| row.name == name);
+    for start in lineup.start.iter().filter(|start| !project(&start.name)) {
+        let from = match start.from_project {
+            true => "brought in with /sync",
+            false => "config.toml",
+        };
+        println!("{:<20} {:<28} {from}", start.name, "starts with Teumi");
     }
     for row in &rows {
         println!(
@@ -457,6 +441,22 @@ pub fn run_list(cfg: &config::Config, workspace: &Path) -> anyhow::Result<()> {
             row.name,
             state_label(&row.state),
             row.source
+        );
+    }
+    for server in lineup.out.iter().filter(|server| !project(&server.name)) {
+        let why = match &server.state {
+            McpState::Same { name } => format!("the same server as {name}"),
+            McpState::Known { from } => format!("not brought in from {from}: /sync does that"),
+            McpState::Failed { reason } => format!("not started: {reason}"),
+            _ => continue,
+        };
+        println!("{:<20} {why}", server.name);
+    }
+    if rows.is_empty() {
+        println!(
+            "no project MCP servers in {} (looked at {})",
+            workspace.display(),
+            DISCOVERY_FILES.join(", ")
         );
     }
     Ok(())

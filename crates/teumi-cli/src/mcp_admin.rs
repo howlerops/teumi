@@ -1,7 +1,7 @@
 //! `/mcp login`, `/mcp logout` and `/browser` in the app, and their `teumi mcp`
 //! commands.
 
-use crate::{config, mcp_preset, mcp_trust};
+use crate::{config, mcp_lineup, mcp_preset};
 use anyhow::{anyhow, bail};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,25 +40,12 @@ pub fn control(working_dir: PathBuf) -> McpControl {
     }))
 }
 
-/// The url and client id of an HTTP server the user configured or trusted.
-fn http_server(dir: &Path, name: &str) -> anyhow::Result<(String, Option<String>)> {
-    let cfg = config::load();
-    let configured = mcp_trust::configured_names(&cfg);
-    let mut servers: Vec<(String, config::McpServerConfig)> = cfg
-        .mcp
-        .map(|mcp| mcp.servers.into_iter().collect())
-        .unwrap_or_default();
-    servers.extend(mcp_trust::trusted_servers(dir, &configured));
-    let taken: Vec<String> = servers.iter().map(|(name, _)| name.clone()).collect();
-    servers.extend(crate::sync::synced_servers(
-        &crate::sync::Place::of(dir)?,
-        &taken,
-    ));
-    let remote: Vec<&str> = servers
-        .iter()
-        .filter(|(_, s)| s.url.is_some())
-        .map(|(n, _)| n.as_str())
-        .collect();
+/// An HTTP server the user set up, trusted or brought in: the name it runs
+/// under, its url and its client id.
+fn http_server(dir: &Path, name: &str) -> anyhow::Result<(String, String, Option<String>)> {
+    let lineup = mcp_lineup::of(&config::load(), dir);
+    let remote = lineup.start.iter().filter(|s| s.server.url.is_some());
+    let remote: Vec<&str> = remote.map(|s| s.name.as_str()).collect();
     let known = match remote.join(", ") {
         names if names.is_empty() => "none is set up".to_string(),
         names => names,
@@ -66,10 +53,14 @@ fn http_server(dir: &Path, name: &str) -> anyhow::Result<(String, Option<String>
     if name.is_empty() {
         bail!("which server? With a url: {known}");
     }
-    let (_, server) = servers
-        .iter()
-        .find(|(n, _)| n == name)
-        .ok_or_else(|| anyhow!("no MCP server `{name}`. With a url: {known}"))?;
+    let Some(start) = lineup.find(name) else {
+        let why = lineup.out.iter().find(|server| server.name == name);
+        match why.and_then(teumi_core::other_agents::left_out) {
+            Some(why) => bail!("{why}"),
+            None => bail!("no MCP server `{name}`. With a url: {known}"),
+        }
+    };
+    let (name, server) = (&start.name, &start.server);
     let url = server
         .url
         .clone()
@@ -82,13 +73,13 @@ fn http_server(dir: &Path, name: &str) -> anyhow::Result<(String, Option<String>
     if has_key {
         bail!("`{name}` has an Authorization header in its config, which it uses instead");
     }
-    Ok((url, server.oauth_client_id.clone()))
+    Ok((name.clone(), url, server.oauth_client_id.clone()))
 }
 
 /// Signs in to `name` in the browser. `say` tells the address.
 pub async fn login(dir: &Path, name: &str, say: Say) -> anyhow::Result<String> {
-    let (url, client_id) = http_server(dir, name)?;
-    let sign_in = SignIn::start(name, &url, client_id.as_deref()).await?;
+    let (name, url, client_id) = http_server(dir, name)?;
+    let sign_in = SignIn::start(&name, &url, client_id.as_deref()).await?;
     say(format!(
         "sign in to {name} in the browser that opens. If none does: {}",
         sign_in.open
@@ -98,9 +89,13 @@ pub async fn login(dir: &Path, name: &str, say: Say) -> anyhow::Result<String> {
 }
 
 pub fn logout(dir: &Path, name: &str) -> anyhow::Result<String> {
-    if name.is_empty() {
-        http_server(dir, name)?;
-    }
+    // One that is no longer set up may still have a sign-in.
+    let runs_as = http_server(dir, name).map(|(name, ..)| name);
+    let name = match &runs_as {
+        Ok(name) => name,
+        Err(_) if !name.is_empty() => name,
+        Err(error) => bail!("{error}"),
+    };
     if TokenStore::default_store()?.remove(name)? {
         // The tokens are gone here; the server's own list of apps is the
         // user's to clean.

@@ -190,7 +190,15 @@ impl SkillSettings {
     /// Expand a task that starts with `/<skill>`: the line the user typed,
     /// then the skill's instructions. `None` when the task names no skill
     /// (or already carries one).
-    pub fn expand_command(&self, working_dir: &Path, task: &str) -> Option<String> {
+    ///
+    /// `note` is what to add under instructions that were written for another
+    /// agent ([`crate::other_agents::note`]).
+    pub fn expand_command(
+        &self,
+        working_dir: &Path,
+        task: &str,
+        note: impl Fn(&str) -> String,
+    ) -> Option<String> {
         let line = task.trim();
         let body = line.strip_prefix('/')?;
         if line.contains(SKILL_BLOCK_OPEN) {
@@ -208,8 +216,13 @@ impl SkillSettings {
             .into_iter()
             .find(|s| s.name == word && s.is_command())?;
         let text = skill.body.replace("$ARGUMENTS", args);
+        // Teumi's own are written for Teumi.
+        let note = match skill.dir {
+            Some(_) => note(&text),
+            None => String::new(),
+        };
         Some(format!(
-            "{line}{SKILL_BLOCK_OPEN}{}\">\n{}{}{SKILL_BLOCK_CLOSE}",
+            "{line}{SKILL_BLOCK_OPEN}{}\">\n{}{}{note}{SKILL_BLOCK_CLOSE}",
             skill.name,
             skill.base_dir_note(),
             text.trim()
@@ -496,8 +509,12 @@ mod tests {
         settings.clone().set_hidden("ship", true);
         assert!(!settings.index(repo.path()).contains("ship"));
         assert_eq!(settings.hidden(), ["ship"]);
-        assert!(settings.expand_command(repo.path(), "/ship now").is_some());
-        assert!(settings.expand_command(repo.path(), "/quiet").is_some());
+        assert!(settings
+            .expand_command(repo.path(), "/ship now", |_| String::new())
+            .is_some());
+        assert!(settings
+            .expand_command(repo.path(), "/quiet", |_| String::new())
+            .is_some());
         settings.set_hidden("ship", false);
         assert!(settings.index(repo.path()).contains("- ship"));
     }
@@ -513,7 +530,7 @@ mod tests {
         );
         let settings = SkillSettings::default();
         let text = settings
-            .expand_command(repo.path(), " /triage issue 12 ")
+            .expand_command(repo.path(), " /triage issue 12 ", |_| String::new())
             .unwrap();
         assert!(
             text.starts_with("/triage issue 12\n\n<skill name=\"triage\">\n"),
@@ -524,13 +541,20 @@ mod tests {
         assert!(text.ends_with("\n</skill>"), "{text}");
         assert_eq!(typed_task(&text), "/triage issue 12");
         // An expanded task (a retry, a resume) is not expanded again.
-        assert_eq!(settings.expand_command(repo.path(), &text), None);
+        assert_eq!(
+            settings.expand_command(repo.path(), &text, |_| String::new()),
+            None
+        );
         for other in ["/missing", "triage", "/", "/../etc", "fix /triage"] {
-            assert_eq!(settings.expand_command(repo.path(), other), None, "{other}");
+            assert_eq!(
+                settings.expand_command(repo.path(), other, |_| String::new()),
+                None,
+                "{other}"
+            );
         }
         // A built-in runs by name too, and names no folder.
         let text = settings
-            .expand_command(repo.path(), "/brainstorming")
+            .expand_command(repo.path(), "/brainstorming", |_| String::new())
             .unwrap();
         assert!(!text.contains("Skill folder"), "{text}");
         assert_eq!(typed_task("plain text"), "plain text");
@@ -550,7 +574,10 @@ mod tests {
             "---\nuser-invocable: false\n---\nx",
         );
         let settings = SkillSettings::default();
-        assert_eq!(settings.expand_command(repo.path(), "/bg"), None);
+        assert_eq!(
+            settings.expand_command(repo.path(), "/bg", |_| String::new()),
+            None
+        );
         assert!(settings.index(repo.path()).contains("- bg"));
     }
 

@@ -26,6 +26,7 @@
 //! `~/.config/teumi/agents/*.md`, `[agents.<name>]` in config.toml, then the
 //! project's `.teumi/agents/*.md`. The caller merges in that order.
 
+use crate::other_agents::tool_name;
 use crate::{brand, PersonaSpec};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -131,11 +132,13 @@ pub fn builtin_agents() -> BTreeMap<String, PersonaSpec> {
     out
 }
 
-/// Parsed frontmatter values: a scalar or a list.
+/// Parsed frontmatter values.
 #[derive(Debug, Clone, PartialEq)]
 enum Value {
     Scalar(String),
     List(Vec<String>),
+    /// `key: value` lines under a key, one level deep (opencode's `tools`).
+    Map(Vec<(String, String)>),
 }
 
 fn unquote(text: &str) -> String {
@@ -166,12 +169,25 @@ fn frontmatter(text: &str) -> Option<(BTreeMap<String, Value>, String)> {
     let mut current: Option<String> = None;
     let mut closed = false;
     let mut body = Vec::new();
+    // Whether the lines under the last key are its text (`description: |`).
+    let mut in_text = false;
     for line in lines.by_ref() {
         if line.trim_end() == "---" {
             closed = true;
             break;
         }
         let trimmed = line.trim();
+        let indented = line.starts_with([' ', '\t']);
+        if in_text && (indented || trimmed.is_empty()) {
+            if let Some(Value::Scalar(text)) = current.as_ref().and_then(|key| map.get_mut(key)) {
+                if !(text.is_empty() || trimmed.is_empty()) {
+                    text.push(' ');
+                }
+                text.push_str(trimmed);
+            }
+            continue;
+        }
+        in_text = false;
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -191,10 +207,25 @@ fn frontmatter(text: &str) -> Option<(BTreeMap<String, Value>, String)> {
         let Some((key, value)) = trimmed.split_once(':') else {
             continue;
         };
-        let key = key.trim().to_ascii_lowercase().replace('-', "_");
+        // Under a key without a value of its own.
+        if let Some(under) = current.as_ref().filter(|_| indented) {
+            let pair = (unquote(key), unquote(value));
+            match map.get_mut(under) {
+                Some(Value::Map(pairs)) => pairs.push(pair),
+                Some(Value::List(items)) if items.is_empty() => {
+                    map.insert(under.clone(), Value::Map(vec![pair]));
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let key = snake(key.trim());
         let value = value.trim();
         current = Some(key.clone());
-        if value.is_empty() {
+        if matches!(value, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
+            in_text = true;
+            map.insert(key, Value::Scalar(String::new()));
+        } else if value.is_empty() {
             map.insert(key, Value::List(Vec::new()));
         } else if let Some(inner) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
             map.insert(key, Value::List(split_list(inner)));
@@ -209,6 +240,31 @@ fn frontmatter(text: &str) -> Option<(BTreeMap<String, Value>, String)> {
     Some((map, body.join("\n").trim().to_string()))
 }
 
+/// `maxTurns`, `max-turns` and `max_turns` are one key.
+fn snake(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    let mut small = false;
+    for c in key.chars() {
+        if c.is_ascii_uppercase() && small {
+            out.push('_');
+        }
+        small = c.is_ascii_lowercase();
+        out.push(if c == '-' {
+            '_'
+        } else {
+            c.to_ascii_lowercase()
+        });
+    }
+    out
+}
+
+fn pairs<'a>(map: &'a BTreeMap<String, Value>, key: &str) -> &'a [(String, String)] {
+    match map.get(key) {
+        Some(Value::Map(pairs)) => pairs,
+        _ => &[],
+    }
+}
+
 fn scalar(map: &BTreeMap<String, Value>, key: &str) -> Option<String> {
     match map.get(key)? {
         Value::Scalar(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
@@ -221,33 +277,38 @@ fn list(map: &BTreeMap<String, Value>, key: &str) -> Option<Vec<String>> {
     match map.get(key)? {
         Value::List(items) => Some(items.clone()),
         Value::Scalar(s) => Some(split_list(s)),
+        Value::Map(_) => None,
     }
 }
 
-/// Claude Code tool names to teumi's (`Read` -> `read`). Names with no
-/// teumi counterpart are dropped; an MCP name passes through unchanged.
-fn map_tool_name(name: &str) -> Option<String> {
-    let name = name.trim();
-    if name.starts_with("mcp__") {
-        return Some(name.to_string());
-    }
-    let mapped = match name {
-        "Read" | "NotebookRead" => "read",
-        "Write" => "write",
-        "Edit" | "MultiEdit" | "NotebookEdit" => "edit",
-        "Glob" | "LS" => "glob",
-        "Grep" => "grep",
-        "Bash" => "bash",
-        "WebFetch" => "web_fetch",
-        "WebSearch" => "web_search",
-        "TodoWrite" => "plan",
-        "Task" | "Agent" => "delegate",
-        other if other.chars().all(|c| c.is_ascii_lowercase() || c == '_') => {
-            return Some(other.to_string())
-        }
-        _ => return None,
+/// What a file says of tools: the only ones, and the ones it may not have.
+fn tools_of(map: &BTreeMap<String, Value>) -> (Option<Vec<String>>, Vec<String>) {
+    // opencode names the tools of an MCP server `<server>_*`.
+    let ours = |name: &str| match name.strip_suffix("_*") {
+        Some(server) if !server.starts_with("mcp__") => Some(format!("mcp__{server}")),
+        _ => tool_name(name),
     };
-    Some(mapped.to_string())
+    let named = |items: Vec<String>| items.iter().filter_map(|t| tool_name(t)).collect();
+    let mut only: Option<Vec<String>> = list(map, "tools").map(named);
+    let denied = list(map, "deny").or_else(|| list(map, "disallowed_tools"));
+    let mut deny: Vec<String> = denied.map(named).unwrap_or_default();
+    // `tools: {write: false}`: all but these; `"*": false`: only the others.
+    let switches = pairs(map, "tools");
+    let on = |value: &str| value == "true";
+    if switches
+        .iter()
+        .any(|(name, value)| name == "*" && !on(value))
+    {
+        let kept = switches.iter().filter(|(_, value)| on(value));
+        only = Some(kept.filter_map(|(name, _)| ours(name)).collect());
+    } else {
+        let off = switches.iter().filter(|(_, value)| value == "false");
+        deny.extend(off.filter_map(|(name, _)| ours(name)));
+    }
+    let refused = pairs(map, "permission").iter();
+    let refused = refused.filter(|(_, value)| value == "deny");
+    deny.extend(refused.filter_map(|(name, _)| ours(name)));
+    (only, deny)
 }
 
 /// A valid agent name: letters, digits, `-` and `_`, at most 48 characters.
@@ -275,18 +336,7 @@ pub fn parse_agent_file(
             "agent name `{name}` must be letters, digits, - or _"
         ));
     }
-    let tools = list(&map, "tools").map(|items| {
-        items
-            .iter()
-            .filter_map(|t| map_tool_name(t))
-            .collect::<Vec<_>>()
-    });
-    let deny = list(&map, "deny")
-        .or_else(|| list(&map, "disallowed_tools"))
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|t| map_tool_name(t))
-        .collect();
+    let (tools, deny) = tools_of(&map);
     // `inherit` (Claude Code) and an empty value both mean "route as usual".
     let model = scalar(&map, "model").filter(|m| m != "inherit");
     let budget_tokens = match scalar(&map, "budget_tokens") {
@@ -297,7 +347,7 @@ pub fn parse_agent_file(
         ),
         None => None,
     };
-    let max_turns = match scalar(&map, "max_turns").or_else(|| scalar(&map, "maxTurns")) {
+    let max_turns = match scalar(&map, "max_turns") {
         Some(raw) => Some(
             raw.replace('_', "")
                 .parse::<u32>()
@@ -473,6 +523,34 @@ mod tests {
             ])
         );
         assert_eq!(spec.model, None);
+    }
+
+    #[test]
+    fn what_other_agents_write_is_read() {
+        let parse = |text: &str| parse_agent_file(text, "f", SOURCE_USER).unwrap().1;
+        let words = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        // Claude Code: camel case, a part of a tool, an MCP server, a text of
+        // several lines.
+        let spec = parse(
+            "---\nname: a\ndescription: |\n  Plans it.\n\n  Use it: early\ndisallowedTools: Write, \
+             MultiEdit\nmaxTurns: 9\ntools: Read, Bash(git diff:*), WebFetch, mcp__jira\n---\nGo.",
+        );
+        assert_eq!(spec.description.as_deref(), Some("Plans it. Use it: early"));
+        assert_eq!(spec.deny, words(&["write", "edit"]));
+        assert_eq!(spec.max_turns, Some(9));
+        assert_eq!(
+            spec.tools,
+            Some(words(&["read", "bash", "webfetch", "mcp__jira"]))
+        );
+        // opencode: tools by switch.
+        let spec = parse(
+            "---\ndescription: Looks\ntools:\n  write: false\n  bash: true\n  jira_*: false\n\
+             permission:\n  edit: deny\n  webfetch: allow\n---\nLook.",
+        );
+        assert_eq!(spec.tools, None);
+        assert_eq!(spec.deny, words(&["write", "mcp__jira", "edit"]));
+        let spec = parse("---\ntools:\n  \"*\": false\n  read: true\n  jira_*: true\n---\nLook.");
+        assert_eq!(spec.tools, Some(words(&["read", "mcp__jira"])));
     }
 
     #[test]
