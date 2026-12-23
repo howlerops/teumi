@@ -710,8 +710,8 @@ mod tests {
         assert_eq!(
             suggestions("/s"),
             vec![
-                "model", "sandbox", "sessions", "subtask", "style", "skills", "secret", "share",
-                "settings"
+                "model", "sandbox", "sessions", "subtask", "schedule", "style", "skills", "secret",
+                "share", "settings"
             ]
         );
         assert!(suggestions("/zzz").is_empty());
