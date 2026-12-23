@@ -6,12 +6,15 @@ import { readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync, existsSync
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { deflateSync } from 'node:zlib';
+import { createHash } from 'node:crypto';
 import { markdown, esc } from './markdown.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const src = (...p) => join(here, 'src', ...p);
 const read = (p) => readFileSync(p, 'utf8');
 const REPO = 'https://github.com/howlerops/teumi';
+// Where the site will live. wrangler.jsonc names the same host, and launch.mjs checks that they agree.
+export const SITE = 'https://teumi.howlerops.com';
 
 // The side menu, in reading order. Each name is a file in src/docs.
 export const MENU = [
@@ -63,6 +66,11 @@ export function png({ pal }, rows, scale = 1) {
   const head = Buffer.alloc(13); head.writeUInt32BE(W); head.writeUInt32BE(H, 4); head[8] = 8; head[9] = 6;
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', head), chunk('IDAT', deflateSync(raw, { level: 9 })), chunk('IEND', Buffer.alloc(0))]);
 }
+
+// The typefaces, kept in src/fonts with their licences: family, file, weights, style.
+const FACES = [['Figtree', 'figtree', '300 900', 'normal'], ['Figtree', 'figtree-italic', '300 900', 'italic'], ['JetBrains Mono', 'jetbrains-mono', '100 800', 'normal'], ['Jersey 20', 'jersey-20', '400', 'normal']];
+// The one-file review copy can't bring its own, so it asks Google Fonts.
+const GOOGLE = '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:ital,wght@0,400..800;1,400..800&family=JetBrains+Mono:wght@400;600&family=Jersey+20&display=swap">\n';
 
 // ---- pages -----------------------------------------------------------------
 // The slash command page is read from the program's own tables, so it cannot fall behind.
@@ -185,6 +193,9 @@ ${egg(out.html, name)}</article><nav class="next" aria-label="Previous and next 
     const to = !n ? '' : n === 'index' ? 'docs/' : `docs/${n}/`;
     return `href="${base(from)}${to}${h ? `#${h}` : ''}"`;
   });
+  const share = (p) => p.kind === 'lost' ? '<meta name="robots" content="noindex">' : `<link rel="canonical" href="${SITE}/${p.path}">
+<meta property="og:type" content="website"><meta property="og:site_name" content="Teumi"><meta property="og:title" content="${esc(p.title)}"><meta property="og:description" content="${esc(p.about)}"><meta property="og:url" content="${SITE}/${p.path}">
+<meta property="og:image" content="${SITE}/card.png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="A pixel fox crouches in front of a seven-headed hydra"><meta name="twitter:card" content="summary_large_image">`;
   const base = (p) => p.kind === 'lost' ? '/' : p.path ? '../'.repeat(p.path.split('/').length - 1) : './';
   const shell = (p, body, extra, inline) => layout
     .replace('{{title}}', () => esc(p.title)).replace('{{about}}', () => esc(p.about)).replace('{{kind}}', () => p.kind)
@@ -196,13 +207,28 @@ ${egg(out.html, name)}</article><nav class="next" aria-label="Previous and next 
   for (const p of pages) {
     const b = base(p);
     const html = link(art(shell(p, p.html, {
-      head: `<link rel="icon" href="${b}icon.png"><link rel="stylesheet" href="${b}site.css">`,
+      head: `${share(p)}\n${['figtree', 'jersey-20'].map((f) => `<link rel="preload" href="${b}fonts/${f}.woff2" as="font" type="font/woff2" crossorigin>`).join('')}\n<link rel="icon" href="${b}icon.png"><link rel="stylesheet" href="${b}site.css">`,
       scripts: `<script src="${b}site.js" defer data-base="${b}"></script>`,
     })), p, false);
     files[p.path.endsWith('.html') ? p.path : p.path + 'index.html'] = html;
   }
   Object.assign(files, shots);
-  files['site.css'] = css;
+  files['site.css'] = FACES.map(([family, file, weight, style]) => `@font-face{font-family:"${family}";src:url(fonts/${file}.woff2) format("woff2");font-weight:${weight};font-style:${style};font-display:swap}\n`).join('') + css;
+  for (const f of readdirSync(src('fonts'))) files[`fonts/${f}`] = readFileSync(src('fonts', f));
+  files['card.png'] = readFileSync(src('card.png'));
+  files['robots.txt'] = `User-agent: *\nAllow: /\n\nSitemap: ${SITE}/sitemap.xml\n`;
+  files['sitemap.xml'] = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${pages.filter((p) => p.kind !== 'lost').map((p) => `  <url><loc>${SITE}/${p.path}</loc></url>`).join('\n')}\n</urlset>\n`;
+  // Read by the host, not served. The one inline script is allowed by its hash, and nothing loads from elsewhere.
+  const inline = layout.match(/<script>([\s\S]*?)<\/script>/)[1], hash = createHash('sha256').update(inline).digest('base64');
+  files['_headers'] = `/*
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'sha256-${hash}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+/fonts/*
+  Cache-Control: public, max-age=31536000, immutable
+/shots/*
+  Cache-Control: public, max-age=86400
+`;
   files['site.js'] = `{\n${data}\n${js}\n}\n`;
   files['search.json'] = JSON.stringify(search);
   files['icon.png'] = png(sheet, sheet.art.icon, 8);
@@ -218,7 +244,7 @@ ${egg(out.html, name)}</article><nav class="next" aria-label="Previous and next 
       return `<div class="page" data-page="${p.id}" data-kind="${p.kind}" data-title="${esc(p.title)}"${p.kind === 'home' ? '' : ' hidden'}>${h}</div>`;
     }).join('\n');
     const out = link(art(shell({ ...home, title: 'Teumi site' }, body, {
-      head: `<meta name="claude:search" content="A private review copy of the Teumi website: a playful pixel-art front page where a fox bites the heads of a code hydra, and nineteen pages of documentation for the Teumi coding agent. Browse the pages, search the docs, play with the front page.">\n<style>${css}</style>`,
+      head: `${GOOGLE}<meta name="claude:search" content="A private review copy of the Teumi website: a playful pixel-art front page where a fox bites the heads of a code hydra, and nineteen pages of documentation for the Teumi coding agent. Browse the pages, search the docs, play with the front page.">\n<style>${css}</style>`,
       scripts: `<script>{\nconst SEARCH=${JSON.stringify(search).replace(/</g, '\\u003c')};\n${data}\n${js}\n}</script>`,
     }, true)), home, true);
     mkdirSync(join(here, 'dist-single'), { recursive: true });

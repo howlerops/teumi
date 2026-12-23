@@ -7,6 +7,7 @@ short Node program with nothing to install, so any static host can serve it.
 node site/serve.mjs --open     # on your own computer, rebuilds as you save
 node site/build.mjs            # writes site/dist
 node site/build.mjs --single   # also site/dist-single/index.html, all in one file
+node site/launch.mjs           # is it ready for the web?
 ```
 
 It needs Node 18 or newer (20 or newer on Linux, to rebuild as you save).
@@ -36,5 +37,22 @@ Everything that moves stops when the system asks for less motion, or with the
 "Hold still" switch. Sound is off until someone turns it on. Eggs are placed by `EGGS`
 in `build.mjs`.
 
-Two typefaces are the only thing loaded from elsewhere (Google Fonts). Nothing here
-is hosted yet, and no workflow builds it.
+The typefaces are in `src/fonts`, with their licences. The pages load nothing from
+anywhere else. (The one-file copy asks Google Fonts instead.)
+
+## Putting it on the web
+
+The site isn't hosted yet, and no workflow builds or deploys it. It is set up for
+`teumi.howlerops.com` on Cloudflare, as plain files with no code behind them.
+
+```sh
+node site/launch.mjs         # build and check, nothing goes public
+npx wrangler login           # once, with the account that has howlerops.com
+node site/launch.mjs --go    # deploy, then check the live site
+```
+
+- Every later change goes out the same way. `npx wrangler rollback`, run in `site/`,
+  brings back the version before.
+- For another address, change `SITE` in `build.mjs` and the route in `wrangler.jsonc`.
+- `launch.mjs` stops while the pages carry "Next version" labels.
+- `src/card.png` is the picture people see when they share a link.
