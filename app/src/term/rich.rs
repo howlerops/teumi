@@ -449,6 +449,15 @@ mod tests {
     }
 
     #[test]
+    fn a_long_line_of_code_goes_on_in_the_next_row_whole() {
+        let code = "hits = hits.filter((t) => now - t < windowMs);";
+        let out = rows(&format!("```js\n{code}\n```"), 42, None);
+        let all: String = out.iter().map(|r| r.text().trim().to_string()).collect();
+        assert_eq!(out.len(), 2);
+        assert_eq!(all, code);
+    }
+
+    #[test]
     fn a_file_is_a_link_only_when_it_is_there() {
         let folder = Path::new(env!("CARGO_MANIFEST_DIR"));
         let link = file_link("src/lib.rs:12", folder).expect("it exists");
