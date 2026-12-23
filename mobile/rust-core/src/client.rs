@@ -631,6 +631,19 @@ impl RemoteClient {
         st.vm.pending_approvals.pop_front()
     }
 
+    /// Whether `request_id` is still awaiting a decision here (anywhere in
+    /// the queue). A shell that carries the id of the approval the user saw
+    /// checks this before it answers, so a decision made on a request that
+    /// has since been resolved (elsewhere, by its deadline, by the run
+    /// ending) is dropped instead of landing on the next request.
+    pub fn approval_pending(&self, request_id: &str) -> bool {
+        let st = self.shared.state.lock().unwrap();
+        st.vm
+            .pending_approvals
+            .iter()
+            .any(|p| p.request_id == request_id)
+    }
+
     /// Frames this client could not decode, since the client was created
     /// (each one also counts toward the single per-connection notice).
     pub fn undecodable_frames(&self) -> u64 {
@@ -1978,7 +1991,24 @@ async fn run_loop(
                 }
                 match msg {
                     Some(Ok(In::Text(json))) => match serde_json::from_str::<Frame>(&json) {
-                        Ok(frame) => fold_frame(&shared, frame),
+                        Ok(frame) => {
+                            if let Some(session_id) = fold_frame(&shared, frame) {
+                                // The server dropped this subscription (the
+                                // stream lagged): attach again from the start,
+                                // since frames were skipped.
+                                let attach = Frame::request(
+                                    shared.next_request_id(),
+                                    Payload::Attach { session_id, last_seq: 0 },
+                                );
+                                let sent = match serde_json::to_string(&attach) {
+                                    Ok(json) => conn.send_text(&json).await,
+                                    Err(e) => Err(ClientError::Json(e.to_string())),
+                                };
+                                if let Err(e) = sent {
+                                    break Some(format!("re-attach failed: {e}"));
+                                }
+                            }
+                        }
                         Err(e) => {
                             tracing::warn!(error = %e, "inbound frame decode failed");
                             note_undecodable(&shared, &mut noted_undecodable);
@@ -2085,7 +2115,26 @@ fn implies_run(payload: &Payload) -> bool {
     }
 }
 
-fn fold_frame(shared: &Shared, frame: Frame) {
+/// Whether a frame is the server's notice that this connection fell behind
+/// the session's live stream and was unsubscribed. The signal is typed, not
+/// the message text: an `Error` of kind `Conflict` that answers no request
+/// (no frame id). Every other conflict is the reply to a request and
+/// carries that request's id.
+fn is_stream_lag(frame: &Frame) -> bool {
+    frame.id.is_none()
+        && matches!(
+            frame.payload,
+            Payload::Error {
+                kind: Some(ErrorKind::Conflict),
+                ..
+            }
+        )
+}
+
+/// Folds one inbound frame into the view. Returns the attached session when
+/// the frame says its live stream was dropped ([`is_stream_lag`]): the
+/// caller re-attaches, and the snapshot that answers resyncs the view.
+fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
     let mut st = shared.state.lock().unwrap();
     let CoreState {
         vm,
@@ -2121,8 +2170,13 @@ fn fold_frame(shared: &Shared, frame: Frame) {
 
     if let Some(id) = frame_session(&frame) {
         if !accept_session(vm, adopted, id) {
-            return;
+            return None;
         }
+    }
+    // The subscription ended on the server; nothing is shown, because the
+    // re-attach's snapshot replaces the view and there is nothing to do.
+    if is_stream_lag(&frame) {
+        return vm.session_id;
     }
 
     // Any session-scoped sequenced frame advances the resume cursor.
@@ -2454,6 +2508,7 @@ fn fold_frame(shared: &Shared, frame: Frame) {
         // Client->server payloads never arrive inbound; ignore defensively.
         _ => {}
     }
+    None
 }
 
 /// Before a session is attached the status surface shows the mode the next
@@ -2520,6 +2575,10 @@ fn apply_config(vm: &mut SessionViewModel, patch: &ConfigPatch) {
     }
     if let Some(rules) = &patch.rules {
         vm.rules = rules.clone();
+    }
+    // Present replaces the whole set (an all-unset value clears it).
+    if let Some(roles) = &patch.roles {
+        vm.roles = (**roles).clone();
     }
     if let Some(limit) = patch.max_input_tokens {
         vm.context_limit = Some(limit);
@@ -3819,5 +3878,298 @@ mod shell_input_tests {
         assert_eq!(parse_shell_input(""), None);
         assert_eq!(parse_shell_input(" !ls"), None);
         assert_eq!(parse_shell_input("fix the ! bug"), None);
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use teumi_protocol::LiveState;
+    use teumi_types::{Message, ModelRoles, ToolCall, ToolOutcome};
+    use teumi_view::{ToolEvent, TranscriptEntry};
+
+    fn snapshot(session: Uuid, events: Vec<SessionEvent>, live: LiveState) -> Frame {
+        Frame::event(
+            Some(session),
+            1,
+            Payload::Snapshot {
+                session_id: session,
+                last_seq: 1,
+                events,
+                live,
+            },
+        )
+    }
+
+    fn turn_done(session: Uuid, seq: u64) -> Frame {
+        Frame::event(
+            Some(session),
+            seq,
+            Payload::TurnDone {
+                summary: teumi_protocol::WireRunSummary {
+                    session_id: session,
+                    answer: "done".into(),
+                    turns: 2,
+                    tool_calls: 1,
+                    usage: teumi_types::Usage::default(),
+                    models_used: vec!["m".into()],
+                },
+            },
+        )
+    }
+
+    /// The log of a run that has called one tool and is still going.
+    fn mid_run_log() -> Vec<SessionEvent> {
+        let mut message = Message::assistant("reading");
+        message.tool_calls = vec![ToolCall {
+            id: "call-1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "a.rs"}),
+        }];
+        vec![
+            SessionEvent::Task {
+                text: "look".into(),
+            },
+            SessionEvent::Message {
+                parent_id: None,
+                message,
+            },
+            SessionEvent::ToolResult {
+                call_id: "call-1".into(),
+                outcome: ToolOutcome::ok("contents"),
+            },
+        ]
+    }
+
+    fn summaries(snap: &ViewModelSnapshot) -> usize {
+        snap.history
+            .iter()
+            .filter(|row| matches!(row.entry, TranscriptEntry::ToolSummary { .. }))
+            .count()
+    }
+
+    /// A3: the snapshot of a run in progress commits the tool group from the
+    /// log and seeds the live strip with the same call; the turn end must not
+    /// commit the strip as a second summary row.
+    #[test]
+    fn a_mid_run_attach_leaves_one_tool_summary_at_turn_end() {
+        let session = Uuid::new_v4();
+        let shared = Shared::new(ConnectOptions::default());
+        let live = LiveState {
+            running: true,
+            turn_tools: vec![ToolEvent {
+                name: "read".into(),
+                bytes: Some(8),
+                done: true,
+                call_id: Some("call-1".into()),
+                ..Default::default()
+            }],
+            ..LiveState::default()
+        };
+        fold_frame(&shared, snapshot(session, mid_run_log(), live));
+        {
+            let st = shared.state.lock().unwrap();
+            let snap = ViewModelSnapshot::from_vm(&st.vm);
+            assert_eq!(summaries(&snap), 1, "the snapshot commits the group");
+            assert!(snap.turn_summary_line.is_some(), "the live strip is seeded");
+        }
+        fold_frame(&shared, turn_done(session, 2));
+        let st = shared.state.lock().unwrap();
+        let snap = ViewModelSnapshot::from_vm(&st.vm);
+        assert_eq!(summaries(&snap), 1, "one summary row for the turn");
+        assert!(!snap.running);
+    }
+
+    /// A3, the other side: a server that sends only `Tool` frames (no
+    /// persisted results in the log) still gets its strip committed once.
+    #[test]
+    fn a_mid_run_attach_with_no_logged_results_commits_the_live_strip_once() {
+        let session = Uuid::new_v4();
+        let shared = Shared::new(ConnectOptions::default());
+        let live = LiveState {
+            running: true,
+            turn_tools: vec![ToolEvent {
+                name: "read".into(),
+                done: true,
+                ..Default::default()
+            }],
+            ..LiveState::default()
+        };
+        let log = vec![SessionEvent::Task {
+            text: "look".into(),
+        }];
+        fold_frame(&shared, snapshot(session, log, live));
+        fold_frame(&shared, turn_done(session, 2));
+        let st = shared.state.lock().unwrap();
+        assert_eq!(summaries(&ViewModelSnapshot::from_vm(&st.vm)), 1);
+    }
+
+    /// A7: the model roles come from the snapshot and from `ConfigChanged`;
+    /// unset roles read `router`.
+    #[test]
+    fn model_roles_fold_from_the_snapshot_and_a_config_change() {
+        let session = Uuid::new_v4();
+        let shared = Shared::new(ConnectOptions::default());
+        let state = || ViewModelSnapshot::from_vm(&shared.state.lock().unwrap().vm);
+        let row = |snap: &ViewModelSnapshot, at: usize| {
+            let (label, value) = &snap.model_roles[at];
+            format!("{label}: {value}")
+        };
+        let snap = state();
+        assert_eq!(snap.model_roles.len(), 4);
+        assert_eq!(row(&snap, 0), "plan model: router");
+        let live = LiveState {
+            roles: ModelRoles {
+                plan: Some("plan-model".into()),
+                ..ModelRoles::default()
+            },
+            ..LiveState::default()
+        };
+        fold_frame(&shared, snapshot(session, Vec::new(), live));
+        let snap = state();
+        assert_eq!(row(&snap, 0), "plan model: plan-model");
+        assert_eq!(row(&snap, 1), "subagent model: router");
+        let patch = ConfigPatch {
+            roles: Some(Box::new(ModelRoles {
+                critic: Some("critic-model".into()),
+                ..ModelRoles::default()
+            })),
+            ..ConfigPatch::default()
+        };
+        fold_frame(
+            &shared,
+            Frame::event(Some(session), 2, Payload::ConfigChanged { patch }),
+        );
+        let snap = state();
+        assert_eq!(
+            row(&snap, 0),
+            "plan model: router",
+            "present replaces the set"
+        );
+        assert_eq!(row(&snap, 2), "critic model: critic-model");
+        assert_eq!(row(&snap, 3), "summary model: router");
+        // A patch without roles leaves them alone.
+        let patch = ConfigPatch {
+            goal: Some("ship".into()),
+            ..ConfigPatch::default()
+        };
+        fold_frame(
+            &shared,
+            Frame::event(Some(session), 3, Payload::ConfigChanged { patch }),
+        );
+        assert_eq!(row(&state(), 2), "critic model: critic-model");
+    }
+
+    /// A8: turn and tool counts are parts of the status line at all times.
+    #[test]
+    fn turn_and_tool_counts_are_on_the_status_line() {
+        let session = Uuid::new_v4();
+        let shared = Shared::new(ConnectOptions::default());
+        let state = || ViewModelSnapshot::from_vm(&shared.state.lock().unwrap().vm);
+        let texts = |snap: &ViewModelSnapshot| {
+            snap.status_parts
+                .iter()
+                .map(|p| p.text.clone())
+                .collect::<Vec<_>>()
+        };
+        let fresh = state();
+        assert!(texts(&fresh).contains(&"0 turns".to_string()));
+        assert!(texts(&fresh).contains(&"0 tools".to_string()));
+        let live = LiveState {
+            running: true,
+            ..LiveState::default()
+        };
+        fold_frame(&shared, snapshot(session, mid_run_log(), live));
+        fold_frame(&shared, turn_done(session, 2));
+        let snap = state();
+        // The log holds one tool result; the summary adds its own counts.
+        assert_eq!(snap.turns_completed, 2);
+        assert_eq!(snap.tool_calls_total, 2);
+        assert!(snap.status_line.contains("2 turns \u{b7} 2 tools"));
+        assert_eq!(teumi_view::turns_label(1), "1 turn");
+        assert_eq!(teumi_view::tools_label(1), "1 tool");
+    }
+
+    /// A11: the driver asks whether the request the user answered is still
+    /// pending before it sends the decision.
+    #[test]
+    fn approval_pending_names_only_requests_still_waiting() {
+        let session = Uuid::new_v4();
+        let shared = Arc::new(Shared::new(ConnectOptions::default()));
+        let client = RemoteClient {
+            shared: shared.clone(),
+        };
+        fold_frame(&shared, snapshot(session, Vec::new(), LiveState::default()));
+        let ask = |id: &str| {
+            Frame::event(
+                Some(session),
+                2,
+                Payload::ApprovalRequested {
+                    request_id: id.into(),
+                    call: ToolCall {
+                        id: format!("call-{id}"),
+                        name: "edit".into(),
+                        arguments: serde_json::json!({"path": "a.rs"}),
+                    },
+                    agent: None,
+                    deadline_ms: None,
+                },
+            )
+        };
+        fold_frame(&shared, ask("req-1"));
+        fold_frame(&shared, ask("req-2"));
+        assert!(client.approval_pending("req-1"));
+        assert!(client.approval_pending("req-2"));
+        let resolved = Frame::event(
+            Some(session),
+            3,
+            Payload::ApprovalResolved {
+                request_id: "req-1".into(),
+                decision: teumi_protocol::Decision::Deny,
+            },
+        );
+        fold_frame(&shared, resolved);
+        assert!(!client.approval_pending("req-1"), "answered elsewhere");
+        assert!(client.approval_pending("req-2"));
+        assert!(!client.approval_pending("req-9"));
+    }
+
+    /// A12: the lag notice is an uncorrelated conflict; it names the session
+    /// to attach again and shows nothing. A conflict that answers a request
+    /// is an ordinary error.
+    #[test]
+    fn a_lagged_stream_asks_for_a_re_attach_and_a_refused_request_does_not() {
+        let session = Uuid::new_v4();
+        let shared = Shared::new(ConnectOptions::default());
+        let lag = || {
+            Frame::event(
+                None,
+                0,
+                Payload::Error {
+                    message: "live stream lagged - re-attach to resync".into(),
+                    kind: Some(ErrorKind::Conflict),
+                },
+            )
+        };
+        assert_eq!(fold_frame(&shared, lag()), None, "no session attached");
+        assert_eq!(
+            fold_frame(&shared, snapshot(session, Vec::new(), LiveState::default())),
+            None
+        );
+        assert_eq!(fold_frame(&shared, lag()), Some(session));
+        assert_eq!(shared.state.lock().unwrap().vm.last_error, None);
+        let mut refused = lag();
+        refused.id = Some(7);
+        assert_eq!(fold_frame(&shared, refused), None);
+        assert!(shared.state.lock().unwrap().vm.last_error.is_some());
+        let other = Frame::event(
+            None,
+            0,
+            Payload::Error {
+                message: "boom".into(),
+                kind: Some(ErrorKind::Other),
+            },
+        );
+        assert_eq!(fold_frame(&shared, other), None);
     }
 }

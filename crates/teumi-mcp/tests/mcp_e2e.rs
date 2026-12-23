@@ -97,3 +97,70 @@ async fn multibyte_output_survives_buffer_boundaries() {
     assert_eq!(result.content, payload, "no U+FFFD corruption");
     assert!(!result.content.contains('\u{FFFD}'));
 }
+
+/// T8: a tool result enters the transcript, so its text is capped (on a
+/// character boundary) with a note that says how much is missing.
+#[tokio::test]
+async fn oversized_tool_result_is_capped_with_a_note() {
+    let bin = env!("CARGO_BIN_EXE_teumi-mcp-echo");
+    let (handle, _) = McpServerHandle::spawn("echo", bin, &[], &[]).await.unwrap();
+    let mut handle = handle.lock().await;
+    let cap = teumi_mcp::MAX_RESULT_BYTES;
+    // One byte short of the cap, then 4-byte characters: the cut falls
+    // inside a character and must back off to its start.
+    let payload = format!("{}{}", "a".repeat(cap - 1), "\u{1F40D}".repeat(1000));
+    let result = handle
+        .call_tool("echo", json!({"message": payload}))
+        .await
+        .unwrap();
+    assert!(result.content.starts_with(&"a".repeat(cap - 1)));
+    assert!(!result.content.contains('\u{1F40D}'));
+    let note = format!(
+        "\n... [MCP result truncated: {} bytes, first {} shown]",
+        payload.len(),
+        cap - 1
+    );
+    assert!(
+        result.content.ends_with(&note),
+        "{}",
+        &result.content[cap - 1..]
+    );
+
+    // At the cap exactly: untouched.
+    let exact = "b".repeat(cap);
+    let result = handle
+        .call_tool("echo", json!({"message": exact}))
+        .await
+        .unwrap();
+    assert_eq!(result.content, exact);
+}
+
+/// T8: `nextCursor` is followed for tools, resources and prompts.
+#[tokio::test]
+async fn paginated_lists_are_read_to_the_end() {
+    let bin = env!("CARGO_BIN_EXE_teumi-mcp-echo");
+    let (handle, tools) = McpServerHandle::spawn("echo", bin, &["--paged".to_string()], &[])
+        .await
+        .unwrap();
+    let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["echo", "echo2"]);
+    let mut handle = handle.lock().await;
+    let resources = handle.list_resources().await.unwrap();
+    let names: Vec<_> = resources.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["echo-notes", "echo-notes-2"]);
+    let prompts = handle.list_prompts().await.unwrap();
+    let names: Vec<_> = prompts.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["greet", "greet2"]);
+}
+
+/// T8: a server that never stops paginating is cut off after a fixed
+/// number of pages instead of hanging the handshake.
+#[tokio::test]
+async fn endless_pagination_is_bounded() {
+    let bin = env!("CARGO_BIN_EXE_teumi-mcp-echo");
+    let (_handle, tools) = McpServerHandle::spawn("echo", bin, &["--endless".to_string()], &[])
+        .await
+        .unwrap();
+    assert_eq!(tools.len(), 20);
+    assert_eq!(tools[19].name, "t19");
+}

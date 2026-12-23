@@ -9,17 +9,25 @@
 //! Pre-auth bounds (security plan B4): until `hello` is accepted, a message
 //! larger than [`WsLimits::pre_auth_max_bytes`] closes the connection, and
 //! the whole connection must reach `hello` within
-//! [`WsLimits::hello_deadline`] of the TCP accept. A client that stops
+//! [`WsLimits::hello_deadline`] of the TCP accept. The size bound holds
+//! before anything is buffered: the socket itself hands over at most
+//! `pre_auth_max_bytes` + [`PRE_AUTH_HANDSHAKE_BYTES`] bytes in total (the
+//! upgrade request included) until `hello` is accepted (see
+//! [`PreAuthBudget`]). A client that stops
 //! reading is cut off when one outbound frame cannot be written within
 //! [`WsLimits::slow_consumer_timeout`].
 
 use crate::dispatch::Outbound;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures::stream::SplitStream;
 use futures::{SinkExt, StreamExt};
 use teumi_protocol::Frame;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -51,6 +59,114 @@ impl WsLimits {
         slow_consumer_timeout: Duration::from_secs(30),
         max_backlog: 4096,
     };
+}
+
+/// Room for the HTTP upgrade request on top of
+/// [`WsLimits::pre_auth_max_bytes`] in the pre-auth byte budget.
+pub(crate) const PRE_AUTH_HANDSHAKE_BYTES: usize = 16 * 1024;
+
+/// A stream that hands over at most `budget` bytes until it is lifted (S8).
+///
+/// tungstenite's message cap is fixed when the stream is accepted and
+/// tokio-tungstenite offers no way to change it afterwards, so the large
+/// post-auth cap (one snapshot rides one message) would also apply before
+/// `hello`: an unauthenticated peer could make the server buffer a message
+/// of that size before the read loop saw it. This wrapper sits under
+/// tungstenite and counts the bytes read from the socket. Until
+/// [`PreAuthLift::lift`] is called, each read is cut to what is left of the
+/// budget and a read past it fails, so nothing above can buffer more than
+/// the budget. Bytes a client sends right behind its `hello` are not lost:
+/// they stay in the socket until the lift. Writes pass through.
+struct PreAuthBudget<S> {
+    inner: S,
+    used: usize,
+    budget: usize,
+    lifted: Arc<AtomicBool>,
+}
+
+/// Lifts the budget of its [`PreAuthBudget`] (the connection authenticated).
+#[derive(Clone)]
+struct PreAuthLift(Arc<AtomicBool>);
+
+impl PreAuthLift {
+    fn lift(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl<S> PreAuthBudget<S> {
+    fn new(inner: S, budget: usize) -> (Self, PreAuthLift) {
+        let lifted = Arc::new(AtomicBool::new(false));
+        let stream = Self {
+            inner,
+            used: 0,
+            budget,
+            lifted: Arc::clone(&lifted),
+        };
+        (stream, PreAuthLift(lifted))
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PreAuthBudget<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.lifted.load(Ordering::Acquire) {
+            return Pin::new(&mut this.inner).poll_read(cx, buf);
+        }
+        let left = this.budget.saturating_sub(this.used);
+        if left == 0 {
+            return Poll::Ready(Err(std::io::Error::other(
+                "pre-auth byte budget exhausted before hello",
+            )));
+        }
+        // Read into a window no larger than what is left of the budget.
+        let unfilled = buf.initialize_unfilled();
+        let window = left.min(unfilled.len());
+        let mut limited = ReadBuf::new(&mut unfilled[..window]);
+        match Pin::new(&mut this.inner).poll_read(cx, &mut limited) {
+            Poll::Ready(Ok(())) => {
+                let read = limited.filled().len();
+                this.used += read;
+                buf.advance(read);
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PreAuthBudget<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
 }
 
 /// Accept loop for one bound WebSocket listener. `trusted` reflects the
@@ -116,9 +232,16 @@ async fn serve_ws_connection(
     // documents the dependency (a multi-MB snapshot rides one frame).
     // non_exhaustive: default-then-mutate (snapshot frames ride one WS
     // message; the default 64MiB cap rejects multi-MB sessions).
-    // The pre-auth 64 KiB cap is enforced in the read loop, not here: the
-    // tungstenite config is fixed at accept time, so the frame is buffered
-    // by tungstenite before that check runs.
+    // This config is fixed at accept time, so it cannot be the pre-auth
+    // cap. Before `hello` the byte budget under the stream bounds what
+    // tungstenite can buffer (see PreAuthBudget); the read loop's
+    // per-message check stays as a second line.
+    let (stream, pre_auth) = PreAuthBudget::new(
+        stream,
+        limits
+            .pre_auth_max_bytes
+            .saturating_add(PRE_AUTH_HANDSHAKE_BYTES),
+    );
     let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
     config.max_message_size = Some(256 * 1024 * 1024);
     config.max_frame_size = Some(16 * 1024 * 1024);
@@ -128,11 +251,11 @@ async fn serve_ws_connection(
     };
     let accept =
         tokio_tungstenite::accept_hdr_async_with_config(stream, origin_check, Some(config));
-    let ws: WebSocketStream<TcpStream> = match tokio::time::timeout_at(hello_deadline, accept).await
-    {
-        Ok(ws) => ws?,
-        Err(_) => anyhow::bail!("websocket upgrade exceeded the hello deadline"),
-    };
+    let ws: WebSocketStream<PreAuthBudget<TcpStream>> =
+        match tokio::time::timeout_at(hello_deadline, accept).await {
+            Ok(ws) => ws?,
+            Err(_) => anyhow::bail!("websocket upgrade exceeded the hello deadline"),
+        };
     let (mut sink, mut source) = ws.split();
 
     // Single writer: dispatch replies and session fan-out frames queue
@@ -222,7 +345,13 @@ async fn serve_ws_connection(
             _ => continue,
         };
         match serde_json::from_str::<Frame>(&text) {
-            Ok(frame) => flow = handle_frame(&state, &mut ctx, trusted, frame).await,
+            Ok(frame) => {
+                flow = handle_frame(&state, &mut ctx, trusted, frame).await;
+                if ctx.authed {
+                    // Authenticated: the next read may be a full-size message.
+                    pre_auth.lift();
+                }
+            }
             Err(e) => {
                 send(
                     &ctx,
@@ -256,7 +385,7 @@ async fn serve_ws_connection(
 /// hello deadline; after it, reads wait as long as the client keeps the
 /// connection open.
 async fn next_message(
-    source: &mut SplitStream<WebSocketStream<TcpStream>>,
+    source: &mut SplitStream<WebSocketStream<PreAuthBudget<TcpStream>>>,
     authed: bool,
     hello_deadline: Instant,
 ) -> Option<Result<Message, tokio_tungstenite::tungstenite::Error>> {
@@ -312,6 +441,113 @@ mod tests {
             serve_ws_connection(stream, state, true, Arc::new(Vec::new()), limits).await
         });
         (addr, task, dir)
+    }
+
+    /// S8: before the lift the stream hands over the budget and not a byte
+    /// more, however much the peer sent; after the lift the rest flows.
+    #[tokio::test]
+    async fn pre_auth_budget_caps_the_bytes_read_until_lifted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut peer, server) = tokio::io::duplex(1 << 20);
+        peer.write_all(&vec![7u8; 300_000]).await.unwrap();
+        let (mut stream, lift) = PreAuthBudget::new(server, 1000);
+        let mut got = Vec::new();
+        let mut chunk = vec![0u8; 64 * 1024];
+        let error = loop {
+            match stream.read(&mut chunk).await {
+                Ok(read) => got.extend_from_slice(&chunk[..read]),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(got.len(), 1000, "exactly the budget is handed over");
+        assert!(error.to_string().contains("pre-auth"), "{error}");
+
+        lift.lift();
+        drop(peer);
+        stream.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got.len(), 300_000, "nothing is lost once lifted");
+        assert!(got.iter().all(|byte| *byte == 7));
+    }
+
+    /// S8 end to end: an unauthenticated peer that starts a huge message is
+    /// cut off once the byte budget is spent, long before the message ends
+    /// (the post-auth cap would have let the server buffer all of it).
+    #[tokio::test]
+    async fn oversized_pre_auth_message_is_cut_off_before_it_is_buffered() {
+        use tokio::io::AsyncWriteExt;
+        let (addr, task, _dir) = spawn_one(WsLimits::DEFAULT).await;
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        // One binary frame header announcing 64 MiB (masked, 64-bit length),
+        // then payload bytes; the message never completes.
+        let raw = client.get_mut();
+        let tokio_tungstenite::MaybeTlsStream::Plain(raw) = raw else {
+            panic!("plain tcp expected");
+        };
+        let mut header = vec![0x82u8, 0x80 | 127];
+        header.extend_from_slice(&(64u64 << 20).to_be_bytes());
+        header.extend_from_slice(&[0, 0, 0, 0]);
+        raw.write_all(&header).await.unwrap();
+        let block = vec![0u8; 64 * 1024];
+        let mut sent = 0usize;
+        // The server stops reading at the budget and closes; the writes
+        // then fail (or the server task ends first).
+        while sent < 8 << 20 && !task.is_finished() {
+            if raw.write_all(&block).await.is_err() {
+                break;
+            }
+            sent += block.len();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the server must close at the pre-auth budget")
+            .unwrap();
+        assert!(result.is_ok());
+        assert!(
+            sent < 8 << 20,
+            "the server closed long before the 64 MiB message ended (sent {sent})"
+        );
+    }
+
+    /// S8: a client that sends a large frame right behind its hello, without
+    /// waiting for the reply, is still served (the budget only delays the
+    /// bytes behind the hello until it is accepted).
+    #[tokio::test]
+    async fn a_large_frame_pipelined_behind_hello_is_served() {
+        let (addr, _task, _dir) = spawn_one(WsLimits::DEFAULT).await;
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let hello = Frame::request(
+            1,
+            Payload::Hello {
+                client: "test".into(),
+                protocol: teumi_protocol::PROTOCOL_VERSION,
+                token: None,
+            },
+        );
+        // An unparseable 1 MiB text message: answered with an Error frame.
+        let big = "x".repeat(1 << 20);
+        client
+            .feed(WsMessage::text(serde_json::to_string(&hello).unwrap()))
+            .await
+            .unwrap();
+        client.feed(WsMessage::text(big)).await.unwrap();
+        client.flush().await.unwrap();
+        let mut saw_error = false;
+        for _ in 0..2 {
+            let message = tokio::time::timeout(Duration::from_secs(5), client.next())
+                .await
+                .expect("a reply")
+                .expect("stream open")
+                .unwrap();
+            let frame: Frame = serde_json::from_str(message.to_text().unwrap()).unwrap();
+            if matches!(frame.payload, Payload::Error { .. }) {
+                saw_error = true;
+            }
+        }
+        assert!(saw_error, "the pipelined frame reached dispatch");
     }
 
     #[tokio::test]

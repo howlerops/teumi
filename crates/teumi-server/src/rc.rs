@@ -34,7 +34,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-use crate::dispatch::{handle_frame, handle_relayed_frame, ConnCtx, Flow, ServerState};
+use crate::dispatch::{handle_frame, handle_relayed_frame, Backlog, ConnCtx, Flow, ServerState};
 use teumi_core::SessionId;
 
 /// The key that goes into a share link: a one-way hash of the agent's
@@ -869,6 +869,75 @@ pub async fn run_tunnel_timed(
     }
 }
 
+/// The shortest time between two resyncs (full snapshots) a tunnel sends in
+/// answer to relayed hellos.
+const RESYNC_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A resync waits while more than this many frames are queued for the bridge
+/// and not yet written: a snapshot behind a backlog would only add to it.
+const RESYNC_MAX_BACKLOG: usize = 256;
+
+/// Coalesces the resyncs owed to relayed hellos (S3). Any viewer can send
+/// hello, and each resync reloads the session log and queues a full
+/// snapshot, so the tunnel sends at most one per [`RESYNC_MIN_INTERVAL`] and
+/// none while its writer is more than [`RESYNC_MAX_BACKLOG`] frames behind.
+/// A hello that arrives too early is remembered, and one resync at the end
+/// of the interval serves every viewer that asked in the meantime.
+#[derive(Debug, Default)]
+struct ResyncLimiter {
+    /// When the last resync ran (or was last put off).
+    last: Option<Instant>,
+    /// A hello is waiting for its resync.
+    pending: bool,
+}
+
+impl ResyncLimiter {
+    /// A hello arrived at `now` with `queued` frames unwritten. `true`: run
+    /// the resync now. `false`: it is owed and runs at [`Self::due_at`].
+    fn request(&mut self, now: Instant, queued: usize) -> bool {
+        self.pending = true;
+        self.take(now, queued)
+    }
+
+    /// Whether the owed resync may run at `now`. Running it, or putting it
+    /// off because the writer is behind, restarts the interval.
+    fn take(&mut self, now: Instant, queued: usize) -> bool {
+        if !self.pending || now < self.due_at_or(now) {
+            return false;
+        }
+        self.last = Some(now);
+        if queued > RESYNC_MAX_BACKLOG {
+            return false;
+        }
+        self.pending = false;
+        true
+    }
+
+    fn pending(&self) -> bool {
+        self.pending
+    }
+
+    /// The earliest time the next resync may run.
+    fn due_at(&self) -> Instant {
+        self.due_at_or(Instant::now())
+    }
+
+    fn due_at_or(&self, now: Instant) -> Instant {
+        self.last.map_or(now, |last| last + RESYNC_MIN_INTERVAL)
+    }
+}
+
+/// The tunnel's own attach from seq 0: a fresh snapshot for its viewers.
+fn resync_frame(session: SessionId) -> teumi_protocol::Frame {
+    teumi_protocol::Frame::request(
+        0,
+        teumi_protocol::Payload::Attach {
+            session_id: session,
+            last_seq: 0,
+        },
+    )
+}
+
 /// One dial: connect, serve the connection until it ends, and report how it
 /// went.
 async fn dial_once(
@@ -921,6 +990,11 @@ async fn dial_once(
     } else {
         ConnCtx::scoped(out_tx, session)
     };
+    // Counts frames queued for the bridge and not yet written. It never
+    // closes the tunnel; the resync limiter below reads it (S3).
+    let backlog = Backlog::uncapped();
+    let writer_backlog = Arc::clone(&backlog);
+    ctx.backlog = Some(Arc::clone(&backlog));
 
     // Handshake: these two frames are requests TO this server, on behalf of
     // the tunnel, so they go through the same dispatch as every relayed frame
@@ -953,7 +1027,9 @@ async fn dial_once(
                 Outbound::Live(live) => Ok(live.json.to_string()),
             };
             let Ok(text) = text else { break };
-            if sink.send(WsMessage::Text(text.into())).await.is_err() {
+            let sent = sink.send(WsMessage::Text(text.into())).await.is_ok();
+            writer_backlog.written();
+            if !sent {
                 break;
             }
         }
@@ -987,8 +1063,20 @@ async fn dial_once(
 
     // Relay loop: every frame from the bridge goes through the SAME
     // dispatch as local clients, under the tunnel's scope (see ConnCtx::scoped).
+    let mut resyncs = ResyncLimiter::default();
     loop {
         let relayed = tokio::select! {
+            // A resync owed to hellos that arrived inside the minimum
+            // interval: one snapshot serves all of them.
+            _ = tokio::time::sleep_until(resyncs.due_at().into()), if resyncs.pending() => {
+                if !resyncs.take(Instant::now(), backlog.queued()) {
+                    continue;
+                }
+                if handle_frame(state, &mut ctx, true, resync_frame(session)).await == Flow::Close {
+                    break;
+                }
+                continue;
+            }
             frame = stream.next() => match frame {
                 Some(Ok(WsMessage::Text(text))) => serde_json::from_str::<
                     teumi_protocol::Frame,
@@ -1017,21 +1105,23 @@ async fn dial_once(
         // late viewer gets full history from the server instead of relying
         // on what the relay happened to buffer. A snapshot resets a client's
         // view, so viewers already attached are unaffected.
+        // A resync reloads the whole log, so hellos are coalesced by
+        // `ResyncLimiter`: a flood of them costs one resync per interval.
         let joined = matches!(frame.payload, teumi_protocol::Payload::Hello { .. });
-        if handle_relayed_frame(state, &mut ctx, frame).await == Flow::Close {
-            break;
+        // Every remote client shares this one connection context, so a
+        // frame that acts on "this connection" acts on all of them. A
+        // remote detach is therefore dropped (it would unsubscribe every
+        // viewer), and a remote frame never closes the tunnel (a hello with
+        // the wrong protocol version gets its error and nothing else).
+        if matches!(frame.payload, teumi_protocol::Payload::Detach {}) {
+            continue;
         }
-        if joined {
-            let resync = teumi_protocol::Frame::request(
-                0,
-                teumi_protocol::Payload::Attach {
-                    session_id: session,
-                    last_seq: 0,
-                },
-            );
-            if handle_frame(state, &mut ctx, true, resync).await == Flow::Close {
-                break;
-            }
+        let _ = handle_relayed_frame(state, &mut ctx, frame).await;
+        if joined
+            && resyncs.request(Instant::now(), backlog.queued())
+            && handle_frame(state, &mut ctx, true, resync_frame(session)).await == Flow::Close
+        {
+            break;
         }
     }
     drop(ctx);
@@ -1344,7 +1434,35 @@ pub fn start_remote_control(
 
 #[cfg(test)]
 mod run_tests {
-    use super::{check_run_id, entry_body};
+    use super::{check_run_id, entry_body, ResyncLimiter, RESYNC_MAX_BACKLOG, RESYNC_MIN_INTERVAL};
+    use std::time::{Duration, Instant};
+
+    /// S3: a flood of hellos costs one resync per interval, a late joiner
+    /// still gets one, and none is queued behind a writer that is far behind.
+    #[test]
+    fn resyncs_are_coalesced_to_one_per_interval() {
+        let start = Instant::now();
+        let mut limiter = ResyncLimiter::default();
+        assert!(limiter.request(start, 0), "the first hello resyncs at once");
+        for ms in 1..500 {
+            assert!(!limiter.request(start + Duration::from_millis(ms), 0));
+        }
+        assert!(limiter.pending(), "the flood is owed exactly one resync");
+        assert!(!limiter.take(start + RESYNC_MIN_INTERVAL / 2, 0));
+        assert!(limiter.take(start + RESYNC_MIN_INTERVAL, 0));
+        assert!(!limiter.pending());
+        assert!(
+            !limiter.take(start + RESYNC_MIN_INTERVAL * 5, 0),
+            "nothing owed"
+        );
+
+        // A writer far behind puts the resync off by one interval, not away.
+        let later = start + RESYNC_MIN_INTERVAL * 10;
+        assert!(!limiter.request(later, RESYNC_MAX_BACKLOG + 1));
+        assert!(limiter.pending());
+        assert!(!limiter.take(later + RESYNC_MIN_INTERVAL / 2, 0));
+        assert!(limiter.take(later + RESYNC_MIN_INTERVAL, 0));
+    }
 
     #[test]
     fn registration_body_carries_run_id_only_for_a_run() {

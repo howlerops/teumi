@@ -1776,6 +1776,30 @@ clear it). A packet is DONE only with evidence (commit + gate result).
 - 2026-11-18: F1, F3: team mode on its own branch with cleanup and stage notes; offline marking race fixed; sleeping runs; see rows.
 - 2026-11-18: F2: app fixes (credentials actions, reconnecting, dialogs, empty state, screenshot review); see row.
 - 2026-11-18: DEP-1 done (chrono replaced by jiff); A1: app cosmetics and NSH 0.6.0; see rows.
+- 2026-11-23: review and bench round; see docs/REVIEW_2026-11-23.md
+  (56 rows, 18 marked fixed, the rest open with ids). Fixed: unobserved
+  turns go over the streaming transport (the blocking one's 120 s
+  deadline resent and re-billed slow responses); a response cut off by
+  the output cap continues instead of failing or ending empty; native
+  TLS roots; a JSON answer to a streaming request; tool calls with a
+  `stop` finish reason; approver plan notes; viewer hello and detach on
+  the tunnel; `merge_worktree` gated; torn transcript line; env file
+  rewrite on a failed read; `/team` handoff refusal; CLI cache-hit
+  figure; plan keys while a note is typed; wheel on non-chat screens;
+  `url` 2.5.9 (RUSTSEC-2026-0592). New: scripts/tb agent comparison
+  (relay.mjs, bench_agents.py, compare.sh, compare.py). Gates: root fmt,
+  clippy, cargo-deny clean, 1523 tests; app fmt, clippy, wasm32 check
+  clean, tests pass. Not run: web-test.js, e2e.
+- 2026-11-23: second batch from docs/REVIEW_2026-11-23.md (22 rows
+  marked fixed): deny and ask rules hold for every path spelling and
+  for wrapped shell commands, and `edit` rules cover `edit_lines`; one
+  image is estimated at 6000 tokens at most; TurnDone no longer repeats
+  an answer the event path committed. Gates: root fmt, clippy clean,
+  1527 tests; app 363 tests; client core tests pass.
+- 2026-11-23: third batch, from the bench's session traces: `interact`
+  presses Enter instead of typing the word; `write` counts as the read
+  the read-before-edit gate asks for; `plan` infers a missing `op`.
+  Gates: root fmt, clippy clean, 1529 tests.
 - 2026-12-15: UPGRADE-ALL: upgrade installs both binaries as one unit and repairs a missing app; see row.
 - 2026-12-15: release v0.1.4 (UPGRADE-ALL, dependency advisory bumps in both lockfiles).
 - 2026-12-15: Homebrew formula moves from a v0.1.1 source build to the v0.1.4 release binaries (modron and modron-app-tui).
@@ -1785,6 +1809,7 @@ clear it). A packet is DONE only with evidence (commit + gate result).
 - 2026-12-22: release v0.1.8 (rename to Teumi PR #56; gaps G1-G5/G7 PR #57: replace tool, parallel tool waves, tool-overhead guard, gated reviewer, auto delegation; G4 spec checks PR #58, now on by default; G8 hub-and-spoke intercom, cost-weighted partner budgets with check-in/continue, evals/PERFORMANCE.md PR #59).
 - 2026-12-22: repository moved from jbeck018/modron to howlerops/teumi (GitHub redirects the old name; installer and `teumi upgrade` use howlerops/teumi first, then jbeck018/modron). Homebrew formulas filled for v0.1.8.
 - 2026-12-22: Cloudflare names kept: the bridge stays the Worker modron-bridge, served at https://bridge.howlerops.com (production env); the container stays the Worker modron-container (ModronAgent / MODRON_AGENT), which the deploy workflow's default `production` now targets. Renaming a deployed Worker creates a new, empty one.
+- 2026-12-22: fix round for the 39 open rows of docs/REVIEW_2026-11-23.md (see its "Fix round" table): 34 fixed, 5 fixed with a stated remainder (B5, C2, C4, C12, A7). Behavior changes to confirm: a malformed config.toml stops startup (T2); a share link cannot arm or cancel a wake (S7); an owner-cookie socket needs a same-origin Origin (S10); sign-in URL and code go only to the starting connection (S11). New config key `max_output_tokens`; new optional wire field `LiveState.pending_approvals`.
 - 2026-12-22: a drive that stops answering no longer hangs a run (crates/teumi-core/src/fsguard.rs, crates/teumi-tools/src/walk.rs): blocking file calls run on threads that may be left behind, under a time limit; searches return what they found and stay off network drives mounted below the search root unless the call names them.
 - 2026-12-16: Homebrew formula moves to the v0.1.6 release binaries.
 - 2026-12-17: Homebrew formula moves to the v0.1.7 release binaries.

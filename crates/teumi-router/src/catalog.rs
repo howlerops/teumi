@@ -14,7 +14,8 @@ use std::sync::OnceLock;
 const CATALOG_TOML: &str = r#"
 # Teumi model catalog — APPROXIMATE pricing, reviewed quarterly (last: 2026-12).
 # Fields: name, provider, context_window (tokens), input_per_m / output_per_m
-# (USD per 1M tokens; 0 for local models), tier ("cheap" | "strong").
+# (USD per 1M tokens; 0 for local models), tier ("cheap" | "strong"),
+# max_output_tokens (optional; output cap per response, default 8192).
 #
 # Ordering matters: auto tier derivation (auto_tiers.rs) breaks price ties by
 # catalog order, and the CLI's per-provider default is the first strong entry.
@@ -368,6 +369,10 @@ pub struct ModelInfo {
     pub output_per_m: f64,
     /// Routing tier: cheap models do mechanical work, strong ones do judgment.
     pub tier: Tier,
+    /// Output-token limit per response, when the entry lists one. `None`
+    /// (no entry lists one yet) keeps the engine's default cap.
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
 }
 
 /// Routing tier of a model. Invalid tier strings in the embedded TOML are a
@@ -477,6 +482,7 @@ mod tests {
             input_per_m: 3.0,
             output_per_m: 15.0,
             tier: Tier::Strong,
+            max_output_tokens: None,
         };
         assert_eq!(m.cost_usd(0, 0), 0.0);
         assert_eq!(m.cost_usd(1_000_000, 0), 3.0);

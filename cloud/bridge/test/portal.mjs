@@ -83,13 +83,15 @@ function connect(url, headers) {
   const ws = new WebSocket(url, headers ? { headers } : undefined);
   const got = [];
   ws.onmessage = (e) => got.push(String(e.data));
+  // `closed` holds the close code once the socket has closed (after it opened).
+  const state = { closed: null };
   const opened = new Promise((resolve) => {
     const timer = setTimeout(() => resolve(false), 8000);
     ws.onopen = () => { clearTimeout(timer); resolve(true); };
     ws.onerror = () => { clearTimeout(timer); resolve(false); };
-    ws.onclose = () => { clearTimeout(timer); resolve(false); };
+    ws.onclose = (e) => { clearTimeout(timer); state.closed = e.code; resolve(false); };
   });
-  return { ws, got, opened };
+  return { ws, got, opened, state };
 }
 
 async function waitUntil(pred, ms = 6000) {
@@ -354,8 +356,19 @@ try {
   check("approver approve is relayed", approveSeen);
   check("approver submit is refused with a forbidden error", approverErr && !agentFrames().some((f) => f.type === "submit" && f.id === 8));
 
-  // Owner cookie: unfiltered.
-  const owner = connect(`ws://127.0.0.1:${A.port}/ws/${viewerKey}`, withCookie);
+  // Owner cookie: unfiltered. A cookie-authenticated upgrade must come from
+  // this bridge's own page: the browser sends Origin on every websocket
+  // upgrade, and it has to equal this origin (S10).
+  const ownerHeaders = { ...withCookie, origin: a };
+  const noOrigin = connect(`ws://127.0.0.1:${A.port}/ws/${viewerKey}`, withCookie);
+  sockets.push(noOrigin.ws);
+  check("owner-cookie socket without an Origin header is refused", !(await noOrigin.opened));
+  const foreign = connect(`ws://127.0.0.1:${A.port}/ws/${viewerKey}`, { ...withCookie, origin: "https://evil.example" });
+  sockets.push(foreign.ws);
+  check("owner-cookie socket from another origin is refused", !(await foreign.opened));
+  const foreignHttp = await fetch(`${a}/ws/${viewerKey}`, { headers: { ...withCookie, origin: "https://evil.example" } });
+  check("owner-cookie upgrade from another origin is 403 over HTTP", foreignHttp.status === 403, "status " + foreignHttp.status);
+  const owner = connect(`ws://127.0.0.1:${A.port}/ws/${viewerKey}`, ownerHeaders);
   sockets.push(owner.ws);
   check("owner-cookie socket opens without a ticket", await owner.opened);
   owner.ws.send(JSON.stringify({ type: "submit", id: 9, task: "owner may submit" }));
@@ -364,7 +377,7 @@ try {
   // open_url: the owner's browser opens the inner ws url on the same origin,
   // so the cookie rides on the upgrade. That socket is unfiltered.
   const openInner = innerOf(listed.find((r) => r.id === sid));
-  const openOwner = connect(openInner, withCookie);
+  const openOwner = connect(openInner, ownerHeaders);
   sockets.push(openOwner.ws);
   check("the open_url socket with the owner cookie opens", await openOwner.opened);
   openOwner.ws.send(JSON.stringify({ type: "submit", id: 10, task: "from open_url" }));
@@ -402,6 +415,58 @@ try {
   check("bare /ws/<key> socket is refused", !(await bareWs.opened));
   const zeroTicket = await fetch(`${a}/ws/${viewerKey}?ticket=${zeros}`);
   check("an unknown ticket is 403", zeroTicket.status === 403, "status " + zeroTicket.status);
+
+  // Revoking an invite ends the sockets already open with it, and an
+  // invite's expiry ends them too (S4). The owner socket stays open.
+  const ticketOf = async (invite) => {
+    const r = await fetch(invite.url, { redirect: "manual" });
+    const m = /ticket=([0-9a-f]{64})/.exec(decodeURIComponent(r.headers.get("location") || ""));
+    return m ? m[1] : "";
+  };
+  const liveInv = await mintInvite({ session_id: sid, role: "viewer", ttl_hours: 2 });
+  const liveSock = connect(`ws://127.0.0.1:${A.port}/ws/${viewerKey}?ticket=${await ticketOf(liveInv)}`);
+  sockets.push(liveSock.ws);
+  check("a socket opens with a fresh invite", await liveSock.opened);
+  // A ticket issued before the revoke and not yet used dies with the invite.
+  const unusedTicket = await ticketOf(liveInv);
+  const otherSock = connect(`ws://127.0.0.1:${A.port}/ws/${viewerKey}?ticket=${await ticketOf(viewerInv)}`);
+  sockets.push(otherSock.ws);
+  check("a socket opens with another invite", await otherSock.opened);
+  const revokeLive = await fetch(invUrl + "/" + liveInv.id, { method: "DELETE", headers: withCookie });
+  check("revoking an invite with an open socket is 204", revokeLive.status === 204, "status " + revokeLive.status);
+  // The bridge sends the close frame (1008) at once. Under `wrangler dev`
+  // the TCP teardown that completes the close event can lag, so the checks
+  // are: the socket has left OPEN, and no agent frame reaches it any more.
+  const ended = (sock) => sock.ws.readyState !== 1;
+  const agentSays = async (marker) => {
+    agent.ws.send(JSON.stringify({ type: "note", text: marker }));
+    await waitUntil(() => otherSock.got.some((t) => t.includes(marker)));
+  };
+  check("revoking an invite closes its open socket", await waitUntil(() => ended(liveSock)), "readyState " + liveSock.ws.readyState);
+  check("a socket that did close reports code 1008", liveSock.state.closed === null || liveSock.state.closed === 1008, "code " + liveSock.state.closed);
+  await agentSays("after-revoke-marker");
+  check("agent frames after the revoke reach the other invite's socket, not the revoked one",
+    otherSock.got.some((t) => t.includes("after-revoke-marker")) && !liveSock.got.some((t) => t.includes("after-revoke-marker")));
+  const lateSock = connect(`ws://127.0.0.1:${A.port}/ws/${viewerKey}?ticket=${unusedTicket}`);
+  sockets.push(lateSock.ws);
+  check("a ticket issued before the revoke is refused after it", !(await lateSock.opened));
+  await sleep(300);
+  check("another invite's socket and the owner socket stay open",
+    otherSock.state.closed === null && owner.state.closed === null && otherSock.ws.readyState === 1 && owner.ws.readyState === 1);
+
+  const shortInv = await mintInvite({ session_id: sid, role: "viewer", ttl_seconds: 3 });
+  const shortSock = connect(`ws://127.0.0.1:${A.port}/ws/${viewerKey}?ticket=${await ticketOf(shortInv)}`);
+  sockets.push(shortSock.ws);
+  check("a socket opens with a 3-second invite", await shortSock.opened);
+  await agentSays("before-expiry-marker");
+  check("the 3-second invite's socket receives agent frames while it is valid",
+    await waitUntil(() => shortSock.got.some((t) => t.includes("before-expiry-marker"))));
+  check("an open socket is closed when its invite expires",
+    await waitUntil(() => ended(shortSock), 12000), "readyState " + shortSock.ws.readyState);
+  await agentSays("after-expiry-marker");
+  check("agent frames after the expiry do not reach the expired socket",
+    otherSock.got.some((t) => t.includes("after-expiry-marker")) && !shortSock.got.some((t) => t.includes("after-expiry-marker")));
+  check("the other invite's socket is still open after that expiry", otherSock.state.closed === null && otherSock.ws.readyState === 1);
 
   // Revocation and session removal take effect at the next redeem.
   const gone = await fetch(`${a}/api/host/sessions/${sid}`, { method: "DELETE", headers: hostAuth });

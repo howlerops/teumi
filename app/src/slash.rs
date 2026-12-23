@@ -91,9 +91,8 @@ pub fn project_entries(names: &[CommandWire]) -> Vec<Entry> {
         .collect()
 }
 
-/// Commands this app serves beyond the shared table. Empty: `/sessions`,
-/// `/compact`, `/effort`, `/plan` and `/build` moved into
-/// `teumi_view::slash::SLASH_COMMANDS`, so every client lists them.
+/// Commands this app serves beyond the shared tables (`SLASH_COMMANDS`
+/// and teumi-view's `APP_COMMANDS`).
 pub const LOCAL: &[Entry] = &[
     Entry {
         name: Cow::Borrowed("goal"),
@@ -109,18 +108,6 @@ pub const LOCAL: &[Entry] = &[
         name: Cow::Borrowed("exit"),
         usage: Cow::Borrowed("/exit"),
         about: Cow::Borrowed("leave the app"),
-    },
-    Entry {
-        name: Cow::Borrowed("clear"),
-        usage: Cow::Borrowed("/clear"),
-        about: Cow::Borrowed("clear the transcript view (nothing is sent)"),
-    },
-    Entry {
-        name: Cow::Borrowed("context"),
-        usage: Cow::Borrowed("/context [drop]"),
-        about: Cow::Borrowed(
-            "what fills the context; drop: take old tool output out, no model call",
-        ),
     },
     Entry {
         name: Cow::Borrowed("usage"),
@@ -154,24 +141,18 @@ pub const LOCAL: &[Entry] = &[
         usage: Cow::Borrowed("/browser [on | chrome | playwright | off]"),
         about: Cow::Borrowed("give the agent a browser: your own Chrome first"),
     },
-    Entry {
-        name: Cow::Borrowed("theme"),
-        usage: Cow::Borrowed("/theme [name]"),
-        about: Cow::Borrowed("pick a theme: oculus dark, oculus light or system"),
-    },
 ];
 
-/// The app's own commands for this target: [`LOCAL`], plus `/cloud` on the
-/// web (the owner's Cloud screen; the terminal has no bridge to show it), or
-/// `/alerts` on the terminal (the web has push notifications in Settings).
+/// The app's own commands for this target: [`LOCAL`] and the shared
+/// crate's `APP_COMMANDS` (`/clear`, `/context`, `/theme`), plus `/cloud` on
+/// the web (the owner's Cloud screen; the terminal has no bridge to show
+/// it), or `/restart` and `/alerts` on the terminal (the web has push
+/// notifications in Settings).
 pub fn local_entries() -> Vec<Entry> {
     let mut entries = LOCAL.to_vec();
+    entries.extend(teumi_view::slash::APP_COMMANDS.iter().map(spec_entry));
     if WEB_CONTROLS {
-        entries.push(Entry {
-            name: Cow::Borrowed("cloud"),
-            usage: Cow::Borrowed("/cloud"),
-            about: Cow::Borrowed("cloud runs: github accounts, runs"),
-        });
+        entries.push(spec_entry(&teumi_view::slash::CLOUD_COMMAND));
     } else {
         entries.push(Entry {
             name: Cow::Borrowed("restart"),
@@ -196,16 +177,17 @@ pub fn local_entries() -> Vec<Entry> {
     entries
 }
 
+fn spec_entry(c: &teumi_view::slash::SlashSpec) -> Entry {
+    Entry {
+        name: Cow::Borrowed(c.name),
+        usage: Cow::Borrowed(c.usage),
+        about: Cow::Borrowed(c.about),
+    }
+}
+
 /// The shared table as entries, in its order.
 fn table_entries() -> Vec<Entry> {
-    SLASH_COMMANDS
-        .iter()
-        .map(|c| Entry {
-            name: Cow::Borrowed(c.name),
-            usage: Cow::Borrowed(c.usage),
-            about: Cow::Borrowed(c.about),
-        })
-        .collect()
+    SLASH_COMMANDS.iter().map(spec_entry).collect()
 }
 
 /// Merge the shared table with the app's own list, de-duplicated by name.

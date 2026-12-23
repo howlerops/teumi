@@ -142,6 +142,18 @@ pub fn allow_tool_label(tool: &str) -> String {
     format!("allow {tool} for session")
 }
 
+/// The line under a proposed plan's options: how to answer with a note.
+/// The plan keys decide only on an empty composer, so a note that begins
+/// with one of their letters starts with a space (the note is sent trimmed).
+pub const PLAN_NOTE_HINT: &str =
+    "type a note and press enter to revise (start with a space if it begins with y or r)";
+
+/// `  ... N more`: the closing row of a list cut to fit (the live todo
+/// list, the terminal's plan block).
+pub fn more_row(hidden: usize) -> String {
+    format!("  \u{2026} {hidden} more")
+}
+
 /// What an approval of `call` can add to the project's remembered commands
 /// (`have`), as an option; `None` when nothing. The label names every entry
 /// that would run unasked from now on, except a whole command, which the
@@ -530,6 +542,49 @@ pub const SETTING_RULES_LABEL: &str = "rules";
 pub const SETTING_COMPACT_LABEL: &str = "compact";
 /// Shown as the value of an unset effort, and of an empty rule list.
 pub const EFFORT_UNSET_LABEL: &str = "unset";
+/// The settings rows of the four model roles (H7c), in protocol order, and
+/// the value of a role no model is named for (the router picks).
+pub const ROLE_PLAN_LABEL: &str = "plan model";
+pub const ROLE_SUBAGENT_LABEL: &str = "subagent model";
+pub const ROLE_CRITIC_LABEL: &str = "critic model";
+pub const ROLE_SUMMARY_LABEL: &str = "summary model";
+pub const ROLE_UNSET_LABEL: &str = "router";
+
+/// The four model roles as (label, model id) rows, unset ones as
+/// [`ROLE_UNSET_LABEL`] (the settings list, every client).
+pub fn model_role_rows(roles: &teumi_types::ModelRoles) -> Vec<(String, String)> {
+    [
+        (ROLE_PLAN_LABEL, &roles.plan),
+        (ROLE_SUBAGENT_LABEL, &roles.subagent),
+        (ROLE_CRITIC_LABEL, &roles.critic),
+        (ROLE_SUMMARY_LABEL, &roles.summary),
+    ]
+    .into_iter()
+    .map(|(label, model)| {
+        let value = model
+            .clone()
+            .unwrap_or_else(|| ROLE_UNSET_LABEL.to_string());
+        (label.to_string(), value)
+    })
+    .collect()
+}
+
+/// The form controls of the list screens (web buttons; the terminal names
+/// the keys in its form hint).
+pub const FORM_SAVE_LABEL: &str = "save";
+pub const FORM_CANCEL_LABEL: &str = "cancel";
+
+/// The note after an image is staged (`label` is its chip text).
+pub fn attached_note(label: &str) -> String {
+    format!("attached {label} (goes with your next message)")
+}
+/// Shown when a staged image is removed.
+pub const ATTACH_REMOVED_NOTE: &str = "image removed";
+/// Ctrl+V notes: nothing on the clipboard, and (web, which cannot read it)
+/// where a text paste goes instead.
+pub const CLIPBOARD_EMPTY_NOTE: &str = "clipboard is empty";
+pub const CLIPBOARD_TEXT_NOTE: &str =
+    "clipboard has text, not an image: paste it with the terminal";
 pub const RULES_NONE_LABEL: &str = "none";
 /// Settings rows added with the pickers and the removable lists.
 pub const SETTING_THEME_LABEL: &str = "theme";
@@ -1946,7 +2001,7 @@ pub fn todo_rows(history: &[RenderedRow], running: bool) -> Vec<String> {
         );
         let left = items.len() - done;
         if left > TODO_MAX_ITEMS - 1 {
-            rows.push(format!("  \u{2026} {} more", left - (TODO_MAX_ITEMS - 1)));
+            rows.push(more_row(left - (TODO_MAX_ITEMS - 1)));
         }
     }
     rows
@@ -2446,6 +2501,14 @@ pub struct SessionViewModel {
     /// Permission rules in evaluation order (`ConfigPatch.rules`,
     /// snapshot).
     pub rules: Vec<RuleWire>,
+    /// The named model roles in force (`ConfigPatch.roles`,
+    /// `LiveState.roles`); an unset role is the router's choice.
+    #[serde(default)]
+    pub roles: teumi_types::ModelRoles,
+    /// Rows the cap dropped from the front of `history` since the last
+    /// snapshot replaced it (`ViewModelSnapshot::history_dropped`).
+    #[serde(default)]
+    pub history_dropped: u64,
     /// Sessions list (answers to `list_sessions`).
     pub sessions: Vec<SessionMetaWire>,
     /// Scheduled automations (answers to `list_automations`; settings
@@ -2539,11 +2602,11 @@ pub struct SessionViewModel {
 const HISTORY_CAP: usize = 500;
 
 /// Drop the oldest rows past [`HISTORY_CAP`] (FIFO; the display is the
-/// most recent transcript either way).
-fn cap_rows<T>(rows: &mut Vec<T>) {
-    if rows.len() > HISTORY_CAP {
-        rows.drain(..rows.len() - HISTORY_CAP);
-    }
+/// most recent transcript either way). Returns how many were dropped.
+fn cap_rows<T>(rows: &mut Vec<T>) -> u64 {
+    let over = rows.len().saturating_sub(HISTORY_CAP);
+    rows.drain(..over);
+    over as u64
 }
 
 /// Render one committed row once: the typed entry plus its shared
@@ -2653,7 +2716,7 @@ pub struct ViewModelSnapshot {
     pub running: bool,
     /// `running` or `idle`.
     pub running_label: String,
-    /// `<model> · <tok> tok · cache <pct>% · <mode>` — the TUI status
+    /// `<model> · <tok> tok · cache <pct>% · <n> turns · <n> tools · <mode>` — the TUI status
     /// strip words (spinner and key hints are TUI presentation only).
     pub status_line: String,
     /// The same words as [`Self::status_line`], one part each with its
@@ -2740,6 +2803,16 @@ pub struct ViewModelSnapshot {
     pub compaction_note: String,
     /// Permission rules as `effect spec` lines (the settings view).
     pub rules: Vec<String>,
+    /// The four model roles as (label, model id) pairs in protocol order
+    /// ([`model_role_rows`]); an unset role's value is [`ROLE_UNSET_LABEL`].
+    #[serde(default)]
+    pub model_roles: Vec<(String, String)>,
+    /// Transcript rows dropped from the front of `history` by its cap: row
+    /// `i` of `history` is row `history_dropped + i` of the session. A view
+    /// that remembers a place in the transcript (the `/clear` floor) keeps
+    /// it as that session row, so it stays put when old rows are drained.
+    #[serde(default)]
+    pub history_dropped: u64,
     pub cumulative_usage: Usage,
     pub cumulative_tokens: u64,
     /// Session-cumulative cache hit rate, `None` before any tokens.
@@ -2854,6 +2927,16 @@ impl ViewModelSnapshot {
         if let Some(label) = teumi_view::trimmed_label(vm.trimmed_bytes) {
             part(StatusKind::Usage, label);
         }
+        // Turn and tool counts are on the status surface at all times
+        // (AGENTS.md shared invariant 4), zero included.
+        part(
+            StatusKind::Usage,
+            teumi_view::turns_label(vm.turns_completed),
+        );
+        part(
+            StatusKind::Usage,
+            teumi_view::tools_label(vm.tool_calls_total),
+        );
         part(
             StatusKind::Setting,
             approval_mode_label(vm.approval_mode).to_string(),
@@ -3018,6 +3101,8 @@ impl ViewModelSnapshot {
                 .iter()
                 .map(|rule| format!("{} {}", rule.effect, rule.spec))
                 .collect(),
+            model_roles: model_role_rows(&vm.roles),
+            history_dropped: vm.history_dropped,
             cumulative_usage: vm.cumulative_usage,
             cumulative_tokens: vm.cumulative_usage.total(),
             session_cache_pct,
@@ -3126,6 +3211,11 @@ pub(crate) struct FoldState {
     /// Event/ToolResult path); guards the live-strip commit at turn end
     /// against servers that send both.
     pub committed_tools: bool,
+    /// The text of the newest assistant `Message` that arrived live and
+    /// was committed through the Event path (None after a snapshot, a
+    /// turn end, or a tool-only message). At `TurnDone` it tells whether
+    /// the run's answer is already on screen.
+    answer_seen: Option<String>,
     /// When the current run's task landed (epoch ms), to time its footer.
     turn_started_ms: Option<u64>,
     /// The tool calls of the current and the closing run (name and
@@ -3244,6 +3334,8 @@ impl FoldState {
             if message.role == Role::Assistant {
                 vm.streaming_text.clear();
                 vm.streaming_reasoning.clear();
+                self.answer_seen =
+                    (!message.content.trim().is_empty()).then(|| message.content.clone());
             }
         }
         // The single incremental push: the folder returns exactly the
@@ -3313,7 +3405,12 @@ impl FoldState {
         self.folder.reset();
         self.prefix.clear();
         self.open_group.clear();
-        self.committed_tools = false;
+        // A mid-run snapshot has already committed the run's tool groups from
+        // the log (replay flushes even the open one), and the live strip
+        // seeded above lists the same calls. Without the mark the turn end
+        // would commit the strip as a second summary row.
+        self.committed_tools = live.running && run_tools_committed(&vm.history, &live.turn_tools);
+        self.answer_seen = None;
     }
 
     /// Fold one live `Tool` frame through the canonical tracker.
@@ -3322,6 +3419,25 @@ impl FoldState {
         vm.turn_tools = self.tracker.turn_tools.clone();
         vm.subagents = self.tracker.subagents.clone();
     }
+}
+
+/// Whether the committed rows already hold a tool summary of the run in
+/// progress: one after the run's last task row, or one that names a call of
+/// the live strip (a steer lands as a task row in the middle of a run).
+fn run_tools_committed(history: &[RenderedRow], live: &[ToolEvent]) -> bool {
+    let run_start = history
+        .iter()
+        .rposition(|row| matches!(row.entry, TranscriptEntry::Task { .. }))
+        .map_or(0, |at| at + 1);
+    history.iter().enumerate().any(|(at, row)| {
+        let TranscriptEntry::ToolSummary { events, .. } = &row.entry else {
+            return false;
+        };
+        at >= run_start
+            || events.iter().any(|done| {
+                done.call_id.is_some() && live.iter().any(|event| event.call_id == done.call_id)
+            })
+    })
 }
 
 /// Append a committed row to history and the drain queue, rendering the
@@ -3336,7 +3452,7 @@ pub(crate) fn commit(vm: &mut SessionViewModel, mut entry: TranscriptEntry) {
         vm.last_tool_turn = events.clone();
     }
     vm.history.push(rendered_row(&entry));
-    cap_rows(&mut vm.history);
+    vm.history_dropped += cap_rows(&mut vm.history);
     vm.new_entries.push(entry);
     cap_rows(&mut vm.new_entries);
 }
@@ -3422,7 +3538,8 @@ pub(crate) fn fold_snapshot(
     }
     vm.history = rows;
     vm.new_entries = entries;
-    cap_rows(&mut vm.history);
+    // The replay is the whole session: what the cap drops here is the count.
+    vm.history_dropped = cap_rows(&mut vm.history);
     cap_rows(&mut vm.new_entries);
     fold.prefix = events
         .iter()
@@ -3478,6 +3595,9 @@ pub(crate) fn fold_snapshot(
     vm.compact_threshold = live.compact_threshold;
     vm.trim_output = live.trim_output;
     vm.rules = live.rules.clone();
+    // The model roles are the snapshot's whole truth too (absent on the
+    // wire means every role unset).
+    vm.roles = live.roles.clone();
     // C5: the server's real approval mode and sandbox (an absent field
     // keeps the client's default), and the server's allow/deny lists, so
     // the tool editor starts from what the server holds.
@@ -3493,15 +3613,21 @@ pub(crate) fn fold_snapshot(
     vm.paused = live.paused;
     vm.deny_tools = live.deny.clone();
     vm.cumulative_usage = live.cumulative_usage;
-    // The snapshot is the whole truth for approvals: its one pending
-    // request (if any) replaces whatever was queued before the reattach.
+    // The snapshot is the whole truth for approvals: its pending requests
+    // replace whatever was queued before the reattach. `pending_approvals`
+    // lists every queued request when more than one is waiting; the single
+    // field is the front one, and all an older server sends. Both are
+    // queued (front first): a repeated id replaces its entry in place.
     vm.pending_approvals.clear();
-    if let Some(PendingApproval {
+    for PendingApproval {
         request_id,
         call,
         agent,
         deadline_ms,
-    }) = &live.pending_approval
+    } in live
+        .pending_approval
+        .iter()
+        .chain(live.pending_approvals.iter())
     {
         enqueue_approval(vm, request_id.clone(), call, agent.as_deref(), *deadline_ms);
     }
@@ -3587,18 +3713,45 @@ pub(crate) fn fold_turn_done(
     }
     fold.committed_tools = false;
     let mut text = std::mem::take(&mut vm.streaming_text);
+    let seen = fold.answer_seen.take();
     if text.is_empty() {
         text = summary.answer.clone();
     }
-    // Servers that persist the assistant message AND send TurnDone would
-    // double-commit; the identical last assistant row suppresses that.
-    let last_assistant = vm.history.iter().rev().find_map(|row| match &row.entry {
-        TranscriptEntry::Assistant { text } => Some(text.as_str()),
-        _ => None,
-    });
-    let already_committed = last_assistant == Some(text.as_str());
-    if !text.is_empty() && !already_committed {
-        commit(vm, TranscriptEntry::Assistant { text });
+    // The answer usually reached the transcript already, as the persisted
+    // assistant message. Its rows need not equal `summary.answer`: the
+    // engine may append a note to the answer (verification skipped, spend
+    // cap), and replay splits a `modron-ui` block into its own rows and
+    // trims a leading newline. So the test is against the message's own
+    // text, not against the last row; only what the engine added after
+    // the message is new, and it lands as a note.
+    let appended = seen
+        .as_deref()
+        .and_then(|seen| text.trim_start().strip_prefix(seen.trim_start()));
+    match appended {
+        Some(rest) => {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                commit(
+                    vm,
+                    TranscriptEntry::Note {
+                        text: rest.to_string(),
+                    },
+                );
+            }
+        }
+        None => {
+            // Servers that persist the assistant message AND send TurnDone
+            // would double-commit; the identical last assistant row
+            // suppresses that (an attach between the two frames).
+            let last_assistant = vm.history.iter().rev().find_map(|row| match &row.entry {
+                TranscriptEntry::Assistant { text } => Some(text.as_str()),
+                _ => None,
+            });
+            let already_committed = last_assistant == Some(text.as_str());
+            if !text.is_empty() && !already_committed {
+                commit(vm, TranscriptEntry::Assistant { text });
+            }
+        }
     }
     vm.streaming_reasoning.clear();
     let lines = fold.tracker.take_swarm_summary();
@@ -3641,6 +3794,7 @@ pub(crate) fn fold_turn_unfinished(
         );
     }
     fold.committed_tools = false;
+    fold.answer_seen = None;
     fold.finish_turn_footer(vm);
     vm.streaming_text.clear();
     vm.streaming_reasoning.clear();
@@ -3821,6 +3975,48 @@ mod tests {
             approval_mode_label(Some(ApprovalModeWire::ApproveAll)),
             "yolo"
         );
+    }
+
+    /// S6: a snapshot taken while two approvals are queued shows both, in
+    /// order; resolving the first leaves the second. A snapshot from an
+    /// older server (single field only) still queues its one request.
+    #[test]
+    fn snapshot_queues_every_pending_approval() {
+        let ask = |id: &str| PendingApproval {
+            request_id: id.into(),
+            call: ToolCall {
+                id: format!("call-{id}"),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "ls"}),
+            },
+            agent: None,
+            deadline_ms: None,
+        };
+        let live = LiveState {
+            pending_approval: Some(ask("a")),
+            pending_approvals: vec![ask("a"), ask("b")],
+            ..LiveState::default()
+        };
+        let mut vm = SessionViewModel::default();
+        let mut fold = FoldState::default();
+        fold_snapshot(&mut vm, &mut fold, Uuid::nil(), 1, &[], &live);
+        let ids: Vec<&str> = vm
+            .pending_approvals
+            .iter()
+            .map(|p| p.request_id.as_str())
+            .collect();
+        assert_eq!(ids, ["a", "b"]);
+        resolve_approval(&mut vm, "a");
+        let front = ViewModelSnapshot::from_vm(&vm).pending_approval;
+        assert_eq!(front.map(|p| p.request_id), Some("b".to_string()));
+
+        let old = LiveState {
+            pending_approval: Some(ask("only")),
+            ..LiveState::default()
+        };
+        fold_snapshot(&mut vm, &mut fold, Uuid::nil(), 2, &[], &old);
+        assert_eq!(vm.pending_approvals.len(), 1);
+        assert_eq!(vm.pending_approvals[0].request_id, "only");
     }
 
     #[test]
@@ -4082,7 +4278,10 @@ mod tests {
             ..SessionViewModel::default()
         };
         let snap = ViewModelSnapshot::from_vm(&vm);
-        assert_eq!(snap.status_line, "gpt-5.6-sol · 400 tok · cache 33% · yolo");
+        assert_eq!(
+            snap.status_line,
+            "gpt-5.6-sol · 400 tok · cache 33% · 0 turns · 0 tools · yolo"
+        );
         assert_eq!(snap.running_label, "idle");
     }
 
@@ -4435,7 +4634,7 @@ mod tests {
         };
         assert_eq!(
             ViewModelSnapshot::from_vm(&vm).status_line,
-            "m · 0 tok · ask"
+            "m · 0 tok · 0 turns · 0 tools · ask"
         );
         let row: SessionMetaWire = serde_json::from_value(serde_json::json!({
             "id": id,
@@ -4449,7 +4648,7 @@ mod tests {
         vm.sessions = vec![row];
         assert_eq!(
             ViewModelSnapshot::from_vm(&vm).status_line,
-            "m · 0 tok · ask · in teumi"
+            "m · 0 tok · 0 turns · 0 tools · ask · in teumi"
         );
     }
 
@@ -4618,6 +4817,61 @@ mod tests {
         assert!(vm.pending_steers.is_empty(), "turn done clears steers");
     }
 
+    /// The answer is on screen once, whatever the engine appended to the
+    /// summary and however replay split the message into rows.
+    #[test]
+    fn turn_done_never_repeats_an_answer_the_event_path_committed() {
+        let summary = |answer: &str| WireRunSummary {
+            session_id: Uuid::nil(),
+            answer: answer.into(),
+            turns: 1,
+            tool_calls: 0,
+            usage: Usage::default(),
+            models_used: Vec::new(),
+        };
+        let assistant_rows = |vm: &SessionViewModel| {
+            vm.history
+                .iter()
+                .filter(|row| matches!(row.entry, TranscriptEntry::Assistant { .. }))
+                .count()
+        };
+        let message = |text: &str| SessionEvent::Message {
+            parent_id: None,
+            message: Message::assistant(text),
+        };
+
+        // The engine appended a note after the persisted message.
+        let mut fold = FoldState::default();
+        let mut vm = SessionViewModel::default();
+        fold.fold_event(&mut vm, message("All done."));
+        let rows = vm.history.len();
+        fold_turn_done(
+            &mut vm,
+            &mut fold,
+            &summary("All done.\n\n[verification skipped: no command configured]"),
+        );
+        assert_eq!(assistant_rows(&vm), 1, "the answer is not repeated");
+        assert_eq!(vm.history.len(), rows + 1, "only the appended note is new");
+        assert!(matches!(
+            &vm.history.last().unwrap().entry,
+            TranscriptEntry::Note { text } if text.starts_with("[verification skipped")
+        ));
+
+        // A leading newline (replay trims it from the row).
+        let mut fold = FoldState::default();
+        let mut vm = SessionViewModel::default();
+        fold.fold_event(&mut vm, message("\nAll done."));
+        let rows = vm.history.len();
+        fold_turn_done(&mut vm, &mut fold, &summary("\nAll done."));
+        assert_eq!(vm.history.len(), rows, "nothing new at turn end");
+
+        // No persisted message this turn: the summary answer commits.
+        let mut fold = FoldState::default();
+        let mut vm = SessionViewModel::default();
+        fold_turn_done(&mut vm, &mut fold, &summary("Only in the summary."));
+        assert_eq!(assistant_rows(&vm), 1);
+    }
+
     #[test]
     fn snapshot_resets_queue_steers_phase_context_and_rules() {
         let session = Uuid::new_v4();
@@ -4698,12 +4952,15 @@ mod tests {
             ..SessionViewModel::default()
         };
         let snap = ViewModelSnapshot::from_vm(&vm);
-        assert_eq!(snap.status_line, "m · 0 tok · ask");
+        assert_eq!(snap.status_line, "m · 0 tok · 0 turns · 0 tools · ask");
         assert_eq!(snap.effort_label, "");
 
         vm.effort = Some(Effort::Xhigh);
         let snap = ViewModelSnapshot::from_vm(&vm);
-        assert_eq!(snap.status_line, "m · effort xhigh · 0 tok · ask");
+        assert_eq!(
+            snap.status_line,
+            "m · effort xhigh · 0 tok · 0 turns · 0 tools · ask"
+        );
         assert_eq!(snap.effort_label, "xhigh");
         assert_eq!(effort_label(None), "");
     }
@@ -4891,7 +5148,10 @@ mod tests {
         };
         // Build: no phase word; the context meter still shows.
         let snap = ViewModelSnapshot::from_vm(&vm);
-        assert_eq!(snap.status_line, "m · 0 tok · ask · ctx 41% (74k/180k)");
+        assert_eq!(
+            snap.status_line,
+            "m · 0 tok · 0 turns · 0 tools · ask · ctx 41% (74k/180k)"
+        );
         assert_eq!(snap.phase_label, "build");
         assert_eq!(snap.context_label, "ctx 41% (74k/180k)");
 
@@ -4899,7 +5159,7 @@ mod tests {
         let snap = ViewModelSnapshot::from_vm(&vm);
         assert_eq!(
             snap.status_line,
-            "m · 0 tok · ask · plan · ctx 41% (74k/180k)"
+            "m · 0 tok · 0 turns · 0 tools · ask · plan · ctx 41% (74k/180k)"
         );
         assert_eq!(snap.phase_label, "plan");
     }

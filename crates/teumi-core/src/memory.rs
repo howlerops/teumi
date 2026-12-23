@@ -166,7 +166,17 @@ impl MemoryStore {
 
         let index_line = format!("- [{date} {}](entries/{file_name})", display_title(title));
         let _lock = self.lock();
-        let mut lines: Vec<String> = self.read_index().lines().map(str::to_string).collect();
+        // An index that exists but cannot be read must fail the write:
+        // rewriting it from "" would drop every earlier entry. The entry
+        // file just written goes too, so nothing is left unindexed.
+        let index = match self.read_index_strict() {
+            Ok(index) => index,
+            Err(err) => {
+                let _ = fs::remove_file(&path);
+                return Err(err);
+            }
+        };
+        let mut lines: Vec<String> = index.lines().map(str::to_string).collect();
         lines.insert(0, index_line);
         write_atomic(&self.root.join(INDEX_FILE), &cap_index_lines(lines))?;
 
@@ -187,6 +197,24 @@ impl MemoryStore {
                 tracing::warn!(error = %err, "failed reading memory index; treating as empty");
                 String::new()
             }
+        }
+    }
+
+    /// The index for a caller about to REWRITE it: only a missing file reads
+    /// as empty. Any other read failure is an error, because a rewrite from
+    /// an empty index would lose the entries the file still holds.
+    fn read_index_strict(&self) -> Result<String> {
+        let path = self.root.join(INDEX_FILE);
+        match fs::read_to_string(&path) {
+            Ok(content) => Ok(content),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(err) => Err(io_err(
+                &err,
+                format!(
+                    "cannot read {}; memory index left unchanged",
+                    path.display()
+                ),
+            )),
         }
     }
 
@@ -215,7 +243,7 @@ impl MemoryStore {
         let mut kept: Vec<&str> = Vec::new();
         let mut removed_targets: Vec<String> = Vec::new();
         let _lock = self.lock();
-        let index = self.read_index();
+        let index = self.read_index_strict()?;
         for line in index.lines() {
             match parse_index_line(line) {
                 Some((label, target)) if entry_title(label) == wanted => {
@@ -801,61 +829,40 @@ fn write_atomic(path: &Path, contents: &str) -> Result<()> {
     })
 }
 
-/// Held advisory lock on a store root; the lock file is removed on drop.
-/// `path` is `None` when the lock could not be taken (proceeding unlocked).
+/// Held advisory lock on a store root; dropping it releases the lock file
+/// (only while it is still this holder's, see [`crate::lockfile`]). `held`
+/// is `None` when the lock could not be taken (proceeding unlocked).
 struct StoreLock {
-    path: Option<PathBuf>,
-}
-
-impl Drop for StoreLock {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
-        }
-    }
+    #[allow(dead_code)] // held for its Drop
+    held: Option<crate::lockfile::LockFile>,
 }
 
 /// Take the store lock by creating `<root>/.memory.lock` exclusively. Polls
 /// every [`LOCK_POLL`] for up to [`LOCK_WAIT`]; a lock file older than
-/// [`LOCK_STALE_AFTER`] is removed as stale. When the lock cannot be had
+/// [`LOCK_STALE_AFTER`] is taken over as stale. When the lock cannot be had
 /// (busy for the whole wait, or the root does not exist) the caller proceeds
 /// without it rather than failing.
 fn acquire_lock(root: &Path) -> StoreLock {
+    use crate::lockfile::TryLock;
     let path = root.join(LOCK_FILE);
     let deadline = Instant::now() + LOCK_WAIT;
     loop {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(_) => return StoreLock { path: Some(path) },
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                if lock_is_stale(&path) && fs::remove_file(&path).is_ok() {
-                    tracing::warn!(lock = %path.display(), "removed stale memory lock");
-                    continue;
-                }
+        match crate::lockfile::try_acquire(&path, LOCK_STALE_AFTER) {
+            TryLock::Held(lock) => return StoreLock { held: Some(lock) },
+            TryLock::Busy => {
                 if Instant::now() >= deadline {
                     tracing::warn!(
                         lock = %path.display(),
                         "memory lock busy; proceeding without it"
                     );
-                    return StoreLock { path: None };
+                    return StoreLock { held: None };
                 }
                 std::thread::sleep(LOCK_POLL);
             }
             // Root missing or unwritable: nothing to race on, so no lock.
-            Err(_) => return StoreLock { path: None },
+            TryLock::Unavailable => return StoreLock { held: None },
         }
     }
-}
-
-fn lock_is_stale(path: &Path) -> bool {
-    fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age > LOCK_STALE_AFTER)
 }
 
 /// Slice `s` to at most `max` bytes without splitting a UTF-8 code point.
@@ -881,6 +888,38 @@ mod tests {
 
     fn store_for(root: &Path, work: &Path) -> MemoryStore {
         MemoryStore::for_workspace(root, work).unwrap()
+    }
+
+    /// C7: an index that exists but cannot be read fails the write. It used
+    /// to read as empty, and the rewrite then dropped every earlier entry.
+    #[test]
+    fn an_unreadable_index_fails_the_write_and_keeps_its_entries() {
+        let root = tempdir().unwrap();
+        let work = tempdir().unwrap();
+        let store = store_for(root.path(), work.path());
+        store.append("first", "one").unwrap();
+        store.append("second", "two").unwrap();
+        let index_path = store.root.join(INDEX_FILE);
+        // Not valid UTF-8: `read_to_string` fails with InvalidData.
+        let mut damaged = fs::read(&index_path).unwrap();
+        damaged.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        fs::write(&index_path, &damaged).unwrap();
+        let entries = || fs::read_dir(store.root.join("entries")).unwrap().count();
+        assert_eq!(entries(), 2);
+
+        let err = store.append("third", "three").unwrap_err();
+        assert!(
+            err.to_string().contains("memory index left unchanged"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&index_path).unwrap(), damaged, "index untouched");
+        assert_eq!(entries(), 2, "no entry file is left without an index line");
+        assert!(
+            store.forget("first").is_err(),
+            "forget rewrites the index too"
+        );
+        assert_eq!(fs::read(&index_path).unwrap(), damaged);
+        assert!(!store.root.join(LOCK_FILE).exists(), "the lock is released");
     }
 
     #[test]

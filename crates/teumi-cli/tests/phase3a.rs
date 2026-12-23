@@ -114,3 +114,84 @@ fn config_flag_overlay_is_applied_and_missing_file_is_an_error() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// One `teumi` invocation with `config.toml` holding `config`, everything
+/// else isolated in a temp dir.
+fn run_with_config(config: &str, args: &[&str]) -> (std::process::Output, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let file = cfg.join("config.toml");
+    std::fs::write(&file, config).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_teumi"))
+        .env("TEUMI_CONFIG", cfg.to_str().unwrap())
+        .env("HOME", dir.path())
+        .args(args)
+        .args(["--sessions-dir", dir.path().join("s").to_str().unwrap()])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    (out, file)
+}
+
+/// T2: a config file that does not parse stops a run and names the file and
+/// the parse error; it no longer runs on defaults with the deny rules gone.
+#[test]
+fn a_config_that_does_not_parse_stops_the_run() {
+    for broken in [
+        // TOML syntax error.
+        "[permissions]\ndeny = ['bash(rm *)']\ndefault_model = [oops",
+        // Valid TOML, wrong type.
+        "max_total_tokens = 'lots'\n[permissions]\ndeny = ['bash(rm *)']\n",
+    ] {
+        let (out, file) = run_with_config(broken, &["demo", "--provider", "mock", "--approve-all"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "must not run: {stderr}");
+        assert!(stderr.contains("error: config file"), "{stderr}");
+        assert!(stderr.contains(file.to_str().unwrap()), "{stderr}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+            "no run output"
+        );
+    }
+}
+
+/// T2: `doctor`, `--help` and `--version` still work with a broken config,
+/// and doctor reports what is wrong with it.
+#[test]
+fn a_broken_config_does_not_block_doctor_help_or_version() {
+    let broken = "default_model = [oops";
+    let (out, file) = run_with_config(broken, &["doctor"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("environment check"), "{stdout}");
+    assert!(stdout.contains(file.to_str().unwrap()), "{stdout}");
+    assert!(stdout.contains("does not parse"), "{stdout}");
+    assert!(!stdout.contains("(parses)"), "{stdout}");
+
+    for flag in ["--help", "--version"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), broken).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_teumi"))
+            .env("TEUMI_CONFIG", dir.path())
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flag}");
+    }
+}
+
+/// T2: unknown keys do not stop a run; they are named in one stderr line.
+#[test]
+fn unknown_config_keys_warn_once_and_the_run_goes_on() {
+    let (out, file) = run_with_config(
+        "colour = 'blue'\n[tools]\nbash_intercepter = true\n",
+        &["demo", "--provider", "mock", "--approve-all"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let line = format!(
+        "warning: unknown keys in {} are ignored: colour, tools.bash_intercepter",
+        file.display()
+    );
+    assert_eq!(stderr.matches(&line).count(), 1, "{stderr}");
+}

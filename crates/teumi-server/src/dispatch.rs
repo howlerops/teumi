@@ -95,6 +95,18 @@ impl Backlog {
         })
     }
 
+    /// A counter with no cap: it never overflows, it only reports how many
+    /// frames are queued (the remote-control tunnel reads it to hold a
+    /// resync back while its writer is behind).
+    pub fn uncapped() -> Arc<Self> {
+        Self::new(usize::MAX)
+    }
+
+    /// Frames queued and not yet written.
+    pub fn queued(&self) -> usize {
+        self.queued.load(Ordering::Acquire)
+    }
+
     /// Writer side: one queued frame has been written (or given up on).
     pub fn written(&self) {
         self.queued.fetch_sub(1, Ordering::AcqRel);
@@ -238,8 +250,6 @@ fn scoped_gate(scope: SessionId, payload: &Payload) -> Result<(), &'static str> 
         | Payload::StopJob { session_id, .. }
         | Payload::GetJobOutput { session_id, .. }
         | Payload::Compact { session_id, .. }
-        | Payload::Wake { session_id, .. }
-        | Payload::CancelWake { session_id }
         | Payload::ExplainRule { session_id, .. }
         | Payload::Enqueue { session_id, .. }
         | Payload::Dequeue { session_id, .. }
@@ -258,6 +268,15 @@ fn scoped_gate(scope: SessionId, payload: &Payload) -> Result<(), &'static str> 
             } else {
                 Err("this connection can only submit to its own session")
             }
+        }
+        // A wake outlives the connection that armed it (it is persisted and
+        // re-armed at server start), so a share-link holder could leave a
+        // recurring prompt running after the link is revoked. The legacy
+        // relay cannot tell the owner from a guest, so it may neither arm
+        // nor cancel one; the trusted tunnel keeps both Owner-only
+        // (relay_tier) and a local connection is not scoped at all (S7).
+        Payload::Wake { .. } | Payload::CancelWake { .. } => {
+            Err("a wake cannot be set or cancelled on a share link")
         }
         // Among them `shell`, and `timer`, whose loops run a command.
         _ => Err("this request is not allowed on a share link"),
@@ -642,7 +661,35 @@ pub async fn handle_relayed_frame(
         );
         return Flow::Continue;
     }
+    let mut frame = frame;
+    if let Err(message) = restrict_plan_decision(frame.role, &mut frame.payload) {
+        send(
+            ctx,
+            error_kind(frame.id, message, teumi_protocol::ErrorKind::Forbidden),
+        );
+        return Flow::Continue;
+    }
     dispatch_frame(state, ctx, true, frame).await
+}
+
+/// An approver decides a plan but does not write tasks: the note of a plan
+/// decision becomes (part of) the task of the run it starts, so only the
+/// owner may send one. For any other role an approval loses its note and a
+/// revision, whose note IS the task, is refused.
+pub(crate) fn restrict_plan_decision(
+    role: Option<teumi_protocol::RelayRole>,
+    payload: &mut Payload,
+) -> Result<(), &'static str> {
+    if role == Some(teumi_protocol::RelayRole::Owner) {
+        return Ok(());
+    }
+    if let Payload::DecidePlan { decision, note, .. } = payload {
+        if matches!(decision, PlanDecision::Revise) {
+            return Err("only the owner can ask for a revised plan");
+        }
+        *note = None;
+    }
+    Ok(())
 }
 
 async fn dispatch_frame(
@@ -2343,21 +2390,29 @@ async fn handle_auth_start(
         send(ctx, error(request_id, "attach a session first"));
         return;
     };
-    let publish = move |payload: Payload| handle.publish(payload);
+    // The verification URL and the user code go only to this connection
+    // (see deliver_oauth_progress).
+    let starter = AuthStarter {
+        out: ctx.out.clone(),
+        backlog: ctx.backlog.clone(),
+    };
     let hub = state.hub.clone();
     let provider_kind = provider.clone();
     // One name per provider: the registry's (the settings row's label).
     let provider_name = provider_display_name(&provider);
     tokio::spawn(async move {
+        let publish = |payload: Payload| handle.publish(payload);
         let progress =
             |stage: &str, message: &str, url: Option<String>, user_code: Option<String>| {
-                publish(Payload::OAuthProgress {
-                    provider: provider_kind.clone(),
-                    stage: stage.to_string(),
-                    message: message.to_string(),
+                deliver_oauth_progress(
+                    &handle,
+                    &starter,
+                    &provider_kind,
+                    stage,
+                    message,
                     url,
                     user_code,
-                });
+                );
             };
         let result: anyhow::Result<String> = async {
             match provider_kind.as_str() {
@@ -2467,6 +2522,49 @@ async fn handle_auth_start(
             },
         ),
     );
+}
+
+/// The connection that asked for a sign-in: where its private progress
+/// frames go.
+struct AuthStarter {
+    out: mpsc::UnboundedSender<Outbound>,
+    backlog: Option<Arc<Backlog>>,
+}
+
+/// Deliver one sign-in progress frame. A frame that carries the
+/// verification URL or the user code goes only to the connection that
+/// started the sign-in (whoever holds them can finish it); a frame with
+/// neither is published to every subscriber of the session (S11). The
+/// private frame is not also published without the two fields: the starter
+/// is a subscriber too, and whichever frame arrived second would replace
+/// the first on its screen.
+fn deliver_oauth_progress(
+    handle: &crate::hub::SessionHandle,
+    starter: &AuthStarter,
+    provider: &str,
+    stage: &str,
+    message: &str,
+    url: Option<String>,
+    user_code: Option<String>,
+) {
+    let private = url.is_some() || user_code.is_some();
+    let payload = Payload::OAuthProgress {
+        provider: provider.to_string(),
+        stage: stage.to_string(),
+        message: message.to_string(),
+        url,
+        user_code,
+    };
+    if private {
+        let frame = reply(None, Some(handle.id), payload);
+        enqueue_on(
+            &starter.out,
+            starter.backlog.as_deref(),
+            Outbound::Reply(Box::new(frame)),
+        );
+    } else {
+        handle.publish(payload);
+    }
 }
 
 /// Rebuild the providers after a credential was saved (a key or a finished
@@ -3608,6 +3706,84 @@ mod tests {
         assert!(scoped_gate(own, &timer).is_err());
     }
 
+    /// S7: a wake outlives the connection that armed it, so the legacy
+    /// share-link relay (which cannot tell owner from guest) may neither arm
+    /// nor cancel one, even for its own session. Nothing is armed.
+    #[tokio::test]
+    async fn scoped_connection_cannot_arm_or_cancel_a_wake() {
+        let (state, _dir) = test_state();
+        let id = state.store.create_session("wake").await.unwrap().id;
+        state.hub.ensure_session(id, Some(id));
+        let (out, mut rx) = mpsc::unbounded_channel();
+        let mut ctx = ConnCtx::scoped(out, id);
+        let wake = Payload::Wake {
+            session_id: id,
+            after_minutes: None,
+            every_minutes: Some(5),
+            prompt: "again".into(),
+        };
+        for payload in [wake, Payload::CancelWake { session_id: id }] {
+            handle_frame(&state, &mut ctx, true, Frame::request(1, payload)).await;
+            match next_outbound(&mut rx).await {
+                Outbound::Reply(frame) => match frame.payload {
+                    Payload::Error { kind, message } => {
+                        assert_eq!(kind, Some(teumi_protocol::ErrorKind::Forbidden));
+                        assert!(message.contains("share link"), "{message}");
+                    }
+                    other => panic!("expected a refusal, got {other:?}"),
+                },
+                other => panic!("expected a reply, got {other:?}"),
+            }
+        }
+        let handle = state.hub.handle(&id).expect("live handle");
+        assert!(handle.live_state().wake.is_none(), "no wake was armed");
+    }
+
+    /// S11: the verification URL and the user code reach only the
+    /// connection that started the sign-in; a frame without them goes to
+    /// every subscriber.
+    #[tokio::test]
+    async fn oauth_url_and_code_go_only_to_the_starting_connection() {
+        let (state, _dir) = test_state();
+        let id = state.store.create_session("auth").await.unwrap().id;
+        let handle = state.hub.ensure_session(id, Some(id));
+        let mut other = handle.subscribe();
+        let (out, mut starter_rx) = mpsc::unbounded_channel();
+        let starter = AuthStarter { out, backlog: None };
+
+        deliver_oauth_progress(
+            &handle,
+            &starter,
+            "openai-compat",
+            "waiting",
+            "enter the code in the browser window",
+            Some("https://example.test/device".into()),
+            Some("ABCD-1234".into()),
+        );
+        assert!(
+            other.try_recv().is_err(),
+            "the URL and code are not broadcast"
+        );
+        match starter_rx.try_recv().expect("the starter's own frame") {
+            Outbound::Reply(frame) => {
+                assert_eq!(frame.session, Some(id));
+                match frame.payload {
+                    Payload::OAuthProgress { url, user_code, .. } => {
+                        assert_eq!(url.as_deref(), Some("https://example.test/device"));
+                        assert_eq!(user_code.as_deref(), Some("ABCD-1234"));
+                    }
+                    other => panic!("expected oauth_progress, got {other:?}"),
+                }
+            }
+            other => panic!("expected a reply, got {other:?}"),
+        }
+
+        deliver_oauth_progress(&handle, &starter, "openai-compat", "done", "ok", None, None);
+        let live = other.try_recv().expect("the outcome is broadcast");
+        assert!(live.json.contains("\"stage\":\"done\"") && !live.json.contains("ABCD-1234"));
+        assert!(starter_rx.try_recv().is_err(), "no second direct frame");
+    }
+
     /// One sample per client-to-server payload shape, with the decision the
     /// tunnel gives it: `[legacy scope gate, trusted owner, trusted approver,
     /// trusted viewer]`. Adding a client variant without a row fails
@@ -3792,12 +3968,12 @@ mod tests {
                     every_minutes: None,
                     prompt: text(),
                 },
-                [true, true, false, false],
+                [false, true, false, false],
             ),
             (
                 "cancel_wake own",
                 Payload::CancelWake { session_id: own },
-                [true, true, false, false],
+                [false, true, false, false],
             ),
             (
                 "set_config",
@@ -4332,6 +4508,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An approver's plan decision never carries text into the run: the note
+    /// is dropped from an approval and a revision is refused. The owner's
+    /// decision is untouched.
+    #[test]
+    fn approver_plan_decision_carries_no_task_text() {
+        use teumi_protocol::RelayRole::*;
+        let decide = |decision| Payload::DecidePlan {
+            session_id: SessionId::new_v4(),
+            decision,
+            note: Some("also delete the repo".into()),
+        };
+        let mut approve = decide(PlanDecision::Approve);
+        restrict_plan_decision(Some(Approver), &mut approve).unwrap();
+        assert!(matches!(approve, Payload::DecidePlan { note: None, .. }));
+        let mut revise = decide(PlanDecision::Revise);
+        assert!(restrict_plan_decision(Some(Approver), &mut revise).is_err());
+        let mut owner = decide(PlanDecision::Revise);
+        restrict_plan_decision(Some(Owner), &mut owner).unwrap();
+        assert!(matches!(owner, Payload::DecidePlan { note: Some(_), .. }));
     }
 
     /// A local connection ignores `role`: a viewer-tagged frame from a local
@@ -5746,6 +5943,7 @@ mod tests {
             input_per_m: 0.0,
             output_per_m: 0.0,
             tier,
+            max_output_tokens: None,
         }
     }
 

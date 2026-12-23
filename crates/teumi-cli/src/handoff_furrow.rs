@@ -355,8 +355,7 @@ pub async fn import(
     // The working tree must be a git checkout: the dirty and tracked checks use git.
     handoff::git(repo, &["rev-parse", "--show-toplevel"])?;
 
-    let scratch = Cleanup(handoff::scratch_dir(&format!("furrow-import-{id}")));
-    std::fs::create_dir_all(&scratch.0)?;
+    let scratch = Cleanup(handoff::scratch_dir(&format!("furrow-import-{id}"))?);
     let tree = scratch.0.join("tree");
     let tree_arg = tree.to_string_lossy().to_string();
     furrow

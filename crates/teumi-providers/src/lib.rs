@@ -36,17 +36,40 @@ use teumi_core::Error;
 /// by [`retry::is_retryable`]: `timeout: …`, `connection error: …`,
 /// `request failed: …`. Never includes credentials.
 pub(crate) fn transport_error(provider: &str, err: reqwest::Error) -> Error {
+    let detail = with_causes(&err);
     let message = if err.is_timeout() {
-        format!("timeout: {err}")
+        format!("timeout: {detail}")
     } else if err.is_connect() {
-        format!("connection error: {err}")
+        format!("connection error: {detail}")
     } else {
-        format!("request failed: {err}")
+        format!("request failed: {detail}")
     };
     Error::Provider {
         provider: provider.to_string(),
         message,
     }
+}
+
+/// An error's text followed by its `source()` chain, joined with `: `.
+/// reqwest's own Display stops at "error sending request for url (...)";
+/// the reason a user can act on (an untrusted certificate, a name that
+/// does not resolve, a refused connection) is further down the chain.
+/// A cause whose text is already in the message is skipped, since many
+/// wrappers repeat their source in their own Display.
+pub(crate) fn with_causes(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    // Bounded: a chain is a few links; a cycle must not hang the turn.
+    for _ in 0..8 {
+        let Some(cause) = source else { break };
+        let text = cause.to_string();
+        if !text.is_empty() && !out.contains(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        source = cause.source();
+    }
+    out
 }
 
 /// Build the canonical non-success HTTP error: `HTTP <status>: <detail>`.
@@ -92,6 +115,66 @@ pub(crate) fn snippet(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct Layer(&'static str, Option<Box<Layer>>);
+    impl std::fmt::Display for Layer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for Layer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|l| l as _)
+        }
+    }
+
+    #[test]
+    fn with_causes_appends_the_source_chain_once() {
+        let err = Layer(
+            "error sending request",
+            Some(Box::new(Layer(
+                "client error (Connect)",
+                Some(Box::new(Layer(
+                    "invalid peer certificate: UnknownIssuer",
+                    None,
+                ))),
+            ))),
+        );
+        assert_eq!(
+            with_causes(&err),
+            "error sending request: client error (Connect): invalid peer certificate: UnknownIssuer"
+        );
+        // A wrapper that already prints its source is not repeated.
+        let err = Layer(
+            "connect failed: dns error",
+            Some(Box::new(Layer("dns error", None))),
+        );
+        assert_eq!(with_causes(&err), "connect failed: dns error");
+    }
+
+    #[tokio::test]
+    async fn transport_error_names_the_cause_and_keeps_its_prefix() {
+        // Nothing listens on port 1: the connect fails without leaving the host.
+        // no_proxy: the sandbox's HTTP proxy must not answer for it.
+        let err = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get("http://127.0.0.1:1/")
+            .send()
+            .await
+            .expect_err("port 1 refuses");
+        let bare = err.to_string();
+        let Error::Provider { message, .. } = transport_error("test", err) else {
+            panic!("provider error expected");
+        };
+        assert!(message.starts_with("connection error: "), "{message}");
+        assert!(
+            message.len() > "connection error: ".len() + bare.len(),
+            "{message}"
+        );
+    }
 
     #[test]
     fn snippet_is_single_line_and_truncated() {

@@ -33,6 +33,7 @@ pub mod hooks;
 pub mod instructions;
 pub mod jobs;
 pub mod judge;
+pub(crate) mod lockfile;
 pub mod memory;
 pub mod output_styles;
 pub mod parallel;
@@ -942,6 +943,13 @@ pub fn usage_cost_usd(price: (f64, f64), usage: &Usage) -> f64 {
         + usage.output_tokens as f64 / 1_000_000.0 * out_per_m
 }
 
+/// Output-limit hook: given a model name, return the most output tokens one
+/// turn of that model may produce. Wired by the embedder from whatever
+/// per-model data it has (the router catalog carries no output limit yet);
+/// `None` from the lookup, or no lookup, keeps the engine's 8192 default.
+/// See [`EngineConfig::output_limit_lookup`].
+pub type OutputLimitLookup = dyn Fn(&str) -> Option<u32> + Send + Sync;
+
 /// Model-to-provider lookup for the configured model roles (`roles`,
 /// `review_model`, `escalate_on_check_failure`): given a model id, return the
 /// provider id that serves it. The CLI wires the router catalog, so teumi-core
@@ -1055,6 +1063,18 @@ pub struct EngineConfig {
     /// in the config string > this lookup (only when that provider is
     /// registered) > the turn's provider.
     pub provider_lookup: Option<Arc<ProviderLookup>>,
+    /// Output-token cap sent with every turn request, for every model
+    /// (additive). `None` (default) = the model's limit from
+    /// [`Self::output_limit_lookup`], else 8192.
+    pub max_output_tokens: Option<u32>,
+    /// Per-model output-token limit (additive), used when
+    /// [`Self::max_output_tokens`] is unset. `None` (default) = 8192.
+    pub output_limit_lookup: Option<Arc<OutputLimitLookup>>,
+    /// USD the owning run had already spent when this engine handle was
+    /// given to a tool (additive, set by the run loop on the `ToolCtx`
+    /// engine only). A child spawned through the handle gets what is left of
+    /// [`Self::max_cost_usd`], not the whole cap again.
+    pub spent_usd: f64,
     /// Lifecycle hooks around every tool call (Phase-1b H1, additive).
     /// `None` commands = no hooks, no behavior change.
     pub hooks: hooks::HookConfig,
@@ -1258,6 +1278,11 @@ pub struct TierFallbacks {
 pub struct BackgroundDelegate {
     pub label: String,
     pub status: BackgroundStatus,
+    /// What the child spent, until a parent run has charged it. Set when the
+    /// child settles (done, failed or killed); `delegate_status` takes it
+    /// when it reports the entry and returns it as the call's usage, so the
+    /// spend reaches the run's accounting exactly once.
+    pub uncharged: Option<subagent::ChildSpend>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1343,6 +1368,9 @@ impl Default for EngineConfig {
             max_cost_usd: None,
             price_lookup: None,
             provider_lookup: None,
+            max_output_tokens: None,
+            output_limit_lookup: None,
+            spent_usd: 0.0,
             hooks: hooks::HookConfig::default(),
             resume_from_event: None,
             resume_skip_end: None,
@@ -1407,6 +1435,9 @@ impl std::fmt::Debug for EngineConfig {
             .field("max_cost_usd", &self.max_cost_usd)
             .field("price_lookup", &self.price_lookup.is_some())
             .field("provider_lookup", &self.provider_lookup.is_some())
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("output_limit_lookup", &self.output_limit_lookup.is_some())
+            .field("spent_usd", &self.spent_usd)
             .field("hooks", &self.hooks)
             .field("resume_from_event", &self.resume_from_event)
             .field("resume_skip_end", &self.resume_skip_end)

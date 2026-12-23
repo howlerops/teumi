@@ -610,6 +610,11 @@ const REGISTRY_WAIT: Duration = Duration::from_secs(2);
 /// the rows of sessions it has not decided about, which belong to another
 /// server or wait to be re-armed.
 fn persist(state: &ServerState) {
+    // Read-then-write under one process-wide lock: without it two persists
+    // could write in the opposite order of their reads and leave the older
+    // set of wakes on disk (S9). Never held across an await.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = match registry_path(state) {
         Ok(path) => path,
         Err(error) => {

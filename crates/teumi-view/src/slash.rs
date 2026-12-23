@@ -400,6 +400,44 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     },
 ];
 
+/// Commands only the NSH app (`app/`) serves, in its popup's order after
+/// the shared table. They are kept out of [`SLASH_COMMANDS`] because every
+/// client lists that table, and these act on the app's own view. The copy
+/// lives here so no client retypes it.
+pub const APP_COMMANDS: &[SlashSpec] = &[
+    SlashSpec {
+        name: "clear",
+        usage: "/clear",
+        about: "clear the transcript view (nothing is sent)",
+        aliases: &[],
+        scope: Scope::Client,
+    },
+    SlashSpec {
+        name: "context",
+        usage: "/context [drop]",
+        about: "what fills the context; drop: take old tool output out, no model call",
+        aliases: &[],
+        scope: Scope::Client,
+    },
+    SlashSpec {
+        name: "theme",
+        usage: "/theme [name]",
+        about: "pick a theme: oculus dark, oculus light or system",
+        aliases: &[],
+        scope: Scope::Client,
+    },
+];
+
+/// `/cloud`: the owner's Cloud screen, offered by the app's web target only
+/// (AGENTS.md divergence table, cloud runs).
+pub const CLOUD_COMMAND: SlashSpec = SlashSpec {
+    name: "cloud",
+    usage: "/cloud",
+    about: "cloud runs: github accounts, runs",
+    aliases: &[],
+    scope: Scope::Client,
+};
+
 /// Slash names only, canonical names only (for parsers). Aliases are
 /// reached through [`slash_lookup`].
 pub fn slash_names() -> Vec<&'static str> {
