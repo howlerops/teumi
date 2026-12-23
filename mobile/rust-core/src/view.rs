@@ -38,8 +38,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use teumi_protocol::{
-    ApprovalModeWire, ContextGaugeWire, Decision, LiveState, ModelWire, PendingApproval,
-    PersonaWire, PlanDecision, RuleWire, SessionMetaWire, TaskFileStat, WireRunSummary,
+    ApprovalModeWire, ConfigPatch, ContextGaugeWire, Decision, LiveState, ModelWire,
+    PendingApproval, PersonaWire, PlanDecision, RuleWire, SessionMetaWire, TaskFileStat,
+    WireRunSummary,
 };
 use teumi_types::{Effort, Phase, PlanItem, Role, SessionEvent, ToolActivity, ToolCall, Usage};
 use teumi_view::{
@@ -50,6 +51,71 @@ use uuid::Uuid;
 // ---------------------------------------------------------------------------
 // Parity constants — the exact shared words (AGENTS.md UI/UX parity contract)
 // ---------------------------------------------------------------------------
+
+/// Feedback as it would be posted, and the issues that may say it already.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackView {
+    pub title: String,
+    pub body: String,
+    pub matches: Vec<teumi_protocol::FeedbackMatch>,
+    /// Teumi can post it; otherwise a pick opens the browser.
+    pub can_post: bool,
+    pub note: String,
+}
+
+/// The settings changed in a session, in order. A change that sets nothing
+/// a later one leaves alone is dropped; two that overlap in part are both
+/// kept, because their order matters (a persona brings its own model).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ConfigChanges {
+    session: Option<Uuid>,
+    patches: Vec<ConfigPatch>,
+}
+
+impl ConfigChanges {
+    /// Records a change the server announced for `session`.
+    pub fn record(&mut self, session: Option<Uuid>, patch: &ConfigPatch) {
+        if self.session != session {
+            *self = Self {
+                session,
+                patches: Vec::new(),
+            };
+        }
+        let patch = ConfigPatch {
+            // Facts about the project and the session, not settings.
+            forget_command: None,
+            remembered: None,
+            secrets: None,
+            ..patch.clone()
+        };
+        let fields = Self::fields(&patch);
+        if fields.is_empty() {
+            return;
+        }
+        self.patches
+            .retain(|old| !Self::fields(old).is_subset(&fields));
+        self.patches.push(patch);
+    }
+
+    /// The changes of `session`; none when they are another session's.
+    pub fn of(&self, session: Option<Uuid>) -> Vec<ConfigPatch> {
+        if session.is_some() && self.session == session {
+            self.patches.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The settings a patch sets. Clearing the effort sets the effort.
+    fn fields(patch: &ConfigPatch) -> std::collections::BTreeSet<String> {
+        let Ok(serde_json::Value::Object(map)) = serde_json::to_value(patch) else {
+            return Default::default();
+        };
+        map.into_iter()
+            .map(|(name, _)| name.trim_start_matches("clear_").to_string())
+            .collect()
+    }
+}
 
 /// Decision labels for the approval sheet, in protocol order. The shared
 /// words (AGENTS.md invariant 1, `allow once / allow all / allow <tool> for
@@ -2415,6 +2481,12 @@ pub struct SessionViewModel {
     /// The session is held (`/pause`).
     #[serde(default)]
     pub paused: bool,
+    /// The feedback that waits for the user's pick (`feedback_draft`).
+    #[serde(default)]
+    pub feedback: Option<FeedbackView>,
+    /// What `ConfigChanged` changed in this session, for a restart.
+    #[serde(default)]
+    pub config_changes: ConfigChanges,
     /// The session's current persona (`LiveState.persona`, `ConfigPatch`).
     #[serde(default)]
     pub persona: Option<String>,
@@ -2698,6 +2770,13 @@ pub struct ViewModelSnapshot {
     /// The session is held (`/pause`); the running label says so too.
     #[serde(default)]
     pub paused: bool,
+    /// The feedback that waits for the user's pick (`/feedback`).
+    #[serde(default)]
+    pub feedback: Option<FeedbackView>,
+    /// The settings changed in this session, oldest first: a server keeps them
+    /// in memory only, so `/restart` hands them to the next one.
+    #[serde(default)]
+    pub config_changes: Vec<ConfigPatch>,
     /// The `/rewind` rows, and the line above them ([`rewind_note`]).
     #[serde(default)]
     pub rewinds: Vec<RewindRowView>,
@@ -2951,6 +3030,8 @@ impl ViewModelSnapshot {
             diff_seq: vm.diff_seq,
             side: vm.side.view(),
             paused: vm.paused,
+            feedback: vm.feedback.clone(),
+            config_changes: vm.config_changes.of(vm.session_id),
             rewinds: vm.rewind_points.iter().flatten().map(rewind_row).collect(),
             rewind_note: rewind_note(vm.rewind_points.as_deref()),
             task_rows: vm

@@ -887,10 +887,13 @@ fn apply(client: &RemoteClient, action: UiAction) {
         }),
         UiAction::Subtask(task) => with_session(client, |s| client.subtask(s, task)),
         UiAction::Diff(what) => with_session(client, |s| client.request_diff(s, what)),
+        UiAction::Page(page) => client.request_page(client.state().session_id, page),
+        UiAction::Feedback(text) => client.feedback(client.state().session_id, text),
+        UiAction::SendFeedback(issue) => client.send_feedback(client.state().session_id, issue),
         UiAction::Review(what) => with_session(client, |s| client.review(s, what)),
         UiAction::Pause => with_session(client, |s| client.pause(s, !client.state().paused)),
         // The host sets the quit flag and never forwards it.
-        UiAction::Exit => Ok(()),
+        UiAction::Exit | UiAction::Restart { .. } => Ok(()),
         UiAction::AuthStart(provider) => with_session(client, |s| client.auth_start(s, &provider)),
         UiAction::AuthReuse(provider) => with_session(client, |s| client.auth_reuse(s, &provider)),
         UiAction::SetKey(secret) => {

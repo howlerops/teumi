@@ -1625,6 +1625,51 @@ impl RemoteClient {
         ))
     }
 
+    /// Ask for a page; it lands in `state().diff`, as a diff does.
+    pub fn request_page(
+        &self,
+        session_id: Option<Uuid>,
+        page: teumi_protocol::PageKind,
+    ) -> Result<(), ClientError> {
+        self.clear_local_error();
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::PageReq { session_id, page },
+        ))
+    }
+
+    /// Prepare feedback about Teumi: `state().feedback` gets what would be
+    /// posted and the issues like it. Posts nothing.
+    pub fn feedback(&self, session_id: Option<Uuid>, text: String) -> Result<(), ClientError> {
+        self.clear_local_error();
+        self.shared.state.lock().unwrap().vm.feedback = None;
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Feedback { session_id, text },
+        ))
+    }
+
+    /// Post the draft in `state().feedback`: as a new issue, or as a comment
+    /// on `issue`.
+    pub fn send_feedback(
+        &self,
+        session_id: Option<Uuid>,
+        issue: Option<u32>,
+    ) -> Result<(), ClientError> {
+        let Some(draft) = self.shared.state.lock().unwrap().vm.feedback.take() else {
+            return Ok(());
+        };
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::SendFeedback {
+                session_id,
+                title: draft.title,
+                body: draft.body,
+                issue,
+            },
+        ))
+    }
+
     /// Hold the session's agents, or let them go on.
     pub fn pause(&self, session_id: Uuid, paused: bool) -> Result<(), ClientError> {
         self.send_frame(Frame::request(
@@ -2218,8 +2263,33 @@ fn fold_frame(shared: &Shared, frame: Frame) {
                 title,
                 rows: teumi_view::diff::diff_rows(&diff),
                 cut,
+                page: false,
             }));
             vm.diff_seq += 1;
+        }
+        Payload::Page { title, text } => {
+            vm.diff = Some(Arc::new(teumi_view::diff::DiffView {
+                title,
+                rows: teumi_view::diff::page_rows(&text),
+                cut: false,
+                page: true,
+            }));
+            vm.diff_seq += 1;
+        }
+        Payload::FeedbackDraft {
+            title,
+            body,
+            matches,
+            can_post,
+            note,
+        } => {
+            vm.feedback = Some(crate::view::FeedbackView {
+                title,
+                body,
+                matches,
+                can_post,
+                note: note.unwrap_or_default(),
+            });
         }
         Payload::HandoffReady { session_id, text } => {
             vm.last_note = Some(text);
@@ -2341,6 +2411,7 @@ fn fold_frame(shared: &Shared, frame: Frame) {
 /// Config labels update immediately; the server applies the patch to
 /// future turns only.
 fn apply_config(vm: &mut SessionViewModel, patch: &ConfigPatch) {
+    vm.config_changes.record(vm.session_id, patch);
     if let Some(model) = &patch.model {
         if !model.is_empty() {
             vm.last_note = Some(teumi_view::model_pinned_note(model));
@@ -3379,6 +3450,55 @@ mod tests {
             Payload::WorkspaceChanged { dirty: 0 },
         )]);
         assert!(!clean.status_line.contains('*'), "{}", clean.status_line);
+    }
+
+    #[test]
+    fn the_settings_changed_in_a_session_are_kept_for_a_restart() {
+        let session = Some(Uuid::from_u128(1));
+        let mut changes = crate::view::ConfigChanges::default();
+        let effort = |effort| ConfigPatch {
+            effort: Some(effort),
+            ..ConfigPatch::default()
+        };
+        let persona = ConfigPatch {
+            persona: Some("reviewer".into()),
+            provider: Some("anthropic".into()),
+            ..ConfigPatch::default()
+        };
+        let model = ConfigPatch {
+            model: Some("m".into()),
+            provider: Some("openai".into()),
+            ..ConfigPatch::default()
+        };
+        changes.record(session, &effort(Effort::High));
+        changes.record(session, &persona);
+        changes.record(session, &model);
+        changes.record(session, &effort(Effort::Low));
+        // Not a setting.
+        changes.record(
+            session,
+            &ConfigPatch {
+                secrets: Some(vec!["TOKEN".into()]),
+                ..ConfigPatch::default()
+            },
+        );
+        assert_eq!(
+            changes.of(session),
+            vec![persona, model, effort(Effort::Low)]
+        );
+        let cleared = ConfigPatch {
+            clear_effort: true,
+            ..ConfigPatch::default()
+        };
+        changes.record(session, &cleared);
+        assert_eq!(changes.of(session).last(), Some(&cleared));
+        assert_eq!(changes.of(session).len(), 3);
+
+        let other = Some(Uuid::from_u128(2));
+        assert_eq!(changes.of(other), vec![]);
+        changes.record(other, &cleared);
+        assert_eq!(changes.of(other), vec![cleared]);
+        assert_eq!(changes.of(None), vec![]);
     }
 
     #[test]

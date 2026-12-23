@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::chat::shown;
-use teumi_view::diff::{diff_notes_message, diff_row_text, DiffKind, DiffView};
+use teumi_view::diff::{diff_notes_message, diff_row_text, DiffKind, DiffRow, DiffView};
 
 /// App copy.
 pub const DIFF_TITLE: &str = "diff";
@@ -20,6 +20,11 @@ pub const DIFF_FORM_HINT: &str = "enter saves the note   esc cancels";
 pub const DIFF_DELETE_LABEL: &str = "delete note";
 pub const DIFF_SEND_LABEL: &str = "send notes";
 pub const DIFF_NEXT_LABEL: &str = "next file";
+
+/// The same screen with a page on it.
+pub const PAGE_READING: &str = "reading...";
+pub const PAGE_EMPTY: &str = "nothing here";
+pub const PAGE_HINT: &str = "] [ next, previous section   esc back";
 
 /// How a line is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,8 +58,42 @@ pub struct DiffPane {
     /// What the change is, with the number of notes on it.
     pub title: String,
     pub notes: usize,
+    /// Text to read, with no notes.
+    pub page: bool,
     /// In place of the rows: still reading, nothing changed, or why not.
     pub message: Option<String>,
+}
+
+/// The page with each long line on as many rows as it takes: the terminal's
+/// rows do not wrap.
+fn wrapped(view: &DiffView, cols: usize) -> DiffView {
+    let width = cols.saturating_sub(2).max(20);
+    let rows = view
+        .rows
+        .iter()
+        .flat_map(|row| {
+            // A list item goes on under its text.
+            let indent = if row.text.starts_with("- ") { "  " } else { "" };
+            wrap(&row.text, width, indent).into_iter().map(|text| DiffRow { text, ..row.clone() })
+        })
+        .collect();
+    DiffView { rows, ..view.clone() }
+}
+
+fn wrap(text: &str, width: usize, indent: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    for word in text.split(' ') {
+        let line = out.last_mut().expect("never empty");
+        if line.is_empty() {
+            line.push_str(word);
+        } else if line.chars().count() + 1 + word.chars().count() <= width {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            out.push(format!("{indent}{word}"));
+        }
+    }
+    out
 }
 
 /// The screen's state.
@@ -63,6 +102,7 @@ pub struct DiffState {
     /// The count of the last diff the screen has seen.
     seen: u64,
     waiting: bool,
+    page: bool,
     view: Option<Arc<DiffView>>,
     notes: BTreeMap<usize, String>,
     lines: Arc<Vec<DiffLine>>,
@@ -73,6 +113,12 @@ impl DiffState {
     /// A new change was asked for: the last one and its notes go.
     pub fn open(&mut self) {
         *self = Self { seen: self.seen, scroll: self.scroll + 1, waiting: true, ..Self::default() };
+    }
+
+    /// A page was asked for.
+    pub fn open_page(&mut self) {
+        self.open();
+        self.page = true;
     }
 
     pub fn close(&mut self) {
@@ -87,7 +133,13 @@ impl DiffState {
         self.seen = seq;
         if self.waiting {
             self.waiting = false;
-            self.view = diff.cloned();
+            self.view = diff.map(|view| {
+                if view.page && !crate::chat::WEB_CONTROLS {
+                    Arc::new(wrapped(view, crate::chat::term_cols()))
+                } else {
+                    view.clone()
+                }
+            });
             self.rebuild();
         }
     }
@@ -98,6 +150,10 @@ impl DiffState {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub fn takes_notes(&self) -> bool {
+        !self.page && !self.is_empty()
     }
 
     pub fn has_notes(&self) -> bool {
@@ -118,6 +174,9 @@ impl DiffState {
 
     /// Pins a note on a row; an empty one takes it off.
     pub fn set_note(&mut self, row: usize, note: &str) {
+        if self.page {
+            return;
+        }
         let note = note.trim();
         if note.is_empty() {
             self.notes.remove(&row);
@@ -161,15 +220,20 @@ impl DiffState {
             // The notes above it push it down.
             at: row + self.notes.range(..row).count(),
             scroll: self.scroll,
+            page: self.page,
             title: match notes {
-                0 => title,
-                1 => format!("{title}   1 note"),
-                n => format!("{title}   {n} notes"),
+                0 if self.page => title,
+                0 => format!("{DIFF_TITLE}: {title}"),
+                1 => format!("{DIFF_TITLE}: {title}   1 note"),
+                n => format!("{DIFF_TITLE}: {title}   {n} notes"),
             },
             notes,
             message: match (self.waiting, self.is_empty()) {
-                (true, _) => Some(error.unwrap_or(DIFF_READING).to_string()),
-                (false, true) => Some(DIFF_EMPTY.to_string()),
+                (true, _) => {
+                    let reading = if self.page { PAGE_READING } else { DIFF_READING };
+                    Some(error.unwrap_or(reading).to_string())
+                }
+                (false, true) => Some(if self.page { PAGE_EMPTY } else { DIFF_EMPTY }.to_string()),
                 (false, false) => None,
             },
         }
@@ -184,7 +248,7 @@ impl DiffState {
                     tone: match line.kind {
                         DiffKind::File => DiffTone::File,
                         DiffKind::Hunk | DiffKind::Info => DiffTone::Dim,
-                        DiffKind::Context => DiffTone::Plain,
+                        DiffKind::Context | DiffKind::Text => DiffTone::Plain,
                         DiffKind::Added => DiffTone::Added,
                         DiffKind::Removed => DiffTone::Removed,
                     },
@@ -236,6 +300,7 @@ diff --git a/b.rs b/b.rs
                 title: "uncommitted changes".into(),
                 rows: teumi_view::diff::diff_rows(diff),
                 cut: false,
+                page: false,
             })),
             diff_seq: seq,
             ..Default::default()
@@ -321,5 +386,37 @@ diff --git a/b.rs b/b.rs
         read(&mut nav, 2, "");
         assert_eq!(nav.view().diff.message.as_deref(), Some(DIFF_EMPTY));
         assert_eq!(nav.view().diff.notes, 0);
+    }
+
+    #[test]
+    fn a_page_wraps_scrolls_by_section_and_takes_no_notes() {
+        let mut nav = Nav::default();
+        nav.observe(&ViewModelSnapshot::default());
+        let kind = teumi_protocol::PageKind::ReleaseNotes;
+        assert_eq!(nav.apply(NavStep::OpenPage(kind)), [UiAction::Page(kind)]);
+        assert_eq!(nav.view().diff.message.as_deref(), Some(PAGE_READING));
+        let long = "word ".repeat(60);
+        let text = format!("# v2\n- {long}\n# v1\nold");
+        nav.observe(&ViewModelSnapshot {
+            diff_seq: 1,
+            diff: Some(Arc::new(DiffView {
+                title: "release notes".into(),
+                rows: teumi_view::diff::page_rows(&text),
+                page: true,
+                ..DiffView::default()
+            })),
+            ..ViewModelSnapshot::default()
+        });
+        let pane = nav.view().diff;
+        assert_eq!((pane.title.as_str(), pane.page), ("release notes", true));
+        assert!(pane.lines.len() > 5, "the long line wraps");
+        assert!(pane.lines[2].text.starts_with("  word"), "{:?}", pane.lines[2]);
+        nav.apply(NavStep::DiffFile(1));
+        assert_eq!(nav.view().diff.lines[nav.view().diff.at].text, "v1");
+        nav.apply(NavStep::OpenForm(crate::nav::FormKind::DiffNote));
+        assert!(nav.view().form.is_none());
+        assert!(nav.apply(NavStep::DiffSend).is_empty());
+        nav.apply(NavStep::Back);
+        assert_eq!(nav.top(), Screen::Chat);
     }
 }

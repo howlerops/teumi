@@ -252,6 +252,20 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Session,
     },
     SlashSpec {
+        name: "release-notes",
+        usage: "/release-notes",
+        about: "what the latest versions of Teumi changed",
+        aliases: &["changelog"],
+        scope: Scope::Server,
+    },
+    SlashSpec {
+        name: "feedback",
+        usage: "/feedback <text>",
+        about: "tell Teumi's makers: looks for an issue like it first, and posts only what you pick",
+        aliases: &[],
+        scope: Scope::Server,
+    },
+    SlashSpec {
         name: "diff",
         usage: "/diff [pull request, branch or commit]",
         about: "read a change here, pin notes on its lines and send them; bare: the uncommitted changes, or the branch",

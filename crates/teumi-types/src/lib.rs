@@ -13,6 +13,7 @@ pub mod instances;
 pub mod remember;
 pub mod secret;
 mod timestamp;
+pub mod update;
 pub use timestamp::{whole_days, Timestamp};
 
 /// Session identifier (uuid v4 at creation time).

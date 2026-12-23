@@ -33,7 +33,7 @@ use teumi_mobile_core::view::{
 
 use crate::diff::{
     DiffTone, DIFF_DELETE_LABEL, DIFF_FORM_HINT, DIFF_HINT, DIFF_NEXT_LABEL, DIFF_NOTE_LABEL,
-    DIFF_SEND_LABEL, DIFF_TITLE,
+    DIFF_SEND_LABEL, DIFF_TITLE, PAGE_HINT,
 };
 use crate::help::{HELP_TABS, HELP_VISIBLE};
 use crate::nav::{FormKind, NavStep, NavView, PickerRow, Screen};
@@ -385,7 +385,7 @@ fn diff_body(
         .flex_col()
         .when(!WEB_CONTROLS, |v| v.size_full())
         .child(
-            text(move || nav.with(|n| format!("{DIFF_TITLE}: {}", n.diff.title)))
+            text(move || nav.with(|n| n.diff.title.clone()))
                 .text_color(move || token_ink(style_token(Style::Bold))),
         )
         .child(when(
@@ -412,7 +412,9 @@ fn diff_body(
                 if WEB_CONTROLS {
                     diff_controls(nav, actions.clone()).into_element()
                 } else {
-                    text(DIFF_HINT).text_color(muted()).into_element()
+                    text(move || nav.with(|n| if n.diff.page { PAGE_HINT } else { DIFF_HINT }))
+                        .text_color(muted())
+                        .into_element()
                 }
             },
         ))
@@ -471,7 +473,7 @@ fn diff_controls(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> im
             move || tap(label, actions.clone(), UiAction::Nav(step.clone())),
         )
     };
-    let any: fn(&NavView) -> bool = |n| !n.diff.lines.is_empty();
+    let any: fn(&NavView) -> bool = |n| !n.diff.lines.is_empty() && !n.diff.page;
     let noted: fn(&NavView) -> bool =
         |n| n.diff.lines.get(n.diff.at + 1).is_some_and(|l| l.tone == DiffTone::Note);
     view()

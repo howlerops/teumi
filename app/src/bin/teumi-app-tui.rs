@@ -54,7 +54,11 @@ mod terminal {
         App,
     };
     use teumi_mobile_core::{default_socket_path, device_token_from_env};
-    use teumi_types::instances::{held_sessions, lease_holder, FileLock, ServerRecord};
+    use teumi_protocol::ConfigPatch;
+    use teumi_types::{
+        instances::{held_sessions, lease_holder, FileLock, ServerRecord},
+        update::{StagedUpdate, UPDATED_FROM_ENV, UPDATE_NOTICE_ENV},
+    };
     use uuid::Uuid;
 
     /// Ctrl+J (a raw line feed) and Ctrl+Enter are the newline keys: they
@@ -352,6 +356,17 @@ mod terminal {
                 dir("XDG_CONFIG_HOME").as_deref(),
             );
         }
+        // Read once and taken out: the server and the commands it runs are not
+        // the app these were meant for.
+        let mut given = [startup::RESTART_CONFIG_ENV, UPDATED_FROM_ENV, UPDATE_NOTICE_ENV]
+            .into_iter()
+            .map(|name| {
+                let value = std::env::var(name).ok().filter(|v| !v.is_empty());
+                std::env::remove_var(name);
+                value
+            });
+        let (restart_config, updated_from, notice) =
+            (given.next().flatten(), given.next().flatten(), given.next().flatten());
         let args = match startup::parse_args(std::env::args().skip(1)) {
             Ok(args) => args,
             Err(message) => {
@@ -363,6 +378,9 @@ mod terminal {
             println!("{}", startup::USAGE);
             return ExitCode::SUCCESS;
         }
+        teumi_app::chat::set_notice(updated_from.map(|_| updated_note()).or(notice));
+        let mut patches = startup::startup_patches(&args);
+        patches.extend(startup::restart_patches(restart_config.as_deref()));
         let env_url = teumi_types::brand::env_var("TEUMI_URL").filter(|s| !s.is_empty());
         let socket = default_socket_path();
         let data_dir = socket.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -381,13 +399,7 @@ mod terminal {
             folder: folder(&args).unwrap_or_default().into(),
             socket,
         };
-        let plan = startup::decide(&args, &env, startup::probe_ws, startup::probe_unix, || {
-            let env_bin = teumi_types::brand::env_var("TEUMI_BIN");
-            let path = std::env::var("PATH").ok();
-            startup::find_bin(env_bin.as_deref(), exe_dir().as_deref(), path.as_deref(), |p| {
-                p.is_file()
-            })
-        });
+        let plan = startup::decide(&args, &env, startup::probe_ws, startup::probe_unix, find_teumi);
         let device = device_token_from_env();
         let token = startup::resolve_token(
             args.token.as_deref(),
@@ -402,7 +414,7 @@ mod terminal {
         let (live, server) = match plan {
             Plan::Demo => (None, None),
             Plan::Connect { url, .. } => {
-                (Some(connect(&args, url, token, held_sessions(&sessions_dir))), None)
+                (Some(connect(&args, url, token, held_sessions(&sessions_dir), patches)), None)
             }
             Plan::Spawn { url, listen, socket, bin } => {
                 if socket.is_some() {
@@ -429,7 +441,7 @@ mod terminal {
                         }
                         drop(default_turn);
                         let held = held_sessions(&sessions_dir);
-                        (Some(connect(&args, url, token, held)), Some(child))
+                        (Some(connect(&args, url, token, held, patches)), Some(child))
                     }
                     Err(reason) => return fatal(&reason, &log),
                 }
@@ -439,13 +451,20 @@ mod terminal {
         if let (Some(live), Some(_)) = (live.as_ref(), server.as_ref()) {
             live.status.set_note(teumi_mobile_core::view::OWN_SERVER_NOTE);
         }
+        teumi_app::chat::set_owns_server(startup::owns_server());
         let outcome = run(live);
+        // What a restart takes along, but only from a server that forgets it.
+        let kept = startup::owns_server();
         // The app's own server stops here (unless --keep-server).
         drop(server);
-        let (outcome, session) = match outcome {
-            Ok((reason, session)) => (Ok(reason), session),
-            Err(e) => (Err(e), None),
+        let (outcome, session, changes) = match outcome {
+            Ok(Left { reason, session, changes }) => (Ok(reason), session, changes),
+            Err(e) => (Err(e), None, Vec::new()),
         };
+        if teumi_app::chat::restart_requested() && matches!(outcome, Ok(None)) {
+            let error = start_over(session, if kept { changes } else { Vec::new() });
+            eprintln!("teumi-app-tui: cannot start again: {error}");
+        }
         // The terminal is restored by now: the hint lands in the normal buffer.
         for line in exit_lines(session) {
             println!("{line}");
@@ -458,6 +477,60 @@ mod terminal {
                 ExitCode::FAILURE
             }
         }
+    }
+
+    /// Becomes a new app on the same session. It goes through `teumi app`,
+    /// which installs a waiting update first. Returns only when that fails.
+    fn start_over(session: Option<Uuid>, changes: Vec<ConfigPatch>) -> io::Error {
+        use std::os::unix::process::CommandExt as _;
+        let Some(teumi) = find_teumi() else {
+            return io::Error::new(io::ErrorKind::NotFound, "no teumi binary found");
+        };
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let mut command = std::process::Command::new(teumi);
+        command.arg("app").args(startup::restart_args(&args, session));
+        if let (false, Ok(json)) = (changes.is_empty(), serde_json::to_string(&changes)) {
+            command.env(startup::RESTART_CONFIG_ENV, json);
+        }
+        command.exec()
+    }
+
+    /// The `teumi` this app belongs to (see [`startup::find_bin`]).
+    fn find_teumi() -> Option<PathBuf> {
+        let env_bin = teumi_types::brand::env_var("TEUMI_BIN");
+        let path = std::env::var("PATH").ok();
+        startup::find_bin(env_bin.as_deref(), exe_dir().as_deref(), path.as_deref(), |p| {
+            p.is_file()
+        })
+    }
+
+    fn updated_note() -> String {
+        format!("updated to v{}: /release-notes", env!("CARGO_PKG_VERSION"))
+    }
+
+    /// Looks for a downloaded update that waits next to `teumi`, now and then
+    /// for as long as the app runs, and tells the composer about it once.
+    fn watch_for_update(wake: impl Fn() + Send + 'static) {
+        const EVERY: Duration = Duration::from_secs(30);
+        let Some(dir) = find_teumi()
+            .and_then(|teumi| teumi.canonicalize().ok())
+            .and_then(|teumi| teumi.parent().map(Path::to_path_buf))
+        else {
+            return;
+        };
+        std::thread::spawn(move || loop {
+            let ready = StagedUpdate::read(&dir)
+                .filter(|staged| staged.tag != concat!("v", env!("CARGO_PKG_VERSION")));
+            if let Some(staged) = ready {
+                teumi_app::chat::set_notice(Some(format!(
+                    "Teumi {} is ready: /restart to switch",
+                    staged.tag
+                )));
+                wake();
+                return;
+            }
+            std::thread::sleep(EVERY);
+        });
     }
 
     /// Shows `reason` on a full screen, waits for a key, and fails.
@@ -486,7 +559,13 @@ mod terminal {
 
     /// `held`: the sessions other windows have open, which `--continue` and a
     /// plain start pass over.
-    fn connect(args: &Args, url: String, token: Option<String>, held: Vec<Uuid>) -> Live {
+    fn connect(
+        args: &Args,
+        url: String,
+        token: Option<String>,
+        held: Vec<Uuid>,
+        startup: Vec<ConfigPatch>,
+    ) -> Live {
         session::spawn(LiveOptions {
             url,
             token,
@@ -495,7 +574,7 @@ mod terminal {
             cwd: folder(args),
             held,
             insecure_lan: args.insecure_lan,
-            startup: startup::startup_patches(args),
+            startup,
         })
         .unwrap_or_else(|e| panic!("cannot start the session driver: {e}"))
     }
@@ -521,10 +600,19 @@ mod terminal {
         Ok(())
     }
 
+    /// How the UI ended.
+    struct Left {
+        /// Why the driver stopped, when it did so on its own.
+        reason: Option<String>,
+        /// The session the app was on, for the resume hint.
+        session: Option<Uuid>,
+        /// The settings changed in it.
+        changes: Vec<ConfigPatch>,
+    }
+
     /// Runs the UI until Ctrl+C, Esc during a reconnect, or the driver's own
-    /// stop. `Ok(Some(reason))` when the driver stopped with a reason; the
-    /// session the app was on, for the resume hint.
-    fn run(live: Option<Live>) -> io::Result<(Option<String>, Option<Uuid>)> {
+    /// stop.
+    fn run(live: Option<Live>) -> io::Result<Left> {
         let status: Arc<Status> =
             live.as_ref().map(|live| Arc::clone(&live.status)).unwrap_or_default();
         let (mut host, client) = link();
@@ -538,6 +626,10 @@ mod terminal {
         host.restore_theme(teumi_app::theme::saved_installed());
         *teumi_app::CLIENT.lock().expect("client slot") = Some(client);
         let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let update_tx = wake_tx.clone();
+        watch_for_update(move || {
+            let _ = update_tx.send(());
+        });
         let mut options = AppOptions::default();
         options.wake = Some(Arc::new(move || {
             let _ = wake_tx.send(());
@@ -704,10 +796,10 @@ mod terminal {
                 Ok(RunEvent::Idle)
             })
         })();
-        let session = host.session();
+        let (session, changes) = (host.session(), host.config_changes());
         restore_terminal();
         result?;
-        Ok((status.fatal(), session))
+        Ok(Left { reason: status.fatal(), session, changes })
     }
 
     #[cfg(test)]
