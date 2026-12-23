@@ -102,6 +102,11 @@ pub const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
         "turn what worked in this session into a skill for next time",
         include_str!("skills/learn.md"),
     ),
+    (
+        "new-workflow",
+        "write a script that drives many agents, to run with /workflow",
+        include_str!("skills/new-workflow.md"),
+    ),
 ];
 
 /// Lookup a built-in skill's body by name.

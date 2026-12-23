@@ -51,6 +51,7 @@ pub(crate) mod speculative;
 pub mod subagent;
 pub mod team;
 pub mod testing;
+pub mod workflow;
 pub mod worktree;
 
 pub type Result<T> = std::result::Result<T, Error>;

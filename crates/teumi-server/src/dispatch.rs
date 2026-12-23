@@ -383,6 +383,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         }
         Payload::SkillsReq { session_id }
         | Payload::PageReq { session_id, .. }
+        | Payload::Workflow { session_id, .. }
         | Payload::ForgetFact { session_id, .. }
         | Payload::Feedback { session_id, .. }
         | Payload::SendFeedback { session_id, .. } => match session_id {
@@ -512,7 +513,7 @@ fn is_guest(ctx: &ConnCtx, trusted: bool) -> bool {
 /// payload that can make the model or a shell do something belongs here.
 fn acts_in(ctx: &ConnCtx, payload: &Payload) -> Option<SessionId> {
     match payload {
-        Payload::Submit { session_id, .. } => *session_id,
+        Payload::Submit { session_id, .. } | Payload::Workflow { session_id, .. } => *session_id,
         Payload::Steer { session_id, .. }
         | Payload::SteerAgent { session_id, .. }
         | Payload::Enqueue { session_id, .. }
@@ -996,6 +997,18 @@ async fn dispatch_frame(
                 Err(text) => error(request_id, text),
             };
             send(ctx, answer);
+        }
+        Payload::Workflow { session_id, text } => {
+            match crate::workflow::start(state, session_id, &text, guest).await {
+                Ok((id, text)) => {
+                    send(ctx, reply(request_id, Some(id), Payload::Note { text }));
+                    // Like Submit: who starts it watches it.
+                    if ctx.subscription.is_none() {
+                        attach(state, ctx, None, id).await;
+                    }
+                }
+                Err(text) => send(ctx, error(request_id, text)),
+            }
         }
         Payload::Review { session_id, what } => {
             answer_later(
@@ -2100,7 +2113,7 @@ fn queued_run_starter(state: std::sync::Weak<ServerState>) -> RunStarter {
     })
 }
 
-/// Build the run that continues a known session with `task`. Re-arms the
+/// Build the run that continues a known session with `task`. Sets the
 /// adoption pin, then wraps the task with the standing goal, exactly as a
 /// Submit to a known session always has. `has_events` picks resume (the
 /// log has events) over a fresh run in an empty `new_session` shell.
@@ -2110,10 +2123,11 @@ fn resume_run(
     attachments: Vec<teumi_core::Attachment>,
     has_events: bool,
 ) -> RunFuture {
-    // Re-arm the adoption pin: a known session always runs in itself, even
-    // when an earlier run already consumed the pin without writing an event
-    // (LG-e).
-    handle.rearm_adoption();
+    // An empty session is adopted by the run, even when an earlier one already
+    // consumed the pin without writing an event (LG-e). One with events is
+    // resumed by its id: a pin left there would hand the session to the first
+    // sub-agent of the run.
+    handle.set_adoption(!has_events);
     let id = handle.id;
     let engine = handle.engine_cell().clone();
     let goal = handle_goal(handle);
@@ -2908,7 +2922,7 @@ async fn submit(
 
 /// A session made empty by `new_session` takes its first task as its title,
 /// as a session made by `submit` does. A title the client chose stays.
-async fn name_new_session(state: &Arc<ServerState>, id: SessionId, task: &str) {
+pub(crate) async fn name_new_session(state: &Arc<ServerState>, id: SessionId, task: &str) {
     let unnamed = session_meta(state, id)
         .await
         .is_some_and(|meta| meta.title == NEW_SESSION_TITLE);
@@ -3184,6 +3198,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Handoff { .. } => "handoff",
         Payload::HandoffReady { .. } => "handoff_ready",
         Payload::Subtask { .. } => "subtask",
+        Payload::Workflow { .. } => "workflow",
         Payload::Review { .. } => "review",
         Payload::DiffReq { .. } => "diff_req",
         Payload::Diff { .. } => "diff",
@@ -4061,6 +4076,14 @@ mod tests {
                 [false, true, false, false],
             ),
             (
+                "workflow",
+                Payload::Workflow {
+                    session_id: Some(own),
+                    text: text(),
+                },
+                [false, true, false, false],
+            ),
+            (
                 "review",
                 Payload::Review {
                     session_id: own,
@@ -4198,6 +4221,7 @@ mod tests {
         "recap",
         "handoff",
         "subtask",
+        "workflow",
         "review",
         "diff_req",
         "page_req",

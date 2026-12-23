@@ -397,13 +397,18 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "btw" => UiAction::AskSide(args.to_string()),
         "subtask" if args.is_empty() => usage("subtask"),
         "subtask" => UiAction::Subtask(args.to_string()),
+        "workflow" | "workflows" if args.is_empty() => page(PageKind::Workflows),
+        "workflow" | "workflows" => UiAction::Workflow(args.to_string()),
+        "research" | "deep-research" if args.is_empty() => usage("research"),
+        "research" | "deep-research" => UiAction::Workflow(format!("research {args}")),
+        "new-workflow" if args.is_empty() => usage("new-workflow"),
         "loop" => UiAction::Timer(true, args.to_string()),
         "schedule" => UiAction::Timer(false, args.to_string()),
         "recap" => UiAction::Recap,
         "handoff" => UiAction::Handoff((!args.is_empty()).then(|| args.to_string())),
         "pause" => UiAction::Pause,
         // Skills the engine expands from the typed line.
-        "init" | "learn" => UiAction::Send(line.trim().to_string()),
+        "init" | "learn" | "new-workflow" => UiAction::Send(line.trim().to_string()),
         "goal" => UiAction::SetGoal(args.to_string()),
         "agent" | "persona" if args.is_empty() => {
             UiAction::Nav(NavStep::OpenPicker(PickerKind::Agent))
@@ -852,6 +857,12 @@ mod tests {
         assert_eq!(run("/loop x3 go"), UiAction::Timer(true, "x3 go".into()));
         assert_eq!(run("/schedule 9am go"), UiAction::Timer(false, "9am go".into()));
         assert_eq!(run("/subtask fix it"), UiAction::Subtask("fix it".into()));
+        assert_eq!(
+            run("/research why is it blue?"),
+            UiAction::Workflow("research why is it blue?".into())
+        );
+        assert_eq!(run("/workflow a b"), UiAction::Workflow("a b".into()));
+        assert!(matches!(run("/research"), UiAction::Notice(_)));
         assert!(matches!(run("/subtask"), UiAction::Notice(_)));
         assert_eq!(run("/handoff"), UiAction::Handoff(None));
         assert_eq!(run("/handoff the UI"), UiAction::Handoff(Some("the UI".into())));

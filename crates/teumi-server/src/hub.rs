@@ -394,7 +394,7 @@ pub struct SessionHandle {
     /// A `/rewind` is under way: no run may start.
     rewinding: AtomicBool,
     /// The shared broadcasting store, kept so a submit can re-arm the
-    /// adoption pin ([`rearm_adoption`](Self::rearm_adoption)).
+    /// adoption pin ([`set_adoption`](Self::set_adoption)).
     shared_store: Arc<dyn SessionStore>,
     /// The session's secrets (`/secret`); its engine's config, providers and
     /// store hold the same list.
@@ -533,18 +533,28 @@ impl SessionHandle {
         }
     }
 
-    /// Re-arm the adoption pin so the next engine `create_session` on this
-    /// handle adopts this session. The pin is single-use: after a first run
+    /// Set the adoption pin, with which the next engine `create_session` on
+    /// this handle adopts this session, or clear it. The pin is single-use: after a first run
     /// that wrote no event, a later submit on the still-empty session would
     /// otherwise open a second session id with no live handle (LG-e).
     /// Called before each submit to a known session; clones already taken
     /// by running engines keep their own store.
-    pub fn rearm_adoption(&self) {
+    pub fn set_adoption(&self, adopt: bool) {
         let mut engine = self.engine_cell();
         engine.store = self.secrets.guard_store(PinnedCreateStore::new(
             Arc::clone(&self.shared_store),
-            Some(self.id),
+            adopt.then_some(self.id),
         ));
+    }
+
+    /// The engine for agents the user starts beside the session's runs. A
+    /// session it creates is the agent's own, also while this one is empty
+    /// and waits to be adopted by its first run.
+    pub(crate) fn engine_beside(&self) -> Engine {
+        let mut engine = self.engine_cell().clone();
+        let store = PinnedCreateStore::new(Arc::clone(&self.shared_store), None);
+        engine.store = self.secrets.guard_store(store);
+        engine
     }
 
     /// Assign the next seq and broadcast. The seq lock spans the send so
@@ -629,18 +639,24 @@ impl SessionHandle {
 
     /// Room for one more `/subtask`, under `label`, until the slot drops.
     pub(crate) fn subtask_slot(self: &Arc<Self>, label: String) -> Result<SubtaskSlot, String> {
-        let mut subtasks = lock(&self.subtasks);
-        if subtasks.len() >= MAX_SUBTASKS {
+        let subtasks = lock(&self.subtasks);
+        let own = |label: &&String| !label.starts_with(teumi_types::WORKFLOW_AGENT);
+        if subtasks.iter().filter(own).count() >= MAX_SUBTASKS {
             return Err(format!(
                 "{MAX_SUBTASKS} subtasks are at work already; wait for one or stop one in /tasks"
             ));
         }
-        subtasks.push(label.clone());
         drop(subtasks);
-        Ok(SubtaskSlot {
+        Ok(self.beside(label))
+    }
+
+    /// The same for an agent of a workflow, which counts its own.
+    pub(crate) fn beside(self: &Arc<Self>, label: String) -> SubtaskSlot {
+        lock(&self.subtasks).push(label.clone());
+        SubtaskSlot {
             handle: Arc::clone(self),
             label,
-        })
+        }
     }
 
     /// Refuses what a `/subtask` at work would trip over.
@@ -678,8 +694,14 @@ impl SessionHandle {
     /// Deny the approvals that wait, but for those of a `/subtask`: it goes
     /// on without the run (caller holds `gate_order` and the seq lock).
     fn deny_parked_locked(&self, seq: &mut u64) {
+        self.deny_locked(seq, |agent| !self.is_subtask(agent));
+    }
+
+    /// Deny the approvals that wait and whose agent `whose` picks (caller
+    /// holds `gate_order` and the seq lock).
+    fn deny_locked(&self, seq: &mut u64, whose: impl Fn(Option<&str>) -> bool) {
         let mut asked = lock(&self.live_approval);
-        asked.retain(|ask| self.is_subtask(ask.agent.as_deref()));
+        asked.retain(|ask| !whose(ask.agent.as_deref()));
         let kept: Vec<String> = asked.iter().map(|ask| ask.request_id.clone()).collect();
         drop(asked);
         let mut denied = Vec::new();
@@ -1198,7 +1220,17 @@ impl SessionHandle {
     /// Stop one of this session's live sub-agents (H3d; see
     /// [`teumi_core::subagent::kill_agent`]). Errors when `agent` is not live.
     pub fn kill_agent(&self, agent: &str) -> Result<(), String> {
-        teumi_core::subagent::kill_agent(self.id, agent)
+        let label = teumi_core::subagent::kill_agent(self.id, agent)?;
+        self.withdraw_asks_of(&label);
+        Ok(())
+    }
+
+    /// Deny what the agent `label` asks right now: it is being stopped, and
+    /// would wait for the answer first.
+    pub(crate) fn withdraw_asks_of(&self, label: &str) {
+        let _order = lock(&self.gate_order);
+        let mut seq = lock(&self.seq);
+        self.deny_locked(&mut seq, |agent| agent == Some(label));
     }
 
     /// Queue a steer for the active run and echo it to subscribers. Holds

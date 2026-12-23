@@ -715,6 +715,13 @@ All additive.
   approvals at any time, and settles with `agent_finished`. Its result joins the
   conversation as a message that starts with `[subtask finished]`: at once
   between runs, before the next model request during one.
+- `Workflow { session_id?, text }` runs a script that drives many agents: its
+  name (or its path), then its arguments. Needs an idle session; without one it
+  makes a session, which a client that watches none is attached to, as with
+  `Submit`. Answered by a `Note`. The script is a background command of the
+  session (`jobs_changed`, `stop_job`). Its agents are swarm rows labelled
+  `workflow`, eight at once at most, which may ask for approvals at any time
+  and end with the script.
 - `Pause { session_id, paused }` holds the session's agent and every sub-agent
   before their next model request or tool call, or lets them go on. Refused
   while nothing runs. Every client gets `PauseChanged { paused }`, and

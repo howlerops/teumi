@@ -806,6 +806,16 @@ pub enum Payload {
     /// on when the session's run ends, and settles with `agent_finished`;
     /// the session's agent is told the result. Answered by a `note`.
     Subtask { session_id: Uuid, task: String },
+    /// Run a workflow, a script that drives many agents (`/workflow`): its
+    /// name, then its arguments. It is a background command of the session
+    /// (`jobs_changed`); its agents are swarm rows like a `subtask`. Needs an
+    /// idle session; without one it starts a new session, as `submit` does.
+    /// Answered by a `note`.
+    Workflow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        text: String,
+    },
     /// Have a change reviewed in a fresh context (`/review`), beside the
     /// session. `what` is what the user typed: `security` first looks for
     /// security problems only, then a pull request, a branch, a commit or a
@@ -1209,6 +1219,8 @@ pub enum PageKind {
     Debug,
     /// The MCP servers and how they stand (`/mcp`).
     Mcp,
+    /// The workflows that can run here (`/workflow`).
+    Workflows,
 }
 
 /// An issue that may already say what the feedback says.

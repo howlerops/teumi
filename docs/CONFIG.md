@@ -803,6 +803,8 @@ These are set for hooks and tool-hook children. Do not set them yourself. See
 [Hooks](#hooks) above: `TEUMI_EVENT`, `TEUMI_SESSION_ID`, `TEUMI_WORKING_DIR`,
 `TEUMI_TURN`, `TEUMI_MODEL`, `TEUMI_TOOL_CALLS`, `TEUMI_TOOL_NAME`,
 `TEUMI_TOOL_ARGS`, `TEUMI_TOOL_ARGS_TRUNCATED` and `TEUMI_TOOL_EXIT_CODE`.
+A workflow's script gets `TEUMI_WORKFLOW`, through which `teumi agent` reaches
+the session.
 
 ## Sandbox (command line only)
 
@@ -820,6 +822,7 @@ refuse to run while any sandbox is active.
 | `~/.config/teumi/config.toml` | Configuration file. |
 | `~/.config/teumi/env` | Saved provider keys, mode 0600, sourced at launch. |
 | `~/.teumi/sessions/` | Session transcripts, one JSONL file per session (`--sessions-dir`). |
+| `~/.teumi/workflows/`, `.teumi/workflows/` | Your workflows, everywhere and in this project (README, "Workflows"). |
 | `~/.teumi/memory/` | Workspace memory. Sits beside the sessions directory. |
 | `~/.teumi/daemon.sock` | Daemon socket. |
 | `~/.teumi/serve.sock` | Unix socket of `teumi serve`. |

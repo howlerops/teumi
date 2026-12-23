@@ -432,6 +432,9 @@ teumi auth add|login|set|status|logout
                                 # provider credentials (API keys + OAuth);
                                 #   auth set <provider> reads the key from
                                 #   stdin when the key arg is omitted or '-'
+teumi workflow                 # list the workflows; the app runs them (see below)
+teumi agent "<task>" [--with FILE] [--tools a,b]
+                                # in a workflow's script: one agent's answer
 teumi mcp info <name>          # tools with schema costs, resources, prompts
 teumi mcp read <name> <uri>    # read one resource from a configured server
 teumi eval [--models a,b] [--filter TEXT] [--suite mini|edit|long]
@@ -484,6 +487,38 @@ was killed outright leaves its worktrees behind; the next team run removes them
 for any team whose process has exited (identified by a marker file, never a
 delegate or user worktree). Its `team/<id>` branch is kept, since it holds work
 nobody landed; delete it with `git branch -D team/<id>` once you no longer want it.
+
+## Workflows
+
+A workflow is a script that drives many agents: work that repeats over a list,
+parts that can run side by side, a second agent that checks the first. Any
+script in `.teumi/workflows/` (this project) or `~/.teumi/workflows/`
+(everywhere) is one, in any language; its first comment line is what
+`/workflow` lists it with. Start it with `/workflow <name> <arguments>`, or any
+script by its path: `/workflow scripts/audit.sh src`.
+
+```sh
+# Look for missing tests, one agent per folder
+for dir in "$@"; do
+  teumi agent --name "$dir" --agent explore \
+    "Which public functions in $dir have no test? One per line, or NONE." > "/tmp/$$.${dir##*/}" &
+done
+wait
+cat /tmp/$$.* | teumi agent --tools "" --with - "Which five matter most, and why?"
+```
+
+`teumi agent "<task>"` runs one agent on the session's model, waits, and prints
+its answer; it fails when there is none. `--agent` picks one of `/agent`'s,
+`--tools read,grep` narrows its tools (`""`: none), `--with <file>` gives it a
+file to read first (`-`: the standard input), `--budget` caps its tokens (100k
+unless set) and `--name` names its row. Eight work at once, the others wait, and
+one workflow may start 200.
+
+The script runs in the background, in the project's folder; `/tasks` shows and
+stops it, and its agents stop with it. You can go on talking to the agent, which
+hears what the script printed last when it ends. `/new-workflow <what it should
+do>` has the agent write one. The one that comes with Teumi is `research`
+(`/research <question>`); a `research` of your own takes its place.
 
 ## Handoff between hosts
 
@@ -633,9 +668,10 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/rewind` | go back to before one of your messages: the conversation, the files or both, shell edits included. The message returns to the composer. What you leave stays in the list (also `/undo`, `/tree`) |
   | `/btw <question>` | ask on the side, also while a run goes on: answered from the conversation, never part of it. Enter asks on, Esc goes back, bare `/btw` reopens it |
   | `/subtask <task>` | a copy of the agent that knows the conversation does this in the background, next to whatever the agent does; stop or steer it like any sub-agent. Its result joins the conversation |
+  | `/research <question>` | deep research: agents look the parts of the question up side by side, another checks what they found against other sources, and the report goes to `research/`. Needs a [web search key](docs/CONFIG.md#web-search-keys) to be any good |
+  | `/workflow [name] [what to give it]` | run a script that drives many agents, in the background (see [Workflows](#workflows)); bare lists them |
+  | `/new-workflow <what it should do>` | have the agent write one |
   | `/handoff [focus]` | go on in a fresh session that starts from a summary of this one |
-  | `/loop [5m] [x10] <what to do> [until `<command>`]` | do it again and again: the command runs before each round, the agent sees what it said, and the loop ends when it succeeds. `5m` waits between rounds, `x10` is the most rounds (25 without a time). It also ends when you press Esc or three rounds fail in a row; `/loop` shows it, `/loop off` stops it |
-  | `/schedule <when> <what to do>` | once at a time (`30m`, `17:30`, `tomorrow 9:00`, `mon 9am`, `2027-01-04 8:00`) or again and again (`every 2h`, `daily 9:00`, `every fri 16:00`), in this session. `/schedule reset` goes on when the rate limit that stopped it ends. Teumi has to be open in the folder; what it missed once runs at the next start. A session has one loop or schedule |
   | ``/loop [5m] [x10] <what to do> until `<command>` `` | do it again and again: the command runs before each round, the agent sees what it said, and the loop ends when it succeeds. `5m` waits between rounds, `x10` is the most rounds (25 without a time). It also ends when you press Esc or three rounds fail in a row; `/loop` shows it, `/loop off` stops it |
   | `/schedule <when> <what to do>` | once at a time (`30m`, `17:30`, `tomorrow 9:00`, `mon 9am`, `2027-01-04 8:00`) or again and again (`every 2h`, `daily 9:00`, `every fri 16:00`), in this session. `/schedule reset` goes on when the rate limit that stopped it ends. Teumi has to be open in the folder; what it missed once runs at the next start. A session has one loop or schedule |
   | `/recap` | where the conversation stands, in one sentence |

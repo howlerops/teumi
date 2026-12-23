@@ -31,6 +31,7 @@ mod secret;
 mod toolbench;
 pub mod update;
 pub mod upgrade;
+mod workflow_cmd;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::collections::HashMap;
@@ -292,6 +293,17 @@ enum Command {
         #[command(subcommand)]
         action: AuthAction,
     },
+    /// List the workflows, or run one (the app does, for `/workflow <name>`).
+    Workflow {
+        /// The private folder through which its agents reach the session.
+        #[arg(long, hide = true)]
+        folder: Option<PathBuf>,
+        /// The workflow, then what it is given.
+        #[arg(trailing_var_arg = true)]
+        words: Vec<String>,
+    },
+    /// In a workflow's script: have an agent do one task and print its answer.
+    Agent(workflow_cmd::AgentArgs),
     /// Inspect configured MCP servers (tools with schema costs, resources,
     /// prompts) without running the agent.
     Mcp {
@@ -1178,6 +1190,18 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     // `teumi auth …` — subscription token management (Phase 5d X3).
     if let Some(Command::Auth { action }) = cli.command {
         return crate::auth::run_auth(action, cli.provider.map(|p| p.id())).await;
+    }
+
+    // Workflows need no provider here: the session's server has one.
+    match cli.command {
+        Some(Command::Workflow { folder, words }) => {
+            match workflow_cmd::run(&cli.working_dir, folder.as_deref(), &words)? {
+                0 => return Ok(()),
+                code => std::process::exit(code),
+            }
+        }
+        Some(Command::Agent(args)) => return workflow_cmd::agent(args),
+        _ => {}
     }
 
     // `teumi mcp add <preset>` — writes a preset server entry to config.toml.

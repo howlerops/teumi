@@ -999,7 +999,7 @@ async fn adoption_pin_is_rearmed_for_a_later_submit_on_an_empty_session() {
     assert_eq!(first.store.create_session("t").await.unwrap().id, meta.id);
 
     // A later submit on the still-empty session must land in that session.
-    handle.rearm_adoption();
+    handle.set_adoption(true);
     let second = handle.engine_cell().clone();
     assert_eq!(second.store.create_session("t").await.unwrap().id, meta.id);
 }

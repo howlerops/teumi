@@ -289,7 +289,9 @@ the transcript (`ViewModelSnapshot.side`), Enter asks on, and Esc or the web's
 `back to the conversation` control returns. A run goes on meanwhile, and its
 approvals still show. The client holds the side conversation until another
 session opens; bare `/btw` shows it again. `/subtask <task>` starts a copy of
-the agent, a row like any sub-agent. `/recap` answers with a note, `/handoff
+the agent, a row like any sub-agent. `/workflow <name>` and `/research
+<question>` start a script that drives many agents, rows like it (`/workflow`
+alone lists the scripts). `/recap` answers with a note, `/handoff
 [focus]` opens the fresh session when its summary is written, and `/pause`
 holds the session or lets it go on (`paused` on the status line).
 

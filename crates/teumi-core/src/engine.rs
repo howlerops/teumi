@@ -3786,6 +3786,32 @@ impl Engine {
         private: bool,
         limit: Option<std::time::Duration>,
     ) -> Result<UserShellOutcome> {
+        let how = match limit {
+            Some(limit) => serde_json::json!({ "timeout_ms": limit.as_millis() as u64 }),
+            None => serde_json::json!({}),
+        };
+        self.user_shell(session_id, command, private, how).await
+    }
+
+    /// [`Engine::run_user_shell`] that goes on in the background: a job of
+    /// the session (see [`crate::jobs`]), whose end the agent is told.
+    pub async fn start_user_shell(
+        &self,
+        session_id: SessionId,
+        command: &str,
+    ) -> Result<UserShellOutcome> {
+        let how = serde_json::json!({ "background": true });
+        self.user_shell(session_id, command, false, how).await
+    }
+
+    /// `args`: what the `bash` call says beside the command.
+    async fn user_shell(
+        &self,
+        session_id: SessionId,
+        command: &str,
+        private: bool,
+        mut args: serde_json::Value,
+    ) -> Result<UserShellOutcome> {
         let command = command.trim();
         if command.is_empty() {
             return Ok(UserShellOutcome::refused("usage: !<shell command>"));
@@ -3802,10 +3828,7 @@ impl Engine {
                 "no `bash` tool is registered; shell passthrough needs it",
             ));
         }
-        let mut args = serde_json::json!({ "command": command });
-        if let Some(limit) = limit {
-            args["timeout_ms"] = serde_json::json!(limit.as_millis() as u64);
-        }
+        args["command"] = serde_json::json!(command);
         // Checked before any hook runs, so a refused command never reaches
         // the hook either. `execute_tool` repeats the same check.
         if let Some(reason) = self.user_shell_refusal("bash", &args) {

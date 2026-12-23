@@ -198,7 +198,7 @@ pub async fn review(
     what: &str,
 ) -> Result<Payload, String> {
     let handle = opened(state, id).await?;
-    let engine = handle.engine_cell().clone();
+    let engine = handle.engine_beside();
     let dir = engine.config.working_dir.clone();
     let (focus, what) = match what.trim().split_once(char::is_whitespace) {
         Some((SECURITY, rest)) => (Focus::Security, rest),
@@ -258,7 +258,10 @@ pub async fn diff(state: &Arc<ServerState>, id: SessionId, what: &str) -> Result
 }
 
 /// The session's handle, when there is such a session and a model to ask.
-async fn opened(state: &Arc<ServerState>, id: SessionId) -> Result<Arc<SessionHandle>, String> {
+pub(crate) async fn opened(
+    state: &Arc<ServerState>,
+    id: SessionId,
+) -> Result<Arc<SessionHandle>, String> {
     match state.hub.provider_setup() {
         Some(setup) => Err(setup.reason),
         None => known(state, id).await,

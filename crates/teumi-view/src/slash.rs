@@ -224,6 +224,27 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Session,
     },
     SlashSpec {
+        name: "workflow",
+        usage: "/workflow [name] [what to give it]",
+        about: "run a script that drives many agents, in the background; bare lists them",
+        aliases: &["workflows"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "new-workflow",
+        usage: "/new-workflow <what it should do>",
+        about: "have the agent write a workflow of your own",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "research",
+        usage: "/research <question>",
+        about: "answer it from many web sources, checked against each other, as a report in research/",
+        aliases: &["deep-research"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
         name: "recap",
         usage: "/recap",
         about: "where the conversation stands, in one sentence",
@@ -732,7 +753,7 @@ mod tests {
         assert_eq!(suggestions("/rc"), vec!["remote-control"]);
         assert_eq!(suggestions("/log"), vec!["auth"]);
         assert_eq!(suggestions("/code"), vec!["review"]);
-        assert_eq!(suggestions("/work"), vec!["worktree"]);
+        assert_eq!(suggestions("/workt"), vec!["worktree"]);
         assert_eq!(suggestions("/q"), vec!["exit"]);
         assert_eq!(suggestions("?"), vec!["help"]);
         // Every command appears at most once for the empty token.

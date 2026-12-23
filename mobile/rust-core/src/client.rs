@@ -1606,6 +1606,15 @@ impl RemoteClient {
         ))
     }
 
+    /// Run a workflow; `text` is its name and arguments. Without a session it
+    /// starts one.
+    pub fn workflow(&self, session_id: Option<Uuid>, text: String) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Workflow { session_id, text },
+        ))
+    }
+
     /// Have a change reviewed beside the conversation; `what` is as typed
     /// after `/review`.
     pub fn review(&self, session_id: Uuid, what: String) -> Result<(), ClientError> {
