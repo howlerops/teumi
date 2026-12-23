@@ -1116,7 +1116,7 @@ fn a_sign_in_fallback_shows_as_a_bold_warning() {
 }
 
 #[test]
-fn your_message_and_the_answer_stand_out_from_what_is_said_on_the_way() {
+fn your_message_has_a_band_and_everything_said_to_you_is_bright() {
     use ratatui::style::{Color, Modifier};
     use teumi_app::term::ink::{set_terminal, Depth};
     let mut h = Harness::new();
@@ -1147,10 +1147,10 @@ fn your_message_and_the_answer_stand_out_from_what_is_said_on_the_way() {
     assert_eq!(buf.content[prompt_row * COLS as usize + 60].bg, prompt.bg, "{screen}");
     let (_, answer) = cell_of("The router is fixed.");
     assert_ne!(prompt.bg, answer.bg, "prompt has no band\n{screen}");
-    // Text before the steps is quieter than the answer, which is plain.
+    // What is said before more steps is as bright as the answer.
     let (_, said) = cell_of("Looking at the router now.");
     assert_eq!(answer.fg, Color::Reset);
-    assert_ne!(said.fg, answer.fg, "{screen}");
+    assert_eq!(said.fg, answer.fg, "{screen}");
 }
 
 /// What a finished turn did is one quiet line, and Ctrl+T opens all of it.
