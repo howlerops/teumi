@@ -1814,6 +1814,7 @@ dependencies = [
  "jiff",
  "libc",
  "png",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

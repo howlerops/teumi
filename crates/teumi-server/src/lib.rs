@@ -33,6 +33,7 @@ mod mcp;
 mod pages;
 pub mod pairing;
 pub mod rc;
+pub mod report;
 pub mod rewind;
 pub mod serve;
 mod share;

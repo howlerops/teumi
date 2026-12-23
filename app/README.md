@@ -310,6 +310,11 @@ takes it off, `s` sends the notes as one message. On the web a tap selects a
 line and the controls under the rows do the rest. Leaving with unsent notes
 asks first.
 
+`/guided-goal` is a skill whose interview ends with a `/goal` or `/loop` command
+on the reply's last line; the client puts it into the composer, unsent
+(`teumi_view::goal_command`). `/report` and `/report advice` open pages on the
+reader screen.
+
 `/release-notes` opens a page on the same screen, wrapped to the terminal and
 without notes. `/feedback <text>` opens a list: the issues that may say the same,
 a new issue, or nothing. Above it is the exact text; only a picked row posts.

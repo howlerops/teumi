@@ -141,6 +141,8 @@ struct MeteredStore {
     /// The session that started this child, when both work in one directory:
     /// a rewind of that session must know what the child's edits replaced.
     lead: Option<SessionId>,
+    /// The session that started this child, wherever either works.
+    owner: Option<SessionId>,
 }
 
 impl MeteredStore {
@@ -230,6 +232,9 @@ impl MeteredStore {
 impl SessionStore for MeteredStore {
     async fn create_session(&self, title: &str) -> Result<SessionMeta> {
         let meta = self.inner.create_session(title).await?;
+        if let Some(owner) = self.owner {
+            self.inner.set_agent_of(meta.id, owner).await?;
+        }
         self.meter
             .state
             .lock()
@@ -253,6 +258,10 @@ impl SessionStore for MeteredStore {
         pinned: Option<bool>,
     ) -> Result<SessionMeta> {
         self.inner.update_meta(id, title, pinned).await
+    }
+
+    async fn set_agent_of(&self, id: SessionId, lead: SessionId) -> Result<()> {
+        self.inner.set_agent_of(id, lead).await
     }
 
     async fn append_batch(&self, id: SessionId, events: &[SessionEvent]) -> Result<()> {
@@ -1429,6 +1438,7 @@ async fn run_child(
             inner: Arc::clone(&parent.store),
             meter: Arc::clone(&row.meter),
             lead,
+            owner: owner.session,
         }),
         config,
     };
@@ -1662,6 +1672,7 @@ pub async fn subtask(
         inner: Arc::clone(&parent.store),
         meter: Arc::clone(&row.meter),
         lead: Some(lead),
+        owner: Some(lead),
     });
     let told = format!(
         "[subtask] You are a copy of the agent above. The original goes on with the conversation \
@@ -3591,6 +3602,7 @@ mod forward_tests {
             inner: store.clone(),
             meter: Arc::default(),
             lead: Some(lead),
+            owner: Some(lead),
         };
         let id = child.create_session("child").await.unwrap().id;
         let task = SessionEvent::Task { text: "t".into() };

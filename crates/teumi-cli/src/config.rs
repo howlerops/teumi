@@ -632,6 +632,9 @@ pub struct VerifyConfig {
     /// spec-driven runs ([`teumi_core::SpecChecks`]).
     #[serde(default)]
     pub spec_checks: Option<SpecChecksSetting>,
+    /// `false`: a run is not sent back to what looks like a shortcut.
+    #[serde(default)]
+    pub corners: Option<bool>,
 }
 
 /// `[verify] spec_checks` value; `true` means `"auto"`, `false` `"off"`.

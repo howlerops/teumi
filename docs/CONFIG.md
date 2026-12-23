@@ -244,6 +244,7 @@ call on the diff.
 | Key | Type | Default | Effect |
 |---|---|---|---|
 | `command` | string | none | Shell command for the project's checks, for example `cargo test --quiet`. Registers the `verify` tool (not registered when empty or absent). After a run that changed files, the finish gate re-runs it and feeds failures back, for at most two rounds. |
+| `corners` | boolean | `true` | Before a run that changed files ends, Teumi reads the lines it added, without a model call: unfinished code (`todo!()`, "for now", "placeholder"), tests that are skipped or gone, checks switched off (`#[allow]`, `eslint-disable`, `--no-verify`), errors thrown away. What it finds goes back to the agent once, which does it properly or tells you in a sentence why it stays. Nothing found costs nothing. |
 | `spec_checks` | `"off"`, `"auto"`, `"always"` | `"auto"` | One extra turn on spec-driven runs. When a run that changed files is about to finish and the task cites a spec or contract, or a changed file's doc comment states rules, the model lists the spec rules the visible tests miss (at most 8), asserts them in a throwaway script under the OS temp dir (never in the repo), runs it, fixes any failure and replies in one line. It runs at most once per run, needs three turns and 10% of the token and spend budgets left, and does not count as a workspace change. `auto` skips it when an independent review runs anyway; `always` runs both. `true` means `auto`. |
 
 ## [compaction]
@@ -643,6 +644,38 @@ a symlink that points elsewhere is ignored.
 `AGENTS.md` and `CLAUDE.md` are loaded as before (first found wins) and are
 not affected. Each rule file is capped at 16 KB and all rule files together
 at 48 KB; a cut is marked `[truncated: ...]` in the prompt.
+
+**Rules heard only when broken.** `AGENTS.md` is paid for with every request. A
+rule in `.teumi/rules/<name>.md` (the project's) or `~/.teumi/rules/<name>.md`
+(yours) costs nothing until the agent breaks it:
+
+```markdown
+---
+match: \.unwrap\(\)
+on: edit
+files: src/**/*.rs
+---
+No unwrap outside tests: return the error with `?`.
+```
+
+- `match` is a regular expression (Rust's `regex`; `^` and `$` are line ends).
+- `on` says where it is looked for: `edit` (the default), the text an edit adds,
+  not what was there before; `command`, a `bash` command; `answer`, the final
+  answer.
+- `files` limits an `edit` rule: globs with commas or spaces between them. One
+  without `/` is about the file's name.
+
+An edit or command that breaks a rule is not made, and the agent gets the text
+under the `---`. Each rule speaks once per task: the same call made again goes
+through, so that a rule that does not fit cannot stop the work. What must never
+happen belongs under `[permissions] deny` instead. An answer that breaks a rule
+is asked for once more. `/memory` lists the rules and says why one cannot be
+used. Your own `!commands` are not checked, and the files are read as they are
+at each step, so a change needs no reload.
+
+**Rules for reviews.** `.teumi/review.md` is given to every `/review` reviewer
+(16 KB at most). `teumi eval climb .teumi/review.md --review --max-usd 5`
+improves it against the repository's past bugs.
 
 **Commands.** Each `.claude/commands/<name>.md` is a prompt template. A task
 that starts with `/<name>` is replaced by the file body, with every

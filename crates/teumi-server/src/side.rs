@@ -130,6 +130,9 @@ pub async fn subtask(
     if let Err(error) = state.store.update_meta(copy, Some(label), None).await {
         tracing::warn!(session = %copy, %error, "a subtask keeps its fork title");
     }
+    if let Err(error) = state.store.set_agent_of(copy, id).await {
+        tracing::warn!(session = %copy, %error, "a subtask counts twice in the totals");
+    }
     let engine = handle.engine_cell().clone();
     let note = format!("subtask started: {}", quoted(task));
     tokio::spawn(work(handle, engine, slot, copy, task.to_string()));
@@ -188,8 +191,6 @@ async fn settle(
 
 /// The word that makes a `/review` look for security problems only.
 const SECURITY: &str = "security";
-/// Bytes of a diff a reviewer reads.
-const REVIEW_DIFF_BYTES: usize = 200 * 1024;
 
 /// Start a reviewer on the change `what` names, beside the session.
 pub async fn review(
@@ -206,7 +207,7 @@ pub async fn review(
         _ => (Focus::Everything, what),
     };
     let (target, note) = changes::split_target(&dir, what).await;
-    let change = changes::read(&dir, &target, REVIEW_DIFF_BYTES).await?;
+    let change = changes::read(&dir, &target, review::MAX_DIFF_BYTES).await?;
     let label = subagent::child_label(teumi_types::REVIEW_AGENT, Some(&change.title), "");
     let slot = handle.subtask_slot(label)?;
     // Another commit's files are read from a checkout of their own.
@@ -218,13 +219,15 @@ pub async fn review(
         Focus::Security => "security review",
         Focus::Everything => "review",
     };
+    // The rules of the folder here, not of a change from elsewhere.
+    let rules = review::project_review_rules(&dir);
     let text = format!("{kind} started: {}", quoted(&change.title));
     tokio::spawn(async move {
         let done = subagent::target_review(
             &engine,
             id,
             &slot.label,
-            &review::target_review_prompt(&change, &note),
+            &review::target_review_prompt(&change, &rules, &note),
             focus,
             checkout.as_ref().map_or(dir.as_path(), Checkout::path),
             // Tests and builds run only on what is on disk here already.

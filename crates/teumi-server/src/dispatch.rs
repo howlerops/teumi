@@ -426,7 +426,8 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::AuthStart { .. }
         | Payload::AuthSetKey { .. }
         | Payload::PageReq {
-            page: teumi_protocol::PageKind::Cloud,
+            page: teumi_protocol::PageKind::Cloud
+ | teumi_protocol::PageKind::Report | teumi_protocol::PageKind::ReportAdvice,
             ..
         }
         // Its value would pass the bridge; without one, see below.

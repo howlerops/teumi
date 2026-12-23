@@ -1243,6 +1243,11 @@ pub enum PageKind {
     /// The owner's cloud runs and schedules (`/cloud`). Refused through a
     /// bridge.
     Cloud,
+    /// How the last week's work went, over all sessions (`/report`). Refused
+    /// through a bridge.
+    Report,
+    /// The same with a model's advice, which costs one request.
+    ReportAdvice,
 }
 
 /// An issue that may already say what the feedback says.

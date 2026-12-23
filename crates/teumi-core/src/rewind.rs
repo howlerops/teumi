@@ -332,6 +332,27 @@ fn plan_restores(
     Ok((restores, kept))
 }
 
+/// The files the last prompt's run changed, as text: path, what it held
+/// before, and what it holds now (`None`: it is gone).
+pub(crate) fn changed_since_last_prompt(
+    events: &[SessionEvent],
+    working_dir: &Path,
+) -> Vec<(String, String, Option<String>)> {
+    let prompt = |event: &SessionEvent| matches!(event, SessionEvent::Task { .. });
+    let start = events.iter().rposition(prompt).unwrap_or(0);
+    let Ok((changed, _)) = plan_restores(&events[start..], working_dir) else {
+        return Vec::new();
+    };
+    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    changed
+        .into_iter()
+        .map(|file| {
+            let now = file.now.and_then(|now| b64::decode(&now).ok()).map(text);
+            (file.path, file.content.map(text).unwrap_or_default(), now)
+        })
+        .collect()
+}
+
 /// Write every file, or none: a failure puts back the ones already written.
 fn write_all(restores: &[Restore]) -> crate::Result<()> {
     for (done, restore) in restores.iter().enumerate() {

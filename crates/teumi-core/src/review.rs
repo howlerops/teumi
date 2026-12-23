@@ -401,6 +401,10 @@ pub fn reviewer_bash_allowed(command: &str) -> Result<(), String> {
 
 // ---- `/review`: a change the user points at ------------------------------
 
+/// Bytes of a diff a `/review` reads.
+pub const MAX_DIFF_BYTES: usize = 200 * 1024;
+const MAX_REVIEW_RULES_BYTES: usize = 16 * 1024;
+
 /// What a `/review` looks for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Focus {
@@ -441,11 +445,26 @@ pub fn target_reviewer_system(focus: Focus) -> String {
     )
 }
 
-/// What the reviewer of a `/review` is asked. `note` is what the user added.
-pub fn target_review_prompt(change: &crate::changes::Change, note: &str) -> String {
+/// The project's own words to its reviewers, from `.teumi/review.md` of `dir`
+/// (`teumi eval climb --review` improves them against past bugs).
+pub fn project_review_rules(dir: &std::path::Path) -> String {
+    let file = dir.join(crate::brand::PROJECT_DIR_NAME).join("review.md");
+    crate::context::read_capped_file(&file, dir, MAX_REVIEW_RULES_BYTES).unwrap_or_default()
+}
+
+/// What the reviewer of a `/review` is asked. `rules` are the
+/// project's ([`project_review_rules`]), `note` is what the user added.
+pub fn target_review_prompt(change: &crate::changes::Change, rules: &str, note: &str) -> String {
     let mut out = format!("## The change: {}\n", change.title);
     if !change.about.trim().is_empty() {
         let _ = write!(out, "\nIts author says:\n{}\n", change.about.trim());
+    }
+    if !rules.trim().is_empty() {
+        let _ = write!(
+            out,
+            "\nWhat this project asks of its reviewers:\n{}\n",
+            rules.trim()
+        );
     }
     if !note.trim().is_empty() {
         let _ = write!(out, "\nThe user asks you to look at: {}\n", note.trim());

@@ -189,6 +189,13 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Session,
     },
     SlashSpec {
+        name: "guided-goal",
+        usage: "/guided-goal [rough idea]",
+        about: "a few questions, then a goal with a check that a long run works toward",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
         name: "plan",
         usage: "/plan [task]",
         about: "switch to the plan phase (read-only); with a task, plan it now",

@@ -347,7 +347,7 @@ enum Tok {
 
 /// Whole-string glob match. `slash_limits_star` is true for path tools,
 /// where `*` may not cross `/`.
-fn glob_match(pattern: &str, text: &str, slash_limits_star: bool) -> bool {
+pub(crate) fn glob_match(pattern: &str, text: &str, slash_limits_star: bool) -> bool {
     let mut toks = Vec::new();
     let mut chars = pattern.chars().peekable();
     while let Some(c) = chars.next() {

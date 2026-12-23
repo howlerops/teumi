@@ -327,6 +327,10 @@ pub struct SessionMeta {
     /// clean-up of old sessions leaves it alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    /// A sub-agent's session, and whose (additive). What it spent also stands
+    /// in that session's log, so totals over all sessions leave it out here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_of: Option<SessionId>,
 }
 
 /// Where a forked session came from: the parent session and the number of

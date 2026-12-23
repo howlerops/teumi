@@ -440,10 +440,16 @@ teumi mcp read <name> <uri>    # read one resource from a configured server
 teumi eval [--models a,b] [--filter TEXT] [--suite mini|edit|long]
             [--arms default,single,routed,pair,pair-fresh] [--repeats N]
                                 # mini-swe evals: verifier-scored task suite
+teumi eval review [--cases N] [--rules FILE] [--max-usd USD]
+                                # does /review find this repo's past bugs?
+                                #   without --max-usd it only lists them
+teumi eval climb <PROMPT> (--cases FILE [--judge CMD] | --review [N]) --max-usd USD [--rounds N]
+                                # improve a prompt against a score
 teumi router eval              # score the model router offline
 teumi bench [--models a,b] [--list] [--delay-ms N] [--json PATH]
                                 # compare models on the fixed task suite
 teumi usage [--last N]         # aggregate token/cost/cache-hit dashboard; subagent rows (the pair partner) priced at their own model, with a lead vs subagents split
+teumi report                   # how the last week went: what repeats, fails and costs
 teumi sessions [list]          # stored sessions with tokens + est. cost
 teumi sessions vacuum --older-than-days N [--dry-run]
                                   # delete stale sessions ([sessions] ttl_days in config)
@@ -562,7 +568,9 @@ switching branches, and restores the log. The cloud container accepts
 ## Memory, caching, compaction
 
 - **Memory (two tiers):** the workspace's `AGENTS.md` is loaded into the system prompt,
-  or `CLAUDE.md` when there is no `AGENTS.md`. The agent can persist durable facts with the
+  or `CLAUDE.md` when there is no `AGENTS.md`. Rules that need no place there go into
+  `.teumi/rules/*.md`: the agent hears of one only when it breaks it
+  ([docs/CONFIG.md](docs/CONFIG.md)). The agent can persist durable facts with the
   `remember` tool (available on demand), and every later session in the same workspace
   sees them. Memory is inspectable and forgettable (`teumi memory ...`), so nothing is silent.
   The file tools refuse to write `AGENTS.md`, `CLAUDE.md` and `.teumi/`; only a run you start
@@ -704,6 +712,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/recap` | where the conversation stands, in one sentence |
   | `/pause` | hold the agent and its sub-agents before their next step; again lets them go on |
   | `/review [security] [what]` | a reviewer in a fresh context reads the uncommitted changes, or a pull request, branch or commit, and its findings join the conversation, numbered, worst first: say which to fix |
+  | `/guided-goal [idea]` | not sure how to word it? The agent asks a few short questions and puts a `/goal` or `/loop` command into the message box, for you to read and send |
   | `/diff [what]` | read the same change here: `]` and `[` jump between files, `n` pins a note on a line, `s` sends the notes to the agent |
   | `/simplify [what]` | make the changed code smaller and clearer without changing what it does |
   | `/commit [what]` | commit what the agent changed, one commit per change, in the repo's message style; what you staged yourself is committed as it is |
@@ -715,6 +724,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/style [name]` | how answers are written: `concise`, `explanatory`, `learning`, or your own `output-styles/*.md` |
   | `/context` | what fills the context, part by part, and how much of it is old tool output. `/context drop` takes that output out without a model call; the log keeps it, and the newest results stay |
   | `/usage` | tokens, cache and cost of this session by model, sub-agents apart, and of the last days (also `/cost`) |
+  | `/report [advice]` | your last seven days on this machine, counted without a model: what you ask again and again, commands that fail, files that change most, the biggest sessions, and what to do about it. `advice` has a model read that page |
   | `/memory` | what the agent is told at the start and what it remembers; `/memory forget <title>` removes one memory |
   | `/todo` | the agent's whole list for this session, with what makes each step done |
   | `/debug` | versions, settings, tools and the last model calls with their time, tokens and cost |
@@ -784,6 +794,12 @@ harness overhead on a 50k-file repo. The runner and task generators are in `eval
 
 `teumi bench` compares models on a fixed task suite. `--list` prints the curated free-tier
 model list. `teumi eval` scores verifier-checked mini-swe tasks (see `evals/mini_swe.toml`).
+`teumi eval review` tests `/review` on this repository's own past bugs: it takes the commits
+whose subject says fix, finds the commit their lines came from, and has a reviewer read that
+commit without the fix in sight. `teumi eval climb` improves a prompt on test cases one change at a
+time and keeps a change only when it also holds on the third of the cases it was not made from;
+with `--review` the prompt is `.teumi/review.md`, the project's rules for `/review`. Both stop
+before `--max-usd` (list prices; a review may pass it by its last turn).
 `--suite long` runs many-file tasks (`evals/long_suite.toml`), and `--arms` compares the same
 tasks on one model (`single`), per-turn routing (`routed`) and pair mode with the model leading
 (`pair`, or `pair-fresh` for a new partner session per hand-off). The scorecard shows the resolved

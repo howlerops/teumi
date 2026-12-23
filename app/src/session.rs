@@ -436,8 +436,9 @@ impl Driver {
                 Err(reason) => self.client.note_local_error(reason),
             }
         }
-        // The message a rewind went back before is the user's to change and
-        // send again, unless they have typed something else.
+        // The message a rewind went back before, or the command an interview
+        // ended on, is the user's to change and send, unless they have typed
+        // something else.
         if let Some(prompt) = self.client.take_rewind_prompt() {
             if crate::chat::composer_text().trim().is_empty() {
                 crate::chat::offer_text(prompt);

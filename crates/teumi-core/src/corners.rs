@@ -1,0 +1,346 @@
+//! Cut corners in what a run changed (`[verify] corners`): code left
+//! unfinished, tests switched off or taken out, checks silenced. Found by
+//! reading the lines the run added, without a model call; the finish gate
+//! sends the agent back to them once.
+
+use crate::rewind::changed_since_last_prompt;
+use crate::SessionEvent;
+use std::collections::HashMap;
+use std::path::Path;
+
+/// Places named in one message.
+const MOST: usize = 12;
+/// Characters of a line shown.
+const LINE_CHARS: usize = 100;
+
+/// Files whose lines are read. Prose may well say TODO.
+const CODE: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "kts", "swift", "rb",
+    "php", "c", "h", "cc", "cpp", "hpp", "cs", "scala", "sh", "bash", "zsh", "vue", "svelte", "ex",
+    "exs", "lua", "dart", "zig", "sql",
+];
+
+/// Lowercase marks in an added line, and what they say.
+const MARKS: &[(&str, &[&str])] = &[
+    (
+        "not finished",
+        &[
+            "todo!(",
+            "unimplemented!(",
+            "notimplementederror",
+            "notimplementedexception",
+            "not implemented",
+            "not yet implemented",
+        ],
+    ),
+    (
+        "a test that does not run",
+        &[
+            "#[ignore",
+            "it.skip(",
+            "test.skip(",
+            "describe.skip(",
+            "xit(",
+            "xdescribe(",
+            "it.only(",
+            "test.only(",
+            "describe.only(",
+            "pytest.mark.skip",
+            "pytest.mark.xfail",
+            "unittest.skip",
+            "t.skip(",
+            "@disabled",
+            "@ignore",
+        ],
+    ),
+    (
+        "a check switched off",
+        &[
+            "#[allow(",
+            "eslint-disable",
+            "@ts-ignore",
+            "@ts-nocheck",
+            "@ts-expect-error",
+            "# type: ignore",
+            "# noqa",
+            "pylint: disable",
+            "//nolint",
+            "@suppresswarnings",
+            "rubocop:disable",
+            "biome-ignore",
+        ],
+    ),
+    (
+        "an error thrown away",
+        &[
+            "except: pass",
+            "catch {}",
+            "catch (e) {}",
+            "catch (_) {}",
+            "catch (err) {}",
+            "|| true",
+        ],
+    ),
+];
+
+/// The same in a comment, where they mean what they say.
+const COMMENT_MARKS: &[&str] = &[
+    "todo",
+    "fixme",
+    "xxx",
+    "hack",
+    "for now",
+    "placeholder",
+    "in a real implementation",
+    "in production,",
+    "simplified version",
+    "existing code",
+    "rest of the code",
+    "rest unchanged",
+];
+
+/// How a test starts, by language family.
+const TESTS: &[&str] = &[
+    "#[test]",
+    "#[tokio::test",
+    "def test_",
+    "it(",
+    "test(",
+    "func test",
+];
+
+/// One place that looks like a shortcut.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Corner {
+    /// `path:line`, or `path`.
+    at: String,
+    /// The line, when one is meant.
+    line: Option<String>,
+    why: String,
+}
+
+/// What the last prompt's run changed that looks like a shortcut.
+pub(crate) fn find(
+    events: &[SessionEvent],
+    working_dir: &Path,
+    commands: &[String],
+) -> Vec<Corner> {
+    let mut found = Vec::new();
+    for (path, before, after) in changed_since_last_prompt(events, working_dir) {
+        let known = Path::new(&path).extension().and_then(|e| e.to_str());
+        if known.is_some_and(|e| CODE.contains(&e.to_ascii_lowercase().as_str())) {
+            in_file(&path, &before, after.as_deref(), &mut found);
+        }
+    }
+    for command in commands.iter().filter(|c| c.contains("--no-verify")) {
+        found.push(Corner {
+            at: "a command".into(),
+            line: Some(shown(command)),
+            why: "it skipped the repository's checks".into(),
+        });
+    }
+    found
+}
+
+fn in_file(path: &str, before: &str, after: Option<&str>, found: &mut Vec<Corner>) {
+    let after_text = after.unwrap_or_default();
+    let gone = tests(before).saturating_sub(tests(after_text));
+    if gone > 0 {
+        let count = if gone == 1 {
+            "a test".into()
+        } else {
+            format!("{gone} tests")
+        };
+        found.push(Corner {
+            at: path.into(),
+            line: None,
+            why: match after {
+                Some(_) => format!("{count} fewer than before"),
+                None => format!("deleted, with {count} in it"),
+            },
+        });
+    }
+    // Lines that were there before are not this run's, wherever they stand.
+    let mut old: HashMap<&str, usize> = HashMap::new();
+    for line in before.lines() {
+        *old.entry(line.trim()).or_default() += 1;
+    }
+    for (i, line) in after_text.lines().enumerate() {
+        let line = line.trim();
+        if let Some(left) = old.get_mut(line).filter(|left| **left > 0) {
+            *left -= 1;
+            continue;
+        }
+        if let Some(why) = mark(line) {
+            found.push(Corner {
+                at: format!("{path}:{}", i + 1),
+                line: Some(shown(line)),
+                why: why.into(),
+            });
+        }
+    }
+}
+
+fn mark(line: &str) -> Option<&'static str> {
+    let lower = line.to_lowercase();
+    let known = MARKS
+        .iter()
+        .find(|(_, marks)| marks.iter().any(|mark| stands(&lower, mark)));
+    if let Some((why, _)) = known {
+        return Some(why);
+    }
+    let comment = ["//", "# ", "/*", "<!--", "-- "]
+        .iter()
+        .filter_map(|start| lower.find(start))
+        .min()
+        .map(|at| &lower[at..])
+        .or_else(|| lower.starts_with("* ").then_some(lower.as_str()))?;
+    COMMENT_MARKS
+        .iter()
+        .any(|mark| has_word(comment, mark))
+        .then_some("a comment that says it is not finished")
+}
+
+/// `mark` in `text`, not as the end of a longer word (`exit(` is no `xit(`).
+fn stands(text: &str, mark: &str) -> bool {
+    let word = mark.starts_with(char::is_alphanumeric);
+    text.match_indices(mark)
+        .any(|(at, _)| !word || !text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+}
+
+/// `mark` in `text`, not inside a longer word.
+fn has_word(text: &str, mark: &str) -> bool {
+    text.match_indices(mark).any(|(at, _)| {
+        let outside = |c: Option<char>| !c.is_some_and(char::is_alphanumeric);
+        outside(text[..at].chars().next_back()) && outside(text[at + mark.len()..].chars().next())
+    })
+}
+
+fn tests(text: &str) -> usize {
+    text.lines()
+        .filter(|line| {
+            let line = line.trim_start().to_lowercase();
+            TESTS.iter().any(|start| line.starts_with(start))
+        })
+        .count()
+}
+
+fn shown(line: &str) -> String {
+    let mut line: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((cut, _)) = line.char_indices().nth(LINE_CHARS) {
+        line.truncate(cut);
+        line.push_str("...");
+    }
+    line
+}
+
+/// What the agent is told.
+pub(crate) fn message(found: &[Corner]) -> String {
+    let mut text =
+        String::from("Before you finish: these places in your work look like shortcuts.\n");
+    for corner in found.iter().take(MOST) {
+        text.push_str(&format!("- {}: {}", corner.at, corner.why));
+        if let Some(line) = &corner.line {
+            text.push_str(&format!(": `{line}`"));
+        }
+        text.push('\n');
+    }
+    if found.len() > MOST {
+        text.push_str(&format!("- and {} more\n", found.len() - MOST));
+    }
+    text.push_str(
+        "Do properly what the task asked for there. What is right as it is stays: the task asked \
+         for it, or there is a good reason. Then check the rest of the original task the same \
+         way, and reply with what you changed and, for what stayed, one sentence that tells the \
+         user why. No recap.",
+    );
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn whys(path: &str, before: &str, after: Option<&str>) -> Vec<String> {
+        let mut found = Vec::new();
+        in_file(path, before, after, &mut found);
+        let line = |c: Corner| format!("{}: {}", c.at, c.why);
+        found.into_iter().map(line).collect()
+    }
+
+    #[test]
+    fn only_what_was_added_counts() {
+        let before = "fn a() {\n    // TODO: later\n    todo!()\n}\n";
+        assert!(whys("a.rs", before, Some(&format!("fn b() {{}}\n{before}"))).is_empty());
+        assert_eq!(
+            whys(
+                "a.rs",
+                before,
+                Some(&format!("{before}fn b() {{\n    todo!()\n}}\n"))
+            ),
+            ["a.rs:6: not finished"]
+        );
+    }
+
+    #[test]
+    fn the_usual_shortcuts_are_seen() {
+        for (line, why) in [
+            ("raise NotImplementedError", "not finished"),
+            ("throw new Error('Not implemented')", "not finished"),
+            ("#[ignore = \"flaky\"]", "a test that does not run"),
+            ("it.skip('adds', () => {})", "a test that does not run"),
+            ("let x = y as any; // @ts-ignore", "a check switched off"),
+            ("try { go() } catch (e) {}", "an error thrown away"),
+            (
+                "x = 1  # placeholder",
+                "a comment that says it is not finished",
+            ),
+            (
+                " * For now this returns nothing",
+                "a comment that says it is not finished",
+            ),
+        ] {
+            assert_eq!(mark(line.trim()), Some(why), "{line}");
+        }
+        for line in [
+            "let todo = list.pop();",
+            "// the todolist is sorted",
+            "exit(0)",
+            "let rest = list.skip(2);",
+            "submit(form)",
+            "// hacking is not allowed here",
+            "fn placeholder() -> String",
+        ] {
+            assert_eq!(mark(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn tests_that_are_gone_are_named() {
+        let two = "#[test]\nfn a() {}\n#[test]\nfn b() {}\n";
+        assert_eq!(
+            whys("t.rs", two, Some("#[test]\nfn a() {}\n")),
+            ["t.rs: a test fewer than before"]
+        );
+        assert_eq!(
+            whys("t.rs", two, None),
+            ["t.rs: deleted, with 2 tests in it"]
+        );
+        assert!(whys("t.rs", two, Some(&format!("// moved\n{two}"))).is_empty());
+    }
+
+    #[test]
+    fn a_long_list_is_cut() {
+        let corner = |i| Corner {
+            at: format!("a.rs:{i}"),
+            line: Some("x".into()),
+            why: "y".into(),
+        };
+        let text = message(&(0..20).map(corner).collect::<Vec<_>>());
+        assert!(
+            text.contains("- a.rs:11: y: `x`") && text.contains("and 8 more"),
+            "{text}"
+        );
+        assert!(!text.contains("a.rs:12"));
+    }
+}

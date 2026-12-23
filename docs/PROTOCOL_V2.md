@@ -781,6 +781,9 @@ All additive. `session_id` is absent before the first message of a client.
   - `memory`: the instruction files and the remembered facts;
   - `todo`: the agent's list in full;
   - `debug`: versions, settings, tools and the last model calls;
+  - `report`: the last seven days over all sessions, counted; `report_advice`:
+    the same with a model's advice, one request. Both only for the owner's
+    own clients: they show other sessions' titles and messages;
   - `mcp`: the MCP servers, how each stands and its tools.
 - `DropOutput { session_id }` takes old tool output out of what the model reads,
   without a model call. The newest five results, short ones, and those of

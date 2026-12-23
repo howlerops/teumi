@@ -23,6 +23,7 @@ pub mod changes;
 pub mod compact;
 pub mod context;
 pub mod context_use;
+mod corners;
 pub mod credential_overlay;
 pub mod delegation;
 pub mod engine;
@@ -42,6 +43,7 @@ pub mod permissions;
 pub mod remembered;
 pub mod review;
 pub mod rewind;
+pub mod rules;
 pub mod sandbox;
 pub mod secrets;
 mod side;
@@ -403,6 +405,9 @@ pub trait SessionStore: Send + Sync {
         title: Option<String>,
         pinned: Option<bool>,
     ) -> Result<SessionMeta>;
+    /// Record that `id` is the session of a sub-agent of `lead`. Required, for
+    /// the same reason.
+    async fn set_agent_of(&self, id: SessionId, lead: SessionId) -> Result<()>;
     /// Append many events under ONE meta write (fork of a large session:
     /// per-event appends meant O(n) tiny meta rewrites - cycle-2 audit
     /// H5). Default: loop [`Self::append`].
@@ -1096,6 +1101,9 @@ pub struct EngineConfig {
     pub resume_skip_ranges: Vec<(u64, u64)>,
     /// Force one self-check turn before ending when no verify tool exists.
     pub self_check_on_finish: bool,
+    /// `[verify] corners`: one more turn when what a run added looks like a
+    /// shortcut (unfinished code, tests or checks switched off).
+    pub catch_corners: bool,
     /// `[verify] spec_checks`: one scratch-script turn on spec-driven runs
     /// (see [`SpecChecks`]). Default [`SpecChecks::Off`].
     pub spec_checks: SpecChecks,
@@ -1377,6 +1385,7 @@ impl Default for EngineConfig {
             resume_skip_end: None,
             resume_skip_ranges: Vec::new(),
             self_check_on_finish: false,
+            catch_corners: false,
             spec_checks: SpecChecks::Off,
             bash_interceptor: true,
             shell_preflight: false,

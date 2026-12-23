@@ -1952,6 +1952,31 @@ pub fn titled(event: &ToolEvent, calls: &BTreeMap<String, ToolCall>) -> ToolEven
 /// fold into one `✓ n done` row.
 pub const TODO_MAX_ITEMS: usize = 6;
 
+/// The command a `/guided-goal` interview ended on, which the user starts
+/// themself: the last line of its latest answer, when that is one.
+pub fn goal_command(history: &[RenderedRow]) -> Option<String> {
+    let interview = |row: &RenderedRow| matches!(&row.entry, TranscriptEntry::Task { text } if text.starts_with("/guided-goal"));
+    let answer = history.iter().rev().find_map(|row| match &row.entry {
+        TranscriptEntry::Assistant { text } => Some(text),
+        _ => None,
+    })?;
+    // A model may put it into a code block all the same.
+    let line = answer
+        .trim_end()
+        .trim_end_matches('`')
+        .trim_end()
+        .lines()
+        .next_back()?
+        .trim();
+    let command = ["/loop ", "/goal "].iter().any(|c| line.starts_with(c));
+    if !command || !history.iter().any(interview) {
+        return None;
+    }
+    // The cut above took the backtick that closes `until`.
+    let open = line.matches('`').count() % 2 == 1;
+    Some(format!("{line}{}", if open { "`" } else { "" }))
+}
+
 /// The live todo list for the composer: the newest plan the model wrote
 /// with its `plan` tool, as a `Plan n/m` title then one row per item (the
 /// shared marks of `teumi_view::plan_lines`, without the done criteria).
@@ -4516,6 +4541,39 @@ mod tests {
             vec!["+ 1", "+ 2", "\u{2026} 3 more lines"]
         );
         assert!(approval_preview("bash", &serde_json::json!({"command": "ls"}), 6).is_empty());
+    }
+
+    #[test]
+    fn an_interview_ends_on_a_command_to_send() {
+        let row = |entry| RenderedRow {
+            entry,
+            lines: Vec::new(),
+        };
+        let talk = |first: &str, answer: &str| {
+            let task = |text: &str| row(TranscriptEntry::Task { text: text.into() });
+            let text = answer.to_string();
+            goal_command(&[
+                task(first),
+                task("yes"),
+                row(TranscriptEntry::Assistant { text }),
+            ])
+        };
+        let command = "/loop x5 all green, only src/ until `cargo test`";
+        for answer in [
+            format!("Done means green.\n\n{command}"),
+            format!("Done.\n```\n{command}\n```\n"),
+        ] {
+            assert_eq!(
+                talk("/guided-goal tests", &answer).as_deref(),
+                Some(command)
+            );
+        }
+        assert_eq!(
+            talk("/guided-goal", "ok\n/goal ship it").as_deref(),
+            Some("/goal ship it")
+        );
+        assert_eq!(talk("/guided-goal", "Which folder?"), None);
+        assert_eq!(talk("fix it", command), None, "only after an interview");
     }
 
     #[test]

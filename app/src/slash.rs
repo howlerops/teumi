@@ -132,6 +132,13 @@ pub const LOCAL: &[Entry] = &[
         ),
     },
     Entry {
+        name: Cow::Borrowed("report"),
+        usage: Cow::Borrowed("/report [advice]"),
+        about: Cow::Borrowed(
+            "how your last week went, counted on this machine; `advice` has a model read it",
+        ),
+    },
+    Entry {
         name: Cow::Borrowed("mcp"),
         usage: Cow::Borrowed("/mcp [login <name> | logout <name> | reconnect]"),
         about: Cow::Borrowed("the MCP servers: which run, their tools, and signing in to them"),
@@ -388,6 +395,9 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "subtask" => UiAction::Subtask(args.to_string()),
         "workflow" | "workflows" if args.is_empty() => page(PageKind::Workflows),
         "workflow" | "workflows" => UiAction::Workflow(args.to_string()),
+        "report" if args.is_empty() => page(PageKind::Report),
+        "report" if args == "advice" => page(PageKind::ReportAdvice),
+        "report" => usage("report"),
         "cloud" if WEB_CONTROLS => UiAction::Nav(NavStep::Open(Screen::Cloud)),
         "cloud" if args.is_empty() => page(PageKind::Cloud),
         "cloud" => UiAction::Cloud(args.to_string()),
@@ -400,7 +410,7 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "handoff" => UiAction::Handoff((!args.is_empty()).then(|| args.to_string())),
         "pause" => UiAction::Pause,
         // Skills the engine expands from the typed line.
-        "init" | "learn" | "new-workflow" => UiAction::Send(line.trim().to_string()),
+        "init" | "learn" | "new-workflow" | "guided-goal" => UiAction::Send(line.trim().to_string()),
         "goal" => UiAction::SetGoal(args.to_string()),
         "agent" | "persona" if args.is_empty() => {
             UiAction::Nav(NavStep::OpenPicker(PickerKind::Agent))

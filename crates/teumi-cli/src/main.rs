@@ -20,7 +20,9 @@ mod handoff_furrow;
 pub mod onboarding;
 use daemon as teumi_daemon;
 pub mod auth;
+mod bug_cases;
 mod checksums;
+mod climb;
 pub mod config;
 mod error_line;
 pub mod evals;
@@ -132,6 +134,48 @@ impl ApprovalChoice {
     }
 }
 
+/// `teumi eval review` and `teumi eval climb`.
+#[derive(clap::Subcommand, Clone, Debug)]
+enum EvalWhat {
+    /// Test /review on bugs this repository once had: does it find them in the
+    /// commits that brought them in? Without --max-usd it only lists them.
+    Review {
+        /// The most it may spend, in dollars at list prices.
+        #[arg(long)]
+        max_usd: Option<f64>,
+        /// How many past bugs.
+        #[arg(long, default_value_t = 10)]
+        cases: usize,
+        /// Rules for the reviewer to test (default: .teumi/review.md).
+        #[arg(long)]
+        rules: Option<PathBuf>,
+    },
+    /// Make a prompt file score better: one change at a time, kept only when
+    /// it also holds on cases it was not made from. Writes a copy beside it.
+    Climb {
+        /// The prompt; with --review the rules for reviews.
+        prompt: PathBuf,
+        /// The most it may spend, in dollars at list prices.
+        #[arg(long)]
+        max_usd: f64,
+        /// Test cases, one JSON object a line: {"input": "...", "expect":
+        /// "words the answer must have"}.
+        #[arg(long, required_unless_present = "review")]
+        cases: Option<PathBuf>,
+        /// A shell command that judges an answer: it reads the answer, knows
+        /// $EVAL_INPUT and $EVAL_EXPECT, and prints 0 to 1 or exits 0 for good.
+        #[arg(long, requires = "cases")]
+        judge: Option<String>,
+        /// Score against this many past bugs, as `teumi eval review` does.
+        #[arg(long, value_name = "BUGS", num_args = 0..=1, default_missing_value = "12",
+              conflicts_with = "cases")]
+        review: Option<usize>,
+        /// Changes to try.
+        #[arg(long, default_value_t = 8)]
+        rounds: u32,
+    },
+}
+
 #[derive(Subcommand, Clone)]
 enum Command {
     /// Team mode: plan the task into up to N independent items, run each in
@@ -194,6 +238,8 @@ enum Command {
         /// Run each task this many times per arm and model.
         #[arg(long, default_value_t = 1)]
         repeats: u32,
+        #[command(subcommand)]
+        what: Option<EvalWhat>,
     },
     /// Upgrade the binary from the latest GitHub release.
     Upgrade {
@@ -401,6 +447,9 @@ enum Command {
         /// The session id (`teumi sessions list` prints them).
         session: String,
     },
+    /// How the last week's work went, counted from the sessions saved on this
+    /// machine: what repeats, what fails, where the money went. No model call.
+    Report,
     /// Aggregate token/cost dashboard across sessions (provider-reported
     /// usage, catalog-priced costs, cache-hit rates).
     Usage {
@@ -845,6 +894,7 @@ fn runs_without_config(command: Option<&Command>) -> bool {
                 | Command::Memory { .. }
                 | Command::Traces { .. }
                 | Command::Usage { .. }
+                | Command::Report
         )
     )
 }
@@ -1020,6 +1070,13 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         return run_traces(&sessions_dir, session).await;
     }
     // `teumi usage` — the aggregate dashboard (Phase-2a D1).
+    if let Some(Command::Report) = cli.command {
+        let store = teumi_store::JsonlSessionStore::new(&sessions_dir);
+        let now = teumi_types::Timestamp::now();
+        let text = teumi_server::report::text(&store, now).await;
+        println!("{}", text.map_err(|e| anyhow::anyhow!(e))?.trim_end());
+        return Ok(());
+    }
     if let Some(Command::Usage { last }) = cli.command {
         return run_usage(&sessions_dir, last).await;
     }
@@ -1046,8 +1103,12 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         delay_ms,
         arms,
         repeats,
+        what,
     }) = cli.command.clone()
     {
+        if let Some(what) = what {
+            return run_eval_of(&cli, &cfg, what).await;
+        }
         return crate::evals::run_evals(
             &cli,
             &cfg,
@@ -1630,6 +1691,54 @@ fn build_agent_with(
     build_agent_opt(cli, cfg, interactive, sinks, mcp, false)
 }
 
+/// `teumi eval review | climb`. Their sessions go to a folder that leaves with
+/// the run, not to the user's.
+async fn run_eval_of(cli: &Cli, cfg: &config::Config, what: EvalWhat) -> anyhow::Result<()> {
+    let dir = &cli.working_dir;
+    let max_usd = match &what {
+        EvalWhat::Review { max_usd, .. } => *max_usd,
+        EvalWhat::Climb { max_usd, .. } => Some(*max_usd),
+    };
+    let sessions = tempfile::tempdir()?;
+    let paid = match max_usd {
+        None => None,
+        Some(max_usd) => {
+            let sinks = AgentSinks::for_mode(RunMode::HEADLESS);
+            let mut engine = build_agent_with(cli, cfg, false, sinks, &[])?.engine;
+            engine.store = Arc::new(JsonlSessionStore::new(sessions.path()));
+            let plan = climb::Plan::new(&engine, max_usd)?;
+            Some((engine, plan))
+        }
+    };
+    match (what, &paid) {
+        (EvalWhat::Review { cases, rules, .. }, paid) => {
+            let paid = paid.as_ref().map(|(engine, plan)| (engine, plan));
+            climb::run_review(paid, dir, cases, rules.as_deref()).await
+        }
+        (
+            EvalWhat::Climb {
+                prompt,
+                cases,
+                judge,
+                review,
+                rounds,
+                ..
+            },
+            Some((engine, plan)),
+        ) => {
+            let from = match (&cases, review) {
+                (Some(cases), _) => climb::Source::File {
+                    cases,
+                    judge: judge.as_deref(),
+                },
+                (None, bugs) => climb::Source::PastBugs(bugs.unwrap_or_default()),
+            };
+            climb::run_climb(engine, plan, &prompt, from, rounds, dir).await
+        }
+        (EvalWhat::Climb { .. }, None) => anyhow::bail!("--max-usd is needed"),
+    }
+}
+
 /// [`build_agent_with`] that can build an engine with NO provider
 /// (`allow_no_provider`): `teumi serve` uses it so the app can open its
 /// first-run setup instead of the server exiting 1. The engine then names
@@ -1913,6 +2022,7 @@ fn build_agent_opt(
         approver: sinks.approver,
         async_router,
         self_check_on_finish: true,
+        catch_corners: cfg.verify.as_ref().and_then(|v| v.corners).unwrap_or(true),
         spec_checks: cfg
             .verify
             .as_ref()
@@ -4941,6 +5051,11 @@ async fn run_usage(sessions_dir: &Path, last: Option<usize>) -> anyhow::Result<(
         .list()
         .await
         .map_err(|err| anyhow::anyhow!("cannot list sessions: {err}"))?;
+    // A sub-agent's spend stands in its lead's log too.
+    let sessions: Vec<_> = sessions
+        .into_iter()
+        .filter(|meta| meta.agent_of.is_none())
+        .collect();
     if sessions.is_empty() {
         println!("no sessions in {}", sessions_dir.display());
         return Ok(());

@@ -1103,6 +1103,10 @@ struct RunLoopState {
     /// consumes it. A one-line reply to the check keeps the previous answer
     /// as the run's answer (the check is not a second answer).
     self_check_reply_open: bool,
+    /// Whether the run was sent back to its shortcuts (once per run), and
+    /// whether the reply, which adds to the answer, is still to come.
+    corners_sent: bool,
+    corners_open: bool,
     /// Whether the spec-check turn was already injected (once per run).
     spec_check_sent: bool,
     /// Open from the spec-check injection until the reply that carries no
@@ -1267,6 +1271,8 @@ impl RunLoopState {
             self_check_sent: false,
             self_check_turn_pending: false,
             self_check_reply_open: false,
+            corners_sent: false,
+            corners_open: false,
             spec_check_sent: false,
             spec_check_open: false,
             run_tier_override: None,
@@ -1465,6 +1471,7 @@ impl Engine {
         // instability (cache busts), visible in TurnTrace records.
         let prompt_hash = prompt_wire_hash(&system, &tool_specs);
         let mut state = RunLoopState::new(transcript, self.config.max_total_tokens);
+        crate::rules::start(session_id);
         if self.config.weighted_budget {
             state.governor = BudgetGovernor::new_weighted(self.config.max_total_tokens);
         }
@@ -1593,9 +1600,19 @@ impl Engine {
                 state.spec_check_open = false;
             }
             let check_reply = check_reply || (spec_reply && is_short_ack(&turn.response.text));
+            let corners_reply = state.corners_open && turn.response.tool_calls.is_empty();
+            if corners_reply {
+                state.corners_open = false;
+            }
             // A tool-call turn inside the spec check never replaces the answer.
             let spec_tool_turn = state.spec_check_open && !turn.response.tool_calls.is_empty();
-            if !spec_tool_turn && !(check_reply && !state.answer.trim().is_empty()) {
+            if state.corners_open {
+                // Still at it: the answer stays the one before.
+            } else if corners_reply && !state.answer.trim().is_empty() {
+                // It says why something stays as it is; the user needs both.
+                let more = turn.response.text.trim();
+                state.answer = format!("{}\n\n{more}", state.answer.trim_end());
+            } else if !spec_tool_turn && !(check_reply && !state.answer.trim().is_empty()) {
                 state.answer = turn.response.text.clone();
             }
 
@@ -1669,6 +1686,13 @@ impl Engine {
                     turn.response.tool_calls.len(),
                 )
                 .await;
+                // First what a look at the change shows, so that the checks
+                // below see the work as it will stay.
+                if self.corners_round(session_id, &mut state).await?
+                    || self.answer_rule_round(session_id, &mut state).await?
+                {
+                    continue;
+                }
                 // Finish gate (harness-enforced verification): a run that
                 // dispatched mutating tools must show verify evidence
                 // before it may end — outcome-only scoring hides unverified
@@ -3545,6 +3569,14 @@ impl Engine {
             envs
         };
 
+        // The user's own `!command` is theirs to judge.
+        if !user_typed {
+            let (dir, home) = (&self.config.working_dir, self.config.skills.home());
+            if let Some(rule) = crate::rules::refuse(session_id, call, dir, home) {
+                return Ok((ToolOutcome::err(rule), false));
+            }
+        }
+
         let mut hook_time = std::time::Duration::ZERO;
         if let Some(pre) = self.config.hooks.pre_tool.clone() {
             let hook_started = std::time::Instant::now();
@@ -4341,6 +4373,89 @@ impl Engine {
         Ok(true)
     }
 
+    /// Whether the run has room for one more check of its own: turns, tokens
+    /// and dollars for the check and a fix.
+    fn has_room_for_a_check(&self, state: &RunLoopState) -> bool {
+        let token_cap = self.config.max_total_tokens;
+        !state.governor.exceeded()
+            && state.turns + SPEC_CHECK_MIN_TURNS <= self.config.max_turns
+            && state.governor.cumulative().saturating_mul(10) < token_cap.saturating_mul(9)
+            && !self
+                .config
+                .max_cost_usd
+                .is_some_and(|cap| state.spend_usd > 0.9 * cap)
+    }
+
+    /// Send the run back, once, to what looks like a shortcut in what it
+    /// changed. `true` when it goes on.
+    async fn corners_round(&self, session_id: SessionId, state: &mut RunLoopState) -> Result<bool> {
+        if !self.config.catch_corners
+            || state.corners_sent
+            || self.config.phase != Phase::Build
+            || !state.ran_file_mutation
+            || !self.has_room_for_a_check(state)
+        {
+            return Ok(false);
+        }
+        let events = self.rewound_events(session_id).await?;
+        let dir = self.config.working_dir.clone();
+        let commands = state.run_facts.commands.clone();
+        // It reads the files the run changed.
+        let found =
+            tokio::task::spawn_blocking(move || crate::corners::find(&events, &dir, &commands))
+                .await
+                .unwrap_or_default();
+        if found.is_empty() {
+            return Ok(false);
+        }
+        state.corners_sent = true;
+        state.corners_open = true;
+        // The message asks for the same look at the task.
+        state.self_check_sent = true;
+        self.say_to_run(session_id, state, crate::corners::message(&found))
+            .await?;
+        Ok(true)
+    }
+
+    /// Ask for the answer again when it breaks one of the user's rules.
+    /// `true` when the run goes on.
+    async fn answer_rule_round(
+        &self,
+        session_id: SessionId,
+        state: &mut RunLoopState,
+    ) -> Result<bool> {
+        if !self.has_room_for_a_check(state) {
+            return Ok(false);
+        }
+        let (dir, home) = (&self.config.working_dir, self.config.skills.home());
+        let Some(rule) = crate::rules::answer(session_id, &state.answer, dir, home) else {
+            return Ok(false);
+        };
+        self.say_to_run(session_id, state, rule).await?;
+        Ok(true)
+    }
+
+    /// Put a message of the harness into the running conversation.
+    async fn say_to_run(
+        &self,
+        session_id: SessionId,
+        state: &mut RunLoopState,
+        text: String,
+    ) -> Result<()> {
+        let feedback = Message::user(text);
+        self.store
+            .append(
+                session_id,
+                &SessionEvent::Message {
+                    parent_id: None,
+                    message: feedback.clone(),
+                },
+            )
+            .await?;
+        state.transcript.push(feedback);
+        Ok(())
+    }
+
     /// The scratch directory for a session's spec-check script: under the OS
     /// temp dir, so it is never part of the workspace.
     fn spec_scratch_dir(session_id: SessionId) -> std::path::PathBuf {
@@ -4401,15 +4516,7 @@ impl Engine {
         }
         // Budgets: the check needs headroom for a script write, a run and a
         // reply (and a fix); stop short of the caps.
-        let token_cap = self.config.max_total_tokens;
-        if state.governor.exceeded()
-            || state.turns + SPEC_CHECK_MIN_TURNS > self.config.max_turns
-            || state.governor.cumulative().saturating_mul(10) >= token_cap.saturating_mul(9)
-            || self
-                .config
-                .max_cost_usd
-                .is_some_and(|cap| state.spend_usd > 0.9 * cap)
-        {
+        if !self.has_room_for_a_check(state) {
             return Ok(false);
         }
         // A review that runs anyway covers the same ground.

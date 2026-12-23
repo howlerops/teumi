@@ -174,6 +174,10 @@ impl SessionStore for BroadcastingStore {
         self.inner.update_meta(id, title, pinned).await
     }
 
+    async fn set_agent_of(&self, id: SessionId, lead: SessionId) -> teumi_core::Result<()> {
+        self.inner.set_agent_of(id, lead).await
+    }
+
     async fn list(&self) -> teumi_core::Result<Vec<SessionMeta>> {
         self.inner.list().await
     }
@@ -285,6 +289,10 @@ impl SessionStore for PinnedCreateStore {
         pinned: Option<bool>,
     ) -> teumi_core::Result<SessionMeta> {
         self.inner.update_meta(id, title, pinned).await
+    }
+
+    async fn set_agent_of(&self, id: SessionId, lead: SessionId) -> teumi_core::Result<()> {
+        self.inner.set_agent_of(id, lead).await
     }
 
     async fn list(&self) -> teumi_core::Result<Vec<SessionMeta>> {

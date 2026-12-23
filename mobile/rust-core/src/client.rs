@@ -1550,8 +1550,9 @@ impl RemoteClient {
         ))
     }
 
-    /// The message a rewind of this client went back before, once: a client
-    /// puts it into an empty composer.
+    /// What the user may want to send next, once: the message a rewind of this
+    /// client went back before, or the command a `/guided-goal` interview ended
+    /// on. A client puts it into an empty composer.
     pub fn take_rewind_prompt(&self) -> Option<String> {
         self.shared.state.lock().unwrap().rewind_prompt.take()
     }
@@ -2474,7 +2475,12 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
         Payload::RemoteControlStarted { url } => {
             vm.last_note = Some(format!("remote-control live: {url} - open on any device"));
         }
-        Payload::TurnDone { summary } => fold_turn_done(vm, fold, &summary),
+        Payload::TurnDone { summary } => {
+            fold_turn_done(vm, fold, &summary);
+            if let Some(command) = crate::view::goal_command(&vm.history) {
+                *rewind_prompt = Some(command);
+            }
+        }
         Payload::TurnFailed { error } => fold_turn_unfinished(vm, fold, Some(error)),
         Payload::TurnAborted {} => fold_turn_unfinished(vm, fold, None),
         Payload::Note { text } => {
