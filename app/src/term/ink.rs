@@ -228,7 +228,10 @@ fn answered(reply: &str) -> bool {
 pub fn ask(wait: Duration) -> Option<(Rgb, Rgb)> {
     use std::io::Write;
     let mut out = std::io::stdout();
-    out.write_all(crate::picture::QUESTION.as_bytes())
+    // tmux and screen would take the first question for a window title.
+    let inside = ["TMUX", "STY"].iter().any(|name| std::env::var_os(name).is_some());
+    let pictures = if inside { "" } else { crate::picture::QUESTION };
+    out.write_all(pictures.as_bytes())
         .and_then(|()| out.write_all(QUESTION))
         .and_then(|()| out.flush())
         .ok()?;

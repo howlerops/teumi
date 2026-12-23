@@ -403,8 +403,10 @@ fn paint_picture(one: &PictureAt, line: Rect, buffer: &mut Buffer, marks: &mut M
     }
 }
 
+type ToColour = fn((u8, u8, u8)) -> ratatui::style::Color;
+
 /// How the terminal is told a dot's colour; none without colours.
-fn dot_colour() -> Option<fn((u8, u8, u8)) -> ratatui::style::Color> {
+fn dot_colour() -> Option<ToColour> {
     use crate::mascot::{ansi256, depth, Depth};
     use ratatui::style::Color;
     match depth() {

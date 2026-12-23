@@ -140,9 +140,11 @@ fn png(bytes: &[u8]) -> Option<Picture> {
     let data = &data[..info.buffer_size()];
     let rgba: Vec<u8> = match info.color_type {
         png::ColorType::Rgba => data.to_vec(),
-        png::ColorType::Rgb => data.chunks_exact(3).flat_map(|d| [d[0], d[1], d[2], 255]).collect(),
+        png::ColorType::Rgb => {
+            data.as_chunks::<3>().0.iter().flat_map(|d| [d[0], d[1], d[2], 255]).collect()
+        }
         png::ColorType::GrayscaleAlpha => {
-            data.chunks_exact(2).flat_map(|d| [d[0], d[0], d[0], d[1]]).collect()
+            data.as_chunks::<2>().0.iter().flat_map(|d| [d[0], d[0], d[0], d[1]]).collect()
         }
         png::ColorType::Grayscale => data.iter().flat_map(|d| [*d, *d, *d, 255]).collect(),
         png::ColorType::Indexed => return None,
@@ -506,7 +508,7 @@ mod tests {
         std::fs::write(&b, "x").unwrap();
         let (plain, other) = (a.to_string_lossy(), b.to_string_lossy());
         let escaped = plain.replace(' ', "\\ ");
-        assert_eq!(dropped(&escaped), [a.clone()]);
+        assert_eq!(dropped(&escaped), std::slice::from_ref(&a));
         assert_eq!(dropped(&format!("'{plain}' \"{other}\"\n")), [a.clone(), b]);
         assert_eq!(dropped(&format!("file://{}", plain.replace(' ', "%20"))), [a]);
         for text in ["", "look at /tmp/a.png", "/nowhere/a.png", "a.png", &format!("{escaped} x")] {
