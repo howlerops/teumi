@@ -1,0 +1,56 @@
+---
+title: Models and keys
+about: Connect a provider, choose a model, or run one on your own computer.
+art: sit
+---
+## Save a key
+
+```sh
+teumi auth add
+```
+
+It lists the providers, and you paste a key. In the app, `/auth` does the same. Keys are kept in `~/.config/teumi/env`, which only you can read. Typed keys aren't shown on the screen.
+
+To save one without the questions, leave the key off and Teumi asks for it, or pipe it in so it never lands in your shell history.
+
+```sh
+teumi auth set anthropic
+teumi auth status
+```
+
+## Providers
+
+| Provider | Variable for the key | Notes |
+|---|---|---|
+| Anthropic | `ANTHROPIC_API_KEY` | The default provider |
+| OpenAI, and anything that speaks its language | `OPENAI_API_KEY` | Set `OPENAI_BASE_URL` for others |
+| Z.ai | `ZAI_API_KEY` | Coding Plan keys need their own `ZAI_BASE_URL` |
+| OpenRouter | `OPENROUTER_API_KEY` | |
+| Google | `GEMINI_API_KEY` | |
+| Groq | `GROQ_API_KEY` | |
+| Cerebras | `CEREBRAS_API_KEY` | |
+| Mistral | `MISTRAL_API_KEY` | |
+| NVIDIA | `NVIDIA_API_KEY` | |
+
+## A model on your own computer
+
+Point Teumi at any server that speaks OpenAI's language. With an address of your own, no key is needed. This is Ollama:
+
+```sh
+export OPENAI_BASE_URL=http://localhost:11434/v1
+teumi "summarize this folder" --provider openai-compat --model llama3.1
+```
+
+## Choose a model
+
+- **For this session:** `/model` opens the list. `/model opus` picks by any part of the name. Alt+P opens the list too.
+- **For every new session:** press Shift+S on a model in that list.
+- **For one job:** `teumi --model claude-haiku-5-5 "..."`
+
+A model you chose is never quietly swapped for another. If its key is refused, the job stops and says so.
+
+## Think harder, or less
+
+`/effort` sets how much the model thinks: `low`, `medium`, `high`, `xhigh` or `max`. Higher takes longer and costs more. `/effort off` goes back to the provider's own setting.
+
+> fox: If you don't choose a model, and you have keys for a strong one and a cheap one, I work as a pair: the strong one leads and the cheap one does the dull parts. See [Working in a pack](@packs).

@@ -1,0 +1,19 @@
+{
+  // Hosting for the site: plain files on Cloudflare, no code runs, so there is
+  // nothing to pay for (requests to static files are free and not counted).
+  // Don't deploy by hand: `node site/launch.mjs` checks the site first, and
+  // `node site/launch.mjs --go` puts it on the web.
+  "name": "teumi-site",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  },
+  // One address and no spare ones, so nothing is public by accident.
+  "workers_dev": false,
+  "preview_urls": false,
+  // Cloudflare makes the DNS record and the certificate for this on the first deploy.
+  // Keep it the same as SITE in build.mjs.
+  "routes": [{ "pattern": "teumi.howlerops.com", "custom_domain": true }]
+}

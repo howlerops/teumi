@@ -1,0 +1,81 @@
+# Everything else Teumi can do, for the front page.
+# "== title | sprite | docs page" starts a group. Each line is: what you type or its name | what it does.
+# A slash command that the program doesn't have stops the build. "+" marks something from the next
+# version: take the "+" off once that version is out.
+
+== While it works | run1 | everyday
+Enter | Correct it in the middle of a job. It hears you at its next step.
+Alt+Enter | Line up the next job.
+/plan | Get a plan first. Nothing changes until you say build.
+/btw | Ask something on the side, without adding to the conversation.
+/subtask | Give a side job to a copy that knows the conversation.
+/pause | Hold everything, sub-agents too.
+@ and ! | Point at a file, or run a command yourself.
+Ctrl+V | Paste a picture, and see it before you send it. Ctrl+P makes it large.
+F4 | Talk instead of typing. The words are worked out on your computer.
+
+== Long jobs | sleep | long-hunts
+/loop | Go again until a command passes.
+/schedule | Start at nine tomorrow, every Friday, or when a rate limit ends. Teumi has to be open.
+/goal | Keep working until something is true.
+/tasks | Slow commands move to the background and wake Teumi when they end.
+/alerts | A bell or a notice when it's done or needs you.
+/cloud | Move the session to your own container, and back again.
+/remote-control | Watch and steer it from your phone.
+/share | Put a page or the conversation on the web for a week.
+
+== The pack | crouch | packs
+Leader and helper | A strong model leads, and a cheap one does the dull parts.
+/team | Up to five workers, each with its own copy of the project. Merged, tested and fixed.
+Sub-agents | Four come with it. Add your own with one file.
+/workflow | A script of yours that drives many agents.
+/research | An answer from many web sources, checked against each other.
+/helpers | Read what each sub-agent did and does now, step by step. Tell one something, or stop it.
+
+== Before it ships | chomp | checks
+/review | A fresh reviewer for your changes, a branch or a pull request.
+/review security | The same, for security problems only.
+/diff | Read the change, pin notes on its lines, send them back.
+/simplify | Smaller, clearer code that does the same thing.
+/commit | One commit per change, in your project's style.
+/ship | Opens the pull request, watches its checks and fixes what broke.
+
+== Going back | run2 | rewind
+/rewind | Back to before any message: the talk, the files or both.
+/fork | Try another way and keep the first one.
+/sessions | Every session is saved. Name them, pin them, pick one up again.
+/handoff | A fresh session that starts from a summary of this one.
+/compact | Sum up a long conversation and keep the details you name.
+/export | Save the session as a file.
+
+== What it knows | sit | rules
+/init | Reads your project and writes its AGENTS.md.
+/learn | Turns what worked today into a skill for next time.
+/skills | Your skills run as commands. Ones made for Claude Code work too.
+/memory | See what it remembers, and make it forget.
+/style | Short answers, longer explanations, or a style of your own.
+Rules you already have | It reads the ones written for Claude Code, Cursor, Copilot, Gemini and Windsurf.
+/rules | Say a rule in plain words, see what would catch it, and save it.
+/sync | Use the skills, commands and MCP servers of your other coding agents.
+
+== What it may touch | blink | safety
+/mode | Run freely, ask first, or change nothing.
+/deny | Shut off a tool, even when it runs freely.
+/secret | Give commands a password that the model never sees.
+/sandbox | A fence around the commands it runs.
+Signed updates | Teumi won't update itself to a version that isn't signed with its key.
+
+== Models and tools | wag | tools
+/model | Anthropic, OpenAI, Google, Groq, Mistral and more, or one on your own computer.
+/effort | Think harder, or less.
+/mcp | Connect your issue tracker and anything else that speaks MCP.
+/browser | Use your own Chrome, or a separate one.
+Hooks | Run a script of yours before or after each step.
+Your editor | Works inside editors that speak the Agent Client Protocol, like Zed.
+
+== The bill | low | long-hunts
+/usage | Tokens and cost, by model, for this session and the last days.
+--max-cost | Stop a job at two dollars, or any number you pick.
+/trim | Noisy command output is cut before the model reads it.
+/report | How last week went: what repeats, fails and costs.
+/context | See what fills the conversation, and clear it out.
