@@ -122,6 +122,16 @@ pub struct Config {
     /// docs/HANDOFF.md.
     #[serde(default)]
     pub handoff: Option<HandoffConfig>,
+    #[serde(default)]
+    pub update: Option<UpdateConfig>,
+}
+
+/// `[update]` section.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+pub struct UpdateConfig {
+    /// Download new releases in the background and start them next time
+    /// (default true). `teumi upgrade` works either way.
+    pub auto: Option<bool>,
 }
 
 /// `[skills]` section.

@@ -144,7 +144,8 @@ fn api_client() -> reqwest::Result<reqwest::Client> {
         // A stalled GitHub connection must time out — `teumi upgrade` runs
         // interactively and must not hang forever on a dead network.
         .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(60))
+        // Between two reads, not for the whole archive: a slow line is fine.
+        .read_timeout(std::time::Duration::from_secs(60))
         .redirect(redirect_policy())
         .build()
 }
@@ -270,8 +271,23 @@ pub async fn latest_release() -> anyhow::Result<(&'static str, Release)> {
     ))
 }
 
+/// Asks GitHub now and remembers the answer: the latest release, when it is
+/// newer than this version.
+pub async fn look_for_update() -> anyhow::Result<Option<Release>> {
+    let (_, release) = latest_release().await?;
+    let newer = is_newer(&release.tag, env!("CARGO_PKG_VERSION"));
+    let _ = cache_check(newer.then_some(release.tag.as_str()));
+    Ok(newer.then_some(release))
+}
+
 /// The cached update-check verdict: Some(tag) when a newer version exists.
 pub fn cached_update() -> Option<String> {
+    cached_check().flatten()
+}
+
+/// What the last check found, `None` when it is too long ago (or there was
+/// none).
+pub fn cached_check() -> Option<Option<String>> {
     let path = check_cache_path()?;
     let text = std::fs::read_to_string(path).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
@@ -283,7 +299,8 @@ pub fn cached_update() -> Option<String> {
         return None;
     }
     let tag = value.get("newer_version")?.as_str()?;
-    (!tag.is_empty()).then(|| tag.to_string())
+    // This version may be the one the check found.
+    Some(is_newer(tag, env!("CARGO_PKG_VERSION")).then(|| tag.to_string()))
 }
 
 fn check_cache_path() -> Option<PathBuf> {
@@ -401,29 +418,115 @@ async fn download_and_install(
     staging: &Path,
     release: &Release,
 ) -> anyhow::Result<PathBuf> {
+    let files = download(staging, release).await?;
+    files.check(&release.tag)?;
+    swap_in(&files, current)
+}
+
+/// Download the release into `staging`, verify it against its `SHA256SUMS`
+/// and unpack it there.
+pub async fn download(staging: &Path, release: &Release) -> anyhow::Result<Files> {
     let sums = download_sums(&release.sums_url).await?;
     let archive_path = staging.join("teumi.tar.gz");
     download_archive(&release.archive_url, &archive_path).await?;
-    install_verified(
-        current,
-        staging,
-        &archive_path,
-        &release.archive_name,
-        &sums,
-    )
+    let files = unpack_verified(staging, &archive_path, &release.archive_name, &sums)?;
+    let _ = std::fs::remove_file(&archive_path);
+    Ok(files)
+}
+
+/// The two binaries of a release, unpacked and not yet installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Files {
+    teumi: PathBuf,
+    app: PathBuf,
+}
+
+impl Files {
+    pub fn in_dir(dir: &Path) -> Self {
+        Self {
+            teumi: dir.join("teumi"),
+            app: dir.join(app_file_name()),
+        }
+    }
+
+    /// Both run here (a Linux build can need a newer libc than this machine
+    /// has), and `teumi` is the version the release says.
+    pub fn check(&self, tag: &str) -> anyhow::Result<()> {
+        let says = says(&self.teumi, "--version")?;
+        if !says
+            .split_whitespace()
+            .any(|word| word == tag.trim_start_matches('v'))
+        {
+            bail!(
+                "the downloaded teumi says it is `{}`, not {tag}",
+                says.trim()
+            );
+        }
+        says_nothing_wrong(&self.app)
+    }
+
+    /// Replace both in `dir` as one unit (previous files kept as `.bak`).
+    /// The app goes first so that a failure on either rolls the other back.
+    pub fn install(&self, dir: &Path) -> anyhow::Result<()> {
+        swap_all(
+            dir,
+            &[
+                (app_file_name(), self.app.clone()),
+                ("teumi".to_string(), self.teumi.clone()),
+            ],
+        )?;
+        // The old name keeps working: `modron` -> `teumi`. A failure here must
+        // not undo a good install.
+        if let Err(e) = refresh_legacy_link(dir) {
+            eprintln!("note: could not refresh the `modron` link: {e}");
+        }
+        Ok(())
+    }
+}
+
+/// What `program argument` prints.
+fn says(program: &Path, argument: &str) -> anyhow::Result<String> {
+    let out = std::process::Command::new(program).arg(argument).output()?;
+    if !out.status.success() {
+        bail!(
+            "the downloaded {} does not run here: {}",
+            program.file_name().unwrap_or_default().to_string_lossy(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn says_nothing_wrong(app: &Path) -> anyhow::Result<()> {
+    says(app, "--help").map(drop)
+}
+
+/// Install unpacked `files` into `current`, saying what happened.
+fn swap_in(files: &Files, current: &Path) -> anyhow::Result<PathBuf> {
+    let app = current.join(app_file_name());
+    let verb = if app.exists() {
+        "replaced"
+    } else {
+        "installed"
+    };
+    files.install(current).map_err(|e| {
+        anyhow!(
+            "{e} - nothing was changed (are you upgrading a cargo-built \
+             target/release binary? upgrade the installed one)"
+        )
+    })?;
+    println!("{verb} {APP_BIN} ({})", app.display());
+    Ok(current.join("teumi"))
 }
 
 /// Verify `archive_path` against `sums` for the asset `archive_name`, then
-/// extract it into `staging`, check that the new `teumi` runs, and swap it
-/// into `current`. Verification runs first: on any failure, no file in
-/// `current` is renamed and no `.bak` is created.
-fn install_verified(
-    current: &Path,
+/// extract it into `staging`. Verification runs first.
+fn unpack_verified(
     staging: &Path,
     archive_path: &Path,
     archive_name: &str,
     sums: &str,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<Files> {
     verify_archive(archive_path, archive_name, sums)?;
 
     // Extract with the system tar (the archive contains `teumi` and
@@ -461,39 +564,14 @@ fn install_verified(
              teumi that cannot start its app; nothing was changed"
         );
     };
-    // Sanity: the new binary must be able to report a version.
-    let version_check = std::process::Command::new(&new_binary)
-        .arg("--version")
-        .output()?;
-    if !version_check.status.success() {
-        return Err(anyhow!("downloaded binary failed --version — aborting"));
+    // Under the names they are installed as.
+    let files = Files::in_dir(staging);
+    for (found, wanted) in [(&new_binary, &files.teumi), (&new_app, &files.app)] {
+        if found != wanted {
+            std::fs::rename(found, wanted)?;
+        }
     }
-
-    // Replace both as one unit (previous files kept as `.bak`). The app goes
-    // first so that a failure on either rolls the other back.
-    let app_existed = current.join(&app_name).exists();
-    swap_all(
-        current,
-        &[
-            (app_name.clone(), new_app),
-            ("teumi".to_string(), new_binary),
-        ],
-    )
-    .map_err(|e| {
-        anyhow!(
-            "{e} - nothing was changed (are you upgrading a cargo-built \
-             target/release binary? upgrade the installed one)"
-        )
-    })?;
-    let verb = if app_existed { "replaced" } else { "installed" };
-    println!("{verb} {APP_BIN} ({})", current.join(&app_name).display());
-    // The old name keeps working: `modron` -> `teumi`. A failure here must
-    // not undo a good install.
-    match refresh_legacy_link(current) {
-        Ok(()) => {}
-        Err(e) => println!("note: could not refresh the `modron` link: {e}"),
-    }
-    Ok(current.join("teumi"))
+    Ok(files)
 }
 
 /// Make `dir/modron` a symlink to `teumi` (relative, so the directory can
@@ -608,6 +686,9 @@ fn app_is_found() -> bool {
 
 /// `teumi upgrade` (Phase 6e).
 pub(crate) async fn run_upgrade() -> anyhow::Result<()> {
+    if crate::update::installed() == crate::update::Install::Homebrew {
+        return crate::update::brew_upgrade();
+    }
     let current = env!("CARGO_PKG_VERSION");
     println!("teumi {current} — checking {REPO} for the latest release…");
     let (repo, release) = latest_release().await?;
@@ -663,6 +744,19 @@ mod tests {
         assert!(!is_newer("v0.1.0", "0.1.0"));
         assert!(!is_newer("0.0.9", "0.1.0"));
         assert!(is_newer("0.1.1", "0.1.0"));
+    }
+
+    /// Unpack, check and install, as `teumi upgrade` does with a download.
+    fn install_verified(
+        current: &Path,
+        staging: &Path,
+        archive: &Path,
+        name: &str,
+        sums: &str,
+    ) -> anyhow::Result<PathBuf> {
+        let files = unpack_verified(staging, archive, name, sums)?;
+        files.check("v9.9.9")?;
+        swap_in(&files, current)
     }
 
     /// A dir with a `staging` subdir holding each `(name, contents)` file.
