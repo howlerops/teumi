@@ -345,7 +345,7 @@ pub struct McpConfig {
 
 /// One MCP server: a stdio child (`command`) or a Streamable HTTP endpoint
 /// (`url`). Exactly one of the two must be set; see [`McpServerConfig::validate`].
-#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, Deserialize, Default, Debug, Clone, PartialEq, Eq)]
 pub struct McpServerConfig {
     /// Launch command for a stdio server (empty when `url` is set).
     #[serde(default)]
@@ -365,6 +365,9 @@ pub struct McpServerConfig {
     /// by itself.
     #[serde(default)]
     pub oauth_client_id: Option<String>,
+    /// The folder a stdio server starts in (Teumi's own when absent).
+    #[serde(default)]
+    pub cwd: Option<String>,
     /// Refuse the server if its tools' combined schema cost exceeds this
     /// (prompt budget is a product principle; default 20_000 tokens).
     pub max_schema_tokens: Option<u64>,

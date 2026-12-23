@@ -1,6 +1,6 @@
 [package]
 name = "teumi-app"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -24,16 +24,20 @@ nsh-core = "=0.6.0"
 # default features stay off (editor, highlight, term, plot are not needed here).
 nsh-base = { version = "=0.6.0", default-features = false }
 # No JavaScript engine (spikes/nsh-tui/RESULTS.md, Follow-up S2b).
-teumi-mobile-core = { path = "../mobile/rust-core", version = "0.1.9" }
-teumi-view = { path = "../crates/teumi-view", version = "0.1.9" }
-teumi-protocol = { path = "../crates/teumi-protocol", version = "0.1.9" }
-teumi-types = { path = "../crates/teumi-types", version = "0.1.9" }
+teumi-mobile-core = { path = "../mobile/rust-core", version = "0.1.10" }
+teumi-view = { path = "../crates/teumi-view", version = "0.1.10" }
+teumi-protocol = { path = "../crates/teumi-protocol", version = "0.1.10" }
+teumi-types = { path = "../crates/teumi-types", version = "0.1.10" }
 # sync only: the channels between the driver and the view. No runtime here:
 # the core owns its own on native and uses spawn_local on wasm.
 tokio = { version = "1", default-features = false, features = ["sync"] }
 uuid = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# How many columns a character takes, and where one ends (src/md.rs,
+# src/term). ratatui and nsh link both.
+unicode-width = "0.2"
+unicode-segmentation = "1"
 
 # Terminal host only (the web build must not link any of these).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -46,6 +50,9 @@ crossterm = "=0.29.0"
 # The server the app starts gets a session of its own (setsid), and the app
 # stops it when its terminal closes (src/startup.rs). crossterm links both.
 libc = "0.2"
+# The previews of pictures (src/picture.rs): the PNG reader of the teumi root
+# workspace, in the same version.
+png = "0.17"
 signal-hook = "0.3"
 
 # Browser host only: the page's timer, its address and the clock.

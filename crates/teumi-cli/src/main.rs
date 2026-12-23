@@ -31,6 +31,7 @@ mod mcp_preset;
 mod mcp_trust;
 mod secret;
 mod signature;
+mod sync;
 mod toolbench;
 pub mod update;
 pub mod upgrade;
@@ -357,6 +358,13 @@ enum Command {
     },
     /// In a workflow's script: have an agent do one task and print its answer.
     Agent(workflow_cmd::AgentArgs),
+    /// What your other coding agents have (Claude Code, Codex, opencode, pi,
+    /// oh my pi, Cursor and more): skills, commands, agents, MCP servers.
+    Sync {
+        /// Bring in all that is new. Nothing is copied: these are links.
+        #[arg(long)]
+        all: bool,
+    },
     /// Inspect configured MCP servers (tools with schema costs, resources,
     /// prompts) without running the agent.
     Mcp {
@@ -1268,6 +1276,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 provider_reloader: Some(provider_reloader),
                 workspace_reloader: Some(workspace_reloader),
                 mcp_control: Some(mcp_admin::control(working_dir.clone())),
+                sync_control: Some(sync::control(working_dir.clone())),
                 handoff_control: Some(handoff_control(sessions_dir.clone())),
                 run_task: teumi_core::brand::env_var("TEUMI_RUN_TASK"),
                 exit_when_idle: exit_when_idle
@@ -1314,6 +1323,10 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         }
         Some(Command::Agent(args)) => return workflow_cmd::agent(args),
         _ => {}
+    }
+
+    if let Some(Command::Sync { all }) = cli.command {
+        return sync::run(&working_dir, all);
     }
 
     // `teumi mcp add <preset>` — writes a preset server entry to config.toml.
@@ -3101,6 +3114,13 @@ async fn start_mcp_servers(cfg: &config::Config, working_dir: &Path) -> McpSet {
     let configured = mcp_trust::configured_names(cfg);
     let trusted = mcp_trust::trusted_servers(working_dir, &configured);
     servers.extend(trusted.into_iter().map(|(n, s)| (n, s, true)));
+    // And those the user brought in from their other coding agents.
+    if let Ok(place) = sync::Place::of(working_dir) {
+        let taken: Vec<String> = servers.iter().map(|(name, ..)| name.clone()).collect();
+        sync::follow_plugins(&place);
+        let synced = sync::synced_servers(&place, &taken);
+        servers.extend(synced.into_iter().map(|(n, s)| (n, s, true)));
+    }
     let started: Vec<_> = servers
         .into_iter()
         .map(|(name, server, from_project)| {
@@ -3994,7 +4014,8 @@ async fn connect_mcp_server(
     }
     let env: Vec<(String, String)> = server.env.clone().unwrap_or_default().into_iter().collect();
     let args = server.args.clone().unwrap_or_default();
-    teumi_mcp::McpServerHandle::spawn(name, &server.command, &args, &env).await
+    let cwd = server.cwd.as_deref();
+    teumi_mcp::McpServerHandle::spawn_in(name, &server.command, &args, &env, cwd).await
 }
 
 fn validate_compact_threshold(threshold: f64, source: &str) -> anyhow::Result<f64> {

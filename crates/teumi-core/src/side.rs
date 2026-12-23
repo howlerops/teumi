@@ -221,7 +221,7 @@ impl Engine {
         })
     }
 
-    async fn log_side_usage(
+    pub(crate) async fn log_side_usage(
         &self,
         session_id: SessionId,
         label: &str,

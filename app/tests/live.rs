@@ -34,7 +34,7 @@ use uuid::Uuid;
 
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The view reads a process-wide slot, so the tests run one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -61,6 +61,7 @@ impl Harness {
         }));
         options.cache = CacheOptions::off();
         let mut view = AppView::new(options);
+        teumi_app::term::register(&mut view);
         view.load(Root::of::<App>()).expect("load root");
         view.set_focused(true);
         let term = Terminal::new(TestBackend::new(COLS, ROWS)).expect("terminal");
@@ -115,7 +116,7 @@ impl Harness {
     /// Waits until the engine has applied `want` as the composer text. The
     /// host routes Enter from that text, so the next key must not race it.
     fn wait_draft(&mut self, want: &str) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
             self.draw();
             if teumi_app::chat::composer_text() == want {
@@ -178,10 +179,7 @@ fn alt_key(name: &str) -> Input {
 
 /// The composer shows its placeholder only when the draft is empty.
 fn composer_is_empty(screen: &str) -> bool {
-    // The composer row is the prompt mark, then the placeholder.
-    screen
-        .lines()
-        .any(|line| line.trim() == format!("{}Message", teumi_app::chat::PROMPT_GLYPH).trim())
+    screen.contains("\u{276f} Add something while it works")
 }
 
 fn row(entry: TranscriptEntry) -> RenderedRow {
@@ -221,10 +219,10 @@ fn queue_chips_render_above_the_composer() {
     let mut snapshot = fixture();
     snapshot.queued = vec!["fix the tests".into(), "then update the docs".into()];
     h.push(&snapshot);
-    h.wait_for("queue chips", None, |s| s.contains("[2] then update the docs"));
+    h.wait_for("queue chips", None, |s| s.contains("Next: then update the docs"));
     let screen = h.screen();
-    assert!(screen.contains("[1] fix the tests"), "{screen}");
-    assert!(screen.find("[2] then update the docs") > screen.find("[1] fix the tests"));
+    assert!(screen.contains("Next: fix the tests"), "{screen}");
+    assert!(screen.find("Next: then update the docs") > screen.find("Next: fix the tests"));
 }
 
 #[test]
@@ -233,10 +231,10 @@ fn steer_echoes_render_after_the_transcript() {
     let mut snapshot = fixture();
     snapshot.pending_steers = vec!["also check the parser".into()];
     h.push(&snapshot);
-    h.wait_for("steer echo", None, |s| s.contains("> also check the parser"));
+    h.wait_for("steer echo", None, |s| s.contains("\u{258c} also check the parser"));
     let screen = h.screen();
     let reply = screen.find("Looking at the router now.").expect("transcript row");
-    let steer = screen.find("> also check the parser").expect("steer echo");
+    let steer = screen.find("\u{258c} also check the parser").expect("steer echo");
     assert!(steer > reply, "steer echo must follow the transcript\n{screen}");
 }
 
@@ -246,9 +244,11 @@ fn plan_block_renders_lines_and_core_option_labels() {
     let mut snapshot = fixture();
     plan(&mut snapshot);
     h.push(&snapshot);
-    h.wait_for("plan block", None, |s| s.contains("y approve"));
+    h.wait_for("plan block", None, |s| s.contains("Go ahead with this plan?"));
     let screen = h.screen();
-    for text in ["[ ] read the router", "[ ] add the test", "y approve", "r revise"] {
+    for text in
+        ["[ ] read the router", "[ ] add the test", "Yes, start working", "No, plan it again"]
+    {
         assert!(screen.contains(text), "missing {text:?}\n{screen}");
     }
 }
@@ -294,7 +294,7 @@ fn y_approves_and_r_revises_a_pending_plan() {
     let mut snapshot = fixture();
     plan(&mut snapshot);
     h.push(&snapshot);
-    h.wait_for("plan", None, |s| s.contains("r revise"));
+    h.wait_for("plan", None, |s| s.contains("No, plan it again"));
     h.send(key("y"));
     assert_eq!(h.action(), Some(UiAction::DecidePlan { approve: true, note: None }));
     // Revise with an empty composer: no note.
@@ -308,7 +308,7 @@ fn enter_revises_with_the_composer_text_as_the_note() {
     let mut snapshot = fixture();
     plan(&mut snapshot);
     h.push(&snapshot);
-    h.wait_for("plan", None, |s| s.contains("r revise"));
+    h.wait_for("plan", None, |s| s.contains("No, plan it again"));
     // Typed while the plan waits: the note holds both plan keys' letters,
     // and neither decides the plan once the composer has text.
     h.type_text("try postgres");
@@ -337,7 +337,7 @@ fn backspace_on_an_empty_composer_dequeues_the_last_message() {
     let mut snapshot = fixture();
     snapshot.queued = vec!["fix the tests".into(), "then update the docs".into()];
     h.push(&snapshot);
-    h.wait_for("queue chips", None, |s| s.contains("[2] then update the docs"));
+    h.wait_for("queue chips", None, |s| s.contains("Next: then update the docs"));
     h.send(key("Backspace"));
     assert_eq!(h.action(), Some(UiAction::Dequeue(1)));
 }
@@ -352,7 +352,7 @@ fn backspace_does_nothing_without_a_queue_or_with_composer_text() {
     let mut queued = fixture();
     queued.queued = vec!["later".into()];
     h.push(&queued);
-    h.wait_for("queue chip", None, |s| s.contains("[1] later"));
+    h.wait_for("queue chip", None, |s| s.contains("Next: later"));
     h.type_text("zed");
     h.wait_for("typed zed", None, |s| s.contains("zed"));
     h.send(key("Backspace"));
@@ -578,7 +578,6 @@ fn driver_renders_the_stream_and_steers_a_typed_message() {
     let mut h = Harness::new();
 
     h.wait_for("streamed text", Some(&mut live), |s| s.contains("Migrating the router now"));
-    assert!(h.screen().contains("connected"), "{}", h.screen());
 
     h.type_text("hi");
     h.wait_for("typed hi", Some(&mut live), |s| s.contains("hi"));
@@ -693,7 +692,7 @@ fn an_interrupted_turn_note_stays_in_the_notes_row() {
     let mut snapshot = fixture();
     snapshot.last_note = Some("turn interrupted by the user".into());
     h.push(&snapshot);
-    h.wait_for("interrupted note", None, |s| s.contains("turn interrupted by the user"));
+    h.wait_for("interrupted note", None, |s| s.contains("Turn interrupted by the user"));
 }
 
 #[test]
@@ -718,11 +717,10 @@ fn turn_end_usage_swarm_and_generative_rows_render_from_the_core_entries() {
         },
     }));
     h.push(&snapshot);
-    h.wait_for("usage row", None, |s| {
-        s.contains("7.3s \u{b7} 1.5k tok \u{b7} cache 50% \u{b7} $0.08 this turn")
-    });
+    h.wait_for("the table", None, |s| s.contains("router-table-cell.rs"));
     let screen = h.screen();
-    assert!(screen.contains("cache 50%"), "{screen}");
+    // What a turn used has no row in the talk.
+    assert!(!screen.contains("cache 50%"), "{screen}");
     assert!(screen.contains("[scout] done - 3 turns"), "{screen}");
     assert!(screen.contains("router-table-cell.rs"), "{screen}");
 }
@@ -733,10 +731,10 @@ fn an_approval_that_leaves_the_snapshot_clears_the_prompt() {
     let mut snapshot = fixture();
     snapshot.pending_approval = Some(pending_view());
     h.push(&snapshot);
-    h.wait_for("approval labels", None, |s| s.contains("allow once"));
+    h.wait_for("approval labels", None, |s| s.contains("Yes, this once"));
     // Resolved elsewhere: the next snapshot has no pending approval.
     h.push(&fixture());
-    h.wait_for("prompt cleared", None, |s| !s.contains("allow once"));
+    h.wait_for("prompt cleared", None, |s| !s.contains("Yes, this once"));
 }
 
 /// Types `command`, submits it, and returns the first request the scripted
@@ -816,7 +814,7 @@ fn y_sends_the_approval_decision_over_the_wire() {
     })
     .expect("spawn driver");
     let mut h = Harness::new();
-    h.wait_for("approval labels", Some(&mut live), |s| s.contains("allow once"));
+    h.wait_for("approval labels", Some(&mut live), |s| s.contains("Yes, this once"));
     // A decision key inside the type-ahead window is ignored: wait it out
     // (on the app clock) as a user reading the prompt would.
     wait_past_guard(&mut h, &mut live);
@@ -840,7 +838,7 @@ fn an_undecodable_frame_shows_the_shared_notice() {
     })
     .expect("spawn driver");
     let mut h = Harness::new();
-    h.wait_for("undecodable notice", Some(&mut live), |s| s.contains(UNDECODABLE_NOTE));
+    h.wait_for("undecodable notice", Some(&mut live), |s| s.contains(&UNDECODABLE_NOTE[1..]));
 }
 
 #[test]
@@ -857,10 +855,10 @@ fn a_server_one_protocol_ahead_is_refused_and_never_streams() {
     .expect("spawn driver");
     let mut h = Harness::new();
     // A Welcome with another protocol never sets the connection up: the
-    // driver keeps retrying, so the header reads reconnecting (never
-    // connected), and the server's stream is not folded.
-    h.wait_for("refused handshake", Some(&mut live), |s| s.contains("reconnecting"));
+    // driver keeps retrying, so the top line reads reconnecting, and the server's stream is not folded.
+    h.wait_for("refused handshake", Some(&mut live), |s| s.contains("Reconnecting"));
     assert!(!h.screen().contains("Migrating the router now"), "{}", h.screen());
+    assert!(!h.screen().contains("ws://"), "no address\n{}", h.screen());
 }
 
 #[test]
@@ -907,10 +905,12 @@ fn agent_picker_asks_for_personas_and_enter_sends_the_chosen_one() {
     h.wait_draft("/agent");
     h.send(key("Enter"));
     assert!(matches!(next_request(&mut h, &mut live, &reports), Payload::PersonasReq {}));
-    h.wait_for("the persona rows", Some(&mut live), |s| s.contains("planner - plans the work"));
+    h.wait_for("the persona rows", Some(&mut live), |s| {
+        s.contains("Planner            plans the work")
+    });
     h.send(key("ArrowDown"));
     h.send(key("ArrowDown"));
-    h.wait_for("the reviewer row selected", Some(&mut live), |s| s.contains("> reviewer"));
+    h.wait_for("the reviewer row selected", Some(&mut live), |s| s.contains("\u{276f} Reviewer"));
     h.send(key("Enter"));
     match next_request(&mut h, &mut live, &reports) {
         Payload::SetConfig { patch } => assert_eq!(patch.persona.as_deref(), Some("reviewer")),
@@ -944,7 +944,7 @@ fn agent_picker_first_row_clears_the_persona_with_an_empty_name() {
     h.wait_draft("/agent");
     h.send(key("Enter"));
     assert!(matches!(next_request(&mut h, &mut live, &reports), Payload::PersonasReq {}));
-    h.wait_for("the clear row", Some(&mut live), |s| s.contains("no persona"));
+    h.wait_for("the clear row", Some(&mut live), |s| s.contains("\u{276f} No persona"));
     h.send(key("Enter"));
     match next_request(&mut h, &mut live, &reports) {
         Payload::SetConfig { patch } => assert_eq!(patch.persona.as_deref(), Some("")),
@@ -977,10 +977,12 @@ fn d_on_a_signed_in_provider_asks_then_y_sends_auth_remove() {
     h.type_text("/auth");
     h.wait_draft("/auth");
     h.send(key("Enter"));
-    h.wait_for("the signed-in row", Some(&mut live), |s| s.contains("Anthropic  configured"));
+    h.wait_for("the signed-in row", Some(&mut live), |s| s.contains("key saved"));
+    h.send(key("ArrowDown"));
+    h.wait_for("the key's row", Some(&mut live), |s| s.contains("\u{276f} Anthropic"));
     h.send(key("d"));
     h.wait_for("the removal question", Some(&mut live), |s| {
-        s.contains("remove Anthropic credentials? y / n")
+        s.contains("Remove Anthropic credentials?")
     });
     h.send(key("y"));
     match next_request(&mut h, &mut live, &reports) {
@@ -1015,7 +1017,7 @@ fn the_tasks_screen_renders_the_core_summary_under_the_row() {
     }];
     let mut h = Harness::new();
     h.push(&snapshot);
-    h.wait_for("composer", None, |s| s.contains("type a task"));
+    h.wait_for("composer", None, |s| s.contains("What should we work on?"));
     h.type_text("/tasks");
     h.wait_draft("/tasks");
     h.send(key("Enter"));
@@ -1038,31 +1040,34 @@ fn the_agent_picker_renders_the_personas_the_snapshot_names() {
     }];
     let mut h = Harness::new();
     h.push(&snapshot);
-    h.wait_for("composer", None, |s| s.contains("type a task"));
+    h.wait_for("composer", None, |s| s.contains("What should we work on?"));
     h.type_text("/agent");
     h.wait_draft("/agent");
     h.send(key("Enter"));
     assert_eq!(h.action(), Some(UiAction::ListPersonas));
-    h.wait_for("the persona row", None, |s| s.contains("reviewer - reviews diffs"));
+    h.wait_for("the persona row", None, |s| {
+        s.contains("Reviewer           ") && s.contains("reviews diffs")
+    });
 }
 
-/// Review A1 and A9d (terminal view): the plan block says how to send a
-/// note, a long plan ends with the shared "N more" row, and a note that
-/// begins with a plan key is typed after a space.
+/// The plan's card says what an answer in words does, a plan longer than the
+/// screen has a last row for the rest, and a note that begins with an
+/// answer's key is typed after a space.
 #[test]
-fn a_long_plan_shows_the_more_row_the_hint_and_takes_a_note_that_starts_with_y() {
+fn a_long_plan_says_how_much_more_there_is_and_takes_a_note_that_starts_with_y() {
     let mut h = Harness::new();
     let mut snapshot = fixture();
     plan(&mut snapshot);
     snapshot.plan_pending.as_mut().expect("plan").lines =
-        (0..15).map(|i| format!("[ ] step {i:02}")).collect();
+        (0..60).map(|i| format!("[ ] step {i:02}")).collect();
     h.push(&snapshot);
-    h.wait_for("plan", None, |s| s.contains("r revise"));
+    h.wait_for("plan", None, |s| s.contains("No, plan it again"));
     let screen = h.screen();
-    assert!(screen.contains("[ ] step 10"), "{screen}");
-    assert!(!screen.contains("[ ] step 11"), "the twelfth row is the more row\n{screen}");
-    assert!(screen.contains("\u{2026} 4 more"), "{screen}");
-    assert!(screen.contains(teumi_mobile_core::view::PLAN_NOTE_HINT), "{screen}");
+    let shown = (0..60).filter(|i| screen.contains(&format!("step {i:02}"))).count();
+    assert!(shown > 8 && shown < 60, "{shown}\n{screen}");
+    assert!(screen.contains(&format!("\u{2026} {} more lines", 60 - shown)), "{screen}");
+    assert!(screen.contains("Or type what to change"), "{screen}");
+    assert!(!screen.contains("Thinking"), "it waits for you\n{screen}");
     h.type_text(" yes, but split step 02");
     h.wait_for("typed note", None, |s| s.contains("yes, but split step 02"));
     assert_eq!(h.action(), None, "y after a space is a letter of the note");

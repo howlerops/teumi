@@ -117,6 +117,43 @@ fn a_server_the_app_starts_has_no_terminal() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A server that stops at once: the app says why in the server's words, and
+/// names an old `teumi` as what it is.
+#[test]
+fn a_server_that_stops_at_once_says_why() {
+    let dir = std::env::temp_dir().join(format!("teumi-exit-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("dir");
+    let start = |script: &str| {
+        let bin = dir.join("fake-serve");
+        fs::write(&bin, format!("#!/bin/sh\n{script}\n")).expect("script");
+        let mut mode = fs::metadata(&bin).expect("meta").permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+        fs::set_permissions(&bin, mode).expect("chmod");
+        let listen = format!("127.0.0.1:{}", free_port());
+        let spec = ServerSpec {
+            bin,
+            listen,
+            for_app: true,
+            log: dir.join("log"),
+            ..ServerSpec::default()
+        };
+        ServerChild::start(&spec, Duration::from_secs(5)).err().expect("it stopped").to_string()
+    };
+    // As teumi 0.1.8 answers a flag that came later.
+    let old = start(
+        "[ \"$1\" = --version ] && echo 'teumi 0.1.8' && exit
+echo \"error: unexpected argument '--for-app' found\n\nUsage: teumi serve --listen <LISTEN>\" >&2
+exit 2",
+    );
+    assert!(old.contains("too old for this app") && old.contains("0.1.8"), "{old}");
+    // The log keeps the lines of earlier starts: only this one's count.
+    let broken = start("echo 'Error: config.toml line 3: unknown key' >&2; echo bye >&2; exit 1");
+    assert!(broken.contains("Error: config.toml line 3: unknown key"), "{broken}");
+    let silent = start("exit 3");
+    assert!(silent.contains("stopped at once") && !silent.contains("It said"), "{silent}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn spec(bin: PathBuf, listen: &str) -> ServerSpec {
     ServerSpec {
         bin,

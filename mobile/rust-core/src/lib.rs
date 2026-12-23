@@ -36,6 +36,7 @@
 //! The nsh shell that consumes this lives in `mobile/app` (Track 2 of the
 //! mobile spike); the findings live in `mobile/SPIKE.md`.
 
+pub mod ask;
 pub mod attach;
 pub mod client;
 pub mod error;
@@ -51,7 +52,7 @@ pub(crate) use transport_native as transport;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use transport_web as transport;
 
-pub use attach::attachment_from_bytes;
+pub use attach::{attachment_from_bytes, base64_encode};
 #[cfg(not(target_arch = "wasm32"))]
 pub use client::default_socket_path;
 pub use client::{

@@ -181,9 +181,184 @@ pub fn error_detail_rows(raw: &str, width: usize) -> Vec<String> {
     rows
 }
 
+/// What a person can do about a failed turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fix {
+    SignIn,
+    OtherModel,
+    Retry,
+    /// Sum up the older messages, so that the chat fits again.
+    Compact,
+}
+
+/// A failed turn in plain words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    /// The provider's id, when the error names one.
+    pub provider: Option<String>,
+    /// What happened: `OpenAI didn't accept your API key`.
+    pub title: String,
+    /// What it means and what helps, in a sentence or two.
+    pub what: String,
+    /// What to do about it, the likeliest first.
+    pub fixes: Vec<Fix>,
+    /// The provider's own words.
+    pub said: Option<String>,
+}
+
+/// Explains the error a turn ended with. `name` gives a provider's name for
+/// its id. An error this does not know keeps its own words.
+pub fn explain(raw: &str, name: impl Fn(&str) -> String) -> Failure {
+    let raw = raw.trim();
+    let provider = raw
+        .strip_prefix("provider `")
+        .and_then(|rest| rest.split_once('`'))
+        .map(|(id, _)| id.to_string());
+    let status = raw.find("HTTP ").and_then(|at| {
+        let digits: String = raw[at + 5..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse::<u16>().ok()
+    });
+    let body_start = raw.find('{').unwrap_or(raw.len());
+    let body = &raw[body_start..];
+    // Some providers call every refusal an invalid request: the status says
+    // more then.
+    let kind = error_type(body)
+        .and_then(|(kind, _)| type_phrase(&kind))
+        .filter(|phrase| *phrase != "invalid request")
+        .or_else(|| status.and_then(status_phrase));
+    let said = json_string(body, "message", 0)
+        .map(|(message, _)| message)
+        .or_else(|| plain_tail(raw, body_start))
+        .map(|message| message.trim().to_string())
+        .filter(|message| message.chars().count() > 5);
+    let who = provider
+        .as_deref()
+        .map_or_else(|| "The model's provider".to_string(), &name);
+    let all = raw.to_lowercase();
+    let long = [
+        "context length",
+        "context window",
+        "too long",
+        "maximum context",
+        "context_length",
+    ];
+    let too_long = status == Some(413) || long.iter().any(|words| all.contains(words));
+    let (title, what, fixes) = match kind {
+        _ if too_long => (
+            "This chat is too long for the model".to_string(),
+            "Teumi can sum up the older messages to make room, and keep what matters.",
+            vec![Fix::Compact, Fix::OtherModel],
+        ),
+        Some("sign-in rejected") => {
+            let what = if all.contains("api key") || all.contains("api_key") {
+                "API key"
+            } else {
+                "sign-in"
+            };
+            (
+                format!("{who} didn't accept your {what}"),
+                "Your message wasn't answered. Sign in again, then try again.",
+                vec![Fix::SignIn, Fix::OtherModel, Fix::Retry],
+            )
+        }
+        Some("rate limited") => (
+            format!("{who} is asking you to slow down"),
+            "You sent a lot in a short time, or used up what your plan allows for now. \
+             Wait a little, or use another model.",
+            vec![Fix::Retry, Fix::OtherModel],
+        ),
+        Some("out of quota" | "payment required") => (
+            format!("Your {who} account is out of credit"),
+            "Add credit there, or use another model.",
+            vec![Fix::OtherModel, Fix::Retry],
+        ),
+        Some(
+            "provider overloaded"
+            | "provider unavailable"
+            | "provider timed out"
+            | "provider error",
+        ) => (
+            format!("{who} is having trouble right now"),
+            "It usually passes in a few minutes. Nothing is wrong on your side.",
+            vec![Fix::Retry, Fix::OtherModel],
+        ),
+        Some("not permitted") => (
+            format!("Your {who} account can't use this model"),
+            "Pick another one, or sign in with an account that can.",
+            vec![Fix::OtherModel, Fix::SignIn],
+        ),
+        Some("not found") => (
+            format!("{who} doesn't have this model"),
+            "Its name may have changed. Pick another one.",
+            vec![Fix::OtherModel, Fix::Retry],
+        ),
+        Some(_) => (
+            format!("{who} didn't take the message"),
+            "Try again, or use another model.",
+            vec![Fix::Retry, Fix::OtherModel],
+        ),
+        None => (
+            "That didn't work".to_string(),
+            "Your message wasn't answered.",
+            vec![Fix::Retry, Fix::OtherModel],
+        ),
+    };
+    // Words nobody knows are shown as they came.
+    let said = said.or_else(|| (kind.is_none() && !raw.is_empty()).then(|| raw.to_string()));
+    Failure {
+        provider,
+        title,
+        what: what.to_string(),
+        fixes,
+        said,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failure_says_what_happened_and_what_helps() {
+        let name = |id: &str| {
+            if id == "openai" {
+                "OpenAI".to_string()
+            } else {
+                id.to_string()
+            }
+        };
+        let key = "provider `openai` error: HTTP 401 Unauthorized: {\"error\":{\"message\":\"Incorrect API key provided: sk-demo.\",\"type\":\"invalid_request_error\"}}";
+        let failure = explain(
+            &key.replace("invalid_request_error", "invalid_api_key"),
+            name,
+        );
+        assert_eq!(failure.title, "OpenAI didn't accept your API key");
+        assert_eq!(failure.fixes[0], Fix::SignIn);
+        assert_eq!(
+            failure.said.as_deref(),
+            Some("Incorrect API key provided: sk-demo.")
+        );
+        // The status says it when the type is a broad one.
+        assert_eq!(
+            explain(key, name).title,
+            "OpenAI didn't accept your API key"
+        );
+        assert_eq!(
+            explain(RATE, name).title,
+            "anthropic is asking you to slow down"
+        );
+        let long = "provider `openai` error: HTTP 400 Bad Request: {\"error\":{\"message\":\"maximum context length is 8192 tokens\",\"type\":\"invalid_request_error\"}}";
+        assert_eq!(explain(long, name).fixes[0], Fix::Compact);
+        let other = explain("the server went away", name);
+        assert_eq!(
+            (other.title.as_str(), other.said.as_deref()),
+            ("That didn't work", Some("the server went away"))
+        );
+        assert!(other.fixes.contains(&Fix::Retry));
+    }
 
     const RATE: &str = "provider `anthropic` error: HTTP 429 Too Many Requests: \
 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Error\"},\

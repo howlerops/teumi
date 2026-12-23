@@ -42,7 +42,12 @@ mod terminal {
         terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
     };
     use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root, RunEvent};
-    use ratatui::{backend::CrosstermBackend, widgets::Paragraph, Terminal};
+    use ratatui::{
+        backend::CrosstermBackend,
+        layout::Margin,
+        widgets::{Paragraph, Wrap},
+        Terminal,
+    };
     use teumi_app::{
         chat::link,
         demo::Player,
@@ -51,7 +56,9 @@ mod terminal {
         painter::{rewrite, CellBackend, Repair, Rows},
         session::{self, Live, LiveOptions, Status},
         startup::{self, Args, Plan, ServerChild, ServerSpec},
-        statusline, voice, App,
+        statusline,
+        term::{self, editor, ink},
+        voice, App,
     };
     use teumi_mobile_core::{default_socket_path, device_token_from_env};
     use teumi_protocol::ConfigPatch;
@@ -184,6 +191,10 @@ mod terminal {
         steps
     }
 
+    /// How long the terminal may take to say what its colours are. One that
+    /// knows the question answers in a few milliseconds.
+    const COLOR_WAIT: Duration = Duration::from_millis(250);
+
     /// Whether the keyboard enhancement flags are pushed (restored on exit).
     static KEYS_PUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     /// What was asked of the mouse (given back on exit).
@@ -220,6 +231,16 @@ mod terminal {
     /// Shift+Enter reportable. Returns whether the flags were pushed.
     fn enter_terminal(capture: Capture) -> io::Result<bool> {
         run_steps(&[Step::RawOn])?;
+        // Once, before anything else reads the input: what the terminal's own
+        // colours are, so that Teumi's grounds sit on them.
+        static ASKED: std::sync::Once = std::sync::Once::new();
+        ASKED.call_once(|| {
+            let depth = ink::env_depth();
+            let page = matches!(depth, ink::Depth::True | ink::Depth::Indexed)
+                .then(|| ink::ask(COLOR_WAIT))
+                .flatten();
+            ink::set_terminal(depth, page);
+        });
         let keyboard = terminal::supports_keyboard_enhancement().unwrap_or(false);
         // Before the steps: a failure half way still gives the mouse back.
         *CAPTURED.lock().unwrap_or_else(|e| e.into_inner()) = Some(capture);
@@ -232,6 +253,8 @@ mod terminal {
     /// when pushed. Safe to call more than once, and on every exit path (the
     /// panic hook calls it too).
     fn restore_terminal() {
+        use std::io::Write;
+        let _ = io::stdout().write_all(teumi_app::picture::leave().as_bytes());
         let keyboard = KEYS_PUSHED.swap(false, std::sync::atomic::Ordering::SeqCst);
         let capture = CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).take();
         let _ = run_steps(&restore_steps(keyboard, capture));
@@ -273,6 +296,42 @@ mod terminal {
         rx
     }
 
+    /// Opens the message in `$VISUAL` or `$EDITOR` and takes back what was
+    /// saved. The error is what to tell the user.
+    fn write_outside(capture: Capture) -> Result<(), String> {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let editor = var("VISUAL").or_else(|| var("EDITOR"));
+        let editor = editor.ok_or("set EDITOR to write your message in an editor of your own")?;
+        let path = std::env::temp_dir().join(format!("teumi-message-{}.md", Uuid::new_v4()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let failed = |e: io::Error| format!("could not open {editor}: {e}");
+        let text = editor::with(|e| e.full());
+        options
+            .open(&path)
+            .and_then(|mut file| io::Write::write_all(&mut file, text.as_bytes()))
+            .map_err(failed)?;
+        restore_terminal();
+        // Through the shell: the variable may hold flags (`code --wait`).
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{editor} \"$1\""))
+            .arg("sh")
+            .arg(&path)
+            .status();
+        let entered = enter_terminal(capture).map_err(|e| e.to_string());
+        let saved = std::fs::read_to_string(&path);
+        let _ = std::fs::remove_file(&path);
+        entered?;
+        if !status.map_err(failed)?.success() {
+            return Err("the editor stopped with an error: your message is as it was".into());
+        }
+        let saved = saved.map_err(|e| format!("could not read the message back: {e}"))?;
+        editor::with(|e| e.set(saved.trim_end()));
+        Ok(())
+    }
+
     /// The next event: the one kept from the last round, else what arrives
     /// within `wait`.
     fn next_event(kept: &mut Option<Event>, wait: Duration) -> io::Result<Option<Event>> {
@@ -300,7 +359,11 @@ mod terminal {
         let result = (|| -> io::Result<()> {
             let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
             loop {
-                term.draw(|f| f.render_widget(Paragraph::new(text.clone()), f.area()))?;
+                term.draw(|f| {
+                    let page = Paragraph::new(text.clone()).wrap(Wrap { trim: false });
+                    let area = f.area().inner(Margin::new(2, 1));
+                    f.render_widget(page, area);
+                })?;
                 if let Event::Key(key) = event::read()? {
                     if key.kind == KeyEventKind::Press {
                         return Ok(());
@@ -327,20 +390,24 @@ mod terminal {
         )
     }
 
-    fn fatal_lines(reason: &str, log: &Path) -> Vec<String> {
-        vec![
-            "teumi-app could not open a session.".into(),
-            String::new(),
-            reason.to_string(),
-            String::new(),
-            "Ways out:".into(),
-            "  teumi-app-tui --demo     run the built-in demo".into(),
-            "  teumi serve              start a server yourself, then run teumi-app-tui".into(),
-            String::new(),
-            format!("Server log: {}", log.display()),
-            String::new(),
-            "Press any key to exit.".into(),
-        ]
+    /// What the screen says when there is no server to talk to. `fix` is the
+    /// command that helps, where one is known.
+    fn fatal_lines(reason: &str, fix: Option<&str>, log: &Path) -> Vec<String> {
+        let mut lines = vec!["Teumi couldn't start.".to_string(), String::new()];
+        lines.extend(reason.lines().map(String::from));
+        lines.push(String::new());
+        match fix {
+            Some(fix) => lines.push(format!("Run `{fix}`, then start it again.")),
+            None => lines.extend([
+                "You can also:".to_string(),
+                "  teumi serve              start the server yourself, then try again".into(),
+                "  teumi-app-tui --demo     look around without a server".into(),
+                String::new(),
+                format!("Server log: {}", log.display()),
+            ]),
+        }
+        lines.extend([String::new(), "Press any key to leave.".into()]);
+        lines
     }
 
     pub fn main() -> ExitCode {
@@ -444,10 +511,13 @@ mod terminal {
                         let held = held_sessions(&sessions_dir);
                         (Some(connect(&args, url, token, held, patches)), Some(child))
                     }
-                    Err(reason) => return fatal(&reason, &log),
+                    Err(error) => {
+                        let old = matches!(error, startup::StartError::TooOld { .. });
+                        return fatal(&error.to_string(), old.then_some("teumi upgrade"), &log);
+                    }
                 }
             }
-            Plan::Fail { reason } => return fatal(&reason, &log),
+            Plan::Fail { reason } => return fatal(&reason, None, &log),
         };
         if let (Some(live), Some(_)) = (live.as_ref(), server.as_ref()) {
             live.status.set_note(teumi_mobile_core::view::OWN_SERVER_NOTE);
@@ -472,7 +542,7 @@ mod terminal {
         }
         match outcome {
             Ok(None) => ExitCode::SUCCESS,
-            Ok(Some(reason)) => fatal(&reason, &log),
+            Ok(Some(reason)) => fatal(&reason, None, &log),
             Err(e) => {
                 eprintln!("teumi-app-tui: {e}");
                 ExitCode::FAILURE
@@ -535,8 +605,8 @@ mod terminal {
     }
 
     /// Shows `reason` on a full screen, waits for a key, and fails.
-    fn fatal(reason: &str, log: &Path) -> ExitCode {
-        if let Err(e) = message_screen(&fatal_lines(reason, log)) {
+    fn fatal(reason: &str, fix: Option<&str>, log: &Path) -> ExitCode {
+        if let Err(e) = message_screen(&fatal_lines(reason, fix, log)) {
             eprintln!("teumi-app-tui: {reason} ({e})");
         }
         ExitCode::FAILURE
@@ -587,7 +657,8 @@ mod terminal {
     /// terminal last reported.
     fn write_outbox(focused: Option<bool>, since_key: Duration) -> io::Result<()> {
         use std::io::Write;
-        let mut text = outbox::take_terminal().concat();
+        let mut text = teumi_app::picture::update(&term::frame().marks.pictures);
+        text.push_str(&outbox::take_terminal().concat());
         // One alert is enough for several events at once: the newest.
         if let Some(alert) = outbox::take_alerts().pop() {
             let config = teumi_app::theme::FileStore::default_path();
@@ -627,6 +698,14 @@ mod terminal {
             }));
         }
         host.restore_theme(teumi_app::theme::saved_installed());
+        if let Some(path) = teumi_app::theme::FileStore::default_path() {
+            let panel = teumi_app::prefs::get(&path, teumi_app::chat::PANEL_KEY);
+            host.restore_panel(panel.as_deref() != Some("off"));
+        }
+        host.set_folder(&dir);
+        // What you sent from this folder before, for Up and Ctrl+R.
+        let history = log_path().with_file_name("history.jsonl");
+        teumi_app::chat::load_history(editor::open_history(history, &dir));
         *teumi_app::CLIENT.lock().expect("client slot") = Some(client);
         let (wake_tx, wake_rx) = mpsc::channel::<()>();
         let (update_tx, status_wake) = (wake_tx.clone(), wake_tx.clone());
@@ -639,12 +718,7 @@ mod terminal {
         }));
         options.cache = CacheOptions::off();
         let mut view = AppView::new(options);
-        // Teumi, drawn by the app in true color (NSH maps app colors to the
-        // terminal's theme colors, which would flatten a sprite).
-        let _ = view.register_component(
-            teumi_app::mascot::COMPONENT,
-            teumi_app::mascot::MascotView::factory(),
-        );
+        term::register(&mut view);
         view.load(Root::of::<App>())?;
         view.set_focused(true);
 
@@ -756,6 +830,13 @@ mod terminal {
                             match selected {
                                 Selected::Nothing => RunEvent::Idle,
                                 Selected::Changed => RunEvent::Redraw,
+                                Selected::Click(at) => {
+                                    if host.click(at.x, at.y) {
+                                        RunEvent::Redraw
+                                    } else {
+                                        RunEvent::Idle
+                                    }
+                                }
                                 Selected::Copy(text) => {
                                     host.note(&mouse::copied_note(&text));
                                     copying = Some(copy_aside(text));
@@ -797,13 +878,30 @@ mod terminal {
                             rewrite(Rows::All);
                             RunEvent::Redraw
                         }
+                        // Ctrl+G: the message in the user's own editor.
+                        Event::Key(k)
+                            if k.kind == KeyEventKind::Press
+                                && k.code == K::Char('g')
+                                && k.modifiers == M::CONTROL
+                                && host.writes() =>
+                        {
+                            if let Err(why) = write_outside(capture) {
+                                host.note(&why);
+                            }
+                            rewrite(Rows::All);
+                            RunEvent::Redraw
+                        }
                         Event::Key(k) if k.kind == KeyEventKind::Press => {
                             if let Some(rows) = repair.key(Instant::now()) {
                                 rewrite(rows);
                             }
-                            host.filter(key_input(k)).map_or(RunEvent::Redraw, RunEvent::Input)
+                            host.filter(key_input(k));
+                            RunEvent::Redraw
                         }
-                        Event::Paste(text) => RunEvent::Input(Input::Paste(text)),
+                        Event::Paste(text) => {
+                            host.filter(Input::Paste(text));
+                            RunEvent::Redraw
+                        }
                         Event::Resize(cols, _) => {
                             select.borrow_mut().cancel();
                             host.resized(usize::from(cols));

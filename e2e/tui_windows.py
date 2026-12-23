@@ -31,6 +31,10 @@ except ImportError:
     sys.exit("tui_windows.py: pyte is not importable (see e2e/README.md)")
 
 
+# On the first-run page of the AI accounts.
+FIRST_RUN = "useanapikey"
+
+
 class Window:
     def __init__(self, cwd):
         self.cwd, self.exit = cwd, None
@@ -54,6 +58,11 @@ class Window:
 
     def flat(self):
         return re.sub(r"[^a-z0-9]", "", self.text().lower())
+
+    def ready(self):
+        """Connected: the top line names the connection only while it is not."""
+        flat = self.flat()
+        return "connecting" not in flat and (FIRST_RUN in flat or "whatshouldweworkon" in flat)
 
     def send(self, data):
         os.write(self.fd, data)
@@ -102,10 +111,10 @@ def servers():
 
 before = set(servers())
 res = {}
-res["connected"] = wait_all(windows, lambda w: re.search(r"(?<!dis)connected", w.flat()), 45)
-# A fresh HOME opens the first-run provider list; Esc backs out of it.
+res["connected"] = wait_all(windows, lambda w: w.ready(), 45)
+# A fresh HOME opens the page of the AI accounts; Esc backs out of it.
 for _ in range(5):
-    shown = [w for w in windows if "notconfigured" in w.flat()]
+    shown = [w for w in windows if FIRST_RUN in w.flat()]
     if not shown and _:
         break
     for w in shown:
@@ -113,7 +122,7 @@ for _ in range(5):
     pump(1.5)
 for n, w in enumerate(windows):
     w.send(f"task of window {n}\r".encode())
-res["approval"] = wait_all(windows, lambda w: "allowonce" in w.flat(), 60)
+res["approval"] = wait_all(windows, lambda w: "yesthisonce" in w.flat(), 60)
 res["screens"] = [w.text()[-1500:] for w in windows]
 
 # Close the first window (the server on the default address is its own or a

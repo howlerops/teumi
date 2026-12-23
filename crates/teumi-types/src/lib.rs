@@ -842,6 +842,26 @@ pub fn is_beside_run(label: &str) -> bool {
     [SUBTASK_AGENT, REVIEW_AGENT, WORKFLOW_AGENT].contains(&agent)
 }
 
+/// Ahead of a sub-agent's own task, after what its caller handed it to read.
+pub const AGENT_TASK_HEADING: &str = "## Your task\n";
+
+/// How the first message to a `/subtask` starts, after the conversation it is
+/// a copy of. Its last paragraphs are what the user typed.
+pub const SUBTASK_TASK_PREFIX: &str = "[subtask] ";
+
+/// What a sub-agent was asked to do, out of the first message it got: without
+/// the context its caller put ahead of it or the words a `/subtask` starts
+/// with.
+pub fn agent_task(text: &str) -> &str {
+    if let Some((_, own)) = text.rsplit_once(AGENT_TASK_HEADING) {
+        return own;
+    }
+    match text.strip_prefix(SUBTASK_TASK_PREFIX) {
+        Some(rest) => rest.split_once("\n\n").map_or(rest, |(_, own)| own),
+        None => text,
+    }
+}
+
 /// What a request beside the conversation (`/btw`, `/recap`, `/handoff`, a
 /// `/subtask`, a workflow) is logged as: `<what> (<model>)`. It is no part of
 /// a turn.

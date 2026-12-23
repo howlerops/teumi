@@ -337,6 +337,15 @@ pub fn parse_agent_file(
     ))
 }
 
+/// The agent a file of another tool defines, when Teumi can use it.
+pub fn agent_in_file(path: &Path) -> Option<String> {
+    let text = crate::context::read_own_file(path, MAX_AGENT_FILE_BYTES)?;
+    let stem = path.file_stem()?.to_string_lossy();
+    parse_agent_file(&text, &stem, SOURCE_USER)
+        .ok()
+        .map(|(name, _)| name)
+}
+
 /// Loads every `*.md` agent file in `dir` (sorted by file name; later files
 /// with the same name win). Unreadable or invalid files are skipped with a
 /// warning, never fatal. A missing directory is empty.
@@ -352,7 +361,13 @@ pub fn load_agent_dir(dir: &Path, source: &str) -> BTreeMap<String, PersonaSpec>
         .collect();
     paths.sort();
     for path in paths.into_iter().take(MAX_AGENT_FILES) {
-        let Some(text) = crate::context::read_capped_file(&path, dir, MAX_AGENT_FILE_BYTES) else {
+        // The user's own files may be links to anywhere.
+        let text = if source == SOURCE_USER {
+            crate::context::read_own_file(&path, MAX_AGENT_FILE_BYTES)
+        } else {
+            crate::context::read_capped_file(&path, dir, MAX_AGENT_FILE_BYTES)
+        };
+        let Some(text) = text else {
             continue;
         };
         let stem = path

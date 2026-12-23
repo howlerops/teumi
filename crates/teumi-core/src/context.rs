@@ -25,6 +25,7 @@ Rules:
 - Issue independent reads and commands together in one turn; sequence only dependent calls.
 - After editing, verify (review the diff, run the tests) before claiming success; a file you just wrote in full needs no re-read. If the task cites a spec, contract or doc comment, also check the rules it states that the visible tests don't cover (a scratch script is fine).
 - Be concise: findings first, `file:line` references, no filler or restating the task.
+- Make answers easy to use: web addresses as markdown links, and numbers worth comparing as a chart or table (the `generative-ui` skill has the format).
 - If you cannot complete the task, say so plainly and stop.";
 
 /// Build the system prompt for a turn: base identity/rules, one line per tool,
@@ -437,13 +438,41 @@ pub(crate) fn valid_command_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Names of the project slash commands (`.claude/commands/<name>.md`), sorted.
-pub fn project_command_names(dir: &Path) -> Vec<String> {
-    let Ok(read_dir) = std::fs::read_dir(command_dir(dir)) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = read_dir
-        .flatten()
+/// The user's own slash commands, `~/.teumi/commands`: they work in every
+/// project, after the project's own.
+pub fn personal_command_dir(home: &Path) -> std::path::PathBuf {
+    crate::brand::data_dir(home).join("commands")
+}
+
+/// The template of command `name`: the project's, else the user's. A project's
+/// file must be inside the project; the user's own may be a link to anywhere.
+fn command_template(dir: &Path, home: Option<&Path>, name: &str) -> Option<String> {
+    if !valid_command_name(name) {
+        return None;
+    }
+    let file = format!("{name}.md");
+    let commands = command_dir(dir);
+    read_context_file(&commands.join(&file), &commands, MAX_COMMAND_BYTES).or_else(|| {
+        let path = personal_command_dir(home?).join(&file);
+        let text = read_own_file(&path, MAX_COMMAND_BYTES)?;
+        let real = std::fs::canonicalize(&path).ok()?;
+        Some(crate::skills::own_folder(text, real.parent()?))
+    })
+}
+
+/// A file of the user's own folders, wherever it resolves to.
+pub(crate) fn read_own_file(path: &Path, cap: usize) -> Option<String> {
+    let real = std::fs::canonicalize(path).ok()?;
+    read_context_file(&real, real.parent()?, cap)
+}
+
+/// Names of the slash commands of a project (`.claude/commands/<name>.md`) and
+/// of the user, sorted.
+pub fn project_command_names(dir: &Path, home: Option<&Path>) -> Vec<String> {
+    let mut names: Vec<String> = std::iter::once(command_dir(dir))
+        .chain(home.map(personal_command_dir))
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.flatten())
         .filter_map(|entry| {
             let file = entry.file_name().to_string_lossy().to_string();
             let stem = file.strip_suffix(".md")?.to_string();
@@ -451,40 +480,59 @@ pub fn project_command_names(dir: &Path) -> Vec<String> {
         })
         .collect();
     names.sort();
+    names.dedup();
     names
 }
 
-/// Expand a task that starts with `/<name>` when `.claude/commands/<name>.md`
-/// exists: the file body becomes the task, with every `$ARGUMENTS` replaced by
-/// the text after the command word. `None` when the task is not a project
+/// Expand a task that starts with `/<name>` when that is a command file: the
+/// file body becomes the task, with what stands after the command word in the
+/// places it names (see [`fill_template`]). `None` when the task is not a
 /// command (the caller then sends the task unchanged).
-pub fn expand_project_command(dir: &Path, task: &str) -> Option<String> {
+pub fn expand_project_command(dir: &Path, home: Option<&Path>, task: &str) -> Option<String> {
     let body = task.trim_start().strip_prefix('/')?;
     let (word, args) = match body.split_once(char::is_whitespace) {
         Some((word, args)) => (word, args.trim()),
         None => (body, ""),
     };
-    if !valid_command_name(word) {
-        return None;
-    }
-    let commands = command_dir(dir);
-    let path = commands.join(format!("{word}.md"));
-    let template = read_context_file(&path, &commands, MAX_COMMAND_BYTES)?;
-    tracing::debug!(command = word, "expanded project command");
+    let template = command_template(dir, home, word)?;
+    tracing::debug!(command = word, "expanded command");
     // A Claude Code command file may open with frontmatter (description,
     // allowed-tools): settings, not part of the task.
     let (_, body) = crate::skills::split_frontmatter(&template);
-    Some(body.trim().replace("$ARGUMENTS", args))
+    Some(fill_template(body.trim(), args))
 }
 
-/// The `description` of a project command's frontmatter.
-pub fn project_command_description(dir: &Path, name: &str) -> Option<String> {
-    let commands = command_dir(dir);
-    let text = read_context_file(
-        &commands.join(format!("{name}.md")),
-        &commands,
-        MAX_COMMAND_BYTES,
-    )?;
+/// `$ARGUMENTS` is all that was typed after the command, `$1` to `$9` its
+/// words, as Claude Code, Codex and pi have them.
+fn fill_template(body: &str, args: &str) -> String {
+    let words: Vec<&str> = args.split_whitespace().collect();
+    let mut out = String::with_capacity(body.len() + args.len());
+    let mut rest = body;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        if let Some(after) = rest.strip_prefix("ARGUMENTS") {
+            out.push_str(args);
+            rest = after;
+            continue;
+        }
+        let mut chars = rest.chars();
+        let place = chars.next().and_then(|c| c.to_digit(10)).filter(|n| *n > 0);
+        match place.filter(|_| !chars.next().is_some_and(|c| c.is_ascii_digit())) {
+            Some(n) => {
+                out.push_str(words.get(n as usize - 1).copied().unwrap_or_default());
+                rest = &rest[1..];
+            }
+            None => out.push('$'),
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The `description` of a command's frontmatter.
+pub fn project_command_description(dir: &Path, home: Option<&Path>, name: &str) -> Option<String> {
+    let text = command_template(dir, home, name)?;
     let (front, _) = crate::skills::split_frontmatter(&text);
     crate::skills::frontmatter_field(&front, "description")
 }
@@ -1104,11 +1152,11 @@ mod project_files_tests {
             "---\ndescription: Ship it.\nallowed-tools: Bash\n---\nShip $ARGUMENTS.\n",
         );
         assert_eq!(
-            expand_project_command(dir.path(), "/ship v2").as_deref(),
+            expand_project_command(dir.path(), None, "/ship v2").as_deref(),
             Some("Ship v2.")
         );
         assert_eq!(
-            project_command_description(dir.path(), "ship").as_deref(),
+            project_command_description(dir.path(), None, "ship").as_deref(),
             Some("Ship it.")
         );
     }
@@ -1120,8 +1168,11 @@ mod project_files_tests {
         write(dir.path(), ".claude/commands/fix-bug.md", "f");
         write(dir.path(), ".claude/commands/notes.txt", "n");
         write(dir.path(), ".claude/commands/bad.name.md", "b");
-        assert_eq!(project_command_names(dir.path()), vec!["fix-bug", "triage"]);
-        assert!(project_command_names(tempfile::tempdir().unwrap().path()).is_empty());
+        assert_eq!(
+            project_command_names(dir.path(), None),
+            vec!["fix-bug", "triage"]
+        );
+        assert!(project_command_names(tempfile::tempdir().unwrap().path(), None).is_empty());
     }
 
     #[test]
@@ -1133,16 +1184,83 @@ mod project_files_tests {
             "Triage issue $ARGUMENTS.\nThen report on $ARGUMENTS.\n",
         );
         assert_eq!(
-            expand_project_command(dir.path(), "/triage 123 now").as_deref(),
+            expand_project_command(dir.path(), None, "/triage 123 now").as_deref(),
             Some("Triage issue 123 now.\nThen report on 123 now.")
         );
         assert_eq!(
-            expand_project_command(dir.path(), "/triage").as_deref(),
+            expand_project_command(dir.path(), None, "/triage").as_deref(),
             Some("Triage issue .\nThen report on .")
         );
-        assert_eq!(expand_project_command(dir.path(), "/missing 1"), None);
-        assert_eq!(expand_project_command(dir.path(), "fix the build"), None);
-        assert_eq!(expand_project_command(dir.path(), "/../etc/passwd"), None);
-        assert_eq!(expand_project_command(dir.path(), "/"), None);
+        assert_eq!(expand_project_command(dir.path(), None, "/missing 1"), None);
+        assert_eq!(
+            expand_project_command(dir.path(), None, "fix the build"),
+            None
+        );
+        assert_eq!(
+            expand_project_command(dir.path(), None, "/../etc/passwd"),
+            None
+        );
+        assert_eq!(expand_project_command(dir.path(), None, "/"), None);
+    }
+
+    #[test]
+    fn a_command_of_the_users_own_works_everywhere() {
+        let (repo, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (dir, home) = (repo.path(), Some(home.path()));
+        write(
+            home.unwrap(),
+            ".teumi/commands/fix.md",
+            "Fix $1 in $2; all: $ARGUMENTS, $10.",
+        );
+        write(dir, ".claude/commands/ship.md", "Ship.");
+        assert_eq!(project_command_names(dir, home), ["fix", "ship"]);
+        assert_eq!(
+            expand_project_command(dir, home, "/fix it here").as_deref(),
+            Some("Fix it in here; all: it here, $10.")
+        );
+        // The project's own wins.
+        write(dir, ".claude/commands/fix.md", "Ours.");
+        assert_eq!(
+            expand_project_command(dir, home, "/fix").as_deref(),
+            Some("Ours.")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_command_knows_the_folder_it_comes_from() {
+        let (home, plugin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write(
+            plugin.path(),
+            "commands/run.md",
+            "Run ${CLAUDE_PLUGIN_ROOT}/x.",
+        );
+        write(
+            plugin.path(),
+            "skills/go/SKILL.md",
+            "In ${CLAUDE_SKILL_DIR} of ${CLAUDE_PLUGIN_ROOT}",
+        );
+        for kind in ["commands", "skills"] {
+            std::fs::create_dir_all(home.path().join(".teumi").join(kind)).unwrap();
+        }
+        for (from, to) in [
+            ("commands/run.md", "commands/run.md"),
+            ("skills/go", "skills/go"),
+        ] {
+            let link = home.path().join(".teumi").join(to);
+            std::os::unix::fs::symlink(plugin.path().join(from), link).unwrap();
+        }
+        let root = std::fs::canonicalize(plugin.path()).unwrap();
+        let root = root.to_string_lossy();
+        let dir = home.path().join("none");
+        assert_eq!(
+            expand_project_command(&dir, Some(home.path()), "/run"),
+            Some(format!("Run {root}/x."))
+        );
+        let skill = crate::skills::SkillSettings::new(Some(home.path()), []).find(&dir, "go");
+        assert_eq!(
+            skill.unwrap().body,
+            format!("In {root}/skills/go of {root}")
+        );
     }
 }

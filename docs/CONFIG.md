@@ -71,7 +71,8 @@ turn. A model you chose is never swapped for another when its key or sign-in is
 refused: the turn fails and says so. When the provider of `default_model` has no
 key or sign-in at start, a note says so and Teumi picks from your other
 providers. The status line names the model that answers; while the router picks
-for each turn it says `auto model` between runs. A `/model` pick is kept with its
+for each turn it says `auto model` between runs (in the terminal app `model
+chosen for you`). A `/model` pick is kept with its
 session, so opening the session again goes on with it (`--model` and `--provider`
 win for that start).
 
@@ -520,9 +521,11 @@ foreground, each with at most its own budget. The agents it starts never get
 `delegate`, whatever their own `spawns` say.
 
 `/agent` (also `/agents`) lists every agent with its description and, for one
-defined in a file or the config, where it came from. On the agent screen
-(Ctrl+A), `o` opens a finished subagent's own session to read its whole
-transcript.
+defined in a file or the config, where it came from.
+
+`/helpers` (Ctrl+A) shows what each subagent did and does now, step by step;
+Left and Right go from one to the next. Type to tell a running one something,
+`k` stops it, and `o` opens a finished one's own session, to go on from there.
 
 ## Skills and output styles
 
@@ -547,6 +550,29 @@ hidden = ["writing-plans"]   # written by /skills; /writing-plans still runs it
 A file can say so itself with `disable-model-invocation: true`, and
 `user-invocable: false` leaves it out of the slash commands (both as in Claude
 Code).
+
+**Your other coding agents.** `/sync` (or `teumi sync`, `teumi sync --all`)
+lists what Claude Code, Codex, opencode, pi, oh my pi, Cursor, Gemini CLI,
+Copilot CLI and Windsurf have in your home folder, and brings in what you pick:
+
+- Skills, commands and agents become links in `~/.teumi/skills`,
+  `~/.teumi/commands` and `~/.config/teumi/agents`, so a change over there
+  counts here at once. What you have by the same name stays, and taking a row
+  out removes only the links.
+- MCP servers stay in the other tool's file, keys and all: Teumi reads them
+  there at each start. `~/.config/teumi/mcp-trust.json` only keeps that you
+  agreed, and a server that is started in another way later waits for a new
+  yes. `config.toml` and the project's own servers win over them by name.
+- The plugins of Claude Code are not part of "all that is new", as there may
+  be hundreds: pick them by themselves. The model is not told of their skills;
+  you run them with `/<skill-name>`, and `/skills` shows one to the model.
+
+What only the other tool can run is left out, with the reason in its row: SSE
+servers, extensions of pi, hooks.
+
+Your own commands are markdown files too, `~/.teumi/commands/<name>.md`, for
+every repository. `$ARGUMENTS` is what you type after the command, and `$1` to
+`$9` are its words. A project's `.claude/commands` wins.
 
 **Output styles** change how answers are written, not what the agent may do.
 Built in: `concise`, `explanatory`, `learning`. Your own are markdown files
@@ -674,7 +700,13 @@ No unwrap outside tests: return the error with `?`.
   not what was there before; `command`, a `bash` command; `answer`, the final
   answer.
 - `files` limits an `edit` rule: globs with commas or spaces between them. One
-  without `/` is about the file's name.
+  without `/` is about the file's name, and `src/**/*.rs` is about `src/a.rs`
+  too.
+
+`/rules no unwrap outside tests` writes such a file for you: a model makes the
+pattern, it is tried on an example that breaks the rule and one that keeps it,
+and you see it, with what it finds in the project today, before anything is
+saved. `/rules` lists the rules, and Enter changes or removes one.
 
 An edit or command that breaks a rule is not made, and the agent gets the text
 under the `---`. Each rule speaks once per task: the same call made again goes

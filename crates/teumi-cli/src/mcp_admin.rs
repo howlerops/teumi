@@ -49,6 +49,11 @@ fn http_server(dir: &Path, name: &str) -> anyhow::Result<(String, Option<String>
         .map(|mcp| mcp.servers.into_iter().collect())
         .unwrap_or_default();
     servers.extend(mcp_trust::trusted_servers(dir, &configured));
+    let taken: Vec<String> = servers.iter().map(|(name, _)| name.clone()).collect();
+    servers.extend(crate::sync::synced_servers(
+        &crate::sync::Place::of(dir)?,
+        &taken,
+    ));
     let remote: Vec<&str> = servers
         .iter()
         .filter(|(_, s)| s.url.is_some())

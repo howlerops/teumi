@@ -291,10 +291,24 @@ impl McpServerHandle {
         args: &[String],
         env: &[(String, String)],
     ) -> anyhow::Result<(Arc<Mutex<McpServerHandle>>, Vec<McpToolInfo>)> {
+        Self::spawn_in(server_name, command, args, env, None).await
+    }
+
+    /// [`Self::spawn`], in folder `cwd`.
+    pub async fn spawn_in(
+        server_name: &str,
+        command: &str,
+        args: &[String],
+        env: &[(String, String)],
+        cwd: Option<&str>,
+    ) -> anyhow::Result<(Arc<Mutex<McpServerHandle>>, Vec<McpToolInfo>)> {
         let mut cmd = tokio::process::Command::new(command);
         // D9: no secret variable of teumi's own environment reaches the
         // server; the explicit `env` below still applies.
         teumi_core::hooks::scrub_tokio_command(&mut cmd);
+        if let Some(cwd) = cwd {
+            cmd.current_dir(cwd);
+        }
         cmd.args(args)
             .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())

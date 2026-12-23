@@ -26,7 +26,7 @@ pub const MAX_INDEX_BYTES: usize = 3072;
 /// have to share [`MAX_INDEX_BYTES`].
 const MAX_DESCRIPTION_CHARS: usize = 250;
 /// Skill folders read from one root, at most.
-const MAX_SKILLS_PER_ROOT: usize = 256;
+const MAX_SKILLS_PER_ROOT: usize = 1024;
 
 /// Where a skill comes from (shown by `/skills`).
 pub const SOURCE_BUILTIN: &str = "built-in";
@@ -245,6 +245,10 @@ impl Skill {
         let (front, body) = split_frontmatter(text);
         let field = |key: &str| frontmatter_field(&front, key);
         let hidden_by_file = field("disable-model-invocation").as_deref() == Some("true");
+        let body = match &dir {
+            Some(dir) => own_folder(body, dir),
+            None => body,
+        };
         Self {
             name: field("name").unwrap_or_else(|| folder.to_string()),
             folder: folder.to_string(),
@@ -351,6 +355,27 @@ fn read_skill_file(path: &Path, inside: Option<&Path>) -> Option<String> {
         text.push_str(SKILL_TRUNCATED_MARKER);
     }
     Some(text)
+}
+
+/// Claude Code's names for the folder a skill (or a command) lies in and for
+/// the plugin around that, as the paths they stand for.
+pub(crate) fn own_folder(text: String, dir: &Path) -> String {
+    if !text.contains("${CLAUDE_") {
+        return text;
+    }
+    let real = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    // `<plugin>/skills/<name>`, `<plugin>/commands`.
+    let up = if real.join("SKILL.md").exists() { 2 } else { 1 };
+    let plugin = real.ancestors().nth(up).unwrap_or(&real);
+    text.replace("${CLAUDE_SKILL_DIR}", &real.to_string_lossy())
+        .replace("${CLAUDE_PLUGIN_ROOT}", &plugin.to_string_lossy())
+}
+
+/// The skill in folder `dir` of another tool: its name and folder.
+pub fn skill_in(dir: &Path) -> Option<Skill> {
+    let text = read_skill_file(&dir.join("SKILL.md"), None)?;
+    let folder = dir.file_name()?.to_string_lossy().to_string();
+    Some(Skill::parse(&folder, &text, "", Some(dir.to_path_buf())))
 }
 
 /// Frontmatter lines and the body. No (closed) frontmatter: the whole text

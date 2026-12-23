@@ -119,6 +119,13 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Session,
     },
     SlashSpec {
+        name: "helpers",
+        usage: "/helpers",
+        about: "what each sub-agent did and does now, step by step",
+        aliases: &["subagents"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
         name: "worktree",
         usage: "/worktree",
         about: "list delegate worktrees",
@@ -347,6 +354,20 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         usage: "/skills",
         about: "what each skill costs, and which ones the model may use",
         aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "rules",
+        usage: "/rules [what the rule is]",
+        about: "house rules the agent hears when it breaks them; words make a new one",
+        aliases: &["rule"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "sync",
+        usage: "/sync",
+        about: "use the skills, commands and MCP servers of your other coding agents",
+        aliases: &["import"],
         scope: Scope::Session,
     },
     SlashSpec {
@@ -776,8 +797,8 @@ mod tests {
         assert_eq!(
             suggestions("/s"),
             vec![
-                "model", "sandbox", "sessions", "subtask", "schedule", "style", "skills", "secret",
-                "share", "settings"
+                "model", "sandbox", "sessions", "helpers", "subtask", "schedule", "style",
+                "skills", "sync", "secret", "share", "settings"
             ]
         );
         assert!(suggestions("/zzz").is_empty());

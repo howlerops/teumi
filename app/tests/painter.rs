@@ -14,6 +14,8 @@ use ratatui::style::Style;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use teumi_app::painter::{rewrite, CellBackend, Repair, Rows};
 use teumi_app::plain::finish_frame;
+use teumi_app::term::row::{Link, Marks};
+use teumi_app::term::Frame;
 
 const W: usize = 72;
 const H: usize = 10;
@@ -23,6 +25,9 @@ const H: usize = 10;
 /// variation selector in two columns, as some terminals do and others do not.
 struct Screen {
     cells: Vec<Vec<char>>,
+    /// The address of each cell, and of the text being written (OSC 8).
+    linked: Vec<Vec<String>>,
+    link: String,
     x: usize,
     y: usize,
     pending: Vec<u8>,
@@ -37,7 +42,18 @@ impl Screen {
         while let Some(c) = chars.next() {
             match c {
                 '\u{1b}' => {
-                    assert_eq!(chars.next(), Some('['), "ratatui writes CSI sequences only");
+                    match chars.next() {
+                        Some('[') => {}
+                        Some(']') => {
+                            let osc: String =
+                                chars.by_ref().take_while(|c| *c != '\u{1b}').collect();
+                            assert_eq!(chars.next(), Some('\\'), "a link ends whole");
+                            let rest = osc.strip_prefix("8;").expect("links only");
+                            self.link = rest.split_once(';').expect("id;address").1.into();
+                            continue;
+                        }
+                        other => panic!("no such sequence: {other:?}"),
+                    }
                     let mut args = String::new();
                     let end = loop {
                         match chars.next().expect("a whole sequence") {
@@ -68,6 +84,7 @@ impl Screen {
     fn put(&mut self, c: char) {
         if self.x < W {
             self.cells[self.y][self.x] = c;
+            self.linked[self.y][self.x] = self.link.clone();
         }
         self.x += 1;
     }
@@ -95,6 +112,7 @@ impl Write for Tty {
 struct Rig {
     tty: Tty,
     term: Terminal<CellBackend<CrosstermBackend<Tty>>>,
+    links: Vec<Link>,
 }
 
 /// The rewrite request is one per process, so the tests take turns.
@@ -106,15 +124,22 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 
 impl Rig {
     fn new(wide_vs16: bool) -> Self {
-        let screen =
-            Screen { cells: vec![vec![' '; W]; H], x: 0, y: 0, pending: Vec::new(), wide_vs16 };
+        let screen = Screen {
+            cells: vec![vec![' '; W]; H],
+            linked: vec![vec![String::new(); W]; H],
+            link: String::new(),
+            x: 0,
+            y: 0,
+            pending: Vec::new(),
+            wide_vs16,
+        };
         let tty = Tty(Rc::new(RefCell::new(screen)));
         let term = Terminal::with_options(
             CellBackend(CrosstermBackend::new(tty.clone())),
             TerminalOptions { viewport: Viewport::Fixed(Rect::new(0, 0, W as u16, H as u16)) },
         )
         .expect("terminal");
-        Self { tty, term }
+        Self { tty, term, links: Vec::new() }
     }
 
     /// Draws transcript rows over the composer, one cell per character (NSH
@@ -132,7 +157,12 @@ impl Rig {
                 for (y, row) in rows.iter().enumerate() {
                     put(buffer, y as u16, row);
                 }
-                finish_frame(buffer, true);
+                let place = Frame {
+                    dock: Some(H as u16 - 4),
+                    marks: Marks { links: self.links.clone(), ..Marks::default() },
+                    ..Frame::default()
+                };
+                finish_frame(buffer, &place);
                 shown = (0..H as u16)
                     .map(|y| (0..W as u16).map(|x| buffer[(x, y)].symbol()).collect())
                     .collect();
@@ -229,6 +259,30 @@ fn an_emoji_the_terminal_counts_differently_shifts_nothing() {
             assert_eq!(rig.screen(), frame, "wide {wide_vs16}");
         }
     }
+}
+
+#[test]
+fn a_link_is_on_its_cells_and_leaves_with_them() {
+    let _serial = serial();
+    let mut rig = Rig::new(false);
+    let link = |from, to, url: &str| Link { y: 0, from, to, url: url.into() };
+    let linked = |rig: &Rig| {
+        rig.screen();
+        rig.tty.0.borrow().linked[0].clone()
+    };
+    rig.links = vec![link(4, 8, "https://a.example/x")];
+    let frame = rig.draw(&["see here now", "two"]);
+    assert_eq!(rig.screen(), frame);
+    let on = linked(&rig);
+    assert!(on[4..8].iter().all(|url| url == "https://a.example/x"), "{on:?}");
+    assert!(on[..4].iter().chain(&on[8..]).all(String::is_empty));
+    // The same words with another address, then with none.
+    rig.links = vec![link(4, 8, "https://b.example/\u{1b}]0;no\u{7}")];
+    rig.draw(&["see here now", "two"]);
+    assert!(linked(&rig)[4..8].iter().all(|url| url == "https://b.example/]0;no"));
+    rig.links.clear();
+    rig.draw(&["see here now", "two"]);
+    assert!(linked(&rig).iter().all(String::is_empty));
 }
 
 #[test]

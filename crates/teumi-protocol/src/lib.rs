@@ -727,6 +727,24 @@ pub enum Payload {
         name: String,
         hidden: bool,
     },
+    /// Ask what the user's other coding agents have that Teumi could use too
+    /// (`/sync`), answered by `sync`. Changes nothing.
+    SyncReq {},
+    /// Bring in the rows `ids` names, or take them out again (`on` false).
+    /// The id `all` is every row that is new and is brought in without being
+    /// picked by itself. Answered by `sync`, after the MCP servers started
+    /// again when one of them changed.
+    SyncSet { ids: Vec<String>, on: bool },
+    /// The reply to `sync_req` and `sync_set`. UI effect (every client): the
+    /// `/sync` screen replaces its list, `text` shows as a note, and the slash
+    /// popup takes `command_rows` as `welcome` gives them.
+    Sync {
+        rows: Vec<SyncRow>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        command_rows: Vec<CommandWire>,
+    },
     /// `/mcp` and `/browser`: act on the MCP servers. `name` is the server's,
     /// and for `browser` what the user typed. Notes tell how it goes; the
     /// answer is a `note` or an `error`.
@@ -745,6 +763,27 @@ pub enum Payload {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         command_rows: Vec<CommandWire>,
+    },
+    /// Read what a sub-agent of `session_id` did so far: `agent` is its own
+    /// session (a swarm row's `session_id`), `after` the log events the client
+    /// has. Answered by `agent_log`. Clients send it while the agent's page is
+    /// open, and again as it works.
+    AgentLogReq {
+        session_id: Uuid,
+        agent: Uuid,
+        after: u64,
+    },
+    /// The reply to `agent_log_req`: the events after the first `after` of
+    /// the agent's log, and how many there are now. UI effect (every client):
+    /// the agent's page folds them as it folds a session's own. An answer
+    /// that does not go on from what the client has starts over when `after`
+    /// is 0 and is dropped otherwise.
+    AgentLog {
+        session_id: Uuid,
+        agent: Uuid,
+        after: u64,
+        count: u64,
+        events: Vec<SessionEvent>,
     },
     /// Ask where a session can go back to, answered by `rewind_points`.
     /// Clients send it when the `/rewind` screen opens.
@@ -872,6 +911,43 @@ pub enum Payload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<Uuid>,
         title: String,
+    },
+    /// Ask for the rules the agent hears when it breaks them (`/rules`).
+    /// Answered by `rules`, as are the three below.
+    RulesReq {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+    },
+    /// Have a model make a rule out of the user's words. Saves nothing: the
+    /// answer's `draft` is for the user to look at. Words that start with the
+    /// name of a rule and a colon change that one.
+    RuleDraftReq {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        words: String,
+    },
+    /// Save a draft: over the rule its `source` names, else as a new one of
+    /// the project or, `personal`, of the user.
+    RuleSave {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        draft: HouseRule,
+        personal: bool,
+    },
+    /// Delete the rule file `source` names.
+    RuleRemove {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        source: String,
+    },
+    /// The reply to the four above. UI effect: the `/rules` list takes `rows`,
+    /// `draft` shows with the ways to save it, and `text` as a note.
+    Rules {
+        rows: Vec<HouseRule>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft: Option<HouseRule>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     /// Prepare feedback about Teumi for its issues on GitHub (`/feedback`).
     /// Posts nothing; answered by `feedback_draft`.
@@ -1272,6 +1348,36 @@ pub enum PageKind {
     ReportAdvice,
 }
 
+/// A rule the agent hears when it breaks it (`/rules`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HouseRule {
+    /// `.teumi/rules/no-unwrap.md`; empty for a draft of a new rule.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    pub name: String,
+    /// The rule in words.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// What it looks at: `edit`, `command` or `answer`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub on: String,
+    /// The regular expression that finds it broken.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pattern: String,
+    /// The files an `edit` rule is about; none is all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<String>,
+    /// Of a draft: a line that breaks it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub breaks: String,
+    /// Of a draft: where the project breaks it today, if it does.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub found: String,
+    /// Why the file cannot be used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrong: Option<String>,
+}
+
 /// An issue that may already say what the feedback says.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedbackMatch {
@@ -1302,6 +1408,87 @@ pub struct RewindPointWire {
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
+}
+
+/// Where a [`SyncRow`] stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncState {
+    /// Nothing of it is here yet.
+    New,
+    /// All of it is here.
+    On,
+    /// Some of it is here, the rest is new.
+    Partly,
+    /// An MCP server that is started in another way than the one agreed to:
+    /// it stays off until it is brought in again.
+    Changed,
+    /// Teumi has it by itself, or something else by its name.
+    Fixed,
+    /// Teumi cannot use it; the detail says why.
+    No,
+}
+
+impl SyncState {
+    /// The mark in a list: `x` here, ` ` not here, `~` partly, `-` not the
+    /// user's to change.
+    pub fn mark(self) -> char {
+        match self {
+            Self::On => 'x',
+            Self::New | Self::Changed => ' ',
+            Self::Partly => '~',
+            Self::Fixed | Self::No => '-',
+        }
+    }
+}
+
+/// `4 skills, 1 agent and 2 MCP servers` out of texts like a [`SyncRow`]'s.
+pub fn sync_total<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut kinds: Vec<(&str, usize)> = Vec::new();
+    for text in texts {
+        let counted = text
+            .split_once(' ')
+            .and_then(|(n, kind)| Some((kind.trim_end_matches('s'), n.parse().ok()?)));
+        let (kind, n) = counted.unwrap_or(("MCP server", 1));
+        match kinds.iter_mut().find(|(known, _)| *known == kind) {
+            Some((_, sum)) => *sum += n,
+            None => kinds.push((kind, n)),
+        }
+    }
+    let mut said: Vec<String> = kinds
+        .iter()
+        .map(|(kind, n)| format!("{n} {kind}{}", if *n == 1 { "" } else { "s" }))
+        .collect();
+    let last = said.pop().unwrap_or_default();
+    if said.is_empty() {
+        return last;
+    }
+    format!("{} and {last}", said.join(", "))
+}
+
+/// Something another coding agent has (`/sync`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRow {
+    /// What `sync_set` takes.
+    pub id: String,
+    /// Whose it is: `Codex`.
+    pub from: String,
+    /// `12 skills`, `MCP server github`.
+    pub text: String,
+    /// Which ones, or what the server is; never a key's value.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    pub state: SyncState,
+    /// Bringing in all that is new takes this one too.
+    #[serde(default)]
+    pub main: bool,
+}
+
+impl SyncRow {
+    /// Whether bringing in all that is new would do something for it.
+    pub fn is_new(&self) -> bool {
+        self.main && matches!(self.state, SyncState::New | SyncState::Partly)
+    }
 }
 
 /// One skill (a `skills` row).

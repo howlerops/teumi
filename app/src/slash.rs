@@ -188,6 +188,13 @@ pub fn local_entries() -> Vec<Entry> {
             ),
         });
         entries.push(Entry {
+            name: Cow::Borrowed("panel"),
+            usage: Cow::Borrowed("/panel [on|off]"),
+            about: Cow::Borrowed(
+                "the side panel: the plan, the steps and the changes, when the window is wide",
+            ),
+        });
+        entries.push(Entry {
             name: Cow::Borrowed("alerts"),
             usage: Cow::Borrowed("/alerts [on|off]"),
             about: Cow::Borrowed(
@@ -346,6 +353,12 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
             Some(("setup", model)) => Voice::Setup(model.trim().to_string()),
             _ => return usage("voice"),
         }),
+        "panel" if !WEB_CONTROLS => match args {
+            "" => UiAction::SidePanel(None),
+            "on" => UiAction::SidePanel(Some(true)),
+            "off" => UiAction::SidePanel(Some(false)),
+            _ => usage("panel"),
+        },
         "alerts" if !WEB_CONTROLS => match args {
             "" => UiAction::Alerts(None),
             "on" => UiAction::Alerts(Some(true)),
@@ -434,6 +447,11 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "style" if args.is_empty() => UiAction::Nav(NavStep::OpenPicker(PickerKind::Style)),
         "style" => UiAction::SetStyle(args.to_string()),
         "skills" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Skills)),
+        "rules" | "rule" if args.is_empty() => {
+            UiAction::Nav(NavStep::OpenPicker(PickerKind::Rules))
+        }
+        "rules" | "rule" => UiAction::Nav(NavStep::Rule(args.to_string())),
+        "sync" | "import" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Sync)),
         "reload" => UiAction::Reload,
         "browser" => UiAction::Mcp(McpAction::Browser, args.to_string()),
         "mcp" => {
@@ -516,6 +534,7 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
             Err(_) => usage("fork"),
         },
         "tasks" => UiAction::Nav(NavStep::Open(Screen::Tasks)),
+        "helpers" | "subagents" => UiAction::Nav(NavStep::OpenHelpers),
         "allow" | "deny" if args.is_empty() => {
             UiAction::Nav(NavStep::OpenToolList(word == "allow"))
         }
@@ -649,6 +668,9 @@ mod tests {
         assert_eq!(all_with(&[skill]).last().unwrap().about, "Ships it.");
         assert_eq!(run("/style"), UiAction::Nav(NavStep::OpenPicker(PickerKind::Style)));
         assert_eq!(run("/style Concise"), UiAction::SetStyle("Concise".into()));
+        assert_eq!(run("/sync"), UiAction::Nav(NavStep::OpenPicker(PickerKind::Sync)));
+        assert_eq!(run("/rules"), UiAction::Nav(NavStep::OpenPicker(PickerKind::Rules)));
+        assert_eq!(run("/rules no TODOs"), UiAction::Nav(NavStep::Rule("no TODOs".into())));
         assert_eq!(run("/skills"), UiAction::Nav(NavStep::OpenPicker(PickerKind::Skills)));
         assert_eq!(run("/reload"), UiAction::Reload);
         assert_eq!(run("/mcp"), run("/mcp "));

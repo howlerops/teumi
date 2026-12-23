@@ -105,6 +105,59 @@ pub async fn handoff(
     })
 }
 
+/// Levels of sub-agents under a session (a sub-agent may start its own).
+const AGENT_LEVELS: usize = 4;
+
+/// What the sub-agent whose session is `agent` did after the first `after`
+/// events of its log. Only a sub-agent of `id`, or one of theirs, is read.
+pub async fn agent_log(
+    state: &Arc<ServerState>,
+    id: SessionId,
+    agent: SessionId,
+    after: u64,
+) -> Result<Payload, String> {
+    let handle = opened(state, id).await?;
+    let named = agent.to_string();
+    let live = handle
+        .live_state()
+        .subagents
+        .iter()
+        .any(|row| row.session_id.as_deref() == Some(named.as_str()));
+    if !live {
+        let metas = state.store.list().await.map_err(plain)?;
+        let lead = |of: SessionId| metas.iter().find(|m| m.id == of).and_then(|m| m.agent_of);
+        let mut leads = std::iter::successors(lead(agent), |of| lead(*of)).take(AGENT_LEVELS);
+        if !leads.any(|lead| lead == id) {
+            return Err("that is no helper of this session".to_string());
+        }
+    }
+    let mut count = state.store.event_count(agent).await.map_err(plain)?;
+    let mut events = Vec::new();
+    if count > after {
+        let log = state.store.load(agent).await.map_err(plain)?;
+        count = log.len() as u64;
+        // A `/subtask` starts from a copy of the conversation: its own work
+        // begins at what it was told.
+        let told = |event: &SessionEvent| {
+            matches!(event, SessionEvent::Task { text }
+                if text.starts_with(teumi_types::SUBTASK_TASK_PREFIX))
+        };
+        let own = log.iter().rposition(told).unwrap_or(0);
+        let from = usize::try_from(after).unwrap_or(usize::MAX).max(own);
+        events = crate::rewind::wire_events(log.get(from..).unwrap_or_default());
+        // What a file held before an edit is for a rewind, not for a page.
+        events.retain(|event| !matches!(event, SessionEvent::Checkpoint { .. }));
+        events = handle.secrets().clean(&events).unwrap_or(events);
+    }
+    Ok(Payload::AgentLog {
+        session_id: id,
+        agent,
+        after,
+        count,
+        events,
+    })
+}
+
 /// Start a copy of the session's agent on `task`, beside it.
 pub async fn subtask(
     state: &Arc<ServerState>,

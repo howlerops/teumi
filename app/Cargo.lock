@@ -1213,6 +1213,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fdeflate"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
+dependencies = [
+ "simd-adler32",
+]
+
+[[package]]
 name = "ff"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1280,7 +1289,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
  "crc32fast",
- "miniz_oxide",
+ "miniz_oxide 0.9.1",
  "zlib-rs",
 ]
 
@@ -2212,6 +2221,16 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
+ "simd-adler32",
+]
+
+[[package]]
+name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
@@ -2934,6 +2953,19 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "png"
+version = "0.17.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82151a2fc869e011c153adc57cf2789ccb8d9906ce52c0b39a6b5697749d7526"
+dependencies = [
+ "bitflags 1.3.2",
+ "crc32fast",
+ "fdeflate",
+ "flate2",
+ "miniz_oxide 0.8.9",
+]
 
 [[package]]
 name = "poly1305"
@@ -4283,7 +4315,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-app"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "crossterm",
  "futures-util",
@@ -4293,6 +4325,7 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-platform-tui",
+ "png",
  "ratatui",
  "serde",
  "serde_json",
@@ -4303,6 +4336,8 @@ dependencies = [
  "teumi-view",
  "tokio",
  "tokio-tungstenite",
+ "unicode-segmentation",
+ "unicode-width",
  "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -4311,7 +4346,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-mobile-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "futures-timer",
  "futures-util",
@@ -4332,7 +4367,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-protocol"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "serde",
  "serde_json",
@@ -4343,7 +4378,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-types"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "jiff",
  "serde",
@@ -4353,7 +4388,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-view"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "js-sys",
  "serde",

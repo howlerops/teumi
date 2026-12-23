@@ -144,8 +144,17 @@ UI effect: `PlanProposed` blocks on a decision exactly like an approval
   `SubagentProgress` heartbeats naming the tool, never as the parent's
   `Start` / `Done`. Older peers ignore the new fields.
 
-UI effect: swarm rows update in place; a row opens the agent's own
-activity panel; `AgentFinished` raises a toast when the agent is not the
+- Additive: `AgentLogReq { session_id, agent, after }` reads what a sub-agent
+  of `session_id` did: `agent` is its own session, `after` the log events the
+  client has. Answered by `AgentLog { session_id, agent, after, count, events }`
+  with the events since, without what files held before an edit. A sub-agent
+  of a sub-agent counts; any other session is refused. A viewer may ask. A
+  `/subtask`'s log starts at what it was told, not at the conversation it is a
+  copy of. Clients ask while the agent's page is open, and each second while
+  it works.
+
+UI effect: swarm rows update in place; a row opens the page of the agent's
+work, which takes the events as a transcript of its own; `AgentFinished` raises a toast when the agent is not the
 focused view.
 
 ## 5. Reviewer verdict (H4)
@@ -629,6 +638,20 @@ All additive.
 - `SetSkillHidden { session_id?, name, hidden }` saves `[skills] hidden` in
   config.toml, applies to every session's next run and is answered by
   `Skills`. A skill whose file hides it stays hidden.
+- `RulesReq { session_id? }`, `RuleDraftReq { session_id?, words }`,
+  `RuleSave { session_id?, draft, personal }` and `RuleRemove { session_id?,
+  source }` are answered by `Rules { rows, draft?, text? }`. A rule has
+  `source` (its file; empty for a new draft), `name`, `text`, `on`, `pattern`,
+  `files?`, and `wrong` when its file cannot be used; a draft also has
+  `breaks` (a line it catches) and `found` (where the project breaks it
+  today). `RuleDraftReq` asks a model and saves nothing. Effect: the `/rules`
+  list, and the draft with the ways to save it.
+- `SyncReq {}` and `SyncSet { ids, on }` (owner on this machine only) are
+  answered by `Sync { rows, text?, command_rows }`. A row is something another
+  coding agent has: `id`, `from`, `text`, `detail` (never a key's value),
+  `state` (`new`, `on`, `partly`, `changed`, `fixed`, `no`) and `main`. The id
+  `all` is every `main` row that is new. Effect: the `/sync` list, `text`
+  above it, and the slash popup's `command_rows`.
 - A `Task` event for `/name args` holds the typed line, then
   `<skill name="...">` and the instructions, then `</skill>` as its last line.
   Clients show the typed line only (`teumi_types::typed_task`), and settle a

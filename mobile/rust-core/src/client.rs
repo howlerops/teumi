@@ -1513,6 +1513,69 @@ impl RemoteClient {
         ))
     }
 
+    /// Ask for the rules of this session's folder and of the user (`/rules`);
+    /// they land in `state().house_rules`.
+    pub fn request_rules(&self) -> Result<(), ClientError> {
+        self.shared.state.lock().unwrap().vm.house_rules = None;
+        self.about_session(|session_id| Payload::RulesReq { session_id })
+    }
+
+    /// Have a rule made out of `words`: it lands in `state().rule_draft`, and
+    /// nothing is saved.
+    pub fn draft_rule(&self, words: String) -> Result<(), ClientError> {
+        self.clear_local_error();
+        self.shared.state.lock().unwrap().vm.rule_draft = None;
+        self.about_session(|session_id| Payload::RuleDraftReq { session_id, words })
+    }
+
+    /// Save the rule in `state().rule_draft`, for this project or, `personal`,
+    /// for all of the user's.
+    pub fn save_rule(&self, personal: bool) -> Result<(), ClientError> {
+        let Some(draft) = self.shared.state.lock().unwrap().vm.rule_draft.take() else {
+            return Ok(());
+        };
+        self.about_session(|session_id| Payload::RuleSave {
+            session_id,
+            draft,
+            personal,
+        })
+    }
+
+    /// Delete the rule file `source` names.
+    pub fn remove_rule(&self, source: String) -> Result<(), ClientError> {
+        self.about_session(|session_id| Payload::RuleRemove { session_id, source })
+    }
+
+    /// Send what `payload` makes of the attached session.
+    fn about_session(
+        &self,
+        payload: impl FnOnce(Option<Uuid>) -> Payload,
+    ) -> Result<(), ClientError> {
+        let session_id = self.shared.state.lock().unwrap().vm.session_id;
+        self.send_frame(Frame::request(self.next_request_id(), payload(session_id)))
+    }
+
+    /// Ask what the user's other coding agents have, for the `/sync` screen;
+    /// the rows land in `state().sync`.
+    pub fn request_sync(&self) -> Result<(), ClientError> {
+        {
+            let mut st = self.shared.state.lock().unwrap();
+            st.vm.sync = None;
+            st.vm.sync_said.clear();
+        }
+        self.send_frame(Frame::request(self.next_request_id(), Payload::SyncReq {}))
+    }
+
+    /// Bring in the `/sync` rows `ids` names (`all`: every new one), or take
+    /// them out again. The reply refreshes `state().sync`.
+    pub fn sync_set(&self, ids: Vec<String>, on: bool) -> Result<(), ClientError> {
+        self.shared.state.lock().unwrap().vm.sync_said = crate::view::SYNC_WORKING.into();
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::SyncSet { ids, on },
+        ))
+    }
+
     /// Ask where this session can go back to, for the `/rewind` screen; the
     /// rows land in `state().rewinds`.
     pub fn request_rewind_points(&self) -> Result<(), ClientError> {
@@ -1596,6 +1659,41 @@ impl RemoteClient {
     /// what was said until another session opens.
     pub fn show_side(&self, open: bool) {
         self.shared.state.lock().unwrap().vm.side.open = open;
+    }
+
+    /// Read what the sub-agent whose session is `agent` did, or what is new
+    /// since the last answer; it shows in `state().agent_log`. One question
+    /// at a time.
+    pub fn read_agent(&self, agent: Uuid) -> Result<(), ClientError> {
+        let (session_id, after) = {
+            let mut st = self.shared.state.lock().unwrap();
+            let Some(session_id) = st.vm.session_id else {
+                return Ok(());
+            };
+            let log = match &mut st.vm.agent_log {
+                Some(log) if log.agent == agent => log,
+                slot => slot.insert(crate::view::AgentLog::of(agent)),
+            };
+            if log.waiting {
+                return Ok(());
+            }
+            log.waiting = true;
+            (session_id, log.count)
+        };
+        let sent = self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::AgentLogReq {
+                session_id,
+                agent,
+                after,
+            },
+        ));
+        if sent.is_err() {
+            if let Some(log) = &mut self.shared.state.lock().unwrap().vm.agent_log {
+                log.waiting = false;
+            }
+        }
+        sent
     }
 
     /// Where the conversation stands, in one sentence, as a note (`/recap`).
@@ -2351,6 +2449,24 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
             vm.skills = skills;
             vm.project_commands = command_rows;
         }
+        Payload::Rules { rows, draft, text } => {
+            vm.house_rules = Some(rows);
+            if draft.is_some() {
+                vm.rule_draft = draft;
+            }
+            if text.is_some() {
+                vm.last_note = text;
+            }
+        }
+        Payload::Sync {
+            rows,
+            text,
+            command_rows,
+        } => {
+            vm.sync = Some(rows);
+            vm.sync_said = text.unwrap_or_default();
+            vm.project_commands = command_rows;
+        }
         Payload::RewindPoints { session_id, points } => {
             if vm.session_id == Some(session_id) {
                 vm.rewind_points = Some(points);
@@ -2385,6 +2501,17 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
                         .turns
                         .push(teumi_types::SideTurn { question, answer }),
                 }
+            }
+        }
+        Payload::AgentLog {
+            agent,
+            after,
+            count,
+            events,
+            ..
+        } => {
+            if let Some(log) = vm.agent_log.as_mut().filter(|log| log.agent == agent) {
+                log.add(after, count, events);
             }
         }
         Payload::Diff { title, diff, cut } => {
@@ -2534,6 +2661,10 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
                 {
                     vm.pending_approvals.push_front(view);
                 }
+            }
+            // The `/sync` screen waits for an answer: this is it.
+            if vm.sync_said == crate::view::SYNC_WORKING {
+                vm.sync_said = message.clone();
             }
             vm.last_error = Some(message.clone());
         }
@@ -3236,6 +3367,62 @@ mod tests {
         client.explicit_session();
         snapshot(Uuid::new_v4());
         assert!(client.state().side.is_none());
+    }
+
+    /// A sub-agent's log arrives in parts: each goes on where the last ended,
+    /// one that does not is dropped, and a call without a result runs now.
+    #[test]
+    fn a_sub_agents_work_is_read_in_parts() {
+        let client = RemoteClient {
+            shared: Arc::new(Shared::new(ConnectOptions::default())),
+        };
+        let (session, agent) = (Uuid::new_v4(), Uuid::new_v4());
+        client.shared.state.lock().unwrap().vm.agent_log = Some(crate::view::AgentLog::of(agent));
+        let add = |of: Uuid, after: u64, count: u64, events: Vec<SessionEvent>| {
+            let payload = Payload::AgentLog {
+                session_id: session,
+                agent: of,
+                after,
+                count,
+                events,
+            };
+            fold_frame(&client.shared, Frame::event(Some(session), 0, payload));
+            client.state().agent_log.unwrap()
+        };
+        let task = SessionEvent::Task {
+            text: "read this\n\n## Your task\nFind it".into(),
+        };
+        let mut message = teumi_types::Message::assistant("Looking.");
+        message.tool_calls = vec![teumi_types::ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "a.rs"}),
+        }];
+        let call = SessionEvent::Message {
+            parent_id: None,
+            message,
+        };
+        let log = add(agent, 0, 2, vec![task, call]);
+        assert!(log.read);
+        assert!(
+            matches!(&log.rows[0].entry, TranscriptEntry::Task { text } if text == "Find it"),
+            "{log:?}"
+        );
+        assert_eq!(log.now.len(), 1);
+        assert_eq!(log.now[0].title.as_deref(), Some("a.rs"));
+        let result = SessionEvent::ToolResult {
+            call_id: "c1".into(),
+            outcome: teumi_types::ToolOutcome::ok("text"),
+        };
+        // Another agent's, and one that leaves a hole, change nothing.
+        assert_eq!(add(Uuid::new_v4(), 2, 3, vec![result.clone()]), log);
+        let log = add(agent, 2, 3, vec![result.clone()]);
+        assert!(log.now.is_empty());
+        assert!(log
+            .rows
+            .iter()
+            .any(|row| matches!(row.entry, TranscriptEntry::ToolSummary { .. })));
+        assert_eq!(add(agent, 7, 9, vec![result]), log);
     }
 
     #[test]

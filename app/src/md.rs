@@ -4,8 +4,12 @@
 //! as typed. The web draws its own prose and code blocks (`ui_chat`).
 //!
 //! The parse is deliberately small: ATX headings, fenced code, pipe tables,
-//! bullet lists, block quotes, rules and the three inline marks. Anything it
-//! does not recognise stays as written.
+//! bullet and task lists, block quotes, rules, links and the inline marks.
+//! Anything it does not recognise stays as written.
+
+use std::sync::Arc;
+
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// How a span of a line is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +18,7 @@ pub enum SpanKind {
     Bold,
     Italic,
     Code,
+    Strike,
 }
 
 /// One run of text in one look.
@@ -21,11 +26,21 @@ pub enum SpanKind {
 pub struct Span {
     pub kind: SpanKind,
     pub text: String,
+    /// The address the text opens (`[text](address)`, or a bare one).
+    pub link: Option<Arc<str>>,
 }
 
 impl Span {
     pub fn new(kind: SpanKind, text: impl Into<String>) -> Self {
-        Self { kind, text: text.into() }
+        Self { kind, text: text.into(), link: None }
+    }
+
+    fn linked(self, url: &Arc<str>) -> Self {
+        Self { link: Some(url.clone()), ..self }
+    }
+
+    fn same_look(&self, other: &Span) -> bool {
+        self.kind == other.kind && self.link == other.link
     }
 }
 
@@ -47,11 +62,13 @@ pub enum LineKind {
 pub struct MdLine {
     pub kind: LineKind,
     pub spans: Vec<Span>,
+    /// The language a code line's fence names.
+    pub lang: Arc<str>,
 }
 
 impl MdLine {
-    fn new(kind: LineKind, spans: Vec<Span>) -> Self {
-        Self { kind, spans }
+    pub fn new(kind: LineKind, spans: Vec<Span>) -> Self {
+        Self { kind, spans, lang: Arc::default() }
     }
 
     /// The line's text with its marks removed.
@@ -74,25 +91,29 @@ pub fn render_width(text: &str, width: usize) -> Vec<MdLine> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     let mut index = 0;
-    let mut fence: Option<String> = None;
+    let mut fence: Option<(String, Arc<str>)> = None;
     while index < lines.len() {
         let line = lines[index];
         let trimmed = line.trim_start();
-        if let Some(open) = &fence {
+        if let Some((open, lang)) = &fence {
             if trimmed.starts_with(open.as_str())
                 && trimmed.trim_start_matches(['`', '~']).trim().is_empty()
             {
                 fence = None;
             } else {
-                for part in cut(line, width) {
-                    out.push(MdLine::new(LineKind::Code, vec![Span::new(SpanKind::Code, part)]));
+                // Code has a column of ground on each side.
+                for part in cut(line, width.saturating_sub(2).max(1)) {
+                    let line = MdLine::new(LineKind::Code, vec![Span::new(SpanKind::Code, part)]);
+                    out.push(MdLine { lang: lang.clone(), ..line });
                 }
             }
             index += 1;
             continue;
         }
         if let Some(open) = fence_open(trimmed) {
-            fence = Some(open);
+            let info = trimmed.trim_start_matches(['`', '~']).trim();
+            let lang = info.split([' ', ',', '{']).next().unwrap_or_default().to_lowercase();
+            fence = Some((open, lang.into()));
             index += 1;
             continue;
         }
@@ -121,13 +142,25 @@ fn fence_open(trimmed: &str) -> Option<String> {
     None
 }
 
-/// A line cut into pieces of at most `width` characters.
+/// The columns `text` takes.
+fn columns(text: &str) -> usize {
+    text.width()
+}
+
+/// A line cut into pieces of at most `width` columns.
 fn cut(line: &str, width: usize) -> Vec<String> {
-    let chars: Vec<char> = line.chars().collect();
-    if chars.len() <= width {
-        return vec![line.to_string()];
+    let mut out = vec![String::new()];
+    let mut used = 0;
+    for c in line.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w > width && used > 0 {
+            out.push(String::new());
+            used = 0;
+        }
+        used += w;
+        out.last_mut().expect("never empty").push(c);
     }
-    chars.chunks(width).map(|c| c.iter().collect()).collect()
+    out
 }
 
 /// The marker of a numbered list item (`12. ` or `3) `) at the start of
@@ -152,11 +185,9 @@ fn block_line(line: &str, width: usize) -> Vec<MdLine> {
         let title = trimmed[hashes..].trim().trim_end_matches('#').trim_end();
         let spans: Vec<Span> = inline(title)
             .into_iter()
-            .map(|s| {
-                Span::new(
-                    if s.kind == SpanKind::Code { SpanKind::Code } else { SpanKind::Bold },
-                    s.text,
-                )
+            .map(|s| Span {
+                kind: if s.kind == SpanKind::Code { SpanKind::Code } else { SpanKind::Bold },
+                ..s
             })
             .collect();
         return wrap_spans(&spans, width)
@@ -176,10 +207,15 @@ fn block_line(line: &str, width: usize) -> Vec<MdLine> {
         .or_else(|| trimmed.strip_prefix("* "))
         .or_else(|| trimmed.strip_prefix("+ "))
     {
-        (format!("{indent}\u{2022} "), " ".repeat(indent.chars().count() + 2), item)
+        let (mark, item) = match item.get(..4) {
+            Some("[ ] ") => ("\u{2610}", &item[4..]),
+            Some("[x] " | "[X] ") => ("\u{2611}", &item[4..]),
+            _ => ("\u{2022}", item),
+        };
+        (format!("{indent}{mark} "), " ".repeat(columns(indent) + 2), item)
     } else if let Some((mark, item)) = numbered(trimmed) {
         let first = format!("{indent}{mark} ");
-        let hang = " ".repeat(first.chars().count());
+        let hang = " ".repeat(columns(&first));
         (first, hang, item)
     } else if let Some(quote) =
         trimmed.strip_prefix("> ").or_else(|| (trimmed == ">").then_some(""))
@@ -190,8 +226,8 @@ fn block_line(line: &str, width: usize) -> Vec<MdLine> {
         (indent.to_string(), indent.to_string(), trimmed)
     };
     // A marker too wide to leave room for text does not hang.
-    let hang = if hang.chars().count() + 4 > width { String::new() } else { hang };
-    let room = width.saturating_sub(hang.chars().count()).max(1);
+    let hang = if columns(&hang) + 4 > width { String::new() } else { hang };
+    let room = width.saturating_sub(columns(&hang)).max(1);
     let body = merge(inline(rest));
     wrap_spans(&body, room)
         .into_iter()
@@ -208,21 +244,26 @@ fn block_line(line: &str, width: usize) -> Vec<MdLine> {
         .collect()
 }
 
-/// `spans` broken into lines of at most `width` characters at spaces (a word
+/// `spans` broken into lines of at most `width` columns at spaces (a word
 /// longer than `width` is cut). Leading and trailing spaces of a line are
 /// dropped; the marks of each span carry over.
 pub fn wrap_spans(spans: &[Span], width: usize) -> Vec<Vec<Span>> {
     let width = width.max(1);
-    let total: usize = spans.iter().map(|s| s.text.chars().count()).sum();
-    if total <= width {
+    if span_len(spans) <= width {
         return vec![spans.to_vec()];
     }
-    let chars: Vec<(char, SpanKind)> =
-        spans.iter().flat_map(|s| s.text.chars().map(move |c| (c, s.kind))).collect();
-    let mut lines: Vec<Vec<(char, SpanKind)>> = Vec::new();
-    let mut cur: Vec<(char, SpanKind)> = Vec::new();
-    let flush = |cur: &mut Vec<(char, SpanKind)>, lines: &mut Vec<Vec<(char, SpanKind)>>| {
-        while cur.last().is_some_and(|(c, _)| c.is_whitespace()) {
+    /// A character, its columns, and the span it is from.
+    type Char = (char, usize, usize);
+    let size = |part: &[Char]| part.iter().map(|(_, w, _)| w).sum::<usize>();
+    let chars: Vec<Char> = spans
+        .iter()
+        .enumerate()
+        .flat_map(|(at, s)| s.text.chars().map(move |c| (c, c.width().unwrap_or(0), at)))
+        .collect();
+    let mut lines: Vec<Vec<Char>> = Vec::new();
+    let mut cur: Vec<Char> = Vec::new();
+    let flush = |cur: &mut Vec<Char>, lines: &mut Vec<Vec<Char>>| {
+        while cur.last().is_some_and(|(c, ..)| c.is_whitespace()) {
             cur.pop();
         }
         lines.push(std::mem::take(cur));
@@ -240,18 +281,16 @@ pub fn wrap_spans(spans: &[Span], width: usize) -> Vec<Vec<Span>> {
             if !cur.is_empty() {
                 cur.extend_from_slice(token);
             }
-        } else if cur.len() + token.len() <= width {
-            cur.extend_from_slice(token);
-        } else {
-            if !cur.is_empty() {
-                flush(&mut cur, &mut lines);
+            continue;
+        }
+        if size(&cur) + size(token) > width && !cur.is_empty() {
+            flush(&mut cur, &mut lines);
+        }
+        for &c in token {
+            if size(&cur) + c.1 > width && !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
             }
-            let mut rest = token;
-            while rest.len() > width {
-                lines.push(rest[..width].to_vec());
-                rest = &rest[width..];
-            }
-            cur.extend_from_slice(rest);
+            cur.push(c);
         }
     }
     flush(&mut cur, &mut lines);
@@ -259,10 +298,10 @@ pub fn wrap_spans(spans: &[Span], width: usize) -> Vec<Vec<Span>> {
         .into_iter()
         .map(|line| {
             let mut out: Vec<Span> = Vec::new();
-            for (c, kind) in line {
+            for (c, _, at) in line {
                 match out.last_mut() {
-                    Some(last) if last.kind == kind => last.text.push(c),
-                    _ => out.push(Span::new(kind, c.to_string())),
+                    Some(last) if last.same_look(&spans[at]) => last.text.push(c),
+                    _ => out.push(Span { text: c.to_string(), ..spans[at].clone() }),
                 }
             }
             out
@@ -295,15 +334,15 @@ fn is_delimiter(cells: &[String]) -> bool {
         })
 }
 
-/// The characters in a cell's spans.
+/// The columns a cell's spans take.
 fn span_len(spans: &[Span]) -> usize {
-    spans.iter().map(|s| s.text.chars().count()).sum()
+    spans.iter().map(|s| columns(&s.text)).sum()
 }
 
 /// The longest unbreakable word in a cell.
 fn longest_word(spans: &[Span]) -> usize {
     let text: String = spans.iter().map(|s| s.text.as_str()).collect();
-    text.split_whitespace().map(|w| w.chars().count()).max().unwrap_or(0)
+    text.split_whitespace().map(columns).max().unwrap_or(0)
 }
 
 /// Column widths for a table of `width` columns: natural widths when they
@@ -392,7 +431,7 @@ fn table(rows: &[&str], width: usize) -> Vec<MdLine> {
                         } else {
                             s.kind
                         };
-                        Span::new(kind, s.text)
+                        Span { kind, ..s }
                     })
                     .collect();
                 wrap_spans(&cell, widths[col])
@@ -448,7 +487,7 @@ fn records(
         for (col, label) in labels.iter().enumerate() {
             let value = row.get(col).cloned().unwrap_or_default();
             let head = format!("{label}: ");
-            let hang = head.chars().count();
+            let hang = head.width();
             // A label that leaves little room puts its value on its own lines.
             let stacked = hang + 8 > width;
             let room = if stacked { width.saturating_sub(2).max(1) } else { width - hang };
@@ -477,8 +516,8 @@ fn records(
 }
 
 /// The inline marks of one line: `**bold**` (and `__bold__`), `*italic*`,
-/// `` `code` ``, and `[text](url)` links shown as their text. A mark with
-/// no closing partner stays as typed.
+/// `` `code` ``, `~~struck~~`, `[text](url)` links and bare addresses. A
+/// mark with no closing partner stays as typed.
 pub fn inline(text: &str) -> Vec<Span> {
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<Span> = Vec::new();
@@ -488,6 +527,14 @@ pub fn inline(text: &str) -> Vec<Span> {
         if !plain.is_empty() {
             out.push(Span::new(SpanKind::Plain, std::mem::take(plain)));
         }
+    };
+    // The marked text inside `range`, its plain parts in `kind`.
+    let marked = |range: std::ops::Range<usize>, kind: SpanKind| {
+        let inner: String = chars[range].iter().collect();
+        inline(&inner).into_iter().map(move |span| match span.kind {
+            SpanKind::Code => span,
+            _ => Span { kind, ..span },
+        })
     };
     while i < chars.len() {
         let c = chars[i];
@@ -501,15 +548,11 @@ pub fn inline(text: &str) -> Vec<Span> {
                 continue;
             }
         }
-        if (c == '*' || c == '_') && chars.get(i + 1) == Some(&c) {
+        if matches!(c, '*' | '_' | '~') && chars.get(i + 1) == Some(&c) {
             if let Some(end) = find_closing(&chars, i + 2, c, 2) {
                 flush(&mut plain, &mut out);
-                let inner: String = chars[i + 2..end].iter().collect();
-                for span in inline(&inner) {
-                    let kind =
-                        if span.kind == SpanKind::Code { SpanKind::Code } else { SpanKind::Bold };
-                    out.push(Span::new(kind, span.text));
-                }
+                let kind = if c == '~' { SpanKind::Strike } else { SpanKind::Bold };
+                out.extend(marked(i + 2..end, kind));
                 i = end + 2;
                 continue;
             }
@@ -517,16 +560,33 @@ pub fn inline(text: &str) -> Vec<Span> {
         if c == '*' && chars.get(i + 1).is_some_and(|n| !n.is_whitespace() && *n != '*') {
             if let Some(end) = find_closing(&chars, i + 1, '*', 1) {
                 flush(&mut plain, &mut out);
-                let inner: String = chars[i + 1..end].iter().collect();
-                out.push(Span::new(SpanKind::Italic, inner));
+                out.extend(marked(i + 1..end, SpanKind::Italic));
                 i = end + 1;
                 continue;
             }
         }
-        if c == '[' {
-            if let Some((label, next)) = link(&chars, i) {
-                plain.push_str(&label);
+        // `![alt](url)`: a terminal shows the words, and the link opens it.
+        let image = c == '!' && chars.get(i + 1) == Some(&'[');
+        if c == '[' || image {
+            if let Some((label, url, next)) = link(&chars, i + usize::from(image)) {
+                flush(&mut plain, &mut out);
+                out.extend(inline(&label).into_iter().map(|span| span.linked(&url)));
                 i = next;
+                continue;
+            }
+        }
+        if c == 'h' && !chars[..i].last().is_some_and(|c| c.is_alphanumeric()) {
+            if let Some(len) = bare_url(&chars[i..]) {
+                let url: String = chars[i..i + len].iter().collect();
+                // `<https://...>`: the brackets are markup.
+                let bracketed = plain.ends_with('<') && chars.get(i + len) == Some(&'>');
+                if bracketed {
+                    plain.pop();
+                }
+                flush(&mut plain, &mut out);
+                let target: Arc<str> = url.as_str().into();
+                out.push(Span::new(SpanKind::Plain, url).linked(&target));
+                i += len + usize::from(bracketed);
                 continue;
             }
         }
@@ -535,6 +595,32 @@ pub fn inline(text: &str) -> Vec<Span> {
     }
     flush(&mut plain, &mut out);
     out
+}
+
+/// The length of the web address `chars` start with. The sentence's
+/// punctuation after it, and a bracket it did not open, are not part of it.
+fn bare_url(chars: &[char]) -> Option<usize> {
+    let starts = |scheme: &str| scheme.chars().zip(chars).all(|(a, b)| a == *b);
+    let scheme = ["https://", "http://"].into_iter().find(|s| starts(s))?.len();
+    let mut end = chars
+        .iter()
+        .position(|c| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`' | '|'))
+        .unwrap_or(chars.len());
+    while end > scheme {
+        let last = chars[end - 1];
+        let opened = |open| chars[..end].iter().filter(|c| **c == open).count();
+        let stray = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '_' => true,
+            ')' => opened('(') < opened(')'),
+            ']' => opened('[') < opened(']'),
+            _ => false,
+        };
+        if !stray {
+            break;
+        }
+        end -= 1;
+    }
+    (end > scheme).then_some(end)
 }
 
 /// The start of the next run of exactly `count` `mark`s at or after `from`.
@@ -570,15 +656,29 @@ fn find_closing(chars: &[char], from: usize, mark: char, count: usize) -> Option
     None
 }
 
-/// `[label](target)` at `start`: the label and the index after the `)`.
-fn link(chars: &[char], start: usize) -> Option<(String, usize)> {
-    let close = chars[start..].iter().position(|c| *c == ']')? + start;
+/// `[label](target)` at `start`: the label, the target and the index after
+/// the `)`. Brackets inside either are matched, and a `"title"` is left out.
+fn link(chars: &[char], start: usize) -> Option<(String, Arc<str>, usize)> {
+    let closing = |from: usize, open: char, close: char| {
+        let mut depth = 0usize;
+        chars[from..].iter().position(|c| {
+            depth += usize::from(*c == open);
+            if *c == close {
+                depth -= 1;
+            }
+            depth == 0
+        })
+    };
+    let close = closing(start, '[', ']')? + start;
     if chars.get(close + 1) != Some(&'(') {
         return None;
     }
-    let end = chars[close + 2..].iter().position(|c| *c == ')')? + close + 2;
+    let end = closing(close + 1, '(', ')')? + close + 1;
     let label: String = chars[start + 1..close].iter().collect();
-    (!label.is_empty()).then_some((label, end + 1))
+    let target: String = chars[close + 2..end].iter().collect();
+    let target = target.trim().split(" \"").next().unwrap_or_default();
+    let target = target.trim_start_matches('<').trim_end_matches('>');
+    (!label.is_empty()).then(|| (label, target.into(), end + 1))
 }
 
 /// Joins neighbouring spans of the same kind.
@@ -589,7 +689,7 @@ fn merge(spans: Vec<Span>) -> Vec<Span> {
             continue;
         }
         match out.last_mut() {
-            Some(last) if last.kind == span.kind => last.text.push_str(&span.text),
+            Some(last) if last.same_look(&span) => last.text.push_str(&span.text),
             _ => out.push(span),
         }
     }
@@ -639,6 +739,42 @@ mod tests {
             texts(&render("see [the docs](https://example.com) now")),
             vec!["see the docs now"]
         );
+    }
+
+    #[test]
+    fn links_keep_their_address_and_bare_ones_end_where_the_sentence_does() {
+        let spans = inline("see [the **docs**](https://e.com/a_(b)) or https://x.dev/y.");
+        let found: Vec<(&str, Option<&str>)> =
+            spans.iter().map(|s| (s.text.as_str(), s.link.as_deref())).collect();
+        assert_eq!(
+            found,
+            [
+                ("see ", None),
+                ("the ", Some("https://e.com/a_(b)")),
+                ("docs", Some("https://e.com/a_(b)")),
+                (" or ", None),
+                ("https://x.dev/y", Some("https://x.dev/y")),
+                (".", None),
+            ]
+        );
+        assert_eq!(inline("<https://x.dev>")[0].text, "https://x.dev");
+        assert_eq!(texts(&render("array[0](x")), vec!["array[0](x"]);
+        // A wrapped link is one link on both lines.
+        let lines = render_width("[one two three](https://e.com)", 8);
+        assert!(lines.iter().all(|l| l.spans[0].link.is_some()), "{lines:?}");
+    }
+
+    #[test]
+    fn task_lists_and_struck_text_have_their_marks() {
+        assert_eq!(texts(&render("- [x] done\n- [ ] open")), ["\u{2611} done", "\u{2610} open"]);
+        assert_eq!(inline("~~no~~ yes")[0], Span::new(SpanKind::Strike, "no"));
+    }
+
+    #[test]
+    fn a_code_line_knows_its_language_and_wide_text_its_width() {
+        assert_eq!(&*render("```Rust,ignore\nlet x;\n```")[0].lang, "rust");
+        let lines = render_width("\u{4f60}\u{597d}\u{4f60}\u{597d}", 4);
+        assert_eq!(lines.len(), 2);
     }
 
     #[test]

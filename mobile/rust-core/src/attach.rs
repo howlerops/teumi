@@ -83,7 +83,7 @@ fn has_signature(media_type: &str, bytes: &[u8]) -> bool {
 
 /// Standard base64 with padding (RFC 4648), the form `Attachment::Image`
 /// carries (no data: prefix).
-pub(crate) fn base64_encode(bytes: &[u8]) -> String {
+pub fn base64_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
