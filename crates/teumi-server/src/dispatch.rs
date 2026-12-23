@@ -252,6 +252,7 @@ fn scoped_gate(scope: SessionId, payload: &Payload) -> Result<(), &'static str> 
         | Payload::KillAgent { session_id, .. }
         | Payload::StopJob { session_id, .. }
         | Payload::GetJobOutput { session_id, .. }
+        | Payload::AgentLogReq { session_id, .. }
         | Payload::Compact { session_id, .. }
         | Payload::ExplainRule { session_id, .. }
         | Payload::Enqueue { session_id, .. }
@@ -4469,6 +4470,7 @@ mod tests {
     /// Every client-to-server frame name the protocol has, and therefore every
     /// name the table above must cover.
     const CLIENT_FRAME_NAMES: &[&str] = &[
+        "agent_log_req",
         "set_secret",
         "hello",
         "attach",
@@ -5109,6 +5111,7 @@ mod tests {
                 "explain_rule own",
                 // Held on the new session, in its own arm.
                 "fork own",
+                "agent_log_req own",
                 "export_session own",
                 "update_session own",
                 "get_task_status own",
@@ -5119,7 +5122,6 @@ mod tests {
                 "personas_req",
                 "rewind_points_req",
                 "rewind",
-                "agent_log_req",
                 // Side questions and recaps run no tools.
                 "btw",
                 "recap",

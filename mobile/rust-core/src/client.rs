@@ -1513,6 +1513,27 @@ impl RemoteClient {
         ))
     }
 
+    /// Ask what the user's other coding agents have, for the `/sync` screen;
+    /// the rows land in `state().sync`.
+    pub fn request_sync(&self) -> Result<(), ClientError> {
+        {
+            let mut st = self.shared.state.lock().unwrap();
+            st.vm.sync = None;
+            st.vm.sync_said.clear();
+        }
+        self.send_frame(Frame::request(self.next_request_id(), Payload::SyncReq {}))
+    }
+
+    /// Bring in the `/sync` rows `ids` names (`all`: every new one), or take
+    /// them out again. The reply refreshes `state().sync`.
+    pub fn sync_set(&self, ids: Vec<String>, on: bool) -> Result<(), ClientError> {
+        self.shared.state.lock().unwrap().vm.sync_said = crate::view::SYNC_WORKING.into();
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::SyncSet { ids, on },
+        ))
+    }
+
     /// Ask where this session can go back to, for the `/rewind` screen; the
     /// rows land in `state().rewinds`.
     pub fn request_rewind_points(&self) -> Result<(), ClientError> {
@@ -2386,6 +2407,15 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
             vm.skills = skills;
             vm.project_commands = command_rows;
         }
+        Payload::Sync {
+            rows,
+            text,
+            command_rows,
+        } => {
+            vm.sync = Some(rows);
+            vm.sync_said = text.unwrap_or_default();
+            vm.project_commands = command_rows;
+        }
         Payload::RewindPoints { session_id, points } => {
             if vm.session_id == Some(session_id) {
                 vm.rewind_points = Some(points);
@@ -2580,6 +2610,10 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
                 {
                     vm.pending_approvals.push_front(view);
                 }
+            }
+            // The `/sync` screen waits for an answer: this is it.
+            if vm.sync_said == crate::view::SYNC_WORKING {
+                vm.sync_said = message.clone();
             }
             vm.last_error = Some(message.clone());
         }

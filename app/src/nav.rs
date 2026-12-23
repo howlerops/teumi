@@ -24,9 +24,9 @@ use teumi_mobile_core::view::{
 };
 use teumi_mobile_core::view::{
     cloud_account_remove_text, credential_remove_confirm_text, find_model, model_matches,
-    FeedbackView, ModelMatch, PersonaRowView, RewindRowView, SkillRowView, REWIND_BOTH_LABEL,
-    REWIND_FILES_LABEL, REWIND_TALK_LABEL, REWIND_TITLE, REWIND_WHAT_TITLE, SKILLS_TITLE,
-    STYLE_TITLE,
+    FeedbackView, ModelMatch, PersonaRowView, RewindRowView, SkillRowView, SyncRowView,
+    REWIND_BOTH_LABEL, REWIND_FILES_LABEL, REWIND_TALK_LABEL, REWIND_TITLE, REWIND_WHAT_TITLE,
+    SKILLS_TITLE, STYLE_TITLE, SYNC_TITLE,
 };
 use teumi_mobile_core::{
     phase_next, ApprovalModeWire, Effort, SandboxPolicy, ViewModelSnapshot, EFFORT_UNSET_LABEL,
@@ -278,6 +278,9 @@ pub enum PickerKind {
     /// Skills (`/skills`): a dot marks the ones the model sees, Enter turns
     /// one over and the list stays open.
     Skills,
+    /// What the user's other coding agents have (`/sync`): Enter brings a row
+    /// in or takes it out, and the list stays open.
+    Sync,
     /// Where to go back to (`/rewind`): this session's messages, then the
     /// branches earlier rewinds left. Enter asks what goes back.
     Rewind,
@@ -324,6 +327,7 @@ pub struct PickerNow {
     pub persona: Option<String>,
     pub styles: Vec<PersonaRowView>,
     pub skills: Vec<SkillRowView>,
+    pub sync: Vec<SyncRowView>,
     pub rewinds: Vec<RewindRowView>,
     /// The feedback to place, once the server has looked for issues like it.
     pub feedback: Option<FeedbackView>,
@@ -348,6 +352,7 @@ pub fn picker_title(kind: PickerKind) -> &'static str {
         PickerKind::Theme => SETTING_THEME_LABEL,
         PickerKind::Style => STYLE_TITLE,
         PickerKind::Skills => SKILLS_TITLE,
+        PickerKind::Sync => SYNC_TITLE,
         PickerKind::Rewind => REWIND_TITLE,
         PickerKind::RewindWhat { .. } => REWIND_WHAT_TITLE,
         PickerKind::Feedback => FEEDBACK_TITLE,
@@ -468,6 +473,16 @@ pub fn picker_rows(kind: PickerKind, now: &PickerNow) -> Vec<PickerRow> {
                     name: skill.name.clone(),
                     hidden: skill.shown,
                 }),
+            })
+            .collect(),
+        PickerKind::Sync => now
+            .sync
+            .iter()
+            .map(|one| PickerRow {
+                label: one.text.clone(),
+                current: one.on,
+                enabled: one.can_toggle,
+                action: Some(UiAction::SyncSet { id: one.id.clone(), on: !one.on }),
             })
             .collect(),
         PickerKind::Rewind => now
@@ -1026,6 +1041,9 @@ pub struct Nav {
     styles: Vec<PersonaRowView>,
     skills: Vec<SkillRowView>,
     skills_note: String,
+    /// The `/sync` rows, and the line above them.
+    sync: Vec<SyncRowView>,
+    sync_note: String,
     /// The `/rewind` rows, and the line above them.
     feedback: Option<FeedbackView>,
     rewinds: Vec<RewindRowView>,
@@ -1445,6 +1463,8 @@ impl Nav {
         self.styles = snapshot.styles.clone();
         self.skills = snapshot.skills.clone();
         self.skills_note = snapshot.skills_note.clone();
+        self.sync = snapshot.sync.clone();
+        self.sync_note = snapshot.sync_note.clone();
         self.rewinds = snapshot.rewinds.clone();
         self.rewind_note = snapshot.rewind_note.clone();
         self.feedback = snapshot.feedback.clone();
@@ -2519,6 +2539,10 @@ impl Nav {
                         self.selected = 0;
                         return vec![UiAction::ListSkills];
                     }
+                    PickerKind::Sync => {
+                        self.selected = 0;
+                        return vec![UiAction::ListSync];
+                    }
                     PickerKind::Rewind => {
                         // The rows of an earlier look are not shown.
                         self.rewinds.clear();
@@ -2531,7 +2555,9 @@ impl Nav {
             NavStep::PickRow(index) if self.top() == Screen::Picker => {
                 let rows = self.visible_picker();
                 let picked = rows.get(index).filter(|r| r.enabled).map(|r| r.action.clone());
-                if let (Some(Some(action)), Some(PickerKind::Skills)) = (&picked, self.picker) {
+                if let (Some(Some(action)), Some(PickerKind::Skills | PickerKind::Sync)) =
+                    (&picked, self.picker)
+                {
                     // The list stays open: the server's answer turns the row.
                     self.selected = index;
                     return vec![action.clone()];
@@ -2620,6 +2646,7 @@ impl Nav {
         let feedback;
         let note = match self.picker {
             Some(PickerKind::Skills) => &self.skills_note,
+            Some(PickerKind::Sync) => &self.sync_note,
             Some(PickerKind::Rewind) => &self.rewind_note,
             Some(PickerKind::Feedback) => {
                 feedback = feedback_note(self.feedback.as_ref(), self.last_error.as_deref());
@@ -2647,6 +2674,7 @@ impl Nav {
             persona: self.persona.clone(),
             styles: self.styles.clone(),
             skills: self.skills.clone(),
+            sync: self.sync.clone(),
             rewinds: self.rewinds.clone(),
             feedback: self.feedback.clone(),
         }
@@ -4291,6 +4319,28 @@ mod picker_tests {
         snap.skills[0].shown = false;
         nav.observe(&snap);
         assert_eq!(nav.apply(NavStep::PickRow(0)), hide(false));
+    }
+
+    #[test]
+    fn the_sync_list_stays_open_and_brings_a_row_in_or_out() {
+        let one = |id: &str, on, can_toggle| SyncRowView {
+            id: id.into(),
+            text: format!("Codex: {id}"),
+            on,
+            can_toggle,
+        };
+        let mut snap = base();
+        snap.sync = vec![one("all", false, true), one("a", true, true), one("b", false, false)];
+        snap.sync_note = "Nothing is copied".into();
+        let mut nav = Nav::default();
+        nav.observe(&snap);
+        assert_eq!(nav.apply(NavStep::OpenPicker(PickerKind::Sync)), vec![UiAction::ListSync]);
+        assert_eq!(nav.view().picker_note, "Nothing is copied");
+        let set = |id: &str, on| vec![UiAction::SyncSet { id: id.into(), on }];
+        assert_eq!(nav.apply(NavStep::PickRow(0)), set("all", true));
+        assert_eq!(nav.apply(NavStep::PickRow(1)), set("a", false));
+        assert!(nav.apply(NavStep::PickRow(2)).is_empty());
+        assert_eq!(nav.top(), Screen::Picker);
     }
 
     #[test]

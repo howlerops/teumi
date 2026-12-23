@@ -1375,6 +1375,30 @@ impl SyncState {
     }
 }
 
+/// `4 skills, 1 agent and 2 MCP servers` out of texts like a [`SyncRow`]'s.
+pub fn sync_total<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut kinds: Vec<(&str, usize)> = Vec::new();
+    for text in texts {
+        let counted = text
+            .split_once(' ')
+            .and_then(|(n, kind)| Some((kind.trim_end_matches('s'), n.parse().ok()?)));
+        let (kind, n) = counted.unwrap_or(("MCP server", 1));
+        match kinds.iter_mut().find(|(known, _)| *known == kind) {
+            Some((_, sum)) => *sum += n,
+            None => kinds.push((kind, n)),
+        }
+    }
+    let mut said: Vec<String> = kinds
+        .iter()
+        .map(|(kind, n)| format!("{n} {kind}{}", if *n == 1 { "" } else { "s" }))
+        .collect();
+    let last = said.pop().unwrap_or_default();
+    if said.is_empty() {
+        return last;
+    }
+    format!("{} and {last}", said.join(", "))
+}
+
 /// Something another coding agent has (`/sync`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncRow {

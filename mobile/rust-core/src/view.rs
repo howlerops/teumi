@@ -619,6 +619,13 @@ const STYLE_DEFAULT_SUMMARY: &str = "Teumi's own way of answering.";
 /// The titles of the `/style` and `/skills` pickers.
 pub const STYLE_TITLE: &str = "output style";
 pub const SKILLS_TITLE: &str = "skills";
+pub const SYNC_TITLE: &str = "from your other coding agents";
+pub const SYNC_ALL_LABEL: &str = "Bring in all that is new";
+const SYNC_HINT: &str =
+    "Nothing is copied: a change over there counts here too, and keys stay where they are.";
+const SYNC_NONE: &str = "No other coding agent has anything here.";
+const SYNC_LOOKING: &str = "Looking at your other coding agents...";
+pub(crate) const SYNC_WORKING: &str = "On it...";
 /// The running label and status part of a held session (`/pause`).
 pub const PAUSED_LABEL: &str = "paused";
 /// Above the side conversation (`/btw`).
@@ -1386,6 +1393,59 @@ pub fn skill_row(skill: &teumi_protocol::SkillWire) -> SkillRowView {
         text,
         shown: !skill.hidden,
         can_toggle: !skill.hidden_by_file,
+    }
+}
+
+/// One `/sync` row: something another coding agent has.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRowView {
+    pub id: String,
+    /// `Codex: 12 skills - release, triage`.
+    pub text: String,
+    /// All of it is here.
+    pub on: bool,
+    pub can_toggle: bool,
+}
+
+/// The `/sync` rows: all that is new in one, then each by itself.
+pub fn sync_rows(rows: &[teumi_protocol::SyncRow]) -> Vec<SyncRowView> {
+    use teumi_protocol::SyncState;
+    let new = || rows.iter().filter(|row| row.is_new());
+    let all = new().next().is_some().then(|| {
+        let what = teumi_protocol::sync_total(new().map(|row| row.text.as_str()));
+        SyncRowView {
+            id: "all".into(),
+            text: format!("{SYNC_ALL_LABEL} - {what}"),
+            on: false,
+            can_toggle: true,
+        }
+    });
+    let one = |row: &teumi_protocol::SyncRow| {
+        let detail = match row.detail.as_str() {
+            "" => String::new(),
+            detail => format!(" - {detail}"),
+        };
+        SyncRowView {
+            id: row.id.clone(),
+            text: format!("{}: {}{detail}", row.from, row.text),
+            on: row.state == SyncState::On,
+            can_toggle: !matches!(row.state, SyncState::Fixed | SyncState::No),
+        }
+    };
+    all.into_iter().chain(rows.iter().map(one)).collect()
+}
+
+/// The line above the `/sync` rows: what the last change did, or what this is.
+pub fn sync_note(rows: Option<&[teumi_protocol::SyncRow]>, said: &str) -> String {
+    match rows {
+        _ if !said.is_empty() => {
+            let mut chars = said.chars();
+            let first = chars.next().into_iter().flat_map(char::to_uppercase);
+            first.chain(chars).collect()
+        }
+        None => SYNC_LOOKING.into(),
+        Some([]) => SYNC_NONE.into(),
+        Some(_) => SYNC_HINT.into(),
     }
 }
 
@@ -2687,6 +2747,10 @@ pub struct SessionViewModel {
     /// The skills (answers to `skills_req`), in server order.
     #[serde(default)]
     pub skills: Vec<teumi_protocol::SkillWire>,
+    /// What the user's other coding agents have (`/sync`; `None` until the
+    /// server answers), and what the last change did or why it did not.
+    pub sync: Option<Vec<teumi_protocol::SyncRow>>,
+    pub sync_said: String,
     /// Where the session can go back to (answers to `rewind_points_req`);
     /// `None` until the answer to the latest request arrives.
     #[serde(default)]
@@ -3018,6 +3082,11 @@ pub struct ViewModelSnapshot {
     pub skills: Vec<SkillRowView>,
     #[serde(default)]
     pub skills_note: String,
+    /// The `/sync` rows, and the line above them ([`sync_note`]).
+    #[serde(default)]
+    pub sync: Vec<SyncRowView>,
+    #[serde(default)]
+    pub sync_note: String,
     /// The diff last asked for (`/diff`), and a count that moves with each
     /// one: the rows stay out of the serialized snapshot.
     #[serde(skip)]
@@ -3345,6 +3414,8 @@ impl ViewModelSnapshot {
             styles: style_rows(&vm.styles, vm.style.as_deref()),
             skills: vm.skills.iter().map(skill_row).collect(),
             skills_note: skills_note(&vm.skills),
+            sync: sync_rows(vm.sync.as_deref().unwrap_or_default()),
+            sync_note: sync_note(vm.sync.as_deref(), &vm.sync_said),
             diff: vm.diff.clone(),
             diff_seq: vm.diff_seq,
             side: vm.side.view(),
@@ -6036,6 +6107,42 @@ mod app4_shared_copy_tests {
         assert_eq!(rewind_note(None), "");
         assert_eq!(rewind_note(Some(&[])), REWIND_EMPTY);
         assert_eq!(rewind_note(Some(&[point(None, 0)])), REWIND_HINT);
+    }
+
+    #[test]
+    fn sync_rows_start_with_all_that_is_new() {
+        use teumi_protocol::{SyncRow, SyncState};
+        let row = |id: &str, text: &str, state, main| SyncRow {
+            id: id.into(),
+            from: "Codex".into(),
+            text: text.into(),
+            detail: "release".into(),
+            state,
+            main,
+        };
+        let rows = [
+            row("a", "2 skills", SyncState::New, true),
+            row("b", "1 command", SyncState::Partly, true),
+            row("c", "MCP server x", SyncState::New, false),
+            row("d", "1 agent", SyncState::On, true),
+            row("e", "MCP server y", SyncState::No, true),
+        ];
+        let seen = sync_rows(&rows);
+        assert_eq!(
+            seen[0].text,
+            "Bring in all that is new - 2 skills and 1 command"
+        );
+        assert_eq!(seen[0].id, "all");
+        assert_eq!(seen[1].text, "Codex: 2 skills - release");
+        assert!(seen[4].on && seen[4].can_toggle && !seen[5].can_toggle);
+        // Nothing new, no such row.
+        assert_eq!(sync_rows(&rows[2..])[0].id, "c");
+        assert_eq!(sync_note(None, ""), SYNC_LOOKING);
+        assert_eq!(sync_note(Some(&[]), ""), SYNC_NONE);
+        assert_eq!(
+            sync_note(Some(&rows), "brought in 2 skills"),
+            "Brought in 2 skills"
+        );
     }
 
     #[test]

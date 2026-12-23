@@ -934,6 +934,8 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::SetPersona(name) => client.set_persona(name),
         UiAction::SetStyle(name) => client.set_style(name),
         UiAction::ListSkills => client.request_skills(),
+        UiAction::ListSync => client.request_sync(),
+        UiAction::SyncSet { id, on } => client.sync_set(vec![id], on),
         UiAction::ListRewinds => client.request_rewind_points(),
         UiAction::Rewind { at, conversation, files } => client.rewind(at, conversation, files),
         UiAction::SetSkillHidden { name, hidden } => client.set_skill_hidden(name, hidden),

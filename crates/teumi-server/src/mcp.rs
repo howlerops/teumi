@@ -107,16 +107,17 @@ fn short(servers: &[McpServerStatus]) -> String {
     lines.join("; ")
 }
 
-/// The servers that do not run, and why.
+/// Which servers do not run; `/mcp` says why.
 pub(crate) fn trouble(state: &ServerState) -> String {
-    let down: Vec<McpServerStatus> = servers(state)
+    let down: Vec<String> = servers(state)
         .into_iter()
         .filter(|server| !matches!(server.state, McpState::Ready { .. }))
+        .map(|server| server.name)
         .collect();
     if down.is_empty() {
         String::new()
     } else {
-        short(&down)
+        format!("Not running: {}. /mcp says why", down.join(", "))
     }
 }
 

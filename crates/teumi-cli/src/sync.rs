@@ -9,14 +9,14 @@
 //! start and are never shown, copied or put into the hash. A server that is
 //! started in another way than the one agreed to waits for a new yes.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context};
 use serde_json::Value;
 use teumi_core::skills::{Skill, SkillSettings};
 
-use teumi_server::{SyncControl, SyncDone, SyncRow, SyncState, SYNC_ALL};
+use teumi_server::{sync_total, SyncControl, SyncDone, SyncRow, SyncState, SYNC_ALL};
 
 use crate::config::{self, McpServerConfig};
 use crate::mcp_trust::{self, TrustStore};
@@ -86,7 +86,7 @@ const TOOLS: [Tool; 10] = [
     },
     Tool {
         id: "agents",
-        name: "Shared skills (~/.agents)",
+        name: "~/.agents",
         skills: &[".agents/skills"],
         commands: &[],
         agents: &[],
@@ -161,7 +161,7 @@ const TOOLS: [Tool; 10] = [
     },
 ];
 
-const PLUGINS: &str = "Claude Code plugins";
+const PLUGINS: &str = "Claude plugins";
 
 /// A server as another tool has it, in Teumi's shape, with `${NAME}` where a
 /// variable goes.
@@ -450,7 +450,7 @@ fn server(shape: Shape, raw: &Value) -> (McpServerConfig, bool, Option<String>) 
     let off = on("disabled") == Some(true) || on("enabled") == Some(false);
     let kind = text(raw, "type").or_else(|| text(raw, "transport"));
     let cannot = match kind.as_deref() {
-        Some(old @ ("sse" | "ws")) => Some(format!("it speaks {old}, which Teumi does not")),
+        Some(old @ ("sse" | "ws")) => Some(format!("Teumi cannot use this older kind ({old})")),
         _ if config.url.is_none() && config.command.is_empty() => {
             Some("it says neither what to start nor where it is".into())
         }
@@ -781,8 +781,10 @@ impl<'a> Scan<'a> {
         let mut detail = match state {
             SyncState::Fixed => "Teumi has them already".to_string(),
             SyncState::Partly => format!("{} new: {}", missing.len(), some_names(&missing)),
-            SyncState::New => some_names(&missing),
-            _ => String::new(),
+            _ => {
+                let bare = |(name, _): &(String, PathBuf)| name.trim_end_matches(".md").to_string();
+                some_names(&items.iter().map(bare).collect::<Vec<_>>())
+            }
         };
         if quiet.is_some() && state != SyncState::On {
             detail = "you run them by name; the model is not told of them".into();
@@ -1052,6 +1054,7 @@ fn set(place: &Place, configured: &[String], ids: &[String], on: bool) -> anyhow
         bail!("there is nothing new to bring in");
     }
     let (mut said, mut kept) = (Vec::new(), Vec::new());
+    let mut from: BTreeSet<String> = BTreeSet::new();
     let mut trust_changed = false;
     for Found { row, what } in picked {
         match what {
@@ -1083,7 +1086,8 @@ fn set(place: &Place, configured: &[String], ids: &[String], on: bool) -> anyhow
                 let one = row.text.trim_start_matches(|c: char| c.is_ascii_digit());
                 let one = one.trim().trim_end_matches('s');
                 if moved > 0 {
-                    said.push(format!("{} ({})", count(moved, one), row.from));
+                    said.push(count(moved, one));
+                    from.insert(row.from);
                     done.agents |= one == "agent";
                 }
                 if on {
@@ -1102,6 +1106,7 @@ fn set(place: &Place, configured: &[String], ids: &[String], on: bool) -> anyhow
                 }
                 trust_changed = true;
                 said.push(format!("MCP server {}", server.name));
+                from.insert(row.from);
             }
         }
     }
@@ -1112,7 +1117,14 @@ fn set(place: &Place, configured: &[String], ids: &[String], on: bool) -> anyhow
     let verb = if on { "brought in" } else { "took out" };
     done.text = match said.is_empty() {
         true => "nothing to change".into(),
-        false => format!("{verb} {}", said.join(", ")),
+        false => {
+            let what = match said.as_slice() {
+                [one] => one.clone(),
+                many => sync_total(many.iter().map(String::as_str)),
+            };
+            let from: Vec<String> = from.into_iter().collect();
+            format!("{verb} {what} ({})", from.join(", "))
+        }
     };
     if !kept.is_empty() {
         done.text
@@ -1454,7 +1466,7 @@ mod tests {
         assert!(!row.main && !row.is_new());
         // All that is new is not hundreds of plugins.
         let done = home.set(SYNC_ALL, true);
-        assert_eq!(done.text, "brought in 1 skill (Shared skills (~/.agents))");
+        assert_eq!(done.text, "brought in 1 skill (~/.agents)");
         let done = home.set("claude-plugins:skills", true);
         assert_eq!(done.hide, ["deploy"]);
         home.set("mcp:sync:claude-plugin:tools@market/files", true);

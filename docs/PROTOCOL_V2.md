@@ -638,6 +638,12 @@ All additive.
 - `SetSkillHidden { session_id?, name, hidden }` saves `[skills] hidden` in
   config.toml, applies to every session's next run and is answered by
   `Skills`. A skill whose file hides it stays hidden.
+- `SyncReq {}` and `SyncSet { ids, on }` (owner on this machine only) are
+  answered by `Sync { rows, text?, command_rows }`. A row is something another
+  coding agent has: `id`, `from`, `text`, `detail` (never a key's value),
+  `state` (`new`, `on`, `partly`, `changed`, `fixed`, `no`) and `main`. The id
+  `all` is every `main` row that is new. Effect: the `/sync` list, `text`
+  above it, and the slash popup's `command_rows`.
 - A `Task` event for `/name args` holds the typed line, then
   `<skill name="...">` and the instructions, then `</skill>` as its last line.
   Clients show the typed line only (`teumi_types::typed_task`), and settle a

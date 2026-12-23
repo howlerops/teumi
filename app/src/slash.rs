@@ -447,6 +447,7 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "style" if args.is_empty() => UiAction::Nav(NavStep::OpenPicker(PickerKind::Style)),
         "style" => UiAction::SetStyle(args.to_string()),
         "skills" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Skills)),
+        "sync" | "import" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Sync)),
         "reload" => UiAction::Reload,
         "browser" => UiAction::Mcp(McpAction::Browser, args.to_string()),
         "mcp" => {

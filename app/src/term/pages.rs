@@ -637,7 +637,8 @@ fn picker(scene: &Scene, cols: usize, palette: &Palette) -> Page {
     let wide = rows.iter().map(|(name, _)| width(name)).max().unwrap_or(0);
     let wide =
         if abouts { wide.min(cols / 3).max(16) + 3 } else { wide.min(cols.saturating_sub(24)) + 3 };
-    let toggles = kind == teumi_mobile_core::view::SKILLS_TITLE;
+    let sync = kind == teumi_mobile_core::view::SYNC_TITLE;
+    let toggles = sync || kind == teumi_mobile_core::view::SKILLS_TITLE;
     for (n, (item, (name, about))) in nav.picker.iter().zip(rows).enumerate() {
         let on = n == nav.selected;
         let mut more = Vec::new();

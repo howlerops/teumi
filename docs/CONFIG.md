@@ -551,6 +551,29 @@ A file can say so itself with `disable-model-invocation: true`, and
 `user-invocable: false` leaves it out of the slash commands (both as in Claude
 Code).
 
+**Your other coding agents.** `/sync` (or `teumi sync`, `teumi sync --all`)
+lists what Claude Code, Codex, opencode, pi, oh my pi, Cursor, Gemini CLI,
+Copilot CLI and Windsurf have in your home folder, and brings in what you pick:
+
+- Skills, commands and agents become links in `~/.teumi/skills`,
+  `~/.teumi/commands` and `~/.config/teumi/agents`, so a change over there
+  counts here at once. What you have by the same name stays, and taking a row
+  out removes only the links.
+- MCP servers stay in the other tool's file, keys and all: Teumi reads them
+  there at each start. `~/.config/teumi/mcp-trust.json` only keeps that you
+  agreed, and a server that is started in another way later waits for a new
+  yes. `config.toml` and the project's own servers win over them by name.
+- The plugins of Claude Code are not part of "all that is new", as there may
+  be hundreds: pick them by themselves. The model is not told of their skills;
+  you run them with `/<skill-name>`, and `/skills` shows one to the model.
+
+What only the other tool can run is left out, with the reason in its row: SSE
+servers, extensions of pi, hooks.
+
+Your own commands are markdown files too, `~/.teumi/commands/<name>.md`, for
+every repository. `$ARGUMENTS` is what you type after the command, and `$1` to
+`$9` are its words. A project's `.claude/commands` wins.
+
 **Output styles** change how answers are written, not what the agent may do.
 Built in: `concise`, `explanatory`, `learning`. Your own are markdown files
 with a `name` and a `description` whose body joins the system prompt:

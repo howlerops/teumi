@@ -357,6 +357,13 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Session,
     },
     SlashSpec {
+        name: "sync",
+        usage: "/sync",
+        about: "use the skills, commands and MCP servers of your other coding agents",
+        aliases: &["import"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
         name: "reload",
         usage: "/reload",
         about: "read config, agents, skills and MCP servers again without a restart",
@@ -783,8 +790,8 @@ mod tests {
         assert_eq!(
             suggestions("/s"),
             vec![
-                "model", "sandbox", "sessions", "subtask", "schedule", "style", "skills", "secret",
-                "share", "settings"
+                "model", "sandbox", "sessions", "helpers", "subtask", "schedule", "style",
+                "skills", "sync", "secret", "share", "settings"
             ]
         );
         assert!(suggestions("/zzz").is_empty());

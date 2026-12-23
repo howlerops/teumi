@@ -273,6 +273,13 @@ pub enum UiAction {
         name: String,
         hidden: bool,
     },
+    /// Ask for the `/sync` rows.
+    ListSync,
+    /// Bring in what a `/sync` row stands for, or take it out again.
+    SyncSet {
+        id: String,
+        on: bool,
+    },
     /// Ask for the `/rewind` rows.
     ListRewinds,
     /// Go back to before the log event `at`.
