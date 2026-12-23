@@ -12,7 +12,8 @@ use crate::reduce::reduce_output;
 use crate::validate::validate_args;
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use teumi_core::{Result, Tool, ToolCtx, ToolOutcome, ToolSpec};
+use teumi_core::mcp_set::TOOL_WAIT;
+use teumi_core::{Result, Tool, ToolCtx, ToolOutcome, ToolRegistry, ToolSpec};
 
 const REDUCE_CAP: usize = 4 * 1024;
 const DEFAULT_LIMIT: usize = 5;
@@ -77,40 +78,34 @@ impl Tool for ToolSearchTool {
             return Ok(tool_err(NAME, "`query` must not be empty", REDUCE_CAP));
         }
 
-        let mut lines: Vec<(u32, String)> = Vec::new();
-        for tool in engine.tools.specs() {
-            let on_demand = engine.tools.is_on_demand(&tool.name);
-            let hay = format!("{} {}", tool.name, tool.description).to_lowercase();
-            let score = tokens.iter().filter(|t| hay.contains(t.as_str())).count() as u32;
-            if score == 0 {
-                continue;
-            }
-            let params: Vec<String> = tool
-                .parameters
-                .get("properties")
-                .and_then(|p| p.as_object())
-                .map(|props| props.keys().cloned().collect())
-                .unwrap_or_default();
-            lines.push((
-                score,
-                format!(
-                    "- {}{}: {} [params: {}]",
-                    tool.name,
-                    if on_demand { " (on-demand)" } else { "" },
-                    first_line(&tool.description),
-                    if params.is_empty() {
-                        "none".to_string()
-                    } else {
-                        params.join(", ")
-                    },
-                ),
-            ));
-        }
+        // A server that is still starting may bring the tool: wait when it is
+        // the one asked for, or when nothing else fits.
+        let mcp = engine.tools.mcp();
+        mcp.wait(Some(TOOL_WAIT), |mcp| {
+            let starting = engine.tools.starting_mcp();
+            let asked_for = starting.iter().any(|name| {
+                let name = name.to_lowercase();
+                tokens
+                    .iter()
+                    .any(|t| t.len() > 2 && name.contains(t.as_str()))
+            });
+            let settled = !mcp.is_looking() && starting.is_empty();
+            settled || (!asked_for && !matches(&engine.tools, &tokens).is_empty())
+        })
+        .await;
+        let mut lines = matches(&engine.tools, &tokens);
+        let starting = match engine.tools.starting_mcp() {
+            names if names.is_empty() => String::new(),
+            names => format!(
+                "\n(still starting, search again for their tools: {})",
+                names.join(", ")
+            ),
+        };
 
         if lines.is_empty() {
             return Ok(ToolOutcome::ok(reduce_output(
                 format!(
-                    "no tools matched {query:?} — the registry has {} tools",
+                    "no tools matched {query:?} — the registry has {} tools{starting}",
                     engine.tools.specs().len()
                 ),
                 REDUCE_CAP,
@@ -123,8 +118,48 @@ impl Tool for ToolSearchTool {
             .map(|(_, l)| l)
             .collect::<Vec<_>>()
             .join("\n");
-        Ok(ToolOutcome::ok(reduce_output(rendered, REDUCE_CAP)))
+        Ok(ToolOutcome::ok(reduce_output(
+            rendered + &starting,
+            REDUCE_CAP,
+        )))
     }
+}
+
+/// A line on each tool that has one of `tokens`, with how many it has.
+fn matches(tools: &ToolRegistry, tokens: &[String]) -> Vec<(u32, String)> {
+    let mut lines = Vec::new();
+    for tool in tools.specs() {
+        let hay = format!("{} {}", tool.name, tool.description).to_lowercase();
+        let score = tokens.iter().filter(|t| hay.contains(t.as_str())).count() as u32;
+        if score == 0 {
+            continue;
+        }
+        let params: Vec<String> = tool
+            .parameters
+            .get("properties")
+            .and_then(|p| p.as_object())
+            .map(|props| props.keys().cloned().collect())
+            .unwrap_or_default();
+        lines.push((
+            score,
+            format!(
+                "- {}{}: {} [params: {}]",
+                tool.name,
+                if tools.is_on_demand(&tool.name) {
+                    " (on-demand)"
+                } else {
+                    ""
+                },
+                first_line(&tool.description),
+                if params.is_empty() {
+                    "none".to_string()
+                } else {
+                    params.join(", ")
+                },
+            ),
+        ));
+    }
+    lines
 }
 
 fn first_line(description: &str) -> String {
@@ -137,7 +172,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use teumi_core::testing::{MockProvider, StaticSelector};
-    use teumi_core::{Engine, EngineConfig, SessionStore, ToolRegistry};
+    use teumi_core::{Engine, EngineConfig, SessionStore};
 
     fn engine_with_tools() -> Engine {
         let mut registry = ToolRegistry::new();
@@ -222,6 +257,52 @@ mod tests {
         );
         assert!(out.content.contains("params: repo"), "{out:?}");
         assert!(!out.content.contains("slack"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_search_waits_for_the_server_that_may_have_the_tool() {
+        use teumi_core::{mcp_set::McpSet, McpServerStatus, McpState};
+        let row = |state| McpServerStatus {
+            name: "notion".into(),
+            remote: false,
+            from_project: false,
+            signed_in: false,
+            state,
+        };
+        let set = Arc::new(McpSet::looking());
+        let mut engine = engine_with_tools();
+        let mut registry = (*engine.tools).clone();
+        registry.set_mcp(Arc::clone(&set));
+        engine.tools = Arc::new(registry);
+        set.list(vec![row(McpState::Starting)]);
+        // Something fits already: no wait, and a word on what may come.
+        let out = run(json!({"query": "github issue"}), &engine).await;
+        assert!(out.content.contains("create_issue"), "{out:?}");
+        assert!(
+            out.content.contains("search again for their tools: notion"),
+            "{out:?}"
+        );
+        // The server's own name: its tools are what is asked for.
+        let later = {
+            let set = Arc::clone(&set);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let name = "mcp__notion__find";
+                let tool = FakeMcp {
+                    name,
+                    description: "Finds pages.",
+                };
+                let ready = McpState::Ready {
+                    tools: vec!["find".into()],
+                    tokens: 1,
+                };
+                set.settle(row(ready), vec![(name.into(), Arc::new(tool))]);
+            })
+        };
+        let out = run(json!({"query": "notion"}), &engine).await;
+        later.await.unwrap();
+        assert!(out.content.contains("mcp__notion__find"), "{out:?}");
+        assert!(!out.content.contains("still starting"), "{out:?}");
     }
 
     #[tokio::test]

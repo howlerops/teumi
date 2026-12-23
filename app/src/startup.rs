@@ -24,8 +24,12 @@ use crate::session::Resume;
 
 /// How long one websocket probe may take (connect and reply).
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-/// How long a server the app started may take to accept connections.
-pub const START_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a server the app started may take to accept connections. It
+/// needs a fraction of a second: nothing slow stands before that. The rest is
+/// for a machine that is busy, as when many windows open together.
+pub const START_TIMEOUT: Duration = Duration::from_secs(20);
+/// From here on the wait for the server is said on the terminal.
+const START_SLOW: Duration = Duration::from_secs(2);
 /// Time between SIGTERM and SIGKILL when the app stops its own server.
 const KILL_GRACE: Duration = Duration::from_secs(2);
 
@@ -660,19 +664,32 @@ impl std::fmt::Display for StartError {
     }
 }
 
-/// What a server that stopped wrote to `log` after byte `from`: its error
-/// line, or else the last thing it said.
-fn last_words(log: &Path, from: u64) -> Option<String> {
+/// What was written to `log` after byte `from`, or the end of it.
+fn log_since(log: &Path, from: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = fs::File::open(log).ok()?;
     let len = file.metadata().ok()?.len();
     file.seek(SeekFrom::Start(from.max(len.saturating_sub(16 * 1024)))).ok()?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).ok()?;
-    let text = teumi_view::sanitize_display(&String::from_utf8_lossy(&bytes));
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// What a server that stopped wrote to `log` after byte `from`: its error
+/// line, or else the last thing it said.
+fn last_words(log: &Path, from: u64) -> Option<String> {
+    let text = log_since(log, from)?;
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     let error = lines.clone().rfind(|line| line.to_lowercase().starts_with("error"));
-    error.or_else(|| lines.next_back()).map(|line| teumi_view::short(line, 400))
+    let line = error.or_else(|| lines.next_back())?;
+    Some(teumi_view::short(&teumi_view::sanitize_display(line), 400))
+}
+
+/// What the server `pid` said it was doing last.
+fn last_step(log: &Path, from: u64, pid: u32) -> Option<String> {
+    let text = log_since(log, from)?;
+    let step = teumi_types::instances::last_start_step(&text, pid)?;
+    Some(teumi_view::short(&teumi_view::sanitize_display(step), 100))
 }
 
 /// The version `bin` says it has (`teumi 0.1.8`).
@@ -757,7 +774,8 @@ impl ServerChild {
             }
             (None, None) => false,
         };
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
+        let mut said_slow = false;
         loop {
             if let Ok(Some(status)) = server.child.try_wait() {
                 let said = last_words(&spec.log, before);
@@ -772,11 +790,16 @@ impl ServerChild {
             if answers() {
                 return Ok(server);
             }
-            if Instant::now() >= deadline {
-                let said = last_words(&spec.log, before);
-                let said = said.map(|said| format!(" It said:\n  {said}")).unwrap_or_default();
+            if !said_slow && started.elapsed() >= START_SLOW {
+                said_slow = true;
+                eprintln!("Teumi is starting. This takes longer than usual.");
+            }
+            if started.elapsed() >= timeout {
+                // Not its last line: the windows share the log.
+                let step = last_step(&spec.log, before, server.pid());
+                let step = step.map(|step| format!(" It was still {step}.")).unwrap_or_default();
                 return Err(format!(
-                    "Its server did not answer on {} within {}s.{said}",
+                    "Its server did not answer on {} within {}s.{step}",
                     spec.socket
                         .as_ref()
                         .map_or_else(|| spec.listen.clone(), |s| s.display().to_string()),

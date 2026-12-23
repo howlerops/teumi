@@ -614,8 +614,8 @@ take it.
 **`/reload`** reads config.toml (agents, permissions, hooks, skills) and the
 agent files again and starts every MCP server afresh. A session keeps its
 model, mode and any rules it was given; a run in progress ends with what it
-started with. If the config does not parse or a server does not start, nothing
-changes. Rules files, `AGENTS.md`, skills and project commands need no reload:
+started with. If the config does not parse, nothing changes. A server that
+takes longer than ten seconds joins when it is ready. Rules files, `AGENTS.md`, skills and project commands need no reload:
 they are read at every task.
 
 ## `[mcp.servers.<name>]`
@@ -653,6 +653,13 @@ given for. `logout` removes them from this machine.
 The servers start at the same time. One that does not start, wants a sign-in or
 costs too many tokens is left out with a note, and `/mcp` says why; the others
 run. `/mcp reconnect` starts them all again.
+
+The app never waits for a server: the window opens first, and each server's
+tools join when it is ready, also in the middle of a task. `/mcp` shows which
+are still starting. The model is told their names meanwhile, and when it looks
+for a tool that one of them may bring, it waits up to 15 seconds. A server that
+has not answered after a minute is left out. One-shot runs (`teumi "..."`) and
+`teumi acp` still wait for every server before they begin.
 
 Not supported over HTTP: the legacy SSE transport and server-initiated requests.
 

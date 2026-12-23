@@ -111,7 +111,11 @@ def servers():
 
 before = set(servers())
 res = {}
+began = time.time()
 res["connected"] = wait_all(windows, lambda w: w.ready(), 45)
+# Nothing they wait for takes long: an MCP server that does not answer would
+# hold a window up for a minute.
+res["seconds"] = round(time.time() - began, 1)
 # A fresh HOME opens the page of the AI accounts; Esc backs out of it.
 for _ in range(5):
     shown = [w for w in windows if FIRST_RUN in w.flat()]

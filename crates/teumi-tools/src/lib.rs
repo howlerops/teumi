@@ -167,7 +167,7 @@ pub fn prefer_edit_lines(registry: &ToolRegistry) -> ToolRegistry {
             continue;
         }
         if let Some(tool) = registry.get(&spec.name) {
-            out.register(Arc::clone(tool));
+            out.register(tool);
         }
         if registry.is_on_demand(&spec.name) && spec.name != "edit_lines" {
             out.mark_on_demand(&spec.name);

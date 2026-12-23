@@ -887,19 +887,53 @@ pub mod discovery {
     /// needs no prompt; a denied/locked keychain is a plain None.
     #[cfg(target_os = "macos")]
     fn claude_code_keychain() -> Option<String> {
-        let output = std::process::Command::new("security")
-            .args([
-                "find-generic-password",
-                "-s",
-                "Claude Code-credentials",
-                "-w",
-            ])
-            .output()
+        let mut security = std::process::Command::new("security");
+        security.args([
+            "find-generic-password",
+            "-s",
+            "Claude Code-credentials",
+            "-w",
+        ]);
+        output_within(security, KEYCHAIN_WAIT)
+    }
+
+    /// How long the keychain may take. A locked one asks the user first, and
+    /// a server that starts looks here before it answers its window.
+    #[cfg(any(target_os = "macos", test))]
+    const KEYCHAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+    /// What `command` prints, trimmed. `None` when it fails, prints nothing
+    /// or is not done after `limit`; it is stopped then.
+    #[cfg(any(target_os = "macos", test))]
+    fn output_within(
+        mut command: std::process::Command,
+        limit: std::time::Duration,
+    ) -> Option<String> {
+        use std::io::Read as _;
+        use std::process::Stdio;
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
             .ok()?;
-        if !output.status.success() {
+        // Read beside the wait: a full pipe would hold the program up.
+        let mut stdout = child.stdout.take()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let read = stdout.read_to_end(&mut bytes);
+            let _ = tx.send(read.map(|_| bytes));
+        });
+        let Ok(Ok(bytes)) = rx.recv_timeout(limit) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        if !child.wait().ok()?.success() {
             return None;
         }
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let text = String::from_utf8_lossy(&bytes).trim().to_string();
         (!text.is_empty()).then_some(text)
     }
     #[cfg(not(target_os = "macos"))]
@@ -909,6 +943,23 @@ pub mod discovery {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn a_program_that_does_not_end_is_given_up_on() {
+            let sh = |script: &str| {
+                let mut command = std::process::Command::new("sh");
+                command.args(["-c", script]);
+                command
+            };
+            let run = super::output_within;
+            let said = run(sh("echo ' key '"), super::KEYCHAIN_WAIT);
+            assert_eq!(said.as_deref(), Some("key"));
+            assert_eq!(run(sh("echo key; exit 1"), super::KEYCHAIN_WAIT), None);
+            let started = std::time::Instant::now();
+            let limit = std::time::Duration::from_millis(100);
+            assert_eq!(run(sh("exec sleep 20"), limit), None);
+            assert!(started.elapsed().as_secs() < 10);
+        }
+
         #[tokio::test]
         async fn refresh_lock_is_exclusive_and_released_on_drop() {
             use crate::auth::RefreshFileLock;

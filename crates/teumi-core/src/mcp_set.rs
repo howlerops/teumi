@@ -1,0 +1,328 @@
+//! The MCP servers of a process and the tools they bring. A server may take
+//! any time to start, so nothing waits for one: the set is handed out first
+//! and filled while the process works. Every engine that shares the set (each
+//! session, a run in progress, its subagents) has a tool from the moment its
+//! server is ready.
+
+use crate::{McpServerStatus, McpState, Tool};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::task::AbortHandle;
+use tokio::time::Instant;
+
+/// How long the model waits for a server it wants a tool of.
+pub const TOOL_WAIT: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct State {
+    /// The list of servers itself is still being read.
+    looking: bool,
+    servers: Vec<McpServerStatus>,
+    /// By the name the model calls them.
+    tools: BTreeMap<String, Arc<dyn Tool>>,
+    /// How often `tools` changed.
+    revision: u64,
+}
+
+pub struct McpSet {
+    state: Mutex<State>,
+    /// Told at every change.
+    changed: watch::Sender<()>,
+    /// The work that fills the set; it ends with it.
+    work: Mutex<Vec<AbortHandle>>,
+}
+
+impl Default for McpSet {
+    /// A set with no servers, and none to come.
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            changed: watch::Sender::new(()),
+            work: Mutex::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for McpSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.servers()).finish()
+    }
+}
+
+impl Drop for McpSet {
+    fn drop(&mut self) {
+        for work in lock(&self.work).drain(..) {
+            work.abort();
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether `tool` has the name of a tool of `server`.
+pub(crate) fn is_of(tool: &str, server: &str) -> bool {
+    let rest = tool.strip_prefix("mcp__");
+    rest.and_then(|rest| rest.strip_prefix(server))
+        .is_some_and(|rest| rest.starts_with("__"))
+}
+
+impl McpSet {
+    /// A set whose servers are not known yet: [`Self::list`] names them.
+    pub fn looking() -> Self {
+        let set = Self::default();
+        lock(&set.state).looking = true;
+        set
+    }
+
+    /// Names the servers; each one is [`McpState::Starting`] until
+    /// [`Self::settle`] says what came of it.
+    pub fn list(&self, servers: Vec<McpServerStatus>) {
+        {
+            let mut state = lock(&self.state);
+            state.servers = servers;
+            state.looking = false;
+        }
+        self.changed.send_replace(());
+    }
+
+    /// `server` started or did not. `tools` are its tools, by the name the
+    /// model calls them.
+    pub fn settle(&self, server: McpServerStatus, tools: Vec<(String, Arc<dyn Tool>)>) {
+        {
+            let mut state = lock(&self.state);
+            if !tools.is_empty() {
+                state.tools.extend(tools);
+                state.revision += 1;
+            }
+            if let Some(row) = state.servers.iter_mut().find(|s| s.name == server.name) {
+                *row = server;
+            }
+        }
+        self.changed.send_replace(());
+    }
+
+    /// `work` stops when the set is dropped.
+    pub fn own(&self, work: AbortHandle) {
+        lock(&self.work).push(work);
+    }
+
+    /// How each server stands, in the order they were named.
+    pub fn servers(&self) -> Vec<McpServerStatus> {
+        lock(&self.state).servers.clone()
+    }
+
+    /// Whether the servers are still being looked up.
+    pub fn is_looking(&self) -> bool {
+        lock(&self.state).looking
+    }
+
+    /// The servers that are still starting.
+    pub fn starting(&self) -> Vec<String> {
+        lock(&self.state)
+            .servers
+            .iter()
+            .filter(|s| s.state == McpState::Starting)
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
+    /// Whether a server may still bring tools.
+    pub fn is_settled(&self) -> bool {
+        !self.is_looking() && self.starting().is_empty()
+    }
+
+    /// Changes whenever tools join.
+    pub fn revision(&self) -> u64 {
+        lock(&self.state).revision
+    }
+
+    pub fn tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        lock(&self.state).tools.get(name).cloned()
+    }
+
+    pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        lock(&self.state).tools.values().cloned().collect()
+    }
+
+    /// The server a tool's name points to, whether it has the tool or not.
+    pub fn server_of(&self, tool: &str) -> Option<McpServerStatus> {
+        lock(&self.state)
+            .servers
+            .iter()
+            .filter(|s| is_of(tool, &s.name))
+            // `mcp__a__b__c` is the tool of a server `a__b` when there is one.
+            .max_by_key(|s| s.name.len())
+            .cloned()
+    }
+
+    /// Waits until `done` holds for the set or `limit` has passed (none: as
+    /// long as it takes). Whether it holds.
+    pub async fn wait(&self, limit: Option<Duration>, done: impl Fn(&Self) -> bool) -> bool {
+        let deadline = limit.map(|limit| Instant::now() + limit);
+        // Before the first look, so that no change is missed.
+        let mut changed = self.changed.subscribe();
+        loop {
+            if done(self) {
+                return true;
+            }
+            // The sender is ours: it outlives the wait.
+            let next = changed.changed();
+            match deadline {
+                None => drop(next.await),
+                Some(deadline) => {
+                    if tokio::time::timeout_at(deadline, next).await.is_err() {
+                        return done(self);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The tool `name`, after a wait for its server when that one is still
+    /// starting: a conversation taken up again names tools of before.
+    pub async fn tool_when_ready(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        if !name.starts_with("mcp__") {
+            return None;
+        }
+        let settled = |set: &Self| {
+            !set.is_looking()
+                && set
+                    .server_of(name)
+                    .is_none_or(|server| server.state != McpState::Starting)
+        };
+        self.wait(Some(TOOL_WAIT), settled).await;
+        self.tool(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Result, ToolCtx, ToolOutcome, ToolSpec};
+
+    struct Named(&'static str);
+
+    #[async_trait::async_trait]
+    impl Tool for Named {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.0.into(),
+                description: String::new(),
+                parameters: serde_json::json!({"type": "object"}),
+            }
+        }
+        async fn execute(&self, _: serde_json::Value, _: &ToolCtx) -> Result<ToolOutcome> {
+            Ok(ToolOutcome::ok("ran"))
+        }
+    }
+
+    fn server(name: &str, state: McpState) -> McpServerStatus {
+        McpServerStatus {
+            name: name.into(),
+            remote: false,
+            from_project: false,
+            signed_in: false,
+            state,
+        }
+    }
+
+    fn ready(name: &str) -> McpServerStatus {
+        let state = McpState::Ready {
+            tools: vec!["t".into()],
+            tokens: 1,
+        };
+        server(name, state)
+    }
+
+    fn tool(name: &'static str) -> Vec<(String, Arc<dyn Tool>)> {
+        vec![(name.into(), Arc::new(Named(name)))]
+    }
+
+    #[tokio::test]
+    async fn a_call_waits_for_its_own_server_and_for_no_other() {
+        let set = Arc::new(McpSet::looking());
+        let call = tokio::spawn({
+            let set = Arc::clone(&set);
+            async move { set.tool_when_ready("mcp__quick__t").await.is_some() }
+        });
+        tokio::task::yield_now().await;
+        set.list(vec![
+            server("hung", McpState::Starting),
+            server("quick", McpState::Starting),
+        ]);
+        tokio::task::yield_now().await;
+        assert!(!call.is_finished());
+        let before = set.revision();
+        set.settle(ready("quick"), tool("mcp__quick__t"));
+        assert!(call.await.unwrap());
+        assert_ne!(set.revision(), before);
+        assert_eq!(set.starting(), ["hung"]);
+        assert!(!set.is_settled());
+        // A server that did not start holds nothing up.
+        let failed = McpState::Failed { reason: "x".into() };
+        set.settle(server("hung", failed), Vec::new());
+        assert!(set.is_settled());
+        assert!(set.tool_when_ready("mcp__hung__t").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_hung_server_is_given_up_on() {
+        let set = McpSet::looking();
+        set.list(vec![server("hung", McpState::Starting)]);
+        let limit = Some(Duration::from_millis(20));
+        assert!(!set.wait(limit, McpSet::is_settled).await);
+    }
+
+    #[test]
+    fn a_tool_belongs_to_the_server_with_the_longest_name_that_fits() {
+        let set = McpSet::default();
+        set.list(vec![ready("a"), ready("a__b")]);
+        assert_eq!(set.server_of("mcp__a__b__c").unwrap().name, "a__b");
+        assert_eq!(set.server_of("mcp__a__c").unwrap().name, "a");
+        assert!(set.server_of("bash").is_none());
+    }
+
+    #[test]
+    fn a_child_has_the_tools_it_may_use_and_those_that_join_later() {
+        let set = Arc::new(McpSet::default());
+        set.list(vec![
+            server("a", McpState::Starting),
+            server("b", McpState::Starting),
+        ]);
+        let mut parent = crate::ToolRegistry::new();
+        parent.set_mcp(Arc::clone(&set));
+        let only = ["mcp__a__t".to_string(), "read".to_string()];
+        let mut child = crate::ToolRegistry::new();
+        child.share_mcp(&parent, Some(&only));
+        // Its own child cannot widen that.
+        let mut nested = crate::ToolRegistry::new();
+        nested.share_mcp(&child, Some(&["mcp__b__t".to_string()]));
+        assert_eq!(parent.starting_mcp(), ["a", "b"]);
+        assert_eq!(child.starting_mcp(), ["a"]);
+        assert!(nested.starting_mcp().is_empty());
+
+        set.settle(ready("a"), tool("mcp__a__t"));
+        set.settle(ready("b"), tool("mcp__b__t"));
+        let names = |tools: &crate::ToolRegistry| -> Vec<String> {
+            tools.specs().into_iter().map(|spec| spec.name).collect()
+        };
+        assert_eq!(names(&parent), ["mcp__a__t", "mcp__b__t"]);
+        assert_eq!(names(&child), ["mcp__a__t"]);
+        assert!(names(&nested).is_empty());
+        assert!(child.get("mcp__b__t").is_none());
+        assert!(child.is_on_demand("mcp__a__t"));
+    }
+
+    #[tokio::test]
+    async fn the_work_ends_with_the_set() {
+        let set = McpSet::looking();
+        let work = tokio::spawn(std::future::pending::<()>());
+        set.own(work.abort_handle());
+        drop(set);
+        assert!(work.await.unwrap_err().is_cancelled());
+    }
+}

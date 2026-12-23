@@ -117,6 +117,29 @@ fn a_server_the_app_starts_has_no_terminal() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A server that never answers: the app names what that one was doing, not
+/// what another window's server wrote to the same log.
+#[test]
+fn a_server_that_does_not_answer_says_what_it_waited_for() {
+    let dir = std::env::temp_dir().join(format!("teumi-hang-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("dir");
+    let bin = dir.join("fake-serve");
+    let script = "#!/bin/sh
+echo \"teumi serve $$ is setting up the models\" >&2
+echo 'teumi serve 1 is opening its address' >&2
+exec sleep 30\n";
+    fs::write(&bin, script).expect("script");
+    let mut mode = fs::metadata(&bin).expect("meta").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+    fs::set_permissions(&bin, mode).expect("chmod");
+    let listen = format!("127.0.0.1:{}", free_port());
+    let spec = ServerSpec { bin, listen, log: dir.join("log"), ..ServerSpec::default() };
+    let error = ServerChild::start(&spec, Duration::from_secs(2)).err().expect("no answer");
+    let error = error.to_string();
+    assert!(error.ends_with("within 2s. It was still setting up the models."), "{error}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A server that stops at once: the app says why in the server's words, and
 /// names an old `teumi` as what it is.
 #[test]

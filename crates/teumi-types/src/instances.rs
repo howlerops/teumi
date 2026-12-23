@@ -21,6 +21,28 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// What a server process writes to its log before each part of its start, so
+/// that the window waiting for it can say what holds it up. Windows share the
+/// log: the process id tells whose line it is. `step` completes "It was still
+/// ...".
+pub fn start_step(pid: u32, step: &str) -> String {
+    format!("{}{step}", step_mark(pid))
+}
+
+/// The last [`start_step`] of process `pid` in `log`.
+pub fn last_start_step(log: &str, pid: u32) -> Option<&str> {
+    let mark = step_mark(pid);
+    let step = log
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(&mark))?;
+    Some(step.trim())
+}
+
+fn step_mark(pid: u32) -> String {
+    format!("teumi serve {pid} is ")
+}
+
 /// One running server, as other processes see it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerRecord {
@@ -249,6 +271,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("teumi-instances-{name}-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_window_finds_the_last_step_of_its_own_server() {
+        let log = [
+            start_step(7, "reading its settings"),
+            start_step(77, "opening its address"),
+            start_step(7, "setting up the models"),
+            "INFO something else".to_string(),
+        ];
+        let log = log.join("\n");
+        assert_eq!(last_start_step(&log, 7), Some("setting up the models"));
+        assert_eq!(last_start_step(&log, 77), Some("opening its address"));
+        assert_eq!(last_start_step(&log, 8), None);
     }
 
     fn record(folder: &Path) -> ServerRecord {
