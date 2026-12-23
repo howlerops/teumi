@@ -700,7 +700,13 @@ No unwrap outside tests: return the error with `?`.
   not what was there before; `command`, a `bash` command; `answer`, the final
   answer.
 - `files` limits an `edit` rule: globs with commas or spaces between them. One
-  without `/` is about the file's name.
+  without `/` is about the file's name, and `src/**/*.rs` is about `src/a.rs`
+  too.
+
+`/rules no unwrap outside tests` writes such a file for you: a model makes the
+pattern, it is tried on an example that breaks the rule and one that keeps it,
+and you see it, with what it finds in the project today, before anything is
+saved. `/rules` lists the rules, and Enter changes or removes one.
 
 An edit or command that breaks a rule is not made, and the agent gets the text
 under the `---`. Each rule speaks once per task: the same call made again goes

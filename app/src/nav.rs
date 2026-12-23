@@ -34,7 +34,7 @@ use teumi_mobile_core::{
     SETTING_EFFORT_LABEL, SETTING_MODEL_LABEL, SETTING_PHASE_LABEL, SETTING_PROVIDER_LABEL,
     SETTING_RULES_LABEL, SETTING_SANDBOX_LABEL,
 };
-use teumi_protocol::{AutomationWire, PageKind};
+use teumi_protocol::{AutomationWire, HouseRule, PageKind};
 
 use crate::clock::Instant;
 
@@ -110,6 +110,8 @@ pub enum NavStep {
     OpenPage(PageKind),
     /// `/feedback <text>`: the list of where it could go.
     Feedback(String),
+    /// `/rules <words>`: make a rule of them, for the user to look at.
+    Rule(String),
     /// A tap on a line of the diff: select its row.
     DiffSelect(usize),
     /// The next (1) or the previous (-1) file of the diff.
@@ -281,6 +283,12 @@ pub enum PickerKind {
     /// What the user's other coding agents have (`/sync`): Enter brings a row
     /// in or takes it out, and the list stays open.
     Sync,
+    /// The rules the agent hears when it breaks them (`/rules`).
+    Rules,
+    /// One of them, by its place in the list: change or remove it.
+    RuleWhat { at: usize },
+    /// A rule made out of the user's words, before it is saved.
+    RuleDraft,
     /// Where to go back to (`/rewind`): this session's messages, then the
     /// branches earlier rewinds left. Enter asks what goes back.
     Rewind,
@@ -296,6 +304,51 @@ pub enum PickerKind {
 pub const SETTING_PANEL_LABEL: &str = "side panel";
 pub const PANEL_ON: &str = "on when the window is wide";
 pub const PANEL_OFF: &str = "off";
+
+/// App copy: `/rules`.
+pub const RULES_TITLE: &str = "house rules";
+pub const RULE_TITLE: &str = "this rule";
+pub const RULE_DRAFT_TITLE: &str = "a new rule";
+const RULES_NOTE: &str = "The agent hears one of these when it breaks it, and only then.";
+const RULES_NONE: &str = "No rules yet. The agent hears a rule when it breaks it, and only then: \
+     type /rules and what it is, like /rules no unwrap outside tests";
+const RULES_LOOKING: &str = "Looking for rules...";
+const RULE_WORKING: &str = "Working out what would catch it...";
+const RULE_ADD_LABEL: &str = "add a rule - in your own words";
+const RULE_REWORD_LABEL: &str = "say it differently";
+const RULE_DROP_LABEL: &str = "do not save it";
+
+/// A rule in full: its words, then what sets it off.
+fn rule_note(rule: &HouseRule) -> String {
+    let mut out = match &rule.wrong {
+        Some(why) => format!("It is not used: {why}."),
+        None => rule.text.clone(),
+    };
+    out.push('\n');
+    let mut line = |name: &str, value: &str| {
+        if !value.is_empty() {
+            out.push_str(&format!("\n{name}: {value}"));
+        }
+    };
+    let files = rule.files.as_deref();
+    match rule.on.as_str() {
+        "edit" => line("Looks at", &format!("edits to {}", files.unwrap_or("every file"))),
+        "command" => line("Looks at", "commands"),
+        "answer" => line("Looks at", "its answers"),
+        _ => {}
+    }
+    line("Pattern", &rule.pattern);
+    line("Would catch", &rule.breaks);
+    line("In this project today", &rule.found);
+    line("File", &rule.source);
+    out
+}
+
+/// `/rules` with the words of a rule there is, to change them.
+fn reword(rule: &HouseRule) -> UiAction {
+    let words = rule.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    UiAction::OfferText(format!("/rules {}: {words}", rule.name))
+}
 
 /// App copy: `/feedback`.
 pub const FEEDBACK_TITLE: &str = "feedback about Teumi";
@@ -328,6 +381,12 @@ pub struct PickerNow {
     pub styles: Vec<PersonaRowView>,
     pub skills: Vec<SkillRowView>,
     pub sync: Vec<SyncRowView>,
+    pub rules: Vec<HouseRule>,
+    pub rule_draft: Option<HouseRule>,
+    /// What was typed after `/rules`.
+    pub rule_words: String,
+    /// No rule came of them: the note says why.
+    pub rule_failed: bool,
     pub rewinds: Vec<RewindRowView>,
     /// The feedback to place, once the server has looked for issues like it.
     pub feedback: Option<FeedbackView>,
@@ -353,6 +412,9 @@ pub fn picker_title(kind: PickerKind) -> &'static str {
         PickerKind::Style => STYLE_TITLE,
         PickerKind::Skills => SKILLS_TITLE,
         PickerKind::Sync => SYNC_TITLE,
+        PickerKind::Rules => RULES_TITLE,
+        PickerKind::RuleWhat { .. } => RULE_TITLE,
+        PickerKind::RuleDraft => RULE_DRAFT_TITLE,
         PickerKind::Rewind => REWIND_TITLE,
         PickerKind::RewindWhat { .. } => REWIND_WHAT_TITLE,
         PickerKind::Feedback => FEEDBACK_TITLE,
@@ -485,6 +547,58 @@ pub fn picker_rows(kind: PickerKind, now: &PickerNow) -> Vec<PickerRow> {
                 action: Some(UiAction::SyncSet { id: one.id.clone(), on: !one.on }),
             })
             .collect(),
+        PickerKind::Rules => {
+            let add = row(RULE_ADD_LABEL.into(), false, UiAction::OfferText("/rules ".into()));
+            let rules = now.rules.iter().enumerate().map(|(at, rule)| {
+                let about = match &rule.wrong {
+                    Some(why) => format!("not used: {why}"),
+                    None => rule.text.split_whitespace().collect::<Vec<_>>().join(" "),
+                };
+                let whose = if rule.source.starts_with("~/") { " (every project)" } else { "" };
+                let label = format!("{} - {}{whose}", rule.name, teumi_view::short(&about, 100));
+                row(label, false, UiAction::Nav(NavStep::OpenPicker(PickerKind::RuleWhat { at })))
+            });
+            std::iter::once(add).chain(rules).collect()
+        }
+        PickerKind::RuleWhat { at } => now
+            .rules
+            .get(at)
+            .into_iter()
+            .flat_map(|rule| {
+                let change = (rule.wrong.is_none())
+                    .then(|| row(RULE_REWORD_LABEL.to_string(), false, reword(rule)));
+                let label = format!("remove it - deletes {}", rule.source);
+                let remove = row(label, false, UiAction::DropHouseRule(rule.source.clone()));
+                change.into_iter().chain([remove])
+            })
+            .collect(),
+        PickerKind::RuleDraft => {
+            let words = UiAction::OfferText(format!("/rules {}", now.rule_words));
+            let differently = row(RULE_REWORD_LABEL.to_string(), false, words);
+            let Some(rule) = &now.rule_draft else {
+                return if now.rule_failed { vec![differently] } else { Vec::new() };
+            };
+            let mut rows = Vec::new();
+            let save = |personal| UiAction::SaveRule { personal };
+            if rule.source.is_empty() {
+                let file = |place: &str| format!("{place}/rules/{}.md", rule.name);
+                let here = format!("save it for this project - {}", file(".teumi"));
+                rows.push(row(here, false, save(false)));
+                let all = format!("save it for all projects - {}", file("~/.teumi"));
+                rows.push(row(all, false, save(true)));
+            } else {
+                let label = format!("save the change - {}", rule.source);
+                rows.push(row(label, false, save(false)));
+            }
+            rows.push(differently);
+            rows.push(PickerRow {
+                label: RULE_DROP_LABEL.to_string(),
+                current: false,
+                enabled: true,
+                action: None,
+            });
+            rows
+        }
         PickerKind::Rewind => now
             .rewinds
             .iter()
@@ -1041,6 +1155,11 @@ pub struct Nav {
     styles: Vec<PersonaRowView>,
     skills: Vec<SkillRowView>,
     skills_note: String,
+    /// The `/rules` rows, the rule that waits for a yes, and what was typed
+    /// for it.
+    house_rules: Option<Vec<HouseRule>>,
+    rule_draft: Option<HouseRule>,
+    rule_words: String,
     /// The `/sync` rows, and the line above them.
     sync: Vec<SyncRowView>,
     sync_note: String,
@@ -1463,6 +1582,8 @@ impl Nav {
         self.styles = snapshot.styles.clone();
         self.skills = snapshot.skills.clone();
         self.skills_note = snapshot.skills_note.clone();
+        self.house_rules = snapshot.house_rules.clone();
+        self.rule_draft = snapshot.rule_draft.clone();
         self.sync = snapshot.sync.clone();
         self.sync_note = snapshot.sync_note.clone();
         self.rewinds = snapshot.rewinds.clone();
@@ -2167,6 +2288,13 @@ impl Nav {
                 self.diff.open_page();
                 return vec![UiAction::Page(page)];
             }
+            NavStep::Rule(words) => {
+                self.apply(NavStep::OpenPicker(PickerKind::RuleDraft));
+                self.rule_draft = None;
+                self.last_error = None;
+                self.rule_words = words.clone();
+                return vec![UiAction::DraftRule(words)];
+            }
             NavStep::Feedback(text) => {
                 self.apply(NavStep::OpenPicker(PickerKind::Feedback));
                 self.feedback = None;
@@ -2539,6 +2667,10 @@ impl Nav {
                         self.selected = 0;
                         return vec![UiAction::ListSkills];
                     }
+                    PickerKind::Rules => {
+                        self.selected = 0;
+                        return vec![UiAction::ListRules];
+                    }
                     PickerKind::Sync => {
                         self.selected = 0;
                         return vec![UiAction::ListSync];
@@ -2647,6 +2779,23 @@ impl Nav {
         let note = match self.picker {
             Some(PickerKind::Skills) => &self.skills_note,
             Some(PickerKind::Sync) => &self.sync_note,
+            Some(PickerKind::Rules) => match self.house_rules.as_deref() {
+                None => RULES_LOOKING,
+                Some([]) => RULES_NONE,
+                Some(_) => RULES_NOTE,
+            },
+            Some(PickerKind::RuleWhat { at }) => {
+                feedback =
+                    self.house_rules.iter().flatten().nth(at).map(rule_note).unwrap_or_default();
+                &feedback
+            }
+            Some(PickerKind::RuleDraft) => {
+                feedback = match &self.rule_draft {
+                    Some(rule) => rule_note(rule),
+                    None => self.last_error.clone().unwrap_or_else(|| RULE_WORKING.into()),
+                };
+                &feedback
+            }
             Some(PickerKind::Rewind) => &self.rewind_note,
             Some(PickerKind::Feedback) => {
                 feedback = feedback_note(self.feedback.as_ref(), self.last_error.as_deref());
@@ -2675,6 +2824,10 @@ impl Nav {
             styles: self.styles.clone(),
             skills: self.skills.clone(),
             sync: self.sync.clone(),
+            rules: self.house_rules.clone().unwrap_or_default(),
+            rule_draft: self.rule_draft.clone(),
+            rule_words: self.rule_words.clone(),
+            rule_failed: self.last_error.is_some(),
             rewinds: self.rewinds.clone(),
             feedback: self.feedback.clone(),
         }
@@ -4319,6 +4472,66 @@ mod picker_tests {
         snap.skills[0].shown = false;
         nav.observe(&snap);
         assert_eq!(nav.apply(NavStep::PickRow(0)), hide(false));
+    }
+
+    #[test]
+    fn a_rule_is_looked_at_before_it_is_saved() {
+        let rule = HouseRule {
+            name: "no-unwrap".into(),
+            text: "No unwrap:\nreturn the error.".into(),
+            on: "edit".into(),
+            pattern: "unwrap".into(),
+            files: Some("*.rs".into()),
+            breaks: "a.unwrap()".into(),
+            found: "2 places, such as a.rs:1, a.rs:2".into(),
+            ..HouseRule::default()
+        };
+        let mut nav = Nav::default();
+        nav.observe(&base());
+        let asked = nav.apply(NavStep::Rule("no unwrap".into()));
+        assert_eq!(asked, [UiAction::DraftRule("no unwrap".into())]);
+        assert_eq!(nav.view().picker_note, RULE_WORKING);
+        assert!(nav.view().picker.is_empty());
+        // Nothing came of it: the words are the user's again.
+        let words = UiAction::OfferText("/rules no unwrap".into());
+        nav.observe(&ViewModelSnapshot { last_error: Some("no pattern".into()), ..base() });
+        assert_eq!(nav.view().picker_note, "no pattern");
+        assert_eq!(nav.view().picker[0].action, Some(words.clone()));
+
+        let mut snap = base();
+        snap.rule_draft = Some(rule.clone());
+        nav.observe(&snap);
+        assert_eq!(
+            nav.view().picker_note,
+            "No unwrap:\nreturn the error.\n\nLooks at: edits to *.rs\nPattern: unwrap\n\
+             Would catch: a.unwrap()\nIn this project today: 2 places, such as a.rs:1, a.rs:2"
+        );
+        let acts: Vec<_> = nav.view().picker.iter().map(|row| row.action.clone()).collect();
+        let save = |personal| Some(UiAction::SaveRule { personal });
+        assert_eq!(acts, [save(false), save(true), Some(words), None]);
+        assert_eq!(nav.apply(NavStep::PickRow(1)), [UiAction::SaveRule { personal: true }]);
+        assert_eq!(nav.top(), Screen::Chat);
+
+        // One there is: changed in words, or removed.
+        let source = ".teumi/rules/no-unwrap.md".to_string();
+        let saved = HouseRule { source: source.clone(), ..rule };
+        let wrong = HouseRule { wrong: Some("no words".into()), name: "b".into(), ..saved.clone() };
+        snap.rule_draft = Some(saved.clone());
+        snap.house_rules = Some(vec![saved, wrong]);
+        nav.observe(&snap);
+        assert_eq!(nav.apply(NavStep::OpenPicker(PickerKind::Rules)), [UiAction::ListRules]);
+        let labels: Vec<_> = nav.view().picker.iter().map(|row| row.label.clone()).collect();
+        assert_eq!(
+            labels[1..],
+            ["no-unwrap - No unwrap: return the error.", "b - not used: no words"]
+        );
+        nav.apply(NavStep::PickRow(1));
+        assert!(nav.view().picker_note.ends_with("File: .teumi/rules/no-unwrap.md"));
+        assert_eq!(
+            nav.view().picker[0].action,
+            Some(UiAction::OfferText("/rules no-unwrap: No unwrap: return the error.".into()))
+        );
+        assert_eq!(nav.apply(NavStep::PickRow(1)), [UiAction::DropHouseRule(source)]);
     }
 
     #[test]

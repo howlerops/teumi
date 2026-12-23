@@ -2751,6 +2751,10 @@ pub struct SessionViewModel {
     /// server answers), and what the last change did or why it did not.
     pub sync: Option<Vec<teumi_protocol::SyncRow>>,
     pub sync_said: String,
+    /// The rules the agent hears when it breaks them (`/rules`; `None` until
+    /// the server answers), and the one that waits for the user's yes.
+    pub house_rules: Option<Vec<teumi_protocol::HouseRule>>,
+    pub rule_draft: Option<teumi_protocol::HouseRule>,
     /// Where the session can go back to (answers to `rewind_points_req`);
     /// `None` until the answer to the latest request arrives.
     #[serde(default)]
@@ -3084,6 +3088,10 @@ pub struct ViewModelSnapshot {
     pub skills_note: String,
     /// The `/sync` rows, and the line above them ([`sync_note`]).
     #[serde(default)]
+    pub house_rules: Option<Vec<teumi_protocol::HouseRule>>,
+    #[serde(default)]
+    pub rule_draft: Option<teumi_protocol::HouseRule>,
+    #[serde(default)]
     pub sync: Vec<SyncRowView>,
     #[serde(default)]
     pub sync_note: String,
@@ -3414,6 +3422,8 @@ impl ViewModelSnapshot {
             styles: style_rows(&vm.styles, vm.style.as_deref()),
             skills: vm.skills.iter().map(skill_row).collect(),
             skills_note: skills_note(&vm.skills),
+            house_rules: vm.house_rules.clone(),
+            rule_draft: vm.rule_draft.clone(),
             sync: sync_rows(vm.sync.as_deref().unwrap_or_default()),
             sync_note: sync_note(vm.sync.as_deref(), &vm.sync_said),
             diff: vm.diff.clone(),

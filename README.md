@@ -724,6 +724,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/learn [title]` | turn what worked in this session into a skill in `.teumi/skills`; you are asked before each write |
   | `/secret NAME` | give the session's commands a value as `$NAME`: you paste it into a field that hides it, and the agent, the transcript and the screen show `[secret NAME]` instead. Kept in memory until the server stops; bare `/secret` lists them, `d` takes one away |
   | `/skills` | what each skill costs in tokens; Enter keeps one from the model (saved for every session), `/skill-name` still runs it |
+  | `/rules [what the rule is]` | house rules the agent hears when it breaks them, and only then. `/rules no unwrap outside tests` works out a pattern that catches it, shows you what it would find in your code today, and saves it for this project or for all of yours; bare `/rules` lists, changes and removes them |
   | `/sync` | what your other coding agents have (Claude Code, Codex, opencode, pi, oh my pi, Cursor and more): Enter brings in their skills, commands, agents and MCP servers, or takes them out. Nothing is copied; also `teumi sync --all` |
   | `/style [name]` | how answers are written: `concise`, `explanatory`, `learning`, or your own `output-styles/*.md` |
   | `/context` | what fills the context, part by part, and how much of it is old tool output. `/context drop` takes that output out without a model call; the log keeps it, and the newest results stay |

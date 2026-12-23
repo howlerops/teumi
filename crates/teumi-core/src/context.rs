@@ -1202,4 +1202,65 @@ mod project_files_tests {
         );
         assert_eq!(expand_project_command(dir.path(), None, "/"), None);
     }
+
+    #[test]
+    fn a_command_of_the_users_own_works_everywhere() {
+        let (repo, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (dir, home) = (repo.path(), Some(home.path()));
+        write(
+            home.unwrap(),
+            ".teumi/commands/fix.md",
+            "Fix $1 in $2; all: $ARGUMENTS, $10.",
+        );
+        write(dir, ".claude/commands/ship.md", "Ship.");
+        assert_eq!(project_command_names(dir, home), ["fix", "ship"]);
+        assert_eq!(
+            expand_project_command(dir, home, "/fix it here").as_deref(),
+            Some("Fix it in here; all: it here, $10.")
+        );
+        // The project's own wins.
+        write(dir, ".claude/commands/fix.md", "Ours.");
+        assert_eq!(
+            expand_project_command(dir, home, "/fix").as_deref(),
+            Some("Ours.")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_command_knows_the_folder_it_comes_from() {
+        let (home, plugin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write(
+            plugin.path(),
+            "commands/run.md",
+            "Run ${CLAUDE_PLUGIN_ROOT}/x.",
+        );
+        write(
+            plugin.path(),
+            "skills/go/SKILL.md",
+            "In ${CLAUDE_SKILL_DIR} of ${CLAUDE_PLUGIN_ROOT}",
+        );
+        for kind in ["commands", "skills"] {
+            std::fs::create_dir_all(home.path().join(".teumi").join(kind)).unwrap();
+        }
+        for (from, to) in [
+            ("commands/run.md", "commands/run.md"),
+            ("skills/go", "skills/go"),
+        ] {
+            let link = home.path().join(".teumi").join(to);
+            std::os::unix::fs::symlink(plugin.path().join(from), link).unwrap();
+        }
+        let root = std::fs::canonicalize(plugin.path()).unwrap();
+        let root = root.to_string_lossy();
+        let dir = home.path().join("none");
+        assert_eq!(
+            expand_project_command(&dir, Some(home.path()), "/run"),
+            Some(format!("Run {root}/x."))
+        );
+        let skill = crate::skills::SkillSettings::new(Some(home.path()), []).find(&dir, "go");
+        assert_eq!(
+            skill.unwrap().body,
+            format!("In {root}/skills/go of {root}")
+        );
+    }
 }

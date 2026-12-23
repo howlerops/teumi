@@ -1513,6 +1513,48 @@ impl RemoteClient {
         ))
     }
 
+    /// Ask for the rules of this session's folder and of the user (`/rules`);
+    /// they land in `state().house_rules`.
+    pub fn request_rules(&self) -> Result<(), ClientError> {
+        self.shared.state.lock().unwrap().vm.house_rules = None;
+        self.about_session(|session_id| Payload::RulesReq { session_id })
+    }
+
+    /// Have a rule made out of `words`: it lands in `state().rule_draft`, and
+    /// nothing is saved.
+    pub fn draft_rule(&self, words: String) -> Result<(), ClientError> {
+        self.clear_local_error();
+        self.shared.state.lock().unwrap().vm.rule_draft = None;
+        self.about_session(|session_id| Payload::RuleDraftReq { session_id, words })
+    }
+
+    /// Save the rule in `state().rule_draft`, for this project or, `personal`,
+    /// for all of the user's.
+    pub fn save_rule(&self, personal: bool) -> Result<(), ClientError> {
+        let Some(draft) = self.shared.state.lock().unwrap().vm.rule_draft.take() else {
+            return Ok(());
+        };
+        self.about_session(|session_id| Payload::RuleSave {
+            session_id,
+            draft,
+            personal,
+        })
+    }
+
+    /// Delete the rule file `source` names.
+    pub fn remove_rule(&self, source: String) -> Result<(), ClientError> {
+        self.about_session(|session_id| Payload::RuleRemove { session_id, source })
+    }
+
+    /// Send what `payload` makes of the attached session.
+    fn about_session(
+        &self,
+        payload: impl FnOnce(Option<Uuid>) -> Payload,
+    ) -> Result<(), ClientError> {
+        let session_id = self.shared.state.lock().unwrap().vm.session_id;
+        self.send_frame(Frame::request(self.next_request_id(), payload(session_id)))
+    }
+
     /// Ask what the user's other coding agents have, for the `/sync` screen;
     /// the rows land in `state().sync`.
     pub fn request_sync(&self) -> Result<(), ClientError> {
@@ -2406,6 +2448,15 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
         } => {
             vm.skills = skills;
             vm.project_commands = command_rows;
+        }
+        Payload::Rules { rows, draft, text } => {
+            vm.house_rules = Some(rows);
+            if draft.is_some() {
+                vm.rule_draft = draft;
+            }
+            if text.is_some() {
+                vm.last_note = text;
+            }
         }
         Payload::Sync {
             rows,

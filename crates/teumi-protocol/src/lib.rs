@@ -912,6 +912,43 @@ pub enum Payload {
         session_id: Option<Uuid>,
         title: String,
     },
+    /// Ask for the rules the agent hears when it breaks them (`/rules`).
+    /// Answered by `rules`, as are the three below.
+    RulesReq {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+    },
+    /// Have a model make a rule out of the user's words. Saves nothing: the
+    /// answer's `draft` is for the user to look at. Words that start with the
+    /// name of a rule and a colon change that one.
+    RuleDraftReq {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        words: String,
+    },
+    /// Save a draft: over the rule its `source` names, else as a new one of
+    /// the project or, `personal`, of the user.
+    RuleSave {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        draft: HouseRule,
+        personal: bool,
+    },
+    /// Delete the rule file `source` names.
+    RuleRemove {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        source: String,
+    },
+    /// The reply to the four above. UI effect: the `/rules` list takes `rows`,
+    /// `draft` shows with the ways to save it, and `text` as a note.
+    Rules {
+        rows: Vec<HouseRule>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft: Option<HouseRule>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
     /// Prepare feedback about Teumi for its issues on GitHub (`/feedback`).
     /// Posts nothing; answered by `feedback_draft`.
     Feedback {
@@ -1309,6 +1346,36 @@ pub enum PageKind {
     Report,
     /// The same with a model's advice, which costs one request.
     ReportAdvice,
+}
+
+/// A rule the agent hears when it breaks it (`/rules`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HouseRule {
+    /// `.teumi/rules/no-unwrap.md`; empty for a draft of a new rule.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    pub name: String,
+    /// The rule in words.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// What it looks at: `edit`, `command` or `answer`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub on: String,
+    /// The regular expression that finds it broken.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pattern: String,
+    /// The files an `edit` rule is about; none is all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<String>,
+    /// Of a draft: a line that breaks it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub breaks: String,
+    /// Of a draft: where the project breaks it today, if it does.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub found: String,
+    /// Why the file cannot be used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrong: Option<String>,
 }
 
 /// An issue that may already say what the feedback says.

@@ -478,3 +478,151 @@ async fn only_a_typed_init_writes_the_agents_file_and_it_always_asks() {
     let refused = &last.messages.last().unwrap().content;
     assert!(refused.contains("write-protected"), "{refused}");
 }
+
+const DRAFT: &str = "name: no-todo\non: command\nmatch: TODO\nbreaks: echo TODO\n\
+     keeps: echo done\n---\nNo TODO: do it now.";
+
+async fn rules(client: &mut WsClient) -> Payload {
+    let answered = |p: &Payload| matches!(p, Payload::Rules { .. } | Payload::Error { .. });
+    client.recv_until(answered).await.payload
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_is_made_shown_saved_changed_and_removed() {
+    let changed = DRAFT.replace("do it now", "or say why");
+    let (server, mut client, session, model) = started(vec![
+        text_turn("started"),
+        // The first try does not find its own example.
+        text_turn(&DRAFT.replace("match: TODO", "match: FIXME")),
+        text_turn(DRAFT),
+        text_turn(&changed),
+        text_turn("cannot: it is about manners"),
+    ])
+    .await;
+    let session_id = Some(session);
+    let draft = |words: &str| Payload::RuleDraftReq {
+        session_id,
+        words: words.into(),
+    };
+    client.send(draft("no TODOs in commands")).await;
+    let Payload::Rules {
+        rows, draft: made, ..
+    } = rules(&mut client).await
+    else {
+        panic!("no draft");
+    };
+    let made = made.expect("a draft");
+    assert!(rows.is_empty(), "nothing is saved yet");
+    assert_eq!(
+        (made.name.as_str(), made.pattern.as_str()),
+        ("no-todo", "TODO")
+    );
+    let asked = model.requests();
+    let retry = &asked.last().unwrap().messages[0].content;
+    assert!(retry.contains("does not find `echo TODO`"), "{retry}");
+
+    client
+        .send(Payload::RuleSave {
+            session_id,
+            draft: made,
+            personal: false,
+        })
+        .await;
+    let Payload::Rules { rows, text, .. } = rules(&mut client).await else {
+        panic!("not saved");
+    };
+    assert!(text.unwrap().starts_with("saved .teumi/rules/no-todo.md"));
+    assert_eq!(rows[0].source, ".teumi/rules/no-todo.md");
+    let file = server.dir.path().join(".teumi/rules/no-todo.md");
+    assert!(std::fs::read_to_string(&file)
+        .unwrap()
+        .contains("do it now"));
+
+    // Its name and a colon change it in its place.
+    client.send(draft("no-todo: or say why")).await;
+    let Payload::Rules {
+        draft: Some(new), ..
+    } = rules(&mut client).await
+    else {
+        panic!("no draft");
+    };
+    assert_eq!(new.source, ".teumi/rules/no-todo.md");
+    client
+        .send(Payload::RuleSave {
+            session_id,
+            draft: new,
+            personal: true,
+        })
+        .await;
+    let Payload::Rules { rows, .. } = rules(&mut client).await else {
+        panic!("not saved");
+    };
+    assert_eq!(
+        (rows.len(), rows[0].text.as_str()),
+        (1, "No TODO: or say why.")
+    );
+
+    client.send(draft("be kind")).await;
+    let refused = rules(&mut client).await;
+    assert!(error_text(&refused).contains("no pattern can catch that (it is about manners)"));
+    let source = rows[0].source.clone();
+    client
+        .send(Payload::RuleRemove { session_id, source })
+        .await;
+    assert!(matches!(rules(&mut client).await, Payload::Rules { rows, .. } if rows.is_empty()));
+    assert!(!file.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_other_agents_have_is_listed_and_brought_in() {
+    use teumi_server::{SyncControl, SyncDone, SyncRow, SyncState};
+    let on = Arc::new(std::sync::Mutex::new(false));
+    let (now, set) = (on.clone(), on.clone());
+    let control = SyncControl {
+        rows: Arc::new(move || {
+            Ok(vec![SyncRow {
+                id: "codex:skills".into(),
+                from: "Codex".into(),
+                text: "2 skills".into(),
+                detail: String::new(),
+                state: if *now.lock().unwrap() {
+                    SyncState::On
+                } else {
+                    SyncState::New
+                },
+                main: true,
+            }])
+        }),
+        set: Arc::new(move |ids, on| {
+            anyhow::ensure!(ids == ["codex:skills"], "nothing new");
+            *set.lock().unwrap() = on;
+            Ok(SyncDone {
+                text: "brought in 2 skills".into(),
+                ..SyncDone::default()
+            })
+        }),
+    };
+    let (server, mut client, _, _) = started(vec![text_turn("started")]).await;
+    let mut ask = async |payload: Payload| {
+        client.send(payload).await;
+        let answered = |p: &Payload| matches!(p, Payload::Sync { .. } | Payload::Error { .. });
+        client.recv_until(answered).await.payload
+    };
+    let set = |id: &str| Payload::SyncSet {
+        ids: vec![id.into()],
+        on: true,
+    };
+    assert!(error_text(&ask(Payload::SyncReq {}).await).contains("teumi sync"));
+    server.server.state.hub.set_sync_control(control);
+    let state = |payload: Payload| match payload {
+        Payload::Sync { rows, text, .. } => (rows[0].state, text),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        state(ask(Payload::SyncReq {}).await),
+        (SyncState::New, None)
+    );
+    assert_eq!(error_text(&ask(set("x")).await), "nothing new");
+    let done = state(ask(set("codex:skills")).await);
+    assert_eq!(done, (SyncState::On, Some("brought in 2 skills".into())));
+}

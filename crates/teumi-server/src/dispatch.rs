@@ -415,6 +415,10 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         Payload::SkillsReq { session_id }
         | Payload::Workflow { session_id, .. }
         | Payload::ForgetFact { session_id, .. }
+        | Payload::RulesReq { session_id }
+        | Payload::RuleDraftReq { session_id, .. }
+        | Payload::RuleSave { session_id, .. }
+        | Payload::RuleRemove { session_id, .. }
         | Payload::Feedback { session_id, .. }
         | Payload::SendFeedback { session_id, .. } => match session_id {
             Some(id) if own(id) => Ok(Owner),
@@ -499,6 +503,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Diff { .. }
         | Payload::Page { .. }
         | Payload::FeedbackDraft { .. }
+        | Payload::Rules { .. }
         | Payload::HandoffReady { .. }
         | Payload::PauseChanged { .. }
         | Payload::Reloaded { .. }
@@ -1161,6 +1166,48 @@ async fn dispatch_frame(
                 request_id,
                 session_id,
                 move |state| async move { crate::pages::forget(&state, session_id, &title).await },
+            );
+        }
+        Payload::RulesReq { session_id } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::rules::list(&state, session_id).await },
+            );
+        }
+        Payload::RuleDraftReq { session_id, words } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::rules::draft(&state, session_id, &words).await },
+            );
+        }
+        Payload::RuleSave {
+            session_id,
+            draft,
+            personal,
+        } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move {
+                    crate::rules::save(&state, session_id, draft, personal).await
+                },
+            );
+        }
+        Payload::RuleRemove { session_id, source } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::rules::remove(&state, session_id, &source).await },
             );
         }
         Payload::Feedback { session_id, text } => {
@@ -3376,6 +3423,11 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Page { .. } => "page",
         Payload::DropOutput { .. } => "drop_output",
         Payload::ForgetFact { .. } => "forget_fact",
+        Payload::RulesReq { .. } => "rules_req",
+        Payload::RuleDraftReq { .. } => "rule_draft_req",
+        Payload::RuleSave { .. } => "rule_save",
+        Payload::RuleRemove { .. } => "rule_remove",
+        Payload::Rules { .. } => "rules",
         Payload::Feedback { .. } => "feedback",
         Payload::FeedbackDraft { .. } => "feedback_draft",
         Payload::SendFeedback { .. } => "send_feedback",
@@ -4409,6 +4461,38 @@ mod tests {
                 [false, true, false, false],
             ),
             (
+                "rules_req",
+                Payload::RulesReq {
+                    session_id: Some(own),
+                },
+                [false, true, false, false],
+            ),
+            (
+                "rule_draft_req",
+                Payload::RuleDraftReq {
+                    session_id: Some(own),
+                    words: text(),
+                },
+                [false, true, false, false],
+            ),
+            (
+                "rule_save",
+                Payload::RuleSave {
+                    session_id: Some(own),
+                    draft: Default::default(),
+                    personal: true,
+                },
+                [false, true, false, false],
+            ),
+            (
+                "rule_remove",
+                Payload::RuleRemove {
+                    session_id: Some(own),
+                    source: text(),
+                },
+                [false, true, false, false],
+            ),
+            (
                 "feedback",
                 Payload::Feedback {
                     session_id: Some(own),
@@ -4470,6 +4554,10 @@ mod tests {
     /// Every client-to-server frame name the protocol has, and therefore every
     /// name the table above must cover.
     const CLIENT_FRAME_NAMES: &[&str] = &[
+        "rules_req",
+        "rule_draft_req",
+        "rule_save",
+        "rule_remove",
         "agent_log_req",
         "set_secret",
         "hello",
@@ -5129,6 +5217,11 @@ mod tests {
                 "page_req",
                 "drop_output",
                 "forget_fact",
+                // A model writes the rule, without tools.
+                "rules_req",
+                "rule_draft_req",
+                "rule_save",
+                "rule_remove",
                 "feedback",
                 "send_feedback",
                 "pause",

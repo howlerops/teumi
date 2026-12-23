@@ -73,7 +73,10 @@ async fn advice(state: &Arc<ServerState>, session: Option<SessionId>) -> Result<
 }
 
 /// The session's engine, or the one a new session would get.
-async fn engine(state: &Arc<ServerState>, session: Option<SessionId>) -> Result<Engine, String> {
+pub(crate) async fn engine(
+    state: &Arc<ServerState>,
+    session: Option<SessionId>,
+) -> Result<Engine, String> {
     match session {
         Some(id) => {
             let handle = crate::side::known(state, id).await?;

@@ -25,7 +25,10 @@ use crate::chat::UiAction;
 use crate::diff::DiffTone;
 use crate::help::HELP_TABS;
 use crate::mascot::Sprite;
-use crate::nav::{NavStep, Screen, SettingRow, COMMON_KEYS, SETTING_PANEL_LABEL};
+use crate::nav::{
+    NavStep, Screen, SettingRow, COMMON_KEYS, RULES_TITLE, RULE_DRAFT_TITLE, RULE_TITLE,
+    SETTING_PANEL_LABEL,
+};
 
 /// A screen before it is fitted to the window.
 #[derive(Default)]
@@ -597,6 +600,10 @@ fn choice(kind: &str, label: &str) -> (String, String) {
             ("Bubblewrap", "for Linux: commands stay in this folder")
         }
         (SETTING_EFFORT_LABEL, EFFORT_UNSET_LABEL) => ("The model's own", ""),
+        (RULES_TITLE, label) if !label.starts_with("add ") => {
+            let (name, about) = label.split_once(" - ").unwrap_or((label, ""));
+            return (name.to_string(), about.to_string());
+        }
         (SETTING_THEME_LABEL, name) => {
             return (words::capital(theme_name(name)), String::new());
         }
@@ -619,12 +626,20 @@ fn picker(scene: &Scene, cols: usize, palette: &Palette) -> Page {
     };
     let mut page = Page { head: title(heading, "", cols), ..Page::default() };
     if !nav.picker_note.is_empty() {
+        // Of a rule, the words and what sets it off are the page.
+        let rule = [RULE_TITLE, RULE_DRAFT_TITLE].contains(&kind) && !nav.picker.is_empty();
+        let mut told = false;
         for line in nav.picker_note.lines().take(14) {
-            page.head.extend(wrapped(
-                &[t(teumi_view::terminal_text(line)).muted()],
-                cols.min(96),
-                2,
-            ));
+            told |= line.is_empty();
+            let line = teumi_view::terminal_text(line);
+            let line = match line.split_once(": ").filter(|_| rule && told) {
+                Some((name, value)) => {
+                    vec![t(format!("{name}: ")).muted(), t(value.to_string())]
+                }
+                None if rule => vec![t(line)],
+                None => vec![t(line).muted()],
+            };
+            page.head.extend(wrapped(&line, cols.min(96), 2));
         }
         page.head.push(gap());
     }

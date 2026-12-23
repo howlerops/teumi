@@ -934,6 +934,14 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::SetPersona(name) => client.set_persona(name),
         UiAction::SetStyle(name) => client.set_style(name),
         UiAction::ListSkills => client.request_skills(),
+        UiAction::ListRules => client.request_rules(),
+        UiAction::DraftRule(words) => client.draft_rule(words),
+        UiAction::SaveRule { personal } => client.save_rule(personal),
+        UiAction::DropHouseRule(source) => client.remove_rule(source),
+        UiAction::OfferText(text) => {
+            crate::chat::offer_text(text);
+            Ok(())
+        }
         UiAction::ListSync => client.request_sync(),
         UiAction::SyncSet { id, on } => client.sync_set(vec![id], on),
         UiAction::ListRewinds => client.request_rewind_points(),

@@ -273,6 +273,18 @@ pub enum UiAction {
         name: String,
         hidden: bool,
     },
+    /// Ask for the `/rules` rows.
+    ListRules,
+    /// Have a rule made out of these words; nothing is saved.
+    DraftRule(String),
+    /// Save the rule that was made, for this project or for all.
+    SaveRule {
+        personal: bool,
+    },
+    /// Delete a rule's file.
+    DropHouseRule(String),
+    /// Put text into the message box, for the user to go on with.
+    OfferText(String),
     /// Ask for the `/sync` rows.
     ListSync,
     /// Bring in what a `/sync` row stands for, or take it out again.

@@ -357,6 +357,13 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Session,
     },
     SlashSpec {
+        name: "rules",
+        usage: "/rules [what the rule is]",
+        about: "house rules the agent hears when it breaks them; words make a new one",
+        aliases: &["rule"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
         name: "sync",
         usage: "/sync",
         about: "use the skills, commands and MCP servers of your other coding agents",

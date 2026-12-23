@@ -35,6 +35,7 @@ pub mod pairing;
 pub mod rc;
 pub mod report;
 pub mod rewind;
+mod rules;
 pub mod serve;
 mod share;
 mod side;

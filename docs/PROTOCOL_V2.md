@@ -638,6 +638,14 @@ All additive.
 - `SetSkillHidden { session_id?, name, hidden }` saves `[skills] hidden` in
   config.toml, applies to every session's next run and is answered by
   `Skills`. A skill whose file hides it stays hidden.
+- `RulesReq { session_id? }`, `RuleDraftReq { session_id?, words }`,
+  `RuleSave { session_id?, draft, personal }` and `RuleRemove { session_id?,
+  source }` are answered by `Rules { rows, draft?, text? }`. A rule has
+  `source` (its file; empty for a new draft), `name`, `text`, `on`, `pattern`,
+  `files?`, and `wrong` when its file cannot be used; a draft also has
+  `breaks` (a line it catches) and `found` (where the project breaks it
+  today). `RuleDraftReq` asks a model and saves nothing. Effect: the `/rules`
+  list, and the draft with the ways to save it.
 - `SyncReq {}` and `SyncSet { ids, on }` (owner on this machine only) are
   answered by `Sync { rows, text?, command_rows }`. A row is something another
   coding agent has: `id`, `from`, `text`, `detail` (never a key's value),
