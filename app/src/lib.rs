@@ -29,6 +29,8 @@ pub mod portal;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod prefs;
 pub mod push;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod report;
 pub mod screens;
 pub mod session;
 pub mod slash;

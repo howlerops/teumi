@@ -42,6 +42,8 @@ use uuid::Uuid;
 use crate::help::HELP_PAGE;
 use crate::nav::{InviteLine, Nav, NavStep, NavView, Screen};
 use crate::portal::PortalRow;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::report;
 use crate::slash;
 use crate::suggest;
 #[cfg(not(target_arch = "wasm32"))]
@@ -2424,6 +2426,8 @@ struct Terminal {
     /// The folder the app was started for.
     home: Option<String>,
     placed: Option<Instant>,
+    /// What the terminal is told about the work.
+    watch: report::Watch,
 }
 
 /// Creates the two ends of the link. Also resets the composer mirror, so a
@@ -2521,7 +2525,10 @@ impl Host {
         self.seen_rows = rows;
         self.bookkeeping(snapshot);
         #[cfg(not(target_arch = "wasm32"))]
-        self.turn_news(snapshot);
+        {
+            self.turn_news(snapshot);
+            self.watch_turn(snapshot, now);
+        }
         self.raw = Some(snapshot.clone());
         slash::set_project_commands(&snapshot.project_commands);
         let shown = self.presented(snapshot);
@@ -2613,6 +2620,8 @@ impl Host {
         };
         self.answered = Some((front.request_id.clone(), raw.last_error.clone()));
         self.pending = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.term.watch.answered();
         self.republish();
     }
 
@@ -3487,6 +3496,47 @@ impl Host {
         } else if news && self.stopped(next).is_none() {
             self.term.failed = next.last_error.clone();
         }
+    }
+
+    /// Tells [`report::Watch`] what `next` says about the work.
+    fn watch_turn(&mut self, next: &ViewModelSnapshot, now: Instant) {
+        // The error of a turn that ended since the last snapshot.
+        let failed = self.term.failed.is_some()
+            && self.raw.as_ref().is_none_or(|raw| {
+                raw.turn_finished != Some(false)
+                    || raw.session_id != next.session_id
+                    || asked_count(raw) != asked_count(next)
+            });
+        // The helpers of a run end with it; only the user's own go on.
+        let mut helpers = next.agents.iter().chain(&next.past_agents);
+        let facts = report::Facts {
+            session: next.session_id,
+            connected: next.connection == teumi_mobile_core::ConnectionState::Connected,
+            running: next.running,
+            paused: next.paused,
+            beside: helpers.any(|a| a.running && teumi_types::is_beside_run(&a.label)),
+            finished: next.turn_finished == Some(true),
+            failed,
+            approval: self.pending.is_some(),
+            plan: self.plan_pending,
+        };
+        self.term.watch.observe(facts, now);
+    }
+
+    /// What to tell the terminal about the work.
+    pub fn report(&self) -> report::Report {
+        self.report_at(Instant::now())
+    }
+
+    /// [`Host::report`] at the injected time `now`.
+    pub fn report_at(&self, now: Instant) -> report::Report {
+        self.term.watch.report(now)
+    }
+
+    /// The user pressed a key, clicked or pasted: they saw how the last turn
+    /// ended.
+    pub fn seen(&mut self) {
+        self.term.watch.seen();
     }
 
     /// How long the last turn ran, when the user stopped it.

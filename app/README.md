@@ -90,6 +90,12 @@ mouse = false      # the terminal keeps the mouse: plain drags select there,
 scroll_lines = 3   # rows a wheel step scrolls, 1 to 20
 ```
 
+Status (`src/report.rs`): the app tells its terminal what it does, with the
+Program Status Protocol (OSC 7501), so that Herdr and others can show it beside
+the terminal's name: working, blocked on an approval or a plan, done, failed or
+idle. `herdr-app ls` lists it with `"app": "teumi"`. A terminal that does not
+know the sequence ignores it; tmux keeps it to itself.
+
 Dictation (`src/voice.rs`): F4 or `/voice` starts listening, F4 again writes
 what was said into the message box, unsent, and Esc drops it. A recording ends
 by itself after five minutes and its file is deleted once it is written down.

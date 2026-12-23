@@ -923,6 +923,19 @@ await scenario('W7', 'agent picker: a persona is set from the picker and "no per
   s.check(!/●\s*reviewer/.test(marked), 'the agent picker still marks "reviewer" as current');
 });
 
+// What the terminal app tells the terminal about its work (OSC 7501, see
+// app/src/report.rs): idle first, then the turn and its approval, and all of
+// it taken back at the end. (The mock asks at once, so the first `working`
+// may be over before a frame shows it.)
+function toldChecks(s, r) {
+  const seen = r.told.map((t) => t.replace(/^state=|:app=teumi$/g, ''));
+  s.check(seen[0] === 'idle', `the first report is not idle: ${seen.join(', ')}`);
+  s.check(seen.includes('blocked:kind=permission'), `the approval was not reported: ${seen.join(', ')}`);
+  s.check(seen.at(-1) === 'clear' && seen.indexOf('clear') === seen.length - 1, `the reports do not end with one clear: ${seen.join(', ')}`);
+  s.check(r.told.every((t) => t.endsWith(':app=teumi')), `a report without the app's name: ${r.told.join(', ')}`);
+  s.check(seen.every((state, at) => state !== seen[at - 1]), `a report was written twice: ${seen.join(', ')}`);
+}
+
 // ---- T1: terminal app under a pty (only with a fresh binary) -----------------
 const TUI_BIN = join(REPO, 'app/target/debug/teumi-app-tui');
 const tuiFresh = existsSync(TUI_BIN) && newestMtime(join(REPO, 'app/src')) < statSync(TUI_BIN).mtimeMs;
@@ -950,6 +963,7 @@ if (!want('T1')) {
     s.check(r.resume_line, 'the resume line (--session) was not printed');
     s.check(r.serve_left.length === 0, `server process left behind: ${r.serve_left.join(' | ')}`);
     s.check(!r.still_running, 'the app was still running after Ctrl+C twice');
+    toldChecks(s, r);
     console.log(`   tui tail: ${r.tail.slice(-400).replace(/\s+/g, ' ')}`);
   });
 }
@@ -1022,10 +1036,10 @@ function ptyChecks(s, r) {
   s.check(r.mouse_left_on.length === 0, `the mouse was left on: ${r.mouse_left_on.join(' ')}`);
 }
 
-if (!want('T2') && !want('T3') && !want('T4') && !want('T5') && !want('T6') && !want('T7')) {
+if (!want('T2') && !want('T3') && !want('T4') && !want('T5') && !want('T6') && !want('T7') && !want('T8')) {
   // not selected
 } else if (!tuiFresh) {
-  for (const id of ['T2', 'T3', 'T4', 'T5', 'T6', 'T7']) {
+  for (const id of ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8']) {
     skipScenario(id, 'terminal app under a pty', existsSync(TUI_BIN) ? 'teumi-app-tui is older than app/src' : 'teumi-app-tui not built');
   }
 } else {
@@ -1045,6 +1059,19 @@ if (!want('T2') && !want('T3') && !want('T4') && !want('T5') && !want('T6') && !
     s.check(r.approval, 'the typed task never reached an approval prompt (the running turn)');
     s.check(r.interrupted, 'one Ctrl+C did not end the waiting turn');
     s.check(r.alive_after_first, 'the app exited on the first Ctrl+C');
+    toldChecks(s, r);
+    s.check(r.told.at(-2) === 'state=idle:app=teumi', `an interrupted turn is not idle: ${r.told.join(', ')}`);
+    ptyChecks(s, r);
+  });
+
+  await scenario('T8', 'terminal app: tells the terminal a turn works, is done, and is seen (OSC 7501)', async (s) => {
+    const r = await ptyResult(startPty('t8', await freePort()));
+    s.check(r.approval, 'the typed task never reached an approval prompt');
+    s.check(r.done, `the finished turn was not reported: ${r.told.join(', ')}`);
+    s.check(r.told_turn.join() === 'state=working:app=teumi,state=done:app=teumi',
+      `the turn after its approval was not working, then done: ${r.told_turn.join(', ')}`);
+    s.check(r.told_back.join() === 'state=idle:app=teumi', `a key after it was not idle: ${r.told_back.join(', ')}`);
+    toldChecks(s, r);
     ptyChecks(s, r);
   });
 
@@ -1112,6 +1139,9 @@ if (!want('T2') && !want('T3') && !want('T4') && !want('T5') && !want('T6') && !
     s.check(r.off_on_stop, 'the mouse stayed on while the app was suspended');
     s.check(r.redrawn && r.on_again, 'the app did not take the screen and the mouse again on SIGCONT');
     s.check(r.off_on_term, 'the mouse stayed on after SIGTERM');
+    s.check(r.told_on_stop.join() === 'state=clear:app=teumi' && r.told_again.join() === 'state=idle:app=teumi',
+      `a suspend did not take the status back and give it again: ${r.told_on_stop.join()} / ${r.told_again.join()}`);
+    s.check(r.told.at(-1) === 'state=clear:app=teumi', `SIGTERM left a status behind: ${r.told.at(-1)}`);
     s.check(r.exit_code === 143 && r.serve_left.length === 0 && !r.still_running,
       `SIGTERM did not end the app and its server (exit ${r.exit_code}, left: ${r.serve_left.join(' | ')})`);
     s.check(r.mouse_left_on.length === 0, `the mouse was left on: ${r.mouse_left_on.join(' ')}`);

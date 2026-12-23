@@ -925,6 +925,9 @@ impl SessionHandle {
         match WireDelta::from_core(&delta) {
             Some(WireDelta::Text { text }) => {
                 let mut seq = lock(&self.seq);
+                if self.stopped_locked(&seq) {
+                    return;
+                }
                 lock(&self.text).push_str(&text);
                 self.publish_locked(
                     &mut seq,
@@ -935,6 +938,9 @@ impl SessionHandle {
             }
             Some(WireDelta::Reasoning { text }) => {
                 let mut seq = lock(&self.seq);
+                if self.stopped_locked(&seq) {
+                    return;
+                }
                 lock(&self.reasoning).push_str(&text);
                 self.publish_locked(
                     &mut seq,
@@ -958,16 +964,31 @@ impl SessionHandle {
             // Transient: nothing to buffer, a late joiner never needs it.
             Some(delta @ WireDelta::Retrying { .. }) => {
                 let mut seq = lock(&self.seq);
-                self.publish_locked(&mut seq, Payload::Delta { delta });
+                if !self.stopped_locked(&seq) {
+                    self.publish_locked(&mut seq, Payload::Delta { delta });
+                }
             }
             // `ToolCallReady` never reaches sinks (engine intercepts it).
             None => {}
         }
     }
 
+    /// Whether the run was interrupted, and its `TurnAborted` is out or
+    /// next. Its task goes on until it waits for something: denied its
+    /// approval, it starts the next tools first. Clients take a tool's start
+    /// or a piece of text for a run in progress, and none would ever end, so
+    /// what such a run still says is dropped. (`interrupt` sets the flag
+    /// before it takes the seq lock, which the caller holds.)
+    fn stopped_locked(&self, _seq: &u64) -> bool {
+        self.aborted.load(Ordering::Relaxed)
+    }
+
     /// Tool-activity sink: feed the session's tracker, publish.
     pub fn on_tool_activity(&self, activity: ToolActivity) {
         let mut seq = lock(&self.seq);
+        if matches!(activity, ToolActivity::Start { .. }) && self.stopped_locked(&seq) {
+            return;
+        }
         lock(&self.tracker).on_tool(&activity);
         // H3d: a background child's settlement is pushed (AgentFinished plus
         // its Notify) instead of being a swarm-row change.
@@ -3593,6 +3614,37 @@ mod tests {
         .await
         .expect("turn_aborted arrives");
         assert!(notify_pairs(&frames).is_empty(), "abort is not a notify");
+    }
+
+    /// The engine's task runs on after an interrupt until it next waits. A
+    /// start or a text it still sends would make every client show a run.
+    #[tokio::test]
+    async fn an_interrupted_run_starts_nothing_more() {
+        let hub = test_hub();
+        let id = SessionId::new_v4();
+        let handle = hub.ensure_session(id, None);
+        let start = || ToolActivity::Start {
+            name: "read".into(),
+            call_id: Some("c2".into()),
+        };
+        let text = || StreamDelta::Text("late".into());
+        hub.start_run(id, parked_run(id)).unwrap();
+        assert!(handle.interrupt());
+        let mut rx = handle.subscribe();
+        handle.on_tool_activity(start());
+        handle.on_stream_delta(text());
+        assert!(rx.try_recv().is_err(), "nothing after turn_aborted");
+        assert!(handle.live_state().streaming_text.is_empty());
+        // The next run is heard again.
+        hub.start_run(id, parked_run(id)).unwrap();
+        handle.on_tool_activity(start());
+        handle.on_stream_delta(text());
+        for kind in ["tool", "delta"] {
+            let frame = rx.try_recv().expect("a frame");
+            let json: serde_json::Value = serde_json::from_str(&frame.json).unwrap();
+            assert_eq!(json["type"], kind);
+        }
+        handle.interrupt();
     }
 
     /// A run that finishes successfully when the test sends on `done`.
