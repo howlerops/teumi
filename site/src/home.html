@@ -1,0 +1,127 @@
+<main id="main">
+<section class="hero" id="hero">
+  <canvas id="scene" aria-hidden="true"></canvas>
+  <div class="pitch">
+    <h1>A coding agent with teeth</h1>
+    <p>Teumi lives in your terminal. Give it a job and it reads your code, changes it, runs your tests, and goes back over its own work before it says it's done.</p>
+    <div class="get">
+      <div role="tablist" aria-label="Ways to install">
+        <button type="button" role="tab" id="tab-curl" aria-controls="how-curl" aria-selected="true">Script</button>
+        <button type="button" role="tab" id="tab-brew" aria-controls="how-brew" aria-selected="false" tabindex="-1">Homebrew</button>
+        <button type="button" role="tab" id="tab-cargo" aria-controls="how-cargo" aria-selected="false" tabindex="-1">Cargo</button>
+      </div>
+      <div class="code" role="tabpanel" id="how-curl" aria-labelledby="tab-curl"><button type="button" class="copy">Copy</button><pre tabindex="0"><code>curl -fsSL https://raw.githubusercontent.com/howlerops/teumi/main/install.sh | bash</code></pre></div>
+      <div class="code" role="tabpanel" id="how-brew" aria-labelledby="tab-brew" hidden><button type="button" class="copy">Copy</button><pre tabindex="0"><code>brew tap howlerops/tap
+brew trust --formula howlerops/tap/teumi
+brew install howlerops/tap/teumi</code></pre></div>
+      <div class="code" role="tabpanel" id="how-cargo" aria-labelledby="tab-cargo" hidden><button type="button" class="copy">Copy</button><pre tabindex="0"><code>cargo install --locked --git https://github.com/howlerops/teumi teumi-cli</code></pre></div>
+    </div>
+    <p class="fine">For Macs with Apple silicon and 64-bit Intel or AMD Linux. <a href="@install">What each way gives you</a></p>
+  </div>
+  <div class="talk">
+    <div class="face">{{art:icon:4}}</div>
+    <div class="say" id="say" aria-live="polite"><strong>That's the code hydra.</strong> <span>Seven heads, and each one is a way coding agents let you down. Pick one and I'll bite it.</span></div>
+    <div class="heads" id="heads" role="group" aria-label="The seven heads"></div>
+  </div>
+</section>
+
+<section class="hunt band" id="hunt">
+  <h2>What Teumi does about each head</h2>
+  <div class="snap" aria-hidden="true">{{art:run1:6}}</div>
+  <ol>
+    <li id="head-1" data-short="It says it's done. It isn't."><div class="who">{{art:bug:3}}<h3>It says it's done. It isn't.</h3></div>
+      <p>Before a job that changed files can end, Teumi runs your checks again and reads the lines it added. A leftover <code>todo!()</code>, a skipped test or a silenced warning sends it back once, to fix it or tell you why it stays.</p>
+      <p class="how"><code>[verify] command = "cargo test"</code><a href="@checks">Checks and reviews</a></p></li>
+    <li id="head-2" data-short="It broke something you needed."><div class="who">{{art:bug:3}}<h3>It broke something you needed.</h3></div>
+      <p>Go back to just before any message you sent. Take back the conversation, the files, or both, including files that a shell command changed. The path you leave stays there if you want it again.</p>
+      <p class="how"><code>/rewind</code><a href="@rewind">Going back</a></p></li>
+    <li id="head-3" data-short="It spends like it's not your money."><div class="who">{{art:bug:3}}<h3>It spends like it's not your money.</h3></div>
+      <p>A strong model leads and hands long, dull work to a cheaper one. Noisy command output is trimmed before a model reads it, and <code>/usage</code> shows where every token went.</p>
+      <p class="how"><code>teumi --max-cost 2 "fix the flaky test"</code><a href="@packs">Working in a pack</a></p></li>
+    <li id="head-4" data-short="It grades its own homework."><div class="who">{{art:bug:3}}<h3>It grades its own homework.</h3></div>
+      <p>A reviewer that never saw the conversation reads the change cold, then brings back what's wrong, numbered, worst first. You say which ones to fix.</p>
+      <p class="how"><code>/review</code><a href="@checks#a-second-pair-of-eyes">Reviews</a></p></li>
+    <li id="head-5" data-short="You have to sit there and watch."><div class="who">{{art:bug:3}}<h3>You have to sit there and watch.</h3></div>
+      <p>Set a loop that runs until your command passes, or a job for nine tomorrow morning. Slow builds move to the background and wake Teumi when they end. You can keep talking meanwhile.</p>
+      <p class="how"><code>/loop fix the tests until `cargo test`</code><a href="@long-hunts">Long hunts</a></p></li>
+    <li id="head-6" data-short="It only works at your desk."><div class="who">{{art:bug:3}}<h3>It only works at your desk.</h3></div>
+      <p>Open a running session on your phone, or send it to a container and close the laptop. Both run through your own Cloudflare account, so there's some setup, and no server of ours in the middle.</p>
+      <p class="how"><code>/remote-control</code> <code>/cloud</code><a href="@remote">Away from your desk</a></p></li>
+    <li id="head-7" data-short="It forgets the rules you gave it."><div class="who">{{art:bug:3}}<h3>It forgets the rules you gave it.</h3></div>
+      <p>Write a rule once with the pattern that breaks it. It costs nothing until the day Teumi tries, and then the edit stops and Teumi hears it from you, word for word.</p>
+      <p class="how"><code>.teumi/rules/no-unwrap.md</code><a href="@rules">House rules</a></p></li>
+  </ol>
+</section>
+
+<section class="show">
+  <div class="band">
+    <div class="intro"><h2>What a hunt looks like</h2><p>Three jobs, written for this page to show how Teumi works. They aren't recordings.</p>
+      <div role="tablist" aria-label="Three jobs" class="jobs">
+        <button type="button" role="tab" id="tab-bug" aria-controls="job-bug" aria-selected="true">Fix a bug</button>
+        <button type="button" role="tab" id="tab-loop" aria-controls="job-loop" aria-selected="false" tabindex="-1">Work until it passes</button>
+        <button type="button" role="tab" id="tab-team" aria-controls="job-team" aria-selected="false" tabindex="-1">Split it five ways</button>
+      </div></div>
+    <div class="term">
+      <div role="tabpanel" id="job-bug" aria-labelledby="tab-bug" tabindex="0"><p class="you">the rate limiter refuses the first call after a reset</p>
+<p class="ok">read <b>src/limiter.js</b></p>
+<p class="ok">edit <b>src/limiter.js</b></p>
+<pre class="cut">- hits.push(now);
+- if (hits.length &gt; limit) return false;
+- hits = hits.filter((t) =&gt; now - t &lt; windowMs);</pre>
+<pre class="add">+ hits = hits.filter((t) =&gt; now - t &lt; windowMs);
++ if (hits.length &gt;= limit) return false;
++ hits.push(now);</pre>
+<p class="ok">bash <b>node --test</b></p>
+<p class="bit">Before you finish: test/limiter.test.js has a test you skipped.</p>
+<p class="ok">edit <b>test/limiter.test.js</b></p>
+<p class="ok">bash <b>node --test</b></p>
+<p class="fox">The limiter counted a call before it dropped the old ones. It drops them first now, and no test is skipped.</p></div>
+      <div role="tabpanel" id="job-loop" aria-labelledby="tab-loop" tabindex="0" hidden><p class="you">/loop x10 port the date helpers to the new library until `npm test`</p>
+<p class="bit">Round 1. npm test fails, 14 left</p>
+<p class="ok">edit <b>src/dates/parse.ts</b> and 5 more</p>
+<p class="bit">Round 2. npm test fails, 6 left</p>
+<p class="ok">edit <b>src/dates/zones.ts</b></p>
+<p class="you">/btw which time zones did the old library get wrong?</p>
+<p class="fox">On the side: only the two with half-hour offsets. The loop is still going.</p>
+<p class="bit">Round 3. npm test fails, 1 left</p>
+<p class="ok">edit <b>src/dates/zones.ts</b></p>
+<p class="ok">Round 4. <b>npm test</b> passes, so the loop ends</p>
+<p class="you">/schedule tomorrow 9:00 check the release branch and tell me what is left</p></div>
+      <div role="tabpanel" id="job-team" aria-labelledby="tab-team" tabindex="0" hidden><p class="you">/team 5 add input checks to every endpoint in api/</p>
+<p class="fox">Five parts that don't touch each other. Each gets its own copy of the repo.</p>
+<p class="ok">users <b>done</b></p>
+<p class="ok">billing <b>done</b></p>
+<p class="ok">search <b>done</b></p>
+<p class="ok">uploads <b>done</b></p>
+<p class="ok">webhooks <b>done</b></p>
+<p class="bit">Merged. cargo test fails in uploads, so that goes back for a second round</p>
+<p class="ok">uploads <b>fixed</b></p>
+<p class="ok">bash <b>cargo test</b></p>
+<p class="fox">All clean. Your branch now has the five changes. If one had failed, your branch would be as you left it.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="score">
+  <div class="track" aria-hidden="true"><i class="runner"></i><i class="prey"></i></div>
+  <div class="band">
+    <div><h2>As good as oh-my-pi in our test, for a fifth less</h2>
+    <p>We gave both agents the same 42 jobs in JavaScript, TypeScript, Rust and Go, and hidden tests did the marking. Claude Sonnet 5.5 led in both. Teumi handed the dull parts to the smaller Haiku 5.5, and most of the saving comes from that. It was a little slower.</p>
+    <p><a href="https://github.com/howlerops/teumi/blob/main/evals/PERFORMANCE.md">How we ran it, and how to run it yourself</a></p></div>
+    <div class="race">
+      <h3>Jobs passed</h3><ul><li><span>Teumi</span><i><u style="width:97.6%"></u></i><b>41</b></li><li><span>oh-my-pi</span><i><u style="width:97.6%"></u></i><b>41</b></li></ul>
+      <h3>Estimated cost</h3><ul><li><span>Teumi</span><i><u style="width:78.7%"></u></i><b>$1.74</b></li><li><span>oh-my-pi</span><i><u style="width:100%"></u></i><b>$2.21</b></li></ul>
+      <h3>Total time</h3><ul><li><span>Teumi</span><i><u style="width:100%"></u></i><b>752 s</b></li><li><span>oh-my-pi</span><i><u style="width:94.7%"></u></i><b>712 s</b></li></ul>
+    </div>
+    <p class="fine">December 2026. Costs are estimates from list prices. It's one small suite, and we wrote it while tuning Teumi, so run your own before you believe ours.</p>
+  </div>
+</section>
+
+<section class="myth band">
+  <div class="art">{{art:chomp:9}}</div>
+  <div><h2>Why a fox?</h2>
+  <p>In the Greek story, the Teumessian fox was the one that could never be caught. Our kit got the name, a gold band and a tail with circuits in it.</p>
+  <p>The hydra was some other hero's problem. Cut off a head and two grew back, which is also how bugs work. So Teumi doesn't cut. Teumi eats.</p>
+  <p><a class="go" href="@first-hunt">Go on a first hunt</a></p></div>
+</section>
+</main>

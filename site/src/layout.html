@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{{title}}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="{{about}}">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:ital,wght@0,400..800;1,400..800&family=JetBrains+Mono:wght@400;600&family=Jersey+20&display=swap">
+{{head}}
+<script>try{const t=localStorage.getItem('teumi-theme');if(t)document.documentElement.dataset.theme=t}catch{}</script>
+</head>
+<body data-kind="{{kind}}">
+<a class="skip" href="#main">Skip to the text</a>
+<header class="top">
+  <a class="brand" href="@">{{art:mark:4}}<span>Teumi</span></a>
+  <nav aria-label="Site">
+    <a href="@index">Docs</a>
+    <a class="wide" href="@commands">Commands</a>
+    <a class="wide" href="https://github.com/howlerops/teumi/releases">Releases</a>
+    <a href="https://github.com/howlerops/teumi">GitHub</a>
+  </nav>
+  <button type="button" class="find" id="find">Search<kbd>/</kbd></button>
+  <button type="button" class="night" id="night" aria-label="Switch between day and night"><i></i></button>
+</header>
+{{body}}
+<footer class="foot">
+  <div class="band">
+    <div class="den">{{art:sleep:4}}</div>
+    <p>Teumi sleeps when the tests pass.</p>
+    <nav aria-label="More"><a href="@install">Install</a><a href="@index">Docs</a><a href="@trouble">Something bit you?</a><a href="https://github.com/howlerops/teumi/issues">Issues</a></nav>
+  </div>
+</footer>
+<dialog id="search" aria-label="Search the docs">
+  <form method="dialog"><input id="q" type="search" placeholder="What are you hunting?" autocomplete="off" spellcheck="false" aria-label="Search the docs"><button>Close</button></form>
+  <ul id="hits"></ul>
+</dialog>
+{{scripts}}
+</body>
+</html>

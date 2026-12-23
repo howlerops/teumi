@@ -1,0 +1,182 @@
+#!/usr/bin/env node
+// Builds the site into site/dist. Needs Node 18 or newer and nothing else.
+//   node site/build.mjs            the site, one folder per page
+//   node site/build.mjs --single   also dist-single/index.html: every page in one file, for a private review copy
+import { readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { deflateSync } from 'node:zlib';
+import { markdown, esc } from './markdown.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const src = (...p) => join(here, 'src', ...p);
+const read = (p) => readFileSync(p, 'utf8');
+const REPO = 'https://github.com/howlerops/teumi';
+
+// The side menu, in reading order. Each name is a file in src/docs.
+export const MENU = [
+  ['Start here', ['index', 'install', 'first-hunt', 'models']],
+  ['Working with Teumi', ['everyday', 'safety', 'rewind', 'checks', 'long-hunts', 'packs']],
+  ['Away from your desk', ['remote', 'cloud']],
+  ['Make it yours', ['rules', 'tools', 'config']],
+  ['Look it up', ['commands', 'cli', 'keys', 'trouble']],
+];
+
+// ---- pixel art -------------------------------------------------------------
+export function sprites() {
+  const pal = {}, art = {}; let cur;
+  for (const line of read(src('sprites.txt')).split('\n')) {
+    if (line.startsWith('pal ')) { const [, k, v] = line.split(/\s+/); pal[k] = v; }
+    else if (line.startsWith('sprite ')) art[cur = line.slice(7).trim()] = [];
+    else if (line.startsWith('"')) art[cur].push(line.slice(1, -1));
+  }
+  return { pal, art };
+}
+const crcTable = Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
+const crc = (b) => { let c = ~0; for (const x of b) c = crcTable[(c ^ x) & 255] ^ (c >>> 8); return ~c >>> 0; };
+export function png({ pal }, rows, scale = 1) {
+  const w = Math.max(...rows.map((r) => r.length)), h = rows.length, W = w * scale, H = h * scale;
+  const raw = Buffer.alloc(H * (W * 4 + 1));
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const c = pal[rows[(y / scale) | 0][(x / scale) | 0]]; if (!c) continue;
+    const o = y * (W * 4 + 1) + 1 + x * 4;
+    raw.writeUInt32BE(((parseInt(c.slice(1), 16) << 8) | 255) >>> 0, o);
+  }
+  const chunk = (t, d) => { const b = Buffer.concat([Buffer.from(t), d]), o = Buffer.alloc(b.length + 8); o.writeUInt32BE(d.length); b.copy(o, 4); o.writeUInt32BE(crc(b), b.length + 4); return o; };
+  const head = Buffer.alloc(13); head.writeUInt32BE(W); head.writeUInt32BE(H, 4); head[8] = 8; head[9] = 6;
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', head), chunk('IDAT', deflateSync(raw, { level: 9 })), chunk('IEND', Buffer.alloc(0))]);
+}
+
+// ---- pages -----------------------------------------------------------------
+// The slash command page is read from the program's own tables, so it cannot fall behind.
+// The groups are ours: a command that is missing here stops the build.
+const GROUPS = {
+  'While you work': 'model mode effort plan build pause retry btw subtask voice agent style',
+  'Going back and finding things': 'rewind fork sessions new rename pin recap export copy',
+  'Checking and shipping': 'review diff simplify commit ship',
+  'Long jobs and many agents': 'loop schedule goal guided-goal tasks team workflow new-workflow research worktree automations',
+  'Keeping the conversation light': 'context compact handoff autocompact trim max-tokens clear',
+  'Teaching it': 'init learn skills memory todo',
+  'Safety': 'allow deny secret sandbox',
+  'Other devices and the web': 'remote-control share cloud browser mcp',
+  'Cost and health': 'usage report debug release-notes feedback',
+  'The app itself': 'auth settings reload restart theme statusline alerts reasoning help exit',
+};
+function slashTable() {
+  const rust = (f, from, to) => { const t = read(join(here, '..', f)), a = t.indexOf(from); if (a < 0) throw new Error(`commands page: ${f} has changed`); return t.slice(a, to ? t.indexOf(to, a) : undefined); };
+  const text = '(?:Cow::Borrowed\\(\\s*)?"((?:[^"\\\\]|\\\\.)*)"', found = {};
+  const take = (body) => { for (const [, name, usage, about, al] of body.matchAll(new RegExp(`name: ${text}\\)?,\\s*usage: ${text}\\s*,?\\s*\\)?,\\s*about: ${text}\\s*,?\\s*\\)?,(?:\\s*aliases: &\\[([^\\]]*)\\])?`, 'g'))) found[name] ??= { usage, about, also: [...(al ?? '').matchAll(/"([^"]+)"/g)].map((m) => m[1]) }; };
+  take(rust('app/src/slash.rs', 'pub const LOCAL', 'fn spec_entry').replace(/entries\.push\(spec_entry[^;]*;/, ''));
+  take(rust('crates/teumi-view/src/slash.rs', 'pub const SLASH_COMMANDS', '\n];'));
+  take(rust('crates/teumi-view/src/slash.rs', 'pub const APP_COMMANDS', '\n];'));
+  Object.assign(found, {
+    commit: { usage: '/commit [what]', about: 'commit what the agent changed, one commit per change, in the project\'s style', also: [] },
+    ship: { usage: '/ship [draft | merge when green]', about: 'commit, push, open the pull request, follow its checks and fix what this change broke', also: [] },
+    simplify: { usage: '/simplify [what]', about: 'make the changed code smaller and clearer without changing what it does', also: [] },
+  });
+  // The table still says "default ask"; the default is yolo since v0.1.9.
+  found.mode.about = found.mode.about.replace(' (default ask)', ', yolo unless you change it');
+  const placed = Object.values(GROUPS).flatMap((g) => g.split(' ')), odd = Object.keys(found).filter((n) => !placed.includes(n)).concat(placed.filter((n) => !found[n]));
+  if (odd.length) throw new Error(`commands page: put these in a group, or take them out: ${odd.join(', ')}`);
+  const cell = (t) => t.replace(/\\"/g, '"').replace(/\|/g, '\\|');
+  return Object.entries(GROUPS).map(([g, names]) => `## ${g}\n\n| Command | What it does |\n|---|---|\n` + names.split(' ').map((n) => {
+    const c = found[n], u = cell(c.usage), about = cell(c.about), t = u.includes('`') ? '``' : '`';
+    return `| ${t}${u}${t} | ${about[0].toUpperCase() + about.slice(1)}${c.also.length ? `. Also ${c.also.map((x) => '`/' + x + '`').join(', ')}` : ''} |`;
+  }).join('\n')).join('\n\n');
+}
+
+function loadDocs() {
+  const docs = {};
+  for (const [group, names] of MENU) for (const name of names) {
+    const [, front, body] = read(src('docs', name + '.md')).match(/^---\n([\s\S]*?)\n---\n([\s\S]*)$/);
+    const meta = Object.fromEntries(front.split('\n').map((l) => [l.slice(0, l.indexOf(':')), l.slice(l.indexOf(':') + 1).trim()]));
+    docs[name] = { name, group, ...meta, body: body.replace('{{slash-commands}}', () => slashTable()) };
+  }
+  const known = readdirSync(src('docs')).filter((f) => f.endsWith('.md')).map((f) => f.slice(0, -3));
+  for (const f of known) if (!docs[f]) throw new Error(`docs/${f}.md is not in the menu`);
+  return docs;
+}
+
+export function build({ single = false } = {}) {
+  const sheet = sprites(), docs = loadDocs(), order = MENU.flatMap(([, n]) => n);
+  const css = read(src('site.css')), js = read(src('site.js')), layout = read(src('layout.html'));
+  const data = `const SPRITES=${JSON.stringify(sheet)};`;
+  const img = (name) => `data:image/png;base64,${png(sheet, sheet.art[name]).toString('base64')}`;
+  // {{art:name:scale}} puts a sprite in the page, sized in whole pixels.
+  const art = (html) => html.replace(/\{\{art:([a-z0-9]+):(\d+)\}\}/g, (_, n, s) => {
+    const r = sheet.art[n]; if (!r) throw new Error('no sprite ' + n);
+    return `<img class="px" src="${img(n)}" width="${r[0].length * s}" height="${r.length * s}" alt="">`;
+  });
+
+  const anchors = {}, pages = [];
+  pages.push({ path: '', id: 'home', title: 'Teumi, a coding agent with teeth', about: 'Teumi is a coding agent for your terminal. It reads your code, changes it, runs your tests and checks its own work.', html: read(src('home.html')), kind: 'home' });
+  order.forEach((name, i) => {
+    const d = docs[name], out = markdown(d.body);
+    anchors[name] = new Set(out.heads.map((h) => h.id));
+    const near = (n, word) => n ? `<a class="${word}" href="@${n}"><small>${word === 'prev' ? 'Back to' : 'Next up'}</small>${esc(docs[n].title)}</a>` : '<span></span>';
+    const menu = MENU.map(([g, ns]) => `<h2>${g}</h2><ul>${ns.map((n) => `<li><a href="@${n}"${n === name ? ' aria-current="page"' : ''}>${esc(docs[n].title)}</a></li>`).join('')}</ul>`).join('');
+    pages.push({
+      path: name === 'index' ? 'docs/' : `docs/${name}/`, id: name === 'index' ? 'docs' : `docs-${name}`, name, kind: 'docs',
+      title: `${d.title} - Teumi docs`, about: d.about, heads: out.heads, text: out.text, short: d.title,
+      html: `<div class="chase" aria-hidden="true"><i class="runner"></i><i class="prey"></i></div>
+<div class="docs"><details class="menu"><summary>All pages</summary><nav aria-label="Docs">${menu}</nav></details>
+<main id="main"><article><header class="lead"><div><h1>${esc(d.title)}</h1><p>${esc(d.about)}</p></div>{{art:${d.art || 'sit'}:3}}</header>
+${out.html}</article><nav class="next" aria-label="Previous and next page">${near(order[i - 1], 'prev')}${near(order[i + 1], 'next')}</nav>
+<p class="edit"><a href="${REPO}/blob/main/site/src/docs/${name}.md">Something wrong on this page? Fix it on GitHub</a></p></main>
+<aside class="toc">${out.heads.length > 1 ? `<h2>On this page</h2><ul>${out.heads.map((h) => `<li><a href="@${name}#${h.id}">${esc(h.text)}</a></li>`).join('')}</ul>` : ''}</aside></div>`,
+    });
+  });
+  pages.push({ path: '404.html', id: 'lost', kind: 'lost', title: 'Page not found - Teumi', about: 'This page is not here.', html: read(src('404.html')) });
+  const search = pages.filter((p) => p.kind === 'docs').map((p) => ({ t: p.short, a: p.about, n: p.name, h: p.heads.map((h) => [h.text, h.id]), x: p.text }));
+
+  // Links are written "@page#part" and "@" for the front page; a wrong one stops the build.
+  const link = (html, from, one) => html.replace(/href="@([a-z0-9-]*)(?:#([a-z0-9-]+))?"/g, (_, n, h) => {
+    if (n && !docs[n]) throw new Error(`${from.path}: no page "${n}"`);
+    if (h && n && !anchors[n].has(h)) throw new Error(`${from.path}: no part "${h}" on "${n}"`);
+    if (one) { const id = !n ? 'home' : n === 'index' ? 'docs' : `docs-${n}`; return `href="#${id}${h ? `--${h}` : ''}"`; }
+    const to = !n ? '' : n === 'index' ? 'docs/' : `docs/${n}/`;
+    return `href="${base(from)}${to}${h ? `#${h}` : ''}"`;
+  });
+  const base = (p) => p.kind === 'lost' ? '/' : p.path ? '../'.repeat(p.path.split('/').length - 1) : './';
+  const shell = (p, body, extra) => layout
+    .replace('{{title}}', () => esc(p.title)).replace('{{about}}', () => esc(p.about)).replace('{{kind}}', () => p.kind)
+    .replace('{{head}}', () => extra.head).replace('{{scripts}}', () => extra.scripts).replace('{{body}}', () => body);
+
+  const dist = join(here, 'dist'), files = {};
+  for (const p of pages) {
+    const b = base(p);
+    const html = link(art(shell(p, p.html, {
+      head: `<link rel="icon" href="${b}icon.png"><link rel="stylesheet" href="${b}site.css">`,
+      scripts: `<script src="${b}site.js" defer data-base="${b}"></script>`,
+    })), p, false);
+    files[p.path.endsWith('.html') ? p.path : p.path + 'index.html'] = html;
+  }
+  files['site.css'] = css;
+  files['site.js'] = `{\n${data}\n${js}\n}\n`;
+  files['search.json'] = JSON.stringify(search);
+  files['icon.png'] = png(sheet, sheet.art.icon, 8);
+  rmSync(dist, { recursive: true, force: true });
+  for (const [f, c] of Object.entries(files)) { mkdirSync(dirname(join(dist, f)), { recursive: true }); writeFileSync(join(dist, f), c); }
+
+  if (single) {
+    // One file, one section per page, shown by the address's #name.
+    const home = pages[0];
+    const body = pages.filter((p) => p.kind !== 'lost').map((p) => {
+      let h = p.html;
+      if (p.kind === 'docs') h = h.replace(/<(h2|h3) id="([a-z0-9-]+)"/g, `<$1 id="${p.id}--$2"`).replace('id="main"', '');
+      return `<div class="page" data-page="${p.id}" data-kind="${p.kind}" data-title="${esc(p.title)}"${p.kind === 'home' ? '' : ' hidden'}>${h}</div>`;
+    }).join('\n');
+    const out = link(art(shell({ ...home, title: 'Teumi site' }, body, {
+      head: `<meta name="claude:search" content="A private review copy of the Teumi website: a playful pixel-art front page where a fox bites the heads of a code hydra, and nineteen pages of documentation for the Teumi coding agent. Browse the pages, search the docs, play with the front page.">\n<style>${css}</style>`,
+      scripts: `<script>{\nconst SEARCH=${JSON.stringify(search).replace(/</g, '\\u003c')};\n${data}\n${js}\n}</script>`,
+    })), home, true);
+    mkdirSync(join(here, 'dist-single'), { recursive: true });
+    writeFileSync(join(here, 'dist-single', 'index.html'), out);
+  }
+  return { pages: pages.length, dist };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const r = build({ single: process.argv.includes('--single') });
+  console.log(`Built ${r.pages} pages into ${relative(process.cwd(), r.dist) || '.'}`);
+}

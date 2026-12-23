@@ -1,0 +1,51 @@
+---
+title: House rules
+about: Teach Teumi how your project works, and make it stick.
+art: sit
+---
+## Start with AGENTS.md
+
+`/init` reads your project and writes an `AGENTS.md`: how to build it, how to test it, and what to watch out for. Teumi reads that file at the start of every job. It asks before each write, in every mode.
+
+If you have a `CLAUDE.md` and no `AGENTS.md`, that is read. Rules written for Cursor, Copilot, Gemini and Windsurf are read too.
+
+## Rules that wait
+
+Everything in `AGENTS.md` is sent to the model every time, so keep it short. Put the rest in `.teumi/rules`. A rule there costs nothing until Teumi is about to break it.
+
+```markdown .teumi/rules/no-unwrap.md
+---
+match: \.unwrap\(\)
+on: edit
+files: src/**/*.rs
+---
+No unwrap outside tests: return the error with `?`.
+```
+
+- `match` is the pattern that breaks the rule.
+- `on` is where to look: `edit`, `command` or `answer`.
+- `files` keeps an edit rule to certain files.
+
+The edit doesn't happen, and Teumi reads your words instead. Each rule speaks once per job, so one that doesn't fit can't block the work. For things that must never happen, use a [deny rule](@safety#rules-that-hold-in-every-mode).
+
+## Teach it a skill
+
+When a session went well, `/learn` turns what worked into a skill in `.teumi/skills`. Next time, run it by name: `/release-checklist`. `/skills` lists them and shows what each one costs.
+
+Skills made for Claude Code, in `.claude/skills`, work too.
+
+## What it remembers
+
+Teumi can note a fact about your project and know it next time. Nothing about this is hidden.
+
+```sh
+teumi memory list
+teumi memory show "build order"
+teumi memory forget "build order"
+```
+
+In the app, `/memory` shows the same, along with everything Teumi is told at the start.
+
+## How it talks
+
+`/style` changes how answers are written: `concise`, `explanatory`, `learning`, or one of your own from `.teumi/output-styles`.
