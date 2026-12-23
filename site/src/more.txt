@@ -56,7 +56,7 @@ Sub-agents | Four come with it. Add your own with one file.
 /style | Short answers, longer explanations, or a style of your own.
 Rules you already have | It reads the ones written for Claude Code, Cursor, Copilot, Gemini and Windsurf.
 +/rules | Say a rule in plain words, see what would catch it, and save it.
-+Bring your setup along | Skills, MCP servers and more from your other coding agents, in one go.
++/sync | Bring over skills, MCP servers and more from your other coding agents.
 
 == What it may touch | blink | safety
 /mode | Run freely, ask first, or change nothing.

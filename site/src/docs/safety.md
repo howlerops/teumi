@@ -26,6 +26,8 @@ mode = "ask"
 
 ## When it asks
 
+{{shot:question}}
+
 | Key | Answer |
 |---|---|
 | `y` | Yes, this once |

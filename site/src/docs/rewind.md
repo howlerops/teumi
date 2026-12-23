@@ -5,6 +5,8 @@ art: run2
 ---
 ## In the app
 
+{{shot:rewind}}
+
 Type `/rewind` and pick one of your messages. If files changed since then, choose what goes back:
 
 - the conversation

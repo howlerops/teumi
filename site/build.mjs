@@ -22,20 +22,19 @@ export const MENU = [
   ['Look it up', ['commands', 'cli', 'keys', 'trouble']],
 ];
 
-// Pictures of the app, taken by hand into src/shots as <name>-dark.png and <name>-light.png.
-// The front page shows the ones that exist, and leaves the section out when there are none.
-// TEUMI_SITE_DRAFTS=<folder> fills the gaps with pictures that aren't final, and says so on the page.
+// Pictures of the app in src/shots: <name>-dark.png and <name>-light.png, and a recording as <name>.webp.
+// The front page shows them all; a docs page shows one with a line that says {{shot:name}}.
 const SHOTS = [
   ['chat', 'One job, start to end', 'The steps fold into one line. Open them when you want to see each one.'],
-  ['panel', 'With the side panel', 'In a wide window, what was done and what changed stay in view.'],
   ['charts', 'An answer with charts', 'Bars, lines, tables and links, drawn in the terminal.'],
   ['question', 'When it asks first', 'In ask mode, Teumi waits for your yes before it acts.'],
   ['rewind', 'Going back', 'Pick a message, and take back the talk, the files or both.'],
-  ['trouble', 'When something fails', 'It says what went wrong in plain words and offers a way on.'],
-  ['settings', 'Settings', 'Every choice in one list, with what it is set to now.'],
-  ['sign-in', 'Signing in', 'Pick a provider and paste a key.'],
+  ['panel', 'With the side panel', 'In a wide window, what was done and what changed stay in view.'],
   ['narrow', 'In a narrow window', 'The same job beside your editor, or on a phone.'],
 ];
+// The pictures show the redesigned app. Set this to false once a release has it.
+const SHOTS_ARE_NEXT = true;
+const NEXT = '<i class="next-tag">Next version</i>';
 // Seven eggs: the docs page, and which of its headings hides one.
 const EGGS = { 'first-hunt': 2, safety: 3, rewind: 4, 'long-hunts': 3, packs: 2, tools: 5, trouble: 2 };
 const TOYS = '<div class="toys" role="group" aria-label="Fun"><button type="button" data-toy="out" aria-pressed="false">Let Teumi out</button><button type="button" data-toy="sound" aria-pressed="false">Sound</button><button type="button" data-toy="still" aria-pressed="false">Hold still</button></div>';
@@ -114,7 +113,7 @@ function moreList() {
     const next = line[0] === '+', [name, about] = line.slice(next ? 1 : 0).split(' | '), slash = name.match(/^\/([a-z-]+)/)?.[1];
     if (slash && commands.has(slash) === next) throw new Error(`more.txt: ${name} is ${next ? 'in the program now, so take its "+" off' : 'not a command'}`);
     const typed = /^(\/|--|@|Enter|Alt|Ctrl|F\d)/.test(name);
-    groups.at(-1).items.push(`<li>${typed ? `<code>${esc(name)}</code>` : `<b>${esc(name)}</b>`} ${esc(about)}${next ? ' <i>Next version</i>' : ''}</li>`);
+    groups.at(-1).items.push(`<li>${typed ? `<code>${esc(name)}</code>` : `<b>${esc(name)}</b>`} ${esc(about)}${next ? ' ' + NEXT : ''}</li>`);
   }
   return groups.map((g) => `<section><h3>{{art:${g.art}:1}}<a href="@${g.page}">${esc(g.title)}</a></h3><ul>${g.items.join('')}</ul></section>`).join('\n');
 }
@@ -142,21 +141,18 @@ export function build({ single = false } = {}) {
     return `<img class="px" src="${img(n)}" width="${r[0].length * s}" height="${r.length * s}" alt="">`;
   });
 
-  const shots = {}, drafts = process.env.TEUMI_SITE_DRAFTS;
+  const shots = {};
+  const picture = (name, inline, from) => {
+    const [, label, about] = SHOTS.find(([n]) => n === name) ?? []; if (!label) throw new Error(`no picture "${name}"`);
+    const put = (file, type) => { const b = shots['shots/' + file] = readFileSync(src('shots', file)); return [inline ? `data:image/${type};base64,${b.toString('base64')}` : `${from}shots/${file}`, b]; };
+    const imgs = ['dark', 'light'].map((t) => { const [url, b] = put(`${name}-${t}.png`, 'png'); return `<img src="${url}" width="${b.readUInt32BE(16)}" height="${b.readUInt32BE(20)}" loading="lazy" alt="${esc(label)}, in the ${t} theme" class="at-${t}">`; }).join('');
+    const film = from === './' && existsSync(src('shots', name + '.webp')) ? `<button type="button" class="go play" data-film="${put(name + '.webp', 'webp')[0]}" hidden>Watch it</button>` : '';
+    return `<div class="frame shot-${name}" tabindex="0" role="group" aria-label="${esc(label)}">${imgs}</div><figcaption>${film}<span>${about}${film ? ' The recording is slowed down so you can read along.' : ''}</span></figcaption>`;
+  };
   const gallery = (inline) => {
-    const have = SHOTS.map(([name, label, about]) => {
-      const find = (dir) => dir ? ['dark', 'light'].map((t) => [t, join(dir, `${name}-${t}.png`)]).filter(([, f]) => existsSync(f)) : [];
-      const own = find(src('shots')), found = own.length ? own : find(drafts); if (!found.length) return;
-      const pics = found.map(([t, f]) => {
-        const b = readFileSync(f), file = `shots/${name}-${t}.png`; shots[file] = b;
-        return `<img src="${inline ? `data:image/png;base64,${b.toString('base64')}` : file}" width="${b.readUInt32BE(16)}" height="${b.readUInt32BE(20)}" loading="lazy" alt="${esc(label)}, in the ${t} theme"${found.length > 1 ? ` class="at-${t}"` : ''}>`;
-      }).join('');
-      return { name, label, about, pics, draft: !own.length };
-    }).filter(Boolean);
-    if (!have.length) return '';
-    const tabs = have.map((s, i) => `<button type="button" role="tab" id="tab-shot-${s.name}" aria-controls="shot-${s.name}" aria-selected="${!i}"${i ? ' tabindex="-1"' : ''}>${s.label}</button>`).join('');
-    const views = have.map((s, i) => `<figure role="tabpanel" id="shot-${s.name}" aria-labelledby="tab-shot-${s.name}"${i ? ' hidden' : ''}><div class="frame" tabindex="0">${s.pics}</div><figcaption>${s.about}${s.draft ? ' <b>From the next version, not final.</b>' : ''}</figcaption></figure>`).join('');
-    return `<section class="look band" id="look"><div class="intro"><h2>What you'll be looking at</h2><div role="tablist" aria-label="Pictures of Teumi" class="views">${tabs}</div></div><div>${views}</div></section>`;
+    const tabs = SHOTS.map(([n, label], i) => `<button type="button" role="tab" id="tab-shot-${n}" aria-controls="shot-${n}" aria-selected="${!i}"${i ? ' tabindex="-1"' : ''}>${label}</button>`).join('');
+    const views = SHOTS.map(([n], i) => `<figure role="tabpanel" id="shot-${n}" aria-labelledby="tab-shot-${n}"${i ? ' hidden' : ''}>${picture(n, inline, './')}</figure>`).join('');
+    return `<section class="look band" id="look"><div class="intro"><h2>What you'll be looking at</h2><p>The real app on a made-up project, with answers we scripted.${SHOTS_ARE_NEXT ? ` This look is new. ${NEXT}` : ''}</p><div role="tablist" aria-label="Pictures of Teumi" class="views">${tabs}</div></div><div>${views}</div></section>`;
   };
   const egg = (html, name) => { let n = 0; return html.replace(/<h2 id=/g, (m) => ++n === EGGS[name] ? `<button type="button" class="egg" data-egg="${name}" aria-label="A hydra egg" hidden></button>${m}` : m); };
 
@@ -193,7 +189,8 @@ ${egg(out.html, name)}</article><nav class="next" aria-label="Previous and next 
   const shell = (p, body, extra, inline) => layout
     .replace('{{title}}', () => esc(p.title)).replace('{{about}}', () => esc(p.about)).replace('{{kind}}', () => p.kind)
     .replace('{{head}}', () => extra.head).replace('{{scripts}}', () => extra.scripts).replace('{{body}}', () => body)
-    .replaceAll('{{toys}}', () => TOYS).replace('{{shots}}', () => gallery(inline)).replace('{{more}}', moreList).replace('{{commands}}', () => commands.size);
+    .replaceAll('{{toys}}', () => TOYS).replace('{{shots}}', () => gallery(inline))
+    .replace(/<p>\{\{shot:([a-z-]+)\}\}<\/p>/g, (_, n) => `<figure class="shot">${picture(n, inline, base(p))}${SHOTS_ARE_NEXT ? NEXT : ''}</figure>`).replace('{{more}}', moreList).replace('{{commands}}', () => commands.size);
 
   const dist = join(here, 'dist'), files = {};
   for (const p of pages) {

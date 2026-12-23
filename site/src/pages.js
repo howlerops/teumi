@@ -38,6 +38,19 @@ openMenu.addEventListener('change', setMenu); setMenu();
   }
 }
 
+// ---- pictures of the app: play the recording, and start with the narrow one on a phone ------
+$$('[data-film]').forEach((b) => {
+  const frame = $('.frame', b.closest('figure')); let back, n = 0; b.hidden = false;
+  const stop = () => { clearTimeout(back); frame.classList.remove('film'); $('.reel', frame)?.remove(); b.textContent = n ? 'Watch it again' : 'Watch it'; };
+  b.onclick = () => {
+    if (frame.classList.contains('film')) return stop();
+    const reel = new Image(); reel.className = 'reel'; reel.alt = 'A recording of the job, from the request to the answer';
+    reel.onload = () => { stop(); n++; frame.append(reel); frame.classList.add('film'); b.textContent = 'Stop'; back = setTimeout(stop, 14000); };
+    reel.src = b.dataset.film + (b.dataset.film.startsWith('data:') ? '' : '?' + n);
+  };
+});
+if (innerWidth < 700) $('#tab-shot-narrow')?.click();
+
 // ---- "Sniff one out": the light hops around the long list and stops on something -------
 {
   const go = $('#sniff'), all = $$('.more li'); let busy;

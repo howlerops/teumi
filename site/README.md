@@ -21,7 +21,7 @@ It needs Node 18 or newer (20 or newer on Linux, to rebuild as you save).
 | `src/toys.js` | sound, the fox that follows the pointer, the seven eggs |
 | `src/hunt.js`, `src/run.js` | the scene and the small game on the front page |
 | `src/pages.js` | the fox above the docs, the typed-out jobs, search |
-| `src/shots/` | pictures of the app, see `SHOTS` in `build.mjs`; none yet, so that part is left out |
+| `src/shots/` | pictures of the app, dark and light, and one recording; see `SHOTS` in `build.mjs` |
 | `src/site.css`, `src/layout.html` | the look, and what every page shares |
 
 In the docs, link to a page with `[text](@page)` or `[text](@page#part)`. A wrong

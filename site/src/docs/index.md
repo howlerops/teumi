@@ -9,6 +9,8 @@ It works with the model you choose. The model decides how clever the answers are
 
 ## How a job goes
 
+{{shot:chat}}
+
 1. **You ask.** One sentence is enough. Name a file with `@` if you know which one.
 2. **Teumi looks around.** It searches and reads before it changes anything.
 3. **It makes the change** and runs your tests, or whatever command proves the work.
