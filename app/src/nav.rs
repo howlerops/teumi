@@ -11,11 +11,11 @@ use teumi_mobile_core::client::TASK_STATUS_REFRESH_BATCH;
 use teumi_mobile_core::view::setup_reuse_line;
 use teumi_mobile_core::view::{
     auth_is_signed_in, auth_row_line, auth_state, delete_confirm_text, kill_confirm_text,
-    remove_confirm_text, sandbox_label, setup_step_line, AgentRowView, AuthState,
+    remembered_label, remove_confirm_text, sandbox_label, setup_step_line, AgentRowView, AuthState,
     OAuthProgressView, MODEL_ROLE_CHEAP, MODEL_ROLE_CURRENT, MODEL_ROLE_FALLBACK,
     MODEL_ROLE_STRONG, PERSONA_CLEAR_LABEL, PICKER_NONE_LABEL, SETTING_AGENT_LABEL,
-    SETTING_ALLOW_LABEL, SETTING_AUTH_LABEL, SETTING_DENY_LABEL, SETTING_THEME_LABEL,
-    SETUP_MODEL_HINT, SETUP_PROVIDER_HINT,
+    SETTING_ALLOW_LABEL, SETTING_AUTH_LABEL, SETTING_DENY_LABEL, SETTING_REMEMBERED_LABEL,
+    SETTING_SECRETS_LABEL, SETTING_THEME_LABEL, SETUP_MODEL_HINT, SETUP_PROVIDER_HINT,
 };
 use teumi_mobile_core::view::{
     automation_interval_error, automation_row, merge_confirm_text, stop_job_confirm_text,
@@ -46,7 +46,7 @@ use crate::cloud::{self, AccountRow, CloudView, RepoRow, RunRow};
 use crate::help::{self, HelpTab, HELP_VISIBLE};
 use crate::portal::{self, PortalLine, PortalRow};
 use crate::push::PushView;
-use crate::screens::PICKER_SLOTS;
+use crate::screens::{PICKER_SLOTS, SETTING_ROWS};
 use crate::slash;
 use crate::theme::{Choice, CHOICES};
 
@@ -186,6 +186,9 @@ pub enum NavStep {
     /// Bare `/allow` (true) or `/deny` (false): Settings with the cursor on
     /// that list's rows, where `d` removes an entry (the removal flow).
     OpenToolList(bool),
+    /// `/secret`: Settings on the secrets' rows, where `d` takes one away;
+    /// with a name, the masked field for its value opens there.
+    OpenSecrets(Option<String>),
     /// `/auth <provider>`: the credentials screen, on that provider's row,
     /// starting key entry or sign-in for it once its row is known.
     AuthFor(String),
@@ -701,6 +704,8 @@ pub struct NavView {
     pub auth: Vec<AuthRow>,
     /// The provider whose key entry is open (masked input), if any.
     pub auth_key: Option<String>,
+    /// The secret whose value entry is open (masked input), if any.
+    pub secret_key: Option<String>,
     /// The latest browser sign-in progress from the snapshot.
     pub auth_progress: Option<OAuthProgressView>,
     /// The automation rows that match the filter, in the server's order.
@@ -721,6 +726,9 @@ pub struct NavView {
     pub picker_title: String,
     /// A note under the picker's filter line (the agent picker's clear note).
     pub picker_note: String,
+    /// The first settings row on the terminal's screen, which holds
+    /// [`SETTING_ROWS`]; the rest scrolls with the selection.
+    pub settings_start: usize,
     /// The first row on screen: a list longer than the window scrolls with
     /// the selection.
     pub picker_start: usize,
@@ -833,6 +841,8 @@ pub struct Nav {
     auth_progress: Option<OAuthProgressView>,
     /// The provider whose masked key entry is open.
     auth_key: Option<String>,
+    /// The secret whose masked value entry is open, on Settings.
+    secret_key: Option<String>,
     /// The provider `/auth <provider>` named, until its row is on screen.
     auth_target: Option<String>,
     /// The first-run check ran (see [`Nav::first_run`]).
@@ -1032,9 +1042,14 @@ impl Nav {
         self.push = row;
     }
 
-    /// Whether the credentials screen has a key entry open.
+    /// Whether a masked entry is open: a key on the credentials screen, or a
+    /// secret's value on Settings.
     pub fn auth_keying(&self) -> bool {
-        self.top() == Screen::Auth && self.auth_key.is_some()
+        match self.top() {
+            Screen::Auth => self.auth_key.is_some(),
+            Screen::Settings => self.secret_key.is_some(),
+            _ => false,
+        }
     }
 
     /// The session the page is attached to (from the latest snapshot).
@@ -1220,6 +1235,7 @@ impl Nav {
         // opens on top of the chat.
         self.stack.clear();
         self.auth_key = None;
+        self.secret_key = None;
         self.apply(NavStep::Open(Screen::Models))
     }
 
@@ -1526,6 +1542,7 @@ impl Nav {
         self.agent_id = None;
         self.agent_row = None;
         self.auth_key = None;
+        self.secret_key = None;
         self.form = None;
         self.form_error = None;
     }
@@ -1673,6 +1690,7 @@ impl Nav {
                     self.agent_row = None;
                 }
                 self.auth_key = None;
+                self.secret_key = None;
                 self.form = None;
                 self.form_error = None;
                 if self.top() == Screen::Picker {
@@ -1927,6 +1945,26 @@ impl Nav {
                 }
                 return actions;
             }
+            NavStep::OpenSecrets(name) => {
+                let mut actions = Vec::new();
+                if self.top() != Screen::Settings {
+                    actions = self.apply(NavStep::Open(Screen::Settings));
+                }
+                let row = self
+                    .settings
+                    .iter()
+                    .position(|row| {
+                        row.label == SETTING_SECRETS_LABEL && name.as_ref() == Some(&row.value)
+                    })
+                    .or_else(|| {
+                        self.settings.iter().position(|row| row.label == SETTING_SECRETS_LABEL)
+                    });
+                if let Some(index) = row {
+                    self.selected = index;
+                }
+                self.secret_key = name;
+                return actions;
+            }
             NavStep::ActivateRow(index) if self.top() == Screen::Auth => {
                 self.selected = index.min(self.auth.len().saturating_sub(1));
                 return self.apply(NavStep::Activate);
@@ -1949,7 +1987,10 @@ impl Nav {
                     return vec![UiAction::AuthReuse(row.id.clone())];
                 }
             }
-            NavStep::AuthCancelKey | NavStep::AuthKeyDone => self.auth_key = None,
+            NavStep::AuthCancelKey | NavStep::AuthKeyDone => {
+                self.auth_key = None;
+                self.secret_key = None;
+            }
             NavStep::OpenPicker(kind) => {
                 self.push(Screen::Picker);
                 self.picker = Some(kind);
@@ -2133,6 +2174,7 @@ impl Nav {
             sessions_note: if self.all.is_empty() { self.last_error.clone() } else { None },
             sessions: self.visible().into_iter().cloned().collect(),
             settings: self.settings.clone(),
+            settings_start: (self.selected + 1).saturating_sub(SETTING_ROWS),
             models: self.visible_models().into_iter().cloned().collect(),
             models_total: self.models.len(),
             save_default: self.save_default_action(),
@@ -2160,6 +2202,7 @@ impl Nav {
             setup_lines: self.setup_lines(),
             auth: self.auth.clone(),
             auth_key: self.auth_key.clone(),
+            secret_key: self.secret_key.clone(),
             auth_progress: self.auth_progress.clone(),
             automations: self
                 .visible_automations()
@@ -2339,6 +2382,26 @@ pub fn settings_rows(s: &ViewModelSnapshot) -> Vec<SettingRow> {
             }));
         }
     }
+    if s.secrets.is_empty() {
+        rows.push(row(SETTING_SECRETS_LABEL, RULES_NONE_LABEL.to_string(), None));
+    } else {
+        // Enter gives the secret a new value.
+        rows.extend(s.secrets.iter().map(|name| SettingRow {
+            action: Some(UiAction::Nav(NavStep::OpenSecrets(Some(name.clone())))),
+            ..removable(SETTING_SECRETS_LABEL, name.clone(), UiAction::ForgetSecret(name.clone()))
+        }));
+    }
+    if s.remembered.is_empty() {
+        rows.push(row(SETTING_REMEMBERED_LABEL, RULES_NONE_LABEL.to_string(), None));
+    } else {
+        rows.extend(s.remembered.iter().map(|entry| {
+            removable(
+                SETTING_REMEMBERED_LABEL,
+                remembered_label(entry),
+                UiAction::ForgetCommand(entry.clone()),
+            )
+        }));
+    }
     rows
 }
 
@@ -2468,7 +2531,10 @@ mod tests {
         assert_eq!(lines[2], "approval mode: ask");
         assert_eq!(lines[4], "effort: unset");
         assert_eq!(lines[9], "theme: system");
-        assert_eq!(lines[lines.len() - 3..], ["rules: none", "allow: none", "deny: none"]);
+        assert_eq!(
+            lines[lines.len() - 4..],
+            ["allow: none", "deny: none", "secrets: none", "allowed commands: none"]
+        );
         assert_eq!(rows[2].action, Some(UiAction::Nav(NavStep::OpenPicker(PickerKind::Mode))));
         assert_eq!(rows[4].action, Some(UiAction::Nav(NavStep::OpenPicker(PickerKind::Effort))));
         assert_eq!(rows[5].action, Some(UiAction::Nav(NavStep::OpenPicker(PickerKind::Sandbox))));
@@ -3716,6 +3782,64 @@ mod picker_tests {
             Some(UiAction::RemoveToolRule { allow: false, tool: "webfetch".into() })
         );
         assert!(nav.settings.iter().all(|r| r.label != "allow" || r.remove.is_some()));
+    }
+
+    #[test]
+    fn long_settings_scroll_with_the_selection() {
+        let mut s = base();
+        s.remembered = (0..40).map(|i| format!("tool{i} run")).collect();
+        let mut nav = settings_nav(&s);
+        assert_eq!(nav.view().settings_start, 0);
+        nav.apply(NavStep::Move(100));
+        let view = nav.view();
+        assert_eq!(view.selected, view.settings.len() - 1);
+        assert_eq!(view.settings_start + SETTING_ROWS, view.settings.len());
+    }
+
+    #[test]
+    fn a_secret_opens_its_field_on_settings_and_the_field_closes_first() {
+        let mut s = base();
+        s.secrets = vec!["A_TOKEN".into(), "B_TOKEN".into()];
+        let mut nav = Nav::default();
+        nav.observe(&s);
+        nav.apply(NavStep::OpenSecrets(None));
+        assert_eq!(nav.settings[nav.selected()].line(), "secrets: A_TOKEN");
+        assert!(!nav.auth_keying());
+        // Enter on a row replaces its value; `d` takes it away.
+        assert_eq!(
+            nav.settings[nav.selected()].action,
+            Some(UiAction::Nav(NavStep::OpenSecrets(Some("A_TOKEN".into()))))
+        );
+        nav.apply(NavStep::OpenSecrets(Some("B_TOKEN".into())));
+        assert_eq!(nav.settings[nav.selected()].line(), "secrets: B_TOKEN");
+        assert!(nav.auth_keying());
+        nav.apply(NavStep::AuthCancelKey);
+        assert_eq!((nav.top(), nav.auth_keying()), (Screen::Settings, false));
+        nav.apply(NavStep::AskSettingRemove(nav.selected()));
+        assert_eq!(nav.apply(NavStep::Confirm), vec![UiAction::ForgetSecret("B_TOKEN".into())]);
+        // One that does not exist yet, then back to the chat.
+        nav.apply(NavStep::OpenSecrets(Some("NEW".into())));
+        assert_eq!(nav.view().secret_key.as_deref(), Some("NEW"));
+        nav.apply(NavStep::Back);
+        assert_eq!((nav.top(), nav.view().secret_key), (Screen::Chat, None));
+    }
+
+    #[test]
+    fn a_remembered_command_is_listed_in_words_and_removed_by_its_entry() {
+        let mut s = base();
+        s.remembered = vec!["cargo test".into(), "=rm -rf dist".into()];
+        let mut nav = settings_nav(&s);
+        let row = nav
+            .settings
+            .iter()
+            .position(|r| r.line() == "allowed commands: rm -rf dist (exactly)")
+            .expect("the command's row");
+        nav.apply(NavStep::Move(row as isize - nav.selected() as isize));
+        nav.apply(NavStep::AskSettingRemove(row));
+        assert_eq!(
+            nav.apply(NavStep::Confirm),
+            vec![UiAction::ForgetCommand("=rm -rf dist".into())]
+        );
     }
 
     #[test]

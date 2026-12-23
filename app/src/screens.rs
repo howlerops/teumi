@@ -11,7 +11,8 @@ use teumi_mobile_core::view::{
     AGENT_OPEN_LABEL, APPROVER_LABEL, AUTH_KEY_HINT, AUTH_KEY_PLACEHOLDER, AUTH_KEY_SAVE_HINT,
     AUTH_NO_PROVIDERS_LABEL, AUTH_TITLE_LABEL, CONFIRM_NO_LABEL, CONFIRM_YES_LABEL, COPIED_LABEL,
     COPY_LABEL, DELETE_LABEL, HELP_TITLE, MODELS_EMPTY_LABEL, NO_INVITES_LABEL, REFRESH_LABEL,
-    REVOKE_LABEL, SHARE_LABEL, SIGN_IN_LABEL, SIGN_IN_PLACEHOLDER, SIGN_OUT_LABEL, VIEWER_LABEL,
+    REVOKE_LABEL, SECRET_VALUE_HINT, SECRET_VALUE_PLACEHOLDER, SHARE_LABEL, SIGN_IN_LABEL,
+    SIGN_IN_PLACEHOLDER, SIGN_OUT_LABEL, VIEWER_LABEL,
 };
 use teumi_mobile_core::{
     FILTER_LABEL, NEW_SESSION_LABEL, SESSIONS_EMPTY_LABEL, SESSIONS_LABEL, SESSIONS_NO_MATCH_LABEL,
@@ -50,7 +51,9 @@ pub(crate) const PICKER_CURRENT: &str = "\u{25cf} ";
 /// Visible slots: fixed counts keep NSH's cell layout static (see the chat
 /// body's notes). Rows past the slot count are not shown.
 pub(crate) const SESSION_SLOTS: usize = 12;
-pub(crate) const SETTING_SLOTS: usize = 24;
+/// On the web, whose page scrolls. The terminal shows [`SETTING_ROWS`].
+pub(crate) const SETTING_SLOTS: usize = 64;
+pub(crate) const SETTING_ROWS: usize = 16;
 pub(crate) const AUTH_SLOTS: usize = 12;
 pub(crate) const MODEL_SLOTS: usize = 16;
 pub(crate) const PORTAL_SLOTS: usize = 24;
@@ -1055,7 +1058,7 @@ fn auth_key_entry(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> i
         .masked(true)
         .auto_focus(true)
         .submit_behavior(SubmitBehavior::Submit)
-        .placeholder(AUTH_KEY_PLACEHOLDER)
+        .placeholder(key_placeholder(nav))
         .value(move || key.get())
         .on_change(move |s: &str| key.set(s.to_string()))
         .on_submit(move |s: &str| {
@@ -1071,34 +1074,49 @@ fn auth_key_entry(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> i
             send_key(&press, nav, &value);
         })
         .child(text(AUTH_KEY_SAVE_HINT).text_color(move || token_ink(style_token(Style::Bold))));
-    view()
-        .flex_col()
-        .child(text(move || {
-            nav.with(|n| {
-                let label = n
-                    .auth_key
-                    .as_ref()
-                    .and_then(|id| n.auth.iter().find(|r| &r.id == id))
-                    .map(|r| r.label.clone())
-                    .unwrap_or_default();
-                format!("{label}: {AUTH_KEY_HINT}")
-            })
-        }))
-        .child(field)
-        .child(save)
+    view().flex_col().child(text(move || key_title(nav))).child(field).child(save)
 }
 
-/// Sends the key for the open provider and closes the entry. An empty key
-/// sends nothing and keeps the entry open.
+/// The title over the open masked entry: whose key, or which secret's value.
+pub(crate) fn key_title(nav: Signal<NavView>) -> String {
+    nav.with(|n| {
+        if let Some(name) = &n.secret_key {
+            return format!("{name}: {SECRET_VALUE_HINT}");
+        }
+        let label = n
+            .auth_key
+            .as_ref()
+            .and_then(|id| n.auth.iter().find(|r| &r.id == id))
+            .map(|r| r.label.clone())
+            .unwrap_or_default();
+        format!("{label}: {AUTH_KEY_HINT}")
+    })
+}
+
+/// The hint inside the open masked entry.
+pub(crate) fn key_placeholder(nav: Signal<NavView>) -> &'static str {
+    if nav.with(|n| n.secret_key.is_some()) {
+        SECRET_VALUE_PLACEHOLDER
+    } else {
+        AUTH_KEY_PLACEHOLDER
+    }
+}
+
+/// Sends the key for the open provider, or the open secret's value, and
+/// closes the entry. An empty one sends nothing and keeps the entry open.
 pub(crate) fn send_key(actions: &UnboundedSender<UiAction>, nav: Signal<NavView>, value: &str) {
     let value = value.trim().to_string();
     if value.is_empty() {
         return;
     }
-    if let Some(provider) = nav.with(|n| n.auth_key.clone()) {
-        let _ = actions.send(UiAction::SetKey(SecretKey { provider, key: value }));
-        let _ = actions.send(UiAction::Nav(NavStep::AuthKeyDone));
-    }
+    let (provider, secret) = nav.with(|n| (n.auth_key.clone(), n.secret_key.clone()));
+    let action = match (secret, provider) {
+        (Some(name), _) => UiAction::SetSecret(SecretKey { provider: name, key: value }),
+        (None, Some(provider)) => UiAction::SetKey(SecretKey { provider, key: value }),
+        (None, None) => return,
+    };
+    let _ = actions.send(action);
+    let _ = actions.send(UiAction::Nav(NavStep::AuthKeyDone));
 }
 
 /// The openers: pressable on the web, a hint line in the terminal.
@@ -1268,23 +1286,40 @@ fn new_session_control(actions: UnboundedSender<UiAction>) -> impl IntoElement {
 
 fn settings_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
     let mut column = view().flex_col();
-    for i in 0..SETTING_SLOTS {
+    for i in 0..SETTING_ROWS {
         let actions = actions.clone();
         column = column.child(when(
-            move || nav.with(|n| n.settings.len() > i),
+            move || nav.with(|n| n.settings.len() > n.settings_start + i),
             move || setting_row(nav, i, actions.clone()),
         ));
     }
+    let more = move || {
+        nav.with(|n| {
+            let last = (n.settings_start + SETTING_ROWS).min(n.settings.len());
+            format!("rows {} to {last} of {}", n.settings_start + 1, n.settings.len())
+        })
+    };
+    column = column.child(when(
+        move || nav.with(|n| n.settings.len() > SETTING_ROWS),
+        move || text(more).text_color(muted()),
+    ));
     let push_actions = actions.clone();
+    let key_actions = actions.clone();
+    let confirm_actions = actions.clone();
     column
         .child(when(
             move || WEB_CONTROLS && nav.with(|n| n.push.is_some()),
             move || push_row(nav, push_actions.clone()),
         ))
         .child(when(
+            move || nav.with(|n| n.secret_key.is_some()),
+            move || auth_key_entry(nav, key_actions.clone()),
+        ))
+        .child(when(
             move || nav.with(|n| n.share.is_some()),
             move || share_section(nav, actions.clone()),
         ))
+        .child(confirm_line(nav, confirm_actions))
 }
 
 /// The web push row (web only): `notify this device: on|off|unavailable`. A
@@ -1325,9 +1360,10 @@ fn setting_row(
     i: usize,
     actions: UnboundedSender<UiAction>,
 ) -> impl IntoElement {
-    let selected = move || nav.with(|n| n.selected == i);
+    let selected = move || nav.with(|n| n.selected == n.settings_start + i);
     let line = move || {
         nav.with(|n| {
+            let i = n.settings_start + i;
             let line = n.settings.get(i).map(|r| r.line()).unwrap_or_default();
             if n.selected == i {
                 format!("> {line}")
@@ -1342,7 +1378,8 @@ fn setting_row(
     let press = actions.clone();
     let label = if WEB_CONTROLS {
         label.role(AccessibilityRole::Button).on_press(move || {
-            let action = nav.with(|n| n.settings.get(i).and_then(|r| r.action.clone()));
+            let action =
+                nav.with(|n| n.settings.get(n.settings_start + i).and_then(|r| r.action.clone()));
             if let Some(action) = action {
                 let _ = press.send(action);
             }

@@ -18,7 +18,7 @@ use std::sync::Mutex;
 
 use teumi_mobile_core::view::{
     btw_task, learn_task, plan_task, BTW_USAGE, PROJECT_COMMAND_ABOUT, REVIEW_TASK,
-    SLASH_NEEDS_ARG_PREFIX, SLASH_UNKNOWN_LABEL,
+    SECRET_INLINE_NOTE, SLASH_NEEDS_ARG_PREFIX, SLASH_UNKNOWN_LABEL,
 };
 use teumi_mobile_core::{ApprovalModeWire, Effort, Phase, SandboxPolicy};
 use teumi_protocol::{CommandWire, MIN_CONTEXT_LIMIT};
@@ -425,6 +425,19 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         }
         "allow" => UiAction::AddToolRule { allow: true, tool: args.to_string() },
         "deny" => UiAction::AddToolRule { allow: false, tool: args.to_string() },
+        "secret" | "secrets" => {
+            let words: Vec<&str> = args.split_whitespace().collect();
+            match words[..] {
+                [] => UiAction::Nav(NavStep::OpenSecrets(None)),
+                ["remove", name] => UiAction::ForgetSecret(name.to_string()),
+                [name] => match teumi_types::secret::name_problem(name) {
+                    Some(problem) => UiAction::Notice(problem),
+                    None => UiAction::Nav(NavStep::OpenSecrets(Some(name.to_string()))),
+                },
+                // A value on the line would stay in the input history.
+                _ => UiAction::Notice(SECRET_INLINE_NOTE.to_string()),
+            }
+        }
         "automations" => UiAction::Nav(NavStep::Open(Screen::Automations)),
         // Bare `/worktree` opens the tasks screen; with a title it creates the task.
         "worktree" | "worktrees" if args.is_empty() => UiAction::Nav(NavStep::Open(Screen::Tasks)),
@@ -717,6 +730,15 @@ mod tests {
         assert_eq!(run("/login"), UiAction::Nav(NavStep::Open(Screen::Auth)));
         assert_eq!(run("/auth add"), UiAction::Nav(NavStep::Open(Screen::Auth)));
         assert_eq!(run("/auth openai"), UiAction::Nav(NavStep::AuthFor("openai".into())));
+        assert_eq!(run("/secret"), UiAction::Nav(NavStep::OpenSecrets(None)));
+        assert_eq!(
+            run("/secret DEPLOY_TOKEN"),
+            UiAction::Nav(NavStep::OpenSecrets(Some("DEPLOY_TOKEN".into())))
+        );
+        assert_eq!(run("/secret remove X"), UiAction::ForgetSecret("X".into()));
+        for refused in ["/secret DEPLOY_TOKEN hunter2", "/secret PATH", "/secret A=hunter2"] {
+            assert!(matches!(run(refused), UiAction::Notice(_)), "{refused}");
+        }
         assert_eq!(run("/allow"), UiAction::Nav(NavStep::OpenToolList(true)));
         assert_eq!(run("/deny"), UiAction::Nav(NavStep::OpenToolList(false)));
         assert_eq!(run("/sandbox bubblewrap"), UiAction::SetSandbox(SandboxPolicy::Bubblewrap));

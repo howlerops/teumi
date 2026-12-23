@@ -136,6 +136,11 @@ impl Tool for BashTool {
                 &mut plain
             }
         };
+        // The session's own secrets, after the scrub: one may well be called
+        // what the scrub removes.
+        if let Some(engine) = &ctx.engine {
+            cmd.envs(engine.config.secrets.env());
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -212,7 +217,7 @@ impl Tool for BashTool {
                 let wait_us =
                     u64::try_from(child_started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 let truncated = out.truncated || err.truncated;
-                let text = merged_output(&out, &err);
+                let text = clean_output(ctx, merged_output(&out, &err));
                 let code_line = match status.code() {
                     Some(code) => format!("exit code: {code}"),
                     None => "exit code: terminated by signal".to_string(),
@@ -316,7 +321,7 @@ impl Tool for BashTool {
                 let pid = child.id();
                 let (out, err) = (peek_captured(&out_reader.0), peek_captured(&err_reader.0));
                 let truncated = out.truncated || err.truncated;
-                let text = merged_output(&out, &err);
+                let text = clean_output(ctx, merged_output(&out, &err));
                 let body =
                     with_truncation_marker(reduce_output(text, body_budget(truncated)), truncated);
                 match owner.adopt(command, child, group, (out_reader, err_reader), prepared) {
@@ -343,7 +348,7 @@ impl Tool for BashTool {
                 group.disarm();
                 let (out, err) = settle_readers(out_reader, err_reader).await;
                 let truncated = out.truncated || err.truncated;
-                let text = merged_output(&out, &err);
+                let text = clean_output(ctx, merged_output(&out, &err));
                 let body =
                     with_truncation_marker(reduce_output(text, body_budget(truncated)), truncated);
                 // What the killed command got done before the deadline.
@@ -929,6 +934,16 @@ fn peek_captured(shared: &SharedCapture) -> Captured {
 
 fn take_captured(shared: &SharedCapture) -> Captured {
     std::mem::take(&mut *lock(shared))
+}
+
+/// `text` without the session's secrets. The engine hides them from the
+/// model and the log in any case; doing it here as well keeps them out of
+/// the saved full output, and a cut from leaving half of one.
+fn clean_output(ctx: &ToolCtx, text: String) -> String {
+    ctx.engine
+        .as_ref()
+        .and_then(|engine| engine.config.secrets.clean_text(&text))
+        .unwrap_or(text)
 }
 
 /// Merges captured streams: stdout, then stderr on its own line if non-empty.
