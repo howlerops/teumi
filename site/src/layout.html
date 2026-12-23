@@ -26,9 +26,10 @@
 {{body}}
 <footer class="foot">
   <div class="band">
-    <div class="den">{{art:sleep:4}}</div>
-    <p>Teumi sleeps when the tests pass.</p>
-    <nav aria-label="More"><a href="@install">Install</a><a href="@index">Docs</a><a href="@trouble">Something bit you?</a><a href="https://github.com/howlerops/teumi/issues">Issues</a></nav>
+    <button type="button" class="den" data-toy="out" aria-label="Wake Teumi">{{art:sleep:4}}</button>
+    <p><span class="in">Teumi sleeps when the tests pass.</span><span class="out">Teumi is out. Mind your ankles.</span></p>
+    <nav aria-label="More"><a href="@install">Install</a><a href="@index">Docs</a><a href="@trouble">Something bit you?</a><a href="https://github.com/howlerops/teumi/issues">Issues</a><b id="eggs" hidden></b></nav>
+    {{toys}}
   </div>
 </footer>
 <dialog id="search" aria-label="Search the docs">

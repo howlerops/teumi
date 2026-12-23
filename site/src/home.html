@@ -23,10 +23,12 @@ brew install howlerops/tap/teumi</code></pre></div>
     <div class="say" id="say" aria-live="polite"><strong>That's the code hydra.</strong> <span>Seven heads, and each one is a way coding agents let you down. Pick one and I'll bite it.</span></div>
     <div class="heads" id="heads" role="group" aria-label="The seven heads"></div>
   </div>
+  {{toys}}
 </section>
 
 <section class="hunt band" id="hunt">
   <h2>What Teumi does about each head</h2>
+  <p class="nudge">You can bite them down here too.</p>
   <div class="snap" aria-hidden="true">{{art:run1:6}}</div>
   <ol>
     <li id="head-1" data-short="It says it's done. It isn't."><div class="who">{{art:bug:3}}<h3>It says it's done. It isn't.</h3></div>
@@ -60,7 +62,8 @@ brew install howlerops/tap/teumi</code></pre></div>
         <button type="button" role="tab" id="tab-bug" aria-controls="job-bug" aria-selected="true">Fix a bug</button>
         <button type="button" role="tab" id="tab-loop" aria-controls="job-loop" aria-selected="false" tabindex="-1">Work until it passes</button>
         <button type="button" role="tab" id="tab-team" aria-controls="job-team" aria-selected="false" tabindex="-1">Split it five ways</button>
-      </div></div>
+      </div>
+      <button type="button" class="link" id="again">Play it again</button></div>
     <div class="term">
       <div role="tabpanel" id="job-bug" aria-labelledby="tab-bug" tabindex="0"><p class="you">the rate limiter refuses the first call after a reset</p>
 <p class="ok">read <b>src/limiter.js</b></p>
@@ -102,8 +105,16 @@ brew install howlerops/tap/teumi</code></pre></div>
   </div>
 </section>
 
+{{shots}}
+<section class="run" id="run">
+  <canvas aria-hidden="true"></canvas>
+  <div class="band">
+    <div><h2>The long hunt</h2><p>Bite the heads. Jump the half-finished work. Space, the up arrow or a tap makes Teumi jump, and holding it jumps higher.</p></div>
+    <div class="ctl"><button type="button" class="go" id="play">Play</button><p id="tally" role="status"></p></div>
+  </div>
+</section>
+
 <section class="score">
-  <div class="track" aria-hidden="true"><i class="runner"></i><i class="prey"></i></div>
   <div class="band">
     <div><h2>As good as oh-my-pi in our test, for a fifth less</h2>
     <p>We gave both agents the same 42 jobs in JavaScript, TypeScript, Rust and Go, and hidden tests did the marking. Claude Sonnet 5.5 led in both. Teumi handed the dull parts to the smaller Haiku 5.5, and most of the saving comes from that. It was a little slower.</p>
@@ -122,6 +133,7 @@ brew install howlerops/tap/teumi</code></pre></div>
   <div><h2>Why a fox?</h2>
   <p>In the Greek story, the Teumessian fox was the one that could never be caught. Our kit got the name, a gold band and a tail with circuits in it.</p>
   <p>The hydra was some other hero's problem. Cut off a head and two grew back, which is also how bugs work. So Teumi doesn't cut. Teumi eats.</p>
+  <p>It also left seven eggs somewhere in <a href="@index">the docs</a>. If you see one, step on it.</p>
   <p><a class="go" href="@first-hunt">Go on a first hunt</a></p></div>
 </section>
 </main>

@@ -2,7 +2,7 @@
 // Builds the site into site/dist. Needs Node 18 or newer and nothing else.
 //   node site/build.mjs            the site, one folder per page
 //   node site/build.mjs --single   also dist-single/index.html: every page in one file, for a private review copy
-import { readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync, existsSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { deflateSync } from 'node:zlib';
@@ -21,6 +21,24 @@ export const MENU = [
   ['Make it yours', ['rules', 'tools', 'config']],
   ['Look it up', ['commands', 'cli', 'keys', 'trouble']],
 ];
+
+// Pictures of the app, taken by hand into src/shots as <name>-dark.png and <name>-light.png.
+// The front page shows the ones that exist, and leaves the section out when there are none.
+// TEUMI_SITE_DRAFTS=<folder> fills the gaps with pictures that aren't final, and says so on the page.
+const SHOTS = [
+  ['chat', 'One job, start to end', 'The steps fold into one line. Open them when you want to see each one.'],
+  ['panel', 'With the side panel', 'In a wide window, what was done and what changed stay in view.'],
+  ['charts', 'An answer with charts', 'Bars, lines, tables and links, drawn in the terminal.'],
+  ['question', 'When it asks first', 'In ask mode, Teumi waits for your yes before it acts.'],
+  ['rewind', 'Going back', 'Pick a message, and take back the talk, the files or both.'],
+  ['trouble', 'When something fails', 'It says what went wrong in plain words and offers a way on.'],
+  ['settings', 'Settings', 'Every choice in one list, with what it is set to now.'],
+  ['sign-in', 'Signing in', 'Pick a provider and paste a key.'],
+  ['narrow', 'In a narrow window', 'The same job beside your editor, or on a phone.'],
+];
+// Seven eggs: the docs page, and which of its headings hides one.
+const EGGS = { 'first-hunt': 2, safety: 3, rewind: 4, 'long-hunts': 3, packs: 2, tools: 5, trouble: 2 };
+const TOYS = '<div class="toys" role="group" aria-label="Fun"><button type="button" data-toy="out" aria-pressed="false">Let Teumi out</button><button type="button" data-toy="sound" aria-pressed="false">Sound</button><button type="button" data-toy="still" aria-pressed="false">Hold still</button></div>';
 
 // ---- pixel art -------------------------------------------------------------
 export function sprites() {
@@ -99,7 +117,7 @@ function loadDocs() {
 
 export function build({ single = false } = {}) {
   const sheet = sprites(), docs = loadDocs(), order = MENU.flatMap(([, n]) => n);
-  const css = read(src('site.css')), js = read(src('site.js')), layout = read(src('layout.html'));
+  const css = read(src('site.css')), js = ['base', 'toys', 'hunt', 'run', 'pages'].map((f) => read(src(f + '.js'))).join('\n'), layout = read(src('layout.html'));
   const data = `const SPRITES=${JSON.stringify(sheet)};`;
   const img = (name) => `data:image/png;base64,${png(sheet, sheet.art[name]).toString('base64')}`;
   // {{art:name:scale}} puts a sprite in the page, sized in whole pixels.
@@ -107,6 +125,24 @@ export function build({ single = false } = {}) {
     const r = sheet.art[n]; if (!r) throw new Error('no sprite ' + n);
     return `<img class="px" src="${img(n)}" width="${r[0].length * s}" height="${r.length * s}" alt="">`;
   });
+
+  const shots = {}, drafts = process.env.TEUMI_SITE_DRAFTS;
+  const gallery = (inline) => {
+    const have = SHOTS.map(([name, label, about]) => {
+      const find = (dir) => dir ? ['dark', 'light'].map((t) => [t, join(dir, `${name}-${t}.png`)]).filter(([, f]) => existsSync(f)) : [];
+      const own = find(src('shots')), found = own.length ? own : find(drafts); if (!found.length) return;
+      const pics = found.map(([t, f]) => {
+        const b = readFileSync(f), file = `shots/${name}-${t}.png`; shots[file] = b;
+        return `<img src="${inline ? `data:image/png;base64,${b.toString('base64')}` : file}" width="${b.readUInt32BE(16)}" height="${b.readUInt32BE(20)}" loading="lazy" alt="${esc(label)}, in the ${t} theme"${found.length > 1 ? ` class="at-${t}"` : ''}>`;
+      }).join('');
+      return { name, label, about, pics, draft: !own.length };
+    }).filter(Boolean);
+    if (!have.length) return '';
+    const tabs = have.map((s, i) => `<button type="button" role="tab" id="tab-shot-${s.name}" aria-controls="shot-${s.name}" aria-selected="${!i}"${i ? ' tabindex="-1"' : ''}>${s.label}</button>`).join('');
+    const views = have.map((s, i) => `<figure role="tabpanel" id="shot-${s.name}" aria-labelledby="tab-shot-${s.name}"${i ? ' hidden' : ''}><div class="frame" tabindex="0">${s.pics}</div><figcaption>${s.about}${s.draft ? ' <b>From the next version, not final.</b>' : ''}</figcaption></figure>`).join('');
+    return `<section class="look band" id="look"><div class="intro"><h2>What you'll be looking at</h2><div role="tablist" aria-label="Pictures of Teumi" class="views">${tabs}</div></div><div>${views}</div></section>`;
+  };
+  const egg = (html, name) => { let n = 0; return html.replace(/<h2 id=/g, (m) => ++n === EGGS[name] ? `<button type="button" class="egg" data-egg="${name}" aria-label="A hydra egg" hidden></button>${m}` : m); };
 
   const anchors = {}, pages = [];
   pages.push({ path: '', id: 'home', title: 'Teumi, a coding agent with teeth', about: 'Teumi is a coding agent for your terminal. It reads your code, changes it, runs your tests and checks its own work.', html: read(src('home.html')), kind: 'home' });
@@ -121,7 +157,7 @@ export function build({ single = false } = {}) {
       html: `<div class="chase" aria-hidden="true"><i class="runner"></i><i class="prey"></i></div>
 <div class="docs"><details class="menu"><summary>All pages</summary><nav aria-label="Docs">${menu}</nav></details>
 <main id="main"><article><header class="lead"><div><h1>${esc(d.title)}</h1><p>${esc(d.about)}</p></div>{{art:${d.art || 'sit'}:3}}</header>
-${out.html}</article><nav class="next" aria-label="Previous and next page">${near(order[i - 1], 'prev')}${near(order[i + 1], 'next')}</nav>
+${egg(out.html, name)}</article><nav class="next" aria-label="Previous and next page">${near(order[i - 1], 'prev')}${near(order[i + 1], 'next')}</nav>
 <p class="edit"><a href="${REPO}/blob/main/site/src/docs/${name}.md">Something wrong on this page? Fix it on GitHub</a></p></main>
 <aside class="toc">${out.heads.length > 1 ? `<h2>On this page</h2><ul>${out.heads.map((h) => `<li><a href="@${name}#${h.id}">${esc(h.text)}</a></li>`).join('')}</ul>` : ''}</aside></div>`,
     });
@@ -138,9 +174,10 @@ ${out.html}</article><nav class="next" aria-label="Previous and next page">${nea
     return `href="${base(from)}${to}${h ? `#${h}` : ''}"`;
   });
   const base = (p) => p.kind === 'lost' ? '/' : p.path ? '../'.repeat(p.path.split('/').length - 1) : './';
-  const shell = (p, body, extra) => layout
+  const shell = (p, body, extra, inline) => layout
     .replace('{{title}}', () => esc(p.title)).replace('{{about}}', () => esc(p.about)).replace('{{kind}}', () => p.kind)
-    .replace('{{head}}', () => extra.head).replace('{{scripts}}', () => extra.scripts).replace('{{body}}', () => body);
+    .replace('{{head}}', () => extra.head).replace('{{scripts}}', () => extra.scripts).replace('{{body}}', () => body)
+    .replaceAll('{{toys}}', () => TOYS).replace('{{shots}}', () => gallery(inline));
 
   const dist = join(here, 'dist'), files = {};
   for (const p of pages) {
@@ -151,6 +188,7 @@ ${out.html}</article><nav class="next" aria-label="Previous and next page">${nea
     })), p, false);
     files[p.path.endsWith('.html') ? p.path : p.path + 'index.html'] = html;
   }
+  Object.assign(files, shots);
   files['site.css'] = css;
   files['site.js'] = `{\n${data}\n${js}\n}\n`;
   files['search.json'] = JSON.stringify(search);
@@ -169,7 +207,7 @@ ${out.html}</article><nav class="next" aria-label="Previous and next page">${nea
     const out = link(art(shell({ ...home, title: 'Teumi site' }, body, {
       head: `<meta name="claude:search" content="A private review copy of the Teumi website: a playful pixel-art front page where a fox bites the heads of a code hydra, and nineteen pages of documentation for the Teumi coding agent. Browse the pages, search the docs, play with the front page.">\n<style>${css}</style>`,
       scripts: `<script>{\nconst SEARCH=${JSON.stringify(search).replace(/</g, '\\u003c')};\n${data}\n${js}\n}</script>`,
-    })), home, true);
+    }, true)), home, true);
     mkdirSync(join(here, 'dist-single'), { recursive: true });
     writeFileSync(join(here, 'dist-single', 'index.html'), out);
   }

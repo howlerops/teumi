@@ -16,7 +16,11 @@ It needs Node 18 or newer (20 or newer on Linux, to rebuild as you save).
 | `src/home.html` | the front page |
 | `src/docs/*.md` | the docs, one file per page; the menu is `MENU` in `build.mjs` |
 | `src/sprites.txt` | all the pixel art, one letter per pixel |
-| `src/site.js` | the hunt on the front page, tabs, copy, search |
+| `src/base.js` | what the other scripts share: sprites, day and night, tabs, copy |
+| `src/toys.js` | sound, the fox that follows the pointer, the seven eggs |
+| `src/hunt.js`, `src/run.js` | the scene and the small game on the front page |
+| `src/pages.js` | the fox above the docs, the typed-out jobs, search |
+| `src/shots/` | pictures of the app, see `SHOTS` in `build.mjs`; none yet, so that part is left out |
 | `src/site.css`, `src/layout.html` | the look, and what every page shares |
 
 In the docs, link to a page with `[text](@page)` or `[text](@page#part)`. A wrong
@@ -26,6 +30,10 @@ or a warning.
 The slash command page is read from `app/src/slash.rs` and
 `crates/teumi-view/src/slash.rs`. When a command is added there, the build asks for
 it to be put in one of the `GROUPS` in `build.mjs`.
+
+Everything that moves stops when the system asks for less motion, or with the
+"Hold still" switch. Sound is off until someone turns it on. Eggs are placed by `EGGS`
+in `build.mjs`.
 
 Two typefaces are the only thing loaded from elsewhere (Google Fonts). Nothing here
 is hosted yet, and no workflow builds it.
