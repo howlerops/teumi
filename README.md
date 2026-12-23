@@ -194,10 +194,10 @@ failed rename puts back whatever was already swapped, so an upgrade never leaves
 The archive is checked against the release's `SHA256SUMS` (SHA-256) before anything
 is extracted or replaced; a missing manifest, a missing entry, a malformed manifest or
 a digest mismatch aborts the upgrade and leaves the installed binaries untouched.
-This catches a corrupted or truncated download and an archive replaced without the
-manifest changing. It does NOT protect against an attacker who can replace both the
-archive and `SHA256SUMS` in the release; that needs signed releases, which this project
-does not have yet. The same checks hold for an update that downloads itself. Downgrades are refused, and redirects are followed only to https.
+`SHA256SUMS` in turn has to be signed with the key the running `teumi` knows, so that
+whoever can change a release's files still cannot get them installed; `install.sh` checks
+the same signature where `ssh-keygen` is there. v0.1.8 and older are not signed and do not
+check. How the key is kept: [docs/RELEASING.md](docs/RELEASING.md). The same checks hold for an update that downloads itself. Downgrades are refused, and redirects are followed only to https.
 When the latest release is the version already running but `teumi-app-tui` cannot
 be found, `teumi upgrade` installs that release again to repair the install.
 

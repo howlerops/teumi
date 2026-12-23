@@ -13,6 +13,11 @@ set -euo pipefail
 
 REPO="howlerops/teumi"
 FALLBACK_REPO="jbeck018/modron"
+# The key releases are signed with: the line of packaging/release-key.pub (a
+# test compares the two). Empty: no key yet, and signatures are not checked.
+RELEASE_KEY=""
+# v0.1.8 is older than the key; this is the digest of its SHA256SUMS.
+UNSIGNED_SUMS="4f15bb518c2b64219972ee2e1b49b41efef2adba44d3583fc33d0b0376a45db6"
 # TEUMI_* wins; the pre-rename MODRON_* names still work.
 INSTALL_DIR="${TEUMI_INSTALL_DIR:-${MODRON_INSTALL_DIR:-$HOME/.local/bin}}"
 
@@ -84,6 +89,25 @@ pick_sum_line() {
   ' "$1" > "$2"
 }
 
+# Fails unless $WORKDIR_DL/SHA256SUMS, from the release at $1, is signed with
+# $RELEASE_KEY. Says so where this machine cannot check it.
+check_signature() {
+  [ -n "$RELEASE_KEY" ] || return 0
+  local sums="$WORKDIR_DL/SHA256SUMS" tool
+  if ! curl -fsSL --proto '=https' --proto-redir '=https' -o "$sums.sig" "$1/SHA256SUMS.sig" 2>/dev/null; then
+    tool="$(sha256_tool)"
+    case "$($tool < "$sums")" in "$UNSIGNED_SUMS "*) return 0 ;; esac
+    fail "this release is not signed - refusing to install it"
+  fi
+  if ! command -v ssh-keygen >/dev/null 2>&1; then
+    info "note: no ssh-keygen here, so the release's signature was not checked"
+    return 0
+  fi
+  printf 'teumi %s\n' "$RELEASE_KEY" > "$WORKDIR_DL/signers"
+  ssh-keygen -Y verify -f "$WORKDIR_DL/signers" -I teumi -n teumi-release -s "$sums.sig" < "$sums" >/dev/null 2>&1 \
+    || fail "the release is not signed with Teumi's key - refusing to install it"
+}
+
 # Try the release binary. Only "no release for this platform" (HTTP 404)
 # or a missing curl falls through to the next candidate and finally to the
 # source build; a checksum mismatch or a broken archive is fatal - never
@@ -109,6 +133,7 @@ if command -v curl >/dev/null 2>&1; then
         SHA_TOOL="$(sha256_tool)"
         curl -fsSL --proto '=https' --proto-redir '=https' -o "$WORKDIR_DL/SHA256SUMS" "$SUMS_URL" \
           || fail "release has no SHA256SUMS ($SUMS_URL) - refusing to install an unverified binary"
+        check_signature "$BASE"
         pick_sum_line "$WORKDIR_DL/SHA256SUMS" "$WORKDIR_DL/$ARCHIVE.sha256" \
           || fail "SHA256SUMS is malformed or does not list $ARCHIVE exactly once - refusing to install"
         (cd "$WORKDIR_DL" && $SHA_TOOL -c "$ARCHIVE.sha256" >/dev/null) \

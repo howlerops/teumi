@@ -5,9 +5,10 @@
 //! `SHA256SUMS`, verifies the archive digest (see `crate::checksums`), and only
 //! then extracts it and replaces the running binary (backup kept).
 //!
-//! Verification detects a corrupted or truncated download and an archive
-//! swapped without `SHA256SUMS` changing. It does NOT detect an attacker who
-//! can replace both files in the release; that needs signed releases.
+//! `SHA256SUMS` itself must carry a signature by a key this build knows
+//! (`crate::signature`), so that whoever can replace the release's files still
+//! cannot get them installed. A build that knows no key checks the digest
+//! alone, which detects a broken download and no more.
 //!
 //! Every binary the release archive ships (`teumi` and `teumi-app-tui`,
 //! see release.yml) is installed together: both must be in the archive and
@@ -45,6 +46,8 @@ use std::path::{Path, PathBuf};
 
 /// The asset name of the checksum manifest the release workflow uploads.
 pub const SUMS_ASSET: &str = "SHA256SUMS";
+/// The signature over it.
+pub const SIGNATURE_ASSET: &str = "SHA256SUMS.sig";
 /// Redirect hops allowed for a download (reqwest's own default).
 const MAX_REDIRECTS: usize = 10;
 
@@ -185,6 +188,8 @@ pub struct Release {
     pub archive_url: String,
     /// API URL of the `SHA256SUMS` asset from the same release.
     pub sums_url: String,
+    /// API URL of its signature, where the release has one.
+    pub signature_url: Option<String>,
 }
 
 /// Pick the archive and `SHA256SUMS` assets out of a release JSON body.
@@ -226,6 +231,7 @@ pub fn release_from_json(body: &Value, archive_names: &[&str]) -> anyhow::Result
         archive_name: archive_name.to_string(),
         archive_url,
         sums_url,
+        signature_url: asset_url(SIGNATURE_ASSET),
     })
 }
 
@@ -372,14 +378,14 @@ async fn fetch_asset(url: &str) -> anyhow::Result<reqwest::Response> {
     Ok(response)
 }
 
-/// Download the release's `SHA256SUMS`, capped at `MAX_SUMS_BYTES`.
-async fn download_sums(url: &str) -> anyhow::Result<String> {
+/// Download `SHA256SUMS` or its signature, capped at `MAX_SUMS_BYTES`.
+async fn download_text(url: &str) -> anyhow::Result<String> {
     let mut response = fetch_asset(url).await?;
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         push_sums_chunk(&mut body, &chunk)?;
     }
-    String::from_utf8(body).map_err(|_| anyhow!("{SUMS_ASSET} is not valid UTF-8"))
+    String::from_utf8(body).map_err(|_| anyhow!("the release's checksums are not valid UTF-8"))
 }
 
 /// Stream the archive to `path`. Returns the byte count.
@@ -426,7 +432,16 @@ async fn download_and_install(
 /// Download the release into `staging`, verify it against its `SHA256SUMS`
 /// and unpack it there.
 pub async fn download(staging: &Path, release: &Release) -> anyhow::Result<Files> {
-    let sums = download_sums(&release.sums_url).await?;
+    let sums = download_text(&release.sums_url).await?;
+    if crate::signature::wanted() {
+        let url = release.signature_url.as_deref().ok_or_else(|| {
+            anyhow!(
+                "release {} is not signed - nothing was changed",
+                release.tag
+            )
+        })?;
+        crate::signature::verify(&sums, &download_text(url).await?)?;
+    }
     let archive_path = staging.join("teumi.tar.gz");
     download_archive(&release.archive_url, &archive_path).await?;
     let files = unpack_verified(staging, &archive_path, &release.archive_name, &sums)?;

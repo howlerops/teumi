@@ -28,6 +28,7 @@ mod mcp_admin;
 mod mcp_preset;
 mod mcp_trust;
 mod secret;
+mod signature;
 mod toolbench;
 pub mod update;
 pub mod upgrade;

@@ -100,4 +100,28 @@ fi
 grep -q "checksum mismatch" "$ROOT/out.txt" || fail "no checksum message"
 [ ! -e "$INSTALL/teumi" ] || fail "tampered archive was installed"
 echo "ok: checksum mismatch refuses to install"
+# 6. With a release key in the script, only a release signed with it installs.
+if command -v ssh-keygen >/dev/null 2>&1; then
+  for who in ours theirs; do ssh-keygen -q -t ed25519 -N '' -C "$who" -f "$ROOT/$who"; done
+  sed "s|^RELEASE_KEY=.*|RELEASE_KEY=\"$(cat "$ROOT/ours.pub")\"|" "$INSTALL_SH" > "$ROOT/install-signed.sh"
+  INSTALL_SH="$ROOT/install-signed.sh"
+  FIXTURES="$ROOT/f6"; make_release howlerops_teumi teumi
+  SUMS="$FIXTURES/howlerops_teumi/SHA256SUMS"
+  refused() {
+    if PATH="$ROOT/bin:$PATH" FIXTURES="$FIXTURES" TEUMI_INSTALL_DIR="$ROOT/i6" bash "$INSTALL_SH" >"$ROOT/out.txt" 2>&1; then
+      fail "$1 was installed"
+    fi
+    grep -q "not signed" "$ROOT/out.txt" || { cat "$ROOT/out.txt" >&2; fail "$1: no word about the signature"; }
+    [ ! -e "$ROOT/i6/teumi" ] || fail "$1 left a binary"
+  }
+  refused "an unsigned release"
+  ssh-keygen -q -Y sign -f "$ROOT/theirs" -n teumi-release "$SUMS" 2>/dev/null
+  refused "a release signed by someone else"
+  rm "$SUMS.sig"; ssh-keygen -q -Y sign -f "$ROOT/ours" -n teumi-release "$SUMS" 2>/dev/null
+  INSTALL="$ROOT/i6"; run_install "signed release"
+  [ "$("$INSTALL/teumi")" = "teumi 9.9.9" ] || fail "signed release not installed"
+  echo "ok: only a release signed with the key installs"
+else
+  echo "skip: no ssh-keygen, signatures not tested"
+fi
 echo "all install.sh checks passed"

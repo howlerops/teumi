@@ -1775,11 +1775,13 @@ version = "0.1.8"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "clap",
  "dirs",
  "jiff",
  "libc",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
