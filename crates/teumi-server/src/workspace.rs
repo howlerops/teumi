@@ -8,20 +8,13 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use teumi_core::skills::SkillSettings;
-use teumi_core::{estimate_tokens, Engine};
+use teumi_core::{estimate_tokens, Engine, McpState};
 use teumi_protocol::{CommandWire, SkillWire, StyleWire};
 
 /// A description on the wire, at most (chars).
 const SUMMARY_CHARS: usize = 160;
 
-/// What a rebuilt engine carries, plus the MCP counts for the note.
-pub struct WorkspaceReload {
-    pub engine: Engine,
-    pub mcp_servers: usize,
-    pub mcp_tools: usize,
-}
-
-type ReloadFuture = Pin<Box<dyn Future<Output = anyhow::Result<WorkspaceReload>> + Send>>;
+type ReloadFuture = Pin<Box<dyn Future<Output = anyhow::Result<Engine>> + Send>>;
 
 /// Rebuilds the engine from config.toml, the agent files and freshly started
 /// MCP servers (set by `teumi serve`).
@@ -109,18 +102,28 @@ pub async fn reload(hub: &SessionHub, dir: &Path) -> anyhow::Result<String> {
         .workspace_reloader()
         .ok_or_else(|| anyhow::anyhow!("this server cannot reload; restart it instead"))?;
     let fresh = (reloader.0)().await?;
-    hub.apply_workspace(&fresh.engine);
-    let skills = fresh.engine.config.skills.list(dir).len();
-    let home = fresh.engine.config.skills.home();
+    hub.apply_workspace(&fresh);
+    let skills = fresh.config.skills.list(dir).len();
+    let home = fresh.config.skills.home();
     let commands = teumi_core::context::project_command_names(dir, home).len();
-    let agents = fresh.engine.config.personas.len();
+    let agents = fresh.config.personas.len();
     let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    let mcp = fresh.tools.mcp();
+    let ready = mcp.servers().into_iter().filter_map(|s| match s.state {
+        McpState::Ready { tools, .. } => Some(tools.len()),
+        _ => None,
+    });
+    let ready: Vec<usize> = ready.collect();
+    let starting = match mcp.starting() {
+        names if names.is_empty() => String::new(),
+        names => format!(" Still starting: {}.", names.join(", ")),
+    };
     Ok(format!(
-        "reloaded: {}, {}, {}, {} ({}). Rules and AGENTS.md are read at every task.",
+        "reloaded: {}, {}, {}, {} ({}).{starting} Rules and AGENTS.md are read at every task.",
         count(skills, "skill"),
         count(commands, "command"),
         count(agents, "agent"),
-        count(fresh.mcp_servers, "MCP server"),
-        count(fresh.mcp_tools, "tool"),
+        count(ready.len(), "MCP server"),
+        count(ready.iter().sum(), "tool"),
     ))
 }

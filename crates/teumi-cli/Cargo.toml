@@ -41,4 +41,5 @@ ring = "0.17"
 tempfile.workspace = true
 
 [dev-dependencies]
+teumi-protocol = { path = "../teumi-protocol", version = "0.1.0" }
 async-trait.workspace = true

@@ -1154,16 +1154,21 @@ if (!want('WIN')) {
 } else if (!tuiFresh) {
   skipScenario('WIN', 'terminal windows side by side', existsSync(TUI_BIN) ? 'teumi-app-tui is older than app/src' : 'teumi-app-tui not built');
 } else {
-  await scenario('WIN', 'three terminal windows opened together (two in one folder) run at once; closing one leaves the others working', async (s) => {
+  await scenario('WIN', 'five terminal windows opened together (three in one folder) run at once, with MCP servers that never answer or run once; closing one leaves the others working', async (s) => {
     const home = join(SCRATCH, 'h-win');
     const [shared, other] = ['shared', 'other'].map((d) => join(home, d));
     for (const d of [shared, other]) mkdirSync(d, { recursive: true });
     // Bare `teumi` runs in yolo; the windows here wait on an approval.
     mkdirSync(join(home, '.config', 'teumi'), { recursive: true });
-    writeFileSync(join(home, '.config', 'teumi', 'config.toml'), '[permissions]\nmode = "ask"\n');
+    // Two MCP servers: one never answers, one runs for a single window (the
+    // others' copies wait). Neither holds a window up.
+    const mcp = (name, script) => `[mcp.servers.${name}]\ncommand = "sh"\nargs = ["-c", ${JSON.stringify(script)}]\n`;
+    writeFileSync(join(home, '.config', 'teumi', 'config.toml'), '[permissions]\nmode = "ask"\n'
+      + mcp('hung', 'cat > /dev/null')
+      + mcp('single', `mkdir '${join(home, 'one')}' && exit 1; cat > /dev/null`));
     const cfgPath = join(SCRATCH, 'tui-windows.cfg.json');
     const out = join(SCRATCH, 'tui-windows.json');
-    writeFileSync(cfgPath, JSON.stringify({ teumi: TEUMI, app: TUI_BIN, home, cwds: [shared, shared, other], out }));
+    writeFileSync(cfgPath, JSON.stringify({ teumi: TEUMI, app: TUI_BIN, home, cwds: [shared, shared, shared, other, other], out }));
     const run = spawnSync('python3', ['-I', join(REPO, 'e2e/tui_windows.py'), cfgPath], { timeout: 170000, encoding: 'utf8' });
     if (!existsSync(out)) throw new Error(`pty driver produced no output: ${run.stderr || run.error}`);
     const r = JSON.parse(readFileSync(out, 'utf8'));
@@ -1177,10 +1182,11 @@ if (!want('WIN')) {
     // One transcript per window, each with its own task only.
     const store = join(home, '.teumi', 'sessions');
     const logs = readdirSync(store).filter((f) => f.endsWith('.jsonl')).map((f) => readFileSync(join(store, f), 'utf8'));
-    for (let n = 0; n < 3; n++) {
+    for (let n = 0; n < 5; n++) {
       s.check(logs.filter((l) => l.includes(`task of window ${n}`)).length === 1, `window ${n}'s task is not in exactly one transcript`);
     }
-    s.check(logs.length === 3, `${logs.length} transcripts for 3 windows`);
+    s.check(logs.length === 5, `${logs.length} transcripts for 5 windows`);
+    s.check(r.seconds < 20, `a window took long to open: ${r.seconds} s`);
   });
 }
 
