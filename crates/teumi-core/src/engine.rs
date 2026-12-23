@@ -653,7 +653,11 @@ const REVIEW_LIST_MAX_BYTES: usize = 4 * 1024 * 1024;
 ///
 /// A `git` that waits on a drive that does not answer is given up after
 /// [`REVIEW_DIFF_TIMEOUT`].
-async fn git_stdout(dir: &std::path::Path, args: &[&str], cap: usize) -> Option<Vec<u8>> {
+pub(crate) async fn git_stdout(
+    dir: &std::path::Path,
+    args: &[&str],
+    cap: usize,
+) -> Option<Vec<u8>> {
     folder_answers(dir).await.ok()?;
     tokio::time::timeout(REVIEW_DIFF_TIMEOUT, git_stdout_unbounded(dir, args, cap))
         .await
@@ -763,13 +767,20 @@ async fn committed_paths_since(dir: &std::path::Path, head: &str) -> Vec<String>
 }
 
 async fn git_diff_text(dir: &std::path::Path) -> Option<String> {
+    working_diff(dir, REVIEW_DIFF_MAX_BYTES)
+        .await
+        .map(truncate_review_diff)
+}
+
+/// [`git_diff_text`] without its marker: about `cap` bytes of tracked changes,
+/// then the new files.
+pub(crate) async fn working_diff(dir: &std::path::Path, cap: usize) -> Option<String> {
     let read = async {
-        let tracked =
-            match git_stdout(dir, &["diff", "--no-color", "HEAD"], REVIEW_DIFF_MAX_BYTES).await {
-                Some(text) => text,
-                // No HEAD yet (a repository without commits): plain diff.
-                None => git_stdout(dir, &["diff", "--no-color"], REVIEW_DIFF_MAX_BYTES).await?,
-            };
+        let tracked = match git_stdout(dir, &["diff", "--no-color", "HEAD"], cap).await {
+            Some(text) => text,
+            // No HEAD yet (a repository without commits): plain diff.
+            None => git_stdout(dir, &["diff", "--no-color"], cap).await?,
+        };
         let mut text = String::from_utf8_lossy(&tracked).into_owned();
         let base = dir.to_path_buf();
         let excludes = fsguard::run_within(dir, REVIEW_DIFF_TIMEOUT, move || {
@@ -809,10 +820,7 @@ async fn git_diff_text(dir: &std::path::Path) -> Option<String> {
         }
         Some(text)
     };
-    let text = tokio::time::timeout(REVIEW_DIFF_TIMEOUT, read)
-        .await
-        .ok()??;
-    Some(truncate_review_diff(text))
+    tokio::time::timeout(REVIEW_DIFF_TIMEOUT, read).await.ok()?
 }
 
 /// Finish-gate bound: verification feedback rounds before the run may end

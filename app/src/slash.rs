@@ -17,8 +17,8 @@ use std::borrow::Cow;
 use std::sync::Mutex;
 
 use teumi_mobile_core::view::{
-    learn_task, plan_task, PROJECT_COMMAND_ABOUT, REVIEW_TASK, SECRET_INLINE_NOTE,
-    SLASH_NEEDS_ARG_PREFIX, SLASH_UNKNOWN_LABEL,
+    learn_task, plan_task, PROJECT_COMMAND_ABOUT, SECRET_INLINE_NOTE, SLASH_NEEDS_ARG_PREFIX,
+    SLASH_UNKNOWN_LABEL,
 };
 use teumi_mobile_core::{ApprovalModeWire, Effort, Phase, SandboxPolicy};
 use teumi_protocol::{CommandWire, MIN_CONTEXT_LIMIT};
@@ -95,11 +95,6 @@ pub fn project_entries(names: &[CommandWire]) -> Vec<Entry> {
 /// `/compact`, `/effort`, `/plan` and `/build` moved into
 /// `teumi_view::slash::SLASH_COMMANDS`, so every client lists them.
 pub const LOCAL: &[Entry] = &[
-    Entry {
-        name: Cow::Borrowed("review"),
-        usage: Cow::Borrowed("/review"),
-        about: Cow::Borrowed("review the working diff"),
-    },
     Entry {
         name: Cow::Borrowed("learn"),
         usage: Cow::Borrowed("/learn [title]"),
@@ -346,7 +341,8 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "reasoning" | "thinking" => UiAction::ToggleReasoning,
         "plan" if args.is_empty() => UiAction::SetPhase(Phase::Plan),
         "plan" => UiAction::Plan(plan_task(args)),
-        "review" | "code-review" => UiAction::Send(REVIEW_TASK.to_string()),
+        "review" | "code-review" => UiAction::Review(args.to_string()),
+        "diff" => UiAction::Nav(NavStep::OpenDiff(args.to_string())),
         "btw" if args.is_empty() => UiAction::ShowSide(true),
         "btw" => UiAction::AskSide(args.to_string()),
         "subtask" if args.is_empty() => usage("subtask"),
@@ -747,7 +743,9 @@ mod tests {
         assert_eq!(run("/goal ship it"), UiAction::SetGoal("ship it".into()));
         assert_eq!(run("/goal"), UiAction::SetGoal(String::new()));
         assert_eq!(run("/agent reviewer"), UiAction::SetPersona("reviewer".into()));
-        assert_eq!(run("/review"), UiAction::Send(REVIEW_TASK.into()));
+        assert_eq!(run("/review"), UiAction::Review(String::new()));
+        assert_eq!(run("/diff main"), UiAction::Nav(NavStep::OpenDiff("main".into())));
+        assert_eq!(run("/code-review security 12"), UiAction::Review("security 12".into()));
         assert_eq!(run("/plan add tests"), UiAction::Plan(plan_task("add tests")));
         assert_eq!(run("/plan"), UiAction::SetPhase(Phase::Plan));
         assert_eq!(run("/btw why"), UiAction::AskSide("why".into()));
