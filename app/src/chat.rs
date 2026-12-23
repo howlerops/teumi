@@ -28,6 +28,7 @@ use nsh_core::prelude::*;
 use nsh_platform_tui::{Input, Modifiers};
 use teumi_mobile_core::view::{idle_hint, spinner_frame, RUNNING_HINT};
 use teumi_mobile_core::view::{scrolled_up_hint, NEW_OUTPUT_BELOW_LABEL, NO_TOOLS_NOTE};
+use teumi_mobile_core::view::{SIDE_CLOSE_LABEL, SIDE_TITLE, SIDE_WAITING};
 use teumi_mobile_core::Attachment;
 use teumi_mobile_core::{
     parse_shell_input, ApprovalModeWire, Effort, Phase, RenderedRow, SandboxPolicy,
@@ -245,6 +246,16 @@ pub enum UiAction {
     },
     /// `/reload`: config, agents and MCP servers, without a restart.
     Reload,
+    /// `/btw <question>`: ask on the side (see `RemoteClient::ask_side`).
+    AskSide(String),
+    /// Bare `/btw`, and Esc in it: the side conversation, or the transcript.
+    ShowSide(bool),
+    /// `/recap`, `/handoff [focus]`, `/subtask <task>`; `/pause` holds the
+    /// session, or lets it go on.
+    Recap,
+    Handoff(Option<String>),
+    Subtask(String),
+    Pause,
     /// `/exit`, `/quit`, `/q`: leave the app. The host sets the quit flag
     /// ([`quit_requested`]) and the terminal loop exits; never sent on.
     Exit,
@@ -655,6 +666,8 @@ pub struct KeyFacts {
     pub confirming: bool,
     /// Whether a turn is running (Esc interrupts it).
     pub running: bool,
+    /// The side conversation (`/btw`) is in place of the transcript.
+    pub side: bool,
     /// Whether a sent input is recalled into the composer.
     pub recalling: bool,
     /// How many sent inputs can be recalled.
@@ -987,7 +1000,7 @@ pub fn submit_action(task: &str) -> UiAction {
 }
 
 /// Esc, in precedence order: a pending approval is denied (its last option); a pending plan stays pending; open command suggestions
-/// close; a running turn is interrupted; an idle composer with text is
+/// close; an open side conversation closes; a running turn is interrupted; an idle composer with text is
 /// cleared; a scrolled-up transcript returns to the live tail; otherwise
 /// nothing happens (staged image chips are never cleared by Esc).
 fn escape_route(facts: &KeyFacts, draft: &str) -> Routed {
@@ -1003,7 +1016,11 @@ fn escape_route(facts: &KeyFacts, draft: &str) -> Routed {
     if facts.slash_len > 0 {
         return Routed::Nav(NavStep::SlashHide);
     }
-    if facts.running {
+    // Esc leaves the side conversation; the run beside it goes on.
+    if facts.side && draft.is_empty() {
+        return Routed::Action(UiAction::ShowSide(false));
+    }
+    if facts.running && !facts.side {
         return Routed::Action(UiAction::Interrupt);
     }
     if !draft.is_empty() {
@@ -1372,6 +1389,8 @@ pub struct Model {
     /// bar colours them). Empty: the bar shows `status_line` as one part.
     pub status_parts: Vec<teumi_mobile_core::view::StatusPart>,
     pub lines: Vec<Line>,
+    /// `lines` are the side conversation's (`/btw`), not the transcript.
+    pub side: bool,
     pub streaming: String,
     pub approval: Option<Approval>,
     /// Messages held for the next run, front first (the queue chips).
@@ -1415,7 +1434,40 @@ pub struct Model {
 
 impl Model {
     pub fn from_snapshot(s: &ViewModelSnapshot) -> Self {
+        let model = Self::of_transcript(s);
+        match &s.side {
+            Some(side) => model.with_side(side),
+            None => model,
+        }
+    }
+
+    /// The side conversation (`/btw`) in place of the transcript and of what
+    /// the run beside it streams. What waits for an answer stays.
+    fn with_side(self, side: &teumi_mobile_core::view::SideView) -> Self {
+        let mut lines = transcript_lines(&side.rows);
+        if !WEB_CONTROLS {
+            lines = terminal_turns(lines, &side.rows);
+        }
+        if side.waiting {
+            lines.push(Line::new(Style::Dim, SIDE_WAITING));
+        }
         Self {
+            lines,
+            side: true,
+            streaming: String::new(),
+            reasoning: String::new(),
+            todo: Vec::new(),
+            turn_summary: None,
+            swarm_rows: Vec::new(),
+            pending_steers: Vec::new(),
+            hint: String::new(),
+            ..self
+        }
+    }
+
+    fn of_transcript(s: &ViewModelSnapshot) -> Self {
+        Self {
+            side: false,
             attachments: staged_labels(),
             goal: teumi_mobile_core::view::goal_label(&s.goal),
             spinner: spinner_text(s.running, ANIM_TICK.load(Ordering::SeqCst)),
@@ -1925,6 +1977,8 @@ pub struct Host {
     queued: usize,
     /// Whether a turn is running (Esc interrupts it).
     running: bool,
+    /// Whether the side conversation is open (Esc closes it).
+    side: bool,
     /// Rows the snapshot held at the last push (new output while scrolled).
     seen_rows: usize,
     nav: Nav,
@@ -1980,6 +2034,7 @@ pub fn link() -> (Host, Client) {
             plan_pending: false,
             queued: 0,
             running: false,
+            side: false,
             seen_rows: 0,
             nav: Nav::default(),
             portal: VecDeque::new(),
@@ -2016,6 +2071,11 @@ impl Host {
         self.plan_pending = snapshot.plan_pending.is_some();
         self.queued = snapshot.queued.len();
         self.running = snapshot.running;
+        if self.side != snapshot.side.is_some() {
+            self.side = !self.side;
+            // The other text opens at its newest row.
+            self.scroll(ScrollStep::Bottom);
+        }
         self.tool_len = snapshot.tool_detail.len();
         if self.tool_len == 0 {
             self.tool_panel = None;
@@ -2446,6 +2506,7 @@ impl Host {
             agent_transcript: self.nav.agent_transcript(),
             confirming: self.nav.confirming(),
             running: self.running,
+            side: self.side,
             recalling: history_pos().is_some(),
             history_len: HISTORY.lock().map(|h| h.len()).unwrap_or(0),
             auth_keying: self.nav.auth_keying(),
@@ -3387,6 +3448,31 @@ fn live_column(child: impl IntoElement) -> AnyElement {
 /// The tool detail panel. On the web it is a card: the title in caption type,
 /// the detail rows in mono and indented (DESIGN.md). The terminal's rows are
 /// unchanged.
+/// The line above the side conversation (`/btw`): what it is, and the way
+/// back to the transcript.
+fn side_title(actions: UnboundedSender<UiAction>) -> AnyElement {
+    let close = move || {
+        let _ = actions.send(UiAction::ShowSide(false));
+    };
+    if WEB_CONTROLS {
+        let back = ui::button(SIDE_CLOSE_LABEL, ui::Variant::Outline, ui::Size::Sm, close);
+        return ui::gutter(view().flex_row().items_center().gap(px(8.0)).h(px(SIDE_TITLE_H)))
+            .child(ui::caption(SIDE_TITLE).flex_1())
+            .child(back)
+            .into_element();
+    }
+    view()
+        .on_press(close)
+        .child(
+            text(format!("{SIDE_TITLE} \u{b7} esc goes back"))
+                .text_color(move || token_ink("warning")),
+        )
+        .into_element()
+}
+
+/// The web height of [`side_title`].
+pub(crate) const SIDE_TITLE_H: f32 = 40.0;
+
 fn tool_panel(model: Signal<Model>, nav: Signal<NavView>) -> AnyElement {
     let top = move || nav.with(|n| n.tool_panel.unwrap_or(0));
     if WEB_CONTROLS {
@@ -3839,6 +3925,13 @@ pub fn screen(
             if !task.is_empty() {
                 record_sent(&task);
             }
+            // With the side conversation open, words are its next question.
+            if model.with(|m| m.side) && !task.starts_with('/') {
+                if !task.is_empty() {
+                    let _ = actions.send(UiAction::AskSide(task));
+                }
+                return;
+            }
             // A pending approval and plain text: deny the call and steer.
             // Slash commands and `!` shell lines keep their own meaning.
             let action = if model.with(|m| m.approval.is_some())
@@ -3925,6 +4018,10 @@ pub fn screen(
         move || nav.with(|n| n.new_below) && offset_now.get() > 0,
         move || text(NEW_OUTPUT_BELOW_LABEL).text_color(move || token_ink("warning")),
     );
+    let side_panel = when(move || model.with(|m| m.side), {
+        let actions = actions.clone();
+        move || side_title(actions.clone())
+    });
     let agent_panel = when(move || nav.with(|n| n.screen == Screen::Agent), {
         let actions = actions.clone();
         move || crate::screens::agent_panel(nav, actions.clone())
@@ -3934,6 +4031,7 @@ pub fn screen(
             .flex_col()
             .size_full()
             .child(agent_panel)
+            .child(side_panel)
             .child(list)
             .child(scroll_hint)
             .child(new_below)
@@ -3969,6 +4067,7 @@ pub fn screen(
         .flex_col()
         .size_full()
         .child(agent_panel)
+        .child(side_panel)
         .child(list)
         .child(scroll_hint)
         .child(new_below)
@@ -4390,6 +4489,7 @@ mod tests {
         agent_transcript: None,
         confirming: false,
         running: false,
+        side: false,
         recalling: false,
         history_len: 0,
         tool_panel: false,

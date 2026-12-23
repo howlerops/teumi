@@ -1052,20 +1052,26 @@ async fn delegate_owned_inner(
     }
     .await;
     if owner.background {
-        if let Some(sink) = parent.config.on_tool_event.as_ref() {
-            let (ok, brief) = match &outcome {
-                Ok(report) => (!report.killed, report.brief.clone()),
-                Err(e) => (false, e.to_string()),
-            };
-            sink(crate::ToolActivity::BackgroundFinished {
-                id: subagent_id.clone(),
-                label: label.clone(),
-                ok,
-                brief: brief.chars().take(FINISHED_BRIEF_CHARS).collect(),
-            });
-        }
+        report_settled(parent, &subagent_id, &label, &outcome);
     }
     outcome
+}
+
+/// A detached child is over: tell the user's clients how it went.
+fn report_settled(parent: &Engine, id: &str, label: &str, outcome: &Result<ExploreReport>) {
+    let Some(sink) = parent.config.on_tool_event.as_ref() else {
+        return;
+    };
+    let (ok, brief) = match outcome {
+        Ok(report) => (!report.killed, report.brief.clone()),
+        Err(e) => (false, e.to_string()),
+    };
+    sink(crate::ToolActivity::BackgroundFinished {
+        id: id.to_string(),
+        label: label.to_string(),
+        ok,
+        brief: brief.chars().take(FINISHED_BRIEF_CHARS).collect(),
+    });
 }
 
 /// The child run behind [`delegate_owned`] (its id and label already fixed).
@@ -1154,53 +1160,9 @@ async fn run_child(
         },
     };
 
-    // Subagent identity + parent event plumbing (Phase 5h): the child's
-    // tool activity is re-emitted through the parent's sink as tagged
-    // heartbeats, and start/finish events bracket the run.
-    let parent_sink = parent.config.on_tool_event.clone();
-    if let Some(sink) = &parent_sink {
-        sink(crate::ToolActivity::SubagentStarted {
-            id: subagent_id.clone(),
-            label: label.clone(),
-            agent: label_agent(&label),
-            parent_id: None,
-            // The row shows the task itself, not the context ahead of it.
-            task: Some(one_line(
-                task.rsplit_once("## Your task\n")
-                    .map_or(task, |(_, own)| own),
-                TASK_PREVIEW_CHARS,
-            ))
-            .filter(|t| !t.is_empty()),
-        });
-    }
-    let meter = Arc::new(ChildMeter {
-        price: parent.config.price_lookup.clone(),
-        ..ChildMeter::default()
-    });
-    if let Some(earlier) = owner.resume {
-        meter
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .session = Some(earlier);
-    }
-    let progress_id = subagent_id.clone();
-    let progress_label = label.clone();
-    let progress_meter = Arc::clone(&meter);
-    let progress_sink: Option<Arc<dyn Fn(crate::ToolActivity) + Send + Sync>> =
-        parent_sink.clone().map(|parent| {
-            let sink: Arc<dyn Fn(crate::ToolActivity) + Send + Sync> =
-                Arc::new(move |activity: crate::ToolActivity| {
-                    parent(forward_child_activity(
-                        &progress_id,
-                        &progress_label,
-                        &progress_meter,
-                        activity,
-                    ));
-                });
-            sink
-        });
-
+    let row = ChildRow::begin(parent, owner, &subagent_id, &label, task);
+    let parent_sink = row.sink.clone();
+    let progress_sink = row.progress_sink();
     let mut config = child_config(
         &parent.config,
         persona,
@@ -1263,92 +1225,225 @@ async fn run_child(
         tools: Arc::new(registry),
         store: Arc::new(MeteredStore {
             inner: Arc::clone(&parent.store),
-            meter: Arc::clone(&meter),
+            meter: Arc::clone(&row.meter),
             lead,
         }),
         config,
     };
-    // H3d: an owned child is addressable under its session until it ends.
-    // The kill sender lives in the registry entry, so the receiver only
-    // fires on a real kill; an unowned child has no kill arm.
-    let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
-    let guard = owner
-        .session
-        .map(|session| ChildGuard::register(subagent_id.clone(), session, steer, kill_tx));
-    let ended = tokio::select! {
-        result = async {
-            match owner.resume {
-                Some(earlier) => child.run_task_resuming(earlier, task).await,
-                None => child.run_task(task).await,
-            }
-        } => Ended::Finished(result),
-        _ = &mut kill_rx, if guard.is_some() => Ended::Killed,
-    };
-    let run = match ended {
-        Ended::Finished(run) => run,
-        Ended::Killed => {
-            // A stop: the child's spend so far still counts for the parent.
-            let (turns, _) = meter.snapshot();
-            let usage = meter.usage();
-            if let Some(sink) = &parent_sink {
-                sink(crate::ToolActivity::SubagentState {
-                    id: subagent_id.clone(),
-                    label: label.clone(),
-                    state: crate::AgentState::Killed,
-                });
-                sink(crate::ToolActivity::SubagentFinished {
-                    id: subagent_id.clone(),
-                    label: label.clone(),
-                    tokens: usage.total(),
-                    turns,
-                    is_error: true,
-                    session_id: meter.session(),
-                });
-            }
-            drop(guard);
-            return Ok(ExploreReport {
-                brief: format!("sub-agent {label} was stopped by the user"),
-                usage,
-                turns,
-                killed: true,
-                spend_usd: meter.spend_usd(),
-                model: meter.main_model(),
-                session: owner.resume.or_else(|| meter.session_id()),
-                limit: None,
+    row.run(child, owner, steer, task).await
+}
+
+/// One child's row in the parent's swarm: its identity, the sink its events
+/// go to and the meter of its spend.
+struct ChildRow {
+    id: String,
+    label: String,
+    sink: Option<Arc<crate::ToolActivitySink>>,
+    meter: Arc<ChildMeter>,
+}
+
+impl ChildRow {
+    /// Announce the child (Phase 5h): start and finish events bracket its
+    /// run, and its tool activity shows as tagged heartbeats in between.
+    fn begin(parent: &Engine, owner: &ChildOwner, id: &str, label: &str, task: &str) -> Self {
+        let sink = parent.config.on_tool_event.clone();
+        if let Some(sink) = &sink {
+            sink(crate::ToolActivity::SubagentStarted {
+                id: id.to_string(),
+                label: label.to_string(),
+                agent: label_agent(label),
+                parent_id: None,
+                // The row shows the task itself, not the context ahead of it.
+                task: Some(one_line(
+                    task.rsplit_once("## Your task\n")
+                        .map_or(task, |(_, own)| own),
+                    TASK_PREVIEW_CHARS,
+                ))
+                .filter(|t| !t.is_empty()),
             });
         }
-    };
-    if let Some(sink) = parent_sink.as_ref() {
-        let (tokens, turns, is_error) = match &run {
-            Ok(summary) => (summary.usage.total(), summary.turns, false),
-            Err(_) => (0, 0, true),
-        };
-        sink(crate::ToolActivity::SubagentFinished {
-            id: subagent_id.clone(),
-            label: label.clone(),
-            tokens,
-            turns,
-            is_error,
-            session_id: meter.session(),
+        let meter = Arc::new(ChildMeter {
+            price: parent.config.price_lookup.clone(),
+            ..ChildMeter::default()
         });
+        if let Some(earlier) = owner.resume {
+            meter
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .session = Some(earlier);
+        }
+        Self {
+            id: id.to_string(),
+            label: label.to_string(),
+            sink,
+            meter,
+        }
     }
-    let RunSummary {
-        session_id,
-        answer,
-        usage,
-        turns,
-        ..
-    } = run?;
-    Ok(ExploreReport {
-        brief: answer,
-        usage,
-        turns,
-        killed: false,
-        spend_usd: meter.spend_usd(),
-        model: meter.main_model(),
-        session: Some(session_id),
-        limit: meter.limit(),
-    })
+
+    /// Where the child's own engine reports its tool activity.
+    fn progress_sink(&self) -> Option<Arc<crate::ToolActivitySink>> {
+        let parent = self.sink.clone()?;
+        let (id, label, meter) = (self.id.clone(), self.label.clone(), Arc::clone(&self.meter));
+        Some(Arc::new(move |activity: crate::ToolActivity| {
+            parent(forward_child_activity(&id, &label, &meter, activity));
+        }))
+    }
+
+    /// Run `child` on `task` until it ends or the user stops it (H3d: an
+    /// owned child is addressable under its session until then; the kill
+    /// sender lives in the registry entry, so the receiver only fires on a
+    /// real kill, and an unowned child has no kill arm).
+    async fn run(
+        self,
+        child: Engine,
+        owner: &ChildOwner,
+        steer: Arc<crate::SteerInbox>,
+        task: &str,
+    ) -> Result<ExploreReport> {
+        let Self {
+            id,
+            label,
+            sink,
+            meter,
+        } = self;
+        let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
+        let guard = owner
+            .session
+            .map(|session| ChildGuard::register(id.clone(), session, steer, kill_tx));
+        let ended = tokio::select! {
+            result = async {
+                match owner.resume {
+                    Some(earlier) => child.run_task_resuming(earlier, task).await,
+                    None => child.run_task(task).await,
+                }
+            } => Ended::Finished(result),
+            _ = &mut kill_rx, if guard.is_some() => Ended::Killed,
+        };
+        let run = match ended {
+            Ended::Finished(run) => run,
+            Ended::Killed => {
+                // A stop: the child's spend so far still counts for the parent.
+                let (turns, _) = meter.snapshot();
+                let usage = meter.usage();
+                if let Some(sink) = &sink {
+                    sink(crate::ToolActivity::SubagentState {
+                        id: id.clone(),
+                        label: label.clone(),
+                        state: crate::AgentState::Killed,
+                    });
+                    sink(crate::ToolActivity::SubagentFinished {
+                        id: id.clone(),
+                        label: label.clone(),
+                        tokens: usage.total(),
+                        turns,
+                        is_error: true,
+                        session_id: meter.session(),
+                    });
+                }
+                drop(guard);
+                return Ok(ExploreReport {
+                    brief: format!("sub-agent {label} was stopped by the user"),
+                    usage,
+                    turns,
+                    killed: true,
+                    spend_usd: meter.spend_usd(),
+                    model: meter.main_model(),
+                    session: owner.resume.or_else(|| meter.session_id()),
+                    limit: None,
+                });
+            }
+        };
+        if let Some(sink) = &sink {
+            let (tokens, turns, is_error) = match &run {
+                Ok(summary) => (summary.usage.total(), summary.turns, false),
+                Err(_) => (0, 0, true),
+            };
+            sink(crate::ToolActivity::SubagentFinished {
+                id: id.clone(),
+                label: label.clone(),
+                tokens,
+                turns,
+                is_error,
+                session_id: meter.session(),
+            });
+        }
+        let RunSummary {
+            session_id,
+            answer,
+            usage,
+            turns,
+            ..
+        } = run?;
+        Ok(ExploreReport {
+            brief: answer,
+            usage,
+            turns,
+            killed: false,
+            spend_usd: meter.spend_usd(),
+            model: meter.main_model(),
+            session: Some(session_id),
+            limit: meter.limit(),
+        })
+    }
+}
+
+/// The row label of a `/subtask`; its approvals carry it too.
+pub fn subtask_label(task: &str) -> String {
+    child_label(teumi_types::SUBTASK_AGENT, None, task)
+}
+
+/// `/subtask`: a copy of the session's agent that knows the conversation so
+/// far, on a task of its own, beside whatever the session does. `copy` is a
+/// fork of `lead`'s log, which the run goes on from. The engine is the
+/// session's own (prompt, tools, model), so the provider's cache serves the
+/// shared conversation. It may ask the user at any time.
+pub async fn subtask(
+    parent: &Engine,
+    lead: SessionId,
+    copy: SessionId,
+    label: &str,
+    task: &str,
+) -> Result<ExploreReport> {
+    let owner = ChildOwner::for_session(Some(lead))
+        .resuming(Some(copy))
+        .detached();
+    let id = uuid::Uuid::new_v4().to_string();
+    let row = ChildRow::begin(parent, &owner, &id, label, task);
+    let mut child = parent.clone();
+    let steer = Arc::new(crate::SteerInbox::new());
+    let agent = label.to_string();
+    child.config.on_tool_event = row.progress_sink();
+    // Its words are its own; only the brief comes back.
+    child.config.on_delta = None;
+    child.config.steer = Some(Arc::clone(&steer));
+    child.config.jobs_outlive_run = false;
+    child.config.intercom = None;
+    child.config.approver = with_approval_state(
+        parent.config.approver.clone().map(|ask_user| {
+            Arc::new(move |ask: &crate::ApprovalAsk<'_>| {
+                ask_user(&crate::ApprovalAsk {
+                    call: ask.call,
+                    agent: Some(agent.as_str()),
+                })
+            }) as Arc<crate::Approver>
+        }),
+        row.sink.clone(),
+        id.clone(),
+        label.to_string(),
+    );
+    child.store = Arc::new(MeteredStore {
+        inner: Arc::clone(&parent.store),
+        meter: Arc::clone(&row.meter),
+        lead: Some(lead),
+    });
+    let told = format!(
+        "[subtask] You are a copy of the agent above. The original goes on with the conversation \
+         in the same folder; you do only this, then report the result in a few lines:\n\n{task}"
+    );
+    let outcome = row.run(child, &owner, steer, &told).await;
+    report_settled(parent, &id, label, &outcome);
+    outcome
 }
 
 /// Room for the task preview on a `SubagentStarted` event.
@@ -1488,6 +1583,7 @@ pub(crate) fn child_config(
         skills: parent.skills.clone(),
         remembered: parent.remembered.clone(),
         secrets: parent.secrets.clone(),
+        pause: parent.pause.clone(),
         default_model: String::new(),
         default_provider: String::new(),
         max_turns: crate::agents::subagent_max_turns(persona),

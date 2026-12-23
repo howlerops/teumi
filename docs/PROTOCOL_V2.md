@@ -664,3 +664,37 @@ All additive.
 On a tunnel `allow_command` is Owner-only, unlike the other decisions, and
 refused on a share link. A `SetSecret` with a value is refused for every role,
 since it would pass the bridge; without one it is Owner-only.
+
+## 18. Work beside the conversation
+
+All additive.
+
+- `Btw { session_id, question, earlier? }` asks something on the side, while a
+  run goes on or not. `earlier` is the side conversation so far
+  (`{ question, answer }` each), which the client holds: the server keeps
+  nothing, and the session's log gets only the cost. Answered to the asker by
+  `BtwAnswer { question, answer, error? }`. Effect: the side conversation,
+  which stands in for the transcript while it is open.
+- `Recap { session_id }` is answered by a `Note`: where the conversation
+  stands, in one sentence.
+- `Handoff { session_id, focus? }` makes a fresh session whose log starts with a
+  summary of this one, written with `focus` in mind, on the same model, effort
+  and style. Answered by `HandoffReady { session_id, text }`: the client
+  attaches to `session_id`, the fresh one, and shows `text` as a note. Refused
+  for a task's session, which stays in its worktree.
+- `Subtask { session_id, task }` gives `task` to a copy of the session's agent
+  that knows the conversation so far, at most four at a time. Answered by a
+  `Note`. It is a swarm row (`steer_agent`, `kill_agent`) and a session of its
+  own, goes on when the session's run ends or is interrupted, may ask for
+  approvals at any time, and settles with `agent_finished`. Its result joins the
+  conversation as a message that starts with `[subtask finished]`: at once
+  between runs, before the next model request during one.
+- `Pause { session_id, paused }` holds the session's agent and every sub-agent
+  before their next model request or tool call, or lets them go on. Refused
+  while nothing runs. Every client gets `PauseChanged { paused }`, and
+  `LiveState.paused` says it too. Interrupting, a new run, and the end of a run
+  with no subtask left beside it lift the hold.
+
+On a tunnel all of them are Owner-only and refused on a share link, but for
+`Handoff`, which is refused for every role like `new_session`: a tunnel serves
+one session.
