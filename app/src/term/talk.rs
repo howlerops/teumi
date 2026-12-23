@@ -2,6 +2,7 @@
 //! text, and what it did as one quiet line you can open.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use ratatui::style::Modifier;
 use teumi_mobile_core::view::{route_warning, AgentLogView, AgentRowView};
@@ -13,11 +14,12 @@ use teumi_view::steps::{
 use teumi_view::{ToolEvent, TranscriptEntry};
 
 use super::ink::{Band, Ink};
-use super::row::{gap, row, t, wrap, wrapped, Row, Run};
+use super::row::{gap, row, t, wrap, wrapped, PictureAt, Row, Run};
 use super::{chart, rich, words};
 use crate::chat::UiAction;
 use crate::mascot::Sprite;
 use crate::nav::NavStep;
+use crate::picture::Picture;
 
 /// Columns before and after the text.
 pub const LEAD: usize = 2;
@@ -78,6 +80,35 @@ pub fn prompt(text: &str, cols: usize) -> Vec<Row> {
         out.push(bar(vec![t(format!("\u{2026} {hidden} more lines")).muted()]));
     }
     out
+}
+
+/// The pictures you sent with it, side by side in the same band.
+fn went_along(pictures: &[Arc<Picture>], cols: usize) -> Vec<Row> {
+    const ROWS: usize = 6;
+    const WIDE: usize = 26;
+    let (mut x, mut placed) = (2, Vec::new());
+    for picture in pictures {
+        let (w, h) = picture.fit(WIDE, ROWS);
+        if x + w + 2 > cols {
+            break;
+        }
+        placed.push((picture, x, w, h));
+        x += w + 2;
+    }
+    let high = placed.iter().map(|(.., h)| *h).max().unwrap_or(0);
+    let line = |at: usize| {
+        let on_it = placed.iter().filter(|(.., h)| at < *h);
+        let pictures = on_it.map(|(picture, x, cols, rows)| PictureAt {
+            picture: (*picture).clone(),
+            x: *x,
+            cols: *cols,
+            rows: *rows,
+            at,
+        });
+        let bar = t("\u{258c} ").gold().on(Band::Soft);
+        Row { pictures: pictures.collect(), ..row([bar]).on(Band::Soft) }
+    };
+    (0..high).map(line).collect()
 }
 
 /// A step on its own row: `✓ Read src/a.js      9 lines`.
@@ -226,7 +257,11 @@ fn turn(
         i += 1;
         match entry {
             entry if silent(entry) => {}
-            TranscriptEntry::Task { text } => block(prompt(text, at.cols), out),
+            TranscriptEntry::Task { text } => {
+                let mut rows = prompt(text, at.cols);
+                rows.extend(went_along(&crate::chat::sent_pictures(text), at.cols));
+                block(rows, out);
+            }
             TranscriptEntry::Assistant { text } => {
                 // Whatever comes after it, words to you are never dimmed.
                 let rows = rich::rows(text, at.text(), at.folder);

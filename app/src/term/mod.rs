@@ -17,6 +17,7 @@ pub mod rich;
 pub mod row;
 pub mod side;
 pub mod talk;
+pub mod waiting;
 pub mod words;
 
 use std::path::PathBuf;
@@ -55,7 +56,7 @@ pub struct Scene {
     pub spinner: &'static str,
     pub elapsed: String,
     /// Images that go with the next message.
-    pub staged: Vec<String>,
+    pub staged: Vec<crate::chat::Staged>,
     /// Something new to know about, in the bottom line.
     pub notice: Option<String>,
     /// The commands or files that fit are listed.

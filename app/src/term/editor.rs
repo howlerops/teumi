@@ -163,6 +163,30 @@ impl Editor {
         out
     }
 
+    /// The folded paste the caret stands at, else the last one in the text:
+    /// its word, and what it stands for.
+    pub fn paste_in_sight(&self) -> Option<(&str, &str)> {
+        let chips = self.chips();
+        let at_caret = chips.iter().find(|(from, to)| (*from..=*to).contains(&self.caret));
+        let (from, to) = at_caret.or(chips.last())?;
+        let word = &self.text[*from..*to];
+        self.pastes.iter().find(|(chip, _)| chip == word).map(|(word, text)| (&**word, &**text))
+    }
+
+    /// Puts a folded paste into the text, to be edited.
+    pub fn unfold(&mut self, word: &str) {
+        let found = self.pastes.iter().find(|(chip, _)| chip == word);
+        let Some((text, at)) = found.and_then(|(_, t)| Some((t.clone(), self.text.find(word)?)))
+        else {
+            return;
+        };
+        self.save(Did::Other);
+        let text = text.replace('\t', "    ");
+        let text: String = text.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+        self.text.replace_range(at..at + word.len(), &text);
+        self.caret = at + text.len();
+    }
+
     fn save(&mut self, did: Did) {
         let joins = did == self.did && matches!(did, Did::Typed | Did::Erased);
         if !joins {

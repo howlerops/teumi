@@ -50,6 +50,9 @@ crossterm = "=0.29.0"
 # The server the app starts gets a session of its own (setsid), and the app
 # stops it when its terminal closes (src/startup.rs). crossterm links both.
 libc = "0.2"
+# The previews of pictures (src/picture.rs): the PNG reader of the teumi root
+# workspace, in the same version.
+png = "0.17"
 signal-hook = "0.3"
 
 # Browser host only: the page's timer, its address and the clock.

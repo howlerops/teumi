@@ -22,6 +22,7 @@ pub mod nav;
 pub mod outbox;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod painter;
+pub mod picture;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plain;
 pub mod portal;

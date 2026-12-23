@@ -187,14 +187,21 @@ through `set_tool_lists`. On the web, a remove control sits beside the row.
 Images: Ctrl+V (terminal) reads an image from the system clipboard: `wl-paste`
 or `xclip` on Linux, `osascript` (a JavaScript-for-Automation script that writes the
 pasteboard's PNG, TIFF converted, to stdout) on macOS, bounded at 2 s per tool
-(`src/clipboard.rs`, the tools injectable for tests). An image becomes a chip above
-the composer (`[img name, size]`) that the next submit carries; Backspace on an empty
-composer removes the last chip before it dequeues a message. A refused submit keeps
+(`src/clipboard.rs`, the tools injectable for tests). An image waits above
+the composer for the next submit, as a picture (`src/picture.rs`): the terminal
+shows it itself where it answers the query of Kitty's graphics protocol (Kitty,
+Ghostty, WezTerm, iTerm2, herdr in one of them), and half blocks stand for it
+elsewhere. PNG is read here, other kinds through `sips` on a Mac, and by name only on
+Linux. Ctrl+P makes it large, and Backspace on an empty composer removes the last one
+before it dequeues a message. Sent pictures stay under the message in this window;
+the log keeps the words only. A refused submit keeps
 its chips. With no image on the clipboard, Ctrl+V pastes the clipboard's text into
 the composer. On the web, the `attach` control beside the composer opens the browser's
 file chooser for an image: the picked file becomes the same chip (`AttachFile`, read
-with `Blob.arrayBuffer`, checked by the core's `attachment_from_bytes`). The old
-terminal did not attach typed or dropped paths either, so they stay text.
+with `Blob.arrayBuffer`, checked by the core's `attachment_from_bytes`). A paste
+that is nothing but the paths of image files, which is what a terminal makes of files
+dropped on it, attaches them; an empty paste asks the clipboard for its picture. A
+long paste shows its first lines above the composer, and `edit it here` unfolds it.
 
 Tool lists: `/allow <tool>` and `/deny <tool>` add the tool to the list for
 future runs (the core's `set_tool_lists`); bare, they show both lists.

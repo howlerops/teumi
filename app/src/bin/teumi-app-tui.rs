@@ -253,6 +253,8 @@ mod terminal {
     /// when pushed. Safe to call more than once, and on every exit path (the
     /// panic hook calls it too).
     fn restore_terminal() {
+        use std::io::Write;
+        let _ = io::stdout().write_all(teumi_app::picture::leave().as_bytes());
         let keyboard = KEYS_PUSHED.swap(false, std::sync::atomic::Ordering::SeqCst);
         let capture = CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).take();
         let _ = run_steps(&restore_steps(keyboard, capture));
@@ -655,7 +657,8 @@ mod terminal {
     /// terminal last reported.
     fn write_outbox(focused: Option<bool>, since_key: Duration) -> io::Result<()> {
         use std::io::Write;
-        let mut text = outbox::take_terminal().concat();
+        let mut text = teumi_app::picture::update(&term::frame().marks.pictures);
+        text.push_str(&outbox::take_terminal().concat());
         // One alert is enough for several events at once: the newest.
         if let Some(alert) = outbox::take_alerts().pop() {
             let config = teumi_app::theme::FileStore::default_path();

@@ -70,6 +70,17 @@ pub enum Voice {
 
 /// What the user asked the client to do. The host or the view sends these;
 /// the session driver (`crate::session`) turns them into core calls.
+/// What can be done to a picture or a paste that waits above the box.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewStep {
+    /// Large, or small again.
+    Size,
+    /// Take the picture at this place away.
+    Drop(usize),
+    /// Put the paste that this word stands for into the box.
+    Unfold(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiAction {
     /// Composer submit: a submit when idle, a steer while a run is active
@@ -243,6 +254,8 @@ pub enum UiAction {
         command: String,
         private: bool,
     },
+    /// Something about what waits above the box (Ctrl+P, or a click).
+    Preview(PreviewStep),
     /// Ctrl+V: read an image (or the text) from the clipboard. An image is
     /// staged as a chip for the next submit (see [`stage`]).
     Paste,
@@ -1067,6 +1080,9 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
         }
         Key::Char('v') if chord && facts.screen == Screen::Chat => {
             return Routed::Action(UiAction::Paste)
+        }
+        Key::Char('p') if chord && facts.screen == Screen::Chat && !facts.web => {
+            return Routed::Action(UiAction::Preview(PreviewStep::Size))
         }
         Key::Char('o') if chord => return Routed::Nav(NavStep::Open(Screen::Sessions)),
         // In a message being typed Ctrl+A is the start of the line.
@@ -3046,6 +3062,11 @@ impl Host {
                 self.scroll(step);
                 true
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Routed::Action(UiAction::Preview(step)) => {
+                self.preview_step(step);
+                true
+            }
             Routed::Action(action) => {
                 arm_plan_clear(&action);
                 if matches!(action, UiAction::Queue(_)) {
@@ -3432,7 +3453,7 @@ impl Host {
             stopped: self.stopped(&shown),
             spinner: TURN[tick % TURN.len()],
             elapsed: run_elapsed(shown.running, Instant::now()),
-            staged: staged_labels(),
+            staged: staged(),
             notice: notice(),
             menu: view.screen == Screen::Chat && !view.slash_hidden && !items.names.is_empty(),
             custom: crate::statusline::line(),
@@ -3468,6 +3489,8 @@ impl Host {
         match action {
             UiAction::Nav(step) => self.nav_step(step),
             UiAction::Tools(step) => self.tools_step(step),
+            #[cfg(not(target_arch = "wasm32"))]
+            UiAction::Preview(step) => self.preview_step(step),
             action => {
                 arm_plan_clear(&action);
                 self.act(action);
@@ -3475,7 +3498,43 @@ impl Host {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn preview_step(&mut self, step: PreviewStep) {
+        match step {
+            PreviewStep::Size => crate::picture::set_large(!crate::picture::large()),
+            PreviewStep::Drop(at) => {
+                unstage(at);
+            }
+            PreviewStep::Unfold(word) => editor::with(|e| e.unfold(&word)),
+        }
+        self.notify();
+    }
+
+    /// A paste that is no text for the box: with nothing in it, the terminal
+    /// was given a picture that it cannot pass on, so the clipboard is asked;
+    /// files dropped on the window that are images are attached.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn paste_pictures(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            self.act(UiAction::Paste);
+            return true;
+        }
+        let mut any = false;
+        for path in crate::picture::dropped(text) {
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let Some(mime) = crate::clipboard::sniff(&bytes) else { continue };
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            self.act(UiAction::AttachFile { name, mime: mime.to_string(), bytes });
+            any = true;
+        }
+        any
+    }
+
     fn paste(&mut self, text: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.nav.auth_keying() && self.writes() && self.paste_pictures(text) {
+            return;
+        }
         if self.nav.auth_keying() {
             editor::with_secret(|e| e.insert(text.trim()));
         } else if self.writes() {
@@ -6653,6 +6712,17 @@ pub struct Staged {
     pub name: String,
     pub bytes: u64,
     pub wire: Attachment,
+    /// To look at, where it can be shown.
+    pub picture: Option<std::sync::Arc<crate::picture::Picture>>,
+}
+
+impl Staged {
+    /// An image file, or why it cannot go along.
+    pub fn new(name: String, mime: &str, bytes: &[u8]) -> Result<Self, String> {
+        let wire = teumi_mobile_core::attachment_from_bytes(&name, mime, bytes)?;
+        let picture = crate::picture::read(mime, bytes);
+        Ok(Self { name, bytes: bytes.len() as u64, wire, picture })
+    }
 }
 
 /// The images staged for the next submit. The driver clears them only when
@@ -6676,8 +6746,52 @@ pub fn unstage_last() -> bool {
     STAGED.lock().map(|mut s| s.pop().is_some()).unwrap_or(false)
 }
 
+/// Removes the staged image at `at`; true when there was one.
+pub fn unstage(at: usize) -> bool {
+    STAGED.lock().is_ok_and(|mut s| {
+        let there = at < s.len();
+        if there {
+            s.remove(at);
+        }
+        there
+    })
+}
+
+/// The staged images, in staging order.
+pub fn staged() -> Vec<Staged> {
+    STAGED.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+type Sent = Vec<(String, Vec<std::sync::Arc<crate::picture::Picture>>)>;
+/// Pictures that went out from this window, by the words they went with: the
+/// log has the words only.
+static SENT: Mutex<Sent> = Mutex::new(Vec::new());
+const SENT_KEPT: usize = 20;
+
+/// Remembers what is staged as sent with `text`.
+pub fn keep_sent(text: &str) {
+    let pictures: Vec<_> = staged().into_iter().filter_map(|item| item.picture).collect();
+    if pictures.is_empty() {
+        return;
+    }
+    if let Ok(mut sent) = SENT.lock() {
+        let extra = (sent.len() + 1).saturating_sub(SENT_KEPT);
+        sent.drain(..extra);
+        sent.push((text.trim().to_string(), pictures));
+    }
+}
+
+/// The pictures that went with `text`.
+pub fn sent_pictures(text: &str) -> Vec<std::sync::Arc<crate::picture::Picture>> {
+    let sent = SENT.lock();
+    let sent = sent.iter().flat_map(|sent| sent.iter().rev());
+    let mut same = sent.filter(|(words, _)| words == text.trim());
+    same.next().map(|(_, pictures)| pictures.clone()).unwrap_or_default()
+}
+
 /// Clears every staged image (after an accepted submit).
 pub fn clear_staged() {
+    crate::picture::set_large(false);
     if let Ok(mut staged) = STAGED.lock() {
         staged.clear();
     }

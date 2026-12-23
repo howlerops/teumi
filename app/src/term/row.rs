@@ -12,6 +12,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::ink::{Band, Ink, Palette};
 use crate::chat::UiAction;
 use crate::mascot::{half_row, Sprite};
+use crate::picture::{self, Picture};
 
 /// The columns `text` takes.
 pub fn width(text: &str) -> usize {
@@ -96,6 +97,20 @@ pub struct Row {
     pub hit: Option<UiAction>,
     /// A row of the fox, before the text.
     pub sprite: Option<(Sprite, usize)>,
+    /// Lines of pictures, on the row's own ground: the text leaves them room.
+    pub pictures: Vec<PictureAt>,
+}
+
+/// A line of a picture in a row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PictureAt {
+    pub picture: Arc<Picture>,
+    /// Its first column in the row.
+    pub x: usize,
+    /// The room the whole picture takes, and which of its lines this is.
+    pub cols: usize,
+    pub rows: usize,
+    pub at: usize,
 }
 
 /// A row of runs.
@@ -126,6 +141,9 @@ impl Row {
         if cols > 0 && !self.is_blank() {
             self.left.insert(0, t(" ".repeat(cols)));
         }
+        for picture in &mut self.pictures {
+            picture.x += cols;
+        }
         self
     }
     pub fn is_blank(&self) -> bool {
@@ -133,6 +151,7 @@ impl Row {
             && self.right.is_empty()
             && self.band == Band::None
             && self.sprite.is_none()
+            && self.pictures.is_empty()
     }
     /// The words of the row, for tests and for copying.
     pub fn text(&self) -> String {
@@ -302,6 +321,8 @@ pub struct Link {
 pub struct Marks {
     pub links: Vec<Link>,
     pub hits: Vec<(Rect, UiAction)>,
+    /// The pictures the terminal shows itself.
+    pub pictures: Vec<picture::Line>,
 }
 
 /// Draws `rows` from the top of `area`; what does not fit is left out.
@@ -319,6 +340,7 @@ pub fn paint(rows: &[Row], area: Rect, buffer: &mut Buffer, palette: &Palette, m
             marks.hits.push((line, action.clone()));
         }
         let mut x = area.x;
+        let pictures = &r.pictures;
         if let Some((sprite, at)) = r.sprite {
             paint_sprite(sprite, at, line, buffer);
             x = x.saturating_add(r.sprite_width() as u16).min(area.right());
@@ -342,6 +364,53 @@ pub fn paint(rows: &[Row], area: Rect, buffer: &mut Buffer, palette: &Palette, m
                 marks.links.push(Link { y, from, to: x, url });
             }
         }
+        for one in pictures {
+            paint_picture(one, line, buffer, marks);
+        }
+    }
+}
+
+/// A line of a picture: a place for the terminal to put it, or half blocks.
+fn paint_picture(one: &PictureAt, line: Rect, buffer: &mut Buffer, marks: &mut Marks) {
+    let x = line.x.saturating_add(one.x as u16);
+    let cols = one.cols as u16;
+    if x.saturating_add(cols) > line.right() {
+        return;
+    }
+    if picture::shown_whole() {
+        marks.pictures.push(picture::Line {
+            picture: one.picture.clone(),
+            x,
+            y: line.y,
+            cols,
+            rows: one.rows as u16,
+            at: one.at as u16,
+        });
+        return;
+    }
+    for (cell, x) in one.picture.cells(one.cols, one.rows, one.at).into_iter().zip(x..) {
+        let (glyph, fg, bg) = match cell {
+            (Some(top), low) => ('\u{2580}', top, low),
+            (None, Some(low)) => ('\u{2584}', low, None),
+            (None, None) => continue,
+        };
+        let Some(color) = dot_colour() else { return };
+        let target = &mut buffer[(x, line.y)];
+        target.set_char(glyph).set_fg(color(fg));
+        if let Some(bg) = bg {
+            target.set_bg(color(bg));
+        }
+    }
+}
+
+/// How the terminal is told a dot's colour; none without colours.
+fn dot_colour() -> Option<fn((u8, u8, u8)) -> ratatui::style::Color> {
+    use crate::mascot::{ansi256, depth, Depth};
+    use ratatui::style::Color;
+    match depth() {
+        Depth::Off => None,
+        Depth::TrueColor => Some(|(r, g, b)| Color::Rgb(r, g, b)),
+        _ => Some(|rgb| Color::Indexed(ansi256(rgb))),
     }
 }
 
@@ -355,15 +424,7 @@ fn sprite_lead(sprite: Sprite) -> usize {
 }
 
 fn paint_sprite(sprite: Sprite, at: usize, line: Rect, buffer: &mut Buffer) {
-    use crate::mascot::{ansi256, depth, Depth};
-    use ratatui::style::Color;
-    let color = |rgb: (u8, u8, u8)| match depth() {
-        Depth::TrueColor => Color::Rgb(rgb.0, rgb.1, rgb.2),
-        _ => Color::Indexed(ansi256(rgb)),
-    };
-    if depth() == Depth::Off {
-        return;
-    }
+    let Some(color) = dot_colour() else { return };
     for (cell, x) in
         half_row(sprite, at).into_iter().zip(line.x + sprite_lead(sprite) as u16..line.right())
     {

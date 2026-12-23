@@ -6,7 +6,7 @@ use teumi_mobile_core::view::WELCOME_TAGLINE;
 use teumi_view::slash::{slash_help_lines, slash_lookup};
 use uuid::Uuid;
 
-use crate::chat::{Key, KeyFacts, Routed, ScrollStep, ToolsStep, UiAction};
+use crate::chat::{Key, KeyFacts, PreviewStep, Routed, ScrollStep, ToolsStep, UiAction};
 use crate::nav::{FormKind, NavStep, Screen};
 use crate::slash;
 
@@ -167,13 +167,23 @@ pub fn bindings() -> Vec<Binding> {
         },
         Binding {
             label: "ctrl+v",
-            what: "paste an image from the clipboard as a chip for the next message",
+            what: "add the picture on the clipboard to the next message; an image file dropped on the window does the same",
             key: Key::Char('v'),
             chord: true,
             alt: false,
             facts: chat,
             draft: "",
             expect: || Routed::Action(UiAction::Paste),
+        },
+        Binding {
+            label: "ctrl+p",
+            what: "look at the picture or the long paste that waits above the box in large, or small again",
+            key: Key::Char('p'),
+            chord: true,
+            alt: false,
+            facts: chat,
+            draft: "half a message",
+            expect: || Routed::Action(UiAction::Preview(PreviewStep::Size)),
         },
         Binding {
             label: "alt+p or f3",

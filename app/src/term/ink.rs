@@ -190,7 +190,8 @@ pub fn env_depth() -> Depth {
     depth_from(var("NO_COLOR").as_deref(), var("COLORTERM").as_deref(), var("TERM").as_deref())
 }
 
-/// The question: the text colour (OSC 10), the background (OSC 11), then the
+/// The question: whether it takes pictures (terminals that do not say nothing
+/// to it), the text colour (OSC 10), the background (OSC 11), then the
 /// device attributes, which nearly every terminal answers, so that one which
 /// knows no OSC 11 is not waited for.
 const QUESTION: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c";
@@ -227,7 +228,10 @@ fn answered(reply: &str) -> bool {
 pub fn ask(wait: Duration) -> Option<(Rgb, Rgb)> {
     use std::io::Write;
     let mut out = std::io::stdout();
-    out.write_all(QUESTION).and_then(|()| out.flush()).ok()?;
+    out.write_all(crate::picture::QUESTION.as_bytes())
+        .and_then(|()| out.write_all(QUESTION))
+        .and_then(|()| out.flush())
+        .ok()?;
     let until = Instant::now() + wait;
     let mut reply = String::new();
     while !answered(&reply) {
@@ -249,6 +253,7 @@ pub fn ask(wait: Duration) -> Option<(Rgb, Rgb)> {
         }
         reply.push_str(&String::from_utf8_lossy(&bytes[..got as usize]));
     }
+    crate::picture::set_shown_whole(crate::picture::answer(&reply));
     parse_reply(&reply)
 }
 
