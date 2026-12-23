@@ -2,8 +2,8 @@
 //! MIT — github.com/obra/superpowers), embedded so every workspace has
 //! them without repo-local files. Repo skills with the same name
 //! OVERRIDE the built-in: users can reshape the methodology per repo.
-//! `simplify`, `commit` and `ship` are Teumi's own, and run only when the user
-//! types them.
+//! `simplify`, `commit`, `ship`, `init` and `learn` are Teumi's own, and run
+//! only when the user types them.
 
 /// (name, description, body) for every built-in skill.
 pub const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
@@ -91,6 +91,16 @@ pub const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
         "ship",
         "commit, push, open the pull request, then follow its checks and fix what fails",
         include_str!("skills/ship.md"),
+    ),
+    (
+        "init",
+        "write AGENTS.md for this repo, or bring the one it has up to date",
+        include_str!("skills/init.md"),
+    ),
+    (
+        "learn",
+        "turn what worked in this session into a skill for next time",
+        include_str!("skills/learn.md"),
     ),
 ];
 

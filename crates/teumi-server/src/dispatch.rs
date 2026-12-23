@@ -2686,8 +2686,11 @@ async fn submit(
             };
             let handle = ensure_session_for(state, meta.id);
             let engine = handle.engine_cell().clone();
-            let run =
-                Box::pin(async move { engine.run_task_with_attachments(&task, attachments).await });
+            let id = meta.id;
+            let run = Box::pin(async move {
+                let _writes = engine.instruction_writes(id, &task);
+                engine.run_task_with_attachments(&task, attachments).await
+            });
             (handle, run)
         }
         Some(id) => {
@@ -2722,7 +2725,13 @@ async fn submit(
             if event_count == 0 {
                 name_new_session(state, id, &task).await;
             }
+            let (engine, typed) = (handle.engine_cell().clone(), task.clone());
             let run = resume_run(&handle, task, attachments, event_count > 0);
+            // What the user typed, not what a wake or an automation starts.
+            let run = Box::pin(async move {
+                let _writes = engine.instruction_writes(id, &typed);
+                run.await
+            });
             (handle, run)
         }
     };
