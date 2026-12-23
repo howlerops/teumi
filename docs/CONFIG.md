@@ -98,7 +98,9 @@ Where the mode comes from, first match wins:
 
 What yolo does not lift: `deny` and `ask` rules, `--deny`, plan phase, the protected
 paths of the file tools, the sandbox, and token and spend limits. The sandbox is off
-unless you turn it on, and the protected paths bind the file tools, not `bash`. No
+unless you turn it on, and the protected paths bind the file tools, not `bash`. Only
+a typed `/init` or `/learn` lets those tools write its own files there, and it asks
+before each write in any mode. No
 file in a repository sets the mode: only your own config, an overlay you name, or a flag.
 
 Yolo as the default (step 4) is for the person at the machine:
