@@ -15,8 +15,8 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use teumi_core::{
-    replayable_blocks, Error, ModelProvider, ProviderBlock, Result, Role, StopReason, ToolCall,
-    TurnRequest, TurnResponse, Usage,
+    replayable_blocks, Effort, Error, ModelProvider, ProviderBlock, Result, Role, StopReason,
+    ToolCall, TurnRequest, TurnResponse, Usage,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -230,7 +230,14 @@ impl AnthropicProvider {
                 }
                 request
             }
-            (None, Some(key)) => request.header("x-api-key", key),
+            (None, Some(key)) => {
+                let request = request.header("x-api-key", key);
+                if body.pointer("/thinking/block_binding").is_some() {
+                    request.header("anthropic-beta", BLOCK_BINDING_BETA)
+                } else {
+                    request
+                }
+            }
             (None, None) => unreachable!("auth is always one of the two"),
         };
         request
@@ -775,6 +782,17 @@ impl StreamAccumulator {
             Some("message_delta") => {
                 if let Some(reason) = event.pointer("/delta/stop_reason").and_then(Value::as_str) {
                     self.stop_reason = Some(reason.into());
+                    if reason == REFUSAL {
+                        let note = refusal_note(event.pointer("/delta/stop_details"));
+                        // Shown after whatever was streamed already.
+                        let gap = if self.text_blocks.is_empty() {
+                            ""
+                        } else {
+                            "\n"
+                        };
+                        let _ = tx.send(StreamDelta::Text(format!("{gap}{note}")));
+                        self.text_blocks.push((u64::MAX, note));
+                    }
                 }
                 if let Some(n) = event
                     .pointer("/usage/output_tokens")
@@ -837,6 +855,11 @@ impl StreamAccumulator {
         // arguments are not valid JSON. That is the cap, not a protocol
         // error, so the cut call is dropped and the turn reports MaxTokens.
         let cut = self.stop_reason.as_deref() == Some("max_tokens");
+        // What a refused turn began is not to be run or sent back.
+        if self.stop_reason.as_deref() == Some(REFUSAL) {
+            self.tool_blocks.clear();
+            self.replay_blocks.clear();
+        }
         let mut tool_calls = Vec::new();
         for (_, id, name, partial_json) in &self.tool_blocks {
             let arguments = if partial_json.is_empty() {
@@ -934,10 +957,67 @@ fn replay_blocks_from_body(body: &Value) -> Vec<ProviderBlock> {
         .collect()
 }
 
-/// Build the `/v1/messages` request body from a [`TurnRequest`] (no
-/// system prefix — see [`build_body_with_prefix`]).
+/// Build the `/v1/messages` request body from a [`TurnRequest`] for an API
+/// key: [`build_body_with_prefix`] without a prefix, then fitted to what the
+/// model takes ([`fit_to_model`]).
 pub fn build_body(req: &TurnRequest) -> Value {
-    build_body_with_prefix(req, "")
+    let mut body = build_body_with_prefix(req, "");
+    fit_to_model(&mut body, req);
+    body
+}
+
+/// The header that turns on `thinking.block_binding`.
+const BLOCK_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+/// What differs between Claude models in the fields Teumi sends:
+/// - effort words an older model refuses are lowered or left out;
+/// - from the 5.5 models (Fable and Mythos 5.1) on, a thinking block is
+///   refused when the conversation before it changed, which compaction and
+///   the plan message do. The 5.6 models answer that with a 400 on every
+///   account, so the API is told to drop such a block instead.
+fn fit_to_model(body: &mut Value, req: &TurnRequest) {
+    if let Some(effort) = req.effort {
+        match effort_for(&req.model, effort) {
+            Some(word) => body["output_config"]["effort"] = json!(word),
+            None => {
+                if let Some(body) = body.as_object_mut() {
+                    body.remove("output_config");
+                }
+            }
+        }
+    }
+    if body["thinking"].is_object() && binds_thinking(&req.model) {
+        body["thinking"]["block_binding"] = json!({ "prefix_mismatch_behavior": "drop_block" });
+    }
+}
+
+/// The effort word `model` takes for `effort`, `None` when it takes none.
+fn effort_for(model: &str, effort: Effort) -> Option<&'static str> {
+    let version = teumi_types::model_names::version(model);
+    let old = |limit: [u32; 2]| !version.is_empty() && version.as_slice() < limit.as_slice();
+    let opus = model.contains("opus");
+    if (model.contains("haiku") && old([5, 0]))
+        || (model.contains("sonnet") && old([4, 6]))
+        || (opus && old([4, 5]))
+    {
+        return None;
+    }
+    let below_4_7 = (opus || model.contains("sonnet")) && old([4, 7]);
+    Some(match effort {
+        Effort::Max if opus && old([4, 6]) => "high",
+        Effort::Xhigh if below_4_7 => "high",
+        other => other.label(),
+    })
+}
+
+/// Whether `model` ties its thinking blocks to the conversation.
+fn binds_thinking(model: &str) -> bool {
+    let since = if model.contains("fable") || model.contains("mythos") {
+        [5, 1]
+    } else {
+        [5, 5]
+    };
+    teumi_types::model_names::version(model).as_slice() >= since.as_slice()
 }
 
 /// [`build_body`] with a system-prompt prefix. Subscription (OAuth)
@@ -1342,7 +1422,8 @@ pub fn summarized_thinking_supported(model: &str) -> bool {
 /// required — provider-reported usage is ground truth for accounting, so a
 /// response without it is a protocol error, not a zero.
 pub fn parse_response(body: Value) -> Result<TurnResponse> {
-    let provider_blocks = replay_blocks_from_body(&body);
+    let mut provider_blocks = replay_blocks_from_body(&body);
+    let refused = (body["stop_reason"] == REFUSAL).then(|| refusal_note(body.get("stop_details")));
     let resp: AnthropicResponse = serde_json::from_value(body).map_err(|err| Error::Provider {
         provider: PROVIDER_ID.into(),
         message: format!("malformed response body: {err}"),
@@ -1369,6 +1450,15 @@ pub fn parse_response(body: Value) -> Result<TurnResponse> {
         }
     }
 
+    if let Some(note) = refused {
+        tool_calls.clear();
+        provider_blocks.clear();
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&note);
+    }
+
     let cache_read = resp.usage.cache_read_input_tokens.unwrap_or(0);
     let cache_creation = resp.usage.cache_creation_input_tokens.unwrap_or(0);
     let usage = Usage {
@@ -1383,6 +1473,23 @@ pub fn parse_response(body: Value) -> Result<TurnResponse> {
         stop_reason: map_stop_reason(resp.stop_reason.as_deref()),
         provider_blocks,
     })
+}
+
+/// The stop reason of a turn the model's safety checks declined. It arrives
+/// as an ordinary answer (HTTP 200), often an empty one.
+const REFUSAL: &str = "refusal";
+
+/// What the user reads when that happens; without it the turn ends in
+/// silence.
+fn refusal_note(details: Option<&Value>) -> String {
+    let category = details
+        .and_then(|d| d.get("category"))
+        .and_then(Value::as_str)
+        .map(|c| format!(" (category: {})", crate::snippet(c, 60)))
+        .unwrap_or_default();
+    format!(
+        "Claude's safety checks declined this request{category}. Rephrase it or pick another model."
+    )
 }
 
 fn map_stop_reason(reason: Option<&str>) -> StopReason {
@@ -1887,6 +1994,7 @@ mod tests {
             (Effort::Max, "max"),
         ] {
             let mut req = sample_request();
+            req.model = "claude-opus-5-6".into();
             req.effort = Some(effort);
             let body = build_body(&req);
             assert_eq!(body["output_config"], json!({ "effort": label }));
@@ -1921,7 +2029,8 @@ mod tests {
         let body = build_body(&req);
         assert_eq!(
             body["thinking"],
-            json!({"type": "adaptive", "display": "summarized"})
+            json!({"type": "adaptive", "display": "summarized",
+                   "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
         );
         assert!(body["thinking"].get("budget_tokens").is_none());
         assert!(body.get("output_config").is_none(), "effort unset here");
@@ -1937,7 +2046,8 @@ mod tests {
         let body = build_body(&req);
         assert_eq!(
             body["thinking"],
-            json!({"type": "adaptive", "display": "summarized"})
+            json!({"type": "adaptive", "display": "summarized",
+                   "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
         );
         assert_eq!(body["output_config"], json!({"effort": "high"}));
     }
@@ -2553,5 +2663,87 @@ mod tests {
         let tokens = oauth::refresh_tokens_at(&url, "rt-old").await.unwrap();
         let kept = keep_previous_refresh_token("rt-old", tokens);
         assert_eq!(kept.refresh_token.as_deref(), Some("rt-rotated"));
+    }
+
+    #[test]
+    fn effort_is_lowered_or_left_out_for_older_models() {
+        for (model, effort, word) in [
+            ("claude-opus-5-6", Effort::Max, Some("max")),
+            ("claude-opus-4-6", Effort::Xhigh, Some("high")),
+            ("claude-sonnet-4-6", Effort::Max, Some("max")),
+            ("claude-opus-4-5", Effort::Max, Some("high")),
+            ("claude-haiku-5-5", Effort::Xhigh, Some("xhigh")),
+            ("claude-haiku-4-5", Effort::Low, None),
+            ("claude-fable-5-2", Effort::Xhigh, Some("xhigh")),
+            ("some-proxy-name", Effort::Xhigh, Some("xhigh")),
+        ] {
+            assert_eq!(effort_for(model, effort), word, "{model} {effort:?}");
+        }
+        let mut req = sample_request();
+        req.model = "claude-haiku-4-5".into();
+        req.effort = Some(Effort::High);
+        assert!(build_body(&req).get("output_config").is_none());
+    }
+
+    /// The 5.6 models refuse a request whose history changed under a stored
+    /// thinking block; an API-key request asks for the block to be dropped.
+    #[test]
+    fn thinking_that_no_longer_fits_is_dropped_not_refused() {
+        let mut req = sample_request();
+        req.reasoning_summary = true;
+        for (model, bound) in [
+            ("claude-opus-5-6", true),
+            ("claude-sonnet-5-6", true),
+            ("claude-fable-5-1", true),
+            ("claude-haiku-5-5", true),
+            ("claude-fable-5", false),
+            ("claude-opus-5", false),
+            ("claude-opus-4-8", false),
+        ] {
+            req.model = model.into();
+            let body = build_body(&req);
+            let drops =
+                body["thinking"]["block_binding"]["prefix_mismatch_behavior"] == "drop_block";
+            assert_eq!(drops, bound, "{model}");
+        }
+        req.reasoning_summary = false;
+        assert!(build_body(&req).get("thinking").is_none());
+    }
+
+    /// A refusal is a normal answer that often says nothing: the user gets a
+    /// line, and half-made calls are neither run nor replayed.
+    #[test]
+    fn a_refusal_says_so_and_runs_nothing() {
+        let parsed = parse_response(json!({
+            "content": [{"type": "tool_use", "id": "t", "name": "bash", "input": {}}],
+            "stop_reason": "refusal",
+            "stop_details": {"category": "cyber"},
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        }))
+        .unwrap();
+        assert!(
+            parsed
+                .text
+                .contains("declined this request (category: cyber)"),
+            "{}",
+            parsed.text
+        );
+        assert!(parsed.tool_calls.is_empty());
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut acc = StreamAccumulator::default();
+        for event in [
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 1}}}),
+            json!({"type": "message_delta",
+                   "delta": {"stop_reason": "refusal", "stop_details": {"category": "cyber"}},
+                   "usage": {"output_tokens": 1}}),
+            json!({"type": "message_stop"}),
+        ] {
+            acc.ingest(&event.to_string(), &tx).unwrap();
+        }
+        let streamed = acc.finish().unwrap();
+        assert_eq!(streamed.text, parsed.text);
+        let shown = rx.try_recv().unwrap();
+        assert!(matches!(shown, StreamDelta::Text(text) if text == parsed.text));
     }
 }

@@ -1861,10 +1861,10 @@ fn signed_in_providers() -> Vec<String> {
         .collect()
 }
 
-/// The model catalog rows for `models_req`, built from the same static
-/// catalog the CLI routes with (`teumi_router::catalog`).
+/// The model catalog rows for `models_req`: the catalog the CLI routes with,
+/// and what the signed-in providers list beyond it (`teumi_router::all`).
 fn handle_models_req(_state: &Arc<ServerState>, ctx: &mut ConnCtx, request_id: Option<u64>) {
-    let models = models_for(teumi_router::catalog(), |provider| {
+    let models = models_for(&teumi_router::all(), |provider| {
         teumi_core::auth::catalog_provider_authenticated(provider)
     });
     send(ctx, reply(request_id, None, Payload::Models { models }));
@@ -1953,7 +1953,8 @@ pub(crate) fn persona_summary(system: Option<&str>) -> String {
 pub(crate) const PERSONA_SUMMARY_MAX: usize = 80;
 
 /// Catalog rows with `available` from `signed_in(provider)`, sorted
-/// available first, then provider, then id. Takes the catalog and the
+/// available first, then provider, then id. A model that two providers serve
+/// is one row, for the one `teumi_router::lookup` runs it on. Takes the catalog and the
 /// sign-in check as arguments so tests can inject both.
 ///
 /// `available` asks the same per-provider check the router defaults use
@@ -1961,10 +1962,24 @@ pub(crate) const PERSONA_SUMMARY_MAX: usize = 80;
 /// `authed` list: the catalog names providers that are not registry
 /// entries (`chatgpt`, `ollama`), which that list can never contain.
 fn models_for(
-    catalog: &[teumi_router::ModelInfo],
+    catalog: &[&teumi_router::ModelInfo],
     signed_in: impl Fn(&str) -> bool,
 ) -> Vec<ModelWire> {
-    let mut rows: Vec<ModelWire> = catalog
+    let mut one_each: Vec<&teumi_router::ModelInfo> = Vec::new();
+    let mut seen: std::collections::HashMap<&str, usize> = Default::default();
+    for &info in catalog {
+        match seen.get(info.name.as_str()) {
+            None => {
+                seen.insert(&info.name, one_each.len());
+                one_each.push(info);
+            }
+            Some(&at) if !signed_in(&one_each[at].provider) && signed_in(&info.provider) => {
+                one_each[at] = info;
+            }
+            Some(_) => {}
+        }
+    }
+    let mut rows: Vec<ModelWire> = one_each
         .iter()
         .map(|info| ModelWire {
             id: info.name.clone(),
@@ -1994,13 +2009,16 @@ async fn handle_router_defaults_req(
     // auto-routing the serve startup notes), and the fallback
     // chains that follow.
     let authed: Vec<String> = signed_in_providers();
+    let names = |models: &[&teumi_router::ModelInfo]| -> Vec<String> {
+        models.iter().map(|m| m.name.clone()).collect()
+    };
     let (recommended_cheap, recommended_strong, cheap_fallback, strong_fallback) =
         match teumi_router::derive_tier_candidates(&authed) {
             Some(candidates) => (
-                candidates.cheap.first().cloned(),
-                candidates.strong.first().cloned(),
-                candidates.cheap.iter().skip(1).cloned().collect(),
-                candidates.strong.iter().skip(1).cloned().collect(),
+                names(&candidates.cheap[..1]).pop(),
+                names(&candidates.strong[..1]).pop(),
+                names(&candidates.cheap[1..]),
+                names(&candidates.strong[1..]),
             ),
             None => match teumi_router::derive_tiers(&authed) {
                 Some((cheap, strong)) => (Some(cheap), Some(strong), Vec::new(), Vec::new()),
@@ -6204,6 +6222,9 @@ mod tests {
             output_per_m: 0.0,
             tier,
             max_output_tokens: None,
+            auto: true,
+            until: None,
+            priced: true,
         }
     }
 
@@ -6216,6 +6237,7 @@ mod tests {
             catalog_entry("beta-cheap", "beta", Cheap),
             catalog_entry("alpha-cheap", "alpha", Cheap),
         ];
+        let catalog: Vec<&teumi_router::ModelInfo> = catalog.iter().collect();
         let rows = models_for(&catalog, |p| p == "alpha" || p == "beta");
         let order: Vec<(&str, bool)> = rows.iter().map(|r| (r.id.as_str(), r.available)).collect();
         assert_eq!(
@@ -6236,17 +6258,38 @@ mod tests {
     }
 
     #[test]
-    fn models_over_the_real_catalog_cover_every_entry_once() {
-        let catalog = teumi_router::catalog();
-        let rows = models_for(catalog, |_| false);
-        assert_eq!(rows.len(), catalog.len());
+    fn models_over_the_real_catalog_cover_every_name_once() {
+        let catalog = teumi_router::all();
+        let mut names: Vec<&str> = catalog.iter().map(|m| m.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let rows = models_for(&catalog, |_| false);
         assert!(rows.iter().all(|r| !r.available));
         let mut ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
         ids.sort_unstable();
-        ids.dedup();
-        assert_eq!(ids.len(), catalog.len(), "catalog model names are unique");
+        assert_eq!(ids, names);
         // With every provider signed in, nothing sorts after an unavailable row.
-        let all = models_for(catalog, |_| true);
+        let all = models_for(&catalog, |_| true);
         assert!(all.iter().all(|r| r.available));
+    }
+
+    /// OpenAI's models come with a ChatGPT sign-in and with an API key.
+    #[test]
+    fn a_model_with_two_providers_shows_the_one_that_can_run_it() {
+        let provider = |signed_in: &[&str]| {
+            models_for(&teumi_router::all(), |p| signed_in.contains(&p))
+                .into_iter()
+                .find(|row| row.id == "gpt-6.2-sol")
+                .map(|row| (row.provider, row.available))
+                .unwrap()
+        };
+        assert_eq!(provider(&["openai-compat"]), ("openai-compat".into(), true));
+        assert_eq!(provider(&["chatgpt"]), ("chatgpt".into(), true));
+        assert_eq!(
+            provider(&["openai-compat", "chatgpt"]),
+            ("chatgpt".into(), true),
+            "the plan before the paid key"
+        );
+        assert_eq!(provider(&[]), ("chatgpt".into(), false));
     }
 }

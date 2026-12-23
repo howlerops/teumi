@@ -1878,19 +1878,26 @@ impl SessionHandle {
         // with it, sent back by an app that restarted: not a pick.
         let provider_picked = patch.provider.is_some() && patch.persona.is_none();
         if patch.model.is_some() || provider_picked {
-            // Without a model, the provider's own: its first strong catalog
-            // model, unless the session's model is already one of its.
-            let model = patch.model.clone().unwrap_or_else(|| {
+            // Without a model, the provider's own default model, unless the session's model is already one of its.
+            let model = patch.model.as_ref().map(|model| {
+                // A retired or short name: today's model, unless the pick
+                // names the provider that is to take it as it is.
+                let today = teumi_router::names::renamed(model, |provider| {
+                    teumi_router::serves(provider) && engine.providers.contains_key(provider)
+                });
+                match today {
+                    Some(new) if patch.provider.is_none() => new.model,
+                    _ => model.clone(),
+                }
+            });
+            let model = model.unwrap_or_else(|| {
                 let current = engine
                     .next_model()
                     .map_or_else(|| config.default_model.clone(), |(model, _)| model);
                 let provider = patch.provider.as_deref().unwrap_or_default();
                 match teumi_router::lookup(&current) {
                     Some(info) if info.provider == provider => current,
-                    _ => teumi_router::catalog()
-                        .iter()
-                        .find(|m| m.provider == provider && m.tier == teumi_router::Tier::Strong)
-                        .map_or(current, |m| m.name.clone()),
+                    _ => teumi_router::default_model(provider).map_or(current, |m| m.name.clone()),
                 }
             });
             // Provider follows the model through the catalog unless the
@@ -2717,7 +2724,11 @@ impl SessionHub {
         // server was started with another one or lost its provider.
         if let Some(pick) = shared_store.saved_model_pick(id) {
             if !config.model_flagged && engine.providers.contains_key(&pick.provider) {
-                pin_pick(&mut engine, &mut config, &pick.model, &pick.provider);
+                let model = teumi_router::names::renamed(&pick.model, |provider| {
+                    provider == pick.provider && teumi_router::serves(provider)
+                })
+                .map_or(pick.model, |new| new.model);
+                pin_pick(&mut engine, &mut config, &model, &pick.provider);
             }
         }
         // One steer inbox per session, owned by the handle. The engine

@@ -15,6 +15,7 @@ pub mod anthropic;
 pub mod claude_code;
 pub mod factory;
 pub mod http;
+pub mod model_list;
 pub mod openai_compat;
 pub mod openai_responses;
 pub mod overlay;
@@ -24,7 +25,9 @@ pub use routers::{KevRouter, LlmJudgeRouter};
 pub mod stream;
 
 pub use anthropic::{cache_ttl, set_cache_ttl, AnthropicProvider, CacheTtl};
-pub use factory::{provider_from_config, provider_from_env, provider_from_env_with};
+pub use factory::{
+    is_openai_host, provider_from_config, provider_from_env, provider_from_env_with,
+};
 pub use openai_compat::OpenAiCompatProvider;
 pub use openai_responses::OpenAiResponsesProvider;
 pub use retry::{with_retry, DelayFn, RetryConfig, RetryingProvider};

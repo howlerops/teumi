@@ -28,8 +28,8 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use teumi_core::auth::oauth::chatgpt;
 use teumi_core::{
-    replayable_blocks, Error, ModelProvider, ProviderBlock, Result, Role, StopReason, ToolCall,
-    TurnRequest, TurnResponse, Usage,
+    replayable_blocks, Effort, Error, ModelProvider, ProviderBlock, Result, Role, StopReason,
+    ToolCall, TurnRequest, TurnResponse, Usage,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -468,21 +468,32 @@ pub fn build_body_for(req: &TurnRequest, provider_id: &str) -> Value {
         body["max_output_tokens"] = json!(req.max_tokens);
     }
     // Reasoning effort (H7a): `reasoning.effort`, merged into any existing
-    // `reasoning` object; absent when unset. The API has three levels, so
-    // `xhigh` and `max` map to `high`.
+    // `reasoning` object; absent when unset.
     if let Some(effort) = req.effort {
         if !body["reasoning"].is_object() {
             body["reasoning"] = json!({});
         }
-        body["reasoning"]["effort"] = json!(match effort {
-            teumi_core::Effort::Low => "low",
-            teumi_core::Effort::Medium => "medium",
-            teumi_core::Effort::High | teumi_core::Effort::Xhigh | teumi_core::Effort::Max => {
-                "high"
-            }
-        });
+        body["reasoning"]["effort"] = json!(effort_word(provider_id, &req.model, effort));
     }
     body
+}
+
+/// The effort word `model` takes with an API key: GPT-5.6 and later know
+/// `xhigh` and `max`, 5.4 and 5.5 stop at `xhigh`, older ones at `high`. What
+/// a ChatGPT sign-in takes above `high` is not documented, so it stops there.
+fn effort_word(provider_id: &str, model: &str, effort: Effort) -> &'static str {
+    let version = teumi_types::model_names::version(model);
+    let top = match version.as_slice() {
+        _ if provider_id == PROVIDER_ID => Effort::High,
+        v if v >= [5, 6].as_slice() => Effort::Max,
+        v if v >= [5, 4].as_slice() => Effort::Xhigh,
+        _ => Effort::High,
+    };
+    match effort {
+        Effort::Xhigh if top == Effort::High => top.label(),
+        Effort::Max => top.label(),
+        other => other.label(),
+    }
 }
 
 /// Incremental state for one streaming Responses turn.
@@ -1306,5 +1317,16 @@ mod tests {
         }
         assert!(raw.contains("\"include\":[\"reasoning.encrypted_content\"]"));
         assert!(raw.contains("\"store\":false"));
+    }
+
+    #[test]
+    fn an_api_key_passes_the_top_efforts_a_model_knows() {
+        let word = |model, effort| effort_word(API_KEY_PROVIDER_ID, model, effort);
+        assert_eq!(word("gpt-6.2-sol", Effort::Max), "max");
+        assert_eq!(word("gpt-5.6-terra", Effort::Xhigh), "xhigh");
+        assert_eq!(word("gpt-5.4", Effort::Max), "xhigh");
+        assert_eq!(word("gpt-5.1", Effort::Xhigh), "high");
+        assert_eq!(word("gpt-6-luna", Effort::Low), "low");
+        assert_eq!(effort_word(PROVIDER_ID, "gpt-6.2-sol", Effort::Max), "high");
     }
 }

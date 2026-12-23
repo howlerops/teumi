@@ -18,7 +18,8 @@ use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use teumi_core::{
-    Error, ModelProvider, Result, Role, StopReason, ToolCall, TurnRequest, TurnResponse, Usage,
+    replayable_blocks, Effort, Error, ModelProvider, ProviderBlock, Result, Role, StopReason,
+    ToolCall, TurnRequest, TurnResponse, Usage,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -31,6 +32,26 @@ use crate::http::{
     StreamPeek, STREAM_IDLE_TIMEOUT,
 };
 
+/// What one provider's chat-completions endpoint wants beside the common
+/// shape. Set by the factory; everything else is [`Dialect::Plain`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Dialect {
+    #[default]
+    Plain,
+    /// Google AI Studio. Gemini 3 and later refuse (HTTP 400) a function call
+    /// in the history that comes back without its thought signature.
+    Gemini,
+    /// Z.ai, whose newest GLM models know their own effort words.
+    Zai,
+}
+
+/// Who gets a Gemini thought signature back: only Google's own endpoint.
+const GEMINI: &str = "google";
+const REPLAY_API: &str = "chat";
+const SIGNATURE_KIND: &str = "thought_signature";
+/// Google's documented stand-in for a call another model made.
+const NO_SIGNATURE: &str = "skip_thought_signature_validator";
+
 /// Any OpenAI-compatible chat-completions endpoint.
 pub struct OpenAiCompatProvider {
     api_key: String,
@@ -39,6 +60,7 @@ pub struct OpenAiCompatProvider {
     /// Set once a server refused `max_tokens` in favour of
     /// `max_completion_tokens`; remembered for this instance's lifetime.
     completion_tokens: AtomicBool,
+    dialect: Dialect,
 }
 
 impl OpenAiCompatProvider {
@@ -51,6 +73,7 @@ impl OpenAiCompatProvider {
             base_url: DEFAULT_BASE_URL.to_string(),
             http: build_client()?,
             completion_tokens: AtomicBool::new(false),
+            dialect: Dialect::Plain,
         })
     }
 
@@ -62,6 +85,12 @@ impl OpenAiCompatProvider {
         if !self.api_key.is_empty() {
             crate::http::warn_cleartext_once(PROVIDER_ID, &self.base_url);
         }
+        self
+    }
+
+    /// Speak `dialect` (see [`Dialect`]).
+    pub fn with_dialect(mut self, dialect: Dialect) -> Self {
+        self.dialect = dialect;
         self
     }
 
@@ -170,7 +199,7 @@ impl OpenAiCompatProvider {
         tx: UnboundedSender<StreamDelta>,
     ) -> Result<TurnResponse> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let mut body = build_body(req);
+        let mut body = build_body_for(req, self.dialect);
         body["stream"] = json!(true);
         body["stream_options"] = json!({ "include_usage": true });
         tracing::debug!(
@@ -248,13 +277,23 @@ const DONE_SENTINEL: &str = "[DONE]";
 #[derive(Default)]
 struct OaiStreamAccumulator {
     text: String,
-    /// One entry per tool call, in first-appearance order; `id` and `name`
-    /// arrive on the first fragment, `arguments` in fragments. Two calls
-    /// can carry the same index (see `ingest`).
-    tools: Vec<(i64, String, String, String)>,
+    /// One entry per tool call, in first-appearance order. Two calls can
+    /// carry the same index (see `ingest`).
+    tools: Vec<ToolDraft>,
     finish_reason: Option<String>,
     usage: Option<OaiUsage>,
     done: bool,
+}
+
+/// A tool call as it streams in: `id` and `name` arrive on the first
+/// fragment, `arguments` in fragments, `extra` on one of them.
+#[derive(Default)]
+struct ToolDraft {
+    index: i64,
+    id: String,
+    name: String,
+    arguments: String,
+    extra: Option<Value>,
 }
 
 impl OaiStreamAccumulator {
@@ -322,16 +361,13 @@ impl OaiStreamAccumulator {
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty());
                 let slot = match index {
-                    Some(index) => self
-                        .tools
-                        .iter()
-                        .rposition(|(existing, ..)| *existing == index),
+                    Some(index) => self.tools.iter().rposition(|draft| draft.index == index),
                     None => self.tools.len().checked_sub(1),
                 };
                 let slot = match slot {
                     Some(slot)
                         if call_id.is_none_or(|new| {
-                            let current = &self.tools[slot].1;
+                            let current = &self.tools[slot].id;
                             current.is_empty() || current == new
                         }) =>
                     {
@@ -343,27 +379,32 @@ impl OaiStreamAccumulator {
                         let index = index.unwrap_or_else(|| {
                             self.tools
                                 .iter()
-                                .map(|(existing, ..)| existing + 1)
+                                .map(|draft| draft.index + 1)
                                 .max()
                                 .unwrap_or(0)
                         });
-                        self.tools
-                            .push((index, String::new(), String::new(), String::new()));
+                        self.tools.push(ToolDraft {
+                            index,
+                            ..ToolDraft::default()
+                        });
                         self.tools.len() - 1
                     }
                 };
-                let (_, id, name, arguments) = &mut self.tools[slot];
+                let draft = &mut self.tools[slot];
                 if let Some(call_id) = call_id {
-                    *id = call_id.into();
+                    draft.id = call_id.into();
+                }
+                if let Some(extra) = call.get("extra_content").filter(|e| e.is_object()) {
+                    draft.extra = Some(extra.clone());
                 }
                 if let Some(function) = call.get("function") {
                     if let Some(function_name) = function.get("name").and_then(Value::as_str) {
                         if !function_name.is_empty() {
-                            *name = function_name.into();
+                            draft.name = function_name.into();
                         }
                     }
                     if let Some(fragment) = function.get("arguments").and_then(Value::as_str) {
-                        arguments.push_str(fragment);
+                        draft.arguments.push_str(fragment);
                     }
                 }
             }
@@ -380,17 +421,18 @@ impl OaiStreamAccumulator {
         }
 
         let mut tools = self.tools;
-        tools.sort_by_key(|(index, ..)| *index);
+        tools.sort_by_key(|draft| draft.index);
         // A response cut off by the output cap ends mid-call: its last
         // arguments are not valid JSON. That is the cap, not a protocol
         // error, so the cut call is dropped and the turn reports MaxTokens.
         let cut = self.finish_reason.as_deref() == Some("length");
         let mut tool_calls = Vec::new();
-        for (_, id, name, arguments) in &tools {
-            let arguments = if arguments.is_empty() {
+        let mut provider_blocks = Vec::new();
+        for draft in tools {
+            let arguments = if draft.arguments.is_empty() {
                 json!({})
             } else {
-                match serde_json::from_str(arguments) {
+                match serde_json::from_str(&draft.arguments) {
                     Ok(value) => value,
                     Err(_) if cut => continue,
                     Err(err) => {
@@ -401,9 +443,10 @@ impl OaiStreamAccumulator {
                     }
                 }
             };
+            provider_blocks.extend(signature_block(tool_calls.len(), draft.extra));
             tool_calls.push(ToolCall {
-                id: id.clone(),
-                name: name.clone(),
+                id: draft.id,
+                name: draft.name,
                 arguments,
             });
         }
@@ -434,7 +477,7 @@ impl OaiStreamAccumulator {
             tool_calls,
             usage,
             stop_reason,
-            provider_blocks: Vec::new(),
+            provider_blocks,
         })
     }
 }
@@ -451,6 +494,13 @@ impl OaiStreamAccumulator {
 /// - each [`ToolSpec`](teumi_core::ToolSpec) → `{"type": "function",
 ///   "function": {"name", "description", "parameters"}}`.
 pub fn build_body(req: &TurnRequest) -> Value {
+    build_body_for(req, Dialect::Plain)
+}
+
+/// [`build_body`] for a provider with wishes of its own.
+pub fn build_body_for(req: &TurnRequest, dialect: Dialect) -> Value {
+    // Gemini 2.x neither sends nor checks signatures.
+    let signed = dialect == Dialect::Gemini && !req.model.starts_with("gemini-2");
     let mut messages: Vec<Value> = Vec::new();
     if !req.system.is_empty() {
         messages.push(json!({ "role": "system", "content": req.system }));
@@ -499,22 +549,24 @@ pub fn build_body(req: &TurnRequest) -> Value {
             Role::Assistant => {
                 let mut message_json = json!({ "role": "assistant", "content": message.content });
                 if !message.tool_calls.is_empty() {
-                    message_json["tool_calls"] = Value::Array(
-                        message
-                            .tool_calls
-                            .iter()
-                            .map(|call| {
-                                json!({
-                                    "id": call.id,
-                                    "type": "function",
-                                    "function": {
-                                        "name": call.name,
-                                        "arguments": call.arguments.to_string(),
-                                    },
-                                })
+                    let mut calls: Vec<Value> = message
+                        .tool_calls
+                        .iter()
+                        .map(|call| {
+                            json!({
+                                "id": call.id,
+                                "type": "function",
+                                "function": {
+                                    "name": call.name,
+                                    "arguments": call.arguments.to_string(),
+                                },
                             })
-                            .collect(),
-                    );
+                        })
+                        .collect();
+                    if signed {
+                        sign_calls(message, &mut calls);
+                    }
+                    message_json["tool_calls"] = Value::Array(calls);
                 }
                 messages.push(message_json);
             }
@@ -545,7 +597,7 @@ pub fn build_body(req: &TurnRequest) -> Value {
     }
     // Reasoning effort (H7a): `reasoning_effort`, absent when unset.
     if let Some(effort) = req.effort {
-        body["reasoning_effort"] = json!(reasoning_effort_word(effort));
+        body["reasoning_effort"] = json!(reasoning_effort_word(dialect, &req.model, effort));
     }
     body
 }
@@ -586,14 +638,27 @@ fn with_token_key(mut body: Value, key: &str) -> Value {
     body
 }
 
-/// Chat-completions `reasoning_effort` word (H7a): the API knows three
-/// levels, so `xhigh` and `max` both map to `high`.
-fn reasoning_effort_word(effort: teumi_core::Effort) -> &'static str {
-    use teumi_core::Effort;
-    match effort {
-        Effort::Low => "low",
-        Effort::Medium => "medium",
-        Effort::High | Effort::Xhigh | Effort::Max => "high",
+/// Chat-completions `reasoning_effort` word (H7a). Most servers know three
+/// levels, so `xhigh` and `max` both map to `high`, with two exceptions from
+/// the providers' own pages.
+fn reasoning_effort_word(dialect: Dialect, model: &str, effort: Effort) -> &'static str {
+    let named = |names: &[&str]| names.iter().any(|name| model.contains(name));
+    match (dialect, effort) {
+        // The Gemini models with a level above high.
+        (Dialect::Gemini, Effort::Xhigh | Effort::Max)
+            if named(&["-neon", "-helium", "-hydrogen"]) =>
+        {
+            "xhigh"
+        }
+        // These take low, high and max, and refuse any other word.
+        (Dialect::Zai, effort) if named(&["glm-5.3", "glm-5.4"]) => match effort {
+            Effort::Low => "low",
+            Effort::Medium | Effort::High => "high",
+            Effort::Xhigh | Effort::Max => "max",
+        },
+        (_, Effort::Low) => "low",
+        (_, Effort::Medium) => "medium",
+        (_, Effort::High | Effort::Xhigh | Effort::Max) => "high",
     }
 }
 
@@ -619,6 +684,7 @@ pub fn parse_response(body: Value) -> Result<TurnResponse> {
 
     let cut = choice.finish_reason.as_deref() == Some("length");
     let mut tool_calls = Vec::new();
+    let mut provider_blocks = Vec::new();
     for call in choice.message.tool_calls.unwrap_or_default() {
         let arguments = if call.function.arguments.is_empty() {
             json!({})
@@ -634,6 +700,7 @@ pub fn parse_response(body: Value) -> Result<TurnResponse> {
                 }
             }
         };
+        provider_blocks.extend(signature_block(tool_calls.len(), call.extra_content));
         tool_calls.push(ToolCall {
             id: call.id,
             name: call.function.name,
@@ -665,8 +732,36 @@ pub fn parse_response(body: Value) -> Result<TurnResponse> {
         tool_calls,
         usage,
         stop_reason,
-        provider_blocks: Vec::new(),
+        provider_blocks,
     })
+}
+
+/// The Gemini thought signature that came with the call at `position` of a
+/// turn, kept for replay. `None` for every other server's extras.
+fn signature_block(position: usize, extra: Option<Value>) -> Option<ProviderBlock> {
+    let extra = extra?;
+    extra.pointer("/google/thought_signature")?.as_str()?;
+    Some(ProviderBlock {
+        provider: GEMINI.into(),
+        api: REPLAY_API.into(),
+        kind: SIGNATURE_KIND.into(),
+        index: u32::try_from(position).ok()?,
+        payload: extra,
+    })
+}
+
+/// Puts the thought signatures of `message` back on its tool calls. A step
+/// that has none (another model made the calls) gets Google's stand-in on
+/// its first call, the only one that is checked.
+fn sign_calls(message: &teumi_core::Message, calls: &mut [Value]) {
+    for block in replayable_blocks(message, GEMINI, REPLAY_API) {
+        if let Some(call) = calls.get_mut(block.index as usize) {
+            call["extra_content"] = block.payload.clone();
+        }
+    }
+    if let Some(first) = calls.first_mut().filter(|c| c["extra_content"].is_null()) {
+        first["extra_content"] = json!({ "google": { "thought_signature": NO_SIGNATURE } });
+    }
 }
 
 /// The stop reason of a turn. Tool calls outrank the endpoint's
@@ -719,6 +814,8 @@ struct OaiToolCall {
     id: String,
     #[serde(default)]
     function: OaiFunction,
+    #[serde(default)]
+    extra_content: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -761,7 +858,7 @@ impl ModelProvider for OpenAiCompatProvider {
 
     async fn turn(&self, req: std::sync::Arc<TurnRequest>) -> Result<TurnResponse> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let body = build_body(&req);
+        let body = build_body_for(&req, self.dialect);
         tracing::debug!(
             provider = PROVIDER_ID,
             model = %req.model,
@@ -1403,5 +1500,76 @@ mod tests {
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert_eq!(calls[0].arguments["path"], "x");
         assert_eq!(calls[1].arguments["command"], "ls");
+    }
+
+    /// A streamed Gemini call: its signature is kept, goes back on the same
+    /// call to Google, and to nobody else.
+    #[test]
+    fn a_gemini_thought_signature_returns_with_its_call() {
+        let signed = json!({ "google": { "thought_signature": "SIG/+==" } });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut acc = OaiStreamAccumulator::default();
+        for chunk in [
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "a", "function": {"name": "read", "arguments": "{}"},
+                 "extra_content": signed}]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 1, "id": "b", "function": {"name": "read", "arguments": "{}"}}]},
+                "finish_reason": "tool_calls"}]}),
+        ] {
+            acc.ingest(&chunk.to_string(), &tx).unwrap();
+        }
+        acc.done = true;
+        let turn = acc.finish().unwrap();
+        let whole = parse_response(json!({"choices": [{"finish_reason": "tool_calls", "message": {
+            "tool_calls": [
+                {"id": "a", "function": {"name": "read", "arguments": "{}"}, "extra_content": signed},
+                {"id": "b", "function": {"name": "read", "arguments": "{}"}},
+        ]}}]}))
+        .unwrap();
+        assert_eq!(turn.provider_blocks, whole.provider_blocks);
+
+        let mut message = teumi_core::Message::assistant("");
+        message.tool_calls = turn.tool_calls;
+        message.provider_blocks = turn.provider_blocks;
+        let mut req = sample_request();
+        req.model = "gemini-4-carbon".into();
+        req.messages = vec![message];
+        let calls = |req: &TurnRequest, dialect| {
+            let body = build_body_for(req, dialect);
+            let messages = body["messages"].as_array().unwrap();
+            messages.last().unwrap()["tool_calls"].clone()
+        };
+        let sent = calls(&req, Dialect::Gemini);
+        assert_eq!(sent[0]["extra_content"], signed);
+        assert!(sent[1].get("extra_content").is_none(), "only what came");
+        assert!(calls(&req, Dialect::Plain)[0]
+            .get("extra_content")
+            .is_none());
+
+        // The same history from another model has no signature to give back.
+        req.messages[0].provider_blocks.clear();
+        let sent = calls(&req, Dialect::Gemini);
+        assert_eq!(
+            sent[0]["extra_content"]["google"]["thought_signature"],
+            NO_SIGNATURE
+        );
+        assert!(sent[1].get("extra_content").is_none());
+        req.model = "gemini-2.5-pro".into();
+        assert!(calls(&req, Dialect::Gemini)[0]
+            .get("extra_content")
+            .is_none());
+    }
+
+    #[test]
+    fn effort_uses_the_words_each_provider_takes() {
+        let word = |dialect, model, effort| reasoning_effort_word(dialect, model, effort);
+        use Dialect::{Gemini, Zai};
+        assert_eq!(word(Gemini, "gemini-4-neon", Effort::Max), "xhigh");
+        assert_eq!(word(Gemini, "gemini-4-carbon", Effort::Max), "high");
+        assert_eq!(word(Zai, "glm-5.4", Effort::Medium), "high");
+        assert_eq!(word(Zai, "glm-5.3-flash", Effort::Xhigh), "max");
+        assert_eq!(word(Zai, "glm-5.2", Effort::Medium), "medium");
+        assert_eq!(word(Dialect::Plain, "glm-5.4", Effort::Max), "high");
     }
 }

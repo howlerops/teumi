@@ -36,11 +36,12 @@ pub const MIN_PARTNER_WINDOW: u64 = 100_000;
 /// The partner's price must be at most this fraction of the lead's.
 pub const MAX_PARTNER_PRICE_RATIO: f64 = 1.0 / 3.0;
 
-/// Cheap models tried first, best first. Others follow by price.
+/// Cheap models tried first, best first. Others follow by price. Models the
+/// catalog marks `auto = false` are never picked here.
 pub const PARTNER_PREFERENCE: [&str; 7] = [
     "deepseek-flash",
     "claude-haiku-5-5",
-    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
     "gpt-6.1-terra",
     "glm-5.3-flash",
     "gemini-3.5-flash-lite",
@@ -68,7 +69,8 @@ pub fn pick_partner(lead: &str, authed_providers: &[String]) -> Option<&'static 
         .iter()
         .enumerate()
         .filter(|(_, m)| {
-            m.name != lead
+            m.auto
+                && m.name != lead
                 && m.tier == Tier::Cheap
                 && authed_providers.contains(&m.provider)
                 && !NOT_A_PARTNER_PROVIDER.contains(&m.provider.as_str())
@@ -105,13 +107,13 @@ mod tests {
 
     #[test]
     fn same_provider_partner_for_an_anthropic_lead() {
-        let partner = pick_partner("claude-opus-5-5", &authed(&["anthropic"])).unwrap();
+        let partner = pick_partner("claude-opus-5-6", &authed(&["anthropic"])).unwrap();
         assert_eq!(partner.name, "claude-haiku-5-5");
     }
 
     #[test]
     fn preferred_partner_wins_across_providers() {
-        let partner = pick_partner("claude-opus-5-5", &authed(&["anthropic", "deepseek"])).unwrap();
+        let partner = pick_partner("claude-opus-5-6", &authed(&["anthropic", "deepseek"])).unwrap();
         assert_eq!(partner.name, "deepseek-flash");
     }
 
@@ -119,20 +121,20 @@ mod tests {
     fn a_cheap_lead_gets_no_partner() {
         assert!(pick_partner("claude-haiku-5-5", &authed(&["anthropic"])).is_none());
         assert!(!can_lead("claude-haiku-5-5"));
-        assert!(can_lead("claude-opus-5-5"));
+        assert!(can_lead("claude-opus-5-6"));
     }
 
     #[test]
     fn unknown_lead_or_no_cheap_model_means_no_pair() {
         assert!(pick_partner("my-local-model", &authed(&["anthropic"])).is_none());
         // Only local models reachable besides the lead.
-        assert!(pick_partner("claude-opus-5-5", &authed(&["ollama"])).is_none());
+        assert!(pick_partner("claude-opus-5-6", &authed(&["ollama"])).is_none());
     }
 
     #[test]
     fn partner_must_be_much_cheaper_than_a_priced_lead() {
-        // gemini-3.8-flash ($1.50) is over a third of gemini-2.5-pro ($1.25);
-        // the flash models at $0.30 are not.
+        // gemini-4-hydrogen ($1.50) is over a third of gemini-2.5-pro ($1.25);
+        // the flash-lite model at $0.30 is not.
         let partner = pick_partner("gemini-2.5-pro", &authed(&["google"])).unwrap();
         assert!(partner.input_per_m <= 1.25 / 3.0, "{}", partner.name);
     }

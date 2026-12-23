@@ -352,7 +352,7 @@ cargo run -p teumi-cli -- "explain what this repo does" --model claude-haiku-5-5
 ```sh
 export OPENAI_API_KEY=sk-...
 cargo run -p teumi-cli -- "explain what this repo does" \
-    --provider openai-compat --model gpt-5-mini
+    --provider openai-compat --model gpt-6.2-sol
 # Optional: export OPENAI_BASE_URL=https://openrouter.ai/api/v1
 ```
 
@@ -372,7 +372,7 @@ cargo run -p teumi-cli -- "list the rust files here and summarize" \
     --provider zai --model glm-5.3-flash
 ```
 
-The built-in catalog includes `glm-5.3`, `glm-5.2` and `glm-5.3-flash`. For the
+The built-in catalog includes `glm-5.4`, `glm-5.3` and `glm-5.3-flash`. For the
 China mainland mirror, set `ZAI_BASE_URL=https://open.bigmodel.cn/api/paas/v4`.
 
 **Coding Plan caveat:** GLM Coding Plan subscription keys are NOT interchangeable
@@ -383,12 +383,19 @@ pay-as-you-go endpoint above. Coding Plan holders:
 ```sh
 export ZAI_API_KEY=<coding-plan-key>
 export ZAI_BASE_URL=https://api.z.ai/api/coding/paas/v4
-cargo run -p teumi-cli -- "task" --provider zai --model glm-5.3
+cargo run -p teumi-cli -- "task" --provider zai --model glm-5.4
 ```
 
-Other providers (Groq, Google, Cerebras, Mistral, NVIDIA, OpenRouter, GitHub
-Models) are configured by their key variable and base URL. The full table is in
+Other providers (Groq, Google, Cerebras, Mistral, NVIDIA, OpenRouter) are
+configured by their key variable and base URL. The full table is in
 [docs/CONFIG.md](docs/CONFIG.md#provider-credentials-and-endpoints).
+
+A family word stands for its newest model (`--model opus`, `/model sol`), and a
+saved model that its provider took away runs on its successor.
+`teumi serve`, and so the app, also asks each provider you have an API key for
+which models it lists, once a day in the background, so a model newer than this
+version of Teumi is in the picker too. See
+[docs/CONFIG.md](docs/CONFIG.md#models).
 
 ## Useful flags
 
@@ -620,7 +627,7 @@ override four of its keys, and empty values count as unset. A minimal example:
 
 ```toml
 default_provider = "openai-compat"   # or TEUMI_DEFAULT_PROVIDER
-default_model = "gpt-5-mini"         # or TEUMI_DEFAULT_MODEL
+default_model = "gpt-6.2-sol"        # or TEUMI_DEFAULT_MODEL
 max_input_tokens = 180_000           # or TEUMI_MAX_INPUT_TOKENS
 max_total_tokens = 2_000_000         # or TEUMI_MAX_TOTAL_TOKENS
 effort = "medium"                    # low | medium | high | xhigh | max
@@ -638,7 +645,7 @@ pre_tool = "echo $TEUMI_TOOL_NAME"  # non-zero exit vetoes the tool call
 
 [agents.debug]                       # select with --agent debug
 system = "You are a debugging specialist. Reproduce first, then fix, then verify."
-model = "glm-5.3"
+model = "glm-5.4"
 deny = ["write", "edit"]
 
 [mcp.servers.echo]

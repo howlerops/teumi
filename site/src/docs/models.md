@@ -43,9 +43,13 @@ teumi "summarize this folder" --provider openai-compat --model llama3.1
 
 ## Choose a model
 
-- **For this session:** `/model` opens the list. `/model opus` picks by any part of the name. Alt+P opens the list too.
+- **For this session:** `/model` opens the list. `/model opus` picks the newest Opus, and any other part of a name works too. Alt+P opens the list as well.
 - **For every new session:** press Shift+S on a model in that list.
 - **For one job:** `teumi --model claude-haiku-5-5 "..."`
+
+The list stays current by itself. Once a day, in the background, Teumi asks the providers you have an API key for what's new, so a model that came out this morning can be picked without a new Teumi. A sign-in with ChatGPT or Claude gets its new models with the next version.
+
+If your saved model is retired by its provider, Teumi uses the one that replaced it, and the bar shows its name.
 
 A model you chose is never quietly swapped for another. If its key is refused, the job stops and says so.
 
