@@ -177,15 +177,6 @@ fn silent(entry: &TranscriptEntry) -> bool {
     }
 }
 
-fn worked(entry: &TranscriptEntry) -> bool {
-    matches!(
-        entry,
-        TranscriptEntry::ToolSummary { .. }
-            | TranscriptEntry::Shell { .. }
-            | TranscriptEntry::Swarm { .. }
-    )
-}
-
 /// The committed conversation. Every block has a blank row before it.
 pub fn history(rows: &[RenderedRow], at: &At) -> Vec<Row> {
     let mut out: Vec<Row> = Vec::new();
@@ -232,17 +223,8 @@ fn turn(
             entry if silent(entry) => {}
             TranscriptEntry::Task { text } => block(prompt(text, at.cols), out),
             TranscriptEntry::Assistant { text } => {
-                // Said on the way, before more work: quieter than the answer.
-                let narration = entries[i..].iter().any(|e| worked(e));
-                let mut rows = rich::rows(text, at.text(), at.folder);
-                if narration {
-                    for run in rows.iter_mut().flat_map(|row| &mut row.left) {
-                        if run.ink == Ink::Text && run.band == Band::None {
-                            run.ink = Ink::Muted;
-                            run.mods -= Modifier::BOLD;
-                        }
-                    }
-                }
+                // Whatever comes after it, words to you are never dimmed.
+                let rows = rich::rows(text, at.text(), at.folder);
                 block(pad(rows).collect(), out);
             }
             TranscriptEntry::ToolSummary { .. } => {
@@ -616,6 +598,24 @@ mod tests {
             out.contains('\u{2588}') && out.contains("Done.") && !out.contains("teumi-ui"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn an_answer_stays_bright_when_more_work_follows() {
+        let step = ToolEvent { name: "read".into(), done: true, ..ToolEvent::default() };
+        let entries = [
+            TranscriptEntry::Task { text: "sync".into() },
+            TranscriptEntry::Assistant { text: "All **eight** skills are in.".into() },
+            TranscriptEntry::ToolSummary { line: String::new(), events: vec![step] },
+            TranscriptEntry::Assistant { text: "Checked.".into() },
+        ];
+        let rows: Vec<RenderedRow> =
+            entries.iter().map(|e| RenderedRow { entry: e.clone(), lines: Vec::new() }).collect();
+        let out = history(&rows, &at(60, false));
+        let said = out.iter().find(|row| row.text().contains("eight")).unwrap();
+        let words = said.left.iter().filter(|run| !run.text.trim().is_empty());
+        assert!(words.clone().all(|run| run.ink == Ink::Text), "{said:?}");
+        assert!(words.clone().any(|run| run.mods.contains(Modifier::BOLD)));
     }
 
     #[test]
