@@ -42,7 +42,12 @@ mod terminal {
         terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
     };
     use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root, RunEvent};
-    use ratatui::{backend::CrosstermBackend, widgets::Paragraph, Terminal};
+    use ratatui::{
+        backend::CrosstermBackend,
+        layout::Margin,
+        widgets::{Paragraph, Wrap},
+        Terminal,
+    };
     use teumi_app::{
         chat::link,
         demo::Player,
@@ -352,7 +357,11 @@ mod terminal {
         let result = (|| -> io::Result<()> {
             let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
             loop {
-                term.draw(|f| f.render_widget(Paragraph::new(text.clone()), f.area()))?;
+                term.draw(|f| {
+                    let page = Paragraph::new(text.clone()).wrap(Wrap { trim: false });
+                    let area = f.area().inner(Margin::new(2, 1));
+                    f.render_widget(page, area);
+                })?;
                 if let Event::Key(key) = event::read()? {
                     if key.kind == KeyEventKind::Press {
                         return Ok(());
@@ -379,20 +388,24 @@ mod terminal {
         )
     }
 
-    fn fatal_lines(reason: &str, log: &Path) -> Vec<String> {
-        vec![
-            "teumi-app could not open a session.".into(),
-            String::new(),
-            reason.to_string(),
-            String::new(),
-            "Ways out:".into(),
-            "  teumi-app-tui --demo     run the built-in demo".into(),
-            "  teumi serve              start a server yourself, then run teumi-app-tui".into(),
-            String::new(),
-            format!("Server log: {}", log.display()),
-            String::new(),
-            "Press any key to exit.".into(),
-        ]
+    /// What the screen says when there is no server to talk to. `fix` is the
+    /// command that helps, where one is known.
+    fn fatal_lines(reason: &str, fix: Option<&str>, log: &Path) -> Vec<String> {
+        let mut lines = vec!["Teumi couldn't start.".to_string(), String::new()];
+        lines.extend(reason.lines().map(String::from));
+        lines.push(String::new());
+        match fix {
+            Some(fix) => lines.push(format!("Run `{fix}`, then start it again.")),
+            None => lines.extend([
+                "You can also:".to_string(),
+                "  teumi serve              start the server yourself, then try again".into(),
+                "  teumi-app-tui --demo     look around without a server".into(),
+                String::new(),
+                format!("Server log: {}", log.display()),
+            ]),
+        }
+        lines.extend([String::new(), "Press any key to leave.".into()]);
+        lines
     }
 
     pub fn main() -> ExitCode {
@@ -496,10 +509,13 @@ mod terminal {
                         let held = held_sessions(&sessions_dir);
                         (Some(connect(&args, url, token, held, patches)), Some(child))
                     }
-                    Err(reason) => return fatal(&reason, &log),
+                    Err(error) => {
+                        let old = matches!(error, startup::StartError::TooOld { .. });
+                        return fatal(&error.to_string(), old.then_some("teumi upgrade"), &log);
+                    }
                 }
             }
-            Plan::Fail { reason } => return fatal(&reason, &log),
+            Plan::Fail { reason } => return fatal(&reason, None, &log),
         };
         if let (Some(live), Some(_)) = (live.as_ref(), server.as_ref()) {
             live.status.set_note(teumi_mobile_core::view::OWN_SERVER_NOTE);
@@ -524,7 +540,7 @@ mod terminal {
         }
         match outcome {
             Ok(None) => ExitCode::SUCCESS,
-            Ok(Some(reason)) => fatal(&reason, &log),
+            Ok(Some(reason)) => fatal(&reason, None, &log),
             Err(e) => {
                 eprintln!("teumi-app-tui: {e}");
                 ExitCode::FAILURE
@@ -587,8 +603,8 @@ mod terminal {
     }
 
     /// Shows `reason` on a full screen, waits for a key, and fails.
-    fn fatal(reason: &str, log: &Path) -> ExitCode {
-        if let Err(e) = message_screen(&fatal_lines(reason, log)) {
+    fn fatal(reason: &str, fix: Option<&str>, log: &Path) -> ExitCode {
+        if let Err(e) = message_screen(&fatal_lines(reason, fix, log)) {
             eprintln!("teumi-app-tui: {reason} ({e})");
         }
         ExitCode::FAILURE

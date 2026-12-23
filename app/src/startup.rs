@@ -625,6 +625,64 @@ pub struct ServerSpec {
     pub sessions_dir: Option<String>,
 }
 
+/// Why the app's own server did not start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartError {
+    /// The `teumi` it started does not know a flag this app gives it: an
+    /// older version is installed. `version` is what it says of itself.
+    TooOld {
+        bin: PathBuf,
+        version: Option<String>,
+    },
+    Failed(String),
+}
+
+impl From<String> for StartError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooOld { bin, version } => {
+                let is = version.as_deref().map(|v| format!("{v}, ")).unwrap_or_default();
+                write!(
+                    f,
+                    "The installed teumi ({is}{}) is too old for this app ({}).",
+                    bin.display(),
+                    env!("CARGO_PKG_VERSION")
+                )
+            }
+            Self::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// What a server that stopped wrote to `log` after byte `from`: its error
+/// line, or else the last thing it said.
+fn last_words(log: &Path, from: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(log).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(from.max(len.saturating_sub(16 * 1024)))).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let text = teumi_view::sanitize_display(&String::from_utf8_lossy(&bytes));
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let error = lines.clone().rfind(|line| line.to_lowercase().starts_with("error"));
+    error.or_else(|| lines.next_back()).map(|line| teumi_view::short(line, 400))
+}
+
+/// The version `bin` says it has (`teumi 0.1.8`).
+fn version_of(bin: &Path) -> Option<String> {
+    let out = Command::new(bin).arg("--version").stdin(Stdio::null()).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let version = text.split_whitespace().nth(1)?;
+    version.starts_with(|c: char| c.is_ascii_digit()).then(|| version.to_string())
+}
+
 /// A `teumi serve` the app started. It is the app's child: dropping it
 /// stops the server (SIGTERM, then SIGKILL after two seconds) unless
 /// [`ServerChild::detach`] was called (`--keep-server`).
@@ -637,7 +695,7 @@ impl ServerChild {
     /// Spawns the server with stdout and stderr in the log file, then waits
     /// up to `timeout` for its address to accept connections. A server that
     /// exits first, or never listens, is an error (the child is stopped).
-    pub fn start(spec: &ServerSpec, timeout: Duration) -> Result<Self, String> {
+    pub fn start(spec: &ServerSpec, timeout: Duration) -> Result<Self, StartError> {
         if let Some(dir) = spec.log.parent() {
             fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
@@ -649,6 +707,7 @@ impl ServerChild {
                 .map_err(|e| format!("cannot open {}: {e}", spec.log.display()))
         };
         let (out, err) = (open()?, open()?);
+        let before = out.metadata().map_or(0, |meta| meta.len());
         let mut cmd = Command::new(&spec.bin);
         cmd.arg("serve").args(["--listen", &spec.listen]);
         if let Some(socket) = &spec.socket {
@@ -701,20 +760,29 @@ impl ServerChild {
         let deadline = Instant::now() + timeout;
         loop {
             if let Ok(Some(status)) = server.child.try_wait() {
-                return Err(format!("teumi serve exited ({status}); see {}", spec.log.display()));
+                let said = last_words(&spec.log, before);
+                // How the command line refuses a flag it does not know.
+                if said.as_deref().is_some_and(|said| said.contains("unexpected argument '--")) {
+                    let version = version_of(&spec.bin);
+                    return Err(StartError::TooOld { bin: spec.bin.clone(), version });
+                }
+                let said = said.map(|said| format!(" It said:\n  {said}")).unwrap_or_default();
+                return Err(format!("Its server stopped at once ({status}).{said}").into());
             }
             if answers() {
                 return Ok(server);
             }
             if Instant::now() >= deadline {
+                let said = last_words(&spec.log, before);
+                let said = said.map(|said| format!(" It said:\n  {said}")).unwrap_or_default();
                 return Err(format!(
-                    "teumi serve did not listen on {} within {}s; see {}",
+                    "Its server did not answer on {} within {}s.{said}",
                     spec.socket
                         .as_ref()
                         .map_or_else(|| spec.listen.clone(), |s| s.display().to_string()),
                     timeout.as_secs(),
-                    spec.log.display()
-                ));
+                )
+                .into());
             }
             std::thread::sleep(Duration::from_millis(50));
         }
