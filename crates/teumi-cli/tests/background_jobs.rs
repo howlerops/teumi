@@ -196,9 +196,11 @@ async fn a_background_check_is_evidence_only_after_it_passed() {
         text("done"),
     ])
     .await;
+    // Long enough that no machine finishes it before the run ends; `forget`
+    // stops it.
     let running = run(vec![
         write(),
-        bash(json!({"command": check, "background": true})),
+        bash(json!({"command": "sleep 60; ./cargo test", "background": true})),
         text("done"),
         text("done"),
         text("done"),

@@ -179,12 +179,47 @@ pub fn resolve_effort(
 /// defaults; [`PermissionsConfig::rule_set`] parses them.
 #[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
 pub struct PermissionsConfig {
+    /// `"yolo"` (the built-in default), `"ask"` or `"deny"`: the approval
+    /// mode a session starts in. Raw text, checked by
+    /// [`resolve_approval_mode`] so a typo stops startup with a clear error.
+    #[serde(default)]
+    pub mode: Option<String>,
     #[serde(default)]
     pub allow: Vec<String>,
     #[serde(default)]
     pub ask: Vec<String>,
     #[serde(default)]
     pub deny: Vec<String>,
+}
+
+/// The approval mode a run starts in, and whether it is only the built-in
+/// default (`mode_defaulted`): nobody chose it.
+///
+/// Order: the `--approval-mode` / `--yolo` flag, else `[permissions] mode`,
+/// else yolo. Without a flag, a mode saved with the resumed session applies
+/// when it is stricter; it never loosens what the config asks for.
+pub fn resolve_approval_mode(
+    flag: Option<teumi_core::ApprovalMode>,
+    configured: Option<&str>,
+    saved: Option<teumi_core::ApprovalMode>,
+) -> Result<(teumi_core::ApprovalMode, bool), String> {
+    use teumi_core::ApprovalMode;
+    // Checked even when the flag wins, like every other bad value.
+    let configured = configured
+        .map(|word| {
+            ApprovalMode::parse(word).ok_or_else(|| {
+                format!("[permissions].mode must be \"yolo\", \"ask\" or \"deny\", got \"{word}\"")
+            })
+        })
+        .transpose()?;
+    if let Some(mode) = flag {
+        return Ok((mode, false));
+    }
+    let mode = configured.unwrap_or(ApprovalMode::ApproveAll);
+    match saved {
+        Some(saved) if saved.stricter(mode) != mode => Ok((saved, false)),
+        _ => Ok((mode, configured.is_none())),
+    }
 }
 
 impl PermissionsConfig {
@@ -1055,6 +1090,33 @@ mod tests {
             .validate("stdio")
             .unwrap_err();
         assert!(err.contains("requires `url`"), "{err}");
+    }
+
+    #[test]
+    fn the_approval_mode_comes_from_the_flag_the_config_then_the_default() {
+        use teumi_core::ApprovalMode::{ApproveAll, Ask, Deny};
+        let resolve = |flag, file, saved| resolve_approval_mode(flag, file, saved).unwrap();
+        for (flag, file, saved, want) in [
+            (None, None, None, (ApproveAll, true)),
+            (None, Some("yolo"), None, (ApproveAll, false)),
+            (None, Some("ask"), None, (Ask, false)),
+            (Some(ApproveAll), Some("ask"), None, (ApproveAll, false)),
+            (Some(Ask), Some("yolo"), None, (Ask, false)),
+            // A saved mode tightens, never loosens, and yields to a flag.
+            (None, None, Some(Ask), (Ask, false)),
+            (None, Some("yolo"), Some(Deny), (Deny, false)),
+            (None, Some("deny"), Some(Ask), (Deny, false)),
+            (None, Some("ask"), Some(ApproveAll), (Ask, false)),
+            (Some(ApproveAll), None, Some(Ask), (ApproveAll, false)),
+        ] {
+            assert_eq!(
+                resolve(flag, file, saved),
+                want,
+                "{flag:?} {file:?} {saved:?}"
+            );
+        }
+        let err = resolve_approval_mode(Some(Ask), Some("maybe"), None).unwrap_err();
+        assert!(err.contains("maybe") && err.contains("\"ask\""), "{err}");
     }
 
     #[test]

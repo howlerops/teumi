@@ -67,6 +67,7 @@ async fn greet(ws: &mut Ws) {
                 server_version: "0.1.2".into(),
                 protocol: PROTOCOL_VERSION,
                 commands: Vec::new(),
+                approval_mode: None,
                 command_rows: Vec::new(),
             },
         ),

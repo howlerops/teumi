@@ -193,6 +193,25 @@ pub fn data_dir(home: &Path) -> PathBuf {
     resolve_named(home, DATA_DIR_NAME, LEGACY_DATA_DIR_NAME)
 }
 
+/// True the first time it is called for `marker` (a file it creates), false
+/// ever after: for a line a user should see once. Also false when the marker
+/// cannot be written, so the line never repeats on every start.
+pub fn first_time(marker: &Path) -> bool {
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)
+        .is_ok()
+}
+
+/// The marker of the one-time note about yolo mode (see [`first_time`]).
+pub fn yolo_note_marker(home: &Path) -> PathBuf {
+    data_dir(home).join("yolo-note-shown")
+}
+
 /// The per-user config directory (`~/.config/teumi`), migrated from
 /// `~/.config/modron`.
 pub fn config_dir(home: &Path) -> PathBuf {

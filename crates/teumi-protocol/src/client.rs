@@ -28,6 +28,8 @@ pub type HandshakeResult = Result<String, String>;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WelcomeInfo {
     pub server_version: String,
+    /// The mode a new session starts in (`None` from older servers).
+    pub approval_mode: Option<crate::ApprovalModeWire>,
     pub commands: Vec<CommandWire>,
 }
 
@@ -49,11 +51,13 @@ pub fn check_welcome_info(frame: Option<Frame>, target: &str) -> Result<WelcomeI
             server_version,
             protocol,
             commands,
+            approval_mode,
             command_rows,
         } => {
             if protocol == PROTOCOL_VERSION {
                 Ok(WelcomeInfo {
                     server_version,
+                    approval_mode,
                     commands: command_list(commands, command_rows),
                 })
             } else {
@@ -143,6 +147,7 @@ mod tests {
                 server_version: "1".into(),
                 protocol: PROTOCOL_VERSION,
                 commands: vec!["deploy".into(), "review-pr".into()],
+                approval_mode: None,
                 command_rows: Vec::new(),
             },
         );
@@ -159,6 +164,7 @@ mod tests {
                 server_version: "0.1.2".into(),
                 protocol: PROTOCOL_VERSION,
                 commands: Vec::new(),
+                approval_mode: None,
                 command_rows: Vec::new(),
             },
         );
@@ -180,6 +186,7 @@ mod tests {
                 server_version: "9.9".into(),
                 protocol: PROTOCOL_VERSION,
                 commands: Vec::new(),
+                approval_mode: None,
                 command_rows: Vec::new(),
             },
         );
@@ -192,6 +199,7 @@ mod tests {
                 server_version: "9.9".into(),
                 protocol: PROTOCOL_VERSION + 1,
                 commands: Vec::new(),
+                approval_mode: None,
                 command_rows: Vec::new(),
             },
         );

@@ -191,7 +191,7 @@ pub struct AppRequest {
 /// - `--provider`, `--model`, `--working-dir`, `--sessions-dir`: the app passes
 ///   them to a server it starts. With `--connect` no server is started, so
 ///   they are dropped with a note.
-/// - `--yolo` / `--approve-all`, `--effort`, `--goal`, `--agent`, `--sandbox`,
+/// - `--approval-mode` (also `--yolo` / `--approve-all`), `--effort`, `--goal`, `--agent`, `--sandbox`,
 ///   `--allow`, `--deny`: the app's own config flags (`--sandbox bubblewrap`
 ///   is `--sandbox bwrap`).
 /// - `--verbose`: `RUST_LOG=debug` for the server the app starts (unless set).
@@ -280,8 +280,13 @@ pub(crate) fn request_from_cli(cli: &crate::Cli, rust_log: Option<&OsStr>) -> Ap
         }
     }
 
-    if cli.approve_all || cli.yolo {
-        args.push("--yolo".into());
+    match cli.approval_flag() {
+        None => {}
+        Some(teumi_core::ApprovalMode::ApproveAll) => args.push("--yolo".into()),
+        Some(mode) => {
+            args.push("--approval-mode".into());
+            args.push(mode.word().into());
+        }
     }
     if let Some(effort) = &cli.effort {
         args.push("--effort".into());
@@ -660,6 +665,14 @@ mod tests {
                 None
             ))[1],
             "--yolo"
+        );
+        assert_eq!(
+            words(&mapped(&["teumi", "--approval-mode", "ask"], None)),
+            ["--new", "--approval-mode", "ask"]
+        );
+        assert_eq!(
+            words(&mapped(&["teumi", "--approval-mode", "yolo"], None)),
+            ["--new", "--yolo"]
         );
     }
 

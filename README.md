@@ -273,10 +273,32 @@ You get the assistant's answer on stdout, then a usage table with the estimated
 cost and cache-hit rate, and a session transcript on disk. Progress (turn starts,
 tool calls, compactions) streams to stderr. Add `--verbose` for debug detail.
 
-Mutating tools (`bash`, `write`, `edit`, `edit_lines`) are **blocked by default**
-(Ask mode). With a terminal attached, Ask **prompts** (`y` once, `a` for the rest
-of the run, `n` to refuse). Without one it blocks with an explanation.
-`--approve-all` (alias `--yolo`) lets them run without asking.
+### Approvals: yolo by default
+
+On your own machine Teumi starts in **yolo** mode: it runs commands and changes files
+without asking first, with the same access your user account has. Teumi says so once, the
+first time, and the status bar always shows the mode.
+
+To be asked before each command or edit instead:
+
+- **For one run:** `--approval-mode ask`.
+- **For good:** `mode = "ask"` under `[permissions]` in `~/.config/teumi/config.toml`.
+- **In the terminal app:** Shift+Tab, or `/mode ask`. The session keeps it when you resume it.
+
+Ask **prompts** (`y` once, `a` for the rest of the run, `n` to refuse). Without a terminal it
+refuses and says why. `--approval-mode deny` refuses commands and edits outright.
+
+Yolo lifts only the question. These still hold: `deny` and `ask` rules in `[permissions]`,
+`--deny`, plan mode, the paths the file tools never write (`AGENTS.md`, `CLAUDE.md`, `.git`,
+`.teumi`, `.claude`), the sandbox when you turn it on (it is off by default), and token and
+`--max-cost` limits. A repository cannot
+turn yolo on for you.
+
+Yolo is the default for you, at your machine, and not for anyone else. When someone sends work
+through a share link, the portal, or a paired device, the session goes back to asking, unless you
+chose yolo yourself. Editors that drive Teumi over ACP also keep asking. See
+[docs/CONFIG.md](docs/CONFIG.md#approval-mode) and
+[docs/remote-control.md](docs/remote-control.md#approvals-from-elsewhere).
 
 In the app an approval also offers `always allow cargo test in this project` (`c`)
 for shell commands it can describe that way. See
@@ -309,7 +331,7 @@ that is not open. Worktrees of all windows merge into a checkout one at a time, 
 merge you have open there is never aborted.
 
 Old flags map to the app: `--resume` and `--connect` pick the session and the server;
-`--yolo`, `--effort`, `--goal`, `--agent`, `--sandbox`, `--allow` and `--deny` reach the
+`--approval-mode`, `--yolo`, `--effort`, `--goal`, `--agent`, `--sandbox`, `--allow` and `--deny` reach the
 app's config. Flags with no app equivalent (`--max-turns`, `--max-cost`, `--attach`,
 compaction flags) are named on stderr and ignored.
 
@@ -378,7 +400,8 @@ described in [docs/CONFIG.md](docs/CONFIG.md).
 | `--provider` | `anthropic`, `openai-compat`, `chatgpt`, `zai` or `mock` | config `default_provider`, else `anthropic` |
 | `--model` | model name sent to the provider. Pins every turn only together with `--provider`; otherwise the router picks models per turn | config `default_model`; see CONFIG.md |
 | `--effort` | reasoning effort: `low`, `medium`, `high`, `xhigh`, `max` | config `effort`, else provider default |
-| `--approve-all` / `--yolo` | let `bash`, `write`, `edit` and the other gated tools run without asking | off (Ask mode) |
+| `--approval-mode <ask\|yolo\|deny>` | whether `bash`, `write`, `edit` and the other gated tools ask first, run without asking, or are refused | config `[permissions] mode`, else `yolo` |
+| `--yolo` / `--approve-all` | short for `--approval-mode yolo`: a yolo you chose, so it also covers remote clients and editors | none |
 | `--allow <tool>` / `--deny <tool>` | per-run tool permissions, repeatable. Deny is checked first | none |
 | `--agent <name>` | run as a persona from `[agents.*]` (prompt, model, tool lists) | none |
 | `--goal "<condition>"` | keep iterating in one session until the model reports the goal met or a cap trips. Iteration cap from `TEUMI_GOAL_MAX_ITERATIONS` | cap 10 |

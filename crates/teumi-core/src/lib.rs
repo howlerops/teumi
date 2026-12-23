@@ -424,6 +424,20 @@ pub trait SessionStore: Send + Sync {
         let events = self.load(id).await?;
         Ok((guard, events))
     }
+    /// The stricter approval mode saved with a session (`ask` or `deny`),
+    /// if any. Whoever opens the session again starts it no looser than
+    /// this. Default: nothing saved.
+    fn saved_approval_mode(&self, id: SessionId) -> Option<ApprovalMode> {
+        let _ = id;
+        None
+    }
+    /// Save the approval mode chosen for a session. Yolo clears the saved
+    /// value: a saved mode can only make a later run ask more, never less.
+    /// Default: not kept.
+    fn save_approval_mode(&self, id: SessionId, mode: ApprovalMode) -> Result<()> {
+        let _ = (id, mode);
+        Ok(())
+    }
     /// Number of parsed events in a session, cheaply. Default: a full
     /// `load` (correct everywhere). Stores with an on-disk log override
     /// this when callers ask repeatedly — the engine's checkpoint path
@@ -670,24 +684,80 @@ impl Default for CompactionPolicy {
 /// class (`bash`, `write`, `edit`) before execution; read-only tools
 /// (`read`, `glob`, `grep`, `remember`) are never gated.
 ///
-/// v1 semantics (interactive approve UI arrives with the TUI): [`ApprovalMode::Ask`]
-/// behaves as Deny-with-message — in print mode there is no one to ask, so
-/// the tool is blocked with an actionable hint naming `--approve-all`, and
-/// the model adapts. Only an explicit override (`--approve-all`) executes
-/// mutating tools.
+/// [`ApprovalMode::Ask`] with no approver attached (a scripted run) behaves
+/// as Deny-with-message: there is no one to ask, so the tool is blocked with
+/// an actionable hint naming `--approve-all`, and the model adapts.
+///
+/// The type's default is `Ask`, the safe value for code that embeds the
+/// engine. The `teumi` binary picks its own default (`ApproveAll`, "yolo")
+/// for sessions started on the user's machine; see
+/// [`ApprovalPolicy::mode_defaulted`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalMode {
     /// Mutating tools are always blocked (the model sees the block and can
     /// adapt, e.g. propose read-only work).
     Deny,
-    /// Block mutating tools with an actionable "how to allow" message.
-    /// Default: safe in non-interactive print mode. Interactive asking is
-    /// deferred to the TUI tranche.
+    /// Ask the approver before each mutating tool; with none attached,
+    /// block with an actionable "how to allow" message.
     #[default]
     Ask,
     /// Mutating tools execute without prompting.
     ApproveAll,
+}
+
+impl ApprovalMode {
+    /// The word users type and read (`ask` / `yolo` / `deny`).
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Ask => "ask",
+            Self::ApproveAll => "yolo",
+        }
+    }
+
+    /// The mode a word names. `approve_all` is the serde name of yolo.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "deny" => Some(Self::Deny),
+            "ask" => Some(Self::Ask),
+            "yolo" | "approve_all" | "approve-all" => Some(Self::ApproveAll),
+            _ => None,
+        }
+    }
+
+    /// The stricter of two modes: deny, then ask, then yolo.
+    pub fn stricter(self, other: Self) -> Self {
+        let rank = |mode| match mode {
+            Self::Deny => 0,
+            Self::Ask => 1,
+            Self::ApproveAll => 2,
+        };
+        if rank(other) < rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// A switch the owner of an engine shares with its runs: while it is on,
+/// yolo behaves as Ask, in a run that is already going too. `teumi serve`
+/// turns it on when somebody who is not at this machine starts to act in a
+/// session whose yolo mode nobody chose (see
+/// [`ApprovalPolicy::mode_defaulted`]).
+#[derive(Clone, Debug, Default)]
+pub struct ApprovalHold(Arc<std::sync::atomic::AtomicBool>);
+
+impl ApprovalHold {
+    pub fn is_on(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Sets the switch; returns the value it had.
+    pub fn set(&self, on: bool) -> bool {
+        self.0.swap(on, std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// One approval question: the pending call plus WHO is asking. `agent` is
@@ -830,6 +900,11 @@ pub type ToolActivitySink = dyn Fn(ToolActivity) + Send + Sync;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalPolicy {
     pub mode: ApprovalMode,
+    /// True when nobody chose `mode`: no flag, no config key, no saved
+    /// session choice. Yolo by default is for the person at the machine, so
+    /// a server does not extend a defaulted yolo to remote clients.
+    #[serde(default)]
+    pub mode_defaulted: bool,
     pub non_interactive: bool,
     /// Tools explicitly allowed (bypass Ask mode; Phase 4). Deny wins.
     #[serde(default)]
@@ -963,6 +1038,9 @@ pub struct EngineConfig {
     /// default `Ask` + `non_interactive: false`, which in this tranche
     /// blocks-and-explains exactly like `Deny` — see [`ApprovalMode`]).
     pub approvals: ApprovalPolicy,
+    /// While this switch is on, yolo asks (see [`ApprovalHold`]). Shared
+    /// with running turns and with sub-agents. Off by default.
+    pub approval_hold: ApprovalHold,
     /// USD spend cap for the run (Phase-1b A3, additive). Cost is computed
     /// per turn from provider-reported usage via [`Self::price_lookup`].
     /// `None` (default) = unlimited.
@@ -1235,6 +1313,17 @@ impl EngineConfig {
     }
 }
 
+impl EngineConfig {
+    /// The approval mode in force now: the configured one, except that yolo
+    /// is Ask while [`Self::approval_hold`] is on.
+    pub fn approval_mode(&self) -> ApprovalMode {
+        match self.approvals.mode {
+            ApprovalMode::ApproveAll if self.approval_hold.is_on() => ApprovalMode::Ask,
+            mode => mode,
+        }
+    }
+}
+
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
@@ -1248,6 +1337,7 @@ impl Default for EngineConfig {
             compaction: CompactionPolicy::default(),
             memory_root: None,
             approvals: ApprovalPolicy::default(),
+            approval_hold: ApprovalHold::default(),
             max_cost_usd: None,
             price_lookup: None,
             provider_lookup: None,

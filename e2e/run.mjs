@@ -1127,6 +1127,9 @@ if (!want('WIN')) {
     const home = join(SCRATCH, 'h-win');
     const [shared, other] = ['shared', 'other'].map((d) => join(home, d));
     for (const d of [shared, other]) mkdirSync(d, { recursive: true });
+    // Bare `teumi` runs in yolo; the windows here wait on an approval.
+    mkdirSync(join(home, '.config', 'teumi'), { recursive: true });
+    writeFileSync(join(home, '.config', 'teumi', 'config.toml'), '[permissions]\nmode = "ask"\n');
     const cfgPath = join(SCRATCH, 'tui-windows.cfg.json');
     const out = join(SCRATCH, 'tui-windows.json');
     writeFileSync(cfgPath, JSON.stringify({ teumi: TEUMI, app: TUI_BIN, home, cwds: [shared, shared, other], out }));

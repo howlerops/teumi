@@ -135,6 +135,7 @@ fn session_meta_and_handed_off_carry_the_serde_shape() {
             parent: uuid::Uuid::nil(),
             turn: 1,
         }),
+        approval_mode: None,
         pinned: false,
     };
     let v = serde_json::to_value(&meta).unwrap();

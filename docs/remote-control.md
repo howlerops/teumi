@@ -176,6 +176,27 @@ it - treat the URL like a password and share it only over a private
 channel. A share link cannot change configuration, set API keys, manage
 automations, delete or list other sessions, or open further tunnels.
 
+### Approvals from elsewhere
+
+Teumi runs in yolo mode by default on your own machine. That default does not
+extend to people or devices that are somewhere else. A connection counts as
+elsewhere when it comes through a tunnel (a share link or the portal, whatever
+the role) or when it had to present a device token (any non-loopback address,
+and every connection under `--require-token`, including one from this machine).
+
+- **Watching changes nothing.** The session keeps its mode.
+- **Acting makes the session ask.** When someone elsewhere submits, steers, queues,
+  starts a subtask or a review, runs a shell line, decides a plan, sets a goal or arms a wake in a session that is in
+  yolo only by default, the session switches to `ask` for everyone, also in a run already
+  under way. Everyone attached sees a note, and the mode is saved with the session.
+- **What they create asks.** New sessions, forks, handoffs and worktree tasks started from
+  elsewhere are in `ask`, and so are automations added from elsewhere.
+- **To go back,** use `/mode yolo` or Shift+Tab at your machine.
+
+If you chose yolo yourself (`--yolo`, `--approval-mode yolo`, `[permissions] mode =
+"yolo"` or `/mode yolo`), it covers remote clients too. Anyone with the share link can
+then run commands on your machine without being asked, so choose it with that in mind.
+
 The bridge URL must be `wss://` (or `https://` for publishing) for any
 host. Plaintext `ws://` (or `http://`) is accepted only when the host is
 loopback (`localhost`, `127.0.0.0/8`, `[::1]`); any other host is refused,

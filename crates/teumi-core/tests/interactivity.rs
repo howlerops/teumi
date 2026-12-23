@@ -790,6 +790,7 @@ async fn run_single_named_call(
         config: EngineConfig {
             working_dir: dir.path().to_path_buf(),
             approvals: ApprovalPolicy {
+                mode_defaulted: false,
                 rules: Default::default(),
                 mode,
                 non_interactive: false,

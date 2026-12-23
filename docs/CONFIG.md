@@ -36,7 +36,7 @@ Sources of truth in the code:
   ignored. A non-numeric value in a numeric environment variable is ignored
   with a warning.
 - These values are checked at startup, and a bad value stops the run with an
-  error that names it: `effort`, every `[permissions]` rule, `[router] mode`,
+  error that names it: `effort`, `[permissions] mode` and every `[permissions]` rule, `[router] mode`,
   `[judge] mode`, `[kev] mode`, `[compaction] threshold_frac` (must be greater
   than 0 and less than 1), and an `[mcp.servers.<name>]` entry that sets both or
   neither of `command` and `url`, or sets `headers` without `url`.
@@ -65,11 +65,12 @@ run is pinned to one model for every turn.
 
 ## [permissions]
 
-Rules that decide, per tool call, whether it runs, asks or is refused. Each key
-is a list of rule strings.
+The approval mode, and rules that decide, per tool call, whether it runs, asks or
+is refused. `allow`, `ask` and `deny` are lists of rule strings.
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
+| `mode` | string | `yolo` | Approval mode for gated tools: `yolo` runs them without asking, `ask` asks before each one, `deny` refuses them. `--approval-mode` overrides it. See [Approval mode](#approval-mode). |
 | `allow` | list of strings | `[]` | Matching calls run without a prompt, except in deny mode. |
 | `ask` | list of strings | `[]` | Matching calls are sent to the approver, even for ungated tools and in yolo mode. With no approver attached, the call is refused. |
 | `deny` | list of strings | `[]` | Matching calls are refused. The tool error names the rule. |
@@ -79,6 +80,39 @@ Precedence: any matching `deny`, else any matching `ask`, else any matching
 
 The order of the whole gate is: `--deny` list, then plan phase (gated tools are
 refused), then `[permissions]`, then the `--allow` list and the approval mode.
+
+### Approval mode
+
+Out of the box Teumi runs in yolo mode: commands and edits run without asking, with
+the access your user account has. A line says so once (`~/.teumi/yolo-note-shown`
+records that it was shown).
+
+Where the mode comes from, first match wins:
+
+1. `--approval-mode ask|yolo|deny`, or `--yolo` / `--approve-all`.
+2. A stricter mode saved with the session. `/mode ask`, `/mode deny` and Shift+Tab
+   save it, resuming keeps it, forks and handoffs carry it, and `/mode yolo` clears it.
+   It never makes a session looser than the next step would.
+3. `[permissions] mode`.
+4. `yolo`, the built-in default.
+
+What yolo does not lift: `deny` and `ask` rules, `--deny`, plan phase, the protected
+paths of the file tools, the sandbox, and token and spend limits. The sandbox is off
+unless you turn it on, and the protected paths bind the file tools, not `bash`. Only
+a typed `/init` or `/learn` lets those tools write its own files there, and it asks
+before each write in any mode. No
+file in a repository sets the mode: only your own config, an overlay you name, or a flag.
+
+Yolo as the default (step 4) is for the person at the machine:
+
+- Someone who acts through a share link, the portal or a paired device puts the
+  session back to `ask`. See
+  [remote-control.md](remote-control.md#approvals-from-elsewhere).
+- `teumi acp` (editors) keeps asking.
+
+Yolo that you chose (steps 1 and 3, or `/mode yolo`) applies there too.
+
+### Rules
 
 Rule syntax, from `permissions.rs`:
 
@@ -746,7 +780,8 @@ These are set for hooks and tool-hook children. Do not set them yourself. See
 ## Sandbox (command line only)
 
 There is no `sandbox` key. Use `--sandbox off|seatbelt|bubblewrap`. The default
-is `off`, where the approval gate is the only control. `seatbelt` is for macOS.
+is `off`, where the approval mode and the `[permissions]` rules are the only control,
+and the mode is `yolo` by default. `seatbelt` is for macOS.
 `bubblewrap` is for Linux and needs `bwrap` on the `PATH`. A value that the
 platform does not support stops startup. The `webfetch` and `web_search` tools
 refuse to run while any sandbox is active.
@@ -765,5 +800,6 @@ refuse to run while any sandbox is active.
 | `~/.teumi/bench/*.jsonl` | `teumi bench` baselines. |
 | `~/.teumi/evals/*.jsonl` | `teumi eval` records, one row per task run (`edit_tool`, edit calls, edit errors and retries, `arm`, `repeat`, `cost_usd`, `partner_cost_usd` and `handoffs` per row). |
 | `~/.teumi/logs/teumi.log` | Log file for interactive `teumi` runs, which keeps stderr clear. |
+| `~/.teumi/yolo-note-shown` | Marks that the one-time note about yolo mode was shown. |
 | `~/.teumi/update-check.json` | Cache for the once-a-day update check. |
 | `.teumi/worktrees/` | Git worktrees for `delegate` with `isolate`, under the working directory. |
