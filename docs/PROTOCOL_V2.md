@@ -144,8 +144,17 @@ UI effect: `PlanProposed` blocks on a decision exactly like an approval
   `SubagentProgress` heartbeats naming the tool, never as the parent's
   `Start` / `Done`. Older peers ignore the new fields.
 
-UI effect: swarm rows update in place; a row opens the agent's own
-activity panel; `AgentFinished` raises a toast when the agent is not the
+- Additive: `AgentLogReq { session_id, agent, after }` reads what a sub-agent
+  of `session_id` did: `agent` is its own session, `after` the log events the
+  client has. Answered by `AgentLog { session_id, agent, after, count, events }`
+  with the events since, without what files held before an edit. A sub-agent
+  of a sub-agent counts; any other session is refused. A viewer may ask. A
+  `/subtask`'s log starts at what it was told, not at the conversation it is a
+  copy of. Clients ask while the agent's page is open, and each second while
+  it works.
+
+UI effect: swarm rows update in place; a row opens the page of the agent's
+work, which takes the events as a transcript of its own; `AgentFinished` raises a toast when the agent is not the
 focused view.
 
 ## 5. Reviewer verdict (H4)

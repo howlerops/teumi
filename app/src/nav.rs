@@ -2183,6 +2183,7 @@ impl Nav {
                 if self.top() == Screen::Agent {
                     self.agent_id = None;
                     self.agent_row = None;
+                    self.helper_read = None;
                 }
                 self.auth_key = None;
                 self.auth_open = false;
@@ -4989,6 +4990,7 @@ mod review_tests {
             state_word: String::new(),
             running,
             session_id: None,
+            ..Default::default()
         };
         let snapshot = ViewModelSnapshot {
             agents: vec![agent("a", false), agent("b", true), agent("c", true)],
@@ -5014,5 +5016,41 @@ mod review_tests {
         nav.observe(&ViewModelSnapshot { agents: vec![agent("a", true)], ..Default::default() });
         nav.apply(NavStep::OpenAgent("a".into()));
         assert_eq!(nav.next_agent(), None);
+    }
+
+    #[test]
+    fn a_helpers_work_is_read_while_it_runs_and_stays_at_hand_after_the_turn() {
+        let session = Uuid::from_u128(7);
+        let agent = |running: bool, text: &str| AgentRowView {
+            id: "a".into(),
+            text: text.into(),
+            running,
+            session_id: Some(session.to_string()),
+            ..Default::default()
+        };
+        let live =
+            |row: AgentRowView| ViewModelSnapshot { agents: vec![row], ..Default::default() };
+        let mut nav = Nav::default();
+        let at = Instant::now();
+        let after = |ms: u64| at + Duration::from_millis(ms);
+        nav.observe(&live(agent(true, "1 turn")));
+        assert_eq!(nav.helper_due(at), None, "its page is not open");
+        nav.apply(NavStep::OpenHelpers);
+        assert_eq!(nav.helper_due(at), Some(session));
+        assert_eq!(nav.helper_due(after(400)), None, "a second apart");
+        assert_eq!(nav.helper_due(after(1100)), Some(session));
+        // It ends: its last words are read too, and then no more.
+        nav.observe(&live(agent(false, "2 turns")));
+        assert_eq!(nav.helper_due(after(2200)), Some(session));
+        assert_eq!(nav.helper_due(after(9000)), None);
+        // The turn ends as well: its row moves, and its page stays open.
+        let past =
+            ViewModelSnapshot { past_agents: vec![agent(false, "2 turns")], ..Default::default() };
+        nav.observe(&past);
+        assert_eq!(nav.view().helpers.len(), 1);
+        nav.apply(NavStep::Back);
+        nav.apply(NavStep::OpenHelpers);
+        assert_eq!(nav.top(), Screen::Agent);
+        assert_eq!(nav.helper_due(after(9100)), Some(session), "opened again, read again");
     }
 }

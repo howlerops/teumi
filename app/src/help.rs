@@ -495,7 +495,7 @@ pub fn bindings() -> Vec<Binding> {
         },
         Binding {
             label: "ctrl+a",
-            what: "open a sub-agent (its steer and kill controls)",
+            what: "see what a sub-agent does, tell it something or stop it",
             key: Key::Char('a'),
             chord: true,
             alt: false,
@@ -532,6 +532,16 @@ pub fn bindings() -> Vec<Binding> {
             },
             draft: "",
             expect: || Routed::Nav(NavStep::PickModel("claude-haiku-5-5".into())),
+        },
+        Binding {
+            label: "left / right",
+            what: "the sub-agent before or after the open one",
+            key: Key::Right,
+            chord: false,
+            alt: false,
+            facts: || with(|f| f.screen = Screen::Agent),
+            draft: "",
+            expect: || Routed::Nav(NavStep::HelperStep(1)),
         },
         Binding {
             label: "k",

@@ -529,6 +529,7 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
             Err(_) => usage("fork"),
         },
         "tasks" => UiAction::Nav(NavStep::Open(Screen::Tasks)),
+        "helpers" | "subagents" => UiAction::Nav(NavStep::OpenHelpers),
         "allow" | "deny" if args.is_empty() => {
             UiAction::Nav(NavStep::OpenToolList(word == "allow"))
         }

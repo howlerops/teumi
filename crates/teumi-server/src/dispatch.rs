@@ -4094,6 +4094,24 @@ mod tests {
                 [false, false, false, false],
             ),
             (
+                "agent_log_req own",
+                Payload::AgentLogReq {
+                    session_id: own,
+                    agent: other,
+                    after: 0,
+                },
+                [true, true, true, true],
+            ),
+            (
+                "agent_log_req other",
+                Payload::AgentLogReq {
+                    session_id: other,
+                    agent: own,
+                    after: 0,
+                },
+                [false, false, false, false],
+            ),
+            (
                 "export_session own",
                 Payload::ExportSession { session_id: own },
                 [false, true, false, false],
@@ -5065,6 +5083,7 @@ mod tests {
                 "personas_req",
                 "rewind_points_req",
                 "rewind",
+                "agent_log_req",
                 // Side questions and recaps run no tools.
                 "btw",
                 "recap",

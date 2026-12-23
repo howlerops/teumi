@@ -1470,11 +1470,8 @@ impl ChildRow {
                 agent: label_agent(label),
                 parent_id: None,
                 // The row shows the task itself, not the context ahead of it.
-                task: Some(one_line(
-                    teumi_types::agent_task(task),
-                    TASK_PREVIEW_CHARS,
-                ))
-                .filter(|t| !t.is_empty()),
+                task: Some(one_line(teumi_types::agent_task(task), TASK_PREVIEW_CHARS))
+                    .filter(|t| !t.is_empty()),
             });
         }
         let meter = Arc::new(ChildMeter {

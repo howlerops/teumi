@@ -2793,7 +2793,7 @@ impl SessionViewModel {
 /// text (`SwarmRow::summary`), and its lifecycle state with the shared
 /// state word. `running` is true while the agent can still take a steer or
 /// a kill; a finished row (done, failed, killed) is final.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRowView {
     pub id: String,
     pub label: String,
@@ -2805,6 +2805,13 @@ pub struct AgentRowView {
     /// to read the agent's full transcript). Absent on older cores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// What it has done and used so far, and the tool it is at.
+    #[serde(default)]
+    pub turns: u32,
+    #[serde(default)]
+    pub tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool: Option<String>,
 }
 
 impl AgentRowView {
@@ -2822,6 +2829,9 @@ impl AgentRowView {
                 teumi_types::AgentState::Running | teumi_types::AgentState::WaitingApproval
             ),
             session_id: row.session_id.clone(),
+            turns: row.turns,
+            tokens: row.tokens,
+            last_tool: row.last_tool.clone(),
         }
     }
 }

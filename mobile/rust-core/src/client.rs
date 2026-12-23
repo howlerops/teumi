@@ -3284,6 +3284,62 @@ mod tests {
         assert!(client.state().side.is_none());
     }
 
+    /// A sub-agent's log arrives in parts: each goes on where the last ended,
+    /// one that does not is dropped, and a call without a result runs now.
+    #[test]
+    fn a_sub_agents_work_is_read_in_parts() {
+        let client = RemoteClient {
+            shared: Arc::new(Shared::new(ConnectOptions::default())),
+        };
+        let (session, agent) = (Uuid::new_v4(), Uuid::new_v4());
+        client.shared.state.lock().unwrap().vm.agent_log = Some(crate::view::AgentLog::of(agent));
+        let add = |of: Uuid, after: u64, count: u64, events: Vec<SessionEvent>| {
+            let payload = Payload::AgentLog {
+                session_id: session,
+                agent: of,
+                after,
+                count,
+                events,
+            };
+            fold_frame(&client.shared, Frame::event(Some(session), 0, payload));
+            client.state().agent_log.unwrap()
+        };
+        let task = SessionEvent::Task {
+            text: "read this\n\n## Your task\nFind it".into(),
+        };
+        let mut message = teumi_types::Message::assistant("Looking.");
+        message.tool_calls = vec![teumi_types::ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "a.rs"}),
+        }];
+        let call = SessionEvent::Message {
+            parent_id: None,
+            message,
+        };
+        let log = add(agent, 0, 2, vec![task, call]);
+        assert!(log.read);
+        assert!(
+            matches!(&log.rows[0].entry, TranscriptEntry::Task { text } if text == "Find it"),
+            "{log:?}"
+        );
+        assert_eq!(log.now.len(), 1);
+        assert_eq!(log.now[0].title.as_deref(), Some("a.rs"));
+        let result = SessionEvent::ToolResult {
+            call_id: "c1".into(),
+            outcome: teumi_types::ToolOutcome::ok("text"),
+        };
+        // Another agent's, and one that leaves a hole, change nothing.
+        assert_eq!(add(Uuid::new_v4(), 2, 3, vec![result.clone()]), log);
+        let log = add(agent, 2, 3, vec![result.clone()]);
+        assert!(log.now.is_empty());
+        assert!(log
+            .rows
+            .iter()
+            .any(|row| matches!(row.entry, TranscriptEntry::ToolSummary { .. })));
+        assert_eq!(add(agent, 7, 9, vec![result]), log);
+    }
+
     #[test]
     fn a_subtask_does_not_make_an_idle_session_running() {
         let session = Uuid::new_v4();

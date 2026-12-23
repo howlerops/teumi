@@ -426,8 +426,7 @@ pub fn live(s: &ViewModelSnapshot, at: &At, spinner: &str) -> Vec<Row> {
         steps.extend(live[hidden..].iter().map(|event| step(at, event, spinner)));
         blocks.push(steps);
         let helpers = s.agents.iter().filter(|agent| agent.running).map(|agent| {
-            let runs = vec![t(format!("{spinner} ")).gold(), t(helper_text(agent))];
-            sides(at, runs, vec![t("ctrl+a opens it").ink(Ink::Faint)])
+            sides(at, helper_runs(agent, spinner), vec![t("ctrl+a opens it").ink(Ink::Faint)])
                 .hit(UiAction::Nav(NavStep::OpenAgent(agent.id.clone())))
         });
         blocks.push(helpers.collect());
@@ -486,13 +485,7 @@ pub fn helper(
         AgentState::Killed => Some(t("You stopped it").muted()),
     };
     if let Some(word) = word {
-        let mark = match agent.state {
-            AgentState::Running => t(format!("{spinner} ")).gold(),
-            AgentState::WaitingApproval => t("\u{25cf} ").gold(),
-            AgentState::Done => t("\u{2713} ").ink(Ink::Good),
-            AgentState::Failed => t("\u{2717} ").ink(Ink::Bad),
-            AgentState::Killed => t("\u{25a0} ").muted(),
-        };
+        let mark = helper_mark(agent, spinner);
         end.push(sides(&at, vec![mark, word], vec![t(helper_size(agent)).muted()]));
     }
     if !out.is_empty() {
@@ -502,17 +495,51 @@ pub fn helper(
     out
 }
 
-/// `3 turns · 12.4k tok` of a helper's row.
+/// `explore, 3 turns, 12.4k tokens`: who a helper is and what it used.
 fn helper_size(agent: &AgentRowView) -> String {
-    let parts: Vec<&str> = agent
-        .text
-        .split(" \u{b7} ")
-        .filter(|part| {
-            part.starts_with(|c: char| c.is_ascii_digit())
-                && [" turn", " turns", " tok"].iter().any(|unit| part.ends_with(unit))
-        })
-        .collect();
-    parts.join(" \u{b7} ").replace(" tok", " tokens")
+    let who = teumi_view::terminal_text(&agent.label);
+    let mut parts: Vec<String> =
+        who.split_once(" \u{b7} ").map(|(who, _)| who.to_string()).into_iter().collect();
+    match agent.turns {
+        0 => {}
+        1 => parts.push("1 turn".into()),
+        n => parts.push(format!("{n} turns")),
+    }
+    if agent.tokens > 0 {
+        parts.push(format!("{} tokens", teumi_view::agents::agent_tokens(agent.tokens)));
+    }
+    parts.join(", ")
+}
+
+/// What a helper is there for: `Find every caller` of `explore · Find every
+/// caller`.
+fn helper_name(agent: &AgentRowView) -> String {
+    let label = teumi_view::terminal_text(&agent.label);
+    label.split_once(" \u{b7} ").map_or(label.as_ref(), |(_, what)| what).to_string()
+}
+
+fn helper_mark(agent: &AgentRowView, spinner: &str) -> Run {
+    match agent.state {
+        AgentState::Running => t(format!("{spinner} ")).gold(),
+        AgentState::WaitingApproval => t("\u{25cf} ").gold(),
+        AgentState::Done => t("\u{2713} ").ink(Ink::Good),
+        AgentState::Failed => t("\u{2717} ").ink(Ink::Bad),
+        AgentState::Killed => t("\u{25a0} ").muted(),
+    }
+}
+
+/// A helper at work in one row: what it is there for, and what it is at.
+pub fn helper_runs(agent: &AgentRowView, spinner: &str) -> Vec<Run> {
+    let at = match (&agent.state, &agent.last_tool) {
+        (AgentState::WaitingApproval, _) => "waiting for your yes".to_string(),
+        (_, Some(tool)) => {
+            let event = ToolEvent { name: tool.clone(), ..ToolEvent::default() };
+            let (verb, what) = step_words(&event);
+            format!("{verb} {what}").trim_end().to_lowercase()
+        }
+        (_, None) => "thinking".into(),
+    };
+    vec![helper_mark(agent, spinner), t(helper_name(agent)), t(format!("  {at}")).muted()]
 }
 
 /// The helpers in one line, the open one marked: as many as fit, around it.
@@ -522,10 +549,11 @@ pub fn helper_strip(
     cols: usize,
     spinner: &str,
 ) -> Row {
+    let most = HELPER_NAME.min(cols.saturating_sub(24).max(6));
     let name = |agent: &AgentRowView| {
-        let label = teumi_view::terminal_text(&agent.label);
-        let mut name: String = label.chars().take(HELPER_NAME).collect();
-        if label.chars().count() > HELPER_NAME {
+        let label = helper_name(agent);
+        let mut name: String = label.chars().take(most).collect();
+        if label.chars().count() > most {
             name = format!("{}\u{2026}", name.trim_end());
         }
         name
@@ -550,13 +578,7 @@ pub fn helper_strip(
         left.push(t("\u{2039} ").ink(Ink::Faint));
     }
     for (i, agent) in helpers.iter().enumerate().take(to).skip(from) {
-        let mark = match agent.state {
-            AgentState::Running => t(format!("{spinner} ")).gold(),
-            AgentState::WaitingApproval => t("\u{25cf} ").gold(),
-            AgentState::Done => t("\u{2713} ").ink(Ink::Good),
-            AgentState::Failed => t("\u{2717} ").ink(Ink::Bad),
-            AgentState::Killed => t("\u{25a0} ").muted(),
-        };
+        let mark = helper_mark(agent, spinner);
         let open = i == at;
         let act = UiAction::Nav(NavStep::OpenAgent(agent.id.clone()));
         let mut runs = vec![mark, t(name(agent))];
@@ -572,12 +594,6 @@ pub fn helper_strip(
         left.push(t("\u{203a}").ink(Ink::Faint));
     }
     row(left).pad(LEAD)
-}
-
-/// A helper's row in plain words: its core text without the state mark.
-pub fn helper_text(agent: &AgentRowView) -> String {
-    let text = agent.text.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '[');
-    teumi_view::terminal_text(text).into_owned()
 }
 
 /// A blank chat: the fox, where you are, and what happens when you type.
@@ -635,7 +651,7 @@ mod tests {
     use super::*;
 
     fn at(cols: usize, running: bool) -> At<'static> {
-        At { cols, folder: None, panel: false, running }
+        At { cols, folder: None, panel: false, running, open: false }
     }
 
     fn rendered(entry: TranscriptEntry) -> RenderedRow {
@@ -744,6 +760,50 @@ mod tests {
         let words = said.left.iter().filter(|run| !run.text.trim().is_empty());
         assert!(words.clone().all(|run| run.ink == Ink::Text), "{said:?}");
         assert!(words.clone().any(|run| run.mods.contains(Modifier::BOLD)));
+    }
+
+    #[test]
+    fn a_helpers_page_has_every_step_what_runs_now_and_how_it_stands() {
+        let events: Vec<ToolEvent> =
+            (1..=9).map(|n| event("read", &format!("{n}.js"), None)).collect();
+        let entries = [
+            TranscriptEntry::Task { text: "Find every caller".into() },
+            TranscriptEntry::ToolSummary { line: String::new(), events },
+        ];
+        let log = AgentLogView {
+            rows: entries.map(rendered).to_vec(),
+            now: vec![ToolEvent { done: false, ..event("bash", "npm test", None) }],
+            read: true,
+            ..Default::default()
+        };
+        let mut agent = AgentRowView {
+            id: "b".into(),
+            label: "explore \u{b7} Find every caller of the limiter in here".into(),
+            running: true,
+            turns: 3,
+            tokens: 12_400,
+            ..Default::default()
+        };
+        let out = texts(&helper(&agent, Some(&log), &at(80, false), "*"));
+        assert_eq!(out.iter().filter(|line| line.contains("Read ")).count(), 9, "{out:#?}");
+        assert_eq!(out.last().unwrap(), "  * Running npm test");
+        agent.running = false;
+        agent.state = AgentState::Done;
+        let out = texts(&helper(&agent, Some(&log), &at(80, false), "*"));
+        let last = out.last().unwrap();
+        assert!(last.starts_with("  \u{2713} Done"), "{last:?}");
+        assert!(last.ends_with("explore, 3 turns, 12.4k tokens"), "{last:?}");
+
+        // The line of helpers shows the open one whatever fits.
+        let many: Vec<AgentRowView> =
+            (0..9).map(|n| AgentRowView { id: n.to_string(), ..agent.clone() }).collect();
+        for cols in [40, 80, 140] {
+            let strip = helper_strip(&many, Some("6"), cols, "*");
+            let text = strip.text();
+            assert!(super::super::row::width(&text) <= cols, "{cols}: {text:?}");
+            let open: Vec<&Run> = strip.left.iter().filter(|r| r.band == Band::Soft).collect();
+            assert!(open.iter().any(|run| run.text.starts_with("Find every")), "{text}");
+        }
     }
 
     #[test]

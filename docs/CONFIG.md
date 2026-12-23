@@ -521,9 +521,11 @@ foreground, each with at most its own budget. The agents it starts never get
 `delegate`, whatever their own `spawns` say.
 
 `/agent` (also `/agents`) lists every agent with its description and, for one
-defined in a file or the config, where it came from. On the agent screen
-(Ctrl+A), `o` opens a finished subagent's own session to read its whole
-transcript.
+defined in a file or the config, where it came from.
+
+`/helpers` (Ctrl+A) shows what each subagent did and does now, step by step;
+Left and Right go from one to the next. Type to tell a running one something,
+`k` stops it, and `o` opens a finished one's own session, to go on from there.
 
 ## Skills and output styles
 

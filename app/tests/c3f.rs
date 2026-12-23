@@ -351,7 +351,7 @@ fn the_agent_screen_steers_and_kills_with_confirmation() {
     let mut h = chat_with(vec![agent(AgentState::Running)]);
     h.ctrl_key("a");
     h.wait_for("agent screen", |s| {
-        s.contains("[reviewer]") && s.contains("Type to tell it something")
+        s.contains("reviewer") && s.contains("Tell this helper something")
     });
     h.type_text("focus on tests");
     h.wait_for("typed", |s| s.contains("focus on tests"));
@@ -372,10 +372,10 @@ fn an_ended_agent_keeps_its_row_and_offers_no_kill() {
     let mut h = chat_with(vec![agent(AgentState::Running)]);
     h.ctrl_key("a");
     h.wait_for("agent screen", |s| {
-        s.contains("[reviewer]") && s.contains("Type to tell it something")
+        s.contains("reviewer") && s.contains("Tell this helper something")
     });
     h.push(&fixture(vec![agent(AgentState::Killed)]));
-    h.wait_for("final row", |s| s.contains("It is done."));
+    h.wait_for("final row", |s| s.contains("You stopped it") && s.contains("This helper is done"));
     h.key("k");
     assert_eq!(h.action(), None);
     assert!(!h.screen().contains("Kill reviewer?"), "{}", h.screen());
@@ -389,7 +389,7 @@ fn o_opens_an_ended_agents_own_session() {
     let mut h = chat_with(vec![agent(AgentState::Running)]);
     h.ctrl_key("a");
     h.wait_for("agent screen", |s| {
-        s.contains("[reviewer]") && s.contains("Type to tell it something")
+        s.contains("reviewer") && s.contains("Tell this helper something")
     });
     // While it runs, `o` is steer text, not the open control.
     let running =

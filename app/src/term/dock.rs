@@ -630,7 +630,8 @@ pub fn foot(scene: &Scene, e: &Editor, cols: usize) -> Row {
             keys("\u{2191} \u{2193} choose   enter takes it   esc closes")
         }
     } else if scene.nav.screen == Screen::Agent {
-        let more = if scene.nav.helpers.len() > 1 { "\u{2190} \u{2192} other helpers   " } else { "" };
+        let more =
+            if scene.nav.helpers.len() > 1 { "\u{2190} \u{2192} other helpers   " } else { "" };
         let own = match (&scene.nav, e.is_empty()) {
             (nav, true) if nav.agent_live => "k stops it   ",
             (nav, false) if nav.agent_live => "enter tells it   ",

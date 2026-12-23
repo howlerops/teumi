@@ -119,6 +119,13 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Session,
     },
     SlashSpec {
+        name: "helpers",
+        usage: "/helpers",
+        about: "what each sub-agent did and does now, step by step",
+        aliases: &["subagents"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
         name: "worktree",
         usage: "/worktree",
         about: "list delegate worktrees",

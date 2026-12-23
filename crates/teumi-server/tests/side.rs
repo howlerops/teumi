@@ -210,6 +210,50 @@ async fn a_subtask_asks_on_its_own_and_reports_into_the_conversation() {
     assert!(metas
         .iter()
         .any(|m| m.title == "subtask \u{b7} do the side job"));
+
+    // Its work can be read: from what it was told on, and only by its own.
+    let copy = metas
+        .iter()
+        .find(|m| m.agent_of == Some(session))
+        .unwrap()
+        .id;
+    let read = |session_id, agent, after| Payload::AgentLogReq {
+        session_id,
+        agent,
+        after,
+    };
+    client.send(read(session, copy, 0)).await;
+    let log = client
+        .recv_until(|p| matches!(p, Payload::AgentLog { .. }))
+        .await;
+    let Payload::AgentLog { count, events, .. } = log.payload else {
+        unreachable!()
+    };
+    let SessionEvent::Task { text } = &events[0] else {
+        panic!("{events:?}")
+    };
+    assert_eq!(teumi_types::agent_task(text), "do the side job");
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, SessionEvent::ToolResult { .. })));
+    client.send(read(session, copy, count)).await;
+    let news = client
+        .recv_until(|p| matches!(p, Payload::AgentLog { .. }))
+        .await;
+    assert!(matches!(news.payload, Payload::AgentLog { events, .. } if events.is_empty()));
+    let stranger = server
+        .server
+        .state
+        .store
+        .create_session("other")
+        .await
+        .unwrap()
+        .id;
+    client.send(read(session, stranger, 0)).await;
+    let refused = client
+        .recv_until(|p| matches!(p, Payload::Error { .. }))
+        .await;
+    assert!(error_text(&refused.payload).contains("no helper of this session"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

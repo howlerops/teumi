@@ -224,13 +224,7 @@ impl Stage {
                 }
                 _ => top_line(scene, files),
             };
-            paint(
-                &[line],
-                inner(area, 0, 0),
-                buffer,
-                palette,
-                &mut self.frame.marks,
-            );
+            paint(&[line], inner(area, 0, 0), buffer, palette, &mut self.frame.marks);
         }
         let bottom =
             Rect { x: area.x + 2.min(area.width), width: area.width.saturating_sub(4), ..area };
