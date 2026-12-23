@@ -105,6 +105,15 @@ mod tests {
     const SIGNATURE: &str = "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg4ODVqs822oXFvyic3TzXeKYS8d\ncsxjBGmKClM2yDt6QAAAANdGV1bWktcmVsZWFzZQAAAAAAAAAGc2hhNTEyAAAAUwAAAAtz\nc2gtZWQyNTUxOQAAAECTHuLWM2bmc28j0r5/2gPPP08XrsN0CrTqLOjbKwgoRzRiFY9jZk\nfvevIME2qnbrM/doLi/Uw7+gTUxmDEn/sN\n-----END SSH SIGNATURE-----";
     const OTHER_USE: &str = "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg4ODVqs822oXFvyic3TzXeKYS8d\ncsxjBGmKClM2yDt6QAAAADZ2l0AAAAAAAAAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5\nAAAAQIxoZ04TeehhmJZACimHUlkaEhxSpnHDyJN4zq8Su27btcU0bhmoqkmSseldRkF3yM\nJw/v8f+DUdZPRdG5qrgAI=\n-----END SSH SIGNATURE-----";
 
+    /// `SHA256SUMS` of v0.1.9 and its signature, as published.
+    const V0_1_9_SUMS: &str = "\
+253457109ca7d9e25cb0abd951f2079af9b3e86cedcbbfd0acc46dd72b6f5fb3  teumi-aarch64-apple-darwin.tar.gz\n\
+2d18003e797363cc27f6167195598282939605b6675bfc66de61b5eba39ac6a7  teumi-x86_64-unknown-linux-gnu.tar.gz\n\
+547ebdd6449bb9615c20b792612337e467c7d74f231d9198f22c3c17ac397245  modron-aarch64-apple-darwin.tar.gz\n\
+6567518113503a45a03293367bc5ad0d2d163119f52bf3b66f4be2b6c73d5807  modron-x86_64-unknown-linux-gnu.tar.gz\n\
+";
+    const V0_1_9_SIGNATURE: &str = "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg+6+LITJU0JNagebmGgIj5xuZxM\nTRigQPgPxYRAnGLQEAAAANdGV1bWktcmVsZWFzZQAAAAAAAAAGc2hhNTEyAAAAUwAAAAtz\nc2gtZWQyNTUxOQAAAEBkvZAj5IzQ9UBdS14YkbaxCgABBpZMskFeUrNpqTxMRVVoQIDvna\n6Pq8F1BVsQtLFe8uBhyvK0lj9oE47iLHAC\n-----END SSH SIGNATURE-----";
+
     #[test]
     fn what_ssh_keygen_signs_is_accepted_and_nothing_else() {
         let ours = keys(&format!("# a comment\n{PUBLIC}\n"));
@@ -125,6 +134,13 @@ mod tests {
                 "{broken}"
             );
         }
+    }
+
+    /// The first signed release, against the key in the repository.
+    #[test]
+    fn a_published_release_is_accepted() {
+        verify(V0_1_9_SUMS, V0_1_9_SIGNATURE).unwrap();
+        assert!(verify(&V0_1_9_SUMS.replace("teumi", "other"), V0_1_9_SIGNATURE).is_err());
     }
 
     #[test]

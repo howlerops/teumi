@@ -10,8 +10,8 @@ class Modron < Formula
   desc "Renamed to Teumi: install `teumi` (this formula only depends on it)"
   homepage "https://github.com/howlerops/teumi"
   # Platform-neutral stub payload (nothing from it is installed).
-  url "https://github.com/howlerops/teumi/archive/refs/tags/v0.1.8.tar.gz"
-  sha256 "a1b7f835895c8a0998d961abb42031e522f2624e1afae1fd937cea21bdf62538"
+  url "https://github.com/howlerops/teumi/archive/refs/tags/v0.1.9.tar.gz"
+  sha256 "fc32881075882785bcaa80bcc639abd906abb44f9f93a120a983b75699274342"
   license "MIT"
 
   deprecate! date: "2026-12-19", because: "was renamed to teumi (brew install teumi)"
