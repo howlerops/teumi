@@ -8,6 +8,41 @@ downloads itself and `install.sh` take an archive only when its digest is in
 know. Whoever can change the files of a release but does not have the key
 cannot get anything installed.
 
+A release becomes the latest one, the one people get, in the workflow's last
+step: with the archives of both platforms on it and signed. Until then everybody
+stays on the version before.
+
+1. Set the version in `Cargo.toml`, `app/Cargo.toml`, `crates/teumi-cli/Cargo.toml`
+   and `app/nsh.json`, and write `docs/releases/v<version>.md`, the release's notes.
+   Without that file GitHub's list of pull requests stands there.
+2. Merge, then start the workflow on main.
+3. Put the new version and the two `teumi-*` digests of `SHA256SUMS` into
+   `packaging/teumi.rb`, and copy it to `howlerops/homebrew-tap`.
+
+## When the macOS build does not start
+
+GitHub's macOS machines sometimes never start, and the job is cancelled after a
+while. The release then has the Linux archives only and is not the latest.
+Re-run the failed jobs of that run; the signing follows by itself. If that does
+not help, build on a Mac, from the release's commit:
+
+```sh
+T=aarch64-apple-darwin V=v0.1.9
+git fetch --tags && git checkout "$V"
+cargo build --release --locked --target $T -p teumi-cli
+cargo build --release --locked --manifest-path app/Cargo.toml --bin teumi-app-tui
+mkdir -p stage stage-legacy
+cp target/$T/release/teumi app/target/release/teumi-app-tui stage/
+cp stage/teumi stage-legacy/modron && cp stage/teumi-app-tui stage-legacy/modron-app-tui
+tar -czf teumi-$T.tar.gz -C stage teumi teumi-app-tui
+tar -czf modron-$T.tar.gz -C stage-legacy modron modron-app-tui
+for a in teumi-$T.tar.gz modron-$T.tar.gz; do shasum -a 256 "$a" > "$a.sha256"; done
+gh release upload "$V" {teumi,modron}-$T.tar.gz{,.sha256} --clobber --repo howlerops/teumi
+```
+
+Then start the workflow on main once more with `sign_only`: it builds nothing,
+signs what is on the release and publishes it.
+
 ## The key
 
 An Ed25519 key as `ssh-keygen` makes it. Its two halves are in two places:
@@ -17,10 +52,10 @@ An Ed25519 key as `ssh-keygen` makes it. Its two halves are in two places:
 - the public half in `packaging/release-key.pub`, which is compiled into
   `teumi`, and as `RELEASE_KEY` in `install.sh`. A test compares the two.
 
-Without a public key in the repository nothing is checked, as before the key
-existed, and the release workflow refuses to run.
+The first release after v0.1.8 is the first signed one. The workflow checks
+that the two halves belong together before it builds anything.
 
-To make one, on a machine with `gh` signed in as an owner of the repository:
+To make a key, on a machine with `gh` signed in as an owner of the repository:
 
 ```sh
 (d=$(mktemp -d) && ssh-keygen -q -t ed25519 -N '' -C teumi-release -f "$d/key" \

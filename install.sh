@@ -14,8 +14,8 @@ set -euo pipefail
 REPO="howlerops/teumi"
 FALLBACK_REPO="jbeck018/modron"
 # The key releases are signed with: the line of packaging/release-key.pub (a
-# test compares the two). Empty: no key yet, and signatures are not checked.
-RELEASE_KEY=""
+# test compares the two).
+RELEASE_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPuviyEyVNCTWoHm5hoCI+cbmcTE0YoED4D8WEQJxi0B teumi-release"
 # v0.1.8 is older than the key; this is the digest of its SHA256SUMS.
 UNSIGNED_SUMS="4f15bb518c2b64219972ee2e1b49b41efef2adba44d3583fc33d0b0376a45db6"
 # TEUMI_* wins; the pre-rename MODRON_* names still work.

@@ -9,13 +9,17 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Tag to publish, e.g. v0.1.8. Must equal the workspace version in Cargo.toml."
+        description: "Tag to publish, e.g. v0.1.9. Must equal the workspace version in Cargo.toml."
         required: true
         type: string
       confirm:
         description: "Type the word release to confirm."
         required: true
         type: string
+      sign_only:
+        description: "Build nothing: check, sign and publish the archives already on the release (docs/RELEASING.md)."
+        type: boolean
+        default: false
 
 env:
   # The tag this run publishes: the manual input, or the pushed tag.
@@ -86,6 +90,7 @@ jobs:
   build:
     name: build ${{ matrix.target }}
     needs: test
+    if: ${{ !inputs.sign_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -163,12 +168,17 @@ jobs:
             ${{ env.LEGACY_ARCHIVE }}
             ${{ env.LEGACY_ARCHIVE }}.sha256
           generate_release_notes: true
+          # `teumi upgrade` and install.sh take the latest release, so it
+          # stays the one before until this one is complete and signed: the
+          # last job says so.
+          make_latest: "false"
 
   # Combined checksum manifest over the finished release's archives,
   # uploaded both as a workflow artifact and onto the release itself.
   checksums:
     name: SHA256SUMS manifest
-    needs: build
+    needs: [test, build]
+    if: ${{ !cancelled() && needs.test.result == 'success' && (needs.build.result == 'success' || inputs.sign_only) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -176,6 +186,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Download release archives
         run: |
           mkdir -p assets
@@ -184,6 +195,14 @@ jobs:
             --pattern 'teumi-*.tar.gz' \
             --pattern 'modron-*.tar.gz' \
             --dir assets
+          # Every platform, or nobody gets it.
+          for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+            for name in teumi modron; do
+              if [ ! -s "assets/$name-$target.tar.gz" ]; then
+                echo "::error::$name-$target.tar.gz is not on the release"; exit 1
+              fi
+            done
+          done
       - name: Generate SHA256SUMS
         run: |
           cd assets
@@ -204,6 +223,12 @@ jobs:
           path: assets/SHA256SUMS*
       # The signature first: SHA256SUMS makes the release installable.
       - name: Attach SHA256SUMS and its signature to the release
-        # --repo: this job has no checkout, and gh otherwise asks git for the
-        # repository.
         run: gh release upload "$RELEASE_TAG" assets/SHA256SUMS.sig assets/SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Publish it as the latest release, with its notes
+        run: |
+          NOTES="docs/releases/$RELEASE_TAG.md"
+          if [ -f "$NOTES" ]; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --latest --notes-file "$NOTES"
+          else
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --latest
+          fi
