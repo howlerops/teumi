@@ -259,6 +259,7 @@ fn scoped_gate(scope: SessionId, payload: &Payload) -> Result<(), &'static str> 
                 Err("this connection can only submit to its own session")
             }
         }
+        // Among them `shell`, and `timer`, whose loops run a command.
         _ => Err("this request is not allowed on a share link"),
     }
 }
@@ -346,6 +347,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::ExportSession { session_id }
         | Payload::SetSecret { session_id, value: None, .. }
         | Payload::Wake { session_id, .. }
+        | Payload::Timer { session_id, .. }
         | Payload::CancelWake { session_id }
         | Payload::ExplainRule { session_id, .. }
         | Payload::Fork { session_id, .. }
@@ -1345,6 +1347,24 @@ async fn dispatch_frame(
                 }
             }
         },
+        Payload::Timer {
+            session_id,
+            rounds,
+            text,
+        } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move {
+                    let clock = crate::wake::system_clock();
+                    crate::wake::timer_command(&state, session_id, rounds, &text, clock)
+                        .await
+                        .map(|text| Payload::Note { text })
+                },
+            );
+        }
         Payload::CancelWake { session_id } => {
             if let Err(message) = crate::wake::cancel(state, session_id) {
                 send(
@@ -3040,6 +3060,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::ContextChanged { .. } => "context_changed",
         Payload::WorkspaceChanged { .. } => "workspace_changed",
         Payload::Wake { .. } => "wake",
+        Payload::Timer { .. } => "timer",
         Payload::CancelWake { .. } => "cancel_wake",
         Payload::WakeChanged { .. } => "wake_changed",
         Payload::Notify { .. } => "notify",
@@ -4034,6 +4055,7 @@ mod tests {
         "dequeue",
         "compact",
         "wake",
+        "timer",
         "cancel_wake",
         "approve",
         "decide_plan",

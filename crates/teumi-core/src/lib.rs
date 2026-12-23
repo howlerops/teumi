@@ -1382,6 +1382,16 @@ impl std::fmt::Debug for Engine {
     }
 }
 
+/// Marks how long a provider asked to wait, at the end of its error's text:
+/// ` [retry-after=<seconds>s]`.
+pub const RETRY_AFTER_TAG: &str = " [retry-after=";
+
+/// The seconds a provider's error asks to wait (see [`RETRY_AFTER_TAG`]).
+pub fn retry_after_seconds(error: &str) -> Option<u64> {
+    let start = error.rfind(RETRY_AFTER_TAG)? + RETRY_AFTER_TAG.len();
+    error[start..].strip_suffix("s]")?.parse().ok()
+}
+
 /// What a user-issued `!command` produced (see [`Engine::run_user_shell`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserShellOutcome {

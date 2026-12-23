@@ -387,6 +387,8 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "btw" => UiAction::AskSide(args.to_string()),
         "subtask" if args.is_empty() => usage("subtask"),
         "subtask" => UiAction::Subtask(args.to_string()),
+        "loop" => UiAction::Timer(true, args.to_string()),
+        "schedule" => UiAction::Timer(false, args.to_string()),
         "recap" => UiAction::Recap,
         "handoff" => UiAction::Handoff((!args.is_empty()).then(|| args.to_string())),
         "pause" => UiAction::Pause,
@@ -821,6 +823,8 @@ mod tests {
         assert_eq!(run("/plan"), UiAction::SetPhase(Phase::Plan));
         assert_eq!(run("/btw why"), UiAction::AskSide("why".into()));
         assert_eq!(run("/btw"), UiAction::ShowSide(true));
+        assert_eq!(run("/loop x3 go"), UiAction::Timer(true, "x3 go".into()));
+        assert_eq!(run("/schedule 9am go"), UiAction::Timer(false, "9am go".into()));
         assert_eq!(run("/subtask fix it"), UiAction::Subtask("fix it".into()));
         assert!(matches!(run("/subtask"), UiAction::Notice(_)));
         assert_eq!(run("/handoff"), UiAction::Handoff(None));

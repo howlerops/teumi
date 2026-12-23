@@ -1132,6 +1132,15 @@ pub fn jobs_running_label(running: usize) -> String {
     format!("{running} in background")
 }
 
+/// What the status line says of an armed `/loop` or `/schedule`.
+pub fn wake_label(wake: &teumi_protocol::WakeWire) -> String {
+    if wake.rounds > 0 {
+        return format!("loop {} of {}", wake.round, wake.rounds);
+    }
+    let at = teumi_view::sanitize_display(&wake.at);
+    format!("next run {}", if at.is_empty() { "scheduled" } else { &at })
+}
+
 fn job_command(job: &teumi_types::BackgroundJob) -> String {
     let line = teumi_view::sanitize_display(&job.command.trim().replace('\n', " "));
     if line.chars().count() <= JOB_COMMAND_CHARS {
@@ -2411,6 +2420,9 @@ pub struct SessionViewModel {
     pub workspace_dirty: Option<u32>,
     /// Background shell commands (`JobsChanged`, snapshot), oldest first.
     pub jobs: Vec<teumi_types::BackgroundJob>,
+    /// The armed `/loop` or `/schedule` (`WakeChanged`, snapshot).
+    #[serde(default)]
+    pub wake: Option<teumi_protocol::WakeWire>,
     /// The last `JobOutput` answer.
     pub job_output: Option<JobOutputView>,
     /// The per-turn context cap (`max_input_tokens`), the autocompaction
@@ -2885,6 +2897,9 @@ impl ViewModelSnapshot {
         let running = vm.jobs.iter().filter(|j| job_runs(j)).count();
         if running > 0 {
             part(StatusKind::Setting, jobs_running_label(running));
+        }
+        if let Some(wake) = &vm.wake {
+            part(StatusKind::Setting, wake_label(wake));
         }
         // How many files the run left changed (`*3`), hidden at zero.
         if let Some(dirty) = vm.workspace_dirty.filter(|n| *n > 0) {
@@ -3455,6 +3470,7 @@ pub(crate) fn fold_snapshot(
     vm.context = live.context;
     vm.workspace_dirty = live.workspace_dirty;
     vm.jobs = live.jobs.clone();
+    vm.wake = live.wake.clone();
     vm.job_output = None;
     vm.context_limit = live.max_input_tokens;
     vm.auto_compact = live.auto_compact;

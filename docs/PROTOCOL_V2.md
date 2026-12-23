@@ -176,6 +176,17 @@ Notify { session_id, kind: approval | done | failed | paused,
          text }                                                // server
 ```
 
+`Timer { session_id, rounds, text }` is `/schedule` or, with `rounds`,
+`/loop`, as the user typed it: the server reads the time in its own time zone
+and arms the session's one wake. Empty `text` asks what is armed, `off` removes
+it; answered by a `Note`. `WakeWire` says the rest: `at` (the time in words),
+and for a loop `rounds` (the most), `round` (started so far) and `until` (the
+command that ends it). Without `every_minutes` a round follows the last at once.
+UI effect: the status line shows `loop 2 of 25` or `next run Thu 17:30`; the
+`Note` at a loop's end (`loop done`, `loop ended`) stays until the next note.
+On a tunnel it is Owner-only, and a share link may not send it, because a loop
+runs a command.
+
 `Notify` is what the hub (Durable Object) turns into a push notification
 for devices that are not attached. A sleeping cloud container is restored
 by `Wake`, by `Submit`/`Steer`/`Enqueue`, or by an approval decision.

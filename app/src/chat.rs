@@ -258,6 +258,8 @@ pub enum UiAction {
     Recap,
     Handoff(Option<String>),
     Subtask(String),
+    /// `/loop` (true) or `/schedule`, with what follows it.
+    Timer(bool, String),
     /// `/review [security] [target] [note]`, as typed after the command.
     Review(String),
     /// `/diff`: read a change for the diff screen (`NavStep::OpenDiff` asks).
@@ -2030,7 +2032,16 @@ pub const LINK_NOTE_TTL: std::time::Duration = std::time::Duration::from_secs(20
 
 /// Whether a note that appeared at `since` has expired by `now`.
 pub fn note_expired(text: &str, since: Instant, now: Instant) -> bool {
-    let ttl = if text.contains("https://") { LINK_NOTE_TTL } else { NOTE_TTL };
+    // How a loop ended is for someone who was away.
+    if text.starts_with(teumi_view::LOOP_DONE) || text.starts_with(teumi_view::LOOP_ENDED) {
+        return false;
+    }
+    let ttl = if text.contains("https://") {
+        LINK_NOTE_TTL
+    } else {
+        // A long note takes longer to read.
+        NOTE_TTL + std::time::Duration::from_millis(50) * text.len().saturating_sub(40) as u32
+    };
     now >= since + ttl
 }
 
@@ -5805,6 +5816,10 @@ mod view_floor_tests {
         let start = Instant::now();
         assert!(!note_expired("saved", start, start + Duration::from_millis(1999)));
         assert!(note_expired("saved", start, start + Duration::from_millis(2000)));
+        let long = "scheduled for Thu 09:00: look at the build. Teumi has to be open then";
+        assert!(!note_expired(long, start, start + Duration::from_secs(3)));
+        assert!(note_expired(long, start, start + Duration::from_secs(4)));
+        assert!(!note_expired("loop done: 2 rounds", start, start + Duration::from_secs(9999)));
         assert!(!note_expired("posted: https://x", start, start + Duration::from_secs(19)));
 
         let raw = ViewModelSnapshot {

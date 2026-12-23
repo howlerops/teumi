@@ -242,6 +242,16 @@ pub enum Payload {
         every_minutes: Option<u32>,
         prompt: String,
     },
+    /// `/loop` and `/schedule`, as typed: the server reads the time in its own
+    /// time zone. Arms the session's one wake like `wake`; empty `text` asks
+    /// what is armed and `off` removes it. Answered by a `note`.
+    Timer {
+        session_id: Uuid,
+        /// `/loop`: rounds in this session, until a command succeeds.
+        #[serde(default)]
+        rounds: bool,
+        text: String,
+    },
     /// Cancel the session's armed wake (publishes `WakeChanged { wake: None }`).
     /// Errors when no wake is armed.
     CancelWake { session_id: Uuid },
@@ -1188,18 +1198,18 @@ pub struct RewindPointWire {
     /// branch, its last message.
     pub text: String,
     /// The user turn, as `fork` counts them; 0 for a branch.
-    #[serde(default, skip_serializing_if = "is_zero_turn")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub turn: u32,
     /// How many messages a branch that a rewind left holds; absent for a
     /// message of the conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<u32>,
     /// Files that differ now from how they stood then.
-    #[serde(default, skip_serializing_if = "is_zero_turn")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub files: u32,
 }
 
-fn is_zero_turn(n: &u32) -> bool {
+fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
@@ -1470,7 +1480,7 @@ pub struct LiveState {
 }
 
 /// A scheduled wake on the wire (H5a): when it next fires and what it runs.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeWire {
     /// Epoch seconds of the next firing.
     pub next_at_unix: u64,
@@ -1479,6 +1489,19 @@ pub struct WakeWire {
     pub every_minutes: Option<u32>,
     /// The task the wake runs when it fires.
     pub prompt: String,
+    /// The next firing on the server's clock, for people (`Thu 17:30`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub at: String,
+    /// `/loop`: the most rounds it runs; 0 for a wake that is no loop. A loop
+    /// without `every_minutes` starts the next round as soon as one ends.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rounds: u32,
+    /// Rounds started so far.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub round: u32,
+    /// The command that ends the loop when it succeeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
 }
 
 /// Why a `Notify` frame was sent (snake_case on the wire).
@@ -2468,6 +2491,7 @@ mod tests {
                     next_at_unix: 1_800_000_000,
                     every_minutes: Some(30),
                     prompt: "poll".into(),
+                    ..WakeWire::default()
                 }),
             },
         );
@@ -2518,6 +2542,7 @@ mod tests {
                 next_at_unix: 42,
                 every_minutes: None,
                 prompt: "later".into(),
+                ..WakeWire::default()
             }),
             ..LiveState::default()
         };

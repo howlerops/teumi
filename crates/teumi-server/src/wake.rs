@@ -37,15 +37,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use jiff::Zoned;
 use serde::{Deserialize, Serialize};
 use teumi_core::instances::FileLock;
 use teumi_core::SessionId;
 use teumi_protocol::{NotifyKind, Payload, WakeWire};
+use teumi_view::{LOOP_DONE, LOOP_ENDED};
+use teumi_view::{LOOP_DONE, LOOP_ENDED};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::dispatch::{ensure_session_for, ServerState};
-use crate::hub::{notify_wake_text, QUEUE_FULL, STEER_IDLE};
+use crate::hub::{notify_wake_text, SessionHandle, QUEUE_FULL, STEER_IDLE};
+use crate::when;
 
 /// Smallest one-shot delay, in minutes.
 pub const MIN_AFTER_MINUTES: u32 = 1;
@@ -53,6 +57,16 @@ pub const MIN_AFTER_MINUTES: u32 = 1;
 pub const MIN_EVERY_MINUTES: u32 = 5;
 /// Largest delay or recurrence (one week), in minutes.
 pub const MAX_WAKE_MINUTES: u32 = 10_080;
+
+/// Longest sleep before the clock is read again: a laptop that slept does not
+/// count the time in a timer.
+const LOOK_SECS: u64 = 30;
+/// How often a loop looks whether the session is idle again.
+const BUSY_LOOK: Duration = Duration::from_millis(250);
+/// Time a loop's command gets: the shell tool's longest.
+const CHECK_LIMIT: Duration = Duration::from_secs(600);
+/// Failed rounds in a row that end a loop.
+const MOST_FAILURES: u32 = 3;
 
 /// Epoch seconds, injected so tests control when wakes are due.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -164,9 +178,106 @@ pub async fn set(
         next_at_unix: clock().saturating_add(schedule.first_delay_secs()),
         every_minutes: schedule.every(),
         prompt,
+        ..WakeWire::default()
     };
     arm(state, session, wire, clock);
     Ok(())
+}
+
+/// The clock as a date and time where this server runs.
+fn zoned(clock: &Clock) -> Zoned {
+    let now = i64::try_from(clock()).ok();
+    now.and_then(|now| jiff::Timestamp::from_second(now).ok())
+        .map_or_else(Zoned::now, |now| now.to_zoned(jiff::tz::TimeZone::system()))
+}
+
+/// What an armed wake does, in one line.
+fn told(wire: &WakeWire) -> String {
+    let every = wire.every_minutes.map(|every| match every {
+        every if every % (24 * 60) == 0 => format!("every {} d", every / (24 * 60)),
+        every if every % 60 == 0 => format!("every {} h", every / 60),
+        every => format!("every {every} min"),
+    });
+    let task = teumi_view::short(&teumi_view::sanitize_display(&wire.prompt), 80);
+    if wire.rounds == 0 {
+        let every = every.map(|every| format!(", {every}")).unwrap_or_default();
+        return format!("scheduled for {}{every}: {task}", wire.at);
+    }
+    let mut out = format!("loop, {} of {} rounds", wire.round, wire.rounds);
+    if let Some(every) = every {
+        out.push_str(&format!(", {every}"));
+    }
+    if let Some(until) = &wire.until {
+        let until = teumi_view::short(&teumi_view::sanitize_display(until), 80);
+        out.push_str(&format!(", until `{until}` succeeds"));
+    }
+    format!("{out}: {task}")
+}
+
+/// `/loop` (`rounds`) and `/schedule`, as typed. What to tell the user.
+pub async fn timer_command(
+    state: &Arc<ServerState>,
+    session: SessionId,
+    rounds: bool,
+    text: &str,
+    clock: Clock,
+) -> Result<String, String> {
+    let text = text.trim();
+    let usage = if rounds {
+        when::LOOP_USAGE
+    } else {
+        when::SCHEDULE_USAGE
+    };
+    let armed = state
+        .hub
+        .handle(&session)
+        .and_then(|handle| handle.wake_wire());
+    match text.to_ascii_lowercase().as_str() {
+        "" => return Ok(armed.map_or_else(|| usage.to_string(), |wire| told(&wire))),
+        "off" | "stop" => {
+            cancel(state, session).map_err(|_| "nothing is scheduled here".to_string())?;
+            return Ok(if armed.is_some_and(|wire| wire.rounds > 0) {
+                "loop off; a round that has started goes on"
+            } else {
+                "the schedule is off"
+            }
+            .into());
+        }
+        _ => {}
+    }
+    if !has_transcript(state, session).await {
+        return Err("send a message first: it runs in a session that has begun".into());
+    }
+    let now = zoned(&clock);
+    let mut wire = if rounds {
+        when::read_loop(text, &now)?
+    } else {
+        let ends = state
+            .hub
+            .handle(&session)
+            .and_then(|handle| handle.limit_ends());
+        let events = state.store.load(session).await.map_err(|e| e.to_string())?;
+        let last = events.iter().rev().find_map(|event| match event {
+            teumi_core::SessionEvent::Task { text, .. } => {
+                Some(teumi_view::slash::retry_task(text))
+            }
+            _ => None,
+        });
+        when::read_schedule(text, &now, ends, last.as_deref())?
+    };
+    wire.at = when::shown(wire.next_at_unix, &now);
+    state.hub.claim(session)?;
+    let mut said = told(&wire);
+    if armed.is_some() {
+        said.push_str(". It replaces what was scheduled here before");
+    }
+    said.push_str(if rounds {
+        ". Esc or /loop off stops it"
+    } else {
+        ". Teumi has to be open in this folder then; if it is closed, it runs at the next start"
+    });
+    arm(state, session, wire, clock);
+    Ok(said)
 }
 
 /// Cancel a session's armed wake. Errors when none is armed.
@@ -197,13 +308,19 @@ pub fn forget(state: &Arc<ServerState>, session: SessionId) {
 
 /// Install `wire` as the session's wake: a fresh token, a timer task, the
 /// `WakeChanged` frame, and the registry rewrite.
-fn arm(state: &Arc<ServerState>, session: SessionId, wire: WakeWire, clock: Clock) {
+fn arm(state: &Arc<ServerState>, session: SessionId, mut wire: WakeWire, clock: Clock) {
+    wire.at = when::shown(wire.next_at_unix, &zoned(&clock));
+    let looping = wire.rounds > 0;
     let handle = ensure_session_for(state, session);
     state.hub.own_wake_row(session);
     let token = next_token();
     let weak = Arc::downgrade(state);
     handle.arm_wake(token, wire, move || {
-        tokio::spawn(timer(weak, session, token, clock))
+        if looping {
+            tokio::spawn(rounds(weak, session, token, clock))
+        } else {
+            tokio::spawn(timer(weak, session, token, clock))
+        }
     });
     persist(state);
 }
@@ -224,17 +341,16 @@ async fn timer(state: Weak<ServerState>, session: SessionId, token: u64, clock: 
         };
         let now = clock();
         if wire.next_at_unix > now {
-            let delay = wire.next_at_unix - now;
+            let delay = (wire.next_at_unix - now).min(LOOK_SECS);
             drop((state, handle));
             tokio::time::sleep(Duration::from_secs(delay)).await;
             continue;
         }
         // Settle before the prompt runs: a replaced or cancelled wake
         // returns false here and never fires.
-        let next = wire.every_minutes.map(|every| WakeWire {
-            next_at_unix: clock().saturating_add(u64::from(every) * 60),
-            ..wire.clone()
-        });
+        let next = wire
+            .every_minutes
+            .map(|every| after(&wire, every, &zoned(&clock)));
         let recurring = next.is_some();
         if !handle.settle_wake(token, next) {
             return;
@@ -245,6 +361,189 @@ async fn timer(state: Weak<ServerState>, session: SessionId, token: u64, clock: 
             return;
         }
         drop((state, handle));
+    }
+}
+
+/// `wire` with the firing that follows.
+fn after(wire: &WakeWire, every: u32, now: &Zoned) -> WakeWire {
+    let next = when::next(wire.next_at_unix, every, now);
+    WakeWire {
+        next_at_unix: next,
+        at: when::shown(next, now),
+        ..wire.clone()
+    }
+}
+
+/// The armed loop once it is due and the session is idle; `None` when it is
+/// off or the server closes.
+async fn ready(
+    state: &Weak<ServerState>,
+    session: SessionId,
+    token: u64,
+    due: bool,
+    clock: &Clock,
+) -> Option<(Arc<ServerState>, Arc<SessionHandle>, WakeWire)> {
+    loop {
+        let wait = {
+            let state = state.upgrade()?;
+            let handle = state.hub.handle(&session)?;
+            let wire = handle.wake_if_current(token)?;
+            let left = wire.next_at_unix.saturating_sub(clock());
+            if due && left > 0 {
+                Duration::from_secs(left.min(LOOK_SECS))
+            } else if handle.is_busy() {
+                BUSY_LOOK
+            } else {
+                return Some((state, handle, wire));
+            }
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// Runs the loop's command as the user's own `!command`: the agent sees its
+/// output in the next round. `Some(true)` when it succeeded, `None` when a run
+/// took the session first, `Err` when it cannot run.
+async fn check(
+    state: &ServerState,
+    handle: &SessionHandle,
+    command: &str,
+) -> Result<Option<bool>, String> {
+    let engine = handle.engine_cell().clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (session, command) = (handle.id, command.to_string());
+    let run: crate::hub::ShellRunFuture = Box::pin(async move {
+        let outcome = engine
+            .run_user_shell_within(session, &command, false, Some(CHECK_LIMIT))
+            .await;
+        if let Ok(outcome) = &outcome {
+            let _ = tx.send(outcome.clone());
+        }
+        outcome
+    });
+    if state.hub.start_shell_run(session, run).is_err() {
+        return Ok(None);
+    }
+    match rx.await {
+        Ok(outcome) => match outcome.refused_reason {
+            Some(reason) => Err(format!("its command was refused: {reason}")),
+            None if outcome.is_error => Ok(Some(false)),
+            None if outcome.output.trim_end().ends_with("exit code: 0") => Ok(Some(true)),
+            // It outlived the limit and goes on in the background.
+            None => Err("its command takes longer than 10 minutes".into()),
+        },
+        Err(_) => Err(handle
+            .loop_stopper()
+            .unwrap_or("its command did not finish")
+            .to_string()),
+    }
+}
+
+/// The loop's own end: off, and one notice for it.
+fn end_loop(state: &ServerState, handle: &SessionHandle, token: u64, ok: bool, text: String) {
+    if !handle.settle_wake(token, None) {
+        return;
+    }
+    persist(state);
+    handle.publish(Payload::Notify {
+        kind: if ok {
+            NotifyKind::Done
+        } else {
+            NotifyKind::Failed
+        },
+        text: text.clone(),
+    });
+    handle.publish(Payload::Note { text });
+}
+
+/// `/loop`: the command, then the prompt when it failed, until it succeeds or
+/// the rounds are used up. It waits for the user's own runs between rounds, and
+/// ends when the user stops one of its rounds.
+async fn rounds(state: Weak<ServerState>, session: SessionId, token: u64, clock: Clock) {
+    let mut failures = 0;
+    loop {
+        let Some((server, handle, wire)) = ready(&state, session, token, true, &clock).await else {
+            return;
+        };
+        let end = |ok, text: String| end_loop(&server, &handle, token, ok, text);
+        let ran = match wire.round {
+            0 => "without a round".to_string(),
+            1 => "after 1 round".to_string(),
+            n => format!("after {n} rounds"),
+        };
+        if let Some(command) = &wire.until {
+            let shown = teumi_view::short(&teumi_view::sanitize_display(command), 60);
+            match check(&server, &handle, command).await {
+                Ok(Some(true)) => {
+                    return end(true, format!("{LOOP_DONE} {ran}: `{shown}` succeeds"));
+                }
+                Ok(Some(false)) if wire.round >= wire.rounds => {
+                    return end(false, format!("{LOOP_ENDED} {ran}: `{shown}` still fails"));
+                }
+                Ok(Some(false)) => {}
+                Ok(None) => continue,
+                Err(why) => return end(false, format!("{LOOP_ENDED} {ran}: {why}")),
+            }
+        }
+        // The command's result comes before its run gives the session back.
+        drop((server, handle));
+        let Some((server, handle, wire)) = ready(&state, session, token, false, &clock).await
+        else {
+            return;
+        };
+        let next = WakeWire {
+            round: wire.round + 1,
+            next_at_unix: clock(),
+            ..wire.clone()
+        };
+        let next = match wire.every_minutes {
+            Some(every) if next.round < next.rounds => after(&next, every, &zoned(&clock)),
+            _ => next,
+        };
+        if !handle.settle_wake(token, Some(next)) {
+            return;
+        }
+        persist(&server);
+        server.hub.start_queued(session, wire.prompt.clone());
+        drop((server, handle));
+
+        let Some((server, handle, wire)) = ready(&state, session, token, false, &clock).await
+        else {
+            return;
+        };
+        let end = |ok, text: String| end_loop(&server, &handle, token, ok, text);
+        if let Some(why) = handle.loop_stopper() {
+            return end(false, format!("{LOOP_ENDED}: {why}"));
+        }
+        failures = match handle.last_failure() {
+            None => 0,
+            Some(error) if failures + 1 == MOST_FAILURES => {
+                let error = teumi_view::errors::provider_error_line(&error);
+                return end(
+                    false,
+                    format!("{LOOP_ENDED}: {MOST_FAILURES} rounds failed in a row ({error})"),
+                );
+            }
+            Some(_) => failures + 1,
+        };
+        if failures > 0 {
+            // Until the limit ends, when the provider said when.
+            let now = clock();
+            let resume = handle
+                .limit_ends()
+                .filter(|at| *at > now)
+                .map_or(now + 60, |at| at + 30);
+            let later = WakeWire {
+                next_at_unix: wire.next_at_unix.max(resume),
+                at: when::shown(wire.next_at_unix.max(resume), &zoned(&clock)),
+                ..wire
+            };
+            if !handle.settle_wake(token, Some(later)) {
+                return;
+            }
+        } else if wire.until.is_none() && wire.round >= wire.rounds {
+            return end(true, format!("{LOOP_DONE}: {} rounds", wire.round));
+        }
     }
 }
 
@@ -331,6 +630,9 @@ fn persist(state: &ServerState) {
                 .hub
                 .armed_wakes()
                 .into_iter()
+                // A loop without a time ends with the window it was started
+                // in: it does not go on by itself days later.
+                .filter(|(_, wire)| wire.rounds == 0 || wire.every_minutes.is_some())
                 .map(|(session_id, wire)| StoredWake { session_id, wire }),
         )
         .collect();
@@ -375,7 +677,7 @@ pub async fn rearm_all(state: &Arc<ServerState>, clock: Clock) {
         // re-arms one period from now instead of replaying the missed ticks.
         if let Some(every) = wire.every_minutes {
             if wire.next_at_unix <= now {
-                wire.next_at_unix = now.saturating_add(u64::from(every) * 60);
+                wire.next_at_unix = when::next(wire.next_at_unix, every, &zoned(&clock));
             }
         }
         arm(state, session, wire, clock.clone());
@@ -476,6 +778,13 @@ mod tests {
         })
     }
 
+    /// The armed wake without the words for its time, which follow the
+    /// machine's time zone.
+    fn unlabelled(handle: &SessionHandle) -> Option<WakeWire> {
+        let at = String::new();
+        handle.live_state().wake.map(|wire| WakeWire { at, ..wire })
+    }
+
     async fn next_of(rx: &mut broadcast::Receiver<LiveFrame>, kind: &str) -> serde_json::Value {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -549,11 +858,12 @@ mod tests {
         let changed = next_of(&mut rx, "wake_changed").await;
         assert_eq!(changed["wake"]["next_at_unix"], 1_300);
         assert_eq!(
-            handle.live_state().wake,
+            unlabelled(&handle),
             Some(WakeWire {
                 next_at_unix: 1_300,
                 every_minutes: None,
                 prompt: "first".into(),
+                ..WakeWire::default()
             })
         );
 
@@ -615,6 +925,7 @@ mod tests {
                 next_at_unix: 1_000,
                 every_minutes: None,
                 prompt: "check the deploy".into(),
+                ..WakeWire::default()
             },
             clock,
         );
@@ -645,6 +956,7 @@ mod tests {
                 next_at_unix: 1_000,
                 every_minutes: None,
                 prompt: "after the build".into(),
+                ..WakeWire::default()
             },
             clock,
         );
@@ -683,6 +995,7 @@ mod tests {
                 next_at_unix: 1_000,
                 every_minutes: Some(5),
                 prompt: "poll".into(),
+                ..WakeWire::default()
             },
             clock,
         );
@@ -722,6 +1035,7 @@ mod tests {
                     next_at_unix: 9_000,
                     every_minutes: None,
                     prompt: prompt.into(),
+                    ..WakeWire::default()
                 },
                 clock.clone(),
             );
@@ -749,11 +1063,12 @@ mod tests {
         // The future wake is re-armed with its stamp intact.
         let handle = second.hub.handle(&later).expect("re-armed session is live");
         assert_eq!(
-            handle.live_state().wake,
+            unlabelled(&handle),
             Some(WakeWire {
                 next_at_unix: 9_000,
                 every_minutes: None,
                 prompt: "tomorrow".into(),
+                ..WakeWire::default()
             })
         );
         cancel(&second, later).unwrap();

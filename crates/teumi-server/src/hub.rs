@@ -356,6 +356,10 @@ pub struct SessionHandle {
     /// with the run slot held, so an interrupt and a new run's start cannot
     /// interleave their writes (LG-c).
     aborted: AtomicBool,
+    /// How the last run ended: its error, or `None` when it went well.
+    failed: Mutex<Option<String>>,
+    /// When the rate limit that stopped a run ends, as the provider said.
+    limit_ends: Mutex<Option<u64>>,
     /// Mirror of the run slot's occupancy, written under the slot lock, so
     /// [`live_state`](Self::live_state) reads it without taking the slot
     /// (the snapshot holds the seq lock and must not nest under the slot).
@@ -1241,6 +1245,13 @@ impl SessionHandle {
         lock(&self.text).clear();
         lock(&self.reasoning).clear();
         lock(&self.tracker).clear_turn();
+        *lock(&self.failed) = match &end {
+            RunEnd::Turn(Err(error)) | RunEnd::Shell(Err(error)) => Some(error.to_string()),
+            _ => None,
+        };
+        let looping = lock(&self.wake)
+            .as_ref()
+            .is_some_and(|armed| armed.wire.rounds > 0);
         if lock(&self.subtasks).is_empty() && self.engine_cell().config.pause.set(false) {
             self.publish_locked(&mut seq, Payload::PauseChanged { paused: false });
         }
@@ -1280,13 +1291,16 @@ impl SessionHandle {
                         summary: WireRunSummary::from(&summary),
                     },
                 );
-                self.publish_locked(
-                    &mut seq,
-                    Payload::Notify {
-                        kind: NotifyKind::Done,
-                        text: notify_done_text(self.id, title.as_deref()),
-                    },
-                );
+                // A loop says when it ends, not after every round.
+                if !looping {
+                    self.publish_locked(
+                        &mut seq,
+                        Payload::Notify {
+                            kind: NotifyKind::Done,
+                            text: notify_done_text(self.id, title.as_deref()),
+                        },
+                    );
+                }
                 // A plan-phase run that produced a plan waits for its
                 // decision: the queue stays put until `decide_plan`.
                 if self.propose_plan_locked(&mut seq) {
@@ -1308,9 +1322,53 @@ impl SessionHandle {
                         text: notify_failed_text(&error.to_string()),
                     },
                 );
+                if let Some(note) = self.limit_note(&error.to_string(), looping) {
+                    self.publish_locked(&mut seq, Payload::Note { text: note });
+                }
                 None
             }
         }
+    }
+
+    /// A rate limit with a known end stopped the run: remember the end and say
+    /// how to go on then.
+    fn limit_note(&self, error: &str, looping: bool) -> Option<String> {
+        let wait = teumi_core::retry_after_seconds(error)?;
+        let clock = jiff::Zoned::now();
+        let ends = u64::try_from(clock.timestamp().as_second())
+            .ok()?
+            .saturating_add(wait);
+        *lock(&self.limit_ends) = Some(ends);
+        (wait >= 60 && !looping).then(|| {
+            format!(
+                "the limit ends at {}: /schedule reset goes on then",
+                crate::when::shown(ends, &clock)
+            )
+        })
+    }
+
+    /// When the rate limit that stopped a run ends.
+    pub(crate) fn limit_ends(&self) -> Option<u64> {
+        *lock(&self.limit_ends)
+    }
+
+    /// Why a loop does not go on after the run that just ended: the user
+    /// stopped it, or it waits for a decision on its plan.
+    pub(crate) fn loop_stopper(&self) -> Option<&'static str> {
+        if self.aborted.load(Ordering::Relaxed) {
+            Some("you stopped the run")
+        } else if self.deleting.load(Ordering::Relaxed) || self.rewinding.load(Ordering::Relaxed) {
+            Some("the session changed")
+        } else if self.plan_pending() {
+            Some("a plan waits for your decision")
+        } else {
+            None
+        }
+    }
+
+    /// The error of the last run, when it failed.
+    pub(crate) fn last_failure(&self) -> Option<String> {
+        lock(&self.failed).clone()
     }
 
     /// What a finished run leaves to do (caller holds the seq lock): the
@@ -2305,6 +2363,8 @@ impl SessionHub {
             pending: Mutex::new(HashMap::new()),
             gate_order: Mutex::new(()),
             aborted: AtomicBool::new(false),
+            failed: Mutex::new(None),
+            limit_ends: Mutex::new(None),
             busy: AtomicBool::new(false),
             deleting: AtomicBool::new(false),
             rewinding: AtomicBool::new(false),

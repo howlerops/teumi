@@ -245,6 +245,20 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Session,
     },
     SlashSpec {
+        name: "loop",
+        usage: "/loop [5m] [x10] <what to do> [until `<command>`]",
+        about: "do it again and again until the command succeeds; bare shows it, off stops it",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "schedule",
+        usage: "/schedule <30m|17:30|daily 9:00|reset> <what to do>",
+        about: "do it at a time, or when the rate limit ends (reset); bare shows it, off removes it",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
         name: "review",
         usage: "/review [security] [pull request, branch or commit]",
         about: "a reviewer in a fresh context ranks what is wrong; bare: the uncommitted changes, or the branch",

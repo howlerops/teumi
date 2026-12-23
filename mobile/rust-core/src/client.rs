@@ -1686,6 +1686,24 @@ impl RemoteClient {
         ))
     }
 
+    /// `/loop` (`rounds`) and `/schedule`, as typed. The server answers with a
+    /// note.
+    pub fn timer(
+        &self,
+        session_id: Uuid,
+        rounds: bool,
+        text: impl Into<String>,
+    ) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Timer {
+                session_id,
+                rounds,
+                text: text.into(),
+            },
+        ))
+    }
+
     /// Hold the session's agents, or let them go on.
     pub fn pause(&self, session_id: Uuid, paused: bool) -> Result<(), ClientError> {
         self.send_frame(Frame::request(
@@ -2188,6 +2206,7 @@ fn fold_frame(shared: &Shared, frame: Frame) {
         Payload::PlanDecided { .. } => vm.plan_pending = None,
         Payload::WorkspaceChanged { dirty } => vm.workspace_dirty = Some(dirty),
         Payload::JobsChanged { jobs } => vm.jobs = jobs,
+        Payload::WakeChanged { wake } => vm.wake = wake,
         Payload::JobOutput { job, text, cut } => {
             vm.job_output = Some(JobOutputView::new(job, &text, cut));
         }

@@ -3629,6 +3629,18 @@ impl Engine {
         command: &str,
         private: bool,
     ) -> Result<UserShellOutcome> {
+        self.run_user_shell_within(session_id, command, private, None)
+            .await
+    }
+
+    /// [`Engine::run_user_shell`] with a time limit of its own.
+    pub async fn run_user_shell_within(
+        &self,
+        session_id: SessionId,
+        command: &str,
+        private: bool,
+        limit: Option<std::time::Duration>,
+    ) -> Result<UserShellOutcome> {
         let command = command.trim();
         if command.is_empty() {
             return Ok(UserShellOutcome::refused("usage: !<shell command>"));
@@ -3645,7 +3657,10 @@ impl Engine {
                 "no `bash` tool is registered; shell passthrough needs it",
             ));
         }
-        let args = serde_json::json!({ "command": command });
+        let mut args = serde_json::json!({ "command": command });
+        if let Some(limit) = limit {
+            args["timeout_ms"] = serde_json::json!(limit.as_millis() as u64);
+        }
         // Checked before any hook runs, so a refused command never reaches
         // the hook either. `execute_tool` repeats the same check.
         if let Some(reason) = self.user_shell_refusal("bash", &args) {

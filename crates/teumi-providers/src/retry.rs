@@ -33,7 +33,7 @@ pub const RETRY_AFTER_CAP: Duration = Duration::from_secs(60);
 /// Marker appended to `HTTP <status>: …` errors that carried a
 /// `Retry-After` header: ` [retry-after=<seconds>s]`. Appending at the end
 /// keeps the status prefix that [`is_retryable`] keys on unchanged.
-pub(crate) const RETRY_AFTER_TAG: &str = " [retry-after=";
+pub(crate) const RETRY_AFTER_TAG: &str = teumi_core::RETRY_AFTER_TAG;
 
 /// The suffix [`crate::http`] appends to a non-success error for a
 /// `Retry-After: <seconds>` header.
@@ -47,9 +47,7 @@ pub(crate) fn retry_after(err: &Error) -> Option<Duration> {
     let Error::Provider { message, .. } = err else {
         return None;
     };
-    let start = message.rfind(RETRY_AFTER_TAG)? + RETRY_AFTER_TAG.len();
-    let digits = message[start..].strip_suffix("s]")?;
-    digits.parse::<u64>().ok().map(Duration::from_secs)
+    teumi_core::retry_after_seconds(message).map(Duration::from_secs)
 }
 
 /// Default jitter: a pseudo-random factor in `[-1.0, 1.0]` derived from the

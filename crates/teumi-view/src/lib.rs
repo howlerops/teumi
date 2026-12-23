@@ -825,6 +825,11 @@ pub fn tool_summary_line(events: &[ToolEvent]) -> String {
     line
 }
 
+/// How the note on the end of a `/loop` begins; clients keep it on the screen.
+pub const LOOP_DONE: &str = "loop done";
+/// The same, for a loop that ended without its goal.
+pub const LOOP_ENDED: &str = "loop ended";
+
 /// One model call inside a user turn, for the turn footer and the detail
 /// panel.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -838,6 +843,11 @@ pub struct TurnCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
 }
+
+/// How the note on the end of a `/loop` begins; clients keep it on the screen.
+pub const LOOP_DONE: &str = "loop done";
+/// The same, for a loop that ended without its goal.
+pub const LOOP_ENDED: &str = "loop ended";
 
 /// The per-turn footer under a finished user turn, e.g.
 /// `7.3s · 19k tok · cache 55% · $0.08 this turn`. The time and the cost

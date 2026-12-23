@@ -889,6 +889,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
             client.note_local(HANDOFF_WORKING);
             client.handoff(s, focus)
         }),
+        UiAction::Timer(rounds, text) => with_session(client, |s| client.timer(s, rounds, text)),
         UiAction::Subtask(task) => with_session(client, |s| client.subtask(s, task)),
         UiAction::Diff(what) => with_session(client, |s| client.request_diff(s, what)),
         UiAction::Page(page) => client.request_page(client.state().session_id, page),
