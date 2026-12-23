@@ -732,7 +732,14 @@ async fn run_batch(
                 text.push('\n');
                 text.push_str(&report.brief);
             }
-            let flags = teumi_core::delegation::contract_files_in_text(&ctx.working_dir, &text);
+            let dir = ctx.working_dir.clone();
+            let flags = teumi_core::fsguard::run_within(
+                &ctx.working_dir,
+                teumi_core::fsguard::CHECK_LIMIT,
+                move || teumi_core::delegation::contract_files_in_text(&dir, &text),
+            )
+            .await
+            .unwrap_or_default();
             if !flags.is_empty() {
                 contract_items.push((n, flags));
             }

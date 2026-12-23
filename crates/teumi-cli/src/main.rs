@@ -28,6 +28,7 @@ mod mcp_preset;
 mod mcp_trust;
 mod secret;
 mod toolbench;
+pub mod update;
 pub mod upgrade;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -191,7 +192,11 @@ enum Command {
         repeats: u32,
     },
     /// Upgrade the binary from the latest GitHub release.
-    Upgrade,
+    Upgrade {
+        /// Only download it, for the next start (what the app does by itself).
+        #[arg(long, hide = true)]
+        stage: bool,
+    },
     /// Start the NSH terminal app (`teumi-app-tui`), a client of
     /// `teumi serve`. Every argument after `app` goes to the app unchanged.
     App {
@@ -741,13 +746,33 @@ impl Cli {
     }
 }
 
-#[tokio::main]
-async fn main() {
+/// How long a finished process waits for work that is still blocked, such as
+/// a file on a drive that does not answer.
+const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn main() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("error: cannot start the async runtime: {e}");
+            std::process::exit(1);
+        }
+    };
+    runtime.block_on(async_main());
+    // Dropping the runtime would wait for blocked threads for as long as
+    // they are blocked.
+    runtime.shutdown_timeout(SHUTDOWN_WAIT);
+}
+
+async fn async_main() {
     // `teumi app ...` is intercepted before clap: every later argument,
     // including `--` and flags teumi also defines, reaches the app as typed.
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(rest) = app::passthrough_args(&argv) {
-        std::process::exit(app::launch(rest));
+        std::process::exit(app::launch_with(rest, &update::before_app(&argv)));
     }
     migrate_user_dirs_at_startup();
     let mut cli = Cli::parse();
@@ -784,7 +809,9 @@ fn app_entry(cli: &Cli) -> bool {
 /// exiting (the app's exit code, or 2 when the app binary is missing).
 fn exec_app(cli: &Cli) -> ! {
     let rust_log = std::env::var_os("RUST_LOG");
-    let request = app::request_from_cli(cli, rust_log.as_deref());
+    let mut request = app::request_from_cli(cli, rust_log.as_deref());
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    request.env.extend(update::before_app(&argv));
     std::process::exit(app::launch_request(&request))
 }
 
@@ -982,7 +1009,10 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     }
 
     // `teumi upgrade` — self-update from the latest release (Phase 6e).
-    if let Some(Command::Upgrade) = cli.command {
+    if let Some(Command::Upgrade { stage: true }) = cli.command {
+        return crate::update::stage().await;
+    }
+    if let Some(Command::Upgrade { .. }) = cli.command {
         return crate::upgrade::run_upgrade().await;
     }
 

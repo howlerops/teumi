@@ -223,6 +223,37 @@ pub fn startup_patches(args: &Args) -> Vec<ConfigPatch> {
     out
 }
 
+/// The settings a restarted app takes over, as JSON [`ConfigPatch`]es.
+pub const RESTART_CONFIG_ENV: &str = "TEUMI_RESTART_CONFIG";
+
+/// The arguments `/restart` starts the app with: the ones it had, without
+/// those that chose a session or changed its settings (the settings of now
+/// travel in [`RESTART_CONFIG_ENV`]), plus the session it was on.
+pub fn restart_args(args: &[String], session: Option<Uuid>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--new" | "--continue" | "--yolo" | "--approve-all" => {}
+            "--session" | "--resume" | "--effort" | "--goal" | "--agent" | "--sandbox"
+            | "--allow" | "--deny" => {
+                it.next();
+            }
+            _ => out.push(arg.clone()),
+        }
+    }
+    if let Some(id) = session {
+        out.extend(["--session".to_string(), id.to_string()]);
+    }
+    out
+}
+
+/// What [`RESTART_CONFIG_ENV`] holds. Text that does not parse is dropped:
+/// the app then starts with the defaults.
+pub fn restart_patches(text: Option<&str>) -> Vec<ConfigPatch> {
+    text.and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default()
+}
+
 /// The device token to authenticate with: `--token`, else the URL's
 /// `?token=`, else `TEUMI_DEVICE_TOKEN`. Empty values count as absent.
 pub fn resolve_token(
@@ -710,6 +741,11 @@ impl Drop for ServerChild {
     }
 }
 
+/// Whether a server that this process started stops with it.
+pub fn owns_server() -> bool {
+    OWNED_SERVER.load(Ordering::SeqCst) != 0
+}
+
 /// Starts `cmd` in a session of its own, so it and every process it starts
 /// have no terminal. Its output goes to a file already, but the terminal
 /// stays reachable without it: the macOS kernel writes notices such as "nfs
@@ -773,7 +809,9 @@ fn stop_owned_server() {
     }
 }
 
-/// SIGTERM, then SIGKILL once [`KILL_GRACE`] has passed. Always reaps.
+/// SIGTERM, then SIGKILL once [`KILL_GRACE`] has passed, and reaps. A server
+/// that waits for a drive that does not answer cannot be killed until it
+/// does: after another [`KILL_GRACE`] the app quits without it.
 fn terminate(child: &mut Child) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
@@ -784,15 +822,23 @@ fn terminate(child: &mut Child) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    let deadline = Instant::now() + KILL_GRACE;
+    if gone_within(child, KILL_GRACE) {
+        return;
+    }
+    let _ = child.kill();
+    gone_within(child, KILL_GRACE);
+}
+
+/// Whether `child` has ended, waiting for it at most `limit`.
+fn gone_within(child: &mut Child, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
+            return true;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    false
 }
 
 #[cfg(test)]
@@ -1298,5 +1344,27 @@ mod stale_socket_tests {
             "no server answers, so the app starts one instead of connecting to the stale socket: {plan:?}"
         );
         let _ = std::fs::remove_file(&socket);
+    }
+
+    #[test]
+    fn a_restart_keeps_the_place_and_the_settings_but_not_the_first_choice_of_session() {
+        let args: Vec<String> = "--new --yolo --working-dir /w --effort high --model m --goal g"
+            .split(' ')
+            .map(String::from)
+            .collect();
+        let id = Uuid::from_u128(7);
+        let again = restart_args(&args, Some(id));
+        assert_eq!(again.join(" "), format!("--working-dir /w --model m --session {id}"));
+        assert_eq!(parse_args(again).map(|args| args.session), Ok(Some(id)));
+
+        // The server starts again too, so a mode that asks goes with it.
+        let asks = ["--approval-mode", "ask"].map(String::from);
+        assert_eq!(restart_args(&asks, None), asks);
+
+        let kept = vec![ConfigPatch { effort: Some(Effort::Low), ..ConfigPatch::default() }];
+        let json = serde_json::to_string(&kept).unwrap();
+        assert_eq!(restart_patches(Some(&json)), kept);
+        assert_eq!(restart_patches(Some("not json")), vec![]);
+        assert_eq!(restart_patches(None), vec![]);
     }
 }

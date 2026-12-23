@@ -98,13 +98,11 @@ impl Tool for ReadTool {
             engine.tools.read_gate.mark_in(ctx.session_id, &path);
         }
 
-        use tokio::io::AsyncReadExt;
+        // Blocking on purpose: the engine runs this tool on a thread that may
+        // block (`teumi_core::fsguard`).
+        use std::io::Read as _;
         let mut buf = Vec::new();
-        if let Err(e) = tokio::fs::File::from_std(file)
-            .take(MAX_INPUT_BYTES + 1)
-            .read_to_end(&mut buf)
-            .await
-        {
+        if let Err(e) = file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut buf) {
             return Ok(tool_err(
                 NAME,
                 format!("cannot read {}: {e}", path.display()),

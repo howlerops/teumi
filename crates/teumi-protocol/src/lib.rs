@@ -806,6 +806,46 @@ pub enum Payload {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cut: bool,
     },
+    /// Ask for a page to read (`/release-notes`). Answered by `page`. The
+    /// session is absent before the first message.
+    PageReq {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        page: PageKind,
+    },
+    /// The reply to `page_req`: lines of text, a heading starts with `#`. UI
+    /// effect: the reader screen shows it.
+    Page { title: String, text: String },
+    /// Prepare feedback about Teumi for its issues on GitHub (`/feedback`).
+    /// Posts nothing; answered by `feedback_draft`.
+    Feedback {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        text: String,
+    },
+    /// The reply to `feedback`: exactly what would be posted, and the issues
+    /// that may say it already. UI effect: a list to pick from; nothing goes
+    /// out before the user picks. Without `can_post` a pick opens the browser.
+    FeedbackDraft {
+        title: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        matches: Vec<FeedbackMatch>,
+        can_post: bool,
+        /// What went wrong while looking, if anything.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// Post the draft as a new issue, or as a comment on `issue`. It is
+    /// public and carries the user's GitHub name. Answered by a `note`.
+    SendFeedback {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        title: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issue: Option<u32>,
+    },
     /// Hold the session's agent and every sub-agent before their next step,
     /// or let them go on (`/pause`). Refused while nothing runs; a run that
     /// starts, and one that ends with nothing left beside it, lifts it.
@@ -1107,6 +1147,22 @@ pub struct CommandWire {
     /// One line, sanitized for display. Empty when the file has none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
+}
+
+/// A page a client can ask for (`page_req`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageKind {
+    /// What the latest releases of Teumi changed.
+    ReleaseNotes,
+}
+
+/// An issue that may already say what the feedback says.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackMatch {
+    pub number: u32,
+    pub title: String,
+    pub open: bool,
 }
 
 /// One place to go back to (a `rewind_points` row).

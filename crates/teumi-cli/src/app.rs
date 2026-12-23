@@ -140,11 +140,6 @@ pub fn launch_with(args: &[OsString], extra_env: &[(&str, OsString)]) -> i32 {
     }
 }
 
-/// `teumi app ...` with no interception: the app's own arguments.
-pub fn launch(args: &[OsString]) -> i32 {
-    launch_with(args, &[])
-}
-
 /// Start the app for a mapped request (see [`request_from_cli`]): print the
 /// notes for old flags first, then launch.
 pub fn launch_request(request: &AppRequest) -> i32 {

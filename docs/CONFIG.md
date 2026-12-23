@@ -285,6 +285,12 @@ OpenAI-compatible providers are unaffected.
 |---|---|---|---|
 | `ttl_days` | integer | unset (never) | At startup, deletes sessions not updated for this many days. `teumi sessions vacuum` still works without it. |
 
+## [update]
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `auto` | bool | `true` | Starting the terminal app looks for a newer release in the background (at most once a day), downloads and checks it, and the next start or `/restart` installs it. `false`: only `teumi upgrade` does. A Homebrew install is only told about it; a build from source never looks. |
+
 ## [handoff]
 
 How a session moves between hosts (`teumi handoff export|import`, see
@@ -755,6 +761,7 @@ its subdomains. Results are returned as numbered entries marked as untrusted web
 |---|---|---|
 | `TEUMI_GITHUB_TOKEN` | `teumi upgrade` | GitHub token for release downloads. Tried before `GITHUB_TOKEN` and the `gh` keyring. |
 | `GITHUB_TOKEN` | `teumi upgrade` | Fallback GitHub token for release downloads. |
+| `TEUMI_NO_UPDATE` | `teumi` | Any value: no update downloads or installs itself (as `[update] auto = false`). `CI` does the same. |
 
 ### Terminal app (`teumi app`)
 

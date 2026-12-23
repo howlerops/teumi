@@ -259,10 +259,22 @@ pub enum UiAction {
     Review(String),
     /// `/diff`: read a change for the diff screen (`NavStep::OpenDiff` asks).
     Diff(String),
+    /// Read a page for the reader screen (`NavStep::OpenPage` asks).
+    Page(teumi_protocol::PageKind),
+    /// `/feedback`: prepare it and look for issues like it. Posts nothing.
+    Feedback(String),
+    /// Post the prepared feedback: a new issue, or a comment on this one.
+    SendFeedback(Option<u32>),
     Pause,
     /// `/exit`, `/quit`, `/q`: leave the app. The host sets the quit flag
     /// ([`quit_requested`]) and the terminal loop exits; never sent on.
     Exit,
+    /// `/restart`: leave the app and start it again in the same session. The
+    /// host checks what that would stop; `now` skips the check for background
+    /// commands. Never sent on.
+    Restart {
+        now: bool,
+    },
     /// The attach control (web): a picked image file, read by the page. The
     /// driver stages it as a chip, like Ctrl+V does on the terminal.
     AttachFile {
@@ -323,6 +335,53 @@ static QUIT: AtomicBool = AtomicBool::new(false);
 /// Whether `/exit` was run. Only the terminal host reads it.
 pub fn quit_requested() -> bool {
     QUIT.load(Ordering::SeqCst)
+}
+
+/// Set by `/restart`: quit, then start again.
+static RESTART: AtomicBool = AtomicBool::new(false);
+/// Whether the server stops with this window.
+static OWNS_SERVER: AtomicBool = AtomicBool::new(false);
+/// A line the empty composer shows in place of the idle hints: an update that
+/// waits, or the one this start installed.
+static NOTICE: Mutex<Option<String>> = Mutex::new(None);
+/// Set with it, until the host has drawn it.
+static NOTICE_NEW: AtomicBool = AtomicBool::new(false);
+
+/// Whether the app left to start again (`/restart`).
+pub fn restart_requested() -> bool {
+    RESTART.load(Ordering::SeqCst)
+}
+
+/// The terminal host started a server that stops with it.
+pub fn set_owns_server(owns: bool) {
+    OWNS_SERVER.store(owns, Ordering::SeqCst);
+}
+
+/// Shows `text` in the empty composer instead of the idle hints.
+pub fn set_notice(text: Option<String>) {
+    *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = text;
+    NOTICE_NEW.store(true, Ordering::SeqCst);
+}
+
+fn notice() -> Option<String> {
+    NOTICE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Why `/restart` waits, when it does. It only matters to a server that stops
+/// with this window; any other goes on without it.
+fn restart_blocked(owns_server: bool, running: bool, jobs: usize, now: bool) -> Option<String> {
+    if !owns_server {
+        return None;
+    }
+    if running {
+        return Some("a task is running: let it finish or press esc, then /restart".into());
+    }
+    match jobs {
+        0 => None,
+        _ if now => None,
+        1 => Some("a background command would stop: /restart now to go ahead".into()),
+        n => Some(format!("{n} background commands would stop: /restart now to go ahead")),
+    }
 }
 
 /// A pasted API key and its provider, for `auth_set_key`, or a session
@@ -1572,8 +1631,8 @@ impl Model {
                 labels: p.options.iter().map(|o| o.label.clone()).collect(),
             }),
             turn_summary: s.turn_summary_line.clone(),
-            tool_rows: s.tool_lines.clone(),
-            swarm_rows: s.subagent_rows.clone(),
+            tool_rows: aged_rows(&TOOL_ROWS_SEEN, &s.tool_lines, s.running, Instant::now()),
+            swarm_rows: aged_rows(&SWARM_ROWS_SEEN, &s.subagent_rows, s.running, Instant::now()),
             notes: s.last_note.iter().chain(s.last_error.iter()).cloned().collect(),
             reasoning: if s.show_reasoning {
                 reasoning_tail(&shown(&s.streaming_reasoning), 2)
@@ -1750,7 +1809,7 @@ pub fn set_term_cols(cols: usize) -> bool {
     TERM_COLS.swap(cols, Ordering::SeqCst) != cols
 }
 
-fn term_cols() -> usize {
+pub(crate) fn term_cols() -> usize {
     TERM_COLS.load(Ordering::SeqCst)
 }
 
@@ -1947,9 +2006,13 @@ pub fn assistant_marked(text: &str) -> String {
 /// `last_error` is not a note and never expires.
 pub const NOTE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long one with a link stays: long enough to open or copy it.
+pub const LINK_NOTE_TTL: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Whether a note that appeared at `since` has expired by `now`.
-pub fn note_expired(since: Instant, now: Instant) -> bool {
-    now >= since + NOTE_TTL
+pub fn note_expired(text: &str, since: Instant, now: Instant) -> bool {
+    let ttl = if text.contains("https://") { LINK_NOTE_TTL } else { NOTE_TTL };
+    now >= since + ttl
 }
 
 /// The snapshot the view shows: the first `cleared` transcript rows are
@@ -2054,6 +2117,7 @@ pub fn link() -> (Host, Client) {
     set_scroll_offset(0);
     track_prompt(None, Instant::now());
     QUIT.store(false, Ordering::SeqCst);
+    RESTART.store(false, Ordering::SeqCst);
     NEW_BELOW.store(false, Ordering::SeqCst);
     LINE_TOTAL.store(0, Ordering::SeqCst);
     let (snap_tx, snap_rx) = unbounded_channel();
@@ -2246,6 +2310,10 @@ impl Host {
 
     /// [`Host::tick`] on the app clock (the terminal loop and the web frame).
     pub fn tick_now(&mut self) -> bool {
+        if NOTICE_NEW.swap(false, Ordering::SeqCst) {
+            self.republish();
+            return true;
+        }
         self.tick(Instant::now())
     }
 
@@ -2272,13 +2340,13 @@ impl Host {
 
     /// Expires the last note after [`NOTE_TTL`]; `last_error` never expires.
     fn expire_note(&mut self) {
-        if self.local_note.as_ref().is_some_and(|(_, since)| note_expired(*since, Instant::now())) {
+        let gone = |text: &str, since| note_expired(text, since, Instant::now());
+        if self.local_note.as_ref().is_some_and(|(text, since)| gone(text, *since)) {
             self.local_note = None;
             self.republish();
         }
         if self.note_gone
-            || self.note_text.is_none()
-            || !note_expired(self.note_since, Instant::now())
+            || !self.note_text.as_ref().is_some_and(|text| gone(text, self.note_since))
         {
             return;
         }
@@ -2311,6 +2379,26 @@ impl Host {
         self.republish();
     }
 
+    /// `/restart`: quits with the restart flag set, or says what it would stop.
+    fn restart(&mut self, now: bool) {
+        let jobs = self
+            .raw
+            .as_ref()
+            .map_or(0, |raw| raw.job_rows.iter().filter(|job| job.running).count());
+        match restart_blocked(OWNS_SERVER.load(Ordering::SeqCst), self.running, jobs, now) {
+            Some(why) => self.note(&why),
+            None => {
+                RESTART.store(true, Ordering::SeqCst);
+                QUIT.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// The settings changed in this session (see `ViewModelSnapshot`).
+    pub fn config_changes(&self) -> Vec<teumi_protocol::ConfigPatch> {
+        self.raw.as_ref().map(|raw| raw.config_changes.clone()).unwrap_or_default()
+    }
+
     /// `/clear`: hides the rows on screen now.
     fn clear_view(&mut self) {
         self.clear_floor = self.raw.as_ref().map_or(0, |raw| raw.history.len());
@@ -2334,6 +2422,7 @@ impl Host {
                 UiAction::Clear => self.clear_view(),
                 UiAction::Context => self.context_note(),
                 UiAction::Exit => QUIT.store(true, Ordering::SeqCst),
+                UiAction::Restart { now } => self.restart(now),
                 action if action.is_portal() || (self.vault_on && action.is_vault()) => {
                     self.portal.push_back(action)
                 }
@@ -2898,7 +2987,7 @@ pub fn hint_text(running: bool, composer_empty: bool, tick: u64) -> String {
     if running {
         RUNNING_HINT.to_string()
     } else if composer_empty {
-        idle_hint(tick).to_string()
+        notice().unwrap_or_else(|| idle_hint(tick).to_string())
     } else {
         String::new()
     }
@@ -2916,6 +3005,46 @@ fn run_elapsed(running: bool, now: Instant) -> String {
         return String::new();
     }
     elapsed_label(now.since(*started.get_or_insert(now)))
+}
+
+/// The live rows on screen (position and text) and when each was first drawn.
+type RowsSeen = Mutex<Vec<(usize, String, Instant)>>;
+static TOOL_ROWS_SEEN: RowsSeen = Mutex::new(Vec::new());
+static SWARM_ROWS_SEEN: RowsSeen = Mutex::new(Vec::new());
+
+/// `rows` with the time added to each live one that has not changed for a
+/// while (`teumi_view::agents::long_step_note`), so that a step that is stuck
+/// does not look like one that works. A row's clock starts when its text
+/// changes.
+fn aged_rows(seen: &RowsSeen, rows: &[String], running: bool, now: Instant) -> Vec<String> {
+    use teumi_view::agents::{live_row_tool, long_step_note};
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if !running {
+        seen.clear();
+        return rows.to_vec();
+    }
+    let mut next = Vec::new();
+    let out = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let Some(tool) = live_row_tool(row) else {
+                return row.clone();
+            };
+            let since = seen
+                .iter()
+                .find(|(at, text, _)| *at == i && text == row)
+                .map_or(now, |(_, _, since)| *since);
+            next.push((i, row.clone(), since));
+            let ms = u64::try_from(now.since(since).as_millis()).unwrap_or(u64::MAX);
+            match long_step_note(tool, ms) {
+                Some(note) => format!("{row} · {note}"),
+                None => row.clone(),
+            }
+        })
+        .collect();
+    *seen = next;
+    out
 }
 
 /// A turn's running time in short words: "8s", then "1m 05s".
@@ -5093,6 +5222,29 @@ mod tests {
     }
 
     #[test]
+    fn a_live_row_that_does_not_change_says_for_how_long() {
+        use std::time::Duration;
+        let seen: RowsSeen = Mutex::new(Vec::new());
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let rows = |tool: &str| {
+            vec![
+                "✓ explore · a · done · 1 turn · 5 tok".to_string(),
+                format!("⏵ explore · b · 1 turn · 9 tok · now {tool}"),
+            ]
+        };
+        assert_eq!(aged_rows(&seen, &rows("read"), true, at(0)), rows("read"));
+        assert_eq!(aged_rows(&seen, &rows("read"), true, at(4)), rows("read"));
+        let stuck = aged_rows(&seen, &rows("read"), true, at(344));
+        assert_eq!(stuck[0], rows("read")[0], "a finished row has no clock");
+        assert!(stuck[1].ends_with("now read · no answer for 5m 44s"), "{stuck:?}");
+        // The next step starts a new clock, and so does the next run.
+        assert_eq!(aged_rows(&seen, &rows("thinking"), true, at(345)), rows("thinking"));
+        aged_rows(&seen, &[], false, at(400));
+        assert_eq!(aged_rows(&seen, &rows("thinking"), true, at(500)), rows("thinking"));
+    }
+
+    #[test]
     fn the_elapsed_label_counts_seconds_then_minutes() {
         use std::time::Duration;
         assert_eq!(elapsed_label(Duration::from_millis(900)), "0s");
@@ -5109,6 +5261,19 @@ mod tests {
         assert_eq!(hint_text(false, false, 8), "", "typing hides the idle hint");
         assert_eq!(spinner_text(false, 3), "", "the spinner stops when idle");
         assert_eq!(spinner_text(true, 1), spinner_frame(1));
+    }
+
+    #[test]
+    fn a_restart_waits_for_what_it_would_stop_and_only_then() {
+        let says = |owns, running, jobs, now, words: &str| {
+            let why = restart_blocked(owns, running, jobs, now);
+            assert!(why.as_ref().is_some_and(|why| why.contains(words)), "{why:?}");
+        };
+        assert_eq!(restart_blocked(true, false, 0, false), None);
+        says(true, true, 0, true, "a task is running");
+        says(true, false, 2, false, "/restart now");
+        assert_eq!(restart_blocked(true, false, 2, true), None);
+        assert_eq!(restart_blocked(false, true, 2, false), None, "that server goes on");
     }
 
     #[test]
@@ -5679,8 +5844,9 @@ mod view_floor_tests {
     fn a_note_lasts_two_seconds_and_an_error_never_expires() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let start = Instant::now();
-        assert!(!note_expired(start, start + Duration::from_millis(1999)));
-        assert!(note_expired(start, start + Duration::from_millis(2000)));
+        assert!(!note_expired("saved", start, start + Duration::from_millis(1999)));
+        assert!(note_expired("saved", start, start + Duration::from_millis(2000)));
+        assert!(!note_expired("posted: https://x", start, start + Duration::from_secs(19)));
 
         let raw = ViewModelSnapshot {
             last_note: Some("task created".into()),

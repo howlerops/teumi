@@ -47,6 +47,7 @@ mod subagent_output;
 mod tool_search;
 pub mod validate;
 mod verify;
+mod walk;
 mod web_search;
 mod webfetch;
 mod write;

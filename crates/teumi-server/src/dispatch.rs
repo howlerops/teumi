@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use teumi_core::{Phase, SessionId};
 use teumi_protocol::{
-    ConfigPatch, Decision, ForkOriginWire, Frame, ModelWire, Payload, PlanDecision,
+    ConfigPatch, Decision, ForkOriginWire, Frame, ModelWire, PageKind, Payload, PlanDecision,
     SessionMetaWire, PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, Notify};
@@ -378,7 +378,10 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
                 Err(OTHER_SESSION)
             }
         }
-        Payload::SkillsReq { session_id } => match session_id {
+        Payload::SkillsReq { session_id }
+        | Payload::PageReq { session_id, .. }
+        | Payload::Feedback { session_id, .. }
+        | Payload::SendFeedback { session_id, .. } => match session_id {
             Some(id) if own(id) => Ok(Owner),
             _ => Err(OTHER_SESSION),
         },
@@ -443,6 +446,8 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Rewound { .. }
         | Payload::BtwAnswer { .. }
         | Payload::Diff { .. }
+        | Payload::Page { .. }
+        | Payload::FeedbackDraft { .. }
         | Payload::HandoffReady { .. }
         | Payload::PauseChanged { .. }
         | Payload::Reloaded { .. }
@@ -1003,6 +1008,28 @@ async fn dispatch_frame(
                 session_id,
                 move |state| async move { crate::side::diff(&state, session_id, &what).await },
             );
+        }
+        Payload::PageReq { session_id, page } => {
+            answer_later(ctx, state, request_id, session_id, move |_| async move {
+                match page {
+                    PageKind::ReleaseNotes => crate::github::release_notes().await,
+                }
+            });
+        }
+        Payload::Feedback { session_id, text } => {
+            answer_later(ctx, state, request_id, session_id, move |_| async move {
+                crate::github::feedback(&text).await
+            });
+        }
+        Payload::SendFeedback {
+            session_id,
+            title,
+            body,
+            issue,
+        } => {
+            answer_later(ctx, state, request_id, session_id, move |_| async move {
+                crate::github::send_feedback(&title, &body, issue).await
+            });
         }
         Payload::Pause { session_id, paused } => {
             let done = match state.hub.handle(&session_id) {
@@ -1751,17 +1778,17 @@ fn answer_later<F, W>(
     ctx: &ConnCtx,
     state: &Arc<ServerState>,
     request_id: Option<u64>,
-    session_id: SessionId,
+    session_id: impl Into<Option<SessionId>>,
     work: W,
 ) where
     W: FnOnce(Arc<ServerState>) -> F,
     F: std::future::Future<Output = Result<Payload, String>> + Send + 'static,
 {
     let (out, backlog) = (ctx.out.clone(), ctx.backlog.clone());
-    let work = work(Arc::clone(state));
+    let (work, session_id) = (work(Arc::clone(state)), session_id.into());
     tokio::spawn(async move {
         let frame = match work.await {
-            Ok(payload) => reply(request_id, Some(session_id), payload),
+            Ok(payload) => reply(request_id, session_id, payload),
             Err(text) => error(request_id, text),
         };
         enqueue_on(&out, backlog.as_deref(), Outbound::Reply(Box::new(frame)));
@@ -3104,6 +3131,11 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Review { .. } => "review",
         Payload::DiffReq { .. } => "diff_req",
         Payload::Diff { .. } => "diff",
+        Payload::PageReq { .. } => "page_req",
+        Payload::Page { .. } => "page",
+        Payload::Feedback { .. } => "feedback",
+        Payload::FeedbackDraft { .. } => "feedback_draft",
+        Payload::SendFeedback { .. } => "send_feedback",
         Payload::Pause { .. } => "pause",
         Payload::PauseChanged { .. } => "pause_changed",
         Payload::SkillsReq { .. } => "skills_req",
@@ -3970,6 +4002,32 @@ mod tests {
                 [false, true, false, false],
             ),
             (
+                "page_req",
+                Payload::PageReq {
+                    session_id: Some(own),
+                    page: PageKind::ReleaseNotes,
+                },
+                [false, true, false, false],
+            ),
+            (
+                "feedback",
+                Payload::Feedback {
+                    session_id: Some(own),
+                    text: text(),
+                },
+                [false, true, false, false],
+            ),
+            (
+                "send_feedback",
+                Payload::SendFeedback {
+                    session_id: Some(own),
+                    title: text(),
+                    body: text(),
+                    issue: None,
+                },
+                [false, true, false, false],
+            ),
+            (
                 "pause",
                 Payload::Pause {
                     session_id: own,
@@ -4053,6 +4111,9 @@ mod tests {
         "subtask",
         "review",
         "diff_req",
+        "page_req",
+        "feedback",
+        "send_feedback",
         "pause",
         "skills_req",
         "set_skill_hidden",
@@ -4622,6 +4683,9 @@ mod tests {
                 "btw",
                 "recap",
                 "diff_req",
+                "page_req",
+                "feedback",
+                "send_feedback",
                 "pause",
                 "skills_req",
             ]

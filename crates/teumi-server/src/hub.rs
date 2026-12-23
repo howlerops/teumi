@@ -1444,8 +1444,10 @@ impl SessionHandle {
 
     async fn refresh_workspace(&self) {
         let dir = self.working_dir();
-        let counted = tokio::task::spawn_blocking(move || changed_paths(&dir)).await;
-        let Ok(Some(dirty)) = counted else {
+        let folder = dir.clone();
+        let counted =
+            teumi_core::fsguard::run_within(&folder, WORKSPACE_LIMIT, move || changed_paths(&dir));
+        let Ok(Some(dirty)) = counted.await else {
             return;
         };
         let mut seq = lock(&self.seq);
@@ -2695,12 +2697,17 @@ impl SessionHub {
     }
 }
 
+/// How long counting the changed paths may take.
+const WORKSPACE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The number of changed paths in `dir`'s git working tree (the lines of
 /// `git status --porcelain`), or `None` when `dir` is not a repository or
 /// git cannot run.
 fn changed_paths(dir: &std::path::Path) -> Option<u32> {
     let output = std::process::Command::new("git")
-        .args(["status", "--porcelain"])
+        .args(["status", "--porcelain", "--"])
+        // Not into network drives mounted inside the tree.
+        .args(teumi_core::fsguard::git_excludes(dir))
         .current_dir(dir)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
