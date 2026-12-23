@@ -47,11 +47,12 @@ fn summary(text: &str) -> String {
 /// Every `/name` the engine expands in `dir`: project commands, then skills
 /// whose name can be typed and is not taken.
 pub fn command_rows(dir: &Path, skills: &SkillSettings) -> Vec<CommandWire> {
-    let mut rows: Vec<CommandWire> = teumi_core::context::project_command_names(dir)
+    let mut rows: Vec<CommandWire> = teumi_core::context::project_command_names(dir, skills.home())
         .into_iter()
         .map(|name| CommandWire {
             summary: summary(
-                &teumi_core::context::project_command_description(dir, &name).unwrap_or_default(),
+                &teumi_core::context::project_command_description(dir, skills.home(), &name)
+                    .unwrap_or_default(),
             ),
             name,
         })
@@ -110,13 +111,14 @@ pub async fn reload(hub: &SessionHub, dir: &Path) -> anyhow::Result<String> {
     let fresh = (reloader.0)().await?;
     hub.apply_workspace(&fresh.engine);
     let skills = fresh.engine.config.skills.list(dir).len();
-    let commands = teumi_core::context::project_command_names(dir).len();
+    let home = fresh.engine.config.skills.home();
+    let commands = teumi_core::context::project_command_names(dir, home).len();
     let agents = fresh.engine.config.personas.len();
     let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
     Ok(format!(
         "reloaded: {}, {}, {}, {} ({}). Rules and AGENTS.md are read at every task.",
         count(skills, "skill"),
-        count(commands, "project command"),
+        count(commands, "command"),
         count(agents, "agent"),
         count(fresh.mcp_servers, "MCP server"),
         count(fresh.mcp_tools, "tool"),

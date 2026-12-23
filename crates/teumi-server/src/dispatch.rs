@@ -447,6 +447,8 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::SetSkillHidden { .. }
         | Payload::Mcp { .. }
         | Payload::Cloud { .. }
+        | Payload::SyncReq {}
+        | Payload::SyncSet { .. }
         | Payload::Reload {} => Err(SERVER_WIDE),
         Payload::PageReq { session_id, .. } => match session_id {
             Some(id) if own(id) => Ok(Owner),
@@ -490,6 +492,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Skills { .. }
         | Payload::RewindPoints { .. }
         | Payload::AgentLog { .. }
+        | Payload::Sync { .. }
         | Payload::Rewound { .. }
         | Payload::BtwAnswer { .. }
         | Payload::Diff { .. }
@@ -761,7 +764,10 @@ async fn dispatch_frame(
                         protocol: PROTOCOL_VERSION,
                         // The project commands of the served directory (the
                         // engine expands the same files on a run).
-                        commands: teumi_core::context::project_command_names(&state.working_dir),
+                        commands: teumi_core::context::project_command_names(
+                            &state.working_dir,
+                            state.hub.skills().home(),
+                        ),
                         approval_mode: state.hub.starting_mode(guest),
                         command_rows: crate::workspace::command_rows(
                             &state.working_dir,
@@ -1217,6 +1223,18 @@ async fn dispatch_frame(
             let say = say_on(ctx, request_id);
             answer_later(ctx, state, request_id, None, move |state| async move {
                 crate::mcp::act(&state, action, name, say).await
+            });
+        }
+        Payload::SyncReq {} => {
+            let say = say_on(ctx, request_id);
+            answer_later(ctx, state, request_id, None, move |state| async move {
+                crate::sync::act(&state, None, say).await
+            });
+        }
+        Payload::SyncSet { ids, on } => {
+            let say = say_on(ctx, request_id);
+            answer_later(ctx, state, request_id, None, move |state| async move {
+                crate::sync::act(&state, Some((ids, on)), say).await
             });
         }
         Payload::Reload {} => {
@@ -3367,6 +3385,9 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::SetSkillHidden { .. } => "set_skill_hidden",
         Payload::Mcp { .. } => "mcp",
         Payload::Cloud { .. } => "cloud",
+        Payload::SyncReq {} => "sync_req",
+        Payload::SyncSet { .. } => "sync_set",
+        Payload::Sync { .. } => "sync",
         Payload::Reload {} => "reload",
         Payload::Reloaded { .. } => "reloaded",
         Payload::AuthSetKey { .. } => "auth_set_key",
@@ -4429,6 +4450,19 @@ mod tests {
                 [false, false, false, false],
             ),
             ("reload", Payload::Reload {}, [false, false, false, false]),
+            (
+                "sync_req",
+                Payload::SyncReq {},
+                [false, false, false, false],
+            ),
+            (
+                "sync_set",
+                Payload::SyncSet {
+                    ids: vec!["all".into()],
+                    on: true,
+                },
+                [false, false, false, false],
+            ),
         ]
     }
 
@@ -4501,6 +4535,8 @@ mod tests {
         "skills_req",
         "set_skill_hidden",
         "reload",
+        "sync_req",
+        "sync_set",
         "persist_default_model",
     ];
 

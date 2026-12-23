@@ -107,11 +107,24 @@ fn short(servers: &[McpServerStatus]) -> String {
     lines.join("; ")
 }
 
+/// The servers that do not run, and why.
+pub(crate) fn trouble(state: &ServerState) -> String {
+    let down: Vec<McpServerStatus> = servers(state)
+        .into_iter()
+        .filter(|server| !matches!(server.state, McpState::Ready { .. }))
+        .collect();
+    if down.is_empty() {
+        String::new()
+    } else {
+        short(&down)
+    }
+}
+
 /// The `/mcp` page.
 pub(crate) fn page(servers: &[McpServerStatus]) -> String {
     if servers.is_empty() {
-        return "No MCP servers are set up.\n\n/browser on gives the agent a browser.\nOther \
-                servers go into config.toml as [mcp.servers.<name>], with a command or a url.\n"
+        return "No MCP servers are set up.\n\n/browser on gives the agent a browser.\n/sync \
+                brings in those of your other coding agents.\nOther servers go into config.toml as [mcp.servers.<name>], with a command or a url.\n"
             .into();
     }
     let width = servers
@@ -132,7 +145,7 @@ pub(crate) fn page(servers: &[McpServerStatus]) -> String {
             "a program on this machine"
         };
         let origin = if server.from_project {
-            "the project's files"
+            "the project's files or another coding agent's"
         } else {
             "config.toml"
         };

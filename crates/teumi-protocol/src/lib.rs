@@ -727,6 +727,24 @@ pub enum Payload {
         name: String,
         hidden: bool,
     },
+    /// Ask what the user's other coding agents have that Teumi could use too
+    /// (`/sync`), answered by `sync`. Changes nothing.
+    SyncReq {},
+    /// Bring in the rows `ids` names, or take them out again (`on` false).
+    /// The id `all` is every row that is new and is brought in without being
+    /// picked by itself. Answered by `sync`, after the MCP servers started
+    /// again when one of them changed.
+    SyncSet { ids: Vec<String>, on: bool },
+    /// The reply to `sync_req` and `sync_set`. UI effect (every client): the
+    /// `/sync` screen replaces its list, `text` shows as a note, and the slash
+    /// popup takes `command_rows` as `welcome` gives them.
+    Sync {
+        rows: Vec<SyncRow>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        command_rows: Vec<CommandWire>,
+    },
     /// `/mcp` and `/browser`: act on the MCP servers. `name` is the server's,
     /// and for `browser` what the user typed. Notes tell how it goes; the
     /// answer is a `note` or an `error`.
@@ -1323,6 +1341,63 @@ pub struct RewindPointWire {
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
+}
+
+/// Where a [`SyncRow`] stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncState {
+    /// Nothing of it is here yet.
+    New,
+    /// All of it is here.
+    On,
+    /// Some of it is here, the rest is new.
+    Partly,
+    /// An MCP server that is started in another way than the one agreed to:
+    /// it stays off until it is brought in again.
+    Changed,
+    /// Teumi has it by itself, or something else by its name.
+    Fixed,
+    /// Teumi cannot use it; the detail says why.
+    No,
+}
+
+impl SyncState {
+    /// The mark in a list: `x` here, ` ` not here, `~` partly, `-` not the
+    /// user's to change.
+    pub fn mark(self) -> char {
+        match self {
+            Self::On => 'x',
+            Self::New | Self::Changed => ' ',
+            Self::Partly => '~',
+            Self::Fixed | Self::No => '-',
+        }
+    }
+}
+
+/// Something another coding agent has (`/sync`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRow {
+    /// What `sync_set` takes.
+    pub id: String,
+    /// Whose it is: `Codex`.
+    pub from: String,
+    /// `12 skills`, `MCP server github`.
+    pub text: String,
+    /// Which ones, or what the server is; never a key's value.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    pub state: SyncState,
+    /// Bringing in all that is new takes this one too.
+    #[serde(default)]
+    pub main: bool,
+}
+
+impl SyncRow {
+    /// Whether bringing in all that is new would do something for it.
+    pub fn is_new(&self) -> bool {
+        self.main && matches!(self.state, SyncState::New | SyncState::Partly)
+    }
 }
 
 /// One skill (a `skills` row).
