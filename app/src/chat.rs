@@ -258,6 +258,8 @@ pub enum UiAction {
     Recap,
     Handoff(Option<String>),
     Subtask(String),
+    /// Publish a file of the project as a page.
+    ShareFile(String),
     /// Run a workflow: its name and arguments.
     Workflow(String),
     /// `/mcp login`, `logout`, `reconnect` and `/browser`.

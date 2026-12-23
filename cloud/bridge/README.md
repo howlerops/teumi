@@ -51,14 +51,25 @@ Durable Object is touched:
 
 - `PUBLISH_TOKEN` not configured: `503` ("publishing is disabled").
 - Missing or wrong token: `401`.
-- Bodies over 96KB (checked by `Content-Length` first, then by UTF-8 byte
-  length of the body) are rejected with `413`.
+- A page takes 96KB of text (`content_md`) and 1MB of HTML (`content_html`);
+  more is rejected with `413` (by `Content-Length` first, then by UTF-8 bytes).
+
+`content_html` is the page's own document. It is served as it came, under a CSP
+that sandboxes it into an origin of its own (no cookies, no storage, nothing of
+the portal's) and lets it load nothing: only the scripts and styles in the file
+run. `content_md` alone is shown as plain paragraphs. `id`, a page this session
+published before, replaces that page and keeps its address. The answer is
+`{ id, url, html }`, where `html` says that the document is what shows. A page
+expires seven days after it was last published.
+
+`node --experimental-strip-types --no-warnings test/pages-unit.mjs` checks all
+of this in plain node.
 
 The share key in the path only selects the Durable Object that stores the
 page; it is not a credential, so possessing a share key does not let anyone
 publish. Each page lives in the publishing session DO's storage with an
 `id -> key` pointer in a dedicated registry DO (written only via DO-to-DO
-RPC). `/p/<id>` responses carry `CSP: default-src 'none'` and `nosniff`.
+RPC). `/p/<id>` responses carry a CSP (`default-src 'none'`) and `nosniff`.
 
 ### Publishing
 

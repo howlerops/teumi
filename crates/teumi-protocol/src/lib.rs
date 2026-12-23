@@ -367,6 +367,10 @@ pub enum Payload {
         title: String,
         content_md: String,
     },
+    /// Publish a file of the project, a page the agent made (`/share <file>`):
+    /// `.html` as it is, `.md` and `.txt` rendered. Shared again in the same
+    /// session it keeps its address. Answered by `page_published`.
+    ShareFile { session_id: Uuid, path: String },
     /// Ask for provider auth status rows (answered by `auth_providers`).
     /// (The reply-shaped `AuthProviders { rows: [] }` still works for
     /// older clients; new clients send this.)
@@ -579,7 +583,13 @@ pub enum Payload {
     /// Answer to `automations_list` and both mutations.
     Automations { rows: Vec<AutomationWire> },
     /// Answer to `publish_page`: the share URL of the rendered page.
-    PagePublished { url: String },
+    PagePublished {
+        url: String,
+        /// What the user should know about it: something the page needs and
+        /// does not have.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     /// Answer to `auth_providers`: one row per registry provider. `setup`
     /// (additive) is present only while the server runs with no usable
     /// provider (it started without a key or sign-in): the provider it

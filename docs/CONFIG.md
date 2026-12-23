@@ -291,6 +291,18 @@ OpenAI-compatible providers are unaffected.
 |---|---|---|---|
 | `auto` | bool | `true` | Starting the terminal app looks for a newer release in the background (at most once a day), downloads and checks it, and the next start or `/restart` installs it. `false`: only `teumi upgrade` does. A Homebrew install is only told about it; a build from source never looks. |
 
+## [cloud]
+
+Your bridge ([cloud/bridge](../cloud/bridge)), which you deploy yourself.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `bridge` | string | none | The bridge's address, `wss://bridge.example.com`. `/share` publishes there. `teumi serve --bridge` wins over it. |
+
+What the bridge asks for as proof comes from the environment, or from
+`~/.config/teumi/env`, never from this file: `TEUMI_PUBLISH_TOKEN` for `/share`
+(see [Remote access and publishing](#remote-access-and-publishing)).
+
 ## [handoff]
 
 How a session moves between hosts (`teumi handoff export|import`, see

@@ -372,8 +372,8 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "share",
-        usage: "/share",
-        about: "publish the transcript as a read-only web page",
+        usage: "/share [file]",
+        about: "publish a page of the project (.html, .md), or the transcript, on the web",
         aliases: &["publish"],
         scope: Scope::Server,
     },

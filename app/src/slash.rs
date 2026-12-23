@@ -522,7 +522,8 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         // Bare `/worktree` opens the tasks screen; with a title it creates the task.
         "worktree" | "worktrees" if args.is_empty() => UiAction::Nav(NavStep::Open(Screen::Tasks)),
         "worktree" | "worktrees" => UiAction::CreateTask(args.to_string()),
-        "share" | "publish" => UiAction::Share,
+        "share" | "publish" if args.is_empty() => UiAction::Share,
+        "share" | "publish" => UiAction::ShareFile(args.to_string()),
         "remote-control" | "rc" if args.is_empty() => usage("remote-control"),
         "remote-control" | "rc" => UiAction::RemoteControl(args.to_string()),
         // Not a built-in. A project command or skill the server listed is a

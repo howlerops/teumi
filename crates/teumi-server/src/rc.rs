@@ -1067,6 +1067,18 @@ pub fn publish_auth_header(token: &str) -> String {
     format!("Bearer {token}")
 }
 
+/// A page for the bridge.
+#[derive(Clone, Debug, Default)]
+pub struct Page {
+    pub title: String,
+    /// The whole document.
+    pub html: String,
+    /// For a bridge that knows no documents.
+    pub text: String,
+    /// The page to replace, when this one was published before.
+    pub id: Option<String>,
+}
+
 /// Publish an assistant answer as a shareable web page on the bridge.
 /// The request is authorized by the deploy-time `PUBLISH_TOKEN` (read from
 /// `TEUMI_PUBLISH_TOKEN`), never by the share key. `key` only selects the
@@ -1076,18 +1088,10 @@ pub async fn publish_page(
     bridge_base: &str,
     key: &str,
     session: SessionId,
-    title: &str,
-    content_md: &str,
-) -> Result<String> {
-    publish_page_with_lookup(
-        teumi_core::brand::env_var,
-        bridge_base,
-        key,
-        session,
-        title,
-        content_md,
-    )
-    .await
+    page: &Page,
+) -> Result<(String, bool)> {
+    let lookup = teumi_core::brand::env_var;
+    publish_page_with_lookup(lookup, bridge_base, key, session, page).await
 }
 
 /// `publish_page` with the environment lookup injected (tests use this so
@@ -1097,17 +1101,18 @@ async fn publish_page_with_lookup(
     bridge_base: &str,
     key: &str,
     session: SessionId,
-    title: &str,
-    content_md: &str,
-) -> Result<String> {
+    page: &Page,
+) -> Result<(String, bool)> {
     let token = publish_token_from(lookup)?;
     check_bridge_transport(bridge_base)?;
     let base_url = bridge_http_base(bridge_base)?;
     let client = reqwest::Client::new();
     let body = serde_json::json!({
-        "title": title,
+        "title": page.title,
         "session": session.to_string(),
-        "content_md": content_md,
+        "content_md": page.text,
+        "content_html": page.html,
+        "id": page.id,
     });
     let response = client
         .post(format!("{base_url}/pages/{key}"))
@@ -1129,7 +1134,8 @@ async fn publish_page_with_lookup(
         .get("id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("bridge page reply missing id"))?;
-    Ok(format!("{base_url}/p/{id}"))
+    let designed = value.get("html").and_then(|v| v.as_bool()) == Some(true);
+    Ok((format!("{base_url}/p/{id}"), designed))
 }
 
 /// Check a bridge URL for the tunnel: `ws://` or `wss://` only (the same
@@ -1451,8 +1457,7 @@ mod publish_tests {
             &base,
             "0123456789abcdef0123456789abcdef",
             uuid::Uuid::new_v4(),
-            "title",
-            "body",
+            &Page::default(),
         )
         .await
         .unwrap_err();
@@ -1468,17 +1473,20 @@ mod publish_tests {
     async fn publish_header_carries_publish_token_not_share_key() {
         let (base, head_rx) = one_shot_bridge();
         let key = "0123456789abcdef0123456789abcdef";
-        let url = publish_page_with_lookup(
+        let (url, designed) = publish_page_with_lookup(
             |name| (name == PUBLISH_TOKEN_ENV).then(|| "pub-token-xyz".to_string()),
             &base,
             key,
             uuid::Uuid::new_v4(),
-            "title",
-            "# body",
+            &Page::default(),
         )
         .await
         .unwrap();
         assert!(url.ends_with("/p/page-1"), "unexpected url {url}");
+        assert!(
+            !designed,
+            "an older bridge does not say it shows the design"
+        );
         let head = head_rx.recv().unwrap();
         assert!(head.starts_with(&format!("post /pages/{key} ")), "{head}");
         assert!(

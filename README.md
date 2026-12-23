@@ -738,8 +738,12 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   link stops opening a viewer socket, and guests need an invite or an owner sign-in.
   [docs/PORTAL.md](docs/PORTAL.md) is the design. Linked GitHub accounts and Web Push are not built
   yet (ledger C4e and C5).
-- **Publishing pages.** `/share` (alias `/publish`) publishes the last answer as a page through the
-  bridge. The server needs `--bridge <URL>` and the client needs `TEUMI_PUBLISH_TOKEN`.
+- **Publishing pages.** `/share <file>` (alias `/publish`) puts a page of the project on the web:
+  an `.html` file as it is, `.md` and `.txt` rendered. Bare `/share` publishes the transcript.
+  Whoever has the link can read it, sharing the file again in the session keeps the link, and a
+  page is gone a week after its last share. A shared page is sealed: its scripts and styles run,
+  but it loads nothing that is not in the file. `/web-page <what>` has the agent make one that
+  fits. It needs your bridge (`[cloud] bridge` in config.toml) and `TEUMI_PUBLISH_TOKEN`.
 - **The bridge is yours.** The Cloudflare bridge is a Worker in [cloud/bridge](cloud/bridge). You
   deploy it into your own Cloudflare account with `npx wrangler deploy` after your own
   `wrangler login`. Nothing in this repository deploys on your behalf, and nothing is hosted for

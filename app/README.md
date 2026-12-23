@@ -295,6 +295,9 @@ alone lists the scripts). `/recap` answers with a note, `/handoff
 [focus]` opens the fresh session when its summary is written, and `/pause`
 holds the session or lets it go on (`paused` on the status line).
 
+`/share <file>` publishes a page of the project on the bridge, `/share` alone
+the transcript; the address shows as a note.
+
 `/review [security] [what]` has a fresh reviewer read a change (a pull request,
 branch, commit or range; bare: the uncommitted changes, else the branch) and
 puts its findings into the conversation. `/diff [what]` opens the same change on

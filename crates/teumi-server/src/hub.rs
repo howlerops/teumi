@@ -83,7 +83,7 @@ fn unix_ms_now() -> u64 {
 
 /// Lock a mutex, recovering from poisoning. The hub's data stays usable
 /// after a panic elsewhere — same convention as `teumi_core::testing`.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

@@ -1172,7 +1172,10 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 socket: socket.clone(),
                 sessions_dir: Some(sessions_dir.clone()),
                 for_app: *for_app,
-                bridge_base: bridge.clone(),
+                bridge_base: bridge
+                    .clone()
+                    .or_else(|| cfg.cloud.as_ref()?.bridge.clone())
+                    .filter(|bridge| !bridge.trim().is_empty()),
                 require_token: *require_token,
                 allowed_origins: allow_origin.clone(),
                 remote_control: remote,

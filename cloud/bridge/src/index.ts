@@ -47,7 +47,10 @@ async function viewerKeyOf(agentKey: string): Promise<string> {
 // Durable Object storage rejects values above 128 KiB - caps stay under
 // it (cycle-3 F4: the 256KB/1MB caps passed validation then blew up at
 // storage.put with an opaque 500 / silently-missing replay frame).
-const PAGE_MAX_BYTES = 96 * 1024; // /pages body cap (DO storage values cap at 128 KiB)
+const PAGE_MAX_BYTES = 96 * 1024; // a page's text (DO storage values cap at 128 KiB)
+const PAGE_HTML_MAX_BYTES = 1024 * 1024; // a page's own document, stored in pieces
+const PAGE_BODY_MAX_BYTES = 2 * (PAGE_HTML_MAX_BYTES + PAGE_MAX_BYTES); // both, as JSON
+const HTML_PIECE_CHARS = 48 * 1024; // a piece is under 128 KiB also as UTF-16
 const PAGE_TTL_MS = 7 * 24 * 3600 * 1000; // pages GC 7 days after publish
 const BUFFER_IDLE_MS = 6 * 3600 * 1000; // buffer GC 6h after both sides leave
 const REGISTRY_DO = "__pages__"; // DO name holding the page-id -> key registry
@@ -123,10 +126,28 @@ function publishGate(request: Request, env: Env): Response | null {
   if (declared !== null) {
     const len = Number(declared);
     if (!Number.isInteger(len) || len < 0) return new Response("bad content-length", { status: 400 });
-    if (len > PAGE_MAX_BYTES) return new Response("page too large (max 96KB)", { status: 413 });
+    if (len > PAGE_BODY_MAX_BYTES) return new Response(PAGE_TOO_LARGE, { status: 413 });
   }
   return null;
 }
+
+const PAGE_TOO_LARGE = "page too large (max 96KB of text, 1MB of HTML)";
+
+// What a published document may do. It is somebody's file on the portal's own
+// host, so it is sandboxed into an origin of its own (no cookies, no storage)
+// and loads nothing: scripts and styles only from inside the file.
+const DOCUMENT_CSP = [
+  "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox",
+  "default-src 'none'",
+  "script-src 'unsafe-inline'",
+  "style-src 'unsafe-inline'",
+  "img-src data: blob:",
+  "media-src data: blob:",
+  "font-src data:",
+  "form-action 'none'",
+  "base-uri 'none'",
+  "frame-ancestors 'none'",
+].join("; ");
 
 interface StoredFrame {
   text: string;
@@ -136,6 +157,8 @@ interface StoredPage {
   title: string;
   content_md: string;
   ts: number;
+  // Pieces of the page's own document, under "html:<id>:<n>"; none for text.
+  pieces?: number;
 }
 interface RegistryEntry {
   key: string;
@@ -296,7 +319,7 @@ export class SessionBridge extends DurableObject {
     for (const [k, page] of pages) {
       const expiry = page.ts + PAGE_TTL_MS;
       if (expiry <= now) {
-        await this.state.storage.delete(k);
+        await this.deletePage(k.slice(5), page);
         // Best-effort registry cleanup; the registry's own alarm sweep
         // below/over there removes anything this misses.
         try { await registry.deletePageEntry(k.slice(5)); } catch { /* swept later */ }
@@ -345,21 +368,34 @@ export class SessionBridge extends DurableObject {
   // The DO itself only validates the path key and the body size.
   async handlePagePublish(request: Request, key: string): Promise<Response> {
     if (!KEY_RE.test(key)) return new Response("invalid key", { status: 400 });
+    const bytes = (text: string) => new TextEncoder().encode(text).length;
+    const tooLarge = () => new Response(PAGE_TOO_LARGE, { status: 413 });
     const raw = await request.text();
     // Measure bytes, not UTF-16 code units: a multi-byte page can be
     // under the limit by length and over it on the wire.
-    if (new TextEncoder().encode(raw).length > PAGE_MAX_BYTES) {
-      return new Response("page too large (max 96KB)", { status: 413 });
-    }
-    let body: { title?: string; content_md?: string };
-    try { body = JSON.parse(raw) as { title?: string; content_md?: string }; }
+    if (bytes(raw) > PAGE_BODY_MAX_BYTES) return tooLarge();
+    let body: { title?: unknown; content_md?: unknown; content_html?: unknown; id?: unknown };
+    try { body = JSON.parse(raw) as typeof body; }
     catch { return new Response("bad json", { status: 400 }); }
-    const id = crypto.randomUUID();
+    const text = (value: unknown) => (typeof value === "string" ? value : "");
+    const markdown = text(body.content_md);
+    const html = text(body.content_html);
+    if (bytes(markdown) > PAGE_MAX_BYTES || bytes(html) > PAGE_HTML_MAX_BYTES) return tooLarge();
+    // A page of this session that is still here is replaced in place.
+    const known = ID_RE.test(text(body.id)) ? await this.getPage(text(body.id)) : null;
+    const id = known === null ? crypto.randomUUID() : text(body.id);
+    if (known !== null) await this.deletePage(id, known);
     const ts = Date.now();
+    const pieces: Record<string, string> = {};
+    for (let n = 0; n * HTML_PIECE_CHARS < html.length; n++) {
+      pieces[`html:${id}:${n}`] = html.slice(n * HTML_PIECE_CHARS, (n + 1) * HTML_PIECE_CHARS);
+    }
+    if (html !== "") await this.state.storage.put(pieces);
     await this.state.storage.put<StoredPage>("page:" + id, {
-      title: body.title || "teumi page",
-      content_md: body.content_md || "",
+      title: text(body.title) || "teumi page",
+      content_md: markdown,
       ts,
+      pieces: Object.keys(pieces).length,
     });
     // Only the validated path reaches here, and the registry write is an
     // RPC call (no HTTP route can invoke it).
@@ -367,7 +403,7 @@ export class SessionBridge extends DurableObject {
       .publishPageEntry(id, key, ts);
     await this.ensureAlarmAt(ts + PAGE_TTL_MS);
     const origin = new URL(request.url).origin;
-    return new Response(JSON.stringify({ id, url: origin + "/p/" + id }), { headers: { "content-type": "application/json" } });
+    return new Response(JSON.stringify({ id, url: origin + "/p/" + id, html: html !== "" }), { headers: { "content-type": "application/json" } });
   }
 
   // GET /p/<id> - runs in the __pages__ registry DO (the only place the
@@ -381,9 +417,20 @@ export class SessionBridge extends DurableObject {
     if (!ID_RE.test(id)) return notFound();
     const entry = await this.state.storage.get<RegistryEntry>("reg:" + id);
     if (!entry) return notFound();
-    const page = await this.env.BRIDGE.get(this.env.BRIDGE.idFromName(entry.key))
-      .getPage(id);
+    const owner = this.env.BRIDGE.get(this.env.BRIDGE.idFromName(entry.key));
+    const page = await owner.getPage(id);
     if (!page) return notFound();
+    if (page.pieces) {
+      return new Response(await owner.getPageHtml(id, page.pieces), {
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "content-security-policy": DOCUMENT_CSP,
+          "x-content-type-options": "nosniff",
+          "referrer-policy": "no-referrer",
+          "cache-control": "no-cache",
+        },
+      });
+    }
     const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     const paras = page.content_md.split(/\n\n/).map((p) => "<p>" + esc(p).replace(/\n/g, "<br>") + "</p>").join("");
     const html = "<!doctype html><html><head><meta charset=utf-8><title>" + esc(page.title) + "</title></head><body><h1>" + esc(page.title) + "</h1>" + paras + "</body></html>";
@@ -696,6 +743,16 @@ export class SessionBridge extends DurableObject {
   }
   async getPage(id: string): Promise<StoredPage | null> {
     return (await this.state.storage.get<StoredPage>("page:" + id)) ?? null;
+  }
+  // At most 1 MB in pieces of 48K characters: 22 keys, under the 128 a get takes.
+  async getPageHtml(id: string, pieces: number): Promise<string> {
+    const keys = Array.from({ length: pieces }, (_, n) => `html:${id}:${n}`);
+    const stored = await this.state.storage.get<string>(keys);
+    return keys.map((key) => stored.get(key) ?? "").join("");
+  }
+  async deletePage(id: string, page: StoredPage): Promise<void> {
+    const pieces = Array.from({ length: page.pieces ?? 0 }, (_, n) => `html:${id}:${n}`);
+    await this.state.storage.delete(["page:" + id, ...pieces]);
   }
 }
 

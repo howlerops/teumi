@@ -755,6 +755,13 @@ On a tunnel both are Owner-only and refused on a share link.
 
 ## 20. Pages and feedback
 
+- `ShareFile { session_id, path }` publishes a file of the session's project on
+  the bridge: `.html` as it is, `.md` and `.txt` rendered. Nothing hidden and
+  nothing outside the project. Shared again in the same session it keeps its
+  address. Answered by `PagePublished { url, note? }`; `note` says what the
+  page lacks (something it loads from elsewhere). Refused on every tunnel, like
+  `PublishPage`.
+
 All additive. `session_id` is absent before the first message of a client.
 
 - `PageReq { session_id?, page }` is answered to the asker by

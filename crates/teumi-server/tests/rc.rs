@@ -44,6 +44,7 @@ fn test_state() -> Arc<ServerState> {
         tasks: TaskRegistry::new(),
         bridge_base: None,
         rc_keys: Default::default(),
+        shared_pages: Default::default(),
         portal_exiting: Default::default(),
         rc_tunnels: Default::default(),
     })

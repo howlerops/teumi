@@ -122,6 +122,9 @@ pub struct Config {
     /// docs/HANDOFF.md.
     #[serde(default)]
     pub handoff: Option<HandoffConfig>,
+    /// `[cloud]`: your bridge.
+    #[serde(default)]
+    pub cloud: Option<CloudConfig>,
     #[serde(default)]
     pub update: Option<UpdateConfig>,
 }
@@ -251,6 +254,15 @@ impl PermissionsConfig {
 pub struct HandoffConfig {
     pub carrier: Option<String>,
     pub furrow_store: Option<String>,
+}
+
+/// `[cloud]` section. The tokens the bridge asks for are never read from here:
+/// they come from the environment (docs/CONFIG.md).
+#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+pub struct CloudConfig {
+    /// The bridge's address (`wss://bridge.example.com`), where `/share`
+    /// publishes.
+    pub bridge: Option<String>,
 }
 
 /// `[sessions]` section (Phase 6a). `ttl_days` enables auto-vacuum at

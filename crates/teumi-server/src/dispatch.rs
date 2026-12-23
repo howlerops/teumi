@@ -46,6 +46,9 @@ pub struct ServerState {
     /// Session -> share key (minted by /remote-control; used to auth
     /// page publishes).
     pub rc_keys: std::sync::Mutex<HashMap<SessionId, String>>,
+    /// The page id of each file shared (`/share <file>`), so that sharing it
+    /// again updates its page.
+    pub shared_pages: std::sync::Mutex<HashMap<(SessionId, std::path::PathBuf), String>>,
     /// Set when `teumi serve` starts its exit (see `BoundServer::begin_exit`).
     /// A registration stopped after this keeps its portal entry, so the
     /// portal lists the session offline instead of racing a DELETE against
@@ -401,6 +404,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::AutomationRemove { .. }
         | Payload::RemoteControl { .. }
         | Payload::PublishPage { .. }
+        | Payload::ShareFile { .. }
         | Payload::AuthStart { .. }
         | Payload::AuthSetKey { .. }
         // Its value would pass the bridge; without one, see below.
@@ -894,7 +898,24 @@ async fn dispatch_frame(
             title,
             content_md,
         } => {
-            handle_publish_page(state, ctx, request_id, session_id, title, content_md).await;
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move {
+                    crate::share::transcript(&state, session_id, title, content_md).await
+                },
+            );
+        }
+        Payload::ShareFile { session_id, path } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::share::file(&state, session_id, &path).await },
+            );
         }
         Payload::AuthStart {
             session_id,
@@ -2292,47 +2313,6 @@ fn forget_session_state(state: &Arc<ServerState>, session_id: SessionId) {
     crate::wake::forget(state, session_id);
 }
 
-async fn handle_publish_page(
-    state: &Arc<ServerState>,
-    ctx: &mut ConnCtx,
-    request_id: Option<u64>,
-    session_id: SessionId,
-    title: String,
-    content_md: String,
-) {
-    let Some(bridge) = state.bridge_base.clone() else {
-        send(
-            ctx,
-            error(
-                request_id,
-                "no bridge configured - serve with --bridge <url> first",
-            ),
-        );
-        return;
-    };
-    let key = match crate::rc::share_key_for(state, &session_id) {
-        Some(key) => key,
-        None => {
-            // Mint a share key the same way remote-control does;
-            // the bridge authenticates agent posts by it.
-            let key = crate::rc::share_key();
-            state
-                .rc_keys
-                .lock()
-                .unwrap()
-                .insert(session_id, key.clone());
-            key
-        }
-    };
-    match crate::rc::publish_page(&bridge, &key, session_id, &title, &content_md).await {
-        Ok(url) => send(
-            ctx,
-            reply(request_id, Some(session_id), Payload::PagePublished { url }),
-        ),
-        Err(e) => send(ctx, error(request_id, e.to_string())),
-    }
-}
-
 async fn handle_auth_start(
     state: &Arc<ServerState>,
     ctx: &mut ConnCtx,
@@ -3233,6 +3213,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::AutomationRemove { .. } => "automation_remove",
         Payload::Automations { .. } => "automations",
         Payload::PublishPage { .. } => "publish_page",
+        Payload::ShareFile { .. } => "share_file",
         Payload::PagePublished { .. } => "page_published",
         Payload::MergeTask { .. } => "merge_task",
         Payload::TaskCreated { .. } => "task_created",
@@ -3295,6 +3276,7 @@ mod tests {
             tasks: crate::tasks::TaskRegistry::new(),
             bridge_base: None,
             rc_keys: std::sync::Mutex::new(HashMap::new()),
+            shared_pages: Default::default(),
             portal_exiting: Default::default(),
             rc_tunnels: std::sync::Mutex::new(HashMap::new()),
         });
@@ -3924,6 +3906,14 @@ mod tests {
                 [false, false, false, false],
             ),
             (
+                "share_file",
+                Payload::ShareFile {
+                    session_id: own,
+                    path: text(),
+                },
+                [false, false, false, false],
+            ),
+            (
                 "publish_page",
                 Payload::PublishPage {
                     session_id: own,
@@ -4205,6 +4195,7 @@ mod tests {
         "automation_remove",
         "remote_control",
         "publish_page",
+        "share_file",
         "auth_providers",
         "auth_start",
         "auth_set_key",

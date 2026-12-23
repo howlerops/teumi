@@ -33,6 +33,7 @@ uuid.workspace = true
 teumi-types = { path = "../teumi-types", version = "0.1.0" }
 # automations.rs: registry file name = sha256 prefix of the working dir.
 sha2.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 [dev-dependencies]
 tempfile.workspace = true

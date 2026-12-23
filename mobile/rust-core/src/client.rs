@@ -1286,6 +1286,15 @@ impl RemoteClient {
         ))
     }
 
+    /// Publish a file of the project as a page; its URL lands in
+    /// `state().last_note`.
+    pub fn share_file(&self, session_id: Uuid, path: String) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::ShareFile { session_id, path },
+        ))
+    }
+
     /// Open a remote-control tunnel for the session; the share URL lands
     /// in `state().last_note` (the server notes it too).
     pub fn remote_control(&self, session_id: Uuid, bridge_url: &str) -> Result<(), ClientError> {
@@ -2394,8 +2403,9 @@ fn fold_frame(shared: &Shared, frame: Frame) {
                 format!("merge aborted: {summary}")
             });
         }
-        Payload::PagePublished { url } => {
-            vm.last_note = Some(format!("published: {url}"));
+        Payload::PagePublished { url, note } => {
+            let note = note.map(|note| format!(" - {note}")).unwrap_or_default();
+            vm.last_note = Some(format!("published: {url}{note}"));
         }
         // Desktop parity (app_state.rs folds this into last_note too): the
         // share URL lands in the note, which the TSX renders in the chat.

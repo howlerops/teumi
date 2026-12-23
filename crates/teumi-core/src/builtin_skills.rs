@@ -78,6 +78,11 @@ pub const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
         include_str!("skills/generative-ui.md"),
     ),
     (
+        "web-page",
+        "make a page to look at or share: a report, a dashboard, a demo",
+        include_str!("skills/web-page.md"),
+    ),
+    (
         "simplify",
         "make the changed code smaller and clearer without changing what it does",
         include_str!("skills/simplify.md"),

@@ -890,6 +890,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
                 .join("\n\n");
             client.publish_page(s, SHARE_TITLE, content)
         }),
+        UiAction::ShareFile(path) => with_session(client, |s| client.share_file(s, path)),
         UiAction::RemoteControl(url) => with_session(client, |s| client.remote_control(s, &url)),
         UiAction::DeleteSession(id) => client.delete_session(id),
         UiAction::SteerAgent { agent, text } => client.steer_agent(agent, text),

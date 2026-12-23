@@ -325,6 +325,7 @@ pub async fn bind_server(engine: Engine, options: &ServeOptions) -> anyhow::Resu
         tasks: task_registry,
         bridge_base: options.bridge_base.clone(),
         rc_keys: std::sync::Mutex::new(HashMap::new()),
+        shared_pages: Default::default(),
         portal_exiting: Default::default(),
         rc_tunnels: std::sync::Mutex::new(HashMap::new()),
     });

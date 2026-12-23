@@ -34,6 +34,7 @@ pub mod pairing;
 pub mod rc;
 pub mod rewind;
 pub mod serve;
+mod share;
 mod side;
 pub mod tasks;
 pub mod unix;

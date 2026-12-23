@@ -51,6 +51,23 @@ Charts:
 ```
 ~~~
 
+## A chart that says something
+
+- Start from the question. How much of each -> `bar`. How it moved over
+  time -> `line`. What a whole is made of -> `pie`, for two to five parts that
+  add up to it, else `bar`. One or two numbers need no chart, and exact values
+  to look up are a table.
+- The title is the finding with its unit ("Build time halved in May, in
+  seconds"), not the name of the data.
+- Bars from large to small, unless the labels have an order of their own
+  (months, sizes). Line points in time order, with none left out silently.
+- At most 12 bars or 5 slices: put the rest into "other" and say what it
+  holds. Short labels.
+- One unit per chart: two units are two charts. Round to what the reader can
+  use (42, not 41.973).
+- Only numbers you have: a missing one is named in the text, never filled in.
+  Say where they come from, and the time they cover.
+
 ## Rules
 
 - One widget per block; several widgets = several blocks.
