@@ -788,7 +788,7 @@ pub(crate) async fn run_acp(cli: &Cli, cfg: &config::Config) -> anyhow::Result<(
         cfg,
         true, // the editor is the approver
         hub.sinks(),
-        &mcp.tools,
+        &mcp,
     )?;
     // An editor has its own permission prompt, and its user expects it: the
     // default yolo does not apply here. A chosen mode (flag or config) does.

@@ -6,6 +6,7 @@ use crate::dispatch::ServerState;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use teumi_core::mcp_set::McpSet;
 use teumi_core::{McpServerStatus, McpState};
 use teumi_protocol::{McpAction, Payload};
 use teumi_view::{compact_tokens, sanitize_display};
@@ -80,7 +81,7 @@ fn gap(text: &str) -> &'static str {
 
 fn servers(state: &ServerState) -> Vec<McpServerStatus> {
     let engine = state.hub.template();
-    engine.map_or_else(Vec::new, |engine| engine.config.mcp.to_vec())
+    engine.map_or_else(Vec::new, |engine| engine.tools.mcp().servers())
 }
 
 fn plural(n: usize, one: &str) -> String {
@@ -90,6 +91,7 @@ fn plural(n: usize, one: &str) -> String {
 /// One line on each server.
 fn state_words(server: &McpServerStatus) -> String {
     match &server.state {
+        McpState::Starting => "starting".into(),
         McpState::Ready { tools, .. } => format!("ready, {}", plural(tools.len(), "tool")),
         McpState::SignIn => format!("wants a sign-in: /mcp login {}", server.name),
         McpState::Failed { reason } => format!("not running: {reason}"),
@@ -107,22 +109,32 @@ fn short(servers: &[McpServerStatus]) -> String {
     lines.join("; ")
 }
 
-/// Which servers do not run; `/mcp` says why.
+/// Which servers do not run, or not yet; `/mcp` says why.
 pub(crate) fn trouble(state: &ServerState) -> String {
-    let down: Vec<String> = servers(state)
-        .into_iter()
-        .filter(|server| !matches!(server.state, McpState::Ready { .. }))
-        .map(|server| server.name)
-        .collect();
-    if down.is_empty() {
-        String::new()
-    } else {
-        format!("Not running: {}. /mcp says why", down.join(", "))
+    let (mut starting, mut down) = (Vec::new(), Vec::new());
+    for server in servers(state) {
+        match server.state {
+            McpState::Ready { .. } => {}
+            McpState::Starting => starting.push(server.name),
+            McpState::SignIn | McpState::Failed { .. } => down.push(server.name),
+        }
     }
+    let part = |words: &str, names: Vec<String>, end: &str| {
+        (!names.is_empty()).then(|| format!("{words}: {}{end}", names.join(", ")))
+    };
+    let parts = [
+        part("Still starting", starting, ""),
+        part("Not running", down, ". /mcp says why"),
+    ];
+    parts.into_iter().flatten().collect::<Vec<_>>().join(". ")
 }
 
 /// The `/mcp` page.
-pub(crate) fn page(servers: &[McpServerStatus]) -> String {
+pub(crate) fn page(mcp: &McpSet) -> String {
+    if mcp.is_looking() {
+        return "Looking up the MCP servers. Open this page again in a moment.\n".into();
+    }
+    let servers = &mcp.servers()[..];
     if servers.is_empty() {
         return "No MCP servers are set up.\n\n/browser on gives the agent a browser.\n/sync \
                 brings in those of your other coding agents.\nOther servers go into config.toml as [mcp.servers.<name>], with a command or a url.\n"
@@ -192,7 +204,8 @@ mod tests {
             state,
         };
         let tools = vec!["open".to_string(), "click".to_string()];
-        let all = [
+        let all = vec![
+            server("new", McpState::Starting),
             server(
                 "chrome",
                 McpState::Ready {
@@ -208,7 +221,11 @@ mod tests {
                 },
             ),
         ];
-        let text = page(&all);
+        let set = McpSet::looking();
+        assert!(page(&set).contains("Looking up"));
+        set.list(all);
+        let text = page(&set);
+        assert!(text.contains("new      starting\n"), "{text}");
         assert!(text.contains("chrome   ready, 2 tools\n"), "{text}");
         assert!(
             text.contains("tracker  wants a sign-in: /mcp login tracker\n"),
@@ -217,6 +234,6 @@ mod tests {
         assert!(text.contains("old      not running: no such"), "{text}");
         assert!(!text.contains('\u{1b}'), "{text}");
         assert!(text.contains("  click\n"), "{text}");
-        assert!(page(&[]).contains("/browser on"));
+        assert!(page(&McpSet::default()).contains("/browser on"));
     }
 }

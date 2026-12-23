@@ -35,6 +35,7 @@ pub mod instructions;
 pub mod jobs;
 pub mod judge;
 pub(crate) mod lockfile;
+pub mod mcp_set;
 pub mod memory;
 pub mod output_styles;
 pub mod parallel;
@@ -232,6 +233,11 @@ pub struct ToolRegistry {
     /// `tool_search` (Phase 13 dynamic discovery): registered and callable
     /// as usual, just not paid for on every turn.
     on_demand: std::collections::HashSet<String>,
+    /// The MCP servers, whose tools join while the process works. They are
+    /// all on-demand, and a registered tool of the same name wins.
+    mcp: Arc<mcp_set::McpSet>,
+    /// The MCP tools this registry may use; `None` = all.
+    mcp_only: Option<Arc<[String]>>,
 }
 
 impl ToolRegistry {
@@ -247,9 +253,54 @@ impl ToolRegistry {
     pub fn mark_on_demand(&mut self, name: &str) {
         self.on_demand.insert(name.to_string());
     }
+    /// Use the tools of these MCP servers too, those that join later included.
+    pub fn set_mcp(&mut self, mcp: Arc<mcp_set::McpSet>) {
+        self.mcp = mcp;
+        self.mcp_only = None;
+    }
+    /// Use the MCP tools `parent` may use, narrowed to the names in `only`.
+    pub fn share_mcp(&mut self, parent: &Self, only: Option<&[String]>) {
+        self.mcp = Arc::clone(&parent.mcp);
+        self.mcp_only = match (only, &parent.mcp_only) {
+            (None, theirs) => theirs.clone(),
+            (Some(only), None) => Some(only.into()),
+            (Some(only), Some(theirs)) => {
+                let both = only.iter().filter(|name| theirs.contains(name));
+                Some(both.cloned().collect())
+            }
+        };
+    }
+    /// Whether `name` is the tool of an MCP server.
+    pub fn is_mcp(&self, name: &str) -> bool {
+        self.may_use_mcp(name) && self.mcp.tool(name).is_some()
+    }
+    /// The MCP servers whose tools this registry has.
+    pub fn mcp(&self) -> &Arc<mcp_set::McpSet> {
+        &self.mcp
+    }
+    /// The MCP servers still starting that may bring this registry a tool.
+    pub fn starting_mcp(&self) -> Vec<String> {
+        let mut starting = self.mcp.starting();
+        if let Some(only) = &self.mcp_only {
+            starting.retain(|server| only.iter().any(|name| mcp_set::is_of(name, server)));
+        }
+        starting
+    }
+    fn may_use_mcp(&self, name: &str) -> bool {
+        !self.tools.contains_key(name)
+            && self
+                .mcp_only
+                .as_ref()
+                .is_none_or(|only| only.iter().any(|n| n == name))
+    }
+    /// The specs of the MCP tools here now.
+    fn mcp_specs(&self) -> impl Iterator<Item = ToolSpec> + '_ {
+        let tools = self.mcp.tools().into_iter().map(|tool| tool.spec());
+        tools.filter(|spec| self.may_use_mcp(&spec.name))
+    }
     /// Whether `name` is on-demand.
     pub fn is_on_demand(&self, name: &str) -> bool {
-        self.on_demand.contains(name)
+        self.on_demand.contains(name) || self.is_mcp(name)
     }
     /// Specs for the SYSTEM PROMPT: everything except on-demand tools.
     pub fn specs_prompt(&self) -> Vec<ToolSpec> {
@@ -259,32 +310,42 @@ impl ToolRegistry {
         // `tool_search`. Dropping them entirely would make them
         // uncallable on strict providers; full schemas would pay their
         // cost on every request.
-        let mut v: Vec<_> =
-            self.tools
-                .values()
-                .map(|t| {
-                    let spec = t.spec();
-                    if self.on_demand.contains(&spec.name) {
-                        ToolSpec {
-                            description:
-                                "on-demand tool — call tool_search for its full schema and usage"
-                                    .into(),
-                            parameters: serde_json::json!({"type": "object"}),
-                            ..spec
-                        }
-                    } else {
-                        spec
-                    }
-                })
-                .collect();
+        let stub = |spec: ToolSpec| ToolSpec {
+            description: "on-demand tool — call tool_search for its full schema and usage".into(),
+            parameters: serde_json::json!({"type": "object"}),
+            ..spec
+        };
+        let own = self.tools.values().map(|t| {
+            let spec = t.spec();
+            if self.on_demand.contains(&spec.name) {
+                stub(spec)
+            } else {
+                spec
+            }
+        });
+        let mut v: Vec<_> = own.chain(self.mcp_specs().map(stub)).collect();
         v.sort_by(|a, b| a.name.cmp(&b.name));
         v
     }
-    pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
-        self.tools.get(name)
+    pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        let own = self.tools.get(name).cloned();
+        own.or_else(|| {
+            self.may_use_mcp(name)
+                .then(|| self.mcp.tool(name))
+                .flatten()
+        })
+    }
+    /// [`Self::get`], after a wait for the tool's MCP server when that one is
+    /// still starting.
+    pub async fn get_when_ready(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        match self.get(name) {
+            None if self.may_use_mcp(name) => self.mcp.tool_when_ready(name).await,
+            found => found,
+        }
     }
     pub fn specs(&self) -> Vec<ToolSpec> {
-        let mut v: Vec<_> = self.tools.values().map(|t| t.spec()).collect();
+        let own = self.tools.values().map(|t| t.spec());
+        let mut v: Vec<_> = own.chain(self.mcp_specs()).collect();
         v.sort_by(|a, b| a.name.cmp(&b.name));
         v
     }
@@ -1228,8 +1289,6 @@ pub struct EngineConfig {
     /// The user's skills: their personal folders and the names they hid
     /// from the model. Shared by every session that clones this config.
     pub skills: skills::SkillSettings,
-    /// The MCP servers and how each one stands (`/mcp`).
-    pub mcp: Arc<Vec<McpServerStatus>>,
     /// Shell commands the user allowed for good, per project: a `bash` call
     /// that would be asked about runs when they cover it. An `ask` or `deny`
     /// rule comes first, and deny mode refuses as before.
@@ -1443,7 +1502,6 @@ impl Default for EngineConfig {
             role_prompt: String::new(),
             style: None,
             skills: Default::default(),
-            mcp: Default::default(),
             remembered: Default::default(),
             secrets: Default::default(),
             pause: Default::default(),
@@ -1567,6 +1625,8 @@ pub struct McpServerStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McpState {
+    /// It has not answered yet; what needs it waits, nothing else does.
+    Starting,
     Ready {
         tools: Vec<String>,
         /// What the tools' descriptions cost when all are read.

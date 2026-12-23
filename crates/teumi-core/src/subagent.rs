@@ -1306,8 +1306,10 @@ async fn run_child(
     // Nesting is opt-in: the child keeps `delegate` only when its agent
     // lists `spawns` and its own children stay within the depth cap.
     let nests = may_nest(parent.config.subagent_depth, persona);
+    registry.share_mcp(&parent.tools, tool_filter);
     for spec in parent.tools.specs() {
-        if spec.name == "delegate" && !nests {
+        // The parent's MCP tools come with the set, those of later too.
+        if (spec.name == "delegate" && !nests) || parent.tools.is_mcp(&spec.name) {
             continue;
         }
         let allowed = match tool_filter {
@@ -1317,9 +1319,9 @@ async fn run_child(
         if allowed {
             if let Some(tool) = parent.tools.get(&spec.name) {
                 if owner.review_only && spec.name == "bash" {
-                    registry.register(Arc::new(ReviewerBash(Arc::clone(tool))));
+                    registry.register(Arc::new(ReviewerBash(tool)));
                 } else {
-                    registry.register(Arc::clone(tool));
+                    registry.register(tool);
                 }
                 // Carry the parent's essential/discoverable tiering: a
                 // tool the parent stubs stays a stub in the child, so the
