@@ -43,6 +43,45 @@ pub fn agent_elapsed(ms: u64) -> String {
     }
 }
 
+/// How long a step runs before its row says so.
+pub const LONG_STEP_MS: u64 = 15_000;
+/// The same for a file read or a search, which normally take milliseconds.
+pub const LONG_FILE_STEP_MS: u64 = 5_000;
+
+/// What a live row adds once its step has run for `ms`: the time, and for a
+/// file read that it is the file (its drive) that does not answer. `None`
+/// for a short step.
+pub fn long_step_note(tool: &str, ms: u64) -> Option<String> {
+    let reads = matches!(tool, "read" | "read_minified");
+    let searches = matches!(tool, "glob" | "grep");
+    let long = if reads || searches {
+        LONG_FILE_STEP_MS
+    } else {
+        LONG_STEP_MS
+    };
+    if ms < long {
+        return None;
+    }
+    let time = agent_elapsed(ms);
+    Some(if reads {
+        format!("no answer for {time}")
+    } else {
+        time
+    })
+}
+
+/// The tool a live row names: `● read …` for the run's own, `… · now read`
+/// for a subagent's. `None` for a row that is not live.
+pub fn live_row_tool(row: &str) -> Option<&str> {
+    let row = row.trim_start_matches([' ', '↳']);
+    if let Some(rest) = row.strip_prefix("● ") {
+        return rest.split_whitespace().next();
+    }
+    row.starts_with(state_glyph(AgentState::Running))
+        .then(|| row.rsplit_once(" · now ").map(|(_, tool)| tool))
+        .flatten()
+}
+
 /// One row's line, without indentation. `now_ms` is the clock for a row's
 /// elapsed time (`None` leaves it out, as for rows rebuilt from a snapshot).
 pub fn agent_line(row: &SwarmRow, now_ms: Option<u64>) -> String {
@@ -185,6 +224,27 @@ mod tests {
             parent_id: parent.map(str::to_string),
             ..SwarmRow::default()
         }
+    }
+
+    #[test]
+    fn a_step_that_takes_long_says_how_long() {
+        assert_eq!(long_step_note("read", 4_999), None);
+        assert_eq!(long_step_note("grep", 6_000).as_deref(), Some("6s"));
+        assert_eq!(long_step_note("bash", 14_999), None);
+        assert_eq!(
+            long_step_note("read", 45_000).as_deref(),
+            Some("no answer for 45s")
+        );
+        assert_eq!(
+            long_step_note("thinking", 125_000).as_deref(),
+            Some("2m 05s")
+        );
+        let running = agent_line(&row("a", "plan", None, AgentState::Running), None);
+        assert_eq!(live_row_tool(&format!("    ↳ {running}")), Some("grep"));
+        assert_eq!(live_row_tool("● bash …"), Some("bash"));
+        assert_eq!(live_row_tool("✓ read — 2 KB"), None);
+        let done = agent_line(&row("a", "plan", None, AgentState::Done), None);
+        assert_eq!(live_row_tool(&done), None);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use crate::common::{arg_str, internal_tool_error, opt_bool, opt_u64, tool_err};
 use crate::compress;
+use crate::file_changes::LOOK_LIMIT;
 use crate::reduce::reduce_output;
 use crate::validate::validate_args;
 use async_trait::async_trait;
@@ -10,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+use teumi_core::fsguard;
 use teumi_core::hooks::scrub_tokio_command;
 use teumi_core::{Result, Tool, ToolCtx, ToolOutcome, ToolSpec};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -153,7 +155,9 @@ impl Tool for BashTool {
         // before it runs, compared once it has exited.
         let snapshot = {
             let (command, dir) = (command.to_string(), ctx.working_dir.clone());
-            tokio::task::spawn_blocking(move || crate::file_changes::Snapshot::take(&command, &dir))
+            fsguard::run_within(&ctx.working_dir, LOOK_LIMIT, move || {
+                crate::file_changes::Snapshot::take(&command, &dir)
+            })
         };
         let snapshot = snapshot.await.ok();
         let child_started = std::time::Instant::now();
@@ -227,7 +231,7 @@ impl Tool for BashTool {
                     Some(prints) => {
                         let (prints, wd, text) =
                             (prints.clone(), ctx.working_dir.clone(), text.clone());
-                        tokio::task::spawn_blocking(move || {
+                        fsguard::run_within(&ctx.working_dir, LOOK_LIMIT, move || {
                             crate::file_output::cap_file_output(
                                 &text,
                                 &prints,
@@ -370,7 +374,7 @@ async fn changes_of(
     let Some(snapshot) = snapshot else {
         return (None, Vec::new());
     };
-    let changes = tokio::task::spawn_blocking(move || snapshot.changes())
+    let changes = fsguard::run_within(&ctx.working_dir, LOOK_LIMIT, move || snapshot.changes())
         .await
         .unwrap_or_default();
     let written = changes.files.iter().map(|f| f.path.clone()).collect();
@@ -552,9 +556,14 @@ async fn kill_child_tree(child: &mut tokio::process::Child) {
     if let Some(pid) = child.id() {
         kill_group(pid as i32);
     }
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    // A process that waits for a drive that does not answer cannot be killed
+    // until it does: signal it and go on. The runtime reaps it when it ends.
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(KILL_WAIT, child.wait()).await;
 }
+
+/// How long a killed command may take to go away.
+const KILL_WAIT: Duration = Duration::from_secs(2);
 
 /// Runs the command-aware filter over `text`. On a trim, the full text is
 /// saved to the private relay directory and the body ends with a footer
