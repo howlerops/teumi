@@ -81,8 +81,9 @@ pub fn rows(scene: &Scene, files: &[FileChange], cols: usize, rows: usize) -> Ve
         TranscriptEntry::ToolSummary { events, .. } => events.as_slice(),
         _ => &[],
     });
-    let (done, now): (Vec<&ToolEvent>, Vec<&ToolEvent>) =
-        committed.chain(&s.live_tools).partition(|event| event.done);
+    let (done, now): (Vec<&ToolEvent>, Vec<&ToolEvent>) = committed
+        .chain(s.live_tools.iter().filter(|event| !talk::asked(s, event)))
+        .partition(|event| event.done);
     let show = |event: &&ToolEvent| entry(event, scene.spinner, &scene.elapsed);
 
     let mut top: Vec<Vec<Row>> = Vec::new();

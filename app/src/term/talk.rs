@@ -398,6 +398,11 @@ fn streaming(text: &str, at: &At, spinner: &str) -> Vec<Row> {
     out
 }
 
+/// Whether `event` is the call the user is asked about: it does not run yet.
+pub fn asked(s: &ViewModelSnapshot, event: &ToolEvent) -> bool {
+    !event.done && s.pending_approval.as_ref().is_some_and(|p| p.tool == event.name)
+}
+
 /// What the running turn is at now, under the committed rows.
 pub fn live(s: &ViewModelSnapshot, at: &At, spinner: &str) -> Vec<Row> {
     let mut blocks: Vec<Vec<Row>> = Vec::new();
@@ -412,14 +417,14 @@ pub fn live(s: &ViewModelSnapshot, at: &At, spinner: &str) -> Vec<Row> {
     }
     if !at.panel {
         // The newest steps; a long run before them is one line.
-        let hidden = s.live_tools.len().saturating_sub(LIVE_STEPS);
+        let live: Vec<&ToolEvent> = s.live_tools.iter().filter(|event| !asked(s, event)).collect();
+        let hidden = live.len().saturating_sub(LIVE_STEPS);
         let hidden = if hidden > 1 { hidden } else { 0 };
         let mut steps: Vec<Row> = Vec::new();
         if hidden > 0 {
-            let before: Vec<&ToolEvent> = s.live_tools[..hidden].iter().collect();
-            steps.push(folded(at, &before, false));
+            steps.push(folded(at, &live[..hidden], false));
         }
-        steps.extend(s.live_tools[hidden..].iter().map(|event| step(at, event, spinner)));
+        steps.extend(live[hidden..].iter().map(|event| step(at, event, spinner)));
         blocks.push(steps);
         let helpers = s.agents.iter().filter(|agent| agent.running).map(|agent| {
             let runs = vec![t(format!("{spinner} ")).gold(), t(helper_text(agent))];

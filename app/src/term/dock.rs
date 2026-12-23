@@ -671,5 +671,9 @@ pub fn foot(scene: &Scene, e: &Editor, cols: usize) -> Row {
     let text =
         [long.as_str(), &model, does].into_iter().find(|text| !text.is_empty() && fits(text));
     right.push(t(text.unwrap_or_default()).muted());
+    // Without colours there is no badge, and no room kept for one.
+    if !crate::mascot::enabled() {
+        return row(left).pad(2).right(right);
+    }
     Row { sprite: Some((Sprite::Badge, 0)), ..row(left).pad(1).right(right) }
 }

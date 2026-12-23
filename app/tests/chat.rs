@@ -348,6 +348,25 @@ fn an_approval_is_a_question_with_its_answers_under_it() {
     assert!(screen.contains("Waiting for you"), "{screen}");
 }
 
+/// The call a question is about has not run, so nothing says that it does.
+#[test]
+fn a_call_that_waits_for_a_yes_is_not_shown_as_running() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    pending(&mut snapshot);
+    let step = |name: &str, done| teumi_view::ToolEvent {
+        name: name.into(),
+        title: Some(format!("{name}.rs")),
+        done,
+        ..Default::default()
+    };
+    snapshot.live_tools = vec![step("read", true), step("edit", false)];
+    h.push(&snapshot);
+    h.wait_for("the answers", |s| s.contains("Yes, this once"));
+    assert!(h.screen().contains("Read read.rs"), "{}", h.screen());
+    assert!(!h.screen().contains("Changing"), "{}", h.screen());
+}
+
 /// Up, Down and Enter answer it too, and not under a flying hand.
 #[test]
 fn the_arrows_and_enter_answer_an_approval() {
