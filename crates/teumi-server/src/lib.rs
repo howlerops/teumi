@@ -26,6 +26,7 @@
 
 pub mod automations;
 pub mod dispatch;
+mod github;
 pub mod hub;
 pub mod pairing;
 pub mod rc;

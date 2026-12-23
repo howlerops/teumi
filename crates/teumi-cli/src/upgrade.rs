@@ -489,8 +489,9 @@ fn says(program: &Path, argument: &str) -> anyhow::Result<String> {
     let out = std::process::Command::new(program).arg(argument).output()?;
     if !out.status.success() {
         bail!(
-            "the downloaded {} does not run here: {}",
+            "the downloaded {} does not run here: it failed {argument} ({}) {}",
             program.file_name().unwrap_or_default().to_string_lossy(),
+            out.status,
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
@@ -1179,7 +1180,7 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(err.contains("failed --version"), "{err}");
+        assert!(err.contains("failed --version (exit status: 1)"), "{err}");
         assert_eq!(std::fs::read(current.join("teumi")).unwrap(), b"old teumi");
         assert_eq!(std::fs::read(current.join(APP_BIN)).unwrap(), b"old app");
         assert!(!current.join(format!("{APP_BIN}.bak")).exists());

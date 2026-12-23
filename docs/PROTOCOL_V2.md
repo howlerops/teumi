@@ -719,3 +719,23 @@ files, or the branch when there are none.
   user pins there stay in the client and go out as an ordinary message.
 
 On a tunnel both are Owner-only and refused on a share link.
+
+## 20. Pages and feedback
+
+All additive. `session_id` is absent before the first message of a client.
+
+- `PageReq { session_id?, page }` is answered to the asker by
+  `Page { title, text }`: lines of text, where a line that starts with `# ` is a
+  heading. Effect: the reader screen (the diff screen without notes). `page` is
+  `release_notes`: what the last ten releases changed, from GitHub.
+- `Feedback { session_id?, text }` prepares feedback about Teumi and posts
+  nothing. Answered by `FeedbackDraft { title, body, matches, can_post, note? }`:
+  exactly what would be posted, and up to four issues (`{ number, title, open }`)
+  that share its words. `note` says why it could not look. `can_post` is whether
+  the server's `gh` is signed in. Effect: a list to pick from.
+- `SendFeedback { session_id?, title, body, issue? }` posts it, as a comment on
+  `issue` or as a new issue, under the user's GitHub name. A client sends it
+  only for a row the user picked. Answered by a `Note` with the link. Without
+  `gh` the server opens the browser on the issue form, filled in.
+
+On a tunnel all three are Owner-only and refused on a share link.

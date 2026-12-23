@@ -21,7 +21,7 @@ use teumi_mobile_core::view::{
     SLASH_UNKNOWN_LABEL,
 };
 use teumi_mobile_core::{ApprovalModeWire, Effort, Phase, SandboxPolicy};
-use teumi_protocol::{CommandWire, MIN_CONTEXT_LIMIT};
+use teumi_protocol::{CommandWire, PageKind, MIN_CONTEXT_LIMIT};
 use teumi_view::slash::{slash_lookup, SLASH_COMMANDS};
 
 use crate::chat::{UiAction, WEB_CONTROLS};
@@ -139,6 +139,11 @@ pub fn local_entries() -> Vec<Entry> {
             about: Cow::Borrowed("cloud runs: github accounts, runs"),
         });
     } else {
+        entries.push(Entry {
+            name: Cow::Borrowed("restart"),
+            usage: Cow::Borrowed("/restart"),
+            about: Cow::Borrowed("start Teumi again in this session (installs a waiting update)"),
+        });
         entries.push(Entry {
             name: Cow::Borrowed("alerts"),
             usage: Cow::Borrowed("/alerts [on|off]"),
@@ -285,6 +290,11 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "rename" if args.is_empty() => usage("rename"),
         "rename" => UiAction::Rename(args.to_string()),
         "pin" => UiAction::TogglePin,
+        "restart" if !WEB_CONTROLS => match args {
+            "" => UiAction::Restart { now: false },
+            "now" => UiAction::Restart { now: true },
+            _ => usage("restart"),
+        },
         "alerts" if !WEB_CONTROLS => match args {
             "" => UiAction::Alerts(None),
             "on" => UiAction::Alerts(Some(true)),
@@ -338,6 +348,9 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "plan" => UiAction::Plan(plan_task(args)),
         "review" | "code-review" => UiAction::Review(args.to_string()),
         "diff" => UiAction::Nav(NavStep::OpenDiff(args.to_string())),
+        "release-notes" | "changelog" => UiAction::Nav(NavStep::OpenPage(PageKind::ReleaseNotes)),
+        "feedback" | "bug" if args.is_empty() => usage("feedback"),
+        "feedback" | "bug" => UiAction::Nav(NavStep::Feedback(args.to_string())),
         "btw" if args.is_empty() => UiAction::ShowSide(true),
         "btw" => UiAction::AskSide(args.to_string()),
         "subtask" if args.is_empty() => usage("subtask"),
@@ -719,6 +732,8 @@ mod tests {
         assert_eq!(run("/exit"), UiAction::Exit);
         assert_eq!(run("/clear"), UiAction::Clear);
         assert_eq!(run("/q"), UiAction::Exit);
+        assert_eq!(run("/restart"), UiAction::Restart { now: false });
+        assert_eq!(run("/restart now"), UiAction::Restart { now: true });
         assert_eq!(run("/login"), UiAction::Nav(NavStep::Open(Screen::Auth)));
         assert_eq!(run("/auth add"), UiAction::Nav(NavStep::Open(Screen::Auth)));
         assert_eq!(run("/auth openai"), UiAction::Nav(NavStep::AuthFor("openai".into())));
@@ -740,6 +755,9 @@ mod tests {
         assert_eq!(run("/goal"), UiAction::SetGoal(String::new()));
         assert_eq!(run("/agent reviewer"), UiAction::SetPersona("reviewer".into()));
         assert_eq!(run("/review"), UiAction::Review(String::new()));
+        assert_eq!(run("/changelog"), UiAction::Nav(NavStep::OpenPage(PageKind::ReleaseNotes)));
+        assert_eq!(run("/feedback it hangs"), UiAction::Nav(NavStep::Feedback("it hangs".into())));
+        assert!(matches!(run("/feedback"), UiAction::Notice(_)));
         assert_eq!(run("/diff main"), UiAction::Nav(NavStep::OpenDiff("main".into())));
         assert_eq!(run("/learn Fix Parser"), UiAction::Send("/learn Fix Parser".into()));
         assert_eq!(run("/code-review security 12"), UiAction::Review("security 12".into()));

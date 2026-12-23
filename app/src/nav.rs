@@ -24,8 +24,9 @@ use teumi_mobile_core::view::{
 };
 use teumi_mobile_core::view::{
     cloud_account_remove_text, credential_remove_confirm_text, find_model, model_matches,
-    ModelMatch, PersonaRowView, RewindRowView, SkillRowView, REWIND_BOTH_LABEL, REWIND_FILES_LABEL,
-    REWIND_TALK_LABEL, REWIND_TITLE, REWIND_WHAT_TITLE, SKILLS_TITLE, STYLE_TITLE,
+    FeedbackView, ModelMatch, PersonaRowView, RewindRowView, SkillRowView, REWIND_BOTH_LABEL,
+    REWIND_FILES_LABEL, REWIND_TALK_LABEL, REWIND_TITLE, REWIND_WHAT_TITLE, SKILLS_TITLE,
+    STYLE_TITLE,
 };
 use teumi_mobile_core::{
     phase_next, ApprovalModeWire, Effort, SandboxPolicy, ViewModelSnapshot, EFFORT_UNSET_LABEL,
@@ -33,7 +34,7 @@ use teumi_mobile_core::{
     SETTING_EFFORT_LABEL, SETTING_MODEL_LABEL, SETTING_PHASE_LABEL, SETTING_PROVIDER_LABEL,
     SETTING_RULES_LABEL, SETTING_SANDBOX_LABEL,
 };
-use teumi_protocol::AutomationWire;
+use teumi_protocol::{AutomationWire, PageKind};
 
 use crate::clock::Instant;
 
@@ -101,6 +102,10 @@ pub enum NavStep {
     OpenAgent(String),
     /// `/diff [what]`: open the diff screen and ask for that change.
     OpenDiff(String),
+    /// Read a page (`/release-notes`) on the diff's screen.
+    OpenPage(PageKind),
+    /// `/feedback <text>`: the list of where it could go.
+    Feedback(String),
     /// A tap on a line of the diff: select its row.
     DiffSelect(usize),
     /// The next (1) or the previous (-1) file of the diff.
@@ -269,7 +274,16 @@ pub enum PickerKind {
     /// The answer to that: conversation, files or both, back to before the
     /// log event `at`.
     RewindWhat { at: u64 },
+    /// Where feedback goes (`/feedback`): an issue that says the same, a new
+    /// one, or nowhere.
+    Feedback,
 }
+
+/// App copy: `/feedback`.
+pub const FEEDBACK_TITLE: &str = "feedback about Teumi";
+pub const FEEDBACK_LOOKING: &str = "looking for issues that say the same...";
+pub const FEEDBACK_PUBLIC: &str = "Public on GitHub, under your name there, exactly this:";
+pub const FEEDBACK_CANCEL_LABEL: &str = "do not send it";
 
 /// One picker row: its label, whether it is the current value (drawn with a
 /// dot), whether Enter may pick it, and the action Enter sends.
@@ -278,6 +292,7 @@ pub struct PickerRow {
     pub label: String,
     pub current: bool,
     pub enabled: bool,
+    /// `None` closes the picker and does nothing else.
     pub action: Option<UiAction>,
 }
 
@@ -295,6 +310,8 @@ pub struct PickerNow {
     pub styles: Vec<PersonaRowView>,
     pub skills: Vec<SkillRowView>,
     pub rewinds: Vec<RewindRowView>,
+    /// The feedback to place, once the server has looked for issues like it.
+    pub feedback: Option<FeedbackView>,
 }
 
 /// The theme change the view applies once: `seq` rises by one per change, and
@@ -318,7 +335,23 @@ pub fn picker_title(kind: PickerKind) -> &'static str {
         PickerKind::Skills => SKILLS_TITLE,
         PickerKind::Rewind => REWIND_TITLE,
         PickerKind::RewindWhat { .. } => REWIND_WHAT_TITLE,
+        PickerKind::Feedback => FEEDBACK_TITLE,
     }
+}
+
+/// Above `/feedback`'s rows: the text that would go out, word for word.
+fn feedback_note(draft: Option<&FeedbackView>, error: Option<&str>) -> String {
+    /// So that the rows stay on the screen.
+    const SHOWN: usize = 700;
+    let Some(draft) = draft else {
+        return error.unwrap_or(FEEDBACK_LOOKING).to_string();
+    };
+    let mut out = format!("{FEEDBACK_PUBLIC}\n\n{}\n\n", draft.title);
+    out.push_str(&teumi_view::short(&draft.body, SHOWN));
+    if !draft.note.is_empty() {
+        out.push_str(&format!("\n\n({})", draft.note));
+    }
+    out
 }
 
 /// The rows of one picker, with the current value marked. Agent lists the
@@ -445,6 +478,31 @@ pub fn picker_rows(kind: PickerKind, now: &PickerNow) -> Vec<PickerRow> {
             row(label.to_string(), false, UiAction::Rewind { at, conversation, files })
         })
         .collect(),
+        PickerKind::Feedback => now
+            .feedback
+            .iter()
+            .flat_map(|draft| {
+                let there = if draft.can_post { "" } else { " in the browser" };
+                let matches = draft.matches.iter().map(move |issue| {
+                    let closed = if issue.open { "" } else { " (closed)" };
+                    let label = if draft.can_post { "add it to" } else { "open" };
+                    row(
+                        format!("{label} #{}{closed}{there}: {}", issue.number, issue.title),
+                        false,
+                        UiAction::SendFeedback(Some(issue.number)),
+                    )
+                });
+                matches.chain([
+                    row(format!("post a new issue{there}"), false, UiAction::SendFeedback(None)),
+                    PickerRow {
+                        label: FEEDBACK_CANCEL_LABEL.to_string(),
+                        current: false,
+                        enabled: true,
+                        action: None,
+                    },
+                ])
+            })
+            .collect(),
         PickerKind::Theme => CHOICES
             .into_iter()
             .map(|choice| {
@@ -879,6 +937,7 @@ pub struct Nav {
     skills: Vec<SkillRowView>,
     skills_note: String,
     /// The `/rewind` rows, and the line above them.
+    feedback: Option<FeedbackView>,
     rewinds: Vec<RewindRowView>,
     rewind_note: String,
     diff: crate::diff::DiffState,
@@ -1140,6 +1199,7 @@ impl Nav {
         self.skills_note = snapshot.skills_note.clone();
         self.rewinds = snapshot.rewinds.clone();
         self.rewind_note = snapshot.rewind_note.clone();
+        self.feedback = snapshot.feedback.clone();
         // The core's rows (text and summary): this session's background
         // commands, then the task sessions, whose branch comes from the
         // session list.
@@ -1721,6 +1781,20 @@ impl Nav {
                 self.diff.open();
                 return vec![UiAction::Diff(what)];
             }
+            NavStep::OpenPage(page) => {
+                if self.top() != Screen::Diff {
+                    self.push(Screen::Diff);
+                }
+                self.selected = 0;
+                self.diff.open_page();
+                return vec![UiAction::Page(page)];
+            }
+            NavStep::Feedback(text) => {
+                self.apply(NavStep::OpenPicker(PickerKind::Feedback));
+                self.feedback = None;
+                self.last_error = None;
+                return vec![UiAction::Feedback(text)];
+            }
             NavStep::DiffSelect(row) if self.top() == Screen::Diff && self.form.is_none() => {
                 self.selected = row.min(self.list_len().saturating_sub(1));
             }
@@ -1804,7 +1878,7 @@ impl Nav {
                     (FormKind::Automation, Screen::Automations)
                         | (FormKind::Task, Screen::Tasks)
                         | (FormKind::DiffNote, Screen::Diff)
-                ) && (kind != FormKind::DiffNote || !self.diff.is_empty());
+                ) && (kind != FormKind::DiffNote || self.diff.takes_notes());
                 if fits {
                     let mut form = Form::new(kind);
                     if kind == FormKind::DiffNote {
@@ -2086,8 +2160,8 @@ impl Nav {
             }
             NavStep::PickRow(index) if self.top() == Screen::Picker => {
                 let rows = self.visible_picker();
-                let picked = rows.get(index).filter(|r| r.enabled).and_then(|r| r.action.clone());
-                if let (Some(action), Some(PickerKind::Skills)) = (&picked, self.picker) {
+                let picked = rows.get(index).filter(|r| r.enabled).map(|r| r.action.clone());
+                if let (Some(Some(action)), Some(PickerKind::Skills)) = (&picked, self.picker) {
                     // The list stays open: the server's answer turns the row.
                     self.selected = index;
                     return vec![action.clone()];
@@ -2100,8 +2174,10 @@ impl Nav {
                     self.filter.clear();
                     self.selected = 0;
                     return match action {
-                        UiAction::Nav(step) => self.apply(step),
-                        other => vec![other],
+                        Some(UiAction::Nav(step)) => self.apply(step),
+                        Some(other) => vec![other],
+                        // The row that picks nothing.
+                        None => Vec::new(),
                     };
                 }
             }
@@ -2171,9 +2247,14 @@ impl Nav {
     /// list goes on past the rows on screen.
     fn picker_note(&self, rows: usize) -> String {
         let mut parts = Vec::new();
+        let feedback;
         let note = match self.picker {
             Some(PickerKind::Skills) => &self.skills_note,
             Some(PickerKind::Rewind) => &self.rewind_note,
+            Some(PickerKind::Feedback) => {
+                feedback = feedback_note(self.feedback.as_ref(), self.last_error.as_deref());
+                &feedback
+            }
             _ => "",
         };
         if !note.is_empty() {
@@ -2197,6 +2278,7 @@ impl Nav {
             styles: self.styles.clone(),
             skills: self.skills.clone(),
             rewinds: self.rewinds.clone(),
+            feedback: self.feedback.clone(),
         }
     }
 
@@ -3684,6 +3766,51 @@ mod picker_tests {
         assert!(!view.picker[1].enabled);
         assert!(nav.apply(NavStep::PickRow(1)).is_empty());
         assert_eq!(nav.top(), Screen::Picker);
+    }
+
+    #[test]
+    fn feedback_shows_what_goes_out_and_goes_only_where_it_is_picked() {
+        let mut nav = Nav::default();
+        nav.observe(&ViewModelSnapshot::default());
+        let asked = nav.apply(NavStep::Feedback("copy fails".into()));
+        assert_eq!(asked, [UiAction::Feedback("copy fails".into())]);
+        assert_eq!(nav.view().picker_note, FEEDBACK_LOOKING);
+        assert!(nav.view().picker.is_empty(), "nothing to press while it looks");
+
+        let draft = FeedbackView {
+            title: "copy fails".into(),
+            body: "copy fails\n\nTeumi 1".into(),
+            matches: vec![teumi_protocol::FeedbackMatch {
+                number: 7,
+                title: "Copy".into(),
+                open: false,
+            }],
+            can_post: true,
+            note: String::new(),
+        };
+        let shown = |draft: &FeedbackView| ViewModelSnapshot {
+            feedback: Some(draft.clone()),
+            ..Default::default()
+        };
+        nav.observe(&shown(&draft));
+        let view = nav.view();
+        assert!(view.picker_note.contains(&draft.body), "{}", view.picker_note);
+        let labels: Vec<&str> = view.picker.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["add it to #7 (closed): Copy", "post a new issue", FEEDBACK_CANCEL_LABEL]
+        );
+        assert!(nav.apply(NavStep::PickRow(2)).is_empty(), "the last row sends nothing");
+        assert_eq!(nav.top(), Screen::Chat);
+        nav.apply(NavStep::Feedback("copy fails".into()));
+        nav.observe(&shown(&draft));
+        assert_eq!(nav.apply(NavStep::PickRow(0)), [UiAction::SendFeedback(Some(7))]);
+        assert_eq!(nav.top(), Screen::Chat);
+
+        let mut nav = Nav::default();
+        nav.apply(NavStep::Feedback("copy fails".into()));
+        nav.observe(&shown(&FeedbackView { can_post: false, ..draft }));
+        assert!(nav.view().picker[1].label.ends_with("in the browser"));
     }
 
     #[test]

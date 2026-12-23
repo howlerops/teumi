@@ -174,11 +174,18 @@ inlined as documents. PDF extraction uses `pdftotext` (`brew install poppler`).
 
 ## Upgrade
 
+Teumi updates itself. Starting it also looks for a newer release in the
+background, at most once a day, downloads it and checks it. The next start
+installs it; `/restart` does so at once and keeps the session. Nothing is
+replaced while it runs. `[update] auto = false` or `TEUMI_NO_UPDATE=1` turns
+this off. A Homebrew install only says when there is something new, and a build
+from source is left alone. `/release-notes` shows what the last versions changed.
+
 ```sh
 teumi upgrade
 ```
 
-Checks the latest GitHub release, downloads the platform archive and installs
+does it now (on a Homebrew install it runs `brew upgrade`). It checks the latest GitHub release, downloads the platform archive and installs
 both binaries it ships, `teumi` and `teumi-app-tui`, next to the running `teumi`.
 Previous files are kept as `teumi.bak` and `teumi-app-tui.bak`. Both binaries must
 be in the archive and the new `teumi` must run before anything is replaced, and a
@@ -190,7 +197,7 @@ a digest mismatch aborts the upgrade and leaves the installed binaries untouched
 This catches a corrupted or truncated download and an archive replaced without the
 manifest changing. It does NOT protect against an attacker who can replace both the
 archive and `SHA256SUMS` in the release; that needs signed releases, which this project
-does not have yet. Downgrades are refused, and redirects are followed only to https.
+does not have yet. The same checks hold for an update that downloads itself. Downgrades are refused, and redirects are followed only to https.
 When the latest release is the version already running but `teumi-app-tui` cannot
 be found, `teumi upgrade` installs that release again to repair the install.
 
@@ -617,6 +624,9 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/skills` | what each skill costs in tokens; Enter keeps one from the model (saved for every session), `/skill-name` still runs it |
   | `/style [name]` | how answers are written: `concise`, `explanatory`, `learning`, or your own `output-styles/*.md` |
   | `/reload` | read config, agents, skills and MCP servers again without a restart |
+  | `/restart` | terminal only: start Teumi again in this session, with its settings; installs an update that waits. It does not cut off a running task, and asks before it stops background commands |
+  | `/release-notes` | what the last versions of Teumi changed |
+  | `/feedback <text>` | tell Teumi's makers. It looks for issues on GitHub that say the same, shows exactly what would be posted, and posts nothing until you pick: add it to one of them, or open a new one. Uses your `gh` sign-in, else your browser |
   | `/alerts on\|off` | terminal only: a desktop notification or the bell when a turn ends or needs you while you are in another window |
 
   The web bundle needs the NSH CLI (0.6.0), the wasm32 target and wasm-bindgen CLI 0.2.130:

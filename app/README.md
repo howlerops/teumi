@@ -283,6 +283,16 @@ takes it off, `s` sends the notes as one message. On the web a tap selects a
 line and the controls under the rows do the rest. Leaving with unsent notes
 asks first.
 
+`/release-notes` opens a page on the same screen, wrapped to the terminal and
+without notes. `/feedback <text>` opens a list: the issues that may say the same,
+a new issue, or nothing. Above it is the exact text; only a picked row posts.
+
+`/restart` (terminal) leaves and becomes `teumi app` again on the same session.
+A server of the window's own forgets a session's settings, so the ones changed
+in it travel along (`TEUMI_RESTART_CONFIG`). It waits for a running task, and
+background commands need `/restart now`. An update that waits next to `teumi`
+shows in the empty composer's hint.
+
 `/init` and `/learn [title]` are skills the server runs. Task commands: `/plan
 <task>` submits the canned task text the old terminal sent (shared in
 `mobile/rust-core` `view.rs`); `/plan <task>` switches to the plan phase and

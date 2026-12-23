@@ -1,9 +1,11 @@
-//! A unified diff as rows a client can show, walk and pin notes on.
+//! A unified diff as rows a client can show, walk and pin notes on, and a
+//! page of text as the same rows, without the notes.
 
 /// What a row is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffKind {
-    /// A changed file; the text is its path and its counts.
+    /// A changed file; the text is its path and its counts. On a page, a
+    /// heading.
     File,
     /// Where the next lines are in the file.
     Hunk,
@@ -12,6 +14,8 @@ pub enum DiffKind {
     Removed,
     /// Something git says about the file, or a part that is not shown.
     Info,
+    /// A line of a page.
+    Text,
 }
 
 /// One row of a diff.
@@ -34,6 +38,28 @@ pub struct DiffView {
     pub rows: Vec<DiffRow>,
     /// The end is missing: the change is longer than is shown.
     pub cut: bool,
+    /// Text to read: no change, and nothing to pin a note on.
+    pub page: bool,
+}
+
+/// Read a page: a line that starts with `#` is a heading.
+pub fn page_rows(text: &str) -> Vec<DiffRow> {
+    text.trim_end()
+        .lines()
+        .map(|line| {
+            let heading = line.trim_start_matches('#').strip_prefix(' ');
+            let (kind, text) = match heading {
+                Some(heading) if line.starts_with('#') => (DiffKind::File, heading),
+                _ => (DiffKind::Text, line),
+            };
+            DiffRow {
+                kind,
+                path: String::new(),
+                line: None,
+                text: text.replace('\t', "    "),
+            }
+        })
+        .collect()
 }
 
 /// Read a `git diff`.
@@ -154,7 +180,9 @@ pub fn diff_row_text(row: &DiffRow) -> String {
         DiffKind::Added => '+',
         DiffKind::Removed => '-',
         DiffKind::Context => ' ',
-        DiffKind::File | DiffKind::Hunk | DiffKind::Info => return row.text.clone(),
+        DiffKind::File | DiffKind::Hunk | DiffKind::Info | DiffKind::Text => {
+            return row.text.clone()
+        }
     };
     let line = row.line.map(|line| line.to_string()).unwrap_or_default();
     format!("{line:>5} {sign}{}", row.text)
@@ -235,6 +263,17 @@ Binary files a/logo.png and b/logo.png differ
         assert_eq!(diff_row_text(&rows[4]), "    4 +    new");
         assert_eq!(git_line_path("diff --git a/my file b/my file"), "my file");
         assert!(diff_rows("").is_empty());
+    }
+
+    #[test]
+    fn a_page_is_headings_and_lines() {
+        let rows = page_rows("# v1\n- a #1\n#2 is no heading\n\n");
+        let said: Vec<(DiffKind, &str)> = rows.iter().map(|r| (r.kind, r.text.as_str())).collect();
+        use DiffKind::*;
+        assert_eq!(
+            said,
+            [(File, "v1"), (Text, "- a #1"), (Text, "#2 is no heading")]
+        );
     }
 
     #[test]
