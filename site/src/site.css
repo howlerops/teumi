@@ -72,6 +72,13 @@ button{cursor:pointer}
 .hunt li.bitten h3{text-decoration:line-through;text-decoration-thickness:4px;text-decoration-color:var(--fox)}
 .how{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin:auto 0 0}
 .how a{font-weight:600}
+.more{background:var(--panel);padding-block:clamp(56px,7vw,100px)}
+.top-line{display:flex;gap:20px 40px;justify-content:space-between;align-items:end;flex-wrap:wrap;margin-bottom:36px}.top-line p{margin:12px 0 0;font-size:19px}
+.dens{columns:3 320px;column-gap:clamp(28px,4vw,64px)}.dens section{break-inside:avoid;padding-bottom:34px}
+.dens h3{display:flex;align-items:end;gap:12px;border-bottom:4px solid var(--line);padding-bottom:8px;margin-bottom:12px}.dens h3 a{color:inherit;text-decoration:none}.dens h3 a:hover{text-decoration:underline;text-decoration-thickness:3px}.dens h3 img{order:2;margin-left:auto;margin-bottom:-8px}.dens section:hover h3 img{animation:hop .5s steps(4)}
+.dens ul{list-style:none;margin:0;padding:0}.dens li{padding:5px 8px;margin-inline:-8px;line-height:1.5}.dens code,.dens b{margin-right:4px}.dens :not(pre)>code{background:var(--bg);font-weight:600}
+.dens li.found{background:var(--gold);color:#1b1626}.dens li.found code{background:#1b1626;color:var(--gold)}
+.dens i,.how i{font:600 13px/1 Figtree,sans-serif;background:var(--hydra);color:light-dark(#fff,#15111f);padding:3px 7px;white-space:nowrap}
 .show{background:#2c1f55;color:#f3eefb;padding-block:clamp(56px,7vw,100px)}
 .show>.band{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,7fr);gap:clamp(28px,5vw,72px);align-items:start}
 .show .intro p{margin:16px 0 24px;color:#d3c8ec}

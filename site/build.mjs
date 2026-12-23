@@ -80,6 +80,7 @@ const GROUPS = {
   'Cost and health': 'usage report debug release-notes feedback',
   'The app itself': 'auth settings reload restart theme statusline alerts reasoning help exit',
 };
+let commands;
 function slashTable() {
   const rust = (f, from, to) => { const t = read(join(here, '..', f)), a = t.indexOf(from); if (a < 0) throw new Error(`commands page: ${f} has changed`); return t.slice(a, to ? t.indexOf(to, a) : undefined); };
   const text = '(?:Cow::Borrowed\\(\\s*)?"((?:[^"\\\\]|\\\\.)*)"', found = {};
@@ -96,11 +97,26 @@ function slashTable() {
   found.mode.about = found.mode.about.replace(' (default ask)', ', yolo unless you change it');
   const placed = Object.values(GROUPS).flatMap((g) => g.split(' ')), odd = Object.keys(found).filter((n) => !placed.includes(n)).concat(placed.filter((n) => !found[n]));
   if (odd.length) throw new Error(`commands page: put these in a group, or take them out: ${odd.join(', ')}`);
+  commands = new Set(Object.keys(found));
   const cell = (t) => t.replace(/\\"/g, '"').replace(/\|/g, '\\|');
   return Object.entries(GROUPS).map(([g, names]) => `## ${g}\n\n| Command | What it does |\n|---|---|\n` + names.split(' ').map((n) => {
     const c = found[n], u = cell(c.usage), about = cell(c.about), t = u.includes('`') ? '``' : '`';
     return `| ${t}${u}${t} | ${about[0].toUpperCase() + about.slice(1)}${c.also.length ? `. Also ${c.also.map((x) => '`/' + x + '`').join(', ')}` : ''} |`;
   }).join('\n')).join('\n\n');
+}
+
+// The front page's long list, from src/more.txt.
+function moreList() {
+  const groups = [];
+  for (const line of read(src('more.txt')).split('\n')) {
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('== ')) { const [title, art, page] = line.slice(3).split(' | '); groups.push({ title, art, page, items: [] }); continue; }
+    const next = line[0] === '+', [name, about] = line.slice(next ? 1 : 0).split(' | '), slash = name.match(/^\/([a-z-]+)/)?.[1];
+    if (slash && commands.has(slash) === next) throw new Error(`more.txt: ${name} is ${next ? 'in the program now, so take its "+" off' : 'not a command'}`);
+    const typed = /^(\/|--|@|Enter|Alt|Ctrl|F\d)/.test(name);
+    groups.at(-1).items.push(`<li>${typed ? `<code>${esc(name)}</code>` : `<b>${esc(name)}</b>`} ${esc(about)}${next ? ' <i>Next version</i>' : ''}</li>`);
+  }
+  return groups.map((g) => `<section><h3>{{art:${g.art}:1}}<a href="@${g.page}">${esc(g.title)}</a></h3><ul>${g.items.join('')}</ul></section>`).join('\n');
 }
 
 function loadDocs() {
@@ -177,7 +193,7 @@ ${egg(out.html, name)}</article><nav class="next" aria-label="Previous and next 
   const shell = (p, body, extra, inline) => layout
     .replace('{{title}}', () => esc(p.title)).replace('{{about}}', () => esc(p.about)).replace('{{kind}}', () => p.kind)
     .replace('{{head}}', () => extra.head).replace('{{scripts}}', () => extra.scripts).replace('{{body}}', () => body)
-    .replaceAll('{{toys}}', () => TOYS).replace('{{shots}}', () => gallery(inline));
+    .replaceAll('{{toys}}', () => TOYS).replace('{{shots}}', () => gallery(inline)).replace('{{more}}', moreList).replace('{{commands}}', () => commands.size);
 
   const dist = join(here, 'dist'), files = {};
   for (const p of pages) {

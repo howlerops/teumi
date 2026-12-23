@@ -14,6 +14,7 @@ It needs Node 18 or newer (20 or newer on Linux, to rebuild as you save).
 | File | What it is |
 |---|---|
 | `src/home.html` | the front page |
+| `src/more.txt` | the front page's list of everything else Teumi can do; `+` marks the next version |
 | `src/docs/*.md` | the docs, one file per page; the menu is `MENU` in `build.mjs` |
 | `src/sprites.txt` | all the pixel art, one letter per pixel |
 | `src/base.js` | what the other scripts share: sprites, day and night, tabs, copy |

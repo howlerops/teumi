@@ -38,6 +38,20 @@ openMenu.addEventListener('change', setMenu); setMenu();
   }
 }
 
+// ---- "Sniff one out": the light hops around the long list and stops on something -------
+{
+  const go = $('#sniff'), all = $$('.more li'); let busy;
+  if (go) go.onclick = () => {
+    clearTimeout(busy); let left = quiet() ? 1 : 12;
+    const hop = () => {
+      const last = $('.more li.found'), pick = all.filter((x) => x !== last)[Math.random() * (all.length - 1) | 0]; last?.classList.remove('found'); pick.classList.add('found');
+      if (--left) { sfx('land'); busy = setTimeout(hop, 60 + (12 - left) * 14); return; }
+      pick.scrollIntoView({ block: 'nearest', behavior: quiet() ? 'auto' : 'smooth' }); sfx('pet'); burstAt($('code, b', pick), { n: 14, colors: 'YFyw', spread: 60 });
+    };
+    hop();
+  };
+}
+
 // ---- the race: bars grow when they come into view ---------------------------------
 {
   const race = $('.race');

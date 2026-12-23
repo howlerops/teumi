@@ -26,6 +26,8 @@ No unwrap outside tests: return the error with `?`.
 - `on` is where to look: `edit`, `command` or `answer`.
 - `files` keeps an edit rule to certain files.
 
+> fox: The next version has a `/rules` command, so you won't write this file by hand. You say the rule in plain words, see the pattern that would catch it, and save it for one project or for all of them.
+
 The edit doesn't happen, and Teumi reads your words instead. Each rule speaks once per job, so one that doesn't fit can't block the work. For things that must never happen, use a [deny rule](@safety#rules-that-hold-in-every-mode).
 
 ## Teach it a skill
