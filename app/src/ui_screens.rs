@@ -13,17 +13,16 @@ use nsh_core::element::input;
 use nsh_core::prelude::*;
 use teumi_mobile_core::view::{
     AGENT_ENDED_LABEL, AGENT_KILL_LABEL, AGENT_NONE_LABEL, AGENT_OPEN_LABEL, APPROVER_LABEL,
-    AUTH_KEY_HINT, AUTH_KEY_PLACEHOLDER, AUTH_NO_PROVIDERS_LABEL, AUTH_ROW_KEY_LABEL,
-    AUTH_ROW_REUSE_LABEL, AUTH_ROW_SIGN_IN_LABEL, AUTOMATIONS_EMPTY_LABEL,
-    AUTOMATIONS_NO_MATCH_LABEL, AUTOMATION_ADD_LABEL, CLOUD_ACCOUNTS_EMPTY_LABEL,
-    CLOUD_ACCOUNTS_LABEL, CLOUD_ACCOUNT_ADD_LABEL, CLOUD_ACCOUNT_PICK_LABEL, CLOUD_BRANCH_LABEL,
-    CLOUD_NO_ACCOUNT_LABEL, CLOUD_OPEN_LABEL, CLOUD_REPOS_EMPTY_LABEL, CLOUD_REPO_PICK_LABEL,
-    CLOUD_RUNS_EMPTY_LABEL, CLOUD_RUNS_LABEL, CLOUD_RUN_LABEL, CLOUD_START_LABEL, CLOUD_STOP_LABEL,
-    CLOUD_TOKEN_HINT, CLOUD_TOKEN_PLACEHOLDER, CLOUD_WAKE_LABEL, CONFIRM_NO_LABEL,
-    CONFIRM_YES_LABEL, COPIED_LABEL, COPY_LABEL, DELETE_LABEL, MODELS_EMPTY_LABEL,
-    NO_INVITES_LABEL, PIN_LABEL, PUSH_LABEL, REMOVE_LABEL, REVOKE_LABEL, SAVE_DEFAULT_LABEL,
-    SHARE_LABEL, TASKS_EMPTY_LABEL, TASKS_NO_MATCH_LABEL, TASK_NEW_LABEL, UNPIN_LABEL,
-    VAULT_NOTE_LABEL, VIEWER_LABEL,
+    AUTH_NO_PROVIDERS_LABEL, AUTH_ROW_KEY_LABEL, AUTH_ROW_REUSE_LABEL, AUTH_ROW_SIGN_IN_LABEL,
+    AUTOMATIONS_EMPTY_LABEL, AUTOMATIONS_NO_MATCH_LABEL, AUTOMATION_ADD_LABEL,
+    CLOUD_ACCOUNTS_EMPTY_LABEL, CLOUD_ACCOUNTS_LABEL, CLOUD_ACCOUNT_ADD_LABEL,
+    CLOUD_ACCOUNT_PICK_LABEL, CLOUD_BRANCH_LABEL, CLOUD_NO_ACCOUNT_LABEL, CLOUD_OPEN_LABEL,
+    CLOUD_REPOS_EMPTY_LABEL, CLOUD_REPO_PICK_LABEL, CLOUD_RUNS_EMPTY_LABEL, CLOUD_RUNS_LABEL,
+    CLOUD_RUN_LABEL, CLOUD_START_LABEL, CLOUD_STOP_LABEL, CLOUD_TOKEN_HINT,
+    CLOUD_TOKEN_PLACEHOLDER, CLOUD_WAKE_LABEL, CONFIRM_NO_LABEL, CONFIRM_YES_LABEL, COPIED_LABEL,
+    COPY_LABEL, DELETE_LABEL, MODELS_EMPTY_LABEL, NO_INVITES_LABEL, PIN_LABEL, PUSH_LABEL,
+    REMOVE_LABEL, REVOKE_LABEL, SAVE_DEFAULT_LABEL, SHARE_LABEL, TASKS_EMPTY_LABEL,
+    TASKS_NO_MATCH_LABEL, TASK_NEW_LABEL, UNPIN_LABEL, VAULT_NOTE_LABEL, VIEWER_LABEL,
 };
 use teumi_mobile_core::{
     FILTER_LABEL, NEW_SESSION_LABEL, SESSIONS_EMPTY_LABEL, SESSIONS_NO_MATCH_LABEL,
@@ -34,10 +33,10 @@ use crate::chat::UiAction;
 use crate::help::{shown_tabs, HELP_VISIBLE};
 use crate::nav::{NavStep, NavView, Screen};
 use crate::screens::{
-    auth_progress, has_control, send_key, send_token, AUTH_SLOTS, AUTOMATION_SLOTS,
-    CLOUD_ACCOUNT_SLOTS, CLOUD_REPO_SLOTS, CLOUD_RUN_SLOTS, FORM_CANCEL_LABEL, FORM_SAVE_LABEL,
-    FORM_SLOTS, INVITE_SLOTS, JOB_OUTPUT_SLOTS, MODEL_SLOTS, MONO_STACK, PICKER_CURRENT,
-    PICKER_SLOTS, SESSION_SLOTS, SETTING_SLOTS, TASK_CONTROLS, TASK_SLOTS,
+    auth_progress, has_control, key_placeholder, key_title, send_key, send_token, AUTH_SLOTS,
+    AUTOMATION_SLOTS, CLOUD_ACCOUNT_SLOTS, CLOUD_REPO_SLOTS, CLOUD_RUN_SLOTS, FORM_CANCEL_LABEL,
+    FORM_SAVE_LABEL, FORM_SLOTS, INVITE_SLOTS, JOB_OUTPUT_SLOTS, MODEL_SLOTS, MONO_STACK,
+    PICKER_CURRENT, PICKER_SLOTS, SESSION_SLOTS, SETTING_SLOTS, TASK_CONTROLS, TASK_SLOTS,
 };
 use crate::ui::{self, tok, Size, Tone, Variant};
 
@@ -57,6 +56,7 @@ pub(crate) fn settings(
     }
     let push_actions = actions.clone();
     let share_actions = actions.clone();
+    let key_actions = actions.clone();
     let push =
         when(move || nav.with(|n| n.push.is_some()), move || push_row(nav, push_actions.clone()));
     view()
@@ -66,6 +66,10 @@ pub(crate) fn settings(
         .child(when(
             move || nav.with(|n| n.share.is_some()),
             move || share_section(nav, share_actions.clone()),
+        ))
+        .child(when(
+            move || nav.with(|n| n.secret_key.is_some()),
+            move || key_entry(nav, key_actions.clone()),
         ))
         .child(confirm(nav, actions))
 }
@@ -373,7 +377,7 @@ fn key_entry(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl I
         .masked(true)
         .auto_focus(true)
         .submit_behavior(SubmitBehavior::Submit)
-        .placeholder(AUTH_KEY_PLACEHOLDER)
+        .placeholder(key_placeholder(nav))
         .value(move || key.get())
         .on_change(move |s: &str| key.set(s.to_string()))
         .on_submit(move |s: &str| {
@@ -386,22 +390,11 @@ fn key_entry(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl I
         send_key(&press, nav, &value);
     })
     .w_full();
-    let title = move || {
-        nav.with(|n| {
-            let label = n
-                .auth_key
-                .as_ref()
-                .and_then(|id| n.auth.iter().find(|r| &r.id == id))
-                .map(|r| r.label.clone())
-                .unwrap_or_default();
-            format!("{label}: {AUTH_KEY_HINT}")
-        })
-    };
     ui::card(ui::card_content(
         view()
             .flex_col()
             .gap(px(12.0))
-            .child(ui::caption(title))
+            .child(ui::caption(move || key_title(nav)))
             .child(ui::text_field("", "", field))
             .child(save),
     ))

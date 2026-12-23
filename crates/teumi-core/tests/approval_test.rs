@@ -524,3 +524,99 @@ async fn path_outside_working_dir_records_nothing() {
         );
     }
 }
+
+/// A command the user allowed for good runs where the mode would ask. The
+/// deny list and the deny mode still win, and so does a rule that says to
+/// ask.
+#[tokio::test]
+async fn a_remembered_command_runs_without_asking_and_yields_to_deny() {
+    struct Bash(AtomicUsize);
+    #[async_trait]
+    impl Tool for Bash {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "bash".into(),
+                description: "stub bash".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        async fn execute(&self, _args: serde_json::Value, _ctx: &ToolCtx) -> Result<ToolOutcome> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutcome::ok("ran"))
+        }
+    }
+    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let remembered = teumi_core::remembered::RememberedCommands::of_home(home.path());
+    remembered.remember(project.path(), "cargo test").unwrap();
+    let ask = teumi_core::permissions::RuleSet::new(vec![teumi_core::permissions::Rule::parse(
+        teumi_core::permissions::RuleEffect::Ask,
+        "bash(cargo test*)",
+    )
+    .unwrap()]);
+    for (what, mode, deny, rules, command, runs) in [
+        (
+            "remembered",
+            ApprovalMode::Ask,
+            vec![],
+            Default::default(),
+            "cargo test -p core",
+            1,
+        ),
+        (
+            "another command",
+            ApprovalMode::Ask,
+            vec![],
+            Default::default(),
+            "cargo publish",
+            0,
+        ),
+        (
+            "more behind it",
+            ApprovalMode::Ask,
+            vec![],
+            Default::default(),
+            "cargo test; rm -rf target",
+            0,
+        ),
+        (
+            "deny mode",
+            ApprovalMode::Deny,
+            vec![],
+            Default::default(),
+            "cargo test",
+            0,
+        ),
+        (
+            "deny list",
+            ApprovalMode::Ask,
+            vec!["bash".to_string()],
+            Default::default(),
+            "cargo test",
+            0,
+        ),
+        ("ask rule", ApprovalMode::Ask, vec![], ask, "cargo test", 0),
+    ] {
+        let bash = Arc::new(Bash(AtomicUsize::new(0)));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::clone(&bash) as Arc<dyn Tool>);
+        let mut call = call_response("c1", "bash");
+        call.tool_calls[0].arguments = json!({ "command": command });
+        let provider = Arc::new(MockProvider::new().then_response(call).then_text("done"));
+        let mut engine = engine(
+            provider,
+            ApprovalPolicy {
+                rules,
+                mode,
+                mode_defaulted: false,
+                non_interactive: true,
+                allow: Vec::new(),
+                deny,
+            },
+            Arc::new(registry),
+        );
+        engine.config.working_dir = project.path().to_path_buf();
+        engine.config.remembered = remembered.clone();
+        engine.run_task("test it").await.unwrap();
+        assert_eq!(bash.0.load(Ordering::SeqCst), runs, "{what}");
+    }
+}

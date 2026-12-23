@@ -936,6 +936,11 @@ fn apply(client: &RemoteClient, action: UiAction) {
                 client.set_tool_lists(None, Some(list))
             }
         }
+        UiAction::SetSecret(secret) => {
+            with_session(client, |s| client.set_secret(s, &secret.provider, Some(&secret.key)))
+        }
+        UiAction::ForgetSecret(name) => with_session(client, |s| client.set_secret(s, &name, None)),
+        UiAction::ForgetCommand(entry) => client.forget_command(entry),
         UiAction::MergeTask(session) => client.merge_task(session, None),
         UiAction::JobOutput(job) => client.job_output(job),
         UiAction::StopJob(job) => client.stop_job(job),
@@ -1066,17 +1071,18 @@ const SHARE_TITLE: &str = "teumi session";
 
 /// Runs a call that needs the attached session. With none, the shared
 /// no-session word is the snapshot's error (the call is refused locally).
-/// The credentials actions (sign in, save a key, remove a provider) and the
-/// ones that restrict what a run may do (approval mode, plan phase, sandbox,
-/// tool lists). The server takes them for a session, and a fresh launch has
-/// none until the first message. The driver holds them and starts a session
-/// for them instead of refusing: `shift+tab` before the first message must
-/// count for that message.
+/// The credentials actions (sign in, save a key or a secret, remove a
+/// provider) and the ones that restrict what a run may do (approval mode, plan
+/// phase, sandbox, tool lists). The server takes them for a session, and a
+/// fresh launch has none until the first message. The driver holds them and
+/// starts a session for them instead of refusing: `shift+tab` before the first
+/// message must count for that message.
 fn needs_session(action: &UiAction) -> bool {
     matches!(
         action,
         UiAction::AuthStart(_)
             | UiAction::SetKey(_)
+            | UiAction::SetSecret(_)
             | UiAction::AuthRemove(_)
             | UiAction::AuthReuse(_)
             | UiAction::SetApprovalMode(_)

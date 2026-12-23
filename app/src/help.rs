@@ -319,8 +319,8 @@ pub fn bindings() -> Vec<Binding> {
             expect: || Routed::Scroll(ScrollStep::Top),
         },
         Binding {
-            label: "y / a / s / n",
-            what: "decide the pending approval",
+            label: "y / a / s / c / n",
+            what: "decide the pending approval (c when it is offered)",
             key: Key::Char('y'),
             chord: false,
             alt: false,

@@ -622,6 +622,87 @@ async fn allow_tool_covers_that_tool_for_the_session_only() {
     assert!(!other.await.unwrap());
 }
 
+/// `AllowCommand` keeps the command for the project: the list is announced,
+/// reported in the live state, taken back by `forget_command`, and only a
+/// shell command that can be kept is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allow_command_is_remembered_until_it_is_forgotten() {
+    let (hub, id) = test_hub();
+    let handle = hub.handle(&id).unwrap();
+    assert_eq!(handle.live_state().remembered, None, "nothing kept here");
+    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    {
+        let mut engine = handle.engine_cell().clone();
+        engine.config.remembered = teumi_core::remembered::RememberedCommands::of_home(home.path());
+        engine.config.working_dir = project.path().to_path_buf();
+        hub.set_engine(engine);
+    }
+    let id = uuid::Uuid::new_v4();
+    hub.ensure_session(id, None);
+    let handle = hub.handle(&id).unwrap();
+    assert_eq!(handle.live_state().remembered, Some(vec![]));
+
+    let mut rx = handle.subscribe();
+    let ask = |command: &str| {
+        let handle = Arc::clone(&handle);
+        let call = ToolCall {
+            id: "c".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({ "command": command }),
+        };
+        tokio::spawn(async move { handle.approve_gate(&call, None) })
+    };
+    let gate = ask("cargo test --workspace");
+    let request_id = next_approval_request(&mut rx).await;
+    handle.resolve(&request_id, Decision::AllowCommand).unwrap();
+    assert!(gate.await.unwrap());
+    // The notify, then the answer in the words every client knows.
+    let mut said = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        said.push(parse_live(frame).payload);
+    }
+    assert!(
+        said.iter().any(|p| matches!(
+            p,
+            Payload::ApprovalResolved {
+                decision: Decision::AllowOnce,
+                ..
+            }
+        )),
+        "{said:?}"
+    );
+    let kept = vec!["cargo test".to_string()];
+    assert!(
+        said.iter().any(|p| matches!(
+            p,
+            Payload::ConfigChanged { patch } if patch.remembered.as_ref() == Some(&kept)
+        )),
+        "{said:?}"
+    );
+    assert_eq!(handle.live_state().remembered, Some(kept));
+
+    // One that cannot be kept still runs, and says why it will ask again.
+    let gate = ask("sudo make install");
+    let request_id = next_approval_request(&mut rx).await;
+    handle.resolve(&request_id, Decision::AllowCommand).unwrap();
+    assert!(gate.await.unwrap());
+    let mut noted = false;
+    while let Ok(frame) = rx.try_recv() {
+        if let Payload::Note { text } = parse_live(frame).payload {
+            noted |= text.starts_with("allowed once, not remembered");
+        }
+    }
+    assert!(noted);
+
+    handle
+        .apply_config(&ConfigPatch {
+            forget_command: Some("cargo test".into()),
+            ..ConfigPatch::default()
+        })
+        .unwrap();
+    assert_eq!(handle.live_state().remembered, Some(vec![]));
+}
+
 /// The approval reasons the engine words its tool result from: a timeout is
 /// reported as such, an explicit deny as a denial. The reason is noted on the
 /// thread that ran the gate, so the spawned task reads it back itself.

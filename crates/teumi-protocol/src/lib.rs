@@ -611,6 +611,21 @@ pub enum Payload {
         provider: String,
         key: String,
     },
+    /// Give the session a secret (`value`), or take it away (`value`
+    /// absent). Its shell commands get it as the environment variable
+    /// `name`; the model, the session log and every client see
+    /// `[secret <name>]` where the value would stand. It is held in the
+    /// server's memory only: a restart forgets it. A value is refused over a
+    /// remote-control tunnel (it would pass the bridge); taking one away is
+    /// not. Answered by a correlated `note`, or an `error` that says why
+    /// not. UI effect (every client, through `config_changed`'s `secrets`):
+    /// the names listed under `/secret`.
+    SetSecret {
+        session_id: Uuid,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+    },
     /// Remove a provider's saved credential: the API key line in Teumi's
     /// env file and Teumi's own stored sign-in tokens. Never another
     /// tool's files; a credential that only another tool holds is refused.
@@ -763,6 +778,14 @@ pub enum Decision {
     /// which covers every tool, for the rest of the run only. UI effect:
     /// label `allow <tool> for session`, key `s` in the terminal.
     AllowTool,
+    /// Execute this call and remember its command for the project: the same
+    /// command no longer asks, in any session there, until it is removed
+    /// (`ConfigPatch.forget_command`). Only for `bash` calls that
+    /// `teumi_types::remember::offer` has an answer for, and only where
+    /// `LiveState.remembered` is present. It is resolved as `allow_once`.
+    /// UI effect: label `always allow <command> in this project`, key `c`
+    /// in the terminal.
+    AllowCommand,
     Deny,
 }
 
@@ -777,7 +800,8 @@ pub enum PlanDecision {
 }
 
 impl Decision {
-    /// Every decision, in protocol order (approval sheet and strip rows).
+    /// The decisions every approval offers, in protocol order (approval
+    /// sheet and strip rows). `AllowCommand` is offered per call.
     pub const ALL: [Decision; 4] = [
         Decision::AllowOnce,
         Decision::AllowAll,
@@ -791,6 +815,7 @@ impl Decision {
             Decision::AllowOnce => "allow once",
             Decision::AllowAll => "allow all",
             Decision::AllowTool => "allow tool for session",
+            Decision::AllowCommand => "always allow command in this project",
             Decision::Deny => "deny",
         }
     }
@@ -895,6 +920,21 @@ pub struct ConfigPatch {
     /// status line says `output trim off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trim_output: Option<bool>,
+    /// Removes one remembered command of the session's project (an entry
+    /// of `LiveState.remembered`, as listed there). An entry that is not
+    /// there is no error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forget_command: Option<String>,
+    /// Server to client only (a client's value is dropped): the project's
+    /// remembered commands after an `allow_command` or a `forget_command`.
+    /// UI effect: replaces the commands listed in settings and what the
+    /// approvals that wait offer to remember.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remembered: Option<Vec<String>>,
+    /// Server to client only (a client's value is dropped): the names of the
+    /// session's secrets after a `set_secret`, never a value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<Vec<String>>,
 }
 
 /// The smallest context cap a `SetConfig` may set: below this the system
@@ -1218,6 +1258,16 @@ pub struct LiveState {
     /// `RuleWire`). UI effect: replaces the rules listed in settings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<RuleWire>,
+    /// The commands the user allowed for good in the session's project, in
+    /// the order they were added (`teumi_types::remember` says what an
+    /// entry covers). Absent when the server cannot remember commands:
+    /// clients then never offer `allow_command`. UI effect: listed in
+    /// settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remembered: Option<Vec<String>>,
+    /// The names of the session's secrets (`set_secret`), never a value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
     /// The session's run phase. UI effect: sets the phase label on the
     /// status surface through the same mapping ConfigChanged uses. Absent
     /// keeps the client's default (`build`).

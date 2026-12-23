@@ -138,6 +138,46 @@ deny  = ["read(.env*)", "bash(rm -rf*)"]
 Rules are inherited by sub-agents. The same rule set applies to sessions run
 by `teumi serve`, the daemon and `teumi acp`.
 
+### Commands you always allow
+
+An approval for a shell command can offer `always allow <command> in this
+project`. The answer is kept in `~/.teumi/allowed-commands.json`, under the
+project's folder (the main work tree of its git repository, so worktrees share
+it). It is never read from the project itself. Settings lists the entries and
+removes them.
+
+- An entry is the first words of a command: `cargo test` covers
+  `cargo test -p core`, not `cargo publish`. Commands that can do anything
+  with their arguments (`rm`, `git push`, `python`, `sh -c`, `curl`, ...) are
+  remembered as the whole command only, and `sudo`, `eval` and the like never.
+- Each part of a command joined with `&&`, `||`, `;` or `|` needs an entry of
+  its own; `head`, `tail`, `wc`, `cat` and `grep` at the end of a pipe do not.
+  A command with `$(...)`, backticks, a redirect to a file or a trailing `&`
+  always asks.
+- The deny list, the plan phase and `[permissions]` come first: an `ask` rule
+  still asks, and deny mode still refuses.
+
+An entry trusts what the command does with the project's own files, as
+`cargo test` runs the project's tests. Answer `allow once` when you do not.
+
+### Session secrets
+
+`/secret NAME` gives the session a value under a variable name. Its `bash`
+commands, and those of its sub-agents, get it as `$NAME`. The model is told the
+name. Everything sent to a model, written to the session log or shown by a
+client has the value replaced by `[secret NAME]`, also where it stands in JSON
+or a URL, and line by line for a value of several lines.
+
+- The value is kept in the server's memory only: a restart, or a new session,
+  does not have it. It needs at least 8 characters. It cannot be set over
+  remote control, where it would pass the bridge.
+- What was in the session log before the value became a secret stays in the
+  file; Teumi says so when it finds it there. The copy of a file taken before
+  the agent changes it, which a rewind puts back, and the full log of a
+  background command under `~/.teumi` are kept as they are.
+- It keeps honest work from leaking a value. A command can still send it
+  anywhere, or print it in a form that is not recognized (reversed, encoded).
+
 ## [hooks]
 
 Shell commands run through `sh -c`. Each hook runs with a 10-second limit.

@@ -294,6 +294,12 @@ pub enum UiAction {
         allow: bool,
         tool: String,
     },
+    /// The value for the session's secret `provider` (`set_secret`).
+    SetSecret(SecretKey),
+    /// Take the session's secret of this name away.
+    ForgetSecret(String),
+    /// Settings: a remembered command asks again (its entry, as listed).
+    ForgetCommand(String),
 }
 
 /// Set by `/exit` (see [`UiAction::Exit`]); the terminal loop checks it.
@@ -304,7 +310,8 @@ pub fn quit_requested() -> bool {
     QUIT.load(Ordering::SeqCst)
 }
 
-/// A pasted API key and its provider, for `auth_set_key`. Its `Debug` is
+/// A pasted API key and its provider, for `auth_set_key`, or a session
+/// secret and its name, for `set_secret`. Its `Debug` is
 /// redacted, so a logged action never shows the key.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretKey {
@@ -372,7 +379,14 @@ impl UiAction {
 
 /// Key hints for the approval options, in protocol order. Keys are TUI
 /// presentation (AGENTS.md divergence table); the labels are the core's.
-const DECISION_KEYS: [&str; 4] = ["y", "a", "s", "n"];
+/// `c` (always allow the command) is there only when the call offers it.
+fn decision_keys(options: usize) -> &'static [&'static str] {
+    if options > 4 {
+        &["y", "a", "s", "c", "n"]
+    } else {
+        &["y", "a", "s", "n"]
+    }
+}
 
 /// Key hints for the plan options, in protocol order (approve, revise).
 const PLAN_KEYS: [&str; 2] = ["y", "r"];
@@ -649,7 +663,8 @@ pub struct KeyFacts {
     pub tool_panel: bool,
     /// The suggestions are `@file` completions.
     pub file_mode: bool,
-    /// The credentials screen has a key entry open (Esc closes it first).
+    /// The credentials screen has a key entry open, or the settings screen
+    /// the one for a secret (Esc closes it first).
     pub auth_keying: bool,
     /// Image chips staged for the next submit (Backspace removes one first).
     pub attachments: usize,
@@ -903,7 +918,7 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
         if !draft.is_empty() {
             return composer;
         }
-        return match DECISION_KEYS.iter().position(|k| *k == name) {
+        return match decision_keys(count).iter().position(|k| *k == name) {
             Some(index) if index < count => Routed::Action(UiAction::Decide(index)),
             _ => composer,
         };
@@ -926,9 +941,10 @@ fn is_decision_key(key: Key, facts: &KeyFacts, draft: &str) -> bool {
         Key::Escape => facts.approval_options.is_some(),
         Key::Char(c) => {
             let name = c.to_string();
-            (facts.approval_options.is_some()
-                && draft.is_empty()
-                && DECISION_KEYS.contains(&name.as_str()))
+            (facts
+                .approval_options
+                .is_some_and(|count| decision_keys(count).contains(&name.as_str()))
+                && draft.is_empty())
                 || (facts.plan_pending && PLAN_KEYS.contains(&name.as_str()))
         }
         _ => false,
@@ -970,8 +986,7 @@ pub fn submit_action(task: &str) -> UiAction {
     }
 }
 
-/// Esc, in precedence order: a pending approval is denied (its last option,
-/// the third decision); a pending plan stays pending; open command suggestions
+/// Esc, in precedence order: a pending approval is denied (its last option); a pending plan stays pending; open command suggestions
 /// close; a running turn is interrupted; an idle composer with text is
 /// cleared; a scrolled-up transcript returns to the live tail; otherwise
 /// nothing happens (staged image chips are never cleared by Esc).
@@ -979,7 +994,7 @@ fn escape_route(facts: &KeyFacts, draft: &str) -> Routed {
     if let Some(count) = facts.approval_options {
         return match count {
             0 => Routed::Ignored,
-            n => Routed::Action(UiAction::Decide(n.min(DECISION_KEYS.len()) - 1)),
+            n => Routed::Action(UiAction::Decide(n - 1)),
         };
     }
     if facts.plan_pending {
@@ -1156,6 +1171,13 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
         Screen::Chat | Screen::Sessions | Screen::Settings | Screen::SignIn | Screen::Portal => {}
     }
     let sessions = facts.screen == Screen::Sessions;
+    // The masked value of a secret, on the settings screen, has the focus.
+    if facts.auth_keying {
+        return match key {
+            Key::Escape => Routed::Nav(NavStep::AuthCancelKey),
+            _ => composer,
+        };
+    }
     match key {
         Key::Escape if facts.filter_active => Routed::Nav(NavStep::ClearFilter),
         Key::Escape => Routed::Nav(NavStep::Back),
@@ -3482,31 +3504,34 @@ fn plan_block(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl 
 }
 
 fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
-    let option = move |i: usize| {
+    let option = move |slot: ApprovalSlot| {
+        let at = move || model.with(|m| m.approval.as_ref().and_then(|a| slot.index(&a.labels)));
         let label = move || {
             model.with(|m| {
                 m.approval
                     .as_ref()
-                    .and_then(|a| a.labels.get(i))
-                    .map(|label| {
-                        if WEB_CONTROLS {
+                    .and_then(|a| {
+                        let i = slot.index(&a.labels)?;
+                        let label = a.labels.get(i)?;
+                        Some(if WEB_CONTROLS {
                             label.clone()
                         } else {
-                            format!("{} {label}", DECISION_KEYS[i])
-                        }
+                            format!("{} {label}", decision_keys(a.labels.len()).get(i)?)
+                        })
                     })
                     .unwrap_or_default()
             })
         };
-        // Deny is the last option: the destructive token marks it.
-        let token = match i {
-            0 => style_token(Style::Bold),
-            3 => "destructive",
+        let token = match slot {
+            ApprovalSlot::Once => style_token(Style::Bold),
+            ApprovalSlot::Deny => "destructive",
             _ => style_token(Style::Plain),
         };
         let actions = actions.clone();
-        option_cell(label, token, actions, move || UiAction::Decide(i))
+        // A slot with no option is not on screen, so it cannot be pressed.
+        option_cell(label, token, actions, move || UiAction::Decide(at().unwrap_or(usize::MAX)))
     };
+    let command = option.clone();
     view()
         .flex_col()
         .child(text(move || {
@@ -3523,21 +3548,61 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
             .text_color(move || token_ink(style_token(Style::Meta))),
         )
         .child(if WEB_CONTROLS {
-            view().flex_row().child(option(0)).child(option(1)).child(option(2)).child(option(3))
+            view()
+                .flex_row()
+                .child(option(ApprovalSlot::Once))
+                .child(option(ApprovalSlot::All))
+                .child(option(ApprovalSlot::Tool))
+                .child(option(ApprovalSlot::Deny))
         } else {
             // The terminal has no gap between flex children: a spacer keeps
             // `y allow once`, `a allow all`, `s allow <tool> for session`
             // and `n deny` apart.
             view()
                 .flex_row()
-                .child(option(0))
+                .child(option(ApprovalSlot::Once))
                 .child(text(APPROVAL_OPTION_GAP))
-                .child(option(1))
+                .child(option(ApprovalSlot::All))
                 .child(text(APPROVAL_OPTION_GAP))
-                .child(option(2))
+                .child(option(ApprovalSlot::Tool))
                 .child(text(APPROVAL_OPTION_GAP))
-                .child(option(3))
+                .child(option(ApprovalSlot::Deny))
         })
+        // On its own row: it names the command, and would push deny off a
+        // narrow terminal.
+        .child(when(move || offers_command(model), move || command(ApprovalSlot::Command)))
+}
+
+/// One place on the approval prompt. The options come in protocol order and
+/// a call may offer five instead of four, so each place finds its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApprovalSlot {
+    Once,
+    All,
+    Tool,
+    /// Always allow this command: the fourth of five.
+    Command,
+    /// Always the last.
+    Deny,
+}
+
+impl ApprovalSlot {
+    pub(crate) fn index(self, labels: &[String]) -> Option<usize> {
+        match self {
+            ApprovalSlot::Once => Some(0),
+            ApprovalSlot::All => Some(1),
+            ApprovalSlot::Tool => Some(2),
+            ApprovalSlot::Command => (labels.len() > 4).then_some(3),
+            ApprovalSlot::Deny => labels.len().checked_sub(1),
+        }
+    }
+}
+
+/// Whether the pending approval offers to remember its command.
+pub(crate) fn offers_command(model: Signal<Model>) -> bool {
+    model.with(|m| {
+        m.approval.as_ref().is_some_and(|a| ApprovalSlot::Command.index(&a.labels).is_some())
+    })
 }
 
 /// The hint row of an approval: the steer hint, then the time left when the

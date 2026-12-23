@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use teumi_core::{Phase, SessionId};
 use teumi_protocol::{
-    ConfigPatch, ForkOriginWire, Frame, ModelWire, Payload, PlanDecision, SessionMetaWire,
-    PROTOCOL_VERSION,
+    ConfigPatch, Decision, ForkOriginWire, Frame, ModelWire, Payload, PlanDecision,
+    SessionMetaWire, PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
@@ -222,6 +222,11 @@ impl ConnCtx {
 fn scoped_gate(scope: SessionId, payload: &Payload) -> Result<(), &'static str> {
     match payload {
         // Detach only drops this connection's own subscription.
+        // Remembering a command outlives the shared session: the owner's.
+        Payload::Approve {
+            decision: Decision::AllowCommand,
+            ..
+        } => Err("a command can be allowed for good only by the session's owner"),
         Payload::Hello { .. } | Payload::Ping {} | Payload::Approve { .. } | Payload::Detach {} => {
             Ok(())
         }
@@ -285,7 +290,8 @@ const SERVER_WIDE: &str = "this request is not available through a remote-contro
 /// get_task_status of this session, shell, and the read requests models,
 /// router_defaults and auth_providers.
 ///
-/// Approver: approve (resolved only inside `scope`) and decide_plan.
+/// Approver: approve (resolved only inside `scope`; `allow_command` is the
+/// owner's) and decide_plan.
 ///
 /// Viewer: hello, ping, detach and attach to `scope`.
 ///
@@ -308,6 +314,11 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
                 Err(OTHER_SESSION)
             }
         }
+        // Outlives this session, unlike every other answer.
+        Payload::Approve {
+            decision: Decision::AllowCommand,
+            ..
+        } => Ok(Owner),
         Payload::Approve { .. } => Ok(Approver),
         Payload::DecidePlan { session_id, .. } => {
             if own(session_id) {
@@ -333,6 +344,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Compact { session_id, .. }
         | Payload::UpdateSession { session_id, .. }
         | Payload::ExportSession { session_id }
+        | Payload::SetSecret { session_id, value: None, .. }
         | Payload::Wake { session_id, .. }
         | Payload::CancelWake { session_id }
         | Payload::ExplainRule { session_id, .. }
@@ -375,6 +387,8 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::PublishPage { .. }
         | Payload::AuthStart { .. }
         | Payload::AuthSetKey { .. }
+        // Its value would pass the bridge; without one, see below.
+        | Payload::SetSecret { value: Some(_), .. }
         | Payload::AuthRemove { .. }
         | Payload::AuthReuse { .. }
         | Payload::PersistRouter { .. }
@@ -1204,8 +1218,27 @@ async fn dispatch_frame(
                 );
             }
         }
+        Payload::SetSecret {
+            session_id,
+            name,
+            value,
+        } => {
+            let answer = match set_secret(state, session_id, &name, value).await {
+                Ok(text) => reply(request_id, Some(session_id), Payload::Note { text }),
+                Err(message) => error(request_id, message),
+            };
+            send(ctx, answer);
+        }
         Payload::GetJobOutput { session_id, job } => {
-            let answer = tokio::task::spawn_blocking(move || job_output(session_id, job)).await;
+            let secrets = state.hub.handle(&session_id).map(|h| h.secrets().clone());
+            let answer = tokio::task::spawn_blocking(move || {
+                let payload = job_output(session_id, job)?;
+                Ok::<_, String>(match secrets {
+                    Some(secrets) => secrets.clean(&payload).unwrap_or(payload),
+                    None => payload,
+                })
+            })
+            .await;
             match answer {
                 Ok(Ok(payload)) => send(ctx, reply(request_id, Some(session_id), payload)),
                 Ok(Err(message)) => send(
@@ -1343,6 +1376,12 @@ async fn dispatch_frame(
                     {
                         patch.provider = Some(handle.provider_label());
                     }
+                    // The list is the server's to say, never the client's.
+                    patch.secrets = None;
+                    patch.remembered = match patch.forget_command {
+                        Some(_) => handle.remembered(),
+                        None => None,
+                    };
                     handle.publish(Payload::ConfigChanged { patch });
                     // A new cap moves the meter's window now, not after the
                     // next run.
@@ -1701,6 +1740,58 @@ pub(crate) fn ensure_session_for(
     state.hub.ensure_session_in(id, Some(id), worktree)
 }
 
+/// Set or take away a secret of the session (`set_secret`); returns what to
+/// tell the user.
+async fn set_secret(
+    state: &Arc<ServerState>,
+    session_id: SessionId,
+    name: &str,
+    value: Option<String>,
+) -> Result<String, String> {
+    let handle = state
+        .hub
+        .handle(&session_id)
+        .ok_or("open the session before you give it a secret")?;
+    let secrets = handle.secrets();
+    let announce = || {
+        handle.publish(Payload::ConfigChanged {
+            patch: ConfigPatch {
+                secrets: Some(secrets.names()),
+                ..ConfigPatch::default()
+            },
+        });
+    };
+    let Some(value) = value else {
+        if !secrets.remove(name) {
+            return Err(format!("this session has no secret {name}"));
+        }
+        announce();
+        return Ok(format!("{name} is forgotten"));
+    };
+    secrets.set(name, &value)?;
+    announce();
+    let ready = format!(
+        "commands in this session now get ${name}; the agent and the transcript see `{}`",
+        teumi_core::secrets::marker(name)
+    );
+    // It may have been pasted into the conversation before. From here on it
+    // is hidden there too, but the log keeps what it has.
+    let (_guard, events) = state
+        .store
+        .load_snapshot_locked(session_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !events.iter().any(|event| secrets.clean(event).is_some()) {
+        return Ok(ready);
+    }
+    handle.publish_hidden(crate::rewind::wire_events(&events));
+    Ok(format!(
+        "{ready}. The value was already in this conversation: it is hidden from now on, but \
+         earlier model calls had it and this session's saved transcript still does, so replace \
+         it if that matters"
+    ))
+}
+
 /// Bytes of a background command's output one `get_job_output` returns.
 const JOB_OUTPUT_BYTES: u64 = 16 * 1024;
 
@@ -1919,6 +2010,10 @@ async fn export_session(
         .map(|meta| meta.title)
         .unwrap_or_default();
     let id = session_id.to_string();
+    let secrets = state.hub.handle(&session_id);
+    let events = secrets
+        .and_then(|handle| handle.secrets().clean(&events))
+        .unwrap_or(events);
     let entries = teumi_view::replay_idle(&events);
     let payload = Payload::SessionExport {
         name: teumi_view::export::export_file_name(&title, &id),
@@ -2743,6 +2838,7 @@ async fn attach(
     let (watermark, live) = handle.snapshot_point();
     drop(append_guard);
     let events = crate::rewind::wire_events(&events);
+    let events = handle.secrets().clean(&events).unwrap_or(events);
     let snapshot = Frame {
         id: request_id,
         session: Some(session_id),
@@ -2892,6 +2988,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Reload {} => "reload",
         Payload::Reloaded { .. } => "reloaded",
         Payload::AuthSetKey { .. } => "auth_set_key",
+        Payload::SetSecret { .. } => "set_secret",
         Payload::AuthRemove { .. } => "auth_remove",
         Payload::AuthReuse { .. } => "auth_reuse",
         Payload::AuthProviders { .. } | Payload::AuthProvidersReq {} => "auth_providers",
@@ -3295,7 +3392,7 @@ mod tests {
     /// `relay_table_covers_every_client_variant`, and the exhaustive match in
     /// `relay_tier` fails to compile first.
     fn relay_rows(own: SessionId, other: SessionId) -> Vec<(&'static str, Payload, [bool; 4])> {
-        use teumi_protocol::{Decision, PlanDecision};
+        use teumi_protocol::PlanDecision;
         let text = || "text".to_string();
         vec![
             (
@@ -3332,6 +3429,14 @@ mod tests {
                     decision: Decision::AllowOnce,
                 },
                 [true, true, true, false],
+            ),
+            (
+                "approve for good",
+                Payload::Approve {
+                    request_id: "r".into(),
+                    decision: Decision::AllowCommand,
+                },
+                [false, true, false, false],
             ),
             (
                 "decide_plan own",
@@ -3613,6 +3718,24 @@ mod tests {
                 [false, false, false, false],
             ),
             (
+                "set_secret",
+                Payload::SetSecret {
+                    session_id: own,
+                    name: "N".into(),
+                    value: Some("v".into()),
+                },
+                [false, false, false, false],
+            ),
+            (
+                "set_secret, taken away",
+                Payload::SetSecret {
+                    session_id: own,
+                    name: "N".into(),
+                    value: None,
+                },
+                [false, true, false, false],
+            ),
+            (
                 "auth_remove",
                 Payload::AuthRemove {
                     session_id: own,
@@ -3699,6 +3822,7 @@ mod tests {
     /// Every client-to-server frame name the protocol has, and therefore every
     /// name the table above must cover.
     const CLIENT_FRAME_NAMES: &[&str] = &[
+        "set_secret",
         "hello",
         "attach",
         "detach",
@@ -4287,6 +4411,7 @@ mod tests {
                 "detach",
                 "attach own",
                 "approve",
+                "approve for good",
                 "interrupt own",
                 "kill_agent own",
                 "stop_job own",
@@ -4302,6 +4427,7 @@ mod tests {
                 "update_session own",
                 "get_task_status own",
                 "auth_providers_req",
+                "set_secret, taken away",
                 "router_defaults_req",
                 "models_req",
                 "personas_req",

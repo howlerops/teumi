@@ -445,6 +445,37 @@ fn the_session_allow_option_names_the_tool() {
     assert!(h.screen().contains("n deny"), "{}", h.screen());
 }
 
+/// A call that offers to remember its command shows it on a row of its own,
+/// on `c`, and deny keeps its place and its keys.
+#[test]
+fn a_command_that_can_be_remembered_is_offered_on_its_own_row() {
+    let offer = |id: &str| {
+        let mut snapshot = approval_named(id);
+        let approval = snapshot.pending_approval.as_mut().unwrap();
+        approval.options.insert(
+            3,
+            DecisionOption {
+                decision: teumi_protocol::Decision::AllowCommand,
+                label: "always allow cargo test in this project".into(),
+            },
+        );
+        snapshot
+    };
+    let mut h = Harness::new();
+    for (id, name, option) in [("a", "c", 3), ("b", "n", 4), ("c", "Escape", 4)] {
+        h.push(&offer(id));
+        h.wait_for("the offer", |s| {
+            s.contains("c always allow cargo test in this project")
+                && s.contains("for session   n deny")
+        });
+        h.send(key(name));
+        assert_eq!(h.action(), Some(UiAction::Decide(option)), "{name}");
+    }
+    // A call that offers nothing has no such row, and `c` is typed.
+    h.push(&approval_named("d"));
+    h.wait_for("four options", |s| s.contains("n deny") && !s.contains("always allow"));
+}
+
 #[test]
 fn typing_text_during_an_approval_and_enter_denies_and_steers() {
     let mut h = Harness::new();

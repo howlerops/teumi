@@ -1823,6 +1823,10 @@ fn build_agent_opt(
             dirs::home_dir().as_deref(),
             cfg.skills.clone().unwrap_or_default().hidden,
         ),
+        remembered: dirs::home_dir()
+            .map(|home| teumi_core::remembered::RememberedCommands::of_home(&home))
+            .unwrap_or_default(),
+        secrets: Default::default(),
         keep_warm: None,
         // The session's own budget counts raw tokens and never checks in;
         // its delegated children get both (see `subagent::child_config`).
