@@ -436,6 +436,10 @@ impl ModelSelector for ForcedSelector {
     fn pinned(&self) -> bool {
         self.label != "role"
     }
+
+    fn fixed(&self) -> Option<(String, String)> {
+        Some((self.model.clone(), self.provider.clone()))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1843,6 +1847,7 @@ pub(crate) fn child_config(
         pause: parent.pause.clone(),
         default_model: String::new(),
         default_provider: String::new(),
+        model_flagged: false,
         max_turns: crate::agents::subagent_max_turns(persona),
         max_input_tokens: parent.max_input_tokens,
         max_total_tokens: budget_tokens,

@@ -25,7 +25,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use teumi_core::{
-    ApprovalMode, Error, ForkOrigin, Result, SessionEvent, SessionId, SessionMeta, SessionStore,
+    ApprovalMode, Error, ForkOrigin, ModelPick, Result, SessionEvent, SessionId, SessionMeta,
+    SessionStore,
 };
 use uuid::Uuid;
 
@@ -253,6 +254,7 @@ impl Inner {
         if let Ok(disk) = self.read_meta(id) {
             meta.message_count = meta.message_count.max(disk.message_count);
             meta.approval_mode = disk.approval_mode;
+            meta.model_pick = disk.model_pick;
             // A rename or pin from another process stands.
             meta.title = disk.title;
             meta.pinned = disk.pinned;
@@ -364,12 +366,13 @@ impl Inner {
     }
 
     /// Set (or clear, with `None`) the saved approval mode in the meta.
-    fn set_approval_mode_sync(&self, id: SessionId, word: Option<String>) -> Result<()> {
+    /// Change a setting kept in the meta file. `updated_at` stays.
+    fn set_kept_sync(&self, id: SessionId, change: impl FnOnce(&mut SessionMeta)) -> Result<()> {
         let guard = self.session_lock(id);
         let _held = guard.lock().unwrap_or_else(|e| e.into_inner());
         // The file, not the cache: another process may have written it.
         let mut meta = self.read_meta(id).or_else(|_| self.meta_for(id))?;
-        meta.approval_mode = word;
+        change(&mut meta);
         self.write_meta(&meta)?;
         self.caches
             .lock()
@@ -430,6 +433,7 @@ impl Inner {
             message_count: 0,
             forked_from: None,
             approval_mode: self.new_session_mode.clone(),
+            model_pick: None,
             pinned: false,
             agent_of: None,
         };
@@ -552,6 +556,7 @@ impl Inner {
         if let Ok(disk) = self.read_meta(id) {
             meta.message_count = meta.message_count.max(disk.message_count);
             meta.approval_mode = disk.approval_mode;
+            meta.model_pick = disk.model_pick;
             // A fork sets its own title just before this; a rename or pin
             // from another process stands too.
             meta.title = disk.title;
@@ -656,6 +661,7 @@ impl JsonlSessionStore {
             message_count: 0,
             forked_from: None,
             approval_mode: None,
+            model_pick: None,
             pinned: false,
             agent_of: None,
         });
@@ -757,7 +763,17 @@ impl SessionStore for JsonlSessionStore {
 
     fn save_approval_mode(&self, id: SessionId, mode: ApprovalMode) -> Result<()> {
         let word = (mode != ApprovalMode::ApproveAll).then(|| mode.word().to_string());
-        self.inner.set_approval_mode_sync(id, word)
+        self.inner
+            .set_kept_sync(id, |meta| meta.approval_mode = word)
+    }
+
+    /// Read from the file, not the cache: another process may have set it.
+    fn saved_model_pick(&self, id: SessionId) -> Option<ModelPick> {
+        self.inner.read_meta(id).ok()?.model_pick
+    }
+
+    fn save_model_pick(&self, id: SessionId, pick: Option<ModelPick>) -> Result<()> {
+        self.inner.set_kept_sync(id, |meta| meta.model_pick = pick)
     }
 
     /// Fork at a user turn (Program V4): create the new transcript, record
@@ -780,6 +796,10 @@ impl SessionStore for JsonlSessionStore {
         // A fork of a session that asks asks too.
         if let Some(mode) = self.saved_approval_mode(from) {
             self.save_approval_mode(id, mode)?;
+        }
+        // And goes on with the model that was picked there.
+        if let Some(pick) = self.saved_model_pick(from) {
+            self.save_model_pick(id, Some(pick))?;
         }
         self.append_batch(id, &events[..cut]).await?;
         Ok(id)
@@ -1598,6 +1618,29 @@ mod fork_lineage_tests {
         let asking = JsonlSessionStore::new(dir.path()).with_new_session_mode(ApprovalMode::Deny);
         let id = asking.create_session("s").await.unwrap().id;
         assert_eq!(store.saved_approval_mode(id), Some(ApprovalMode::Deny));
+    }
+
+    #[tokio::test]
+    async fn a_picked_model_is_kept_in_the_meta_and_goes_with_a_fork() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path());
+        let id = store.create_session("s").await.unwrap().id;
+        assert_eq!(store.saved_model_pick(id), None);
+        let pick = ModelPick {
+            model: "m".into(),
+            provider: "p".into(),
+        };
+        // Another process picks; this one's next append keeps the pick.
+        JsonlSessionStore::new(dir.path())
+            .save_model_pick(id, Some(pick.clone()))
+            .unwrap();
+        let task = SessionEvent::Task { text: "t".into() };
+        store.append(id, &task).await.unwrap();
+        assert_eq!(store.saved_model_pick(id), Some(pick.clone()));
+        let fork = store.fork_at(id, None).await.unwrap();
+        assert_eq!(store.saved_model_pick(fork), Some(pick));
+        store.save_model_pick(id, None).unwrap();
+        assert_eq!(store.saved_model_pick(id), None);
     }
 
     #[tokio::test]

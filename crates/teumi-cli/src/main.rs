@@ -1926,6 +1926,7 @@ fn build_agent_opt(
             .unwrap_or_default(),
         default_provider: provider_id.clone(),
         default_model: model.clone(),
+        model_flagged: cli.model.is_some() || cli.provider.is_some(),
         tier_fallbacks: None,
         max_turns: cli.max_turns.unwrap_or(engine_defaults.max_turns),
         max_input_tokens: cli
@@ -2112,6 +2113,7 @@ fn build_agent_opt(
     // key) but another provider has a key, switch instead of dying. The
     // user sees a note; a provider-specific default model follows the
     // switch unless the user pinned a model explicitly.
+    let requested_provider = provider_id.clone();
     let (provider_id, main_provider) = match build_provider(&provider_id) {
         Ok(provider) => (provider_id, Some(provider)),
         Err(err) => match detect_available_provider(&provider_id) {
@@ -2152,7 +2154,7 @@ fn build_agent_opt(
     // The engine's fallback target must follow the switch — a stale
     // default_provider names a provider that never got registered.
     engine_config.default_provider = provider_id.clone();
-    let model_explicit = cli.model.is_some() || cfg.default_model.is_some();
+    let mut model_explicit = cli.model.is_some() || cfg.default_model.is_some();
     if !model_explicit {
         if let Some(m) = default_model_for_provider(&provider_id) {
             engine_config.default_model = m;
@@ -2247,6 +2249,31 @@ fn build_agent_opt(
         teumi_core::agents::resolve_agents(&working_dir, user_agents_dir.as_deref(), configured);
     for (name, spec) in personas.iter_mut() {
         resolve_agent_model(name, spec);
+    }
+    // The provider that serves the chosen model. When the chosen provider
+    // could not start and nothing else serves the model, nobody can run it:
+    // routing takes over instead of sending its name somewhere else.
+    if model_explicit {
+        let switched = provider_id != requested_provider;
+        match chosen_model_provider(
+            &engine_config.default_model,
+            &provider_id,
+            cli.provider.is_some() && !switched,
+            switched,
+            |provider| providers.contains_key(provider),
+        ) {
+            Some(provider) => engine_config.default_provider = provider,
+            None => {
+                eprintln!(
+                    "note: {} needs a key or sign-in that is not there; picking a model per turn from your other providers",
+                    engine_config.default_model
+                );
+                model_explicit = false;
+                if let Some(m) = default_model_for_provider(&provider_id) {
+                    engine_config.default_model = m;
+                }
+            }
+        }
     }
     // Pair mode (lead + cheap partner): resolved before the router so the
     // router's startup note is skipped when pair mode replaces it.
@@ -2344,12 +2371,42 @@ fn build_agent_opt(
             None => match &pair {
                 // Pair mode replaces per-turn routing: every lead turn runs
                 // on the lead model; the partner runs as the `partner` agent.
-                Some(pair) => Arc::new(teumi_core::subagent::ForcedSelector::pin_labeled(
-                    router,
-                    pair.lead.0.clone(),
-                    pair.lead.1.clone(),
-                    "pair lead",
-                )),
+                Some(pair) => {
+                    if model_explicit && pair.lead.0 == engine_config.default_model {
+                        tier_fallbacks = None;
+                    }
+                    Arc::new(teumi_core::subagent::ForcedSelector::pin_labeled(
+                        router,
+                        pair.lead.0.clone(),
+                        pair.lead.1.clone(),
+                        "pair lead",
+                    ))
+                }
+                // A model named by the flag answers every turn. So does a
+                // saved default, unless routing was asked for beside it; the
+                // `[roles]` table still applies over a default. Like every
+                // chosen model, neither is swapped when its key is refused.
+                None if cli.model.is_some() && model_explicit => {
+                    tier_fallbacks = None;
+                    Arc::new(teumi_core::subagent::ForcedSelector::pin_labeled(
+                        router,
+                        engine_config.default_model.clone(),
+                        engine_config.default_provider.clone(),
+                        pin_reason_label(true, false),
+                    ))
+                }
+                None if model_explicit
+                    && cfg.router.is_none()
+                    && cfg.judge.is_none()
+                    && cfg.kev.is_none() =>
+                {
+                    tier_fallbacks = None;
+                    Arc::new(teumi_core::PinnedSelector::new(
+                        engine_config.default_model.clone(),
+                        engine_config.default_provider.clone(),
+                        teumi_core::PINNED_DEFAULT_REASON,
+                    ))
+                }
                 None => router,
             },
         };
@@ -2376,6 +2433,12 @@ fn build_agent_opt(
         _ => router,
     };
     engine_config.tier_fallbacks = tier_fallbacks;
+    // The defaults name what really answers: the app shows them, and a turn
+    // whose provider is not registered runs on them.
+    if let Some((model, provider)) = selector.fixed() {
+        engine_config.default_model = model;
+        engine_config.default_provider = provider;
+    }
     let engine = Engine {
         selector,
         providers,
@@ -2388,6 +2451,30 @@ fn build_agent_opt(
         store,
         resume: cli.resume.flatten(),
     })
+}
+
+/// The provider that serves a model the user chose, or `None` when none that
+/// is set up does. `forced` is a `--provider` that started: it serves any
+/// name. `switched` means the chosen provider could not start and
+/// `provider_id` stands in for it.
+fn chosen_model_provider(
+    model: &str,
+    provider_id: &str,
+    forced: bool,
+    switched: bool,
+    usable: impl Fn(&str) -> bool,
+) -> Option<String> {
+    // Endpoints that serve whatever name they are given: a model the catalog
+    // lists elsewhere (`gpt-6.3-astra` on an API key) is meant for them.
+    let any_model = matches!(provider_id, "openai-compat" | "openai-responses" | "mock");
+    if forced || (any_model && !switched) {
+        return Some(provider_id.to_string());
+    }
+    match teumi_router::lookup(model) {
+        Some(info) if usable(&info.provider) => Some(info.provider.clone()),
+        _ if switched => None,
+        _ => Some(provider_id.to_string()),
+    }
 }
 
 /// What the per-turn model row says about a `--provider` pin: the flag that
@@ -3127,9 +3214,9 @@ struct PairPlan {
 /// `[pair] enabled = false` turn it off; `--pair` and `enabled = true` ask
 /// for it; with neither it is on when nothing else claims routing (no
 /// `[router]`, `[judge]`, `[kev]` or agent-forced model) and a partner is
-/// available. The lead is `[pair] lead`, else the run's model when one was
-/// chosen (`--model`, `default_model`, `--provider`), else the strongest
-/// model of the signed-in providers. `None` = single-model routing.
+/// available. The lead is the `--model` of this run, else `[pair] lead`, else
+/// the run's model when one was chosen (`default_model`, `--provider`), else
+/// the strongest model of the signed-in providers. `None` = single-model routing.
 fn resolve_pair(
     cli: &Cli,
     cfg: &config::Config,
@@ -3163,15 +3250,23 @@ fn resolve_pair(
             .map(|info| info.provider.clone())
             .filter(|provider| authed.contains(provider))
     };
-    let lead_model = pcfg
-        .lead
+    let lead_model = cli
+        .model
         .clone()
+        .filter(|_| run_model_chosen)
+        .or_else(|| pcfg.lead.clone())
         .or_else(|| run_model_chosen.then(|| run_model.0.to_string()))
         .or_else(|| teumi_router::derive_tiers(authed).map(|(_, strong)| strong));
     let lead = lead_model.and_then(|model| {
-        let provider = reachable(&model).or_else(|| {
-            (model == run_model.0 && !run_model.1.is_empty()).then(|| run_model.1.to_string())
-        })?;
+        // A chosen model stays with the provider it was chosen on, also when
+        // the catalog lists its name under another one.
+        let run_provider =
+            (model == run_model.0 && !run_model.1.is_empty()).then(|| run_model.1.to_string());
+        let provider = if run_model_chosen && run_provider.is_some() {
+            run_provider?
+        } else {
+            reachable(&model).or(run_provider)?
+        };
         Some((model, provider))
     });
     let partner = lead
@@ -5425,6 +5520,40 @@ mod tests {
         assert!((lead - opus).abs() < 1e-9);
         assert!((sub - flash).abs() < 1e-9);
         assert_eq!(subagent_split(&order[..1], &per_model), None);
+    }
+
+    #[test]
+    fn a_chosen_model_stays_with_a_provider_that_serves_it() {
+        let on = |model: &str, provider: &str, forced, switched, usable: &[&str]| {
+            chosen_model_provider(model, provider, forced, switched, |p| usable.contains(&p))
+        };
+        let both = ["zai", "google", "openai-compat"];
+        // The catalog's provider when it is set up, else the chosen one.
+        assert_eq!(
+            on("glm-5.4", "google", false, false, &both).as_deref(),
+            Some("zai")
+        );
+        assert_eq!(
+            on("own", "google", false, false, &both).as_deref(),
+            Some("google")
+        );
+        // `--provider`, and an endpoint that serves any name, keep it.
+        assert_eq!(
+            on("glm-5.4", "google", true, false, &both).as_deref(),
+            Some("google")
+        );
+        let api = on("glm-5.4", "openai-compat", false, false, &both);
+        assert_eq!(api.as_deref(), Some("openai-compat"));
+        // The chosen provider did not start: never a stand-in's name.
+        assert_eq!(on("glm-5.4", "google", false, true, &["google"]), None);
+        assert_eq!(
+            on("own", "openai-compat", false, true, &["openai-compat"]),
+            None
+        );
+        assert_eq!(
+            on("glm-5.4", "google", false, true, &both).as_deref(),
+            Some("zai")
+        );
     }
 
     fn pair_for(args: &[&str], cfg: &config::Config, authed: &[&str]) -> Option<PairPlan> {

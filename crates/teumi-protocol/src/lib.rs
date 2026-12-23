@@ -1099,6 +1099,28 @@ pub struct ConfigPatch {
     /// session's secrets after a `set_secret`, never a value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets: Option<Vec<String>>,
+    /// Server to client only (a client's value is dropped): the model the
+    /// next turn starts on after this change, whatever moved it (`model`,
+    /// `provider`, `persona`, `phase`, `roles`, or a first sign-in). UI
+    /// effect: replaces the model and provider labels. Absent when the
+    /// change cannot move the model, and from an older server: the client
+    /// then takes `model` and `provider` as the labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving: Option<ServingWire>,
+}
+
+/// The model the next turn of a session starts on, as the server resolved
+/// it (never what a setting merely names).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServingWire {
+    pub model: String,
+    pub provider: String,
+    /// The router picks a model for each turn, so `model` (the configured
+    /// default) is no promise. UI effect: an idle session says so instead
+    /// of naming a model.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
 }
 
 /// The smallest context cap a `SetConfig` may set: below this the system
@@ -1451,9 +1473,13 @@ pub struct LiveState {
     pub pending_approvals: Vec<PendingApproval>,
     /// Cumulative usage across the session.
     pub cumulative_usage: Usage,
-    /// Current model/provider labels.
+    /// The model and provider the next turn starts on (see `ServingWire`);
+    /// a running turn's model is the log's newest `ModelSelected`.
     pub model: String,
     pub provider: String,
+    /// `ServingWire::auto`. Omitted when false, and by older servers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model_auto: bool,
     /// Standing goal (the /goal command).
     pub goal: String,
     /// Messages held for the next run, front first (see `Enqueue`). UI

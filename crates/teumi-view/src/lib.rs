@@ -56,6 +56,12 @@ pub fn model_pinned_note(model: &str) -> String {
     format!("model: {model} (pinned)")
 }
 
+/// [`model_pinned_note`] for a switch made while a run is going, which ends
+/// on the model it started with.
+pub fn model_next_note(model: &str) -> String {
+    format!("model: {model} from your next message (pinned)")
+}
+
 /// The checkbox rows for a standing plan (shared copy: the TUI backfill,
 /// the mobile shell, and the GUI render these verbatim).
 pub fn plan_lines(items: &[teumi_types::PlanItem]) -> Vec<String> {

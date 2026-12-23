@@ -306,6 +306,13 @@ pub enum StreamDelta {
     Done,
 }
 
+/// A model somebody picked and the provider that serves it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelPick {
+    pub model: String,
+    pub provider: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub id: SessionId,
@@ -323,6 +330,10 @@ pub struct SessionMeta {
     /// from a newer version never makes the row unreadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_mode: Option<String>,
+    /// The model somebody picked for this session (`/model`), so opening it
+    /// again goes on with that model. Absent while it follows the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_pick: Option<ModelPick>,
     /// The user pinned the session (additive): clients list it first and the
     /// clean-up of old sessions leaves it alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -91,9 +91,9 @@ pub use teumi_types::brand;
 pub use teumi_types::instances;
 pub use teumi_types::{
     replayable_blocks, AgentState, Attachment, BackgroundJob, Effort, ForkOrigin, JobState,
-    Message, ModelRoles, PlanItem, ProviderBlock, Role, RunSummary, SandboxPolicy, SessionEvent,
-    SessionId, SessionMeta, StopReason, StreamDelta, ToolActivity, ToolCall, ToolOutcome, ToolSpec,
-    ToolTiming, Usage,
+    Message, ModelPick, ModelRoles, PlanItem, ProviderBlock, Role, RunSummary, SandboxPolicy,
+    SessionEvent, SessionId, SessionMeta, StopReason, StreamDelta, ToolActivity, ToolCall,
+    ToolOutcome, ToolSpec, ToolTiming, Usage,
 };
 
 /// Context handed to a tool execution.
@@ -445,6 +445,18 @@ pub trait SessionStore: Send + Sync {
         let _ = (id, mode);
         Ok(())
     }
+    /// The model picked for a session (`/model`), if any: whoever opens the
+    /// session again goes on with it. Default: nothing saved.
+    fn saved_model_pick(&self, id: SessionId) -> Option<teumi_types::ModelPick> {
+        let _ = id;
+        None
+    }
+    /// Save the model picked for a session; `None` clears it. Default: not
+    /// kept.
+    fn save_model_pick(&self, id: SessionId, pick: Option<teumi_types::ModelPick>) -> Result<()> {
+        let _ = (id, pick);
+        Ok(())
+    }
     /// Number of parsed events in a session, cheaply. Default: a full
     /// `load` (correct everywhere). Stores with an on-disk log override
     /// this when callers ask repeatedly — the engine's checkpoint path
@@ -500,11 +512,19 @@ pub struct ModelChoice {
 pub trait ModelSelector: Send + Sync {
     fn select(&self, req: &SelectRequest) -> ModelChoice;
 
-    /// True when every selection is an explicit pin (a `--provider` pin or a
-    /// persona's forced model). Configured [`ModelRoles`] yield to a pin
-    /// (H7c precedence: pin > role > router). Default `false`.
+    /// True when every selection is an explicit pin (`--model`, `--provider`,
+    /// a `/model` pick or a persona's forced model). Configured
+    /// [`ModelRoles`] yield to a pin (H7c precedence: pin > role > router).
+    /// Default `false`.
     fn pinned(&self) -> bool {
         false
+    }
+
+    /// The one `(model, provider)` every selection names, when there is one.
+    /// `None` = the model is chosen turn by turn, so no single name can be
+    /// shown for the next turn (see [`Engine::next_model`]).
+    fn fixed(&self) -> Option<(String, String)> {
+        None
     }
 }
 
@@ -540,6 +560,16 @@ impl PinnedSelector {
 }
 
 impl ModelSelector for PinnedSelector {
+    /// A `/model` pick is a pin. A saved default is only the default: the
+    /// `[roles]` table, set beside it, still names other models for its work.
+    fn pinned(&self) -> bool {
+        self.reason != PINNED_DEFAULT_REASON
+    }
+
+    fn fixed(&self) -> Option<(String, String)> {
+        Some((self.model.clone(), self.provider.clone()))
+    }
+
     fn select(&self, _req: &SelectRequest) -> ModelChoice {
         ModelChoice {
             model: self.model.clone(),
@@ -1035,6 +1065,9 @@ pub struct EngineConfig {
     pub system: String,
     pub default_model: String,
     pub default_provider: String,
+    /// The model or the provider came from a flag of this very start: it wins
+    /// over the model a session picked before.
+    pub model_flagged: bool,
     pub max_turns: u32,
     /// Per-turn assembled-context cap (pre-flight estimate).
     pub max_input_tokens: u64,
@@ -1367,6 +1400,7 @@ impl Default for EngineConfig {
             system: String::new(),
             default_model: "claude-sonnet-5-5".to_string(),
             default_provider: "anthropic".to_string(),
+            model_flagged: false,
             max_turns: 40,
             max_input_tokens: 180_000,
             max_total_tokens: 2_000_000,

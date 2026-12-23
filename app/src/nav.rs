@@ -12,7 +12,7 @@ use teumi_mobile_core::view::setup_reuse_line;
 use teumi_mobile_core::view::{
     auth_is_signed_in, auth_row_line, auth_state, delete_confirm_text, kill_confirm_text,
     remembered_label, remove_confirm_text, sandbox_label, setup_step_line, AgentRowView, AuthState,
-    OAuthProgressView, MODEL_ROLE_CHEAP, MODEL_ROLE_CURRENT, MODEL_ROLE_FALLBACK,
+    OAuthProgressView, MODEL_AUTO_NAME, MODEL_ROLE_CHEAP, MODEL_ROLE_CURRENT, MODEL_ROLE_FALLBACK,
     MODEL_ROLE_STRONG, PERSONA_CLEAR_LABEL, PICKER_NONE_LABEL, SETTING_AGENT_LABEL,
     SETTING_ALLOW_LABEL, SETTING_AUTH_LABEL, SETTING_DENY_LABEL, SETTING_REMEMBERED_LABEL,
     SETTING_SECRETS_LABEL, SETTING_THEME_LABEL, SETUP_MODEL_HINT, SETUP_PROVIDER_HINT,
@@ -828,6 +828,14 @@ pub struct NavView {
 }
 
 impl NavView {
+    /// The open screen is about choosing a model or signing in to a
+    /// provider. It says which one itself; the status surface leaves the
+    /// session's model and provider out there, since they are the old ones
+    /// until the choice is made.
+    pub fn chooses_model(&self) -> bool {
+        matches!(self.screen, Screen::Models | Screen::Auth)
+    }
+
     /// Whether the owner portal (sign-in or the list) is the screen. The
     /// Cloud screens count when the portal is the root under them.
     pub fn is_portal(&self) -> bool {
@@ -2589,7 +2597,9 @@ pub fn model_rows(s: &ViewModelSnapshot) -> Vec<ModelRow> {
             });
         }
     };
-    push(&s.model, MODEL_ROLE_CURRENT);
+    if s.model != MODEL_AUTO_NAME {
+        push(&s.model, MODEL_ROLE_CURRENT);
+    }
     if let Some(d) = &s.router_defaults {
         if let Some(m) = &d.recommended_cheap {
             push(m, MODEL_ROLE_CHEAP);
@@ -2624,7 +2634,11 @@ pub fn settings_rows(s: &ViewModelSnapshot) -> Vec<SettingRow> {
             s.model.clone(),
             Some(UiAction::Nav(NavStep::Open(Screen::Models))),
         ),
-        row(SETTING_PROVIDER_LABEL, s.provider.clone(), None),
+        row(
+            SETTING_PROVIDER_LABEL,
+            if s.model == MODEL_AUTO_NAME { s.model.clone() } else { s.provider.clone() },
+            None,
+        ),
         row(
             SETTING_APPROVAL_LABEL,
             s.approval_mode_label.clone(),
