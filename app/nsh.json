@@ -1,7 +1,7 @@
 {
   "name": "Teumi",
   "id": "dev.teumi.app",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "build": 1,
   "rust": ".",
   "root": "App",

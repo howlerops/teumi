@@ -27,7 +27,7 @@ Re-run the failed jobs of that run; the signing follows by itself. If that does
 not help, build on a Mac, from the release's commit:
 
 ```sh
-T=aarch64-apple-darwin V=v0.1.10
+T=aarch64-apple-darwin V=v0.1.11
 export COPYFILE_DISABLE=1 # or tar adds a ._ file for each program
 git fetch --tags && git checkout "$V"
 cargo build --release --locked --target $T -p teumi-cli
