@@ -1,360 +1,21 @@
-//! R2 — embedded model catalog: context windows, approximate $/1M pricing,
-//! and a cheap/strong tier per model.
+//! R2 - the model catalog: context windows, output limits, approximate $/1M
+//! pricing and a cheap/strong tier per model.
 //!
-//! The catalog lives in a compiled-in TOML string and is parsed once into a
-//! static slice. It exists for pre-flight cost estimates, overflow
-//! escalation in the [`crate::selector`], and the CLI's cost table — it is
-//! **not** billing data.
+//! The built-in list is `catalog.toml`, compiled in and parsed once. Models
+//! a signed-in provider lists that the file does not know are added while
+//! Teumi runs (see [`crate::live`]); [`lookup`] and [`all`] see both,
+//! [`catalog`] only the built-in ones. Automatic choices are made from the
+//! built-in rows alone. Prices serve pre-flight estimates and the cost
+//! table; they are **not** billing data.
 
-use serde::Deserialize;
-use std::sync::OnceLock;
+use serde::{Deserialize, Serialize};
+use std::sync::{OnceLock, RwLock};
 
-/// Approximate pricing/context data, reviewed quarterly (last: 2026-12).
-/// Deliberately a plain string: zero runtime I/O, works offline.
-const CATALOG_TOML: &str = r#"
-# Teumi model catalog — APPROXIMATE pricing, reviewed quarterly (last: 2026-12).
-# Fields: name, provider, context_window (tokens), input_per_m / output_per_m
-# (USD per 1M tokens; 0 for local models), tier ("cheap" | "strong"),
-# max_output_tokens (optional; output cap per response, default 8192).
-#
-# Ordering matters: auto tier derivation (auto_tiers.rs) breaks price ties by
-# catalog order, and the CLI's per-provider default is the first strong entry.
-# List each provider's recommended models first.
+/// See the file's head for the fields and what order means in it.
+const CATALOG_TOML: &str = include_str!("catalog.toml");
 
-# Anthropic lineup, from platform.claude.com models overview + pricing
-# (reviewed 2026-12-15). Claude 4.6+ models carry a 1M window at standard
-# pricing (haiku-5-5 price-tiers at the 100k prompt boundary: $0.50/$2.50
-# beyond it). fable-5-2 ($8/$40) and fable-5-1 ($10/$50) sit above the
-# auto-tier price ceiling, so they are only used when picked explicitly.
-[[models]]
-name = "claude-opus-5-5"
-provider = "anthropic"
-context_window = 1_000_000
-input_per_m = 4.0
-output_per_m = 20.0
-tier = "strong"
-
-[[models]]
-name = "claude-sonnet-5-5"
-provider = "anthropic"
-context_window = 1_000_000
-input_per_m = 2.0
-output_per_m = 10.0
-tier = "strong"
-
-[[models]]
-name = "claude-haiku-5-5"
-provider = "anthropic"
-context_window = 1_000_000
-input_per_m = 0.10
-output_per_m = 0.50
-tier = "cheap"
-
-[[models]]
-name = "claude-fable-5-2"
-provider = "anthropic"
-context_window = 1_000_000
-input_per_m = 8.0
-output_per_m = 40.0
-tier = "strong"
-
-[[models]]
-name = "claude-fable-5-1"
-provider = "anthropic"
-context_window = 1_000_000
-input_per_m = 10.0
-output_per_m = 50.0
-tier = "strong"  # previous Fable; still served, superseded by fable-5-2
-
-[[models]]
-name = "claude-haiku-4-5"
-provider = "anthropic"
-context_window = 200_000
-input_per_m = 1.0
-output_per_m = 5.0
-tier = "cheap"   # previous Haiku; still served
-
-# ChatGPT subscription models (OAuth sign-in, plan-billed: 0/0 pricing).
-# The lineup is whatever /backend-api/codex/models returns for the signed
-# in account; other names 400 with "model is not supported when using
-# Codex with a ChatGPT account". Names and windows from the Codex models
-# page (reviewed 2026-12-15): gpt-6.3-astra is recommended for demanding
-# work, gpt-6.2-sol for everyday work. gpt-5.6-sol/terra left the Codex
-# picker on 2026-12-02 (auto-switched to gpt-6.2-sol/gpt-6.1-terra from
-# 2026-12-23), so they are no longer listed. Windows the page does not
-# state (gpt-6-astra, gpt-6.1-terra, gpt-6-luna) are conservative.
-[[models]]
-name = "gpt-6.3-astra"
-provider = "chatgpt"
-context_window = 272_000
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "strong"
-
-[[models]]
-name = "gpt-6.2-sol"
-provider = "chatgpt"
-context_window = 500_000
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "strong"
-
-[[models]]
-name = "gpt-6.2-astra"
-provider = "chatgpt"
-context_window = 272_000
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "strong"
-
-[[models]]
-name = "gpt-6.1-sol"
-provider = "chatgpt"
-context_window = 500_000
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "strong"
-
-[[models]]
-name = "gpt-6-astra"
-provider = "chatgpt"
-context_window = 272_000
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "strong"
-
-[[models]]
-name = "gpt-6.1-terra"
-provider = "chatgpt"
-context_window = 272_000
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "cheap"
-
-[[models]]
-name = "gpt-6-luna"
-provider = "chatgpt"
-context_window = 272_000
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "cheap"
-
-# OpenAI API-key lineup on api.openai.com, reached through the openai-compat
-# provider (OPENAI_API_KEY) — no factory arm ever builds a provider
-# registered as "openai", so catalog entries must not use that id. Rates
-# from the OpenAI API pricing page (reviewed 2026-12-15; short-context
-# rates, prompts over 272K input cost more). Names are unique catalog-wide,
-# so the gpt-6.3-astra / gpt-6.2-sol / gpt-6.1-terra / gpt-6-luna flagships
-# belong to the chatgpt entries above; with an OPENAI_API_KEY they still
-# work via `--provider openai-compat --model gpt-6.3-astra` (forced
-# provider). gpt-6-sol and gpt-5.6-cyber are API-only names.
-[[models]]
-name = "gpt-6-sol"
-provider = "openai-compat"
-context_window = 400_000
-input_per_m = 2.0
-output_per_m = 10.0
-tier = "strong"
-
-[[models]]
-name = "gpt-5.6-cyber"
-provider = "openai-compat"
-context_window = 400_000
-input_per_m = 12.5
-output_per_m = 75.0
-tier = "strong"  # specialized; price not on the 2026-12 pricing page
-
-# Google Gemini (AI Studio, GEMINI_API_KEY), from ai.google.dev models and
-# pricing pages (reviewed 2026-12-15). gemini-4-argon is the flagship (no
-# free tier). gemini-3.8-flash is $0.75/$3.75 until 2026-12-31; the entry
-# carries the $1.50/$7.50 list price that applies from 2027-01-01.
-# gemini-2.5-* are still served "until further notice" but only to
-# projects that already used them, so they are kept last.
-[[models]]
-name = "gemini-4-argon"
-provider = "google"
-context_window = 1_048_576
-input_per_m = 4.0
-output_per_m = 20.0
-tier = "strong"
-
-[[models]]
-name = "gemini-3.5-flash-lite"
-provider = "google"
-context_window = 1_048_576
-input_per_m = 0.30
-output_per_m = 2.50
-tier = "cheap"   # AI Studio free tier
-
-[[models]]
-name = "gemini-3.8-flash"
-provider = "google"
-context_window = 1_048_576
-input_per_m = 1.50
-output_per_m = 7.50
-tier = "cheap"   # AI Studio free tier
-
-[[models]]
-name = "gemini-2.5-pro"
-provider = "google"
-context_window = 1_000_000
-input_per_m = 1.25
-output_per_m = 10.0
-tier = "strong"  # legacy: existing users only
-
-[[models]]
-name = "gemini-2.5-flash"
-provider = "google"
-context_window = 1_000_000
-input_per_m = 0.30
-output_per_m = 2.50
-tier = "cheap"   # legacy: existing users only
-
-# DeepSeek, from api-docs.deepseek.com pricing (reviewed 2026-12-15). The
-# old deepseek-chat / deepseek-reasoner names were discontinued on
-# 2026-07-24. Peak-hour rates; off-peak is half price.
-[[models]]
-name = "deepseek-flash"
-provider = "deepseek"
-context_window = 1_000_000
-input_per_m = 0.30
-output_per_m = 1.20
-tier = "cheap"
-
-[[models]]
-name = "deepseek-v4-pro"
-provider = "deepseek"
-context_window = 1_000_000
-input_per_m = 1.32
-output_per_m = 3.96
-tier = "strong"
-
-# Z.ai (Zhipu GLM) — model ids, 1M context windows and $/1M rates from
-# docs.z.ai (pricing + model guide pages), reviewed 2026-12-15. Pricing is
-# pay-as-you-go USD; Coding Plan subscribers pay subscription credits instead.
-# Flagship = strong (agentic/coding), Flash/FlashX = cheap everyday tiers.
-# glm-5.4 is the newest flagship (same rates as glm-5.3, adds image input).
-
-[[models]]
-name = "glm-5.4"
-provider = "zai"
-context_window = 1_000_000
-input_per_m = 1.40
-output_per_m = 4.40
-tier = "strong"
-
-[[models]]
-name = "glm-5.3"
-provider = "zai"
-context_window = 1_000_000
-input_per_m = 1.40
-output_per_m = 4.40
-tier = "strong"
-
-[[models]]
-name = "glm-5.2"
-provider = "zai"
-context_window = 1_000_000
-input_per_m = 1.40
-output_per_m = 4.40
-tier = "strong"
-
-[[models]]
-name = "glm-5.3-flash"
-provider = "zai"
-context_window = 1_000_000
-input_per_m = 0.15
-output_per_m = 0.50
-tier = "cheap"
-
-[[models]]
-name = "glm-5.3-flashx"
-provider = "zai"
-context_window = 1_000_000
-input_per_m = 0.37
-output_per_m = 1.25
-tier = "cheap"
-
-[[models]]
-name = "glm-4.7-flash"
-provider = "zai"
-context_window = 200000
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "cheap"   # free tier, verified live 2026-10-31
-
-[[models]]
-name = "glm-4.5-flash"
-provider = "zai"
-context_window = 128000
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "cheap"   # free tier
-
-# Free and trial tiers on OpenAI-compatible hosts, each checked against the
-# host's own docs (2026-12-15). Groq shut down its Llama 3.x models for
-# free and developer accounts on 2026-08-16; Cerebras retired qwen-3-32b on
-# 2026-02-16; GitHub Models was retired by GitHub on 2026-07-30 and is no
-# longer a teumi provider. Groq: 10 req/min, 100 req/day on the free plan.
-[[models]]
-name = "openai/gpt-oss-20b"
-provider = "groq"
-context_window = 131_072
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "cheap"   # Groq free tier
-
-[[models]]
-name = "openai/gpt-oss-120b"
-provider = "groq"
-context_window = 131_072
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "strong"  # Groq free tier; strongest free production model there
-
-[[models]]
-name = "gpt-oss-120b"
-provider = "cerebras"
-context_window = 65_536
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "strong"  # Cerebras trial credits (no standing free tier since 2026-07); 65K window on trial, 131K paid
-
-[[models]]
-name = "mistral-small-latest"
-provider = "mistral"
-context_window = 256_000
-input_per_m = 0.15
-output_per_m = 0.60
-tier = "cheap"   # Mistral Small 4; Mistral's free mode no longer covers the API
-
-[[models]]
-name = "z-ai/glm-5.3:free"
-provider = "openrouter"
-context_window = 1_000_000
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "strong"  # OpenRouter :free (50 req/day without bought credits)
-
-[[models]]
-name = "moonshotai/kimi-k3"
-provider = "nvidia"
-context_window = 1_000_000
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "strong"  # NVIDIA NIM free trial endpoint
-
-[[models]]
-name = "llama-3.3-70b"
-provider = "ollama"
-context_window = 128_000
-input_per_m = 0.0
-output_per_m = 0.0
-tier = "cheap"
-"#;
-
-/// One model in the catalog. Pricing is approximate — see [`catalog`].
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+/// One model in the catalog. Pricing is approximate, see [`catalog`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelInfo {
     /// Canonical model name as sent to the provider, e.g. "claude-haiku-4-5".
     pub name: String,
@@ -369,16 +30,32 @@ pub struct ModelInfo {
     pub output_per_m: f64,
     /// Routing tier: cheap models do mechanical work, strong ones do judgment.
     pub tier: Tier,
-    /// Output-token limit per response, when the entry lists one. `None`
-    /// (no entry lists one yet) keeps the engine's default cap.
+    /// The provider's output limit per response in tokens, thinking
+    /// included. `None` keeps the engine's default cap.
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
+    /// Whether automatic choices (tiers, a provider's default, the pair
+    /// partner) may land on it. A model picked by name always works.
+    #[serde(default = "yes")]
+    pub auto: bool,
+    /// The day (UTC, `YYYY-MM-DD`) the provider takes it away; the row is
+    /// gone from that day on.
+    #[serde(default)]
+    pub until: Option<String>,
+    /// `false` when a provider listed the model without a price, so
+    /// `input_per_m` and `output_per_m` say nothing.
+    #[serde(default = "yes")]
+    pub priced: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Routing tier of a model. Invalid tier strings in the embedded TOML are a
 /// parse error caught by [`catalog`]'s startup check, so the enum is always
 /// valid at runtime.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
     Cheap,
@@ -403,9 +80,14 @@ struct CatalogFile {
 
 static CATALOG: OnceLock<Vec<ModelInfo>> = OnceLock::new();
 
-fn parse_catalog() -> Vec<ModelInfo> {
+/// The rows still offered on `today` (`YYYY-MM-DD`).
+fn parse_catalog(today: &str) -> Vec<ModelInfo> {
     match toml::from_str::<CatalogFile>(CATALOG_TOML) {
-        Ok(file) => file.models,
+        Ok(file) => file
+            .models
+            .into_iter()
+            .filter(|m| m.offered_on(today))
+            .collect(),
         Err(error) => {
             // The catalog is compiled in, so a parse failure is a bug rather
             // than a runtime condition. Fail soft (empty catalog, lookups
@@ -416,21 +98,121 @@ fn parse_catalog() -> Vec<ModelInfo> {
     }
 }
 
-/// Approximate pricing, reviewed quarterly. Returns the whole static catalog
-/// (parsed once, then shared). Order is the TOML order; callers that need a
-/// specific model should use [`lookup`].
+/// The built-in models (parsed once, then shared) in the file's order. Use
+/// [`lookup`] for one model by name and [`all`] for a list to choose from.
 pub fn catalog() -> &'static [ModelInfo] {
-    CATALOG.get_or_init(parse_catalog)
+    CATALOG.get_or_init(|| parse_catalog(&today()))
 }
 
-/// Look up one model by canonical name, e.g. `lookup("claude-haiku-4-5")`.
-/// Returns `None` for unknown models (and for an empty catalog if the
-/// embedded TOML ever failed to parse — see [`catalog`]).
-pub fn lookup(name: &str) -> Option<&'static ModelInfo> {
-    catalog().iter().find(|m| m.name == name)
+fn today() -> String {
+    teumi_types::Timestamp::now().format("%Y-%m-%d")
 }
+
+/// Models that signed-in providers list and `catalog.toml` does not.
+static LIVE: RwLock<Vec<&'static ModelInfo>> = RwLock::new(Vec::new());
+
+/// The providers this process has a key or sign-in for.
+static SERVING: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Says which providers built. A model two providers serve (OpenAI's, by a
+/// ChatGPT sign-in and by an API key) then belongs to the one that can run
+/// it, see [`lookup`].
+pub fn set_serving(providers: &[String]) {
+    *SERVING.write().unwrap_or_else(|e| e.into_inner()) = providers.to_vec();
+}
+
+/// Whether `provider` is one of [`set_serving`]'s.
+pub fn serves(provider: &str) -> bool {
+    let serving = SERVING.read().unwrap_or_else(|e| e.into_inner());
+    serving.iter().any(|p| p == provider)
+}
+
+/// Replaces the live rows. A row whose provider and name the built-in
+/// catalog has is dropped: the file's limits and prices were checked by hand.
+/// The rows are never freed (every caller holds `&'static`), which is a few
+/// hundred kilobytes at most because an unchanged row is kept as it is.
+pub fn set_live(rows: Vec<ModelInfo>) {
+    let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
+    let known = |m: &ModelInfo| {
+        catalog()
+            .iter()
+            .any(|c| c.name == m.name && c.provider == m.provider)
+    };
+    let today = today();
+    let next = rows
+        .into_iter()
+        .filter(|m| m.offered_on(&today) && !known(m))
+        .map(|m| match live.iter().find(|old| ***old == m) {
+            Some(old) => *old,
+            None => &*Box::leak(Box::new(m)),
+        })
+        .collect();
+    *live = next;
+}
+
+/// The built-in models, then the live ones.
+pub fn all() -> Vec<&'static ModelInfo> {
+    let live = LIVE.read().unwrap_or_else(|e| e.into_inner());
+    catalog().iter().chain(live.iter().copied()).collect()
+}
+
+/// Look up one model by its exact name, e.g. `lookup("claude-haiku-5-5")`.
+/// Of two providers with that name, the first in the catalog that is signed
+/// in ([`set_serving`]), else the first. `None` for a model nobody lists.
+pub fn lookup(name: &str) -> Option<&'static ModelInfo> {
+    pick(name, &all(), serves)
+}
+
+fn pick(
+    name: &str,
+    rows: &[&'static ModelInfo],
+    serving: impl Fn(&str) -> bool,
+) -> Option<&'static ModelInfo> {
+    let mut named = rows.iter().copied().filter(|m| m.name == name);
+    let first = named.next()?;
+    if serving(&first.provider) {
+        return Some(first);
+    }
+    Some(named.find(|m| serving(&m.provider)).unwrap_or(first))
+}
+
+/// The model a provider starts on when none was chosen: its first automatic
+/// strong one, else its first automatic one.
+pub fn default_model(provider: &str) -> Option<&'static ModelInfo> {
+    let own = || {
+        catalog()
+            .iter()
+            .filter(|m| m.auto && m.provider == provider)
+    };
+    own()
+        .find(|m| m.tier == Tier::Strong)
+        .or_else(|| own().next())
+}
+
+/// The most output tokens a turn asks for, thinking included.
+pub const MAX_OUTPUT_ASK: u32 = 64_000;
 
 impl ModelInfo {
+    fn offered_on(&self, day: &str) -> bool {
+        self.until.as_deref().is_none_or(|until| day < until)
+    }
+
+    /// `(input, output)` in USD per 1M tokens, `None` when nobody stated one.
+    pub fn price(&self) -> Option<(f64, f64)> {
+        self.priced.then_some((self.input_per_m, self.output_per_m))
+    }
+
+    /// How much output to ask for: the model's own limit, but no more than
+    /// [`MAX_OUTPUT_ASK`] and an eighth of the window, which leaves the room
+    /// for the conversation that compaction counts on. `None` without a
+    /// stated limit, and on OpenRouter, which wants the whole amount covered
+    /// by credit before it answers.
+    pub fn output_ask(&self) -> Option<u32> {
+        let limit = self.max_output_tokens?;
+        let share = u32::try_from(self.context_window / 8).unwrap_or(u32::MAX);
+        (self.provider != "openrouter").then_some(limit.min(MAX_OUTPUT_ASK).min(share))
+    }
+
     /// Estimated USD cost for the given token counts at this model's
     /// approximate rates. Exact for round inputs (e.g. 1M tokens at $3/M is
     /// exactly 3.0); an estimate everywhere else — never billing data.
@@ -483,6 +265,9 @@ mod tests {
             output_per_m: 15.0,
             tier: Tier::Strong,
             max_output_tokens: None,
+            auto: true,
+            until: None,
+            priced: true,
         };
         assert_eq!(m.cost_usd(0, 0), 0.0);
         assert_eq!(m.cost_usd(1_000_000, 0), 3.0);
@@ -518,19 +303,24 @@ mod tests {
             );
             assert!(matches!(m.tier, Tier::Cheap | Tier::Strong));
         }
-        let mut names: Vec<&str> = cat.iter().map(|m| m.name.as_str()).collect();
-        names.sort_unstable();
-        names.dedup();
-        assert_eq!(names.len(), cat.len(), "model names must be unique");
+        let mut keys: Vec<(&str, &str)> = cat
+            .iter()
+            .map(|m| (m.name.as_str(), m.provider.as_str()))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), cat.len(), "a provider lists a name once");
     }
 
     #[test]
     fn every_required_model_is_present() {
         for name in [
-            "claude-opus-5-5",
-            "claude-sonnet-5-5",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
             "claude-haiku-5-5",
             "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
             "claude-fable-5-1",
             "gpt-6.3-astra",
             "gpt-6.2-sol",
@@ -538,11 +328,15 @@ mod tests {
             "gpt-6-luna",
             "gpt-6-sol",
             "gpt-5.6-cyber",
-            "gemini-4-argon",
+            "gemini-4-carbon",
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
             "gemini-3.8-flash",
             "gemini-3.5-flash-lite",
             "deepseek-flash",
             "deepseek-v4-pro",
+            "mistral-large-latest",
+            "moonshotai/kimi-k3.1-pro",
             "llama-3.3-70b",
             "glm-5.4",
             "glm-5.3",
@@ -631,9 +425,11 @@ mod tests {
                 m.name
             );
         }
-        // Removed from the Codex picker on 2026-12-02.
-        assert!(lookup("gpt-5.6-sol").is_none());
-        assert!(lookup("gpt-5.6-terra").is_none());
+        // Gone for a ChatGPT sign-in; an API key still buys them.
+        for gone in ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.5"] {
+            assert!(chatgpt.iter().all(|m| m.name != gone), "{gone}");
+            assert_eq!(lookup(gone).unwrap().provider, "openai-compat");
+        }
     }
 
     #[test]
@@ -646,6 +442,8 @@ mod tests {
             "llama-3.3-70b-versatile",
             "qwen-3-32b",
             "openai/gpt-4.1-mini",
+            "gemini-4-argon",
+            "gpt-5-mini",
         ] {
             assert!(lookup(name).is_none(), "{name} is retired");
         }
@@ -674,5 +472,60 @@ mod tests {
         let llama = lookup("llama-3.3-70b").expect("in catalog");
         assert_eq!(llama.provider, "ollama");
         assert_eq!(llama.cost_usd(10_000_000, 10_000_000), 0.0);
+    }
+
+    #[test]
+    fn a_name_two_providers_serve_belongs_to_the_signed_in_one() {
+        let rows: Vec<&'static ModelInfo> = catalog().iter().collect();
+        let served_by = |providers: &'static [&'static str]| {
+            pick("gpt-6.3-astra", &rows, |p| providers.contains(&p))
+                .unwrap()
+                .provider
+                .as_str()
+        };
+        assert_eq!(served_by(&[]), "chatgpt", "the catalog's first");
+        assert_eq!(served_by(&["openai-compat"]), "openai-compat");
+        assert_eq!(served_by(&["openai-compat", "chatgpt"]), "chatgpt");
+    }
+
+    #[test]
+    fn a_row_ends_on_its_day() {
+        let free = "z-ai/glm-5.3:free";
+        let on = |day: &str| parse_catalog(day).iter().any(|m| m.name == free);
+        assert!(on("2027-01-06"));
+        assert!(!on("2027-01-07"), "OpenRouter's last day for it");
+    }
+
+    #[test]
+    fn each_provider_starts_on_a_model_that_is_automatic() {
+        for (provider, model) in [
+            ("anthropic", "claude-opus-5-6"),
+            ("chatgpt", "gpt-6.3-astra"),
+            ("openai-compat", "gpt-6.2-sol"),
+            ("google", "gemini-4-carbon"),
+            ("zai", "glm-5.4"),
+            ("mistral", "mistral-small-latest"),
+            ("nvidia", "moonshotai/kimi-k3.1-pro"),
+        ] {
+            assert_eq!(default_model(provider).unwrap().name, model);
+        }
+        assert!(default_model("no-such-provider").is_none());
+    }
+
+    #[test]
+    fn a_turn_asks_for_a_share_of_the_window_at_most() {
+        let ask = |name: &str| lookup(name).unwrap().output_ask();
+        assert_eq!(ask("claude-opus-5-6"), Some(64_000));
+        assert_eq!(ask("claude-haiku-4-5"), Some(25_000), "of a 200k window");
+        assert_eq!(ask("gemini-4-carbon"), Some(64_000));
+        assert_eq!(ask("mistral-small-latest"), None, "no stated limit");
+    }
+
+    #[test]
+    fn output_limits_fit_the_window() {
+        for m in catalog() {
+            let limit = u64::from(m.max_output_tokens.unwrap_or(0));
+            assert!(limit < m.context_window, "{}", m.name);
+        }
     }
 }

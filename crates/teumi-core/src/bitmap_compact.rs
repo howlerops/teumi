@@ -257,12 +257,12 @@ fn wrap_ascii(text: &str, budget: usize) -> Vec<Vec<u8>> {
 /// follow-up — the chatgpt Responses path). Deliberately a small explicit
 /// list, not catalog metadata: unknown models return `false`, so a typo
 /// costs a bitmap, never a broken turn. Case-insensitive prefix match
-/// covers tier/size suffixes (`glm-5.3-air`). Known limitation: the gate
+/// covers tier/size suffixes (`glm-5.3-flashx`; glm-5.3 itself reads text only). Known limitation: the gate
 /// checks the model at compaction time — a later routed non-vision model
 /// receives the PNG as an ordinary (ignored) attachment.
 pub fn vision_capable(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
-    ["claude-", "glm-5.4", "glm-5.3", "gpt-6", "gpt-5.6"]
+    ["claude-", "glm-5.4", "glm-5.3-flash", "gpt-6", "gpt-5.6"]
         .iter()
         .any(|prefix| model.starts_with(prefix))
 }
@@ -389,9 +389,9 @@ mod tests {
             "claude-opus-5-5",
             "claude-sonnet-5-5",
             "glm-5.4",
-            "glm-5.3",
-            "glm-5.3-air",
-            "GLM-5.3",
+            "glm-5.3-flash",
+            "glm-5.3-flashx",
+            "GLM-5.4",
             "gpt-6",
             "gpt-6-mini",
             "gpt-6.3-astra",
@@ -399,7 +399,13 @@ mod tests {
         ] {
             assert!(vision_capable(model), "{model} should be vision-capable");
         }
-        for model in ["nonvision-model", "mock-model", "small-window-model", ""] {
+        for model in [
+            "glm-5.3",
+            "nonvision-model",
+            "mock-model",
+            "small-window-model",
+            "",
+        ] {
             assert!(!vision_capable(model), "{model} must not gate a bitmap in");
         }
     }

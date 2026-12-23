@@ -1,0 +1,769 @@
+# Teumi model catalog. Prices are approximate (USD per 1M tokens) and never
+# billing data. Every row below was read from the provider's own pages on
+# 2026-12-23; the page is named above each group.
+#
+# Fields:
+#   name, provider       the id as sent to the provider, and who serves it.
+#                        A name may appear once per provider: OpenAI's models
+#                        are listed for a ChatGPT sign-in and for an API key.
+#   context_window       tokens.
+#   input_per_m, output_per_m   0 for local models, subscriptions and free
+#                        tiers.
+#   tier                 "cheap" or "strong", for routing.
+#   max_output_tokens    the provider's limit per response, thinking
+#                        included. Left out where asking for all of it would
+#                        be refused (a free tier counts it against the minute).
+#   auto = false         listed and usable, but never picked by itself: older
+#                        versions, previews, gated models, and models whose
+#                        size or price differs from what automatic routing
+#                        used before. Making one automatic is a decision.
+#   until = "YYYY-MM-DD" the day the provider takes it away. The row is gone
+#                        from that day on.
+#
+# Order matters: auto tiers break price ties by it, a provider's default is
+# its first automatic strong entry, and a duplicate name belongs to the first
+# entry unless only the other provider is signed in.
+# A model that went away belongs in `retired.toml` with what replaced it.
+
+# Anthropic, platform.claude.com models overview, pricing and deprecations.
+# claude-haiku-5-5 costs $0.50/$2.50 for a prompt over 100k tokens. The Fable
+# models are above the auto-tier price ceiling, so they are only used when
+# picked. claude-opus-5-6 needs 30-day data retention: an organization with
+# zero data retention gets a 400 and should pick claude-opus-5-5.
+# claude-mythos-* is for verified organizations and shows up in the live list
+# of an account that has it. claude-opus-4-5 goes away on 2027-01-22.
+
+[[models]]
+name = "claude-opus-5-6"
+provider = "anthropic"
+context_window = 1_000_000
+input_per_m = 4.00
+output_per_m = 20.00
+tier = "strong"
+max_output_tokens = 128_000
+
+[[models]]
+name = "claude-sonnet-5-6"
+provider = "anthropic"
+context_window = 1_000_000
+input_per_m = 2.00
+output_per_m = 10.00
+tier = "strong"
+max_output_tokens = 128_000
+
+[[models]]
+name = "claude-haiku-5-5"
+provider = "anthropic"
+context_window = 1_000_000
+input_per_m = 0.10
+output_per_m = 0.50
+tier = "cheap"
+max_output_tokens = 128_000
+
+[[models]]
+name = "claude-fable-5-2"
+provider = "anthropic"
+context_window = 1_000_000
+input_per_m = 8.00
+output_per_m = 40.00
+tier = "strong"
+max_output_tokens = 128_000
+
+[[models]]
+name = "claude-opus-5-5"
+provider = "anthropic"
+context_window = 1_000_000
+input_per_m = 4.00
+output_per_m = 20.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "claude-sonnet-5-5"
+provider = "anthropic"
+context_window = 1_000_000
+input_per_m = 2.00
+output_per_m = 10.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "claude-fable-5-1"
+provider = "anthropic"
+context_window = 1_000_000
+input_per_m = 10.00
+output_per_m = 50.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "claude-fable-5"
+provider = "anthropic"
+context_window = 1_000_000
+input_per_m = 10.00
+output_per_m = 50.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "claude-opus-5"
+provider = "anthropic"
+context_window = 1_000_000
+input_per_m = 5.00
+output_per_m = 25.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "claude-sonnet-5"
+provider = "anthropic"
+context_window = 1_000_000
+input_per_m = 2.00
+output_per_m = 10.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "claude-opus-4-8"
+provider = "anthropic"
+context_window = 1_000_000
+input_per_m = 5.00
+output_per_m = 25.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "claude-opus-4-7"
+provider = "anthropic"
+context_window = 1_000_000
+input_per_m = 5.00
+output_per_m = 25.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "claude-opus-4-6"
+provider = "anthropic"
+context_window = 1_000_000
+input_per_m = 5.00
+output_per_m = 25.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "claude-sonnet-4-6"
+provider = "anthropic"
+context_window = 1_000_000
+input_per_m = 3.00
+output_per_m = 15.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "claude-haiku-4-5"
+provider = "anthropic"
+context_window = 200_000
+input_per_m = 1.00
+output_per_m = 5.00
+tier = "cheap"
+max_output_tokens = 64_000
+auto = false
+
+
+# ChatGPT sign-in (plan-billed, so 0/0), learn.chatgpt.com/docs/models. Any
+# other name gets a 400, "model is not supported when using Codex with a
+# ChatGPT account". Windows are Codex's defaults; the page states none for
+# gpt-6-astra, gpt-6.1-terra and gpt-6-luna, which get the smallest one.
+
+[[models]]
+name = "gpt-6.3-astra"
+provider = "chatgpt"
+context_window = 272_000
+input_per_m = 0.00
+output_per_m = 0.00
+tier = "strong"
+max_output_tokens = 128_000
+
+[[models]]
+name = "gpt-6.2-sol"
+provider = "chatgpt"
+context_window = 500_000
+input_per_m = 0.00
+output_per_m = 0.00
+tier = "strong"
+max_output_tokens = 128_000
+
+[[models]]
+name = "gpt-6.2-astra"
+provider = "chatgpt"
+context_window = 272_000
+input_per_m = 0.00
+output_per_m = 0.00
+tier = "strong"
+max_output_tokens = 128_000
+
+[[models]]
+name = "gpt-6.1-sol"
+provider = "chatgpt"
+context_window = 500_000
+input_per_m = 0.00
+output_per_m = 0.00
+tier = "strong"
+max_output_tokens = 128_000
+
+[[models]]
+name = "gpt-6-astra"
+provider = "chatgpt"
+context_window = 272_000
+input_per_m = 0.00
+output_per_m = 0.00
+tier = "strong"
+max_output_tokens = 128_000
+
+[[models]]
+name = "gpt-6.1-terra"
+provider = "chatgpt"
+context_window = 272_000
+input_per_m = 0.00
+output_per_m = 0.00
+tier = "cheap"
+max_output_tokens = 128_000
+
+[[models]]
+name = "gpt-6-luna"
+provider = "chatgpt"
+context_window = 272_000
+input_per_m = 0.00
+output_per_m = 0.00
+tier = "cheap"
+max_output_tokens = 128_000
+
+
+# OpenAI API key, developers.openai.com models, pricing and deprecations.
+# Short-context rates: a prompt over 272k tokens costs twice as much for input
+# and half as much again for output. gpt-5.6-cyber is for approved
+# organizations.
+
+[[models]]
+name = "gpt-6.2-sol"
+provider = "openai-compat"
+context_window = 1_050_000
+input_per_m = 2.00
+output_per_m = 10.00
+tier = "strong"
+max_output_tokens = 128_000
+
+[[models]]
+name = "gpt-6.3-astra"
+provider = "openai-compat"
+context_window = 1_050_000
+input_per_m = 8.00
+output_per_m = 40.00
+tier = "strong"
+max_output_tokens = 128_000
+
+[[models]]
+name = "gpt-6.1-terra"
+provider = "openai-compat"
+context_window = 1_050_000
+input_per_m = 1.00
+output_per_m = 5.00
+tier = "cheap"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "gpt-6-luna"
+provider = "openai-compat"
+context_window = 1_050_000
+input_per_m = 0.10
+output_per_m = 0.50
+tier = "cheap"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "gpt-6.2-astra"
+provider = "openai-compat"
+context_window = 1_050_000
+input_per_m = 8.00
+output_per_m = 40.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "gpt-6.1-sol"
+provider = "openai-compat"
+context_window = 1_050_000
+input_per_m = 2.00
+output_per_m = 10.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "gpt-6-astra"
+provider = "openai-compat"
+context_window = 1_050_000
+input_per_m = 10.00
+output_per_m = 50.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "gpt-6-sol"
+provider = "openai-compat"
+context_window = 1_050_000
+input_per_m = 2.00
+output_per_m = 10.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "gpt-5.6-sol"
+provider = "openai-compat"
+context_window = 1_050_000
+input_per_m = 5.00
+output_per_m = 30.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "gpt-5.6-terra"
+provider = "openai-compat"
+context_window = 1_050_000
+input_per_m = 2.00
+output_per_m = 12.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "gpt-5.6-luna"
+provider = "openai-compat"
+context_window = 1_050_000
+input_per_m = 0.20
+output_per_m = 1.20
+tier = "cheap"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "gpt-5.5"
+provider = "openai-compat"
+context_window = 1_050_000
+input_per_m = 5.00
+output_per_m = 30.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "gpt-5.4"
+provider = "openai-compat"
+context_window = 1_050_000
+input_per_m = 2.50
+output_per_m = 15.00
+tier = "strong"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "gpt-5.4-mini"
+provider = "openai-compat"
+context_window = 400_000
+input_per_m = 0.75
+output_per_m = 4.50
+tier = "cheap"
+max_output_tokens = 128_000
+auto = false
+
+[[models]]
+name = "gpt-5.6-cyber"
+provider = "openai-compat"
+context_window = 400_000
+input_per_m = 12.50
+output_per_m = 75.00
+tier = "strong"
+auto = false
+
+
+# Google Gemini, aistudio.google.com/docs pricing, models and what's-new
+# pages. gemini-4-carbon took over from gemini-4-argon (same price; new
+# projects cannot call argon). gemini-4-hydrogen is Google's upgrade for
+# gemini-3.8-flash, which is half price until 2026-12-31; the row has the price
+# from 2027 on. gemini-3.1-pro-preview doubles its input price over 200k.
+# gemini-2.5-* answers only projects that used it before.
+
+[[models]]
+name = "gemini-4-carbon"
+provider = "google"
+context_window = 1_048_576
+input_per_m = 4.00
+output_per_m = 20.00
+tier = "strong"
+max_output_tokens = 65_536
+
+[[models]]
+name = "gemini-4-neon"
+provider = "google"
+context_window = 1_048_576
+input_per_m = 3.00
+output_per_m = 15.00
+tier = "strong"
+max_output_tokens = 65_536
+
+[[models]]
+name = "gemini-3.5-flash-lite"
+provider = "google"
+context_window = 1_048_576
+input_per_m = 0.30
+output_per_m = 2.50
+tier = "cheap"
+max_output_tokens = 65_536
+
+[[models]]
+name = "gemini-4-hydrogen"
+provider = "google"
+context_window = 1_048_576
+input_per_m = 1.50
+output_per_m = 7.50
+tier = "cheap"
+max_output_tokens = 65_536
+
+[[models]]
+name = "gemini-helium"
+provider = "google"
+context_window = 1_048_576
+input_per_m = 1.50
+output_per_m = 7.50
+tier = "cheap"
+max_output_tokens = 65_536
+
+[[models]]
+name = "gemini-3.8-flash"
+provider = "google"
+context_window = 1_048_576
+input_per_m = 1.50
+output_per_m = 7.50
+tier = "cheap"
+max_output_tokens = 65_536
+
+[[models]]
+name = "gemini-3.6-flash"
+provider = "google"
+context_window = 1_048_576
+input_per_m = 1.50
+output_per_m = 7.50
+tier = "cheap"
+max_output_tokens = 65_536
+auto = false
+
+[[models]]
+name = "gemini-3.1-pro-preview"
+provider = "google"
+context_window = 1_048_576
+input_per_m = 2.00
+output_per_m = 12.00
+tier = "strong"
+max_output_tokens = 65_536
+auto = false
+
+[[models]]
+name = "gemini-3.1-flash-lite"
+provider = "google"
+context_window = 1_048_576
+input_per_m = 0.25
+output_per_m = 1.50
+tier = "cheap"
+max_output_tokens = 65_536
+auto = false
+
+[[models]]
+name = "gemini-3-flash-preview"
+provider = "google"
+context_window = 1_048_576
+input_per_m = 0.50
+output_per_m = 3.00
+tier = "cheap"
+max_output_tokens = 65_536
+auto = false
+
+[[models]]
+name = "gemini-2.5-pro"
+provider = "google"
+context_window = 1_000_000
+input_per_m = 1.25
+output_per_m = 10.00
+tier = "strong"
+auto = false
+
+[[models]]
+name = "gemini-2.5-flash"
+provider = "google"
+context_window = 1_000_000
+input_per_m = 0.30
+output_per_m = 2.50
+tier = "cheap"
+auto = false
+
+[[models]]
+name = "gemini-2.5-flash-lite"
+provider = "google"
+context_window = 1_000_000
+input_per_m = 0.10
+output_per_m = 0.40
+tier = "cheap"
+auto = false
+
+
+# DeepSeek, api-docs.deepseek.com pricing. Peak-hour rates; off-peak is half.
+
+[[models]]
+name = "deepseek-flash"
+provider = "deepseek"
+context_window = 1_000_000
+input_per_m = 0.30
+output_per_m = 1.20
+tier = "cheap"
+max_output_tokens = 384_000
+
+[[models]]
+name = "deepseek-v4-pro"
+provider = "deepseek"
+context_window = 1_000_000
+input_per_m = 1.32
+output_per_m = 3.96
+tier = "strong"
+max_output_tokens = 384_000
+
+
+# Z.ai, docs.z.ai pricing and chat-completion reference. Pay-as-you-go
+# prices; a Coding Plan pays in credits. glm-5.4 and the 5.3 Flash models read
+# pictures, the others only text.
+
+[[models]]
+name = "glm-5.4"
+provider = "zai"
+context_window = 1_000_000
+input_per_m = 1.40
+output_per_m = 4.40
+tier = "strong"
+max_output_tokens = 128_000
+
+[[models]]
+name = "glm-5.3"
+provider = "zai"
+context_window = 1_000_000
+input_per_m = 1.40
+output_per_m = 4.40
+tier = "strong"
+max_output_tokens = 128_000
+
+[[models]]
+name = "glm-5.2"
+provider = "zai"
+context_window = 1_000_000
+input_per_m = 1.40
+output_per_m = 4.40
+tier = "strong"
+max_output_tokens = 128_000
+
+[[models]]
+name = "glm-5.3-flash"
+provider = "zai"
+context_window = 1_000_000
+input_per_m = 0.15
+output_per_m = 0.50
+tier = "cheap"
+max_output_tokens = 128_000
+
+[[models]]
+name = "glm-5.3-flashx"
+provider = "zai"
+context_window = 1_000_000
+input_per_m = 0.37
+output_per_m = 1.25
+tier = "cheap"
+max_output_tokens = 128_000
+
+[[models]]
+name = "glm-4.7-flash"
+provider = "zai"
+context_window = 200_000
+input_per_m = 0.00
+output_per_m = 0.00
+tier = "cheap"  # free
+
+[[models]]
+name = "glm-4.5-flash"
+provider = "zai"
+context_window = 128_000
+input_per_m = 0.00
+output_per_m = 0.00
+tier = "cheap"  # free
+
+
+# Groq, console.groq.com/docs/models. 0/0 is the free plan; with a paid one
+# the gpt-oss models cost $0.17/$0.36 and $0.33/$0.71. The free plan counts the
+# output limit against its tokens per minute, so none is listed.
+
+[[models]]
+name = "openai/gpt-oss-20b"
+provider = "groq"
+context_window = 131_072
+input_per_m = 0.00
+output_per_m = 0.00
+tier = "cheap"
+
+[[models]]
+name = "openai/gpt-oss-120b"
+provider = "groq"
+context_window = 131_072
+input_per_m = 0.00
+output_per_m = 0.00
+tier = "strong"
+
+[[models]]
+name = "qwen/qwen3.8-27b"
+provider = "groq"
+context_window = 131_072
+input_per_m = 0.80
+output_per_m = 4.00
+tier = "cheap"  # preview
+auto = false
+
+
+# Cerebras, inference-docs.cerebras.ai. 0/0 is the free trial; paid,
+# gpt-oss-120b is $0.35/$0.75. Windows are the trial's (paid ones are 131k,
+# 131k and 262k).
+
+[[models]]
+name = "gpt-oss-120b"
+provider = "cerebras"
+context_window = 65_536
+input_per_m = 0.00
+output_per_m = 0.00
+tier = "strong"
+
+[[models]]
+name = "qwen-3.8-27b"
+provider = "cerebras"
+context_window = 65_536
+input_per_m = 0.99
+output_per_m = 1.49
+tier = "cheap"
+auto = false
+
+[[models]]
+name = "inkling-2-small"
+provider = "cerebras"
+context_window = 65_536
+input_per_m = 0.19
+output_per_m = 1.50
+tier = "cheap"  # preview
+auto = false
+
+
+# Mistral, docs.mistral.ai models and pricing.
+
+[[models]]
+name = "mistral-small-latest"
+provider = "mistral"
+context_window = 256_000
+input_per_m = 0.15
+output_per_m = 0.60
+tier = "cheap"  # Mistral Small 4
+
+[[models]]
+name = "mistral-large-latest"
+provider = "mistral"
+context_window = 1_000_000
+input_per_m = 0.70
+output_per_m = 2.10
+tier = "strong"  # Mistral Large 4
+auto = false
+
+[[models]]
+name = "mistral-5-flash"
+provider = "mistral"
+context_window = 1_000_000
+input_per_m = 0.21
+output_per_m = 0.60
+tier = "cheap"
+auto = false
+
+[[models]]
+name = "mistral-5-nano"
+provider = "mistral"
+context_window = 1_000_000
+input_per_m = 0.105
+output_per_m = 0.30
+tier = "cheap"
+auto = false
+
+
+# OpenRouter: only free models that automatic routing may start on. The
+# live list (see live.rs) brings the other several hundred with their limits
+# and prices.
+
+[[models]]
+name = "z-ai/glm-5.3:free"
+provider = "openrouter"
+context_window = 1_000_000
+input_per_m = 0.00
+output_per_m = 0.00
+tier = "strong"  # 50 requests a day without bought credits
+until = "2027-01-07"
+
+[[models]]
+name = "nvidia/nemotron-3.5-super-vl:free"
+provider = "openrouter"
+context_window = 1_000_000
+input_per_m = 0.00
+output_per_m = 0.00
+tier = "strong"
+
+
+# NVIDIA NIM trial endpoints, build.nvidia.com and docs.api.nvidia.com.
+
+[[models]]
+name = "moonshotai/kimi-k3.1-pro"
+provider = "nvidia"
+context_window = 1_000_000
+input_per_m = 0.00
+output_per_m = 0.00
+tier = "strong"
+
+[[models]]
+name = "moonshotai/kimi-k3"
+provider = "nvidia"
+context_window = 1_000_000
+input_per_m = 0.00
+output_per_m = 0.00
+tier = "strong"
+
+
+# Local.
+
+[[models]]
+name = "llama-3.3-70b"
+provider = "ollama"
+context_window = 128_000
+input_per_m = 0.00
+output_per_m = 0.00
+tier = "cheap"

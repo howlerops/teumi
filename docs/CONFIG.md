@@ -52,15 +52,17 @@ Sources of truth in the code:
 | `max_total_tokens` | integer | `2000000` | Cumulative token cap for one run, from provider-reported usage. It counts the lead's own turns (every token, cached included). Usage a partner or sub-agent spends is not counted here: each child is bounded by its own budget and turn cap (see `[pair]` and agent `budget_tokens`). Child usage still shows in the run's totals and in its USD spend, which the `--max-cost` flag caps when you set it (unset by default: no spend cap). Env: `TEUMI_MAX_TOTAL_TOKENS`. `--max-total-tokens` overrides both. |
 | `effort` | string | unset (provider default) | Reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. Sent on main-loop and escalation requests and inherited by sub-agents. Not sent on compaction, reviewer or router calls. `--effort` overrides it. |
 | `reasoning_summary` | boolean | `false` | Ask the provider for a readable summary of the model's reasoning on main-loop, self-check and escalation requests, and have sub-agents inherit it. Anthropic only, and only for models that accept adaptive thinking with `display: "summarized"`: `claude-fable-5*`, `claude-mythos-5*`, `claude-opus-5*`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-sonnet-5*`, `claude-sonnet-4-6` and `claude-haiku-5*` (an `anthropic.` or `anthropic/` namespace prefix is accepted). Other models, including Haiku 4.5, Sonnet 4.5 and Opus 4.5 and earlier, get no `thinking` field, as before. Other providers ignore it. This changes only whether the reasoning text is returned for display. It does not change billing, because the model thinks the same way either way. A session can switch it with a `ConfigPatch`; a client's reasoning display still needs its own opt-in. This has not been exercised against the live Anthropic API in this repository, so the exact response shape is unverified here. |
-| `max_output_tokens` | integer | unset | Output-token cap per model response, reasoning included. Unset: the catalog's limit for the model when it lists one (none does today), else 8192. A response cut off at the cap is continued, at most three times per run. |
+| `max_output_tokens` | integer | unset | Output-token cap per model response, reasoning included. Unset: the catalog's limit for the model when it lists one, at most 64000 and at most an eighth of the model's window, else 8192. A response cut off at the cap is continued, at most three times per run. |
 | `output_style` | string | unset (none) | The output style every session starts with; `/style` changes one session's. See "Skills and output styles". |
 | `escalate_on_check_failure` | string (model id) | unset (off) | When the finish gate runs out of rounds with verification still failing, one extra turn runs on this model. Its answer replaces the run answer if that turn succeeds. |
 | `review_model` | string (model id) | unset (no review) | When a run finishes with a diff, one tool-less review of that diff runs on this model. NeedsFix findings are fed back to the main model. Takes precedence over `[roles] critic`. |
 | `review_max_rounds` | integer | `1` | How many NeedsFix rounds the reviewer may request per run. Used only with `review_model`. |
 
-Note on `default_model`: the engine default is `claude-sonnet-5-5`. When neither
-`--model` nor `default_model` is set, the first strong-tier catalog model of the
-chosen provider is used instead (`claude-opus-5-5` for `anthropic`).
+Note on `default_model`: the engine default is `claude-sonnet-5-6`. When neither
+`--model` nor `default_model` is set, the chosen provider's first automatic
+strong-tier catalog model is used instead (`claude-opus-5-6` for `anthropic`).
+That model needs 30-day data retention: an organization with zero data retention
+gets an error and should set `claude-opus-5-5`.
 
 Which model answers: `--model`, or a `/model` pick in the session, answers every
 turn. So does `default_model`, unless `[pair] lead` names another lead, or
@@ -305,6 +307,32 @@ OpenAI-compatible providers are unaffected.
 |---|---|---|---|
 | `auto` | bool | `true` | Starting the terminal app looks for a newer release in the background (at most once a day), downloads and checks it, and the next start or `/restart` installs it. `false`: only `teumi upgrade` does. A Homebrew install is only told about it; a build from source never looks. |
 
+## [models]
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `refresh` | bool | `true` | `teumi serve`, which the app starts, asks each provider you have an API key for which models it lists: once a day, in the background, a few seconds after the start. Models the built-in catalog does not know can then be picked by name. `false`: only the built-in catalog. |
+
+Asked are Anthropic, OpenAI, Google, Groq, Cerebras, Mistral and OpenRouter, at
+their own address only: a provider with a base URL of yours is left alone.
+Reading a list costs nothing. A ChatGPT or Claude sign-in has no documented list
+and is not asked, and neither are Z.ai and NVIDIA.
+
+A model from a list is never picked by itself. Its price is known only where the
+provider states one (OpenRouter), so elsewhere its cost shows as unknown and
+`--max-cost` cannot count it.
+
+Everywhere a config file or a flag names a model:
+
+- a model that its provider took away runs on the one that took over. The
+  command line says so and the app shows the new name; the file is not changed. An OpenAI model that left the ChatGPT
+  sign-in is not moved to a paid key;
+- a family word (`opus`, `sonnet`, `haiku`, `fable`, `sol`, `astra`) means the
+  newest model of that family you can use.
+
+The catalog itself is `crates/teumi-router/src/catalog.toml`, and `retired.toml`
+beside it lists what replaced what.
+
 ## [cloud]
 
 Your bridge ([cloud/bridge](../cloud/bridge)), which you deploy yourself.
@@ -363,7 +391,7 @@ When both `cheap_model` and `strong_model` are unset, the tiers are derived from
 the providers that have a key or sign-in, and an ordered fallback chain is used.
 Setting either one turns that fallback chain off. The unset tier still uses its
 derived model. Without any authenticated provider, the built-in pair
-`claude-haiku-5-5` and `claude-sonnet-5-5` is used.
+`claude-haiku-5-5` and `claude-sonnet-5-6` is used.
 
 ## [pair]
 
@@ -379,9 +407,10 @@ Pair mode is on by default when all of these hold:
 - a partner is available: a cheap-tier model you are signed in to, not a local
   (Ollama) model, with a window of at least 100k tokens, and at most a third of
   the lead's input price when the lead has a price. Preferred partners, in
-  order: `deepseek-flash`, `claude-haiku-5-5`, `gemini-3.8-flash`,
+  order: `deepseek-flash`, `claude-haiku-5-5`, `gemini-4-hydrogen`,
   `gpt-6.1-terra`, `glm-5.3-flash`, `gemini-3.5-flash-lite`,
   `mistral-small-latest`; then the cheapest other model that fits.
+  Older, gated and preview models are never picked by themselves.
 
 Otherwise teumi routes each turn as before. Startup prints the pair it picked.
 Turn it off for one run with `--no-pair`, or for good with `enabled = false`.
@@ -495,7 +524,7 @@ You are a code reviewer. ...
 | `description` | string | unset | Listed to the model so it can pick the agent. |
 | `tools` | list | every tool | The only tools the agent may use. A `delegate` call can narrow this, never widen it. |
 | `deny` | list | `[]` | Added to the deny list (`disallowed_tools` also works). |
-| `model` | model id, a family (`opus`, `sonnet`, `haiku`, `fable`) or `inherit` | routed as usual | Forces the agent's model. A family picks its newest catalog model. |
+| `model` | model id, a family (`opus`, `sonnet`, `haiku`, `fable`, `sol`) or `inherit` | routed as usual | Forces the agent's model. A family picks its newest model. |
 | `provider` | string | the catalog provider of `model` | Provider for the model. |
 | `budget_tokens` | integer | 100000 | Token budget when the call names none, price-weighted like `partner_budget_tokens` (max 50000000). A subagent that reaches it, or `max_turns`, checks in and can be continued (see `[pair]`). |
 | `max_turns` | integer | 24 | Model turns per call (max 200). `maxTurns` also works. |
@@ -787,7 +816,7 @@ A pinned run ignores the `plan`, `subagent` and `summary` roles. A pin comes fro
 Each role model runs on the provider that serves it: the model catalog
 maps the id to a provider you are signed in to, falling back to the
 turn's provider when the id is unknown. To name the provider yourself,
-write `provider::model` (for example `anthropic::claude-opus-5-5`). The
+write `provider::model` (for example `anthropic::claude-opus-5-6`). The
 same form works for `review_model` and `escalate_on_check_failure`.
 
 ## Environment variables
@@ -825,7 +854,7 @@ written by `teumi auth set` (and by `/auth` in the app) are kept in
 | Provider id | Key | Base URL override | Default endpoint |
 |---|---|---|---|
 | `anthropic` | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` | Anthropic Messages API |
-| `openai-compat` | `OPENAI_API_KEY` (optional when `OPENAI_BASE_URL` is set) | `OPENAI_BASE_URL` | `https://api.openai.com/v1`; a custom base URL makes the key optional, for keyless local servers such as Ollama. The output limit is sent as `max_completion_tokens` on `api.openai.com` and Azure OpenAI hosts, and as `max_tokens` elsewhere; a server that refuses `max_tokens` with a `max_completion_tokens` hint is retried once and the choice is kept for the session |
+| `openai-compat` | `OPENAI_API_KEY` (optional when `OPENAI_BASE_URL` is set) | `OPENAI_BASE_URL` | `https://api.openai.com/v1`; a key for OpenAI itself uses the Responses API, as `openai-responses` does, because GPT-6 models call tools only there. A custom base URL speaks chat completions and makes the key optional, for keyless local servers such as Ollama. There the output limit is sent as `max_completion_tokens` on Azure OpenAI hosts, and as `max_tokens` elsewhere; a server that refuses `max_tokens` with a `max_completion_tokens` hint is retried once and the choice is kept for the session |
 | `zai` | `ZAI_API_KEY` | `ZAI_BASE_URL` | `https://api.z.ai/api/paas/v4` |
 | `openai-responses` | `OPENAI_API_KEY` (required) | `OPENAI_BASE_URL` | `https://api.openai.com/v1`, path `/responses`. The OpenAI Responses API with a plain API key: same request and stream code as `chatgpt`, reasoning items replayed; no ChatGPT account header, no token refresh. Its reasoning blocks are scoped to this provider id, separate from `chatgpt` |
 | `chatgpt` | none; uses a stored ChatGPT sign-in | none | ChatGPT backend |
@@ -931,5 +960,6 @@ refuse to run while any sandbox is active.
 | `~/.teumi/evals/*.jsonl` | `teumi eval` records, one row per task run (`edit_tool`, edit calls, edit errors and retries, `arm`, `repeat`, `cost_usd`, `partner_cost_usd` and `handoffs` per row). |
 | `~/.teumi/logs/teumi.log` | Log file for interactive `teumi` runs, which keeps stderr clear. |
 | `~/.teumi/yolo-note-shown` | Marks that the one-time note about yolo mode was shown. |
+| `~/.teumi/model-lists.json` | The models your providers list beyond the built-in catalog (`[models]`). |
 | `~/.teumi/update-check.json` | Cache for the once-a-day update check. |
 | `.teumi/worktrees/` | Git worktrees for `delegate` with `isolate`, under the working directory. |

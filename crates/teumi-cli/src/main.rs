@@ -29,6 +29,8 @@ pub mod evals;
 mod mcp_admin;
 mod mcp_preset;
 mod mcp_trust;
+mod model_names;
+mod model_refresh;
 mod secret;
 mod signature;
 mod sync;
@@ -1024,6 +1026,8 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     if !runs_without_config(cli.command.as_ref()) {
         cfg.check().map_err(anyhow::Error::msg)?;
     }
+    model_refresh::use_saved();
+    model_names::note_serving();
 
     let sessions_dir = cli
         .sessions_dir
@@ -1283,6 +1287,9 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         let mcp: SharedMcp = Arc::new(std::sync::Mutex::new(mcp));
         let provider_reloader = serve_provider_reloader(&cli, Arc::clone(&mcp));
         let workspace_reloader = serve_workspace_reloader(&cli, mcp);
+        if cfg.models.as_ref().and_then(|m| m.refresh).unwrap_or(true) {
+            model_refresh::keep_fresh();
+        }
         serve_step("opening its address");
         return teumi_server::run_serve(
             agent.engine,
@@ -1689,17 +1696,10 @@ pub(crate) fn detect_available_provider(unavailable: &str) -> Option<String> {
         .map(|(pid, _)| pid.to_string())
 }
 
-/// The catalog's default model for a provider (first strong-tier entry,
-/// else the first entry) — used when a provider switch invalidates the
-/// default model.
+/// The catalog's default model for a provider, used when a provider switch
+/// invalidates the default model.
 fn default_model_for_provider(pid: &str) -> Option<String> {
-    let entries = teumi_router::catalog();
-    entries
-        .iter()
-        .filter(|m| m.provider == pid)
-        .find(|m| m.tier == teumi_router::Tier::Strong)
-        .or_else(|| entries.iter().find(|m| m.provider == pid))
-        .map(|m| m.name.clone())
+    teumi_router::default_model(pid).map(|m| m.name.clone())
 }
 
 /// The TUI status-line model label: explicit flag > config > "mock" for
@@ -1784,6 +1784,9 @@ fn build_agent_opt(
     // Every path that builds an engine stops on a config file that did not
     // load, the server's reloader (which reads the file again) included.
     cfg.check().map_err(anyhow::Error::msg)?;
+    model_names::note_serving();
+    let (cli, cfg) = model_names::brought_up_to_date(cli, cfg);
+    let (cli, cfg): (&Cli, &config::Config) = (&cli, &cfg);
     let engine_defaults = EngineConfig::default();
     let sessions_dir = cli
         .sessions_dir
@@ -2001,15 +2004,15 @@ fn build_agent_opt(
         // ConfigPatch can change it later for future turns.
         reasoning_summary: cfg.reasoning_summary,
         price_lookup: Some(Arc::new(|model: &str| {
-            teumi_router::lookup(model).map(|info| (info.input_per_m, info.output_per_m))
+            teumi_router::lookup(model).and_then(|info| info.price())
         })),
         // Set below, once the providers that built are known (see `authed`).
         provider_lookup: None,
         // Output cap: config `max_output_tokens`, else the catalog's limit
-        // for the model (none is listed today), else the engine's 8192.
+        // for the model, else the engine's 8192.
         max_output_tokens: cfg.max_output_tokens,
         output_limit_lookup: Some(Arc::new(|model: &str| {
-            teumi_router::lookup(model).and_then(|info| info.max_output_tokens)
+            teumi_router::lookup(model).and_then(|info| info.output_ask())
         })),
         // The run loop fills this on the handle it gives to tools.
         spent_usd: 0.0,
@@ -2268,7 +2271,7 @@ fn build_agent_opt(
     let mut personas =
         teumi_core::agents::resolve_agents(&working_dir, user_agents_dir.as_deref(), configured);
     for (name, spec) in personas.iter_mut() {
-        resolve_agent_model(name, spec);
+        model_names::resolve_agent_model(name, spec);
     }
     // The provider that serves the chosen model. When the chosen provider
     // could not start and nothing else serves the model, nobody can run it:
@@ -3237,15 +3240,6 @@ type SelectorWithFallbacks = (
     Option<Arc<teumi_core::TierFallbacks>>,
 );
 
-/// Model families an agent file may name instead of a model id (Claude
-/// Code's `model: sonnet`). Each resolves to the newest catalog model of the
-/// family.
-const AGENT_MODEL_FAMILIES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
-
-/// Fills an agent's provider from the model catalog, and turns a family
-/// alias (`sonnet`) into the newest catalog id. A model that cannot be
-/// resolved without an explicit provider is dropped with a warning, so the
-/// agent routes as usual instead of failing every call.
 /// Pair mode, resolved: `(model, provider)` for the lead and the partner.
 /// How often pair mode replays an Anthropic lead's last request while the
 /// partner works: inside the prompt cache's 5-minute lifetime.
@@ -3508,34 +3502,6 @@ answer.{board}",
     )
 }
 
-fn resolve_agent_model(name: &str, spec: &mut teumi_core::PersonaSpec) {
-    let Some(model) = spec.model.clone() else {
-        return;
-    };
-    if spec.provider.is_some() {
-        return;
-    }
-    if let Some(info) = teumi_router::lookup(&model) {
-        spec.provider = Some(info.provider.clone());
-        return;
-    }
-    let family = model.to_ascii_lowercase();
-    if AGENT_MODEL_FAMILIES.contains(&family.as_str()) {
-        let prefix = format!("claude-{family}-");
-        if let Some(info) = teumi_router::catalog()
-            .iter()
-            .filter(|m| m.name.starts_with(&prefix))
-            .max_by(|a, b| a.name.cmp(&b.name))
-        {
-            spec.model = Some(info.name.clone());
-            spec.provider = Some(info.provider.clone());
-            return;
-        }
-    }
-    tracing::warn!(agent = name, model = %model, "agent model not in the catalog and no provider set; routing as usual");
-    spec.model = None;
-}
-
 /// Build the active selector from `[router]` config (Phase-3a R1).
 /// Default mode is `learned` (corpus centroids + heuristic fallback — the
 /// fallback preserves budget/overflow rules, so learned is a strict
@@ -3572,12 +3538,11 @@ fn build_selector(
         // never silently swapped.
         if persona_model.is_none() {
             if let Some(candidates) = teumi_router::derive_tier_candidates(authed_providers) {
-                let pair_of = |model: &str| {
-                    teumi_router::lookup(model)
-                        .map(|info| (model.to_string(), info.provider.clone()))
-                };
-                let list = |names: &[String]| -> Vec<(String, String)> {
-                    names.iter().filter_map(|n| pair_of(n)).collect()
+                let list = |models: &[&teumi_router::ModelInfo]| -> Vec<(String, String)> {
+                    models
+                        .iter()
+                        .map(|m| (m.name.clone(), m.provider.clone()))
+                        .collect()
                 };
                 let cheap = list(&candidates.cheap);
                 let strong = list(&candidates.strong);
@@ -3627,7 +3592,7 @@ fn build_selector(
             .unwrap_or_else(|| {
                 (
                     "claude-haiku-5-5".to_string(),
-                    "claude-sonnet-5-5".to_string(),
+                    "claude-sonnet-5-6".to_string(),
                 )
             })
     });
@@ -4441,7 +4406,7 @@ fn run_router_eval(cfg: &config::Config) -> anyhow::Result<()> {
     let cases = run_eval(selector.as_ref());
     let router_cfg = cfg.router.clone().unwrap_or_default();
     let defaults = teumi_router::derive_tiers(&authed)
-        .unwrap_or_else(|| ("claude-haiku-5-5".into(), "claude-sonnet-5-5".into()));
+        .unwrap_or_else(|| ("claude-haiku-5-5".into(), "claude-sonnet-5-6".into()));
     let cheap = router_cfg.cheap_model.clone().unwrap_or(defaults.0);
     let strong = router_cfg.strong_model.clone().unwrap_or(defaults.1);
 
@@ -4466,7 +4431,7 @@ fn run_router_eval(cfg: &config::Config) -> anyhow::Result<()> {
 
     // Cost delta per 1000 tasks at a synthetic 10k-in/1k-out shape.
     let price = |model: &str| -> Option<(f64, f64)> {
-        teumi_router::lookup(model).map(|info| (info.input_per_m, info.output_per_m))
+        teumi_router::lookup(model).and_then(|info| info.price())
     };
     let task_cost = |model: &str| -> f64 {
         price(model)
@@ -5638,7 +5603,7 @@ mod tests {
     #[test]
     fn pair_mode_is_on_by_default_with_a_partner() {
         let plan = pair_for(&[], &config::Config::default(), &["anthropic"]).unwrap();
-        assert_eq!(plan.lead, ("claude-opus-5-5".into(), "anthropic".into()));
+        assert_eq!(plan.lead, ("claude-opus-5-6".into(), "anthropic".into()));
         assert_eq!(
             plan.partner,
             ("claude-haiku-5-5".into(), "anthropic".into())

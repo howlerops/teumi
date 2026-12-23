@@ -2427,7 +2427,7 @@ impl Engine {
                     // so nothing is re-emitted.
                     if !attempted_fallback {
                         if let Some(fb) =
-                            self.tier_fallback_after_auth_failure(&model, provider.id(), &e)
+                            self.tier_fallback_after_auth_failure(&model, &provider, &e)
                         {
                             tracing::warn!(
                                 from = %model,
@@ -3166,7 +3166,7 @@ impl Engine {
     fn tier_fallback_after_auth_failure(
         &self,
         failed_model: &str,
-        failed_provider: &str,
+        failed: &Arc<dyn ModelProvider>,
         error: &Error,
     ) -> Option<ModelChoice> {
         if !Self::is_auth_failure(error) {
@@ -3192,15 +3192,20 @@ impl Engine {
             .1
             .iter()
             .skip(1)
+            // Compared by instance: `id()` names the wire format, which Google,
+            // Z.ai and others share.
             .find(|(_, provider)| {
-                provider != failed_provider && self.providers.contains_key(provider)
+                self.providers
+                    .get(provider)
+                    .is_some_and(|candidate| !Arc::ptr_eq(candidate, failed))
             })
             .map(|(model, provider)| ModelChoice {
                 model: model.clone(),
                 provider: provider.clone(),
                 reason: format!(
-                    "tier fallback ({}): {failed_model} failed auth on {failed_provider}",
-                    tier_list.0
+                    "tier fallback ({}): {failed_model} failed auth on {}",
+                    tier_list.0,
+                    failed.id()
                 ),
                 confident: true,
                 context_window: None,

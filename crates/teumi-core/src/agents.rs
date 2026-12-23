@@ -7,7 +7,7 @@
 //! name: reviewer
 //! description: Reviews a diff for bugs and missing tests.
 //! tools: [read, glob, grep, bash]
-//! model: claude-sonnet-5-5
+//! model: claude-sonnet-5-6
 //! budget_tokens: 60000
 //! max_turns: 40
 //! ---

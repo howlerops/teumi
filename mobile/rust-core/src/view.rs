@@ -1737,8 +1737,9 @@ pub fn model_matches(id: &str, provider: &str, words: &str) -> bool {
         .all(|word| text.contains(word))
 }
 
-/// The model `/model <text>` names: an exact name, else the only signed-in
-/// model that matches the words. Each row is `(id, provider, signed in)`.
+/// The model `/model <text>` names: an exact name, else the newest signed-in
+/// model of the family the word names (`opus`), else the only signed-in model
+/// that matches the words. Each row is `(id, provider, signed in)`.
 pub fn find_model<'a>(
     rows: impl Iterator<Item = (&'a str, &'a str, bool)> + Clone,
     words: &str,
@@ -1747,6 +1748,10 @@ pub fn find_model<'a>(
         .clone()
         .find(|(id, ..)| id.eq_ignore_ascii_case(words.trim()));
     if let Some((id, ..)) = exact {
+        return ModelMatch::One(id.to_string());
+    }
+    let usable = rows.clone().filter(|(.., usable)| *usable);
+    if let Some(id) = teumi_types::model_names::newest_of_family(usable.map(|(id, ..)| id), words) {
         return ModelMatch::One(id.to_string());
     }
     let mut hits =
@@ -5083,6 +5088,8 @@ mod tests {
     fn a_model_is_found_by_any_part_of_its_name() {
         let rows = [
             ("claude-opus-5-5", "anthropic", true),
+            ("claude-opus-5-6", "anthropic", true),
+            ("claude-opus-9", "anthropic", false),
             ("claude-haiku-5-5", "anthropic", true),
             ("gpt-5.6-sol", "openai", true),
             ("gpt-5.6-sol-mini", "openai", false),
@@ -5091,6 +5098,8 @@ mod tests {
         let one = |id: &str| ModelMatch::One(id.into());
         assert_eq!(find("haiku"), one("claude-haiku-5-5"));
         assert_eq!(find("5-5 Opus"), one("claude-opus-5-5"));
+        // A family's own word means its newest model that can run.
+        assert_eq!(find("opus"), one("claude-opus-5-6"));
         // An exact name wins, also over its longer siblings and signed out.
         assert_eq!(find("GPT-5.6-sol"), one("gpt-5.6-sol"));
         assert_eq!(find("gpt-5.6-sol-mini"), one("gpt-5.6-sol-mini"));

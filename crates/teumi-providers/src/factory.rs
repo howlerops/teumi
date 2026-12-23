@@ -5,6 +5,7 @@
 //! lookup is a closure so unit tests never mutate process-global state; the
 //! convenience constructor reads `std::env` directly.
 
+use crate::openai_compat::Dialect;
 use crate::openai_responses::API_KEY_DEFAULT_BASE_URL;
 use crate::{AnthropicProvider, OpenAiCompatProvider, OpenAiResponsesProvider};
 use std::sync::Arc;
@@ -109,9 +110,10 @@ fn openai_compat_with_key(
     default_base: &str,
     key_hint: &str,
     base_env_key: &str,
+    dialect: Dialect,
 ) -> Result<Arc<dyn ModelProvider>> {
     let api_key = env(env_key).ok_or_else(|| missing_key(env_key, key_hint))?;
-    let mut provider = OpenAiCompatProvider::new(api_key)?;
+    let mut provider = OpenAiCompatProvider::new(api_key)?.with_dialect(dialect);
     if let Some(base_url) = env(base_env_key) {
         provider = provider.with_base_url(base_url);
     } else {
@@ -129,6 +131,14 @@ pub fn provider_from_config(
         "openai-compat" => {
             let base_url = env("OPENAI_BASE_URL");
             match env("OPENAI_API_KEY") {
+                // OpenAI itself: GPT-6 models call tools only over the
+                // Responses API, which every current model speaks.
+                Some(api_key) if base_url.as_deref().is_none_or(is_openai_host) => {
+                    let base_url = base_url.unwrap_or_else(|| API_KEY_DEFAULT_BASE_URL.to_string());
+                    Ok(Arc::new(OpenAiResponsesProvider::with_api_key(
+                        api_key, base_url,
+                    )?))
+                }
                 Some(api_key) => {
                     let mut provider = OpenAiCompatProvider::new(api_key)?;
                     if let Some(base_url) = base_url {
@@ -176,6 +186,7 @@ pub fn provider_from_config(
             "https://api.groq.com/openai/v1",
             "https://console.groq.com/keys",
             "GROQ_BASE_URL",
+            Dialect::Plain,
         ),
         "google" => openai_compat_with_key(
             &env,
@@ -183,6 +194,7 @@ pub fn provider_from_config(
             "https://generativelanguage.googleapis.com/v1beta/openai",
             "https://aistudio.google.com/apikey",
             "GOOGLE_BASE_URL",
+            Dialect::Gemini,
         ),
         "cerebras" => openai_compat_with_key(
             &env,
@@ -190,6 +202,7 @@ pub fn provider_from_config(
             "https://api.cerebras.ai/v1",
             "https://cloud.cerebras.ai",
             "CEREBRAS_BASE_URL",
+            Dialect::Plain,
         ),
         "mistral" => openai_compat_with_key(
             &env,
@@ -197,6 +210,7 @@ pub fn provider_from_config(
             "https://api.mistral.ai/v1",
             "https://console.mistral.ai",
             "MISTRAL_BASE_URL",
+            Dialect::Plain,
         ),
         "nvidia" => openai_compat_with_key(
             &env,
@@ -204,6 +218,7 @@ pub fn provider_from_config(
             "https://integrate.api.nvidia.com/v1",
             "https://build.nvidia.com",
             "NVIDIA_BASE_URL",
+            Dialect::Plain,
         ),
         "openrouter" => openai_compat_with_key(
             &env,
@@ -211,6 +226,7 @@ pub fn provider_from_config(
             "https://openrouter.ai/api/v1",
             "https://openrouter.ai/keys",
             "OPENROUTER_BASE_URL",
+            Dialect::Plain,
         ),
         "mock" => Err(Error::Config(
             "mock provider cannot be built from config".into(),
@@ -234,7 +250,17 @@ pub fn provider_from_config(
 fn zai_provider(env: &impl Fn(&str) -> Option<String>) -> Result<OpenAiCompatProvider> {
     let api_key = env("ZAI_API_KEY").ok_or_else(|| missing_key("ZAI_API_KEY", ZAI_KEY_HINT))?;
     let base_url = env("ZAI_BASE_URL").unwrap_or_else(|| DEFAULT_ZAI_BASE_URL.to_string());
-    Ok(OpenAiCompatProvider::new(api_key)?.with_base_url(base_url))
+    Ok(OpenAiCompatProvider::new(api_key)?
+        .with_base_url(base_url)
+        .with_dialect(Dialect::Zai))
+}
+
+/// Whether `base_url` is OpenAI's own API, not a server that copies it.
+pub fn is_openai_host(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(|host| host == "api.openai.com"))
+        .unwrap_or(false)
 }
 
 /// The canonical missing-key error: names the env var and shows the fix.
@@ -331,6 +357,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(provider.id(), "openai-compat");
+    }
+
+    #[test]
+    fn an_openai_key_speaks_the_responses_api_only_to_openai() {
+        let id = |vars: &[(&str, &str)]| {
+            provider_from_config("openai-compat", env_with(vars))
+                .unwrap()
+                .id()
+                .to_string()
+        };
+        let key = ("OPENAI_API_KEY", "sk-test");
+        assert_eq!(id(&[key]), "openai-responses");
+        assert_eq!(
+            id(&[key, ("OPENAI_BASE_URL", "https://api.openai.com/v1")]),
+            "openai-responses"
+        );
+        assert_eq!(
+            id(&[
+                key,
+                ("OPENAI_BASE_URL", "https://api.openai.com.evil.example/v1")
+            ]),
+            "openai-compat"
+        );
     }
 
     #[test]

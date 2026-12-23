@@ -13,7 +13,7 @@ This is on by default when you have a fitting pair, and Teumi says which two it 
 [pair]
 enabled = false
 # or
-# lead = "claude-opus-5-5"
+# lead = "claude-opus-5-6"
 # partner = "claude-haiku-5-5"
 ```
 

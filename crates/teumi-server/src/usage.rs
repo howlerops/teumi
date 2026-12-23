@@ -63,8 +63,8 @@ fn add_usage(into: &mut Usage, usage: &Usage) {
 /// for the model: no made-up number.
 pub fn usage_row_cost(label: &str, usage: &Usage) -> f64 {
     let model = teumi_core::subagent::delegated_model(label).unwrap_or(label);
-    match teumi_router::lookup(model) {
-        Some(info) => teumi_core::usage_cost_usd((info.input_per_m, info.output_per_m), usage),
+    match teumi_router::lookup(model).and_then(|info| info.price()) {
+        Some(price) => teumi_core::usage_cost_usd(price, usage),
         None => f64::NAN,
     }
 }
