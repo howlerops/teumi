@@ -249,8 +249,8 @@ It is answered by a correlated `note`, or by an `error` when:
   provider any catalog model uses (`unknown provider <name>`).
 
 What the save does: `default_model` and `default_provider` are written as
-top-level keys of the server's config.toml (`$TEUMI_CONFIG` or the
-user config directory). The file is read, those two keys are set, and
+top-level keys of the config.toml that `teumi` reads at start
+(`$TEUMI_CONFIG`, else `~/.config/teumi/config.toml`, on a Mac too). The file is read, those two keys are set, and
 the rest of the file is kept. The result goes to a sibling temp file that
 is renamed over the original, so a crash never leaves a half-written
 config. A config file that exists but does not parse is an error and is

@@ -582,19 +582,10 @@ pub fn persist_hidden_skills_at(path: &Path, names: &[String]) -> Result<()> {
     })
 }
 
-/// The config file: `$TEUMI_CONFIG` (a directory, or the file itself), else
-/// `<config dir>/teumi/config.toml`.
+/// The config file, the same one `teumi` reads at start.
 fn config_toml_path() -> Result<PathBuf> {
-    let mut dir = match teumi_core::brand::env_var("TEUMI_CONFIG") {
-        Some(v) => PathBuf::from(v),
-        None => teumi_core::brand::xdg_dir(
-            &dirs::config_dir().ok_or_else(|| anyhow!("cannot resolve the config directory"))?,
-        ),
-    };
-    if !dir.ends_with("config.toml") {
-        dir = dir.join("config.toml");
-    }
-    Ok(dir)
+    teumi_core::brand::config_file(dirs::home_dir().as_deref())
+        .ok_or_else(|| anyhow!("cannot resolve the config directory"))
 }
 
 /// Read-modify-write one config.toml. Every key `edit` does not touch is

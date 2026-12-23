@@ -203,6 +203,10 @@ impl Rig {
         let child = command
             .current_dir(self.dir.path().join("work"))
             .env("HOME", &home)
+            // Not where config.toml is read from: whatever the app saves
+            // must land in the file the next start reads (on a Mac the
+            // system's own config folder is another one too).
+            .env("XDG_CONFIG_HOME", home.join("elsewhere"))
             .args(args)
             .args(["serve", "--listen", &listen, "--socket"])
             .arg(self.dir.path().join("s.sock"))

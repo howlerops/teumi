@@ -683,23 +683,12 @@ pub struct HooksConfig {
 /// `~/.config/teumi/config.toml`, or `None` when no home directory is
 /// known (the rest of the stack must treat that as "no config file").
 pub fn config_path() -> Option<PathBuf> {
-    // `TEUMI_CONFIG` overrides the default location — how tests and
+    // `TEUMI_CONFIG` overrides the default location: how tests and
     // multi-project setups inject configuration. Convention: a DIRECTORY
-    // (holding config.toml and the auth `env` file — see
+    // (holding config.toml and the auth `env` file, see
     // `teumi_core::auth::env_file`); a value naming a `.toml` file is
-    // honored as-is so both styles work.
-    if let Some(path) = teumi_core::brand::env_var("TEUMI_CONFIG") {
-        if !path.is_empty() {
-            let path = PathBuf::from(path);
-            let file = if path.extension().is_some_and(|e| e == "toml") || path.is_file() {
-                path
-            } else {
-                path.join("config.toml")
-            };
-            return Some(file);
-        }
-    }
-    dirs::home_dir().map(|home| teumi_core::brand::config_dir(&home).join("config.toml"))
+    // honored as-is so both styles work. The server saves to the same path.
+    teumi_core::brand::config_file(dirs::home_dir().as_deref())
 }
 
 /// Per-run overlay set by the global `--config <path>` flag.
