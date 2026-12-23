@@ -2802,10 +2802,14 @@ pub struct SessionViewModel {
     pub tool_calls_total: u32,
     /// Last `Error` frame or disconnect cause (transient toast material).
     pub last_error: Option<String>,
+    /// The error the last turn ended with, and its session. It says what
+    /// became of the turn, so it holds until the next one starts.
+    #[serde(skip)]
+    pub turn_error: Option<(Option<Uuid>, String)>,
     /// Last `Note` frame text (slash-command results).
     pub last_note: Option<String>,
-    /// Counts the client's own notes, so the same words twice (two copies of
-    /// one answer) read as a new note.
+    /// Counts the notes that answer something, so the same words twice (two
+    /// copies of one answer) read as a new note.
     #[serde(default)]
     pub note_seq: u64,
     pub oauth: Option<OAuthProgressView>,
@@ -2856,6 +2860,25 @@ impl SessionViewModel {
     /// straight from teumi-view.
     pub fn turn_summary_line(&self) -> Option<String> {
         (!self.turn_tools.is_empty()).then(|| teumi_view::tool_summary_line(&self.turn_tools))
+    }
+
+    /// Whether `last_error` is still the case, so that having read it is no
+    /// reason for it to go: the connection is down, or it is what the last
+    /// turn ended with and no other has started. The first-run notice about
+    /// yolo mode sits in the same place and has a rule of its own.
+    pub fn error_holds(&self) -> bool {
+        let Some(error) = &self.last_error else {
+            return false;
+        };
+        let of_turn = !self.running
+            && self.turn_finished == Some(false)
+            && self
+                .turn_error
+                .as_ref()
+                .is_some_and(|(session, text)| *session == self.session_id && text == error);
+        self.connection != ConnectionState::Connected
+            || of_turn
+            || error == teumi_view::YOLO_FIRST_RUN_NOTE
     }
 }
 
@@ -3149,6 +3172,9 @@ pub struct ViewModelSnapshot {
     /// it ([`teumi_view::errors::explain`]).
     #[serde(skip)]
     pub raw_error: Option<String>,
+    /// Whether the error is still the case ([`SessionViewModel::error_holds`]).
+    #[serde(skip)]
+    pub error_holds: bool,
     pub last_note: Option<String>,
     /// See [`SessionViewModel::note_seq`].
     #[serde(default)]
@@ -3467,6 +3493,7 @@ impl ViewModelSnapshot {
                 .as_deref()
                 .map(teumi_view::provider_error_line),
             raw_error: vm.last_error.clone(),
+            error_holds: vm.error_holds(),
             last_note: vm.last_note.clone(),
             note_seq: vm.note_seq,
             oauth: vm.oauth.clone(),
@@ -4156,6 +4183,7 @@ pub(crate) fn fold_turn_unfinished(
     vm.pending_approvals.clear();
     vm.turn_finished = Some(false);
     if let Some(error) = error {
+        vm.turn_error = Some((vm.session_id, error.clone()));
         vm.last_error = Some(error);
     }
 }

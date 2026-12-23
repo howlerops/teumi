@@ -157,7 +157,7 @@ pub enum Payload {
         attachments: Vec<Attachment>,
     },
     /// Abort the session's active run (JoinHandle-abort parity with the
-    /// TUI's Esc).
+    /// TUI's Esc). With no run active it is answered by a `note`.
     Interrupt { session_id: Uuid },
     /// Run `command` in the session's shell, the terminal's `!command`
     /// passthrough. It executes where the session's tools run (the server
@@ -980,7 +980,7 @@ pub enum Payload {
         issue: Option<u32>,
     },
     /// Hold the session's agent and every sub-agent before their next step,
-    /// or let them go on (`/pause`). Refused while nothing runs; a run that
+    /// or let them go on (`/pause`). While nothing runs it is answered by a `note`; a run that
     /// starts, and one that ends with nothing left beside it, lifts it.
     /// Answered to everyone by `pause_changed`.
     Pause { session_id: Uuid, paused: bool },

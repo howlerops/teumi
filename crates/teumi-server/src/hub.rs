@@ -503,8 +503,8 @@ pub struct SessionHandle {
     subtasks: Mutex<Vec<String>>,
 }
 
-/// Why `pause` was refused.
-pub(crate) const NOTHING_TO_PAUSE: &str = "nothing is running";
+/// What a pause or an interrupt says when no run is active.
+pub(crate) const NOTHING_RUNS: &str = "nothing is running";
 
 /// Subtasks a session may have at work at once.
 const MAX_SUBTASKS: usize = 4;
@@ -727,7 +727,7 @@ impl SessionHandle {
     pub fn pause(&self, paused: bool) -> Result<(), String> {
         let slot = lock(&self.run);
         if paused && slot.is_none() && lock(&self.subtasks).is_empty() {
-            return Err(NOTHING_TO_PAUSE.to_string());
+            return Err(NOTHING_RUNS.to_string());
         }
         self.set_paused(paused);
         drop(slot);

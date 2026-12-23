@@ -140,6 +140,10 @@ async fn a_loop_goes_on_until_its_command_succeeds() {
         timer(&mut client, session, false, "off").await,
         "the schedule is off"
     );
+    assert_eq!(
+        timer(&mut client, session, false, "off").await,
+        "nothing is scheduled here"
+    );
     let none = timer(&mut client, session, false, "reset").await;
     assert!(none.contains("no rate limit with a known end"), "{none}");
 }
