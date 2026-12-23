@@ -234,7 +234,9 @@ pub async fn timer_command(
     match text.to_ascii_lowercase().as_str() {
         "" => return Ok(armed.map_or_else(|| usage.to_string(), |wire| told(&wire))),
         "off" | "stop" => {
-            cancel(state, session).map_err(|_| "nothing is scheduled here".to_string())?;
+            if cancel(state, session).is_err() {
+                return Ok("nothing is scheduled here".into());
+            }
             return Ok(if armed.is_some_and(|wire| wire.rounds > 0) {
                 "loop off; a round that has started goes on"
             } else {

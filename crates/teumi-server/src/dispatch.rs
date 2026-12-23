@@ -1228,10 +1228,14 @@ async fn dispatch_frame(
         Payload::Pause { session_id, paused } => {
             let done = match state.hub.handle(&session_id) {
                 Some(handle) => handle.pause(paused),
-                None => Err(crate::hub::NOTHING_TO_PAUSE.to_string()),
+                None => Err(crate::hub::NOTHING_RUNS.to_string()),
             };
+            // Nothing to pause is no failure.
             if let Err(text) = done {
-                send(ctx, error(request_id, text));
+                send(
+                    ctx,
+                    reply(request_id, Some(session_id), Payload::Note { text }),
+                );
             }
         }
         Payload::SkillsReq { session_id } => {
@@ -1439,7 +1443,12 @@ async fn dispatch_frame(
                         // run never reached its own gauge refresh (H9b).
                         handle.refresh_context_detached();
                     } else {
-                        send(ctx, error(request_id, "no active run in this session"));
+                        // The run ended just before the key: no failure.
+                        let text = crate::hub::NOTHING_RUNS.to_string();
+                        send(
+                            ctx,
+                            reply(request_id, Some(session_id), Payload::Note { text }),
+                        );
                     }
                 }
                 None => send(

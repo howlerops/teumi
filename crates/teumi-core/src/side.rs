@@ -12,6 +12,9 @@ use crate::{
 use std::sync::Arc;
 use teumi_types::SideTurn;
 
+/// The refusal of a handoff before the conversation has begun.
+pub const NOTHING_TO_HAND_OVER: &str = "nothing to hand over yet";
+
 /// Room for the answer to a side question.
 const SIDE_MAX_OUTPUT_TOKENS: u32 = 2_000;
 /// Room for the summary a fresh session starts from.
@@ -185,7 +188,7 @@ impl Engine {
             .filter(|event| crate::engine::is_transcript_item(event))
             .count();
         if count == 0 {
-            return Err(Error::Session("nothing to hand over yet".into()));
+            return Err(Error::Session(NOTHING_TO_HAND_OVER.into()));
         }
         let text = compact::incremental_transcript_text(&events, 0);
         let choice = self.selector.select(&SelectRequest {

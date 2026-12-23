@@ -97,16 +97,17 @@ async fn windows_run_at_once_each_in_its_folder_with_its_own_transcript() {
         let addr = server.ws_addr.unwrap();
         async move {
             let mut client = WsClient::connect(addr).await;
-            run_task(&mut client, &format!("task {n}")).await
+            let id = run_task(&mut client, &format!("task {n}")).await;
+            (id, std::time::Instant::now())
         }
     });
-    let started = std::time::Instant::now();
-    let ids = futures::future::join_all(runs).await;
-    // 600 ms each: one after the other would take 1.8 s.
+    let (ids, ends): (Vec<_>, Vec<_>) = futures::future::join_all(runs).await.into_iter().unzip();
+    // 600 ms each: one after the other, the last would end at least 1.2 s
+    // after the first. How long they take on a busy machine says nothing.
+    let apart = *ends.iter().max().unwrap() - *ends.iter().min().unwrap();
     assert!(
-        started.elapsed() < Duration::from_millis(1600),
-        "the runs overlapped: {:?}",
-        started.elapsed()
+        apart < Duration::from_millis(1200),
+        "the runs overlap: {apart:?}"
     );
 
     for (n, id) in ids.iter().enumerate() {

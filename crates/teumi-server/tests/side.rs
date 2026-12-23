@@ -269,11 +269,20 @@ async fn a_pause_holds_the_run_until_it_is_lifted_or_stopped() {
         session_id: session,
         paused,
     };
-    client.send(pause(true)).await;
-    let refused = client
-        .recv_until(|p| matches!(p, Payload::Error { .. }))
-        .await;
-    assert_eq!(error_text(&refused.payload), "nothing is running");
+    // Nothing to hold and nothing to stop: a note, not an error.
+    let stop = Payload::Interrupt {
+        session_id: session,
+    };
+    for nothing_to_do in [pause(true), stop] {
+        client.send(nothing_to_do).await;
+        let said = client
+            .recv_until(|p| matches!(p, Payload::Note { .. } | Payload::Error { .. }))
+            .await;
+        assert!(
+            matches!(&said.payload, Payload::Note { text } if text == "nothing is running"),
+            "{said:?}"
+        );
+    }
 
     let handle = server.server.state.hub.handle(&session).unwrap();
     let allow = |frame: teumi_protocol::Frame| match frame.payload {
@@ -625,4 +634,32 @@ async fn what_other_agents_have_is_listed_and_brought_in() {
     assert_eq!(error_text(&ask(set("x")).await), "nothing new");
     let done = state(ask(set("codex:skills")).await);
     assert_eq!(done, (SyncState::On, Some("brought in 2 skills".into())));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handoff_before_the_first_message_says_so_and_is_no_error() {
+    let server = spawn_server(vec![], 0).await;
+    let mut client = WsClient::connect(server.addr).await;
+    client.send(Payload::NewSession { title: None }).await;
+    let made = client
+        .recv_until(|p| matches!(p, Payload::Note { .. }))
+        .await;
+    client
+        .send(Payload::Handoff {
+            session_id: made.session.unwrap(),
+            focus: None,
+        })
+        .await;
+    let said = client
+        .recv_until(|p| {
+            matches!(
+                p,
+                Payload::Note { .. } | Payload::Error { .. } | Payload::HandoffReady { .. }
+            )
+        })
+        .await;
+    assert!(
+        matches!(&said.payload, Payload::Note { text } if text == "nothing to hand over yet"),
+        "{said:?}"
+    );
 }

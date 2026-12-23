@@ -48,6 +48,7 @@ pub mod rules;
 pub mod sandbox;
 pub mod secrets;
 mod side;
+pub use side::NOTHING_TO_HAND_OVER;
 pub mod skills;
 /// Speculative mid-stream execution subsystem (private to the crate; the
 /// engine's run loop is the only client).

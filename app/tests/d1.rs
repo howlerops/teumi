@@ -218,13 +218,14 @@ fn the_panel_pages_and_jumps_with_the_transcript_keys() {
 }
 
 #[test]
-fn ctrl_t_with_no_tool_activity_sends_a_note_and_opens_nothing() {
+fn ctrl_t_with_no_tool_activity_shows_a_note_and_opens_nothing() {
     let mut h = Harness::new();
     h.host
         .push(&ViewModelSnapshot { connection: ConnectionState::Connected, ..Default::default() });
     h.settle();
     h.send(ctrl("t"));
-    assert_eq!(h.action(), Some(UiAction::Notice("no tool activity yet".into())));
+    h.settle_on("No tool activity yet");
+    assert!(!h.screen().contains('\u{2717}'), "it is no error");
 }
 
 /// A connected, idle screen: the composer takes text once a snapshot shows.

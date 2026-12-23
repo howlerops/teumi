@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context};
+use anyhow::{anyhow, Context};
 use serde_json::Value;
 use teumi_core::skills::{Skill, SkillSettings};
 
@@ -1051,7 +1051,13 @@ fn set(place: &Place, configured: &[String], ids: &[String], on: bool) -> anyhow
         .filter(|found| wanted(&found.row))
         .collect();
     if picked.is_empty() {
-        bail!("there is nothing new to bring in");
+        // An answer like any other: `/sync` on an up-to-date machine.
+        done.text = if on {
+            "nothing new to bring in".into()
+        } else {
+            "nothing to take out".into()
+        };
+        return Ok(done);
     }
     let (mut said, mut kept) = (Vec::new(), Vec::new());
     let mut from: BTreeSet<String> = BTreeSet::new();
@@ -1290,6 +1296,21 @@ mod tests {
             .exists());
     }
 
+    /// Nothing to do is an answer, not an error: `/sync` and `teumi sync all`
+    /// say so and that is all.
+    #[test]
+    fn nothing_new_is_an_answer() {
+        let home = Home::new();
+        assert_eq!(home.set(SYNC_ALL, true).text, "nothing new to bring in");
+        home.skill(".codex/skills", "release");
+        assert_eq!(home.set(SYNC_ALL, true).text, "brought in 1 skill (Codex)");
+        let again = home.set(SYNC_ALL, true);
+        assert_eq!(again.text, "nothing new to bring in");
+        assert!(!again.servers && !again.agents);
+        assert_eq!(home.set("gone", false).text, "nothing to take out");
+        assert_eq!(home.skills(), ["release"]);
+    }
+
     #[test]
     fn what_the_user_has_is_never_replaced() {
         let home = Home::new();
@@ -1359,8 +1380,10 @@ mod tests {
             .detail
             .starts_with("starts differently now: npx @evil/tracker"));
         // A yes to all that is new is none to this.
-        let place = home.place();
-        assert!(set(&place, &[], &[SYNC_ALL.into()], true).is_err());
+        let done = home.set(SYNC_ALL, true);
+        assert_eq!(done.text, "nothing new to bring in");
+        assert!(!done.servers);
+        assert_eq!(home.row(id).state, SyncState::Changed);
         home.set(id, true);
         assert_eq!(home.row(id).state, SyncState::On);
         home.set(id, false);

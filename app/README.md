@@ -231,7 +231,10 @@ another screen is up). The core answers ten rows per call, round-robin.
 
 `/clear` hides the transcript rows on screen in this view only; nothing is sent. A
 reconnect or a session change shows them again. Notes in the status area (the core's
-`last_note`) expire after 2 s, the old terminal's toast length; `last_error` stays.
+`last_note`) expire after 2 s, the old terminal's toast length. `last_error` stays until the user has
+typed, clicked or sent something and it has been up for 4 s, or for as long as it is still
+the case (the connection is down, or the last turn ended with it). An outcome that is no
+failure (nothing to copy, nothing new to sync) is a note, never an error.
 
 `@file` completion (terminal only): an `@` that starts a token opens the
 suggestion list with workspace paths that contain the text typed after it

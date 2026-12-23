@@ -7,7 +7,7 @@ use std::sync::Arc;
 use teumi_core::changes::{self, Checkout};
 use teumi_core::review::{self, Focus};
 use teumi_core::subagent::{self, ExploreReport};
-use teumi_core::{Engine, Message, SessionEvent, SessionId};
+use teumi_core::{Engine, Message, SessionEvent, SessionId, NOTHING_TO_HAND_OVER};
 use teumi_protocol::{ConfigPatch, Payload};
 use teumi_types::SideTurn;
 
@@ -63,7 +63,14 @@ pub async fn handoff(
         return Err("this session works in its own worktree; use /compact here".to_string());
     }
     let engine = opened(state, id).await?.engine_cell().clone();
-    let summary = engine.handoff_state(id, focus).await.map_err(plain)?;
+    let summary = match engine.handoff_state(id, focus).await {
+        Ok(summary) => summary,
+        // Nothing went wrong: the conversation has not begun.
+        Err(teumi_core::Error::Session(text)) if text == NOTHING_TO_HAND_OVER => {
+            return Ok(Payload::Note { text });
+        }
+        Err(error) => return Err(plain(error)),
+    };
     let metas = state.store.list().await.map_err(plain)?;
     let old = metas
         .into_iter()

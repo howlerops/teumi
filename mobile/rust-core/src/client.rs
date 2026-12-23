@@ -823,10 +823,19 @@ impl RemoteClient {
     }
 
     /// Clears a notice set with [`Self::note_local_error`] once it no
-    /// longer applies (for example "attached ..." after the message it
-    /// refers to has been sent). Server errors arriving later set it again.
+    /// longer applies (for example the first-run notice after a message was
+    /// sent under it). Server errors arriving later set it again.
     pub fn clear_local_error(&self) {
         self.shared.state.lock().unwrap().vm.last_error = None;
+    }
+
+    /// The user has read `error` (as `state().raw_error` has it) and gone on:
+    /// it leaves, unless another took its place or it is still the case.
+    pub fn dismiss_error(&self, error: &str) {
+        let mut st = self.shared.state.lock().unwrap();
+        if st.vm.last_error.as_deref() == Some(error) && !st.vm.error_holds() {
+            st.vm.last_error = None;
+        }
     }
 
     /// Marks the session id as explicitly chosen: a later frame naming
@@ -2617,6 +2626,7 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
                 *opened = frame.session.filter(|id| vm.session_id != Some(*id));
             }
             vm.last_note = Some(text);
+            vm.note_seq += 1;
         }
         // H3d: a background sub-agent settled. The shared view wording goes
         // to the last-note line; the label comes from its swarm row.
@@ -3624,6 +3634,95 @@ mod tests {
         let client = bare_client();
         client.note_local_error("send refused");
         assert_eq!(client.state().last_error.as_deref(), Some("send refused"));
+    }
+
+    /// An error the user has read leaves, but only that one, and not while it
+    /// is still the case.
+    #[test]
+    fn a_read_error_leaves_unless_it_still_holds() {
+        let client = bare_client();
+        let session = Uuid::new_v4();
+        let fold = |payload| {
+            fold_frame(&client.shared, Frame::event(Some(session), 1, payload));
+        };
+        let error = || client.state().raw_error;
+        client.shared.state.lock().unwrap().vm.connection = crate::view::ConnectionState::Connected;
+        fold_frame(&client.shared, snapshot_for(session));
+
+        client.note_local_error("no such model");
+        client.dismiss_error("an older one");
+        assert_eq!(error().as_deref(), Some("no such model"));
+        client.dismiss_error("no such model");
+        assert_eq!(error(), None);
+
+        // What a turn ended with stays until the next one starts.
+        let failed = || Payload::TurnFailed {
+            error: "overloaded".into(),
+        };
+        fold(failed());
+        assert!(client.state().error_holds);
+        client.dismiss_error("overloaded");
+        assert_eq!(error().as_deref(), Some("overloaded"));
+        fold(Payload::Delta {
+            delta: WireDelta::Text {
+                text: "on it".into(),
+            },
+        });
+        assert!(!client.state().error_holds);
+        client.dismiss_error("overloaded");
+        assert_eq!(error(), None);
+        // The next one that ends the same way shows again.
+        fold(failed());
+        assert_eq!(error().as_deref(), Some("overloaded"));
+        // Another refusal after it is not about the turn.
+        client.note_local_error("no such model");
+        assert!(!client.state().error_holds);
+
+        // Why the connection is down is true for as long as it is.
+        client.shared.state.lock().unwrap().vm.connection =
+            crate::view::ConnectionState::Disconnected;
+        client.dismiss_error("no such model");
+        assert_eq!(error().as_deref(), Some("no such model"));
+    }
+
+    /// `/sync` with nothing to do: the screen says it, and no error is left
+    /// behind in the conversation.
+    #[test]
+    fn a_sync_with_nothing_new_leaves_no_error() {
+        let client = bare_client();
+        assert!(client.sync_set(vec!["all".into()], true).is_err());
+        client.clear_local_error();
+        let answer = Payload::Sync {
+            rows: Vec::new(),
+            text: Some("nothing new to bring in".into()),
+            command_rows: Vec::new(),
+        };
+        fold_frame(&client.shared, Frame::event(None, 0, answer));
+        let state = client.state();
+        assert!(state
+            .sync_note
+            .to_lowercase()
+            .contains("nothing new to bring in"));
+        assert_eq!(state.last_error, None);
+    }
+
+    /// The same answer twice is two answers: the second shows again.
+    #[test]
+    fn the_same_note_twice_counts_twice() {
+        let client = bare_client();
+        let said = || {
+            Frame::event(
+                None,
+                0,
+                Payload::Note {
+                    text: "nothing is running".into(),
+                },
+            )
+        };
+        fold_frame(&client.shared, said());
+        let first = client.state().note_seq;
+        fold_frame(&client.shared, said());
+        assert_ne!(client.state().note_seq, first);
     }
 
     /// Fold several frames, in order, into one fresh shared state.

@@ -743,8 +743,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
                 crate::chat::keep_sent(&words);
                 crate::chat::clear_staged();
             }
-            // The "attached ..." notice referred to this message.
-            if result.is_ok() && (had_images || notice_read) {
+            if result.is_ok() && notice_read {
                 client.clear_local_error();
             }
             result
@@ -753,16 +752,17 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::RetryConnection => Ok(()),
         UiAction::Detach => {
             if crate::chat::unstage_last() {
-                client.note_local_error(ATTACH_REMOVED_NOTE);
+                client.note_local(ATTACH_REMOVED_NOTE);
             }
             Ok(())
         }
         UiAction::Paste => {
             // Clipboard text is offered to the composer (no note); an empty
             // note means nothing to show.
-            let note = paste_clipboard();
-            if !note.is_empty() {
-                client.note_local_error(note);
+            match paste_clipboard() {
+                Ok(note) if note.is_empty() => {}
+                Ok(note) => client.note_local(note),
+                Err(reason) => client.note_local_error(reason),
             }
             Ok(())
         }
@@ -807,7 +807,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::Retry => match client.retry_last_turn() {
             Ok(None) => Ok(()),
             Ok(Some(reason)) => {
-                client.note_local_error(reason);
+                client.note_local(reason);
                 Ok(())
             }
             Err(error) => Err(error),
@@ -902,7 +902,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
                 tool_list_text(&state.allow_tools),
                 tool_list_text(&state.deny_tools)
             );
-            client.note_local_error(note);
+            client.note_local(note);
             Ok(())
         }
         UiAction::Fork(turn) => with_session(client, |s| client.fork_session_at(s, turn)),
@@ -1028,7 +1028,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
                     let note = staged_note(&item);
                     crate::chat::stage(item);
                     if !note.is_empty() {
-                        client.note_local_error(note);
+                        client.note_local(note);
                     }
                 }
                 Err(reason) => client.note_local_error(reason),
@@ -1037,6 +1037,10 @@ fn apply(client: &RemoteClient, action: UiAction) {
         }
         UiAction::Notice(text) => {
             client.note_local_error(text);
+            Ok(())
+        }
+        UiAction::DismissError(error) => {
+            client.dismiss_error(&error);
             Ok(())
         }
         // Navigation is applied by the host, and the owner portal's actions
@@ -1078,7 +1082,7 @@ fn copy_answer(client: &RemoteClient, code: bool) {
     let text =
         if code { last_code_block(entries) } else { last_answer(entries).map(str::to_string) };
     let Some(text) = text else {
-        client.note_local_error(if code { COPY_NO_CODE } else { COPY_NOTHING });
+        client.note_local(if code { COPY_NO_CODE } else { COPY_NOTHING });
         return;
     };
     let done = copied_text(code, text.len());
@@ -1338,9 +1342,9 @@ fn staged_note(item: &crate::chat::Staged) -> String {
 }
 
 /// Ctrl+V: reads the clipboard and stages an image as a chip. Returns the
-/// note the status line shows. Runs the OS clipboard tools (bounded at 2 s
-/// each) on the driver's thread.
-fn paste_clipboard() -> String {
+/// note the status line shows, or why the image was refused. Runs the OS
+/// clipboard tools (bounded at 2 s each) on the driver's thread.
+fn paste_clipboard() -> Result<String, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         use crate::clipboard::{harvest, Harvest};
@@ -1350,21 +1354,21 @@ fn paste_clipboard() -> String {
                     Ok(item) => {
                         let note = staged_note(&item);
                         crate::chat::stage(item);
-                        note
+                        Ok(note)
                     }
-                    Err(reason) => reason,
+                    Err(reason) => Err(reason),
                 }
             }
             Harvest::Text(text) => {
                 crate::chat::offer_text(text);
-                String::new()
+                Ok(String::new())
             }
-            Harvest::Empty => CLIPBOARD_EMPTY_NOTE.to_string(),
+            Harvest::Empty => Ok(CLIPBOARD_EMPTY_NOTE.to_string()),
         }
     }
     #[cfg(target_arch = "wasm32")]
     {
-        CLIPBOARD_TEXT_NOTE.to_string()
+        Ok(CLIPBOARD_TEXT_NOTE.to_string())
     }
 }
 
