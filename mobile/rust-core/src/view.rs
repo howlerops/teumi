@@ -883,10 +883,9 @@ pub fn auth_panel(progress: &OAuthProgressView, label: &str) -> AuthPanel {
 /// Usage lines for the task commands (copy, not prompt text).
 pub const PLAN_USAGE: &str = "use /plan <task>";
 pub const AGENT_USAGE: &str = "use /agent <name>";
-/// The canned task text (the PLAN suffix,
-/// plan_task, learn_task, skill_slug) has one home in teumi-view's slash
-/// module. Re-exported under the same names so the app keeps compiling.
-pub use teumi_view::slash::{learn_task, plan_task, skill_slug, PLAN_SUFFIX};
+/// The canned task text (the PLAN suffix, plan_task) has one home in
+/// teumi-view's slash module. Re-exported under the same names so the app keeps compiling.
+pub use teumi_view::slash::{plan_task, PLAN_SUFFIX};
 
 /// Parity D2: app copy moved here so every client shares it. The Ctrl+T
 /// note with no tool rows, the scrolled-up marker, and the second-Ctrl+C
@@ -5125,20 +5124,6 @@ mod task_copy_tests {
             plan_task("add tests"),
             format!("add tests\n\n{PLAN_SUFFIX}")
         );
-    }
-
-    #[test]
-    fn learn_names_the_skill_file_with_the_slug() {
-        let text = learn_task("Fix the Parser!");
-        assert!(text.contains(".teumi/skills/fix-the-parser/SKILL.md"));
-        assert!(text.contains("(name: fix-the-parser, description: one line)"));
-        assert!(learn_task("").contains(".teumi/skills/session-skill/SKILL.md"));
-    }
-
-    #[test]
-    fn the_slug_collapses_separators_and_is_capped() {
-        assert_eq!(skill_slug("  a -- b  "), "a-b");
-        assert_eq!(skill_slug(&"x".repeat(80)).len(), 48);
     }
 
     #[test]

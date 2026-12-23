@@ -497,6 +497,8 @@ switching branches, and restores the log. The cloud container accepts
   or `CLAUDE.md` when there is no `AGENTS.md`. The agent can persist durable facts with the
   `remember` tool (available on demand), and every later session in the same workspace
   sees them. Memory is inspectable and forgettable (`teumi memory ...`), so nothing is silent.
+  The file tools refuse to write `AGENTS.md`, `CLAUDE.md` and `.teumi/`; only a run you start
+  with `/init` or `/learn` may, and it asks before each write in every approval mode.
 - **Prompt caching:** Anthropic requests carry explicit `cache_control` breakpoints on the
   stable prefix (system and tools). The prefix is byte-stable across turns (asserted by tests),
   and the usage table shows the provider-reported cache-hit rate.
@@ -630,6 +632,10 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/review [security] [what]` | a reviewer in a fresh context reads the uncommitted changes, or a pull request, branch or commit, and its findings join the conversation, numbered, worst first: say which to fix |
   | `/diff [what]` | read the same change here: `]` and `[` jump between files, `n` pins a note on a line, `s` sends the notes to the agent |
   | `/simplify [what]` | make the changed code smaller and clearer without changing what it does |
+  | `/commit [what]` | commit what the agent changed, one commit per change, in the repo's message style; what you staged yourself is committed as it is |
+  | `/ship [draft \| merge when green]` | commit, push, open the pull request, follow its checks in the background and fix what this change broke |
+  | `/init [what to add]` | write `AGENTS.md` for the repo, or bring it up to date; you are asked before each write |
+  | `/learn [title]` | turn what worked in this session into a skill in `.teumi/skills`; you are asked before each write |
   | `/secret NAME` | give the session's commands a value as `$NAME`: you paste it into a field that hides it, and the agent, the transcript and the screen show `[secret NAME]` instead. Kept in memory until the server stops; bare `/secret` lists them, `d` takes one away |
   | `/skills` | what each skill costs in tokens; Enter keeps one from the model (saved for every session), `/skill-name` still runs it |
   | `/style [name]` | how answers are written: `concise`, `explanatory`, `learning`, or your own `output-styles/*.md` |

@@ -28,6 +28,7 @@ pub mod engine;
 pub mod goal;
 pub mod handoff;
 pub mod hooks;
+pub mod instructions;
 pub mod jobs;
 pub mod judge;
 pub mod memory;

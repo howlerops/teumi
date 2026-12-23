@@ -195,6 +195,7 @@ pub async fn spawn_server_policy(
     let mut registry = ToolRegistry::new();
     registry.register(Arc::new(TestBashTool));
     registry.register(Arc::new(TestReadTool));
+    registry.register(Arc::new(teumi_tools::WriteTool));
     let engine = Engine {
         selector: Arc::new(teumi_core::testing::StaticSelector::new(
             "mock-model",

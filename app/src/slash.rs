@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use std::sync::Mutex;
 
 use teumi_mobile_core::view::{
-    learn_task, plan_task, PROJECT_COMMAND_ABOUT, SECRET_INLINE_NOTE, SLASH_NEEDS_ARG_PREFIX,
+    plan_task, PROJECT_COMMAND_ABOUT, SECRET_INLINE_NOTE, SLASH_NEEDS_ARG_PREFIX,
     SLASH_UNKNOWN_LABEL,
 };
 use teumi_mobile_core::{ApprovalModeWire, Effort, Phase, SandboxPolicy};
@@ -95,11 +95,6 @@ pub fn project_entries(names: &[CommandWire]) -> Vec<Entry> {
 /// `/compact`, `/effort`, `/plan` and `/build` moved into
 /// `teumi_view::slash::SLASH_COMMANDS`, so every client lists them.
 pub const LOCAL: &[Entry] = &[
-    Entry {
-        name: Cow::Borrowed("learn"),
-        usage: Cow::Borrowed("/learn [title]"),
-        about: Cow::Borrowed("distill this session into a SKILL.md"),
-    },
     Entry {
         name: Cow::Borrowed("goal"),
         usage: Cow::Borrowed("/goal [condition]"),
@@ -350,7 +345,8 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "recap" => UiAction::Recap,
         "handoff" => UiAction::Handoff((!args.is_empty()).then(|| args.to_string())),
         "pause" => UiAction::Pause,
-        "learn" => UiAction::Send(learn_task(args)),
+        // Skills the engine expands from the typed line.
+        "init" | "learn" => UiAction::Send(line.trim().to_string()),
         "goal" => UiAction::SetGoal(args.to_string()),
         "agent" | "persona" if args.is_empty() => {
             UiAction::Nav(NavStep::OpenPicker(PickerKind::Agent))
@@ -745,6 +741,7 @@ mod tests {
         assert_eq!(run("/agent reviewer"), UiAction::SetPersona("reviewer".into()));
         assert_eq!(run("/review"), UiAction::Review(String::new()));
         assert_eq!(run("/diff main"), UiAction::Nav(NavStep::OpenDiff("main".into())));
+        assert_eq!(run("/learn Fix Parser"), UiAction::Send("/learn Fix Parser".into()));
         assert_eq!(run("/code-review security 12"), UiAction::Review("security 12".into()));
         assert_eq!(run("/plan add tests"), UiAction::Plan(plan_task("add tests")));
         assert_eq!(run("/plan"), UiAction::SetPhase(Phase::Plan));
@@ -755,7 +752,6 @@ mod tests {
         assert_eq!(run("/handoff"), UiAction::Handoff(None));
         assert_eq!(run("/handoff the UI"), UiAction::Handoff(Some("the UI".into())));
         assert_eq!(run("/pause"), UiAction::Pause);
-        assert_eq!(run("/learn Fix Parser"), UiAction::Send(learn_task("Fix Parser")));
         assert_eq!(run("/remote-control ws://x"), UiAction::RemoteControl("ws://x".into()));
         assert_eq!(run("/automations"), UiAction::Nav(NavStep::Open(Screen::Automations)));
         assert_eq!(run("/tasks"), UiAction::Nav(NavStep::Open(Screen::Tasks)));

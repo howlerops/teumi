@@ -259,9 +259,16 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Session,
     },
     SlashSpec {
+        name: "init",
+        usage: "/init [what to add]",
+        about: "write AGENTS.md for this repo, or bring it up to date; asks before each write",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
         name: "learn",
         usage: "/learn [title]",
-        about: "distill this session into a SKILL.md",
+        about: "turn what worked in this session into a skill for next time",
         aliases: &[],
         scope: Scope::Session,
     },
@@ -444,19 +451,6 @@ pub fn skill_slug(text: &str) -> String {
         }
     }
     out.trim_matches('-').chars().take(48).collect()
-}
-
-/// `/learn [title]`: distil the session into a skill file (the old TUI's
-/// wording; an empty title names it `session-skill`).
-pub fn learn_task(title: &str) -> String {
-    let slug = skill_slug(if title.is_empty() {
-        "session-skill"
-    } else {
-        title
-    });
-    format!(
-        "Distill this session into a reusable skill. Write the file .teumi/skills/{slug}/SKILL.md with `---` frontmatter (name: {slug}, description: one line) followed by a concise, step-by-step workflow capturing what actually worked here (commands, file paths, pitfalls). Create the directories. Then reply with just the path you wrote."
-    )
 }
 
 #[cfg(test)]
@@ -729,11 +723,6 @@ mod tests {
             plan_task("add tests"),
             "add tests\n\n(Plan first: produce a concrete, step-by-step plan with file references. Do NOT edit any files yet \u{2014} wait for approval.)"
         );
-        assert_eq!(
-            learn_task("Fix the Parser!"),
-            "Distill this session into a reusable skill. Write the file .teumi/skills/fix-the-parser/SKILL.md with `---` frontmatter (name: fix-the-parser, description: one line) followed by a concise, step-by-step workflow capturing what actually worked here (commands, file paths, pitfalls). Create the directories. Then reply with just the path you wrote."
-        );
-        assert!(learn_task("").contains(".teumi/skills/session-skill/SKILL.md"));
         assert_eq!(skill_slug("  a -- b  "), "a-b");
         assert_eq!(skill_slug(&"x".repeat(80)).len(), 48);
     }

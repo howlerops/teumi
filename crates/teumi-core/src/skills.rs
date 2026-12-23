@@ -179,6 +179,14 @@ impl SkillSettings {
         index_of(&self.list(working_dir))
     }
 
+    /// Whether `name` is a skill, and Teumi's own.
+    pub(crate) fn is_builtin(&self, working_dir: &Path, name: &str) -> bool {
+        self.list(working_dir)
+            .iter()
+            .find(|s| s.name == name)
+            .is_some_and(|s| s.dir.is_none())
+    }
+
     /// Expand a task that starts with `/<skill>`: the line the user typed,
     /// then the skill's instructions. `None` when the task names no skill
     /// (or already carries one).

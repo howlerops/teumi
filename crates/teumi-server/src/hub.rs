@@ -947,7 +947,11 @@ impl SessionHandle {
     /// outlives its parent run is refused, never parked. Top-level asks come
     /// from the run itself, so they skip that check.
     pub fn approve_gate(&self, call: &ToolCall, agent: Option<&str>) -> bool {
-        if agent.is_none()
+        // `/init` and `/learn` ask before each write, whatever was allowed.
+        let always =
+            teumi_core::instructions::asks_first(Some(self.id), &call.name, &call.arguments);
+        if !always
+            && agent.is_none()
             && (self.allow_rest.load(Ordering::Relaxed)
                 || lock(&self.allow_tools).contains(&call.name))
         {
@@ -975,7 +979,10 @@ impl SessionHandle {
             // no approver may outlive its run.
             return false;
         }
-        if self.allow_rest.load(Ordering::Relaxed) || lock(&self.allow_tools).contains(&call.name) {
+        if !always
+            && (self.allow_rest.load(Ordering::Relaxed)
+                || lock(&self.allow_tools).contains(&call.name))
+        {
             // Sticky allow-all of this run covers its children too: they
             // all ask through this one gate, and so does a tool the user
             // allowed for the session.
