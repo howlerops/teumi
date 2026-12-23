@@ -6,18 +6,20 @@
 //               answers { "running": boolean } (PLAN 10.10 "sleeping": the
 //               platform stopped the container after its idle timeout).
 // One ModronAgent Durable Object (and so one Container) per run id. Wake
-// starts the container with the run's environment, or wakes it; it sleeps
-// after SLEEP_AFTER_MS without requests. Stop destroys the container.
+// starts the container with the run's environment, with internet access (the
+// clone, the model and the bridge need it). `teumi serve` ends by itself when
+// nothing is left to do, after it handed its session off; LONGEST_MS is only
+// the platform's limit behind that. Stop asks serve to end the same way and
+// destroys the container when it does not.
 //
 // The worker holds no provider keys, no repository and no git token of its
 // own: the only secret it is deployed with is WAKE_TOKEN. The run environment
 // is passed to the container as its start environment and is never logged,
 // returned, or stored (the Durable Object keeps nothing between requests).
 //
-// UNVERIFIED: the Containers API calls (ctx.container, start, running,
-// setInactivityTimeout, destroy) follow the Cloudflare Containers docs as
-// summarised when this file was written; check them against the docs before a
-// deploy.
+// The Containers API calls (ctx.container: start with enableInternet, running,
+// setInactivityTimeout, signal, monitor, destroy) follow Cloudflare's docs as
+// read on 2026-12-23. No live run has been made with them yet.
 import { DurableObject } from "cloudflare:workers";
 
 export interface Env {
@@ -37,14 +39,21 @@ const RUN_FIELDS: Readonly<Record<string, { env: string; max: number; required: 
   branch: { env: "MODRON_BRANCH", max: 200, required: false },
   git_token: { env: "MODRON_GIT_TOKEN", max: 512, required: true },
   handoff_ref: { env: "MODRON_HANDOFF_REF", max: 200, required: false },
+  task: { env: "TEUMI_RUN_TASK", max: 8000, required: false },
 };
 
 const RUN_ID = /^[a-z0-9-]{1,64}$/;
 const REPO = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const REF = /^[A-Za-z0-9._/-]{1,200}$/;
 const SECRET_CHARS = /[\u0000- \u007f]/; // no whitespace or control characters
-const BODY_MAX_BYTES = 16 * 1024;
-const SLEEP_AFTER_MS = 10 * 60 * 1000;
+const BODY_MAX_BYTES = 64 * 1024;
+// The longest the platform keeps a container that gets no request (its
+// maximum). Serve's work is not a request, so this must outlast any run.
+const LONGEST_MS = 6 * 60 * 60 * 1000;
+// How long a stop waits for serve to hand its session off (serve gives that
+// 30 s itself).
+const STOP_WAIT_MS = 40 * 1000;
+const SIGTERM = 15;
 
 export type Checked<T> = { ok: true; value: T } | { ok: false; message: string };
 
@@ -96,6 +105,8 @@ function fieldProblem(name: string, value: string): string | null {
     case "branch":
     case "handoff_ref":
       return REF.test(value) && !value.startsWith("-") && !value.includes("..") ? null : `${name} is not a valid git ref`;
+    case "task":
+      return value.includes("\u0000") ? "task has a NUL character" : null;
     default:
       return SECRET_CHARS.test(value) ? `${name} has whitespace or control characters` : null;
   }
@@ -136,6 +147,13 @@ async function readBody(request: Request): Promise<Checked<unknown>> {
 }
 
 export class ModronAgent extends DurableObject<Env> {
+  constructor(state: DurableObjectState, env: Env) {
+    super(state, env);
+    // The limit is the object's, not the container's: a new object for a
+    // container that still runs sets it again.
+    if (this.ctx.container?.running) void this.ctx.container.setInactivityTimeout(LONGEST_MS);
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (request.method === "POST" && url.pathname === "/wake") {
@@ -159,10 +177,10 @@ export class ModronAgent extends DurableObject<Env> {
     if (!container) {
       return json({ error: "containers are not enabled for this worker" }, 500);
     }
-    container.setInactivityTimeout(SLEEP_AFTER_MS);
     if (!container.running) {
-      await container.start({ env: { ...runEnv, MODRON_HOST_KIND: "cloud" } });
+      container.start({ enableInternet: true, env: { ...runEnv, MODRON_HOST_KIND: "cloud" } });
     }
+    await container.setInactivityTimeout(LONGEST_MS);
     return json({ running: true }, 202);
   }
 
@@ -171,7 +189,12 @@ export class ModronAgent extends DurableObject<Env> {
     if (!container) {
       return json({ error: "containers are not enabled for this worker" }, 500);
     }
-    if (container.running) await container.destroy();
+    if (container.running) {
+      container.signal(SIGTERM);
+      const ended = container.monitor().catch(() => undefined);
+      await Promise.race([ended, new Promise((resolve) => setTimeout(resolve, STOP_WAIT_MS))]);
+      if (container.running) await container.destroy();
+    }
     return json({ running: false }, 200);
   }
 }

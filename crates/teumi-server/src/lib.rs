@@ -25,6 +25,7 @@
 //! - [`pairing`]: device tokens and the auth gate.
 
 pub mod automations;
+pub mod cloud;
 pub mod dispatch;
 mod github;
 pub mod hub;

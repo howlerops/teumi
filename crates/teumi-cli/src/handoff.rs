@@ -173,6 +173,19 @@ pub struct ExportReport {
     pub pushed_to: Option<String>,
 }
 
+/// The folder as a git tree, untracked files included. From a temporary index:
+/// the user's stays as it is.
+fn working_tree(top: &Path, id: SessionId, head: Option<&str>) -> Result<String> {
+    let gitdir = PathBuf::from(git(top, &["rev-parse", "--absolute-git-dir"])?);
+    let index = Cleanup(gitdir.join(format!("teumi-handoff-{id}.index")));
+    let index_str = index.0.to_string_lossy().to_string();
+    let envs = [("GIT_INDEX_FILE", index_str.as_str())];
+    git_env(top, &["read-tree", head.unwrap_or("--empty")], &envs)?;
+    git_env(top, &["add", "-A"], &envs)?;
+    let tree = git_env(top, &["write-tree"], &envs)?;
+    Ok(String::from_utf8_lossy(&tree).trim().to_string())
+}
+
 /// Exports `session` from the repository at `repo`. `remote` is pushed to
 /// when `Some`. The user's index, HEAD and branch are not changed.
 pub async fn export(
@@ -228,18 +241,7 @@ pub async fn export(
     let gitdir = PathBuf::from(git(repo, &["rev-parse", "--absolute-git-dir"])?);
     let head = git_try(&top, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]);
 
-    // Tree commit from a temporary index: the user's index stays as it is.
-    let index = Cleanup(gitdir.join(format!("teumi-handoff-{id}.index")));
-    let index_str = index.0.to_string_lossy().to_string();
-    let envs = [("GIT_INDEX_FILE", index_str.as_str())];
-    match &head {
-        Some(head) => git_env(&top, &["read-tree", head], &envs)?,
-        None => git_env(&top, &["read-tree", "--empty"], &envs)?,
-    };
-    git_env(&top, &["add", "-A"], &envs)?;
-    let tree = String::from_utf8_lossy(&git_env(&top, &["write-tree"], &envs)?)
-        .trim()
-        .to_string();
+    let tree = working_tree(&top, id, head.as_deref())?;
     let files = git(&top, &["ls-tree", "-r", "--name-only", &tree])?
         .lines()
         .count();
@@ -257,7 +259,6 @@ pub async fn export(
     let tree_commit = String::from_utf8_lossy(&git_env(&top, &commit_args, &author)?)
         .trim()
         .to_string();
-    drop(index);
 
     // Bundle: allow-listed store files as a tar, stored as one blob.
     let scratch = Cleanup(scratch_dir(&id.to_string()));
@@ -574,6 +575,88 @@ pub async fn import(
         events: events.len(),
         still_handed_off: handed_off_ref(&events).is_some(),
     })
+}
+
+/// Bring session `id` home from a cloud run (`/cloud back`): its folder, the
+/// commits made there and its log. Refuses when that would lose something
+/// that is only here. Returns what changed.
+pub async fn bring_home(store_root: &Path, repo: &Path, id: SessionId) -> Result<String> {
+    let top = PathBuf::from(git(repo, &["rev-parse", "--show-toplevel"])?);
+    let tree_ref = tree_ref(id);
+    let commit = |name: &str| {
+        let name = format!("{name}^{{commit}}");
+        git_try(&top, &["rev-parse", "-q", "--verify", &name])
+    };
+    let tree = |commit: &str| git(&top, &["rev-parse", &format!("{commit}^{{tree}}")]);
+    // What left here, before the fetch replaces the ref.
+    let sent = commit(&tree_ref);
+    git(&top, &["fetch", "--quiet", "origin", &tree_ref])
+        .context("the cloud run left nothing to fetch")?;
+    let there = commit("FETCH_HEAD").context("the cloud run left nothing to fetch")?;
+    let base = commit(&format!("{there}^"));
+
+    let head = commit("HEAD");
+    if let (Some(head), Some(base)) = (&head, &base) {
+        if git_try(&top, &["merge-base", "--is-ancestor", head, base]).is_none() {
+            bail!(
+                "your branch has commits that the cloud run does not know. Go to where it \
+                 worked, then bring it back: git switch -c cloud {base}"
+            );
+        }
+    }
+    let clean = git(&top, &["status", "--porcelain"])?.is_empty();
+    let here = working_tree(&top, id, head.as_deref())?;
+    // Changes that went to the cloud are in what comes back.
+    let known = [sent.as_deref(), Some(&there)]
+        .into_iter()
+        .flatten()
+        .map(tree)
+        .collect::<Result<Vec<_>>>()?
+        .contains(&here);
+    if !clean && !known {
+        bail!("this folder has changes the cloud run does not know: commit or stash them first");
+    }
+    let files = git(
+        &top,
+        &["diff-tree", "-r", "--name-only", &here, &tree(&there)?],
+    )?;
+    import(
+        Carrier::Git,
+        store_root,
+        repo,
+        &id.to_string(),
+        Some("origin"),
+        known,
+    )
+    .await?;
+    let mut commits = 0;
+    if let Some(base) = base.filter(|base| head.as_ref() != Some(base)) {
+        let range = head.map_or(base.clone(), |head| format!("{head}..{base}"));
+        commits = git(&top, &["rev-list", "--count", &range])?.parse()?;
+        git(&top, &["reset", "--quiet", &base])?;
+    }
+    reclaim(store_root, id)?;
+    let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    let files = count(files.lines().count(), "file");
+    Ok(match commits {
+        0 => format!("{files} changed"),
+        commits => format!("{files} changed, {} added", count(commits, "commit")),
+    })
+}
+
+/// Take a session back that was handed off and stayed: its log loses the
+/// HandedOff line.
+pub fn reclaim(store_root: &Path, id: SessionId) -> Result<()> {
+    let store = JsonlSessionStore::new(store_root);
+    let text = std::fs::read_to_string(store.transcript_path(id))?;
+    let mut lines = log_lines(&text);
+    let handed_off = trailing_handoffs(&lines);
+    if handed_off > 0 {
+        lines.truncate(lines.len() - handed_off);
+        let text: String = lines.iter().flat_map(|line| [*line, "\n"]).collect();
+        store.replace_transcript(id, &text, None)?;
+    }
+    Ok(())
 }
 
 /// What a session bundle holds once unpacked.
@@ -905,6 +988,118 @@ mod tests {
                 .unwrap();
         }
         meta.id
+    }
+
+    async fn sent_to_the_cloud(fx: &Fixture) -> SessionId {
+        let a = &fx.repo_a;
+        git_ok(a, &["commit", "-q", "--allow-empty", "-m", "not pushed"]);
+        std::fs::write(a.join("draft.txt"), "draft\n").unwrap();
+        let id = seed_session(&fx.store_a, &["one"]).await;
+        export(Carrier::Git, &fx.store_a, a, Some(id), Some("origin"))
+            .await
+            .unwrap();
+        id
+    }
+
+    /// What the container does (cloud/container/entrypoint.sh): its branch
+    /// goes to the commit the session was on, then it takes the session.
+    async fn taken_over(fx: &Fixture, id: SessionId) {
+        let b = &fx.repo_b;
+        git_ok(b, &["fetch", "-q", "origin", &tree_ref(id)]);
+        git_ok(b, &["checkout", "-q", "-B", "main", "FETCH_HEAD^"]);
+        let (carrier, id) = (Carrier::Git, id.to_string());
+        import(carrier, &fx.store_b, b, &id, Some("origin"), false)
+            .await
+            .unwrap();
+    }
+
+    /// The session's log, which holds messages only: nothing was handed off.
+    async fn messages(store_root: &Path, id: SessionId) -> Vec<String> {
+        let events = JsonlSessionStore::new(store_root).load(id).await.unwrap();
+        let text = |event| match event {
+            SessionEvent::Task { text } => text,
+            other => panic!("{other:?}"),
+        };
+        events.into_iter().map(text).collect()
+    }
+
+    async fn left_by_the_cloud(fx: &Fixture, id: SessionId) {
+        export(
+            Carrier::Git,
+            &fx.store_b,
+            &fx.repo_b,
+            Some(id),
+            Some("origin"),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cloud_run_comes_home_with_its_commits_files_and_messages() {
+        let fx = fixture();
+        let (a, b) = (&fx.repo_a, &fx.repo_b);
+        let id = sent_to_the_cloud(&fx).await;
+        taken_over(&fx, id).await;
+        git_ok(b, &["add", "-A"]);
+        git_ok(b, &["commit", "-q", "-m", "in the cloud"]);
+        std::fs::write(b.join("README.md"), "more\n").unwrap();
+        let store = JsonlSessionStore::new(&fx.store_b);
+        let two = SessionEvent::Task { text: "two".into() };
+        store.append(id, &two).await.unwrap();
+        left_by_the_cloud(&fx, id).await;
+
+        let said = bring_home(&fx.store_a, a, id).await.unwrap();
+        assert_eq!(said, "1 file changed, 1 commit added");
+        assert_eq!(snapshot(a), snapshot(b));
+        assert_eq!(git_ok(a, &["log", "-1", "--format=%s"]), "in the cloud");
+        assert_eq!(git_ok(a, &["branch", "--show-current"]), "main");
+        assert_eq!(git_ok(a, &["status", "--porcelain"]), "M README.md");
+        assert_eq!(messages(&fx.store_a, id).await, ["one", "two"]);
+    }
+
+    #[tokio::test]
+    async fn a_cloud_run_that_did_nothing_gives_the_session_back() {
+        let fx = fixture();
+        let id = sent_to_the_cloud(&fx).await;
+        // It never took over: what comes back is what went out.
+        let said = bring_home(&fx.store_a, &fx.repo_a, id).await.unwrap();
+        assert_eq!(said, "0 files changed");
+        assert_eq!(messages(&fx.store_a, id).await, ["one"]);
+    }
+
+    #[tokio::test]
+    async fn work_that_is_only_here_is_never_written_over() {
+        let fx = fixture();
+        let a = &fx.repo_a;
+        let id = sent_to_the_cloud(&fx).await;
+        taken_over(&fx, id).await;
+        std::fs::write(fx.repo_b.join("draft.txt"), "cloud\n").unwrap();
+        left_by_the_cloud(&fx, id).await;
+
+        std::fs::write(a.join("README.md"), "mine\n").unwrap();
+        // Asked twice: the first fetch must not make the changes look known.
+        for _ in 0..2 {
+            let no = bring_home(&fx.store_a, a, id).await.unwrap_err();
+            assert!(no.to_string().contains("commit or stash"), "{no}");
+        }
+        git_ok(a, &["commit", "-q", "-a", "-m", "mine"]);
+        let no = bring_home(&fx.store_a, a, id).await.unwrap_err();
+        let way = no.to_string();
+        assert!(way.contains("git switch -c cloud "), "{way}");
+        assert_eq!(
+            std::fs::read_to_string(a.join("draft.txt")).unwrap(),
+            "draft\n"
+        );
+        // The way it names works.
+        git_ok(a, &["stash", "-q", "-u"]);
+        let base = way.rsplit(' ').next().unwrap();
+        git_ok(a, &["switch", "-q", "-c", "cloud", base]);
+        bring_home(&fx.store_a, a, id).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(a.join("draft.txt")).unwrap(),
+            "cloud\n"
+        );
     }
 
     #[tokio::test]

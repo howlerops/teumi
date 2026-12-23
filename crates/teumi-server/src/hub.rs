@@ -2091,6 +2091,7 @@ struct HubInner {
     /// `/reload` (set by `teumi serve`).
     workspace_reloader: OnceLock<crate::workspace::WorkspaceReloader>,
     mcp_control: OnceLock<crate::mcp::McpControl>,
+    handoff_control: OnceLock<crate::cloud::HandoffControl>,
 }
 
 /// This server's claims on sessions in a directory it shares.
@@ -2136,6 +2137,7 @@ impl SessionHub {
                 wake_owner: Mutex::new(std::collections::HashSet::new()),
                 workspace_reloader: OnceLock::new(),
                 mcp_control: OnceLock::new(),
+                handoff_control: OnceLock::new(),
             }),
         }
     }
@@ -2163,6 +2165,15 @@ impl SessionHub {
     /// Install what `/mcp login` and `/browser` do (first one wins).
     pub fn set_mcp_control(&self, control: crate::mcp::McpControl) {
         let _ = self.inner.mcp_control.set(control);
+    }
+
+    /// How `/cloud` moves a session (the host's, as above).
+    pub fn set_handoff_control(&self, control: crate::cloud::HandoffControl) {
+        let _ = self.inner.handoff_control.set(control);
+    }
+
+    pub(crate) fn handoff_control(&self) -> Option<crate::cloud::HandoffControl> {
+        self.inner.handoff_control.get().cloned()
     }
 
     pub(crate) fn mcp_control(&self) -> Option<crate::mcp::McpControl> {
@@ -2392,6 +2403,24 @@ impl SessionHub {
         for handle in handles {
             handle.interrupt();
         }
+    }
+
+    /// `None` while a session works, or waits for a timer; otherwise how far
+    /// the sessions' frames have come, which changes when anything happens.
+    pub(crate) fn at_work(&self) -> Option<u64> {
+        let handles: Vec<_> = lock(&self.inner.sessions).values().cloned().collect();
+        let mut frames = 0;
+        for handle in &handles {
+            let works = handle.is_busy()
+                || handle.no_subtasks().is_err()
+                || handle.wake_wire().is_some()
+                || !teumi_core::jobs::running(handle.id).is_empty();
+            if works {
+                return None;
+            }
+            frames += handle.current_seq();
+        }
+        Some(frames)
     }
 
     /// The server that has session `id` open, when it is another one.

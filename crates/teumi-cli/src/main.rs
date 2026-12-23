@@ -277,6 +277,12 @@ enum Command {
         /// the session. Also set by env TEUMI_RUN_ID; [a-z0-9-], 1 to 64.
         #[arg(long = "run-id", value_name = "ID")]
         run_id: Option<String>,
+        /// With --remote-control: stop once nothing has happened for this many
+        /// minutes. No run, background command or timer may be left. Also set
+        /// by env TEUMI_EXIT_WHEN_IDLE (the cloud container sets it). With
+        /// env TEUMI_RUN_TASK the session starts with that task.
+        #[arg(long = "exit-when-idle", value_name = "MINUTES")]
+        exit_when_idle: Option<u32>,
     },
     /// Manage paired remote devices (Phase 3): mint, list, revoke the
     /// bearer tokens remote clients send in their hello frame.
@@ -1074,6 +1080,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         handoff_on_exit,
         portal_credentials,
         run_id,
+        exit_when_idle,
     }) = &cli.command
     {
         // The flag wins over TEUMI_REMOTE_CONTROL (see rc::resolve_remote_control).
@@ -1168,6 +1175,15 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 provider_reloader: Some(provider_reloader),
                 workspace_reloader: Some(workspace_reloader),
                 mcp_control: Some(mcp_admin::control(working_dir.clone())),
+                handoff_control: Some(handoff_control(sessions_dir.clone())),
+                run_task: teumi_core::brand::env_var("TEUMI_RUN_TASK"),
+                exit_when_idle: exit_when_idle
+                    .or_else(|| {
+                        teumi_core::brand::env_var("TEUMI_EXIT_WHEN_IDLE")?
+                            .parse()
+                            .ok()
+                    })
+                    .map(|minutes| std::time::Duration::from_secs(u64::from(minutes) * 60)),
                 listen: Some(listen.clone()),
                 socket: socket.clone(),
                 sessions_dir: Some(sessions_dir.clone()),
@@ -4419,6 +4435,26 @@ fn run_memory(action: MemoryAction, sessions_dir: &Path, working_dir: &Path) -> 
 /// `{YYYY-MM-DD} {title}` → `{title}` (display helper for `memory stats`).
 fn entry_title_cli(label: &str) -> &str {
     label.get(11..).unwrap_or(label)
+}
+
+/// How the server moves a session to the cloud and back (`/cloud`): always as
+/// refs on `origin`, which is what the container can fetch.
+fn handoff_control(sessions: PathBuf) -> teumi_server::cloud::HandoffControl {
+    use teumi_server::cloud::{HandoffControl, HandoffStep};
+    HandoffControl(Arc::new(move |step, id, dir| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        match step {
+            HandoffStep::Export => {
+                let carrier = handoff::Carrier::Git;
+                let sent = handoff::export(carrier, &sessions, dir, Some(id), Some("origin"));
+                Ok(runtime.block_on(sent)?.tree_ref)
+            }
+            HandoffStep::Import => runtime.block_on(handoff::bring_home(&sessions, dir, id)),
+            HandoffStep::Reclaim => handoff::reclaim(&sessions, id).map(|()| String::new()),
+        }
+    }))
 }
 
 /// `teumi handoff export|import` (C6c): the carrier comes from `[handoff]`.

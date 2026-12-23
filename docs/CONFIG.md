@@ -297,10 +297,11 @@ Your bridge ([cloud/bridge](../cloud/bridge)), which you deploy yourself.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `bridge` | string | none | The bridge's address, `wss://bridge.example.com`. `/share` publishes there. `teumi serve --bridge` wins over it. |
+| `bridge` | string | none | The bridge's address, `wss://bridge.example.com`. `/share` publishes there and `/cloud` starts runs there. `teumi serve --bridge` wins over it. |
 
 What the bridge asks for as proof comes from the environment, or from
 `~/.config/teumi/env`, never from this file: `TEUMI_PUBLISH_TOKEN` for `/share`
+and `TEUMI_HOST_TOKEN` for `/cloud`
 (see [Remote access and publishing](#remote-access-and-publishing)).
 
 ## [handoff]
@@ -723,6 +724,8 @@ here is not read by `teumi`.
 | `TEUMI_GOAL_MAX_ITERATIONS` | Iteration cap for `--goal` runs. Default `10`. A non-numeric value is ignored. |
 | `RUST_LOG` | Tracing filter. Replaces the default `info`, or `debug` with `--verbose`. |
 | `TEUMI_HANDOFF_ON_EXIT` | `teumi serve`: `1` or `true` turns on `--handoff-on-exit`. |
+| `TEUMI_EXIT_WHEN_IDLE` | `teumi serve`: stop once nothing has happened for this many minutes and no run, background command or timer is left (same as `--exit-when-idle`; needs remote control). |
+| `TEUMI_RUN_TASK` | `teumi serve --remote-control`: the message its session starts with. |
 | `TEUMI_RUN_ID` | `teumi serve`: the cloud run this serve belongs to (same as `--run-id`; PLAN 10.10). Letters a-z, digits and dashes, 1 to 64. The portal registration then carries it. |
 | `TEUMI_FURROW_BIN` | `teumi handoff` with `carrier = "furrow"`: path of the furrow binary (default: `furrow` on PATH). |
 | `FURROW_RECOVERY_KEY` | `teumi handoff` with `carrier = "furrow"`: the workspace recovery key (required). Furrow's own variables are listed under `[handoff]`. |
@@ -787,7 +790,7 @@ its subdomains. Results are returned as numbered entries marked as untrusted web
 
 | Variable | Read by | Effect |
 |---|---|---|
-| `TEUMI_HOST_TOKEN` | `teumi serve` | Bearer token sent on the bridge tunnel. Needed when the bridge has `HOST_TOKEN` set. Never shown in error text. |
+| `TEUMI_HOST_TOKEN` | `teumi serve` | Bearer token sent on the bridge tunnel. Needed when the bridge has `HOST_TOKEN` set, and for `/cloud`. Never shown in error text. |
 | `TEUMI_HOST_KIND` | `teumi serve` | `cloud` marks the session's host as cloud. Any other value, or unset, means local. |
 | `TEUMI_REMOTE_CONTROL` | `teumi serve` | Bridge URL (`ws://` or `wss://`) to open remote control against at start, as `--remote-control`. The flag wins when both are set. Empty counts as unset. |
 | `TEUMI_PORTAL_CREDENTIALS` | `teumi serve` | `1` or `true` turns on `--portal-credentials`: the owner's provider keys are fetched from the bridge vault (needs `--remote-control` and `TEUMI_HOST_TOKEN`), held in memory only, and used for future turns. A key set in the environment or the env file wins. Set by the cloud container. |

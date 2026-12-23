@@ -407,26 +407,49 @@ without it), same-origin `Origin` on writes. `cache-control: no-store`.
   `WAKE_TOKEN` and the body `{ run_id, bridge_url, host_token, repo, branch,
   git_token, handoff_ref }` (`bridge_url` is this bridge's `wss://` origin). A
   refused wake sets `failed` with reason `wake failed: container answered status N`.
+  `task` (optional, up to 8000 characters) is the message the session starts
+  with; a container worker from before 2026-12-23 refuses it.
 - `POST /api/runs/<id>/stop` -> the row, `stopped` (or `failed`, reason
-  `stop failed: ...`). The container worker's `/stop` gets `{ run_id }`.
+  `stop failed: ...`). The container worker's `/stop` gets `{ run_id }`, and up
+  to 60 seconds: the run hands its session off first.
 - `POST /api/runs/<id>/wake` -> the row, `starting` (or `failed`). Sends the
-  same body as the start, so the git token and handoff ref are sent again.
+  same body as the start without the task; the handoff ref is the run's own
+  session, so it goes on where it stopped.
+
+For `/cloud` in Teumi, with the bearer `HOST_TOKEN` instead of the cookie:
+
+- `GET /api/host/runs` -> `{ runs, schedules }`. A run also has its `session_id` and
+  the session's `title`.
+- `POST /api/host/runs` `{ repo, branch?, handoff_ref?, task?, account? }`.
+  `account` is a login. Without it the only account is used, or the one the
+  repository belongs to; otherwise 409 names them.
+- `POST /api/host/runs/<id>/stop` and `/wake`, as above.
+- `POST /api/host/schedules` `{ repo, task, at, branch?, account?,
+  every_minutes?, zone? }`: a run that starts by itself, from the Directory's
+  alarm. Whole days keep their time of day in `zone`; what was missed is not
+  made up. At most 20. A schedule that could not start says why in `problem`.
+- `DELETE /api/host/schedules/<id>`: 204, or 404.
+
+`HOST_TOKEN` could already read every provider key and session of the owner;
+now it can also start runs, so keep it on your own machines.
 
 Run states: `starting`, `running`, `sleeping`, `stopped`, `failed`. A host
 registration (`PUT /api/host/sessions/<id>`) may carry `run_id` (`[a-z0-9-]`,
 at most 64); with a known run that has not stopped or failed, the run becomes
 `running` and links the session. `sleeping` is set by the list poll above
 (the platform stopped the container, e.g. after its idle timeout, and the run
-still exists). A wake from sleeping goes to `starting` as usual; a stopped or
-failed run is never polled.
+still exists). A run that is `starting` for more than a minute and has no
+container any more is `failed`. A wake from sleeping goes to `starting` as
+usual; a stopped or failed run is never polled.
 
 The git token appears only in the wake body the bridge sends to the container
 worker over https. No browser-facing response carries a token; a GitHub error
 is answered with its status, never its body. Outbound calls: GitHub only at
 `https://api.github.com` (test override above), the container worker only at
-`CONTAINER_URL`, each with a 10 second timeout.
+`CONTAINER_URL`, each with a 10 second timeout (a stop: 60).
 
-Tests: `node test/cloud.mjs` (wrangler local, with a fake GitHub and a fake
+Tests: `node --experimental-strip-types --no-warnings test/runs-unit.mjs` (the
+host routes and schedules, in plain node), `node test/cloud.mjs` (wrangler local, with a fake GitHub and a fake
 container worker on loopback). The e2e scenario P6 runs a real
 `teumi serve --run-id` against this bridge.
 

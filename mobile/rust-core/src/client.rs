@@ -1624,6 +1624,14 @@ impl RemoteClient {
         ))
     }
 
+    /// Work in the owner's cloud; `text` is as typed after `/cloud`.
+    pub fn cloud(&self, session_id: Option<Uuid>, text: String) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Cloud { session_id, text },
+        ))
+    }
+
     /// Have a change reviewed beside the conversation; `what` is as typed
     /// after `/review`.
     pub fn review(&self, session_id: Uuid, what: String) -> Result<(), ClientError> {

@@ -166,11 +166,10 @@ interface RegistryEntry {
 }
 
 import { DurableObject } from "cloudflare:workers";
-import { Directory, type CredentialRow, type GithubAccountRow, type RunRow, type RunView } from "./directory";
+import { Directory, type CredentialRow, type GithubAccountRow, type RunRow, type RunView, type ScheduleRow } from "./directory";
 import {
   checkCredentialValue,
   openCredential,
-  openValue,
   providerEnvVar,
   sealCredential,
   sealValue,
@@ -187,13 +186,20 @@ import {
 } from "./github";
 import {
   RUN_ID_RE,
-  containerBase,
+  SCHEDULE_LIMIT,
+  TASK_MAX,
   containerPost,
+  containerRunning,
+  launchRun,
   runEnvironment,
+  runsConfig,
+  unsealGithubToken,
   validRef,
   validRepo,
+  validTask,
+  validZone,
+  type RunsConfig,
   type RunsEnv,
-  containerRunning,
 } from "./runs";
 import {
   PUSH_WORKER,
@@ -1215,22 +1221,6 @@ async function handleHostCredentials(request: Request, env: Env): Promise<Respon
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
-// The run routes' config, or null: CONTAINER_URL (https), WAKE_TOKEN, HOST_TOKEN.
-function runsConfig(env: Env): RunsEnv & { base: string; hostToken: string } | null {
-  const base = containerBase(env);
-  if (base === null || !env.HOST_TOKEN) return null;
-  return { base, hostToken: env.HOST_TOKEN };
-}
-
-// The GitHub token of an account, or null when the row cannot be opened.
-async function unsealGithubToken(vaultKey: string, row: GithubAccountRow): Promise<string | null> {
-  try {
-    return await openValue(vaultKey, row.id, { nonce: new Uint8Array(row.nonce), ciphertext: new Uint8Array(row.ciphertext) });
-  } catch {
-    return null;
-  }
-}
-
 // The row the browser sees (PLAN 10.10). session_url is the portal's open
 // path for the linked session, the same path GET /api/sessions gives.
 function runView(row: RunView, origin: string) {
@@ -1252,21 +1242,163 @@ const RUNS_UNCONFIGURED = "cloud runs are not configured";
 // timeout, and nothing else reports that. So each list asks the container
 // worker about the runs still marked running; a container that is no longer
 // running moves its run to sleeping (stored, and the row is updated in place).
-// An unanswered poll keeps the stored state. Only running runs are asked:
-// starting ones are not yet linked, and stopped, failed and sleeping ones
-// have nothing to report.
+// An unanswered poll keeps the stored state. A run that is still starting after
+// a minute with no container has failed; stopped, failed and sleeping ones have
+// nothing to report.
 async function markSleepingRuns(
   env: Env,
   config: RunsEnv & { base: string },
   dir: ReturnType<typeof directory>,
   rows: RunView[],
 ): Promise<void> {
-  const live = rows.filter((r) => r.state === "running");
+  const old = Date.now() - 60 * 1000;
+  const live = rows.filter((r) => r.state === "running" || (r.state === "starting" && r.created_at < old));
   const running = await Promise.all(live.map((r) => containerRunning(env, config.base, r.id)));
   for (let i = 0; i < live.length; i++) {
-    if (running[i] === false && (await dir.sleepRun(live[i].id))) live[i].state = "sleeping";
+    if (running[i] !== false) continue;
+    if (live[i].state === "starting") {
+      live[i].state = "failed";
+      live[i].reason = "the container ended before the session started";
+      await dir.setRunState(live[i].id, live[i].state, live[i].reason);
+    } else if (await dir.sleepRun(live[i].id)) live[i].state = "sleeping";
   }
 }
+
+const TASK_RULE = `task must be text of at most ${TASK_MAX} characters`;
+
+// Stops or wakes a run and stores its new state; a response when it may not.
+// A stopped run hands its session off, so a wake carries that session on.
+async function actOnRun(
+  config: RunsConfig,
+  dir: ReturnType<typeof directory>,
+  origin: string,
+  run: RunRow,
+  action: string,
+): Promise<Response | null> {
+  if (action === "stop") {
+    const stop = await containerPost(config, config.base, "/stop", { run_id: run.id });
+    await dir.setRunState(run.id, stop.ok ? "stopped" : "failed", stop.ok ? null : "stop failed: " + stop.reason);
+    return null;
+  }
+  const owned = await dir.getGithubAccount(run.account_id);
+  if (owned === null) return plainResponse(409, "the run's GitHub account was removed");
+  const token = await unsealGithubToken(config, owned);
+  if (token === null) return plainResponse(409, "the account's token cannot be read");
+  const wake = await containerPost(config, config.base, "/wake",
+    runEnvironment(run.id, origin, config.hostToken, run, token, run.session_id ?? run.handoff_ref));
+  await dir.setRunState(run.id, wake.ok ? "starting" : "failed", wake.ok ? null : "wake failed: " + wake.reason);
+  return null;
+}
+
+// What `teumi` on the owner's computer sees of a run: also its session, by
+// which its work comes back.
+function hostRunView(row: RunView, origin: string) {
+  return { ...runView(row, origin), session_id: row.session_id, title: row.title };
+}
+
+function scheduleView(row: ScheduleRow) {
+  return {
+    id: row.id,
+    repo: row.repo,
+    branch: row.branch === "" ? null : row.branch,
+    task: row.task,
+    next_at: row.next_at === Number.MAX_SAFE_INTEGER ? null : iso(row.next_at),
+    every_minutes: row.every_minutes,
+    problem: row.problem,
+  };
+}
+
+// The account a run from the owner's computer uses: the one named by login,
+// the only one, or the one the repository belongs to.
+function pickAccount<T extends { login: string }>(rows: T[], repo: string, login: unknown): T | string {
+  const named = (name: string) => rows.find((row) => row.login.toLowerCase() === name.toLowerCase());
+  if (typeof login === "string") return named(login) ?? "no GitHub account with that login on the bridge";
+  if (rows.length === 0) return "the bridge has no GitHub account: add one in the portal, under Cloud runs";
+  const found = rows.length === 1 ? rows[0] : named(repo.split("/")[0]);
+  return found ?? "say which GitHub account: " + rows.map((row) => row.login).join(", ");
+}
+
+// /api/host/runs and /api/host/schedules, bearer HOST_TOKEN: cloud runs from
+// `teumi` on the owner's computer (`/cloud`). HOST_TOKEN already reads every
+// stored provider key and lists every session, so it is the owner's own.
+async function handleHostRuns(request: Request, env: Env, path: string): Promise<Response> {
+  if (!env.HOST_TOKEN || !env.VAULT_KEY) {
+    return plainResponse(503, "cloud runs are disabled: this bridge has no HOST_TOKEN or VAULT_KEY secret");
+  }
+  if (!bearerMatches(request, env.HOST_TOKEN)) return plainResponse(401, "unauthorized");
+  const config = runsConfig(env);
+  if (config === null) return plainResponse(503, RUNS_UNCONFIGURED);
+  const dir = directory(env);
+  const origin = wsOriginOf(new URL(request.url));
+  const now = requestNow(request, env);
+  const method = request.method;
+
+  if (method === "GET" && path === "/api/host/runs") {
+    const rows = await dir.listRuns();
+    await markSleepingRuns(env, config, dir, rows);
+    return jsonResponse(200, {
+      runs: rows.map((row) => hostRunView(row, origin)),
+      schedules: (await dir.listSchedules()).map(scheduleView),
+    });
+  }
+
+  const action = path.match(/^\/api\/host\/runs\/([^/]+)\/(stop|wake)$/);
+  if (action && method === "POST") {
+    const run = RUN_ID_RE.test(action[1]) ? await dir.getRun(action[1]) : null;
+    if (run === null) return plainResponse(404, "run not found");
+    const refused = await actOnRun(config, dir, origin, run, action[2]);
+    return refused ?? jsonResponse(200, hostRunView((await dir.getRun(run.id)) ?? run, origin));
+  }
+
+  const schedule = path.match(/^\/api\/host\/schedules\/([^/]+)$/);
+  if (schedule && method === "DELETE") {
+    return (await dir.deleteSchedule(schedule[1])) ? new Response(null, { status: 204 }) : plainResponse(404, "not found");
+  }
+
+  if (method !== "POST" || (path !== "/api/host/runs" && path !== "/api/host/schedules")) {
+    return plainResponse(404, "not found");
+  }
+  const timed = path === "/api/host/schedules";
+  const fields = ["account", "repo", "branch", "task", ...(timed ? ["at", "every_minutes", "zone"] : ["handoff_ref"])];
+  const parsed = await readJsonObject(request, fields);
+  if (!parsed.ok) return parsed.response;
+  const { account: login, repo, branch = "", handoff_ref = "", task = "" } = parsed.body;
+  if (!validRepo(repo)) return plainResponse(400, "repo must look like owner/name");
+  if (!validRef(branch)) return plainResponse(400, "branch is not a valid git ref");
+  if (!validRef(handoff_ref)) return plainResponse(400, "handoff_ref is not a valid ref");
+  if (!validTask(task) || (timed && task.trim() === "")) return plainResponse(400, TASK_RULE);
+  const picked = pickAccount(await dir.listGithubAccounts(), repo, login);
+  if (typeof picked === "string") return plainResponse(409, picked);
+  const account = await dir.getGithubAccount(picked.id); // the list has no token
+  if (account === null) return plainResponse(409, "the GitHub account was just removed");
+
+  if (!timed) {
+    const token = await unsealGithubToken(env, account);
+    if (token === null) return plainResponse(409, "the account's token cannot be read");
+    const id = await launchRun(config, dir, origin, account, token, { repo, branch, handoff_ref, task: task.trim() }, now);
+    const saved = await dir.getRun(id);
+    return saved === null ? plainResponse(500, "the run was not stored") : jsonResponse(201, hostRunView(saved, origin));
+  }
+
+  const { at, every_minutes: every = null, zone = "UTC" } = parsed.body;
+  const next = typeof at === "string" ? Date.parse(at) : NaN;
+  if (!(next > now && next < now + SCHEDULE_AHEAD_MS)) return plainResponse(400, "at must be a time within the next year");
+  if (every !== null && !(typeof every === "number" && Number.isInteger(every) && every >= 60 && every <= 366 * 24 * 60)) {
+    return plainResponse(400, "every_minutes must be a whole number, an hour or more");
+  }
+  if (typeof zone !== "string" || !validZone(zone)) return plainResponse(400, "zone is not a time zone");
+  if ((await dir.listSchedules()).length >= SCHEDULE_LIMIT) {
+    return plainResponse(409, `at most ${SCHEDULE_LIMIT} schedules: remove one first`);
+  }
+  const row: ScheduleRow = {
+    id: randomHex(4), repo, account_id: account.id, branch, task: task.trim(), next_at: next,
+    every_minutes: every, zone, origin, created_at: now, last_run: null, problem: null,
+  };
+  await dir.putSchedule(row);
+  return jsonResponse(201, scheduleView(row));
+}
+
+const SCHEDULE_AHEAD_MS = 366 * 24 * 60 * 60 * 1000;
 
 async function handleCloud(request: Request, env: Env, path: string): Promise<Response> {
   const method = request.method;
@@ -1346,7 +1478,7 @@ async function handleCloud(request: Request, env: Env, path: string): Promise<Re
     if (!/^[1-9][0-9]{0,3}$/.test(pageText)) return plainResponse(400, "page must be a positive integer");
     const row = await dir.getGithubAccount(accountId);
     if (row === null) return plainResponse(404, "account not found");
-    const token = await unsealGithubToken(vaultKey, row);
+    const token = await unsealGithubToken(env, row);
     if (token === null) return plainResponse(409, "the account's token cannot be read");
     const page = await repoPage(env, token, q, Number(pageText));
     if (page === "unavailable") return jsonResponse(502, { error: "GitHub did not return the repositories" });
@@ -1364,7 +1496,7 @@ async function handleCloud(request: Request, env: Env, path: string): Promise<Re
     if (method !== "POST") return plainResponse(405, "method not allowed");
     const config = runsConfig(env);
     if (config === null) return plainResponse(503, RUNS_UNCONFIGURED);
-    const parsed = await readJsonObject(request, ["account", "repo", "branch", "handoff_ref"]);
+    const parsed = await readJsonObject(request, ["account", "repo", "branch", "handoff_ref", "task"]);
     if (!parsed.ok) return parsed.response;
     const body = parsed.body;
     if (typeof body.account !== "string" || !ACCOUNT_ID_RE.test(body.account)) {
@@ -1373,27 +1505,19 @@ async function handleCloud(request: Request, env: Env, path: string): Promise<Re
     if (!validRepo(body.repo)) return plainResponse(400, "repo must look like owner/name");
     if (body.branch !== undefined && !validRef(body.branch)) return plainResponse(400, "branch is not a valid git ref");
     if (body.handoff_ref !== undefined && !validRef(body.handoff_ref)) return plainResponse(400, "handoff_ref is not a valid ref");
+    if (body.task !== undefined && !validTask(body.task)) return plainResponse(400, TASK_RULE);
     const owned = await dir.getGithubAccount(body.account);
     if (owned === null) return plainResponse(404, "account not found");
-    const token = await unsealGithubToken(vaultKey, owned);
+    const token = await unsealGithubToken(env, owned);
     if (token === null) return plainResponse(409, "the account's token cannot be read");
-    const run: RunRow = {
-      id: crypto.randomUUID(),
+    const id = await launchRun(config, dir, origin, owned, token, {
       repo: body.repo,
-      account_id: owned.id,
       branch: typeof body.branch === "string" ? body.branch : "",
-      state: "starting",
-      reason: null,
-      created_at: now,
-      session_id: null,
       handoff_ref: typeof body.handoff_ref === "string" ? body.handoff_ref : "",
-    };
-    await dir.putRun(run);
-    const wake = await containerPost(env, config.base, "/wake",
-      runEnvironment(run.id, origin, config.hostToken, run, token, run.handoff_ref));
-    if (!wake.ok) await dir.setRunState(run.id, "failed", "wake failed: " + wake.reason);
-    const saved = (await dir.getRun(run.id)) ?? { ...run, viewer_key: null };
-    return jsonResponse(201, runView(saved, origin));
+      task: typeof body.task === "string" ? body.task.trim() : "",
+    }, now);
+    const saved = await dir.getRun(id);
+    return saved === null ? plainResponse(500, "the run was not stored") : jsonResponse(201, runView(saved, origin));
   }
 
   // POST /api/runs/<id>/stop and /api/runs/<id>/wake
@@ -1404,18 +1528,8 @@ async function handleCloud(request: Request, env: Env, path: string): Promise<Re
     if (config === null) return plainResponse(503, RUNS_UNCONFIGURED);
     const run = RUN_ID_RE.test(action[1]) ? await dir.getRun(action[1]) : null;
     if (run === null) return plainResponse(404, "run not found");
-    if (action[2] === "stop") {
-      const stop = await containerPost(env, config.base, "/stop", { run_id: run.id });
-      await dir.setRunState(run.id, stop.ok ? "stopped" : "failed", stop.ok ? null : "stop failed: " + stop.reason);
-    } else {
-      const owned = await dir.getGithubAccount(run.account_id);
-      if (owned === null) return plainResponse(409, "the run's GitHub account was removed");
-      const token = await unsealGithubToken(vaultKey, owned);
-      if (token === null) return plainResponse(409, "the account's token cannot be read");
-      const wake = await containerPost(env, config.base, "/wake",
-        runEnvironment(run.id, origin, config.hostToken, run, token, run.handoff_ref));
-      await dir.setRunState(run.id, wake.ok ? "starting" : "failed", wake.ok ? null : "wake failed: " + wake.reason);
-    }
+    const refused = await actOnRun(config, dir, origin, run, action[2]);
+    if (refused !== null) return refused;
     const saved = (await dir.getRun(run.id)) ?? run;
     return jsonResponse(200, runView(saved, origin));
   }
@@ -1486,6 +1600,7 @@ const router: ExportedHandler<Env> = {
       return handleHostSession(request, env, m[1]);
     }
     if (path === "/api/host/credentials") return handleHostCredentials(request, env);
+    if (/^\/api\/host\/(runs|schedules)(\/|$)/.test(path)) return handleHostRuns(request, env, path);
     if (path === "/api/credentials" || path.startsWith("/api/credentials/")) {
       return handleCredentials(request, env, path);
     }

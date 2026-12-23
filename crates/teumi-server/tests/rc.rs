@@ -2,6 +2,8 @@
 //! UUIDs, and a tunnel connection (a scoped `ConnCtx`) can only act on
 //! its one session. Frames are driven straight through `handle_frame`.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1201,6 +1203,35 @@ async fn server_shutdown_stops_the_tunnel_for_good() {
     bridge.drop_tunnel();
     tokio::time::sleep(fast_reconnect().cap * 5).await;
     assert_eq!(bridge.ws_auth().len(), 1, "no redial after shutdown");
+}
+
+#[tokio::test]
+async fn a_cloud_run_starts_with_its_task() {
+    let bridge = FakeBridge::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let options = teumi_server::ServeOptions {
+        remote_control: Some(bridge.base.clone()),
+        run_task: Some("check the build\n".into()),
+        ..serve_options(dir.path())
+    };
+    let mut engine = serve_engine(dir.path());
+    let model = teumi_core::testing::MockProvider::with_script(vec![common::text_turn("done")]);
+    engine.providers.insert("mock".into(), Arc::new(model));
+    let store = Arc::clone(&engine.store);
+    let server = teumi_server::bind_server(engine, &options).await.unwrap();
+    let session = server.serve_session.unwrap();
+    let limit = Some(Duration::from_millis(300));
+    teumi_server::serve::wait_until_idle(&server.state, limit).await;
+    let events = store.load(session).await.unwrap();
+    assert!(
+        matches!(&events[0], teumi_core::SessionEvent::Task { text } if text == "check the build"),
+        "{events:?}"
+    );
+    let all = store.list().await.unwrap();
+    assert_eq!(all.len(), 1, "it runs in the session that is served");
+    assert_eq!(all[0].title, "check the build");
+    server.shutdown();
 }
 
 #[test]

@@ -296,7 +296,10 @@ alone lists the scripts). `/recap` answers with a note, `/handoff
 holds the session or lets it go on (`paused` on the status line).
 
 `/share <file>` publishes a page of the project on the bridge, `/share` alone
-the transcript; the address shows as a note.
+the transcript; the address shows as a note. In the terminal `/cloud` lists
+the owner's cloud runs on the reader screen, and what follows it goes to the
+server as typed (`UiAction::Cloud`), which answers with a note; on the web it
+opens the Cloud screen.
 
 `/review [security] [what]` has a fresh reviewer read a change (a pull request,
 branch, commit or range; bare: the uncommitted changes, else the branch) and

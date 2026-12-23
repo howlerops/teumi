@@ -761,6 +761,11 @@ On a tunnel both are Owner-only and refused on a share link.
   address. Answered by `PagePublished { url, note? }`; `note` says what the
   page lacks (something it loads from elsewhere). Refused on every tunnel, like
   `PublishPage`.
+- `Cloud { session_id?, text }` works in the owner's cloud; `text` is what was
+  typed after `/cloud` (a task, `move`, `back`, `schedule ...`). Answered by
+  `Note`s, the last of which says what came of it, or by an `Error`. A session
+  that goes or comes back is sent to every client as a new `Snapshot`. Refused
+  on every tunnel.
 
 All additive. `session_id` is absent before the first message of a client.
 
@@ -769,6 +774,7 @@ All additive. `session_id` is absent before the first message of a client.
   heading. Effect: the reader screen (the diff screen without notes). `page` is
   one of
   - `release_notes`: what the last ten releases changed, from GitHub;
+  - `cloud`: the owner's cloud runs and schedules (refused on every tunnel);
   - `context`: what fills the session's context, part by part, and how much of
     it `drop_output` would take out;
   - `usage`: tokens, cache and cost of the session by model, and by day;

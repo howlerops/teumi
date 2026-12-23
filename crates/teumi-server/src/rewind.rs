@@ -87,7 +87,11 @@ pub async fn rewind(
     })
 }
 
-async fn show(state: &Arc<ServerState>, handle: &Arc<SessionHandle>) -> Result<(), String> {
+/// Send every attached client the conversation again, as it is now.
+pub(crate) async fn show(
+    state: &Arc<ServerState>,
+    handle: &Arc<SessionHandle>,
+) -> Result<(), String> {
     let (_guard, events) = state
         .store
         .load_snapshot_locked(handle.id)

@@ -385,7 +385,6 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
             }
         }
         Payload::SkillsReq { session_id }
-        | Payload::PageReq { session_id, .. }
         | Payload::Workflow { session_id, .. }
         | Payload::ForgetFact { session_id, .. }
         | Payload::Feedback { session_id, .. }
@@ -407,6 +406,10 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::ShareFile { .. }
         | Payload::AuthStart { .. }
         | Payload::AuthSetKey { .. }
+        | Payload::PageReq {
+            page: teumi_protocol::PageKind::Cloud,
+            ..
+        }
         // Its value would pass the bridge; without one, see below.
         | Payload::SetSecret { value: Some(_), .. }
         | Payload::AuthRemove { .. }
@@ -415,7 +418,12 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::PersistDefaultModel { .. }
         | Payload::SetSkillHidden { .. }
         | Payload::Mcp { .. }
+        | Payload::Cloud { .. }
         | Payload::Reload {} => Err(SERVER_WIDE),
+        Payload::PageReq { session_id, .. } => match session_id {
+            Some(id) if own(id) => Ok(Owner),
+            _ => Err(OTHER_SESSION),
+        },
         Payload::Welcome { .. }
         | Payload::Snapshot { .. }
         | Payload::Event { .. }
@@ -1126,13 +1134,15 @@ async fn dispatch_frame(
                 }
             }
         }
-        Payload::Mcp { action, name } => {
-            let (out, backlog) = (ctx.out.clone(), ctx.backlog.clone());
-            // Seconds to minutes: a sign-in waits for the browser.
-            let say: crate::mcp::Say = Arc::new(move |text| {
-                let frame = reply(request_id, None, Payload::Note { text });
-                enqueue_on(&out, backlog.as_deref(), Outbound::Reply(Box::new(frame)));
+        Payload::Cloud { session_id, text } => {
+            let say = say_on(ctx, request_id);
+            answer_later(ctx, state, request_id, session_id, move |state| {
+                crate::cloud::act(state, session_id, text, say)
             });
+        }
+        Payload::Mcp { action, name } => {
+            // Seconds to minutes: a sign-in waits for the browser.
+            let say = say_on(ctx, request_id);
             answer_later(ctx, state, request_id, None, move |state| async move {
                 crate::mcp::act(&state, action, name, say).await
             });
@@ -1862,6 +1872,15 @@ async fn handle_router_defaults_req(
     );
 }
 
+/// Notes on the way to the answer of `request_id`.
+fn say_on(ctx: &ConnCtx, request_id: Option<u64>) -> crate::mcp::Say {
+    let (out, backlog) = (ctx.out.clone(), ctx.backlog.clone());
+    Arc::new(move |text| {
+        let frame = reply(request_id, None, Payload::Note { text });
+        enqueue_on(&out, backlog.as_deref(), Outbound::Reply(Box::new(frame)));
+    })
+}
+
 /// Send `work`'s answer when it is there, without holding the connection.
 fn answer_later<F, W>(
     ctx: &ConnCtx,
@@ -2132,6 +2151,20 @@ fn queued_run_starter(state: std::sync::Weak<ServerState>) -> RunStarter {
             });
         }
     })
+}
+
+/// Start `task` in the session, which may still be empty (a cloud run's first).
+pub(crate) async fn start_task(
+    state: &Arc<ServerState>,
+    id: SessionId,
+    task: &str,
+) -> Result<(), String> {
+    let events = state.store.event_count(id).await;
+    let has_events = events.map_err(|e| e.to_string())? > 0;
+    name_new_session(state, id, task).await;
+    let handle = ensure_session_for(state, id);
+    let run = resume_run(&handle, task.to_string(), Vec::new(), has_events);
+    state.hub.start_run(id, run)
 }
 
 /// Build the run that continues a known session with `task`. Sets the
@@ -3195,6 +3228,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Skills { .. } => "skills",
         Payload::SetSkillHidden { .. } => "set_skill_hidden",
         Payload::Mcp { .. } => "mcp",
+        Payload::Cloud { .. } => "cloud",
         Payload::Reload {} => "reload",
         Payload::Reloaded { .. } => "reloaded",
         Payload::AuthSetKey { .. } => "auth_set_key",
@@ -4066,6 +4100,14 @@ mod tests {
                 [false, true, false, false],
             ),
             (
+                "cloud",
+                Payload::Cloud {
+                    session_id: Some(own),
+                    text: text(),
+                },
+                [false, false, false, false],
+            ),
+            (
                 "workflow",
                 Payload::Workflow {
                     session_id: Some(own),
@@ -4212,6 +4254,7 @@ mod tests {
         "recap",
         "handoff",
         "subtask",
+        "cloud",
         "workflow",
         "review",
         "diff_req",

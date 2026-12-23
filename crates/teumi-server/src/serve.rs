@@ -76,6 +76,13 @@ pub struct ServeOptions {
     pub workspace_reloader: Option<crate::workspace::WorkspaceReloader>,
     /// What `/mcp login` and `/browser` do.
     pub mcp_control: Option<crate::mcp::McpControl>,
+    /// Moves a session between hosts for `/cloud`.
+    pub handoff_control: Option<crate::cloud::HandoffControl>,
+    /// What the session of `remote_control` starts with (a cloud run's task).
+    pub run_task: Option<String>,
+    /// Stop once nothing has happened for this long: a cloud run that is done
+    /// hands its session off and costs nothing more. `None` = run until told.
+    pub exit_when_idle: Option<Duration>,
 }
 
 /// Time the on-exit hand-off may take before `teumi serve` exits without it.
@@ -189,6 +196,26 @@ async fn wait_for_app_exit() {
         }
     }
     wait_for_stop().await;
+}
+
+/// How often an idle server looks whether it still is.
+const IDLE_LOOK: Duration = Duration::from_secs(1);
+
+/// Returns when no session worked, changed or waits for a timer for `limit`;
+/// never without one.
+pub async fn wait_until_idle(state: &ServerState, limit: Option<Duration>) {
+    let Some(limit) = limit else {
+        return std::future::pending().await;
+    };
+    let mut seen = state.hub.at_work();
+    let mut since = tokio::time::Instant::now();
+    while since.elapsed() < limit {
+        tokio::time::sleep(IDLE_LOOK.min(limit)).await;
+        let now = state.hub.at_work();
+        if now.is_none() || now != seen {
+            (seen, since) = (now, tokio::time::Instant::now());
+        }
+    }
 }
 
 /// How long a window's own server may take to end after its cleanup: as long
@@ -306,6 +333,9 @@ pub async fn bind_server(engine: Engine, options: &ServeOptions) -> anyhow::Resu
     if let Some(control) = &options.mcp_control {
         hub.set_mcp_control(control.clone());
     }
+    if let Some(control) = &options.handoff_control {
+        hub.set_handoff_control(control.clone());
+    }
 
     // Task records persist under the server's data dir (the parent of the
     // device-token directory, `~/.teumi` by default) so a restart keeps
@@ -403,7 +433,15 @@ pub async fn bind_server(engine: Engine, options: &ServeOptions) -> anyhow::Resu
         )
         .await
         {
-            Ok((_url, session)) => serve_session = Some(session),
+            Ok((_url, session)) => {
+                serve_session = Some(session);
+                if let Some(task) = options.run_task.as_deref().map(str::trim) {
+                    if !task.is_empty() {
+                        let started = crate::dispatch::start_task(&state, session, task).await;
+                        started.map_err(|e| anyhow::anyhow!("the run's task: {e}"))?;
+                    }
+                }
+            }
             Err(e) => {
                 for task in &tasks {
                     task.abort();
@@ -452,7 +490,12 @@ pub async fn run_serve(engine: Engine, options: &ServeOptions) -> anyhow::Result
     if options.for_app {
         wait_for_app_exit().await;
     } else {
-        wait_for_stop().await;
+        tokio::select! {
+            () = wait_for_stop() => {}
+            () = wait_until_idle(&server.state, options.exit_when_idle) => {
+                println!("teumi serve: nothing left to do");
+            }
+        }
     }
     server.begin_exit();
     if let Some(hook) = &options.handoff_on_exit {

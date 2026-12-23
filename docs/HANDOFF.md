@@ -74,6 +74,22 @@ then runs the configured export on its own thread and waits at most 30 seconds.
 A failure or a timeout is printed and serve exits anyway. The git export pushes
 to `origin`, so the exiting host needs push access to it.
 
+## To the cloud and back
+
+`/cloud move` is an export to `origin` followed by a cloud run that starts from
+it; when the run cannot start, the HandedOff line is taken out again. The
+container puts its branch on the commit the session was on (the parent of the
+tree commit), so commits that were never pushed are there as commits.
+
+`/cloud back` stops the run, whose exit hand-off exports the session, and brings
+it home (`bring_home` in crates/teumi-cli/src/handoff.rs): an import that also
+moves the branch forward to the run's commits and gives the session back when
+the run did nothing. It refuses, and changes nothing, when
+
+- the branch here has commits that the run's branch does not (it names the
+  `git switch` that helps), or
+- the folder has changes other than those that went out.
+
 ## Commands
 
     teumi handoff export [--session ID] [--remote origin] [--no-push]

@@ -826,6 +826,15 @@ pub enum Payload {
         session_id: Option<Uuid>,
         text: String,
     },
+    /// Work in the owner's cloud (`/cloud`): `text` is what the user typed. A
+    /// task starts a run of its own; `move` sends the session there and
+    /// `back` brings it home. Answered by a `note`, and by a new `snapshot`
+    /// when the session's log changed. Refused through a bridge.
+    Cloud {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        text: String,
+    },
     /// Have a change reviewed in a fresh context (`/review`), beside the
     /// session. `what` is what the user typed: `security` first looks for
     /// security problems only, then a pull request, a branch, a commit or a
@@ -1231,6 +1240,9 @@ pub enum PageKind {
     Mcp,
     /// The workflows that can run here (`/workflow`).
     Workflows,
+    /// The owner's cloud runs and schedules (`/cloud`). Refused through a
+    /// bridge.
+    Cloud,
 }
 
 /// An issue that may already say what the feedback says.

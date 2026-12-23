@@ -520,6 +520,32 @@ hears what the script printed last when it ends. `/new-workflow <what it should
 do>` has the agent write one. The one that comes with Teumi is `research`
 (`/research <question>`); a `research` of your own takes its place.
 
+## Cloud runs
+
+`/cloud <task>` works on a task in a container of its own in your Cloudflare
+account, on this repository, also while this computer is off. Several can go on
+at once. `/cloud` lists them, with links to follow and steer them in the portal.
+
+- `/cloud move` sends this session there with your changes, commits you have not
+  pushed included; `/cloud move: <message>` has it go on with that message.
+  Meanwhile the session here is read-only.
+- `/cloud back` stops the run and brings the session home: the conversation, the
+  files, and the commits onto your branch. `/cloud back <run>` does it for any
+  run on this repository. It refuses to write over changes that are only here.
+- `/cloud schedule daily 9:00 <task>` starts a new run by itself, at the times
+  `/schedule` takes. `/cloud schedule off <id>` ends that.
+
+A run clones from GitHub and leaves its work, conversation included, on the
+branches `modron/handoff/<id>` there. On a public repository anyone could read
+that, so `/cloud` asks for `--public` first. A run ends by itself ten minutes
+after its last work, because a container costs money while it runs; its session
+stays, and `/cloud wake <run>` or `/cloud back` goes on with it.
+
+It needs your bridge (`[cloud] bridge` in config.toml) with its cloud container
+([cloud/container](cloud/container)), `TEUMI_HOST_TOKEN` in
+`~/.config/teumi/env`, and in the portal a GitHub token that may write to the
+repository and a provider key.
+
 ## Handoff between hosts
 
 `teumi handoff export` moves one session from this host to another: it
@@ -671,6 +697,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/research <question>` | deep research: agents look the parts of the question up side by side, another checks what they found against other sources, and the report goes to `research/`. Needs a [web search key](docs/CONFIG.md#web-search-keys) to be any good |
   | `/workflow [name] [what to give it]` | run a script that drives many agents, in the background (see [Workflows](#workflows)); bare lists them |
   | `/new-workflow <what it should do>` | have the agent write one |
+  | `/cloud [task]` | work on it in your own cloud (see [Cloud runs](#cloud-runs)); `/cloud move` sends this session there, `/cloud back` brings it home, `/cloud schedule <when> <task>` starts one by itself; bare lists the runs |
   | `/handoff [focus]` | go on in a fresh session that starts from a summary of this one |
   | ``/loop [5m] [x10] <what to do> until `<command>` `` | do it again and again: the command runs before each round, the agent sees what it said, and the loop ends when it succeeds. `5m` waits between rounds, `x10` is the most rounds (25 without a time). It also ends when you press Esc or three rounds fail in a row; `/loop` shows it, `/loop off` stops it |
   | `/schedule <when> <what to do>` | once at a time (`30m`, `17:30`, `tomorrow 9:00`, `mon 9am`, `2027-01-04 8:00`) or again and again (`every 2h`, `daily 9:00`, `every fri 16:00`), in this session. `/schedule reset` goes on when the rate limit that stopped it ends. Teumi has to be open in the folder; what it missed once runs at the next start. A session has one loop or schedule |

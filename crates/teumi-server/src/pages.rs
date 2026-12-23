@@ -40,6 +40,7 @@ pub async fn read(
             let engine = state.hub.template().ok_or("no engine yet")?;
             ("MCP servers", crate::mcp::page(&engine.config.mcp))
         }
+        PageKind::Cloud => ("cloud", crate::cloud::page(state).await?),
         PageKind::Workflows => {
             let dir = engine(state, session).await?.config.working_dir;
             ("workflows", crate::workflow::page(&dir))

@@ -18,6 +18,7 @@
 // sessionView).
 
 import { DurableObject } from "cloudflare:workers";
+import { launchRun, nextAt, runsConfig, unsealGithubToken, type RunsEnv } from "./runs";
 import {
   AUTH_MAX_ATTEMPTS,
   AUTH_WINDOW_MS,
@@ -73,7 +74,8 @@ export type GithubAccountRow = {
   created_at: number;
 };
 
-export type RunView = RunRow & { viewer_key: string | null };
+// title: the linked session's, once it is registered.
+export type RunView = RunRow & { viewer_key: string | null; title: string | null };
 
 // A cloud run (runs.ts). The git token is not stored: it is unsealed from the
 // account at each wake.
@@ -91,6 +93,24 @@ export type RunRow = {
   handoff_ref: string;
 };
 
+// A run that starts by itself, with a task. Times are in milliseconds.
+export type ScheduleRow = {
+  id: string;
+  repo: string;
+  account_id: string;
+  branch: string;
+  task: string;
+  next_at: number;
+  every_minutes: number | null;
+  zone: string;
+  // The bridge's own address, for the run to connect to.
+  origin: string;
+  created_at: number;
+  last_run: string | null;
+  // Why the last firing started no run.
+  problem: string | null;
+};
+
 // A stored provider key (vault.ts): ciphertext only, never the plaintext.
 export type CredentialRow = {
   provider_id: string;
@@ -99,10 +119,10 @@ export type CredentialRow = {
   updated_at: number;
 };
 
-export class Directory extends DurableObject<object> {
+export class Directory extends DurableObject<RunsEnv> {
   private readonly sql: SqlStorage;
 
-  constructor(state: DurableObjectState, env: object) {
+  constructor(state: DurableObjectState, env: RunsEnv) {
     super(state, env);
     this.sql = state.storage.sql;
     void state.blockConcurrencyWhile(async () => {
@@ -176,6 +196,19 @@ export class Directory extends DurableObject<object> {
         created_at INTEGER NOT NULL,
         session_id TEXT,
         handoff_ref TEXT NOT NULL DEFAULT '')`);
+      this.sql.exec(`CREATE TABLE IF NOT EXISTS schedules (
+        id TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        task TEXT NOT NULL,
+        next_at INTEGER NOT NULL,
+        every_minutes INTEGER,
+        zone TEXT NOT NULL,
+        origin TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        last_run TEXT,
+        problem TEXT)`);
     });
   }
 
@@ -409,7 +442,7 @@ export class Directory extends DurableObject<object> {
   async getRun(id: string): Promise<RunView | null> {
     return this.sql
       .exec<RunView>(
-        `SELECT r.*, s.viewer_key AS viewer_key FROM runs r
+        `SELECT r.*, s.viewer_key AS viewer_key, s.title AS title FROM runs r
          LEFT JOIN sessions s ON s.id = r.session_id WHERE r.id = ?`, id)
       .toArray()[0] ?? null;
   }
@@ -418,7 +451,7 @@ export class Directory extends DurableObject<object> {
   async listRuns(): Promise<RunView[]> {
     return this.sql
       .exec<RunView>(
-        `SELECT r.*, s.viewer_key AS viewer_key FROM runs r
+        `SELECT r.*, s.viewer_key AS viewer_key, s.title AS title FROM runs r
          LEFT JOIN sessions s ON s.id = r.session_id
          ORDER BY r.created_at DESC, r.rowid DESC LIMIT 100`)
       .toArray();
@@ -449,5 +482,70 @@ export class Directory extends DurableObject<object> {
       sessionId, id,
     );
     return updated.rowsWritten > 0;
+  }
+
+  // --- schedules (runs.ts) ---
+
+  async putSchedule(row: ScheduleRow): Promise<void> {
+    this.sql.exec(
+      `INSERT INTO schedules (id, repo, account_id, branch, task, next_at, every_minutes, zone, origin, created_at, last_run, problem)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      row.id, row.repo, row.account_id, row.branch, row.task, row.next_at, row.every_minutes, row.zone,
+      row.origin, row.created_at, row.last_run, row.problem,
+    );
+    await this.armSchedules();
+  }
+
+  // The soonest first.
+  async listSchedules(): Promise<ScheduleRow[]> {
+    return this.sql.exec<ScheduleRow>("SELECT * FROM schedules ORDER BY next_at, rowid").toArray();
+  }
+
+  async deleteSchedule(id: string): Promise<boolean> {
+    const removed = this.sql.exec("DELETE FROM schedules WHERE id = ?", id).rowsWritten > 0;
+    await this.armSchedules();
+    return removed;
+  }
+
+  private async armSchedules(): Promise<void> {
+    const next = (await this.listSchedules())[0];
+    if (next === undefined || next.next_at === Number.MAX_SAFE_INTEGER) await this.ctx.storage.deleteAlarm();
+    else await this.ctx.storage.setAlarm(next.next_at);
+  }
+
+  // Starts what is due. The next firing is stored first, so a run that takes
+  // the object down is not started again and again.
+  async alarm(): Promise<void> {
+    await this.fireSchedules(Date.now());
+  }
+
+  async fireSchedules(now: number): Promise<void> {
+    for (const row of await this.listSchedules()) {
+      if (row.next_at > now) break;
+      const next = nextAt(row, now);
+      if (next !== null) this.sql.exec("UPDATE schedules SET next_at = ? WHERE id = ?", next, row.id);
+      const started = await this.startScheduled(row, now);
+      if (next === null && "run" in started) {
+        this.sql.exec("DELETE FROM schedules WHERE id = ?", row.id);
+      } else {
+        // One that fires once and could not start stays listed with the
+        // reason, and is not tried again.
+        this.sql.exec("UPDATE schedules SET last_run = ?, problem = ?, next_at = ? WHERE id = ?",
+          "run" in started ? started.run : row.last_run, "run" in started ? null : started.problem,
+          next ?? Number.MAX_SAFE_INTEGER, row.id);
+      }
+    }
+    await this.armSchedules();
+  }
+
+  private async startScheduled(row: ScheduleRow, now: number): Promise<{ run: string } | { problem: string }> {
+    const config = runsConfig(this.env);
+    if (config === null) return { problem: "cloud runs are not configured" };
+    const account = await this.getGithubAccount(row.account_id);
+    if (account === null) return { problem: "its GitHub account was removed" };
+    const token = await unsealGithubToken(this.env, account);
+    if (token === null) return { problem: "the GitHub account's token cannot be read" };
+    const start = { repo: row.repo, branch: row.branch, handoff_ref: "", task: row.task };
+    return { run: await launchRun(config, this, row.origin, account, token, start, now) };
   }
 }

@@ -260,6 +260,8 @@ pub enum UiAction {
     Subtask(String),
     /// Publish a file of the project as a page.
     ShareFile(String),
+    /// Work in the owner's cloud: what was typed after `/cloud`.
+    Cloud(String),
     /// Run a workflow: its name and arguments.
     Workflow(String),
     /// `/mcp login`, `logout`, `reconnect` and `/browser`.

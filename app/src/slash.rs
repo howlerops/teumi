@@ -161,9 +161,9 @@ pub const LOCAL: &[Entry] = &[
     },
 ];
 
-/// The app's own commands for this target: [`LOCAL`], plus `/cloud` on the
-/// web (the owner's Cloud screen; the terminal has no bridge to show it), or
-/// `/alerts` on the terminal (the web has push notifications in Settings).
+/// The app's own commands for this target: [`LOCAL`], plus `/cloud` (on the
+/// web the owner's Cloud screen, in the terminal runs of this repository), and
+/// what only a terminal has.
 pub fn local_entries() -> Vec<Entry> {
     let mut entries = LOCAL.to_vec();
     if WEB_CONTROLS {
@@ -173,6 +173,13 @@ pub fn local_entries() -> Vec<Entry> {
             about: Cow::Borrowed("cloud runs: github accounts, runs"),
         });
     } else {
+        entries.push(Entry {
+            name: Cow::Borrowed("cloud"),
+            usage: Cow::Borrowed("/cloud [task | move | back | schedule <when> <task>]"),
+            about: Cow::Borrowed(
+                "work in your own cloud, also while this computer is off; bare lists the runs",
+            ),
+        });
         entries.push(Entry {
             name: Cow::Borrowed("restart"),
             usage: Cow::Borrowed("/restart"),
@@ -399,6 +406,9 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "subtask" => UiAction::Subtask(args.to_string()),
         "workflow" | "workflows" if args.is_empty() => page(PageKind::Workflows),
         "workflow" | "workflows" => UiAction::Workflow(args.to_string()),
+        "cloud" if WEB_CONTROLS => UiAction::Nav(NavStep::Open(Screen::Cloud)),
+        "cloud" if args.is_empty() => page(PageKind::Cloud),
+        "cloud" => UiAction::Cloud(args.to_string()),
         "research" | "deep-research" if args.is_empty() => usage("research"),
         "research" | "deep-research" => UiAction::Workflow(format!("research {args}")),
         "new-workflow" if args.is_empty() => usage("new-workflow"),
@@ -499,7 +509,6 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
             Err(_) => usage("fork"),
         },
         "tasks" => UiAction::Nav(NavStep::Open(Screen::Tasks)),
-        "cloud" if WEB_CONTROLS => UiAction::Nav(NavStep::Open(Screen::Cloud)),
         "allow" | "deny" if args.is_empty() => {
             UiAction::Nav(NavStep::OpenToolList(word == "allow"))
         }
@@ -579,15 +588,6 @@ mod tests {
         assert_eq!(run("/fork 0"), UiAction::Fork(Some(0)));
         // Not a number: the usage line, nothing sent.
         assert!(matches!(run("/fork two"), UiAction::Notice(_)));
-    }
-
-    #[test]
-    fn cloud_is_a_web_only_command() {
-        // The native tests are the terminal target: no /cloud there, so it is
-        // not a built-in and, not being a listed project command, is a local
-        // notice like any unknown word (never a model turn).
-        assert!(is_unknown(&run_with("/cloud", &[])));
-        assert!(!local_entries().iter().any(|e| e.name == "cloud"));
     }
 
     fn names(list: &[&str]) -> Vec<CommandWire> {
@@ -863,6 +863,8 @@ mod tests {
             UiAction::Workflow("research why is it blue?".into())
         );
         assert_eq!(run("/workflow a b"), UiAction::Workflow("a b".into()));
+        assert_eq!(run("/cloud"), UiAction::Nav(NavStep::OpenPage(PageKind::Cloud)));
+        assert_eq!(run("/cloud move"), UiAction::Cloud("move".into()));
         assert!(matches!(run("/research"), UiAction::Notice(_)));
         assert!(matches!(run("/subtask"), UiAction::Notice(_)));
         assert_eq!(run("/handoff"), UiAction::Handoff(None));

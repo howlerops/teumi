@@ -347,7 +347,7 @@ fn tunnel_request(
 
 /// The http(s) base of the bridge's HTTP routes, derived from the bridge
 /// base: `wss://` and `https://` map to `https://`, the rest to `http://`.
-fn bridge_http_base(bridge_base: &str) -> Result<String> {
+pub(crate) fn bridge_http_base(bridge_base: &str) -> Result<String> {
     let base = bridge_base.trim_end_matches('/');
     let host = base
         .strip_prefix("wss://")

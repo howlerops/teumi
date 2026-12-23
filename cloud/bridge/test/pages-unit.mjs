@@ -1,23 +1,8 @@
 // Published pages (README "Pages"), run in plain node: the Durable Object
 // class over a Map, no wrangler. Run: node test/pages-unit.mjs
-import { registerHooks } from "node:module";
+import { check, finish } from "./in-node.mjs";
 
-registerHooks({
-  resolve(name, context, next) {
-    if (name === "cloudflare:workers") {
-      const text = "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }";
-      return { url: "data:text/javascript," + encodeURIComponent(text), shortCircuit: true };
-    }
-    return next(name.startsWith("./") && !name.endsWith(".ts") ? name + ".ts" : name, context);
-  },
-});
 const { SessionBridge, default: router } = await import("../src/index.ts");
-
-let failed = 0;
-function check(what, ok, detail = "") {
-  console.log(`${ok ? "ok  " : "FAIL"} ${what}${ok ? "" : " " + detail}`);
-  if (!ok) failed += 1;
-}
 
 const objects = new Map();
 const env = { PUBLISH_TOKEN: "publish" };
@@ -88,5 +73,4 @@ await objects.get(KEY).alarm();
 check("an expired page leaves nothing", keys().length === 0, keys().join());
 check("and its address is gone", (await call("/p/" + first.id)).status === 404);
 
-console.log(failed === 0 ? "all passed" : failed + " failed");
-process.exit(failed === 0 ? 0 : 1);
+finish();
