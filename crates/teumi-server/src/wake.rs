@@ -43,7 +43,6 @@ use teumi_core::instances::FileLock;
 use teumi_core::SessionId;
 use teumi_protocol::{NotifyKind, Payload, WakeWire};
 use teumi_view::{LOOP_DONE, LOOP_ENDED};
-use teumi_view::{LOOP_DONE, LOOP_ENDED};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 

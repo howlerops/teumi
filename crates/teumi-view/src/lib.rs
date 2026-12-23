@@ -844,11 +844,6 @@ pub struct TurnCall {
     pub cost_usd: Option<f64>,
 }
 
-/// How the note on the end of a `/loop` begins; clients keep it on the screen.
-pub const LOOP_DONE: &str = "loop done";
-/// The same, for a loop that ended without its goal.
-pub const LOOP_ENDED: &str = "loop ended";
-
 /// The per-turn footer under a finished user turn, e.g.
 /// `7.3s · 19k tok · cache 55% · $0.08 this turn`. The time and the cost
 /// are left out when unknown (an unpriced model reports $0).

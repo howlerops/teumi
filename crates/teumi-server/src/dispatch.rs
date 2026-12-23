@@ -3508,6 +3508,13 @@ mod tests {
             private: false,
         };
         assert!(scoped_gate(own, &shell).is_err());
+        // A loop's `until` is a shell command too.
+        let timer = Payload::Timer {
+            session_id: own,
+            rounds: true,
+            text: "x1 go until `ls`".into(),
+        };
+        assert!(scoped_gate(own, &timer).is_err());
     }
 
     /// One sample per client-to-server payload shape, with the decision the
@@ -3935,6 +3942,15 @@ mod tests {
             (
                 "recap",
                 Payload::Recap { session_id: own },
+                [false, true, false, false],
+            ),
+            (
+                "timer",
+                Payload::Timer {
+                    session_id: own,
+                    rounds: false,
+                    text: text(),
+                },
                 [false, true, false, false],
             ),
             (
