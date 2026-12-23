@@ -44,11 +44,18 @@ use crate::nav::{InviteLine, Nav, NavStep, NavView, Screen};
 use crate::portal::PortalRow;
 use crate::slash;
 use crate::suggest;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::term::{
+    dock::{self, Question},
+    editor, Scene,
+};
 use crate::theme::Choice;
 use crate::ui;
 use crate::ui_chat;
 use std::collections::VecDeque;
 use std::rc::Rc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 
 /// What `/voice` and its keys ask for (terminal only).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +124,11 @@ pub enum UiAction {
     /// `/statusline`: the user's status line command; empty asks for it,
     /// `off` removes it.
     Statusline(String),
+    /// `/panel [on|off]` (terminal): the side panel; None turns it over.
+    SidePanel(Option<bool>),
+    /// Opens an address in the user's browser (terminal: a link that was
+    /// clicked, a sign-in's page).
+    Browse(String),
     /// `/voice` or F4: dictation.
     Voice(Voice),
     /// Sessions screen: refresh the list (the core's `list_sessions`).
@@ -534,12 +546,14 @@ thread_local! {
 
 /// The initial window height (the terminal's default: the maximum
 /// transcript plus the chrome).
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn window_height_default() -> f32 {
     TRANSCRIPT_MAX_H + CHROME_RESERVE_H
 }
 
 /// Opens the window height feed: returns its receiver, which `App` drains
 /// into the signal the transcript height reads.
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn window_height_feed() -> UnboundedReceiver<f32> {
     let (tx, rx) = unbounded_channel();
     WINDOW_TX.with(|c| *c.borrow_mut() = Some(tx));
@@ -606,6 +620,7 @@ const CELL_H: f32 = 16.0;
 
 /// The composer text, mirrored from the view so the host can read it for a
 /// revise note (the host filters keys before the composer sees them).
+#[cfg(target_arch = "wasm32")]
 static DRAFT: Mutex<String> = Mutex::new(String::new());
 /// Sent inputs, oldest first (this app session, the last [`HISTORY_MAX`]).
 /// The view appends on submit; the host recalls with Up / Down.
@@ -631,12 +646,16 @@ static LINE_COLS: AtomicUsize = AtomicUsize::new(0);
 use crate::clock::Instant;
 
 pub const HISTORY_MAX: usize = 200;
+/// The side panel's line in `app.toml`.
+#[cfg(not(target_arch = "wasm32"))]
+pub const PANEL_KEY: &str = "side_panel";
 /// Transcript lines a PageUp or PageDown moves.
 pub const SCROLL_PAGE: usize = 10;
 /// Set when a revise note was sent: the composer clears once the plan has
 /// been resolved (see [`after_snapshot`]), so a refused revise keeps its note.
 static CLEAR_DRAFT: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn set_draft(text: &str) {
     if let Ok(mut draft) = DRAFT.lock() {
         draft.clear();
@@ -644,8 +663,20 @@ pub(crate) fn set_draft(text: &str) {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 fn draft_text() -> String {
     DRAFT.lock().map(|d| d.clone()).unwrap_or_default()
+}
+
+/// The terminal's message box is its own editor.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn set_draft(text: &str) {
+    editor::with(|e| if text.is_empty() { e.clear() } else { e.set(text) });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn draft_text() -> String {
+    editor::with(|e| e.text().to_string())
 }
 
 /// The composer text the engine has applied. The host reads it to route
@@ -806,6 +837,16 @@ pub struct KeyFacts {
     /// The transcript is scrolled up (Esc on an idle composer returns it to
     /// the live tail).
     pub scrolled_up: bool,
+    /// How many answers the question on screen lists (terminal; 0 when none
+    /// is there). On an empty composer Up, Down and Enter are its keys.
+    pub choices: usize,
+    /// The terminal's message box: whether Up and Down leave it for the sent
+    /// messages from where the caret is. None: the rule for one line.
+    pub leaves: Option<(bool, bool)>,
+    /// The provider Enter signs in to first (Models, terminal).
+    pub sign_in: Option<String>,
+    /// A browser sign-in has the screen (terminal).
+    pub auth_waiting: bool,
 }
 
 /// One transcript scroll step (the keys PageUp, PageDown, Home, End).
@@ -908,6 +949,10 @@ pub enum Routed {
     Tools(ToolsStep),
     /// Tab on an `@file` suggestion: the selected path replaces the token.
     CompleteFile,
+    /// Up or Down on the answers of the question on screen.
+    Choose(isize),
+    /// Enter on the chosen answer.
+    Pick,
     /// A key the open screen has no use for: consumed, nothing happens.
     Ignored,
 }
@@ -966,6 +1011,21 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
     {
         return Routed::Ignored;
     }
+    // The answers on screen take Up, Down and Enter while nothing is typed.
+    if facts.choices > 0
+        && draft.is_empty()
+        && !chord
+        && !alt
+        && matches!(facts.screen, Screen::Chat | Screen::Auth)
+        && !facts.auth_keying
+    {
+        match key {
+            Key::Up => return Routed::Choose(-1),
+            Key::Down | Key::Tab => return Routed::Choose(1),
+            Key::Enter => return Routed::Pick,
+            _ => {}
+        }
+    }
     // The quick model switch: Alt+P or F3 opens the picker from the chat and
     // closes it again. A Mac's Option+P arrives as the letter it types.
     let switch = key == Key::F3 || (alt && matches!(key, Key::Char('p' | '\u{3c0}')));
@@ -988,7 +1048,12 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
             return Routed::Action(UiAction::Paste)
         }
         Key::Char('o') if chord => return Routed::Nav(NavStep::Open(Screen::Sessions)),
-        Key::Char('a') if chord && matches!(facts.screen, Screen::Chat | Screen::Agent) => {
+        // In a message being typed Ctrl+A is the start of the line.
+        Key::Char('a')
+            if chord
+                && matches!(facts.screen, Screen::Chat | Screen::Agent)
+                && (facts.web || draft.is_empty()) =>
+        {
             return match facts.first_agent.clone() {
                 Some(id) => Routed::Nav(NavStep::OpenAgent(id)),
                 None => composer,
@@ -1002,6 +1067,9 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
     let suggesting = facts.slash_len > 0;
     let single_line = !draft.contains('\n');
     let recall = !suggesting && single_line && (draft.is_empty() || facts.recalling);
+    let (recall_up, recall_down) = facts
+        .leaves
+        .map_or((recall, recall), |(up, down)| (!suggesting && up, !suggesting && down));
     match key {
         Key::Escape if chord => return composer,
         Key::Escape => return escape_route(&facts, draft),
@@ -1026,14 +1094,14 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
         Key::Tab if suggesting => return Routed::Nav(NavStep::CompleteSelected),
         Key::Up if suggesting => return Routed::Nav(NavStep::SlashMove(-1)),
         Key::Down if suggesting => return Routed::Nav(NavStep::SlashMove(1)),
-        Key::Up if recall => {
+        Key::Up if recall_up => {
             return if facts.history_len == 0 && !facts.recalling {
                 Routed::Ignored
             } else {
                 Routed::Recall { up: true }
             }
         }
-        Key::Down if recall => return Routed::Recall { up: false },
+        Key::Down if recall_down => return Routed::Recall { up: false },
         Key::Char('?') if !chord && draft.is_empty() => {
             return Routed::Nav(NavStep::Open(Screen::Help))
         }
@@ -1285,9 +1353,10 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
             return match key {
                 Key::Escape if facts.filter_active => Routed::Nav(NavStep::ClearFilter),
                 Key::Escape => Routed::Nav(NavStep::Back),
-                Key::Enter => match &facts.selected_model {
-                    Some(model) => Routed::Nav(NavStep::PickModel(model.clone())),
-                    None => Routed::Ignored,
+                Key::Enter => match (&facts.selected_model, &facts.sign_in) {
+                    (Some(model), _) => Routed::Nav(NavStep::PickModel(model.clone())),
+                    (None, Some(provider)) => Routed::Nav(NavStep::AuthFor(provider.clone())),
+                    (None, None) => Routed::Ignored,
                 },
                 Key::Up => Routed::Nav(NavStep::Move(-1)),
                 Key::Down => Routed::Nav(NavStep::Move(1)),
@@ -1327,9 +1396,14 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
         Screen::Auth => {
             return match key {
                 Key::Escape if facts.auth_keying => Routed::Nav(NavStep::AuthCancelKey),
+                Key::Escape if facts.auth_waiting || facts.choices > 0 => {
+                    Routed::Nav(NavStep::AuthHide)
+                }
                 Key::Escape => Routed::Nav(NavStep::Back),
                 // The masked key input has the focus: its keys are its own.
                 _ if facts.auth_keying => composer,
+                // The host knows the code and the address (`Host::sign_in_key`).
+                _ if facts.auth_waiting => Routed::Ignored,
                 Key::Enter => Routed::Nav(NavStep::Activate),
                 Key::Up => Routed::Nav(NavStep::Move(-1)),
                 Key::Down => Routed::Nav(NavStep::Move(1)),
@@ -2083,7 +2157,7 @@ pub fn markdown_lines_width(text: &str, marked: bool, width: usize) -> Vec<Line>
     use crate::md::{LineKind, Span, SpanKind};
     let rendered = crate::md::render_width(text, width);
     let rendered = if rendered.is_empty() {
-        vec![crate::md::MdLine { kind: LineKind::Body, spans: Vec::new() }]
+        vec![crate::md::MdLine::new(LineKind::Body, Vec::new())]
     } else {
         rendered
     };
@@ -2247,12 +2321,45 @@ pub struct Host {
     local_note: Option<(String, Instant)>,
     /// The tool detail panel's first visible row, while it is open.
     tool_panel: Option<usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    term: Terminal,
+}
+
+/// What only the terminal's screen needs of the host.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Terminal {
+    /// The snapshot as shown (see [`Host::presented`]).
+    shown: Arc<ViewModelSnapshot>,
+    /// Changes when the committed conversation does.
+    rev: u64,
+    /// The composer text of the navigation that was applied last.
+    applied: u64,
+    /// The question on screen, since when, and the chosen answer.
+    question: Option<(String, Question)>,
+    asked: Option<Instant>,
+    choice: usize,
+    /// The error the last turn ended with.
+    failed: Option<String>,
+    /// The turn the user stopped, by the messages before its end, and how
+    /// long it ran.
+    stopped: Option<(usize, String)>,
+    /// The folder of the session, as text and as a path.
+    place: (Option<String>, String),
+    /// The folder the app was started for.
+    home: Option<String>,
+    placed: Option<Instant>,
 }
 
 /// Creates the two ends of the link. Also resets the composer mirror, so a
 /// new view starts from an empty draft.
 pub fn link() -> (Host, Client) {
     set_draft("");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        editor::drop_secret();
+        crate::term::reset();
+    }
     CLEAR_DRAFT.store(false, Ordering::SeqCst);
     if let Ok(mut history) = HISTORY.lock() {
         history.clear();
@@ -2279,7 +2386,7 @@ pub fn link() -> (Host, Client) {
             running: false,
             side: false,
             seen_rows: 0,
-            nav: Nav::default(),
+            nav: if WEB_CONTROLS { Nav::default() } else { Nav::for_terminal() },
             portal: VecDeque::new(),
             vault_on: false,
             tool_len: 0,
@@ -2293,6 +2400,8 @@ pub fn link() -> (Host, Client) {
             note_gone: false,
             answered: None,
             local_note: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            term: Terminal::default(),
         },
         Client { snapshots: snap_rx, actions: act_tx, nav: nav_rx },
     )
@@ -2325,7 +2434,7 @@ impl Host {
         }
         // A shorter list (the next turn's first tools replace the last
         // group) must not leave the panel's top row past its end.
-        let last = self.tool_len.saturating_sub(TOOL_PANEL_SLOTS);
+        let last = self.tool_len.saturating_sub(tool_slots());
         self.tool_panel = self.tool_panel.map(|top| top.min(last));
         let rows = snapshot.history.len();
         if rows > self.seen_rows && scroll_offset() > 0 {
@@ -2333,6 +2442,8 @@ impl Host {
         }
         self.seen_rows = rows;
         self.bookkeeping(snapshot);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.turn_news(snapshot);
         self.raw = Some(snapshot.clone());
         slash::set_project_commands(&snapshot.project_commands);
         let shown = self.presented(snapshot);
@@ -2341,7 +2452,7 @@ impl Host {
         for action in self.nav.first_run(&shown).into_iter().chain(waiting) {
             self.act(action);
         }
-        let _ = self.snapshots.send(shown);
+        self.present(shown);
         self.notify();
     }
 
@@ -2453,7 +2564,11 @@ impl Host {
             ANIM_TICK.fetch_add(1, Ordering::SeqCst);
         }
         HINT_SHOWN.store(!self.running && !typing, Ordering::SeqCst);
-        self.republish();
+        if WEB_CONTROLS {
+            self.republish();
+        } else {
+            self.notify();
+        }
         true
     }
 
@@ -2483,8 +2598,23 @@ impl Host {
         slash::set_project_commands(&raw.project_commands);
         let shown = self.presented(&raw);
         self.nav.observe(&shown);
-        let _ = self.snapshots.send(shown);
+        self.present(shown);
         self.notify();
+    }
+
+    /// Gives the snapshot to the view.
+    fn present(&mut self, shown: ViewModelSnapshot) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // The terminal draws from the scene (`Host::notify`); its view
+            // has let go of this end.
+            if self.snapshots.is_closed() {
+                self.term.show(shown);
+                return;
+            }
+            self.term.show(shown.clone());
+        }
+        let _ = self.snapshots.send(shown);
     }
 
     /// Expires the last note after [`NOTE_TTL`]; `last_error` never expires.
@@ -2565,8 +2695,10 @@ impl Host {
     pub fn try_action(&mut self) -> Option<UiAction> {
         // Ctrl+V with clipboard text: the text joins the composer.
         if let Some(text) = take_offered_text() {
-            let combined = format!("{}{text}", draft_text());
-            self.nav.set_text(&combined);
+            #[cfg(not(target_arch = "wasm32"))]
+            editor::with(|e| e.paste(&text));
+            #[cfg(target_arch = "wasm32")]
+            self.nav.set_text(&format!("{}{text}", draft_text()));
             self.notify();
         }
         self.expire_note();
@@ -2578,6 +2710,8 @@ impl Host {
                 UiAction::Context => self.context_note(),
                 UiAction::Exit => QUIT.store(true, Ordering::SeqCst),
                 UiAction::Restart { now } => self.restart(now),
+                #[cfg(not(target_arch = "wasm32"))]
+                UiAction::SidePanel(on) => self.side_panel(on),
                 action if action.is_portal() || (self.vault_on && action.is_vault()) => {
                     self.portal.push_back(action)
                 }
@@ -2725,16 +2859,52 @@ impl Host {
     }
 
     /// [`Host::filter`] at the injected time `now` (the type-ahead guard).
+    /// What the message box takes is done here; the input is given back all
+    /// the same, for the caller to know that no rule of the app's took it.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn filter_at(&mut self, input: Input, now: Instant) -> Option<Input> {
-        let Input::Key { key, modifiers, release: false } = &input else {
-            return Some(input);
+        let (key, m) = match &input {
+            Input::Paste(text) => {
+                self.paste(text);
+                return Some(input);
+            }
+            Input::Key { key, modifiers, release: false } => (key.clone(), *modifiers),
+            _ => return Some(input),
         };
-        if self.route_at(host_key(key), modifiers.alt, has_chord(modifiers), now) {
-            None
-        } else {
-            Some(input)
+        let chord = has_chord(&m);
+        let writing = self.writes();
+        if writing && editor::with(|e| e.search.is_some()) {
+            let history = sent();
+            if editor::with(|e| e.search_key(&key, chord, &history)) {
+                self.notify();
+                return None;
+            }
         }
+        if writing && chord && key == "r" && self.nav.top() == Screen::Chat {
+            let history = sent();
+            editor::with(|e| e.search_step(&history));
+            self.notify();
+            return None;
+        }
+        if self.sign_in_key(&key, chord) {
+            return None;
+        }
+        // Shift+Enter is a new line whatever else Enter would do.
+        let breaks = writing && key == "Enter" && m.shift;
+        if !breaks && self.route_at(host_key(&key), m.alt, chord, now) {
+            return None;
+        }
+        if self.nav.auth_keying() {
+            self.secret_key(&key, m.ctrl || m.cmd, m.alt);
+        } else if writing {
+            if key == "Enter" && !m.shift && !m.alt {
+                self.submit();
+            } else {
+                editor::with(|e| e.key(&key, m.ctrl || m.cmd, m.alt, m.shift));
+            }
+        }
+        self.notify();
+        Some(input)
     }
 
     /// Routes a key by name: [`Host::route`] with [`host_key`].
@@ -2799,6 +2969,16 @@ impl Host {
             attachments: staged_count(),
             guarded: prompt_guard_open(now),
             scrolled_up: scroll_offset() > 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            choices: self.answers().len(),
+            #[cfg(not(target_arch = "wasm32"))]
+            leaves: Some(leaves()),
+            #[cfg(target_arch = "wasm32")]
+            choices: 0,
+            #[cfg(target_arch = "wasm32")]
+            leaves: None,
+            sign_in: self.nav.selected_sign_in(),
+            auth_waiting: self.nav.auth_waiting(),
         };
         let routed = route_key(key, alt, chord, facts, &draft);
         // Typing or deleting changes the text: the suggestions show again.
@@ -2863,6 +3043,20 @@ impl Host {
                 }
                 true
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Routed::Choose(by) => {
+                let count = self.answers().len().max(1) as isize;
+                self.term.choice = (self.term.choice as isize + by).rem_euclid(count) as usize;
+                self.notify();
+                true
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Routed::Pick => {
+                self.pick(now);
+                true
+            }
+            #[cfg(target_arch = "wasm32")]
+            Routed::Choose(_) | Routed::Pick => true,
             Routed::Ignored => true,
         }
     }
@@ -3002,17 +3196,18 @@ impl Host {
     /// no-activity note), Close and a second Toggle close it, and the moves
     /// stay within the rows the snapshot holds.
     fn tools_step(&mut self, step: ToolsStep) {
-        let last = self.tool_len.saturating_sub(TOOL_PANEL_SLOTS);
+        let last = self.tool_len.saturating_sub(tool_slots());
         self.tool_panel = match (step, self.tool_panel) {
             (ToolsStep::Toggle, Some(_)) | (ToolsStep::Close, _) => None,
             (ToolsStep::Toggle, None) if self.tool_len == 0 => {
                 self.act(UiAction::Notice(NO_TOOLS_NOTE.to_string()));
                 None
             }
-            (ToolsStep::Toggle, None) => Some(last),
+            // The newest: the terminal's page takes it as far as it goes.
+            (ToolsStep::Toggle, None) => Some(if WEB_CONTROLS { last } else { self.tool_len }),
             (_, None) => None,
             (ToolsStep::Move(delta), Some(top)) => {
-                Some((top as isize + delta).clamp(0, last as isize) as usize)
+                Some((top.min(last) as isize + delta).clamp(0, last as isize) as usize)
             }
             (ToolsStep::Top, Some(_)) => Some(0),
             (ToolsStep::Bottom, Some(_)) => Some(last),
@@ -3020,18 +3215,390 @@ impl Host {
         self.notify();
     }
 
-    fn notify(&self) {
+    fn notify(&mut self) {
         let mut view = self.nav.view();
         view.tool_panel = self.tool_panel;
         view.scroll_seq = SCROLL_SEQ.load(Ordering::SeqCst);
         view.scroll_offset = scroll_offset();
         view.new_below = NEW_BELOW.load(Ordering::SeqCst);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.draw(&view);
         let _ = self.navs.send(view);
     }
 
-    fn act(&self, action: UiAction) {
+    fn act(&mut self, action: UiAction) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if action == UiAction::Interrupt && self.running {
+            let asked = self.raw.as_ref().map_or(0, asked_count);
+            self.term.stopped = Some((asked, run_elapsed(true, Instant::now())));
+        }
         let _ = self.loopback.send(action);
     }
+}
+
+/// The sent messages, oldest first.
+#[cfg(not(target_arch = "wasm32"))]
+fn sent() -> Vec<String> {
+    HISTORY.lock().map(|h| h.clone()).unwrap_or_default()
+}
+
+/// The messages sent before, for Up and Ctrl+R (the terminal, at start).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_history(mut messages: Vec<String>) {
+    let excess = messages.len().saturating_sub(HISTORY_MAX);
+    messages.drain(..excess);
+    if let Ok(mut history) = HISTORY.lock() {
+        *history = messages;
+    }
+}
+
+/// Whether Up and Down leave the message box for the sent messages: from an
+/// empty one, from one just recalled, and from the very start of a text
+/// (the caret goes there first, so a slip of the key costs nothing).
+#[cfg(not(target_arch = "wasm32"))]
+fn leaves() -> (bool, bool) {
+    let recalled = history_pos().and_then(|at| sent().get(at).cloned());
+    editor::with(|e| {
+        let same = recalled.as_deref() == Some(e.text());
+        let up = e.is_empty() || (e.at_edge(true) && (same || e.caret() == 0));
+        let down =
+            history_pos().is_some() && e.at_edge(false) && (same || e.caret() == e.text().len());
+        (up, down)
+    })
+}
+
+/// The messages of the user in the conversation.
+#[cfg(not(target_arch = "wasm32"))]
+fn asked_count(s: &ViewModelSnapshot) -> usize {
+    s.history.iter().filter(|row| matches!(row.entry, TranscriptEntry::Task { .. })).count()
+}
+
+/// Terminal frames of the turning mark.
+#[cfg(not(target_arch = "wasm32"))]
+const TURN: [&str; 4] = ["\u{25d0}", "\u{25d3}", "\u{25d1}", "\u{25d2}"];
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Terminal {
+    fn show(&mut self, shown: ViewModelSnapshot) {
+        let same = self.shown.session_id == shown.session_id
+            && self.shown.history_dropped == shown.history_dropped
+            && self.shown.history == shown.history;
+        if !same {
+            self.rev += 1;
+        }
+        self.shown = Arc::new(shown);
+    }
+
+    /// `orders-api on main`, read again now and then: a branch changes.
+    fn place(&mut self) -> String {
+        let shown = &self.shown;
+        let listed =
+            shown.session_id.and_then(|id| shown.sessions.iter().find(|meta| meta.id == id));
+        // A new session is not in the list yet: it works where the app does.
+        let dir = match listed {
+            Some(meta) => meta.working_dir.clone(),
+            None => self.home.clone(),
+        };
+        let old =
+            self.placed.is_none_or(|at| Instant::now() > at + std::time::Duration::from_secs(3));
+        if dir != self.place.0 || old {
+            let name = dir.as_deref().map(|dir| {
+                let name = std::path::Path::new(dir).file_name();
+                name.map_or_else(|| dir.to_string(), |name| name.to_string_lossy().into_owned())
+            });
+            let branch = dir.as_deref().and_then(git_branch);
+            let text = match (name, branch) {
+                (Some(name), Some(branch)) => format!("{name} on {branch}"),
+                (Some(name), None) => name,
+                _ => String::new(),
+            };
+            self.place = (dir, text);
+            self.placed = Some(Instant::now());
+        }
+        self.place.1.clone()
+    }
+}
+
+/// The terminal's own part of the host: the message box, the question on
+/// screen, and the scene the frame is drawn from.
+#[cfg(not(target_arch = "wasm32"))]
+impl Host {
+    /// Whether the keys no rule takes go to the message box.
+    pub fn writes(&self) -> bool {
+        match self.nav.top() {
+            Screen::Chat => self.tool_panel.is_none(),
+            Screen::Agent => self.nav.agent_live(),
+            _ => false,
+        }
+    }
+
+    /// Tells the error a turn ended with from the others by when it came.
+    fn turn_news(&mut self, next: &ViewModelSnapshot) {
+        let ended = !next.running && next.turn_finished == Some(false);
+        let news = self.raw.as_ref().is_none_or(|raw| {
+            raw.turn_finished != Some(false)
+                || raw.session_id != next.session_id
+                || raw.history.len() != next.history.len()
+        });
+        if !ended || next.last_error.is_none() {
+            self.term.failed = None;
+        } else if news && self.stopped(next).is_none() {
+            self.term.failed = next.last_error.clone();
+        }
+    }
+
+    /// How long the last turn ran, when the user stopped it.
+    fn stopped(&self, s: &ViewModelSnapshot) -> Option<String> {
+        let (asked, after) = self.term.stopped.as_ref()?;
+        (*asked == asked_count(s)).then(|| after.clone())
+    }
+
+    fn draw(&mut self, view: &NavView) {
+        let (seq, text) = &view.completion;
+        if *seq != self.term.applied {
+            self.term.applied = *seq;
+            set_draft(text);
+        }
+        let shown = Arc::clone(&self.term.shown);
+        let next = dock::question(&shown, view, self.term.failed.as_deref());
+        let key = |q: &Option<(String, Question)>| q.as_ref().map(|(key, _)| key.clone());
+        if key(&next) != key(&self.term.question) {
+            self.term.choice = 0;
+            self.term.asked = Some(Instant::now());
+        }
+        self.term.question = next;
+        let items = suggest::for_draft(&draft_text());
+        let tick = ANIM_TICK.load(Ordering::SeqCst) as usize;
+        let place = self.term.place();
+        crate::term::show(Scene {
+            rev: self.term.rev,
+            question: self.term.question.clone(),
+            choice: self.term.choice,
+            failed: self.term.failed.clone(),
+            stopped: self.stopped(&shown),
+            spinner: TURN[tick % TURN.len()],
+            elapsed: run_elapsed(shown.running, Instant::now()),
+            staged: staged_labels(),
+            notice: notice(),
+            menu: view.screen == Screen::Chat && !view.slash_hidden && !items.names.is_empty(),
+            custom: crate::statusline::line(),
+            folder: self.term.place.0.clone().map(Into::into),
+            place,
+            nav: view.clone(),
+            snap: shown,
+        });
+    }
+
+    /// The answers of the question on screen.
+    fn answers(&self) -> Vec<dock::Answer> {
+        match &self.term.question {
+            Some((_, question)) => dock::answers(&self.term.shown, question),
+            None => Vec::new(),
+        }
+    }
+
+    /// Enter on the chosen answer. One that came up under a flying hand is
+    /// not answered by it.
+    fn pick(&mut self, now: Instant) {
+        if self.term.asked.is_some_and(|at| now < at + APPROVAL_KEY_GUARD) {
+            return;
+        }
+        if let Some(answer) = self.answers().into_iter().nth(self.term.choice) {
+            self.perform(answer.action);
+        }
+    }
+
+    /// An action from the screen: steps are taken now, so the next key sees
+    /// them; the rest goes to the driver.
+    fn perform(&mut self, action: UiAction) {
+        match action {
+            UiAction::Nav(step) => self.nav_step(step),
+            UiAction::Tools(step) => self.tools_step(step),
+            action => {
+                arm_plan_clear(&action);
+                self.act(action);
+            }
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        if self.nav.auth_keying() {
+            editor::with_secret(|e| e.insert(text.trim()));
+        } else if self.writes() {
+            editor::with(|e| e.paste(text));
+            self.nav.reopen();
+        } else {
+            return;
+        }
+        self.notify();
+    }
+
+    /// The keys of the page that waits for a browser sign-in.
+    fn sign_in_key(&mut self, key: &str, chord: bool) -> bool {
+        let Some(waits) = self.nav.auth_waits().cloned().filter(|_| !chord) else {
+            return false;
+        };
+        match key {
+            "c" => {
+                let (what, text) = match (&waits.user_code, &waits.url) {
+                    (Some(code), _) => ("code", code.clone()),
+                    (None, Some(url)) => ("address", url.clone()),
+                    _ => return true,
+                };
+                let note = match crate::outbox::copy(&text) {
+                    Ok(()) => format!("copied the {what}"),
+                    Err(why) => why,
+                };
+                self.note(&note);
+            }
+            "o" => {
+                if let Some(url) = waits.url {
+                    self.act(UiAction::Browse(url));
+                }
+            }
+            "k" => self.nav_step(NavStep::AuthByKey(waits.provider)),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The masked entry: Enter saves it, and nothing of it stays.
+    fn secret_key(&mut self, key: &str, ctrl: bool, alt: bool) {
+        if key != "Enter" {
+            editor::with_secret(|e| e.key(key, ctrl, alt, false));
+            return;
+        }
+        let value = editor::with_secret(|e| e.text().trim().to_string());
+        if value.is_empty() {
+            return;
+        }
+        let view = self.nav.view();
+        let action = match (view.secret_key, view.auth_key) {
+            (Some(name), _) => UiAction::SetSecret(SecretKey { provider: name, key: value }),
+            (None, Some(provider)) => UiAction::SetKey(SecretKey { provider, key: value }),
+            (None, None) => return,
+        };
+        editor::drop_secret();
+        self.act(action);
+        self.nav_step(NavStep::AuthKeyDone);
+    }
+
+    /// Enter on the message box.
+    fn submit(&mut self) {
+        let (text, caret_last) = editor::with(|e| (e.full(), e.caret() == e.text().len()));
+        // The old terminal's line continuation: a line that ends in a
+        // backslash goes on in the next one.
+        if caret_last && text.ends_with('\\') {
+            editor::with(|e| {
+                e.key("Backspace", false, false, false);
+                e.key("Enter", false, false, true);
+            });
+            return;
+        }
+        let task = text.trim().to_string();
+        set_draft("");
+        if self.nav.top() == Screen::Agent {
+            let agent = self.nav.view().agent.filter(|agent| agent.running);
+            if let (Some(agent), false) = (agent, task.is_empty()) {
+                self.act(UiAction::SteerAgent { agent: agent.id, text: task });
+            }
+            return;
+        }
+        if task.is_empty() {
+            return;
+        }
+        record_sent(&task);
+        // What you send is at the end: go there.
+        self.scroll(ScrollStep::Bottom);
+        let plain = !task.starts_with('/') && parse_shell_input(&task).is_none();
+        // With the side conversation open, words are its next question.
+        if self.side && !task.starts_with('/') {
+            self.act(UiAction::AskSide(task));
+            return;
+        }
+        let approval = self
+            .raw
+            .as_ref()
+            .and_then(|raw| self.shown_approval(raw))
+            .map(|approval| approval.request_id.clone());
+        let action = match approval {
+            // Words instead of an answer: no to the call, and do this.
+            Some(request_id) if plain => UiAction::DenySteer { request_id, text: task },
+            None if plain && self.plan_pending => plan_answer_for(false, &task),
+            _ => submit_action(&task),
+        };
+        if !action_is_empty(&action) {
+            self.act(action);
+        }
+    }
+
+    /// `/panel`: turns the side panel on or off, and keeps the choice.
+    fn side_panel(&mut self, on: Option<bool>) {
+        let on = on.unwrap_or(!self.nav.panel());
+        self.nav.set_panel(on);
+        if let Some(path) = crate::theme::FileStore::default_path() {
+            let _ = crate::prefs::set(&path, PANEL_KEY, if on { "on" } else { "off" });
+        }
+        let wide = term_cols() >= crate::term::side::FROM;
+        self.note(match (on, wide) {
+            (true, true) => "the side panel is on",
+            (true, false) => "the side panel is on: it shows when the window is wide enough",
+            (false, _) => "the side panel is off",
+        });
+    }
+
+    /// The folder this window works in, until the session list says.
+    pub fn set_folder(&mut self, dir: &str) {
+        self.term.home = (!dir.is_empty()).then(|| dir.to_string());
+        self.notify();
+    }
+
+    /// The saved choice, at start.
+    pub fn restore_panel(&mut self, on: bool) {
+        self.nav.set_panel(on);
+        self.notify();
+    }
+
+    /// A click on a cell: an address opens, a row does what it says, and in
+    /// the message box the caret goes there. True when it did something.
+    pub fn click(&mut self, x: u16, y: u16) -> bool {
+        let at = ratatui::layout::Position::new(x, y);
+        let frame = crate::term::frame();
+        let link = frame.marks.links.iter().find(|l| l.y == y && (l.from..l.to).contains(&x));
+        if let Some(link) = link {
+            // Files are the terminal's to open (its own click with the
+            // modifier); an address goes to the browser.
+            if link.url.starts_with("https://") || link.url.starts_with("http://") {
+                self.act(UiAction::Browse(link.url.to_string()));
+                return true;
+            }
+        }
+        if let Some((area, typing)) = frame.typing.filter(|(area, _)| area.contains(at)) {
+            let line = usize::from(y - area.y) + typing.first;
+            let col = usize::from(x - area.x);
+            if self.writes() {
+                editor::with(|e| e.click(line, col));
+                self.notify();
+                return true;
+            }
+        }
+        let hit = frame.marks.hits.iter().rev().find(|(area, _)| area.contains(at));
+        match hit {
+            Some((_, action)) => {
+                self.perform(action.clone());
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// The rows of tool detail on show at once.
+fn tool_slots() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    return crate::term::pages::steps_room();
+    #[cfg(target_arch = "wasm32")]
+    TOOL_PANEL_SLOTS
 }
 
 fn history_pos() -> Option<usize> {
@@ -3057,6 +3624,8 @@ fn set_scroll_offset(offset: usize) {
 /// Records a sent input for Up / Down recall (the view calls this on submit)
 /// and leaves recall, so the next Up starts from the newest entry.
 pub(crate) fn record_sent(text: &str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    editor::keep(text);
     if let Ok(mut history) = HISTORY.lock() {
         history.push(text.to_string());
         let excess = history.len().saturating_sub(HISTORY_MAX);
@@ -3129,6 +3698,26 @@ pub(crate) fn set_line_total(lines: usize) -> usize {
 
 /// Rows the transcript shows at its current height (the view reports it).
 static VISIBLE_ROWS: AtomicUsize = AtomicUsize::new(0);
+
+/// The terminal laid the talk out: `total` rows, `visible` of them on screen.
+/// Returns how far it is scrolled up from the newest.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn laid_out(total: usize, visible: usize) -> usize {
+    VISIBLE_ROWS.store(visible, Ordering::SeqCst);
+    let old = LINE_TOTAL.load(Ordering::SeqCst);
+    let same_width = LINE_COLS.load(Ordering::SeqCst) == term_cols();
+    let offset = set_line_total(total);
+    if offset > 0 && same_width && total > old {
+        NEW_BELOW.store(true, Ordering::SeqCst);
+    }
+    offset
+}
+
+/// Whether rows came in under a view that is scrolled up.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn new_below() -> bool {
+    NEW_BELOW.load(Ordering::SeqCst)
+}
 
 /// The lines above the view when it shows `visible` rows of `total`, ending
 /// `offset` rows above the newest. The terminal's "N lines above" count.
@@ -3344,7 +3933,7 @@ fn span_token(kind: crate::md::SpanKind) -> &'static str {
     use crate::md::SpanKind;
     match kind {
         SpanKind::Plain | SpanKind::Bold => "foreground",
-        SpanKind::Italic => "muted-foreground",
+        SpanKind::Italic | SpanKind::Strike => "muted-foreground",
         SpanKind::Code => "info",
     }
 }
@@ -4928,6 +5517,10 @@ mod tests {
         selected_task: None,
         guarded: false,
         scrolled_up: false,
+        choices: 0,
+        leaves: None,
+        sign_in: None,
+        auth_waiting: false,
     };
 
     fn approval(options: usize) -> KeyFacts {
@@ -6368,10 +6961,12 @@ mod review_tests {
             tool_detail: (0..n).map(|i| format!("row {i}")).collect(),
             ..connected()
         };
-        host.push(&rows(30));
+        let slots = tool_slots();
+        host.push(&rows(slots + 20));
         host.tools_step(ToolsStep::Toggle);
-        assert_eq!(host.tool_panel, Some(30 - TOOL_PANEL_SLOTS));
-        host.push(&rows(TOOL_PANEL_SLOTS + 2));
+        // Opens at the end; the next snapshot settles which row leads.
+        assert!(host.tool_panel >= Some(20));
+        host.push(&rows(slots + 2));
         assert_eq!(host.tool_panel, Some(2));
         host.push(&rows(3));
         assert_eq!(host.tool_panel, Some(0), "a short list shows from its first row");

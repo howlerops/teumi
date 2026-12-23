@@ -829,6 +829,17 @@ fn apply(client: &RemoteClient, action: UiAction) {
             client.note_local(set_statusline(&command));
             Ok(())
         }
+        UiAction::Browse(url) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Err(note) = crate::outbox::open(&url) {
+                client.note_local(note);
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = url;
+            Ok(())
+        }
+        // The host's own (`Host::try_action`).
+        UiAction::SidePanel(_) => Ok(()),
         UiAction::Voice(what) => {
             let note = run_voice(what);
             if !note.is_empty() {

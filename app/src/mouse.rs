@@ -204,6 +204,8 @@ pub enum Selected {
     Changed,
     /// The button came up over a selection: copy this text.
     Copy(String),
+    /// The button came up where it went down.
+    Click(Position),
 }
 
 struct Drag {
@@ -212,6 +214,9 @@ struct Drag {
     screen: Buffer,
     from: Position,
     to: Position,
+    /// The part of the screen the drag started in: the text beside the side
+    /// panel is copied without the panel.
+    pane: Rect,
     /// The pointer left the cell it went down on, or a word was taken.
     taken: bool,
     last_event: Instant,
@@ -256,10 +261,13 @@ impl Select {
                     self.last_press = Some((at, now));
                 }
                 let (from, to) = word.unwrap_or((at, at));
+                let panes = crate::term::frame().panes;
+                let pane = panes.into_iter().find(|pane| pane.contains(at)).unwrap_or(area);
                 self.drag = Some(Drag {
                     screen: self.shown.clone(),
                     from,
                     to,
+                    pane: pane.intersection(area),
                     taken: word.is_some(),
                     last_event: now,
                 });
@@ -274,6 +282,11 @@ impl Select {
                     return Selected::Nothing;
                 };
                 drag.last_event = now;
+                let pane = drag.pane;
+                let at = Position::new(
+                    at.x.clamp(pane.x, pane.right() - 1),
+                    at.y.clamp(pane.y, pane.bottom() - 1),
+                );
                 if drag.to == at || (!drag.taken && drag.from == at) {
                     return Selected::Nothing;
                 }
@@ -283,10 +296,13 @@ impl Select {
                 Selected::Changed
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                let Some(drag) = self.drag.take().filter(|drag| drag.taken) else {
+                let Some(drag) = self.drag.take() else {
                     return Selected::Nothing;
                 };
-                let text = text_between(&drag.screen, drag.from, drag.to);
+                if !drag.taken {
+                    return Selected::Click(drag.from);
+                }
+                let text = text_between(&drag.screen, drag.pane, drag.from, drag.to);
                 if text.trim().is_empty() {
                     Selected::Changed
                 } else {
@@ -323,7 +339,7 @@ impl Select {
         match &self.drag {
             Some(drag) if drag.taken => {
                 frame.clone_from(&drag.screen);
-                for (y, columns) in rows_between(frame.area, drag.from, drag.to) {
+                for (y, columns) in rows_between(drag.pane, drag.from, drag.to) {
                     for x in columns {
                         frame[(x, y)].modifier.toggle(Modifier::REVERSED);
                     }
@@ -373,9 +389,18 @@ fn row_text(buffer: &Buffer, y: u16, mut columns: std::ops::Range<u16>) -> Strin
     text
 }
 
-fn text_between(buffer: &Buffer, a: Position, b: Position) -> String {
-    rows_between(buffer.area, a, b)
-        .map(|(y, columns)| row_text(buffer, y, columns))
+/// The text of a selection. The margin before the text (at most two columns)
+/// is the screen's, not the text's.
+fn text_between(buffer: &Buffer, pane: Rect, a: Position, b: Position) -> String {
+    rows_between(pane, a, b)
+        .map(|(y, mut columns)| {
+            let edge = pane.x + 2.min(pane.width);
+            let blank = |x: u16| buffer[(x, y)].symbol() == " ";
+            while columns.len() > 1 && columns.start < edge && blank(columns.start) {
+                columns.start += 1;
+            }
+            row_text(buffer, y, columns)
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -515,7 +540,7 @@ mod tests {
         let t0 = Instant::now();
         let mut s = select(&["see src/a_b.rs:12. (ok)"]);
         assert_eq!(s.event(mouse(DOWN, 6, 0), t0), Selected::Nothing);
-        assert_eq!(s.event(mouse(UP, 6, 0), t0), Selected::Nothing);
+        assert_eq!(s.event(mouse(UP, 6, 0), t0), Selected::Click(Position::new(6, 0)));
         let t1 = t0 + Duration::from_millis(200);
         assert_eq!(s.event(mouse(DOWN, 6, 0), t1), Selected::Changed);
         assert_eq!(s.event(mouse(UP, 6, 0), t1), Selected::Copy("src/a_b.rs:12".into()));

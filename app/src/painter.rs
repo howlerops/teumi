@@ -6,7 +6,8 @@
 //!
 //! - Another writer on the same terminal. The macOS kernel, for one, writes
 //!   "nfs server ...: is alive again" to the terminal of a process that waits
-//!   on a stalled mount. It lands at the cursor, in the composer. [`Repair`]
+//!   on a stalled mount. It lands at the cursor, in the message box or, while
+//!   a question has its place, on the question's first row. [`Repair`]
 //!   says when to write rows again, changed or not ([`rewrite`]). The server
 //!   the app starts has no terminal at all (`startup::ServerChild`).
 //! - A control character in a cell (a tab in a reply): the terminal moves its
@@ -16,12 +17,16 @@
 //!   emoji with a variation selector): the same shift. [`CellBackend`] says
 //!   where the next cell goes after each of them.
 
+use std::io::Write;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use ratatui::backend::{Backend, ClearType, WindowSize};
 use ratatui::buffer::{Buffer, Cell, CellDiffOption};
 use ratatui::layout::{Position, Size};
+
+use crate::term::row::Link;
 
 /// Blanks the cells that hold a control character. A terminal acts on one
 /// (a tab moves its cursor, an escape starts a sequence) instead of drawing
@@ -60,8 +65,8 @@ pub fn rewrite_waits() -> bool {
 }
 
 /// Marks the rows [`rewrite`] asked for, so that this frame writes them even
-/// where they did not change. `composer` is the row of the rule above the
-/// composer; without one the whole screen is written.
+/// where they did not change. `composer` is the first row of what is under
+/// the conversation; without one the whole screen is written.
 pub fn mark_rewrite(buffer: &mut Buffer, composer: Option<u16>) {
     let asked = REWRITE.swap(0, Ordering::SeqCst);
     if asked == 0 {
@@ -74,6 +79,43 @@ pub fn mark_rewrite(buffer: &mut Buffer, composer: Option<u16>) {
             buffer[(x, y)].set_diff_option(CellDiffOption::AlwaysUpdate);
         }
     }
+}
+
+/// The links of the frame on screen.
+static LINKS: Mutex<Vec<Link>> = Mutex::new(Vec::new());
+
+/// Records the links of the frame in `buffer` for [`CellBackend`]. A cell
+/// that keeps its letter but not its address is written again, since the
+/// address is not part of what ratatui compares.
+pub fn set_links(buffer: &mut Buffer, links: &[Link]) {
+    let mut old = LINKS.lock().unwrap_or_else(|e| e.into_inner());
+    if old.as_slice() == links {
+        return;
+    }
+    let area = buffer.area;
+    let gone = old.iter().filter(|link| !links.contains(link));
+    let new = links.iter().filter(|link| !old.contains(link));
+    for link in gone.chain(new) {
+        for x in link.from..link.to {
+            if area.contains(Position::new(x, link.y)) {
+                buffer[(x, link.y)].set_diff_option(CellDiffOption::AlwaysUpdate);
+            }
+        }
+    }
+    *old = links.to_vec();
+}
+
+/// The bytes that start a link (OSC 8), or end one. The address comes from
+/// what the model wrote: nothing in it may end the sequence early.
+fn link_bytes(url: Option<&str>) -> String {
+    let clean: String =
+        url.unwrap_or_default().chars().filter(|c| !c.is_control() && c.is_ascii()).collect();
+    if clean.is_empty() || clean.len() > 2000 {
+        return "\x1b]8;;\x1b\\".into();
+    }
+    // The parts of one address on several rows light up together.
+    let id = clean.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ u32::from(b));
+    format!("\x1b]8;id={id:x};{clean}\x1b\\")
 }
 
 /// When the terminal loop asks for a [`rewrite`]: the composer's rows once a
@@ -129,28 +171,43 @@ fn width_is_sure(symbol: &str) -> bool {
 
 /// A backend that places the cursor again after each cell whose width is not
 /// sure. ratatui's own writes the next cell without a move when it is one
-/// column on, wherever the terminal's cursor really went.
+/// column on, wherever the terminal's cursor really went. It also writes the
+/// links ([`set_links`]) around their cells.
 pub struct CellBackend<B>(pub B);
 
-impl<B: Backend> Backend for CellBackend<B> {
+impl<B: Backend + Write> Backend for CellBackend<B>
+where
+    B::Error: From<std::io::Error>,
+{
     type Error = B::Error;
 
     fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
+        let links = LINKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let link_at = |x: u16, y: u16| {
+            links.iter().position(|link| link.y == y && (link.from..link.to).contains(&x))
+        };
         let mut content = content.peekable();
-        while content.peek().is_some() {
+        while let Some(&(x, y, _)) = content.peek() {
+            let link = link_at(x, y);
+            if let Some(link) = link {
+                self.0.write_all(link_bytes(Some(&links[link].url)).as_bytes())?;
+            }
             // Each draw of the inner backend starts with a cursor move.
             let mut unsure = false;
             self.0.draw(std::iter::from_fn(|| {
-                if unsure {
+                if unsure || content.peek().is_none_or(|&(x, y, _)| link_at(x, y) != link) {
                     return None;
                 }
                 let next = content.next()?;
                 unsure = !width_is_sure(next.2.symbol());
                 Some(next)
             }))?;
+            if link.is_some() {
+                self.0.write_all(link_bytes(None).as_bytes())?;
+            }
         }
         Ok(())
     }
@@ -192,6 +249,6 @@ impl<B: Backend> Backend for CellBackend<B> {
     }
 
     fn flush(&mut self) -> Result<(), Self::Error> {
-        self.0.flush()
+        Backend::flush(&mut self.0)
     }
 }

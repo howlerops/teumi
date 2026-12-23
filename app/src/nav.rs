@@ -174,6 +174,12 @@ pub enum NavStep {
     ReuseRow(usize),
     /// Esc during the key entry: close it, the typed text is dropped.
     AuthCancelKey,
+    /// The failed browser sign-in once more (terminal).
+    AuthAgain,
+    /// From a sign-in's page to the key entry of that provider (terminal).
+    AuthByKey(String),
+    /// From a sign-in's page back to the list; the sign-in goes on (terminal).
+    AuthHide,
     /// The key entry was submitted: close it (the view has sent the key).
     AuthKeyDone,
     /// `a` on an empty filter (Automations) or `n` (Tasks), or the add
@@ -278,6 +284,11 @@ pub enum PickerKind {
     /// one, or nowhere.
     Feedback,
 }
+
+/// App copy: the terminal's side panel.
+pub const SETTING_PANEL_LABEL: &str = "side panel";
+pub const PANEL_ON: &str = "on when the window is wide";
+pub const PANEL_OFF: &str = "off";
 
 /// App copy: `/feedback`.
 pub const FEEDBACK_TITLE: &str = "feedback about Teumi";
@@ -610,6 +621,9 @@ pub struct AuthRow {
     /// The tool holding a sign-in Teumi can reuse for this provider (the
     /// server's setup mark lists it), e.g. `Claude Code`.
     pub reuse: Option<String>,
+    /// The terminal lists a provider's API key apart from its subscription:
+    /// this row is the key.
+    pub by_key: bool,
 }
 
 impl AuthRow {
@@ -681,8 +695,36 @@ pub fn auth_rows(s: &ViewModelSnapshot) -> Vec<AuthRow> {
                 .flat_map(|setup| &setup.reusable)
                 .find(|r| r.provider == p.id)
                 .map(|r| r.source.clone()),
+            by_key: false,
         })
         .collect()
+}
+
+/// The providers most people have a key for, listed before the others.
+pub const COMMON_KEYS: [&str; 3] = ["anthropic", "openai-compat", "google"];
+
+/// The terminal's list: the subscriptions you may have, then the API keys,
+/// one row for each way in.
+fn auth_ways(rows: Vec<AuthRow>) -> Vec<AuthRow> {
+    let mut keys: Vec<AuthRow> = rows
+        .iter()
+        .map(|row| AuthRow { by_key: true, oauth_capable: false, reuse: None, ..row.clone() })
+        .collect();
+    keys.sort_by_key(|row| COMMON_KEYS.iter().position(|id| *id == row.id).unwrap_or(9));
+    rows.into_iter().filter(|row| row.oauth_capable).chain(keys).collect()
+}
+
+/// The terminal's model list: the ones you can use first, each provider's
+/// together, then one row for each provider you could sign in to.
+fn grouped_models(mut rows: Vec<ModelRow>) -> Vec<ModelRow> {
+    let mut order: Vec<String> = Vec::new();
+    for row in &rows {
+        if !order.contains(&row.provider) {
+            order.push(row.provider.clone());
+        }
+    }
+    rows.sort_by_key(|row| (!row.available, order.iter().position(|p| *p == row.provider)));
+    rows
 }
 
 /// One model picker row: the model name and its line (`model (role)`).
@@ -783,6 +825,10 @@ pub struct NavView {
     pub secret_key: Option<String>,
     /// The latest browser sign-in progress from the snapshot.
     pub auth_progress: Option<OAuthProgressView>,
+    /// The sign-in has the credentials screen to itself (terminal).
+    pub auth_shown: bool,
+    /// The side panel is on (terminal).
+    pub panel: bool,
     /// The automation rows that match the filter, in the server's order.
     pub automations: Vec<AutomationRow>,
     /// Every automation the server listed (0 shows the empty state).
@@ -889,6 +935,15 @@ pub struct Setup {
 pub struct Nav {
     /// First-run setup, while it runs (see [`Nav::first_run`]).
     setup: Option<Setup>,
+    /// The lists go to the view whole, in the terminal's order: its painter
+    /// knows how many rows fit and keeps its own window.
+    whole: bool,
+    /// The side panel is on (the terminal's Settings row).
+    panel: bool,
+    /// A sign-in started here has the screen, and what the last one said
+    /// when it started: that is not about this one.
+    auth_open: bool,
+    auth_stale: Option<OAuthProgressView>,
     /// Screens above Chat, oldest first. Empty means Chat.
     stack: Vec<Screen>,
     /// The snapshot's last error (see [`NavView::sessions_note`]).
@@ -1002,6 +1057,63 @@ impl Nav {
     /// The screen on top of the stack.
     pub fn top(&self) -> Screen {
         self.stack.last().copied().unwrap_or(self.root)
+    }
+
+    /// The terminal's navigation: whole lists, in its own order.
+    pub fn for_terminal() -> Self {
+        Self { whole: true, panel: true, ..Self::default() }
+    }
+
+    /// Whether the side panel is on, as its Settings row says.
+    pub fn set_panel(&mut self, on: bool) {
+        self.panel = on;
+        self.set_panel_row();
+    }
+
+    pub fn panel(&self) -> bool {
+        self.panel
+    }
+
+    fn set_panel_row(&mut self) {
+        let value = if self.panel { PANEL_ON } else { PANEL_OFF };
+        for row in self.settings.iter_mut().filter(|row| row.label == SETTING_PANEL_LABEL) {
+            row.value = value.to_string();
+        }
+    }
+
+    /// Whether a sign-in has the credentials screen to itself.
+    fn auth_shown(&self) -> bool {
+        let news = self.auth_progress.as_ref().filter(|p| Some(*p) != self.auth_stale.as_ref());
+        self.whole && self.auth_open && news.is_some_and(|p| p.stage != "done")
+    }
+
+    /// A browser sign-in that waits for the browser has the screen.
+    pub fn auth_waiting(&self) -> bool {
+        self.top() == Screen::Auth
+            && self.auth_key.is_none()
+            && self.auth_shown()
+            && self.auth_progress.as_ref().is_some_and(|p| p.stage != "failed")
+    }
+
+    /// What the waiting sign-in shows: its provider, address and code.
+    pub fn auth_waits(&self) -> Option<&OAuthProgressView> {
+        self.auth_progress.as_ref().filter(|_| self.auth_waiting())
+    }
+
+    fn start_sign_in(&mut self, provider: String) -> Vec<UiAction> {
+        self.auth_open = true;
+        self.auth_stale = self.auth_progress.clone();
+        vec![UiAction::AuthStart(provider)]
+    }
+
+    /// The provider Enter would sign in to: the row of one whose models need
+    /// an account first (Models on top only).
+    pub fn selected_sign_in(&self) -> Option<String> {
+        if self.top() != Screen::Models || !self.whole {
+            return None;
+        }
+        let rows = self.visible_models();
+        rows.get(self.selected).filter(|row| !row.available).map(|row| row.provider.clone())
     }
 
     /// Whether the portal (sign-in or list) is the app's screen.
@@ -1183,6 +1295,7 @@ impl Nav {
             SESSION_SLOTS, TASK_SLOTS,
         };
         match self.top() {
+            _ if self.whole => usize::MAX,
             Screen::Sessions => SESSION_SLOTS,
             Screen::Models => MODEL_SLOTS,
             Screen::Auth => AUTH_SLOTS,
@@ -1255,16 +1368,50 @@ impl Nav {
             .collect();
         // Pinned rows first; the server's order (newest first) within each.
         self.all.sort_by_key(|row| !row.pinned);
+        if self.whole {
+            // The terminal groups them: pinned, this folder's, the others'.
+            let dir = |id: Uuid| {
+                let meta = snapshot.sessions.iter().find(|meta| meta.id == id);
+                meta.and_then(|meta| meta.working_dir.as_deref())
+            };
+            let here = snapshot.session_id.and_then(dir);
+            self.all.sort_by_key(|row| (!row.pinned, here.is_some() && dir(row.id) != here));
+        }
         self.session = snapshot.session_id;
         self.settings = settings_rows(snapshot);
         self.set_theme_row();
+        if self.whole {
+            let theme = self.settings.iter().position(|row| row.label == SETTING_THEME_LABEL);
+            let panel = row(SETTING_PANEL_LABEL, String::new(), Some(UiAction::SidePanel(None)));
+            self.settings.insert(theme.map_or(0, |at| at + 1), panel);
+            self.set_panel_row();
+        }
         self.mode_label = snapshot.approval_mode_label.clone();
         self.sandbox_label = snapshot.sandbox.clone();
         self.effort_label = snapshot.effort_label.clone();
         self.auth = auth_rows(snapshot);
+        if self.whole {
+            self.auth = auth_ways(std::mem::take(&mut self.auth));
+        }
         self.apply_vault();
         self.auth_progress = snapshot.oauth.clone();
         self.models = model_rows(snapshot);
+        if self.whole {
+            self.models = grouped_models(std::mem::take(&mut self.models));
+            // One the catalog does not know can be in use all the same.
+            let named = !snapshot.model.is_empty() && snapshot.model != MODEL_AUTO_NAME;
+            if named && !self.models.iter().any(|row| row.current) {
+                let own = ModelRow {
+                    model: snapshot.model.clone(),
+                    provider: snapshot.provider.clone(),
+                    text: snapshot.model.clone(),
+                    available: true,
+                    current: true,
+                };
+                let at = self.models.iter().position(|row| row.provider == own.provider);
+                self.models.insert(at.filter(|at| self.models[*at].available).unwrap_or(0), own);
+            }
+        }
         self.catalog = !snapshot.models.is_empty();
         self.agents = snapshot.agents.clone();
         self.automations = snapshot.automations.clone();
@@ -1334,7 +1481,21 @@ impl Nav {
             .iter()
             .filter(|row| only.as_ref().is_none_or(|p| &row.provider == p))
             .filter(|row| model_matches(&row.model, &row.provider, &needle))
+            // One row stands for the models of a provider without an account.
+            .filter(|row| !self.whole || row.available || self.leads(row, &needle))
             .collect()
+    }
+
+    /// Whether an unavailable `row` is the first of its provider's.
+    fn leads(&self, row: &ModelRow, needle: &str) -> bool {
+        self.models
+            .iter()
+            .find(|other| {
+                !other.available
+                    && other.provider == row.provider
+                    && model_matches(&other.model, &other.provider, needle)
+            })
+            .is_some_and(|first| first.model == row.model)
     }
 
     /// The provider whose models setup step 2 lists, while it shows.
@@ -1939,6 +2100,7 @@ impl Nav {
                     self.agent_row = None;
                 }
                 self.auth_key = None;
+                self.auth_open = false;
                 self.secret_key = None;
                 self.form = None;
                 self.form_error = None;
@@ -2182,11 +2344,21 @@ impl Nav {
             NavStep::Activate if self.top() == Screen::Auth && self.auth_key.is_none() => {
                 if let Some(row) = self.auth.get(self.selected).cloned() {
                     if row.oauth_capable {
-                        return vec![UiAction::AuthStart(row.id)];
+                        return self.start_sign_in(row.id);
                     }
                     self.auth_key = Some(row.id);
                 }
             }
+            NavStep::AuthAgain if self.top() == Screen::Auth => {
+                if let Some(progress) = self.auth_progress.clone() {
+                    return self.start_sign_in(progress.provider);
+                }
+            }
+            NavStep::AuthByKey(provider) if self.top() == Screen::Auth => {
+                self.auth_open = false;
+                self.auth_key = Some(provider);
+            }
+            NavStep::AuthHide => self.auth_open = false,
             NavStep::AuthFor(provider) => {
                 self.auth_target = Some(provider);
                 let mut actions = self.step(NavStep::Open(Screen::Auth));
@@ -2372,7 +2544,7 @@ impl Nav {
         if !note.is_empty() {
             parts.push(note.to_string());
         }
-        if rows > PICKER_SLOTS {
+        if rows > PICKER_SLOTS && !self.whole {
             parts.push(format!("{rows} rows: type to filter."));
         }
         parts.join(" ")
@@ -2402,7 +2574,8 @@ impl Nav {
 
     /// The last help scroll position that still shows the tab's last row.
     fn help_max_scroll(&self) -> usize {
-        help::rows_for(self.help_tab).len().saturating_sub(HELP_VISIBLE)
+        let visible = if self.whole { help::visible() } else { HELP_VISIBLE };
+        help::rows_for(self.help_tab).len().saturating_sub(visible)
     }
 
     /// Records a theme change: the view applies it once (see [`ThemeChange`]),
@@ -2444,7 +2617,9 @@ impl Nav {
             cut(std::mem::take(&mut cloud.repos), top == Screen::CloudRepos, first, slots);
         let picker_all = if top == Screen::Picker { self.visible_picker() } else { Vec::new() };
         // The window of rows on screen follows the selection.
-        let picker_start = (self.selected + 1).saturating_sub(PICKER_SLOTS).min(picker_all.len());
+        let (picker_slots, setting_rows) =
+            if self.whole { (usize::MAX, usize::MAX) } else { (PICKER_SLOTS, SETTING_ROWS) };
+        let picker_start = (self.selected + 1).saturating_sub(picker_slots).min(picker_all.len());
         NavView {
             screen: top,
             filter: self.filter.clone(),
@@ -2458,7 +2633,7 @@ impl Nav {
                 slots,
             ),
             settings: self.settings.clone(),
-            settings_start: (self.selected + 1).saturating_sub(SETTING_ROWS),
+            settings_start: (self.selected + 1).saturating_sub(setting_rows),
             models: cut(
                 self.visible_models().into_iter().cloned().collect(),
                 top == Screen::Models,
@@ -2498,6 +2673,8 @@ impl Nav {
             auth_key: self.auth_key.clone(),
             secret_key: self.secret_key.clone(),
             auth_progress: self.auth_progress.clone(),
+            auth_shown: self.auth_shown(),
+            panel: self.panel,
             automations: cut(
                 self.visible_automations()
                     .into_iter()
@@ -2523,7 +2700,7 @@ impl Nav {
                 .unwrap_or_default(),
             picker_note: self.picker_note(picker_all.len()),
             picker_start,
-            picker: picker_all.into_iter().skip(picker_start).take(PICKER_SLOTS).collect(),
+            picker: picker_all.into_iter().skip(picker_start).take(picker_slots).collect(),
             theme: self.theme,
             theme_change: self.theme_change,
             diff: match self.top() {
@@ -4532,6 +4709,7 @@ mod cloud_nav_tests {
                 status: "not configured".into(),
                 oauth_capable: false,
                 reuse: None,
+                by_key: false,
             },
             AuthRow {
                 id: "anthropic".into(),
@@ -4539,6 +4717,7 @@ mod cloud_nav_tests {
                 status: "subscription (oauth)".into(),
                 oauth_capable: true,
                 reuse: None,
+                by_key: false,
             },
         ];
         let mut nav = Nav { auth: rows, ..Nav::default() };

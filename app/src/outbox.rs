@@ -108,6 +108,33 @@ mod native {
         false
     }
 
+    /// Opens a web address in the user's browser. Over SSH there is none to
+    /// open here: the address is copied. The error is what to tell the user.
+    pub fn open(url: &str) -> Result<(), String> {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err("only web addresses open from here".into());
+        }
+        let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        let mac = cfg!(target_os = "macos");
+        let far = set("SSH_CONNECTION") || set("SSH_TTY");
+        if !far && (mac || set("WAYLAND_DISPLAY") || set("DISPLAY")) {
+            let tool = if mac { "open" } else { "xdg-open" };
+            let child = Command::new(tool)
+                .arg(url)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            if let Ok(mut child) = child {
+                // Reaped on the side: some browsers stay in the foreground.
+                std::thread::spawn(move || child.wait());
+                return Ok(());
+            }
+        }
+        copy(url)?;
+        Err("copied the address: open it in your browser".into())
+    }
+
     fn base64(bytes: &[u8]) -> String {
         const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);

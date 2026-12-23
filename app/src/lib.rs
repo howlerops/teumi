@@ -36,6 +36,8 @@ pub mod startup;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod statusline;
 pub mod suggest;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod term;
 pub mod theme;
 pub mod ui;
 pub mod ui_chat;
@@ -47,10 +49,14 @@ pub mod web;
 
 use std::sync::Mutex;
 
-use chat::{Client, Model};
+use chat::Client;
+#[cfg(target_arch = "wasm32")]
+use chat::Model;
+#[cfg(target_arch = "wasm32")]
 use nav::NavView;
 use nsh_core::element::{AdaptiveColor, Tokens};
 use nsh_core::prelude::*;
+#[cfg(target_arch = "wasm32")]
 use tokio::sync::mpsc::unbounded_channel;
 
 /// The Oculus theme file (`theme/oculus.json`). The web build reads it from
@@ -87,8 +93,8 @@ fn parse_hex(hex: &str) -> Option<nsh_core::color::Hsla> {
 }
 
 /// The view's end of the link. The host sets it before the view loads; `App`
-/// takes it on mount. A web page with no host set up starts its own (see
-/// [`default_client`]).
+/// takes it on mount. A web page with no host set up starts its own
+/// (`default_client`).
 pub static CLIENT: Mutex<Option<Client>> = Mutex::new(None);
 
 /// The app's UI set (`nsh.json` `"rust"`): the native module the NSH CLI's
@@ -99,23 +105,40 @@ fn native(registry: &mut Registry) {
 }
 
 /// The link for a view nobody set up: the web host starts its own driver and
-/// demo on the page; the terminal host always sets [`CLIENT`] first.
+/// demo on the page. (The terminal host always sets [`CLIENT`] first.)
 #[cfg(target_arch = "wasm32")]
 fn default_client() -> Option<Client> {
     Some(web::start())
 }
 
+/// The app on the terminal: one view that draws the scene the host keeps
+/// ([`term`]). Only the colour scheme is the engine's to change.
 #[cfg(not(target_arch = "wasm32"))]
-fn default_client() -> Option<Client> {
-    None
-}
-
 #[component]
 pub fn App() -> impl IntoElement {
     // The terminal has no packager to read `nsh.json`'s theme: the app
     // installs the Oculus tokens itself, on the engine thread.
-    #[cfg(not(target_arch = "wasm32"))]
     install_theme();
+    let client = CLIENT.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(mut rx) = client.map(|client| client.nav) {
+        spawn(async move {
+            // Applied once per sequence number.
+            let mut applied = 0u64;
+            while let Some(view) = rx.recv().await {
+                let change = view.theme_change;
+                if change.seq != applied {
+                    applied = change.seq;
+                    theme::change(change.choice, change.remember);
+                }
+            }
+        });
+    }
+    nsh_core::prelude::native(term::COMPONENT).size_full()
+}
+
+#[cfg(target_arch = "wasm32")]
+#[component]
+pub fn App() -> impl IntoElement {
     let model = signal(Model::default());
     let window_h = signal(chat::window_height_default());
     // The page's inner height, applied on the engine thread.
