@@ -19,9 +19,9 @@ use uuid::Uuid;
 
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(3);
 /// The composer's placeholder: on screen only when the Chat body is.
-const CHAT_MARK: &str = "Message";
+const CHAT_MARK: &str = "What should we work on?";
 
 /// The view reads a process-wide slot, so the tests run one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -48,6 +48,7 @@ impl Harness {
         }));
         options.cache = CacheOptions::off();
         let mut view = AppView::new(options);
+        teumi_app::term::register(&mut view);
         view.load(Root::of::<App>()).expect("load root");
         view.set_focused(true);
         let term = Terminal::new(TestBackend::new(COLS, ROWS)).expect("terminal");
@@ -184,8 +185,9 @@ fn opening_sessions_shows_the_core_rows_and_refreshes_the_list() {
     let mut h = Harness::new();
     open_sessions(&mut h);
     let screen = h.screen();
-    assert!(screen.contains("router fix \u{b7} running \u{b7} 4 messages"), "{screen}");
-    assert!(screen.contains("Docs pass \u{b7} idle \u{b7} 4 messages"), "{screen}");
+    let row = |title: &str| screen.lines().find(|l| l.contains(title)).unwrap_or_default();
+    assert!(row("router fix").contains("working, 4 messages"), "{screen}");
+    assert!(row("Docs pass").contains("4 messages") && !row("Docs pass").contains("working"));
 }
 
 #[test]
@@ -210,7 +212,7 @@ fn typing_filters_the_rows_case_insensitively() {
     let mut h = Harness::new();
     open_sessions(&mut h);
     h.type_text("DOCS");
-    h.wait_for("filter text", |s| s.contains("filter: DOCS") && !s.contains("router fix"));
+    h.wait_for("filter text", |s| s.contains("\u{276f} DOCS") && !s.contains("router fix"));
     assert!(h.screen().contains("Docs pass"));
 }
 
@@ -219,11 +221,11 @@ fn esc_clears_the_filter_then_closes_the_screen() {
     let mut h = Harness::new();
     open_sessions(&mut h);
     h.type_text("zzz");
-    h.wait_for("no match", |s| s.contains("no sessions match"));
+    h.wait_for("no match", |s| s.contains("No chat fits that."));
     h.key("Escape");
-    h.wait_for("filter cleared", |s| s.contains("router fix") && !s.contains("filter: zzz"));
+    h.wait_for("filter cleared", |s| s.contains("router fix") && !s.contains("zzz"));
     h.key("Escape");
-    h.wait_for("chat again", |s| s.contains(CHAT_MARK) && !s.contains("filter:"));
+    h.wait_for("chat again", |s| s.contains(CHAT_MARK));
 }
 
 #[test]
@@ -231,10 +233,10 @@ fn enter_attaches_the_selected_row_and_returns_to_chat() {
     let mut h = Harness::new();
     open_sessions(&mut h);
     h.key("ArrowDown");
-    h.wait_for("second row selected", |s| s.contains("> Docs pass"));
+    h.wait_for("second row selected", |s| s.contains("\u{276f} Docs pass"));
     h.key("Enter");
     assert_eq!(h.action(), Some(UiAction::Attach(Uuid::from_u128(IDS[1]))));
-    h.wait_for("chat again", |s| s.contains(CHAT_MARK) && !s.contains("filter:"));
+    h.wait_for("chat again", |s| s.contains(CHAT_MARK));
 }
 
 #[test]
@@ -252,18 +254,27 @@ fn settings_shows_the_core_labels_and_enter_on_approval_mode_sends_the_mode() {
     h.push(&fixture());
     h.wait_for("chat", |s| s.contains(CHAT_MARK));
     h.send(key("F2"));
-    h.wait_for("settings", |s| s.contains("approval mode: ask"));
+    h.wait_for("settings", |s| s.contains("Before it acts"));
     let screen = h.screen();
-    for line in ["model: claude-opus-5", "provider: anthropic", "phase: build", "effort: unset"] {
-        assert!(screen.contains(line), "missing {line}\n{screen}");
+    for (label, value) in [
+        ("Model", "Claude Opus 5"),
+        ("From", "Anthropic"),
+        ("Before it acts", "asks first"),
+        ("Given a task, it", "starts right away"),
+        ("Thinking effort", "the model's own"),
+        ("Side panel", "on when the window is wide"),
+        ("Make room now", "sums up the older messages"),
+    ] {
+        let row = screen.lines().find(|line| line.contains(&format!(" {label}  ")));
+        assert!(row.is_some_and(|row| row.contains(value)), "{label}: {value}\n{screen}");
     }
-    assert!(screen.contains("context: ctx 12% (24k/200k)"), "{screen}");
-    assert!(screen.contains("compact"), "{screen}");
     h.key("ArrowDown");
     h.key("ArrowDown");
     // Enter opens the approval mode picker; typing filters it and Enter applies.
     h.key("Enter");
-    h.wait_for("approval mode picker", |s| s.contains("yolo") && s.contains("deny"));
+    h.wait_for("approval mode picker", |s| {
+        s.contains("Work without asking") && s.contains("Only read")
+    });
     h.type_text("yolo");
     h.key("Enter");
     assert_eq!(h.action(), Some(UiAction::SetApprovalMode(ApprovalModeWire::ApproveAll)));
@@ -283,7 +294,7 @@ fn a_secret_is_typed_hidden_and_its_removal_asks() {
     h.key("Enter");
     // The host applies the step that opens the screen.
     assert_eq!(h.action(), None);
-    h.wait_for("the field", |s| s.contains("DEPLOY_TOKEN: commands get this value"));
+    h.wait_for("the field", |s| s.contains("A value for DEPLOY_TOKEN"));
     h.type_text("hunter2x");
     h.wait_for("a masked value", |s| s.contains("\u{2022}") && !s.contains("hunter2x"));
     h.key("Enter");
@@ -294,9 +305,13 @@ fn a_secret_is_typed_hidden_and_its_removal_asks() {
         other => panic!("expected the secret, got {other:?}"),
     }
     assert_eq!(h.action(), None);
-    h.wait_for("the rows", |s| s.contains("> secrets: OLD_TOKEN") && !s.contains("\u{2022}"));
+    h.wait_for("the rows", |s| {
+        s.contains("\u{276f} Secrets for commands")
+            && s.contains("OLD_TOKEN")
+            && !s.contains("\u{2022}")
+    });
     h.key("d");
-    h.wait_for("the question", |s| s.contains("remove secrets: OLD_TOKEN? y / n"));
+    h.wait_for("the question", |s| s.contains("secrets: OLD_TOKEN?   y yes"));
     h.key("y");
     assert_eq!(h.action(), Some(UiAction::ForgetSecret("OLD_TOKEN".into())));
 }
@@ -307,9 +322,9 @@ fn esc_closes_settings() {
     h.push(&fixture());
     h.wait_for("chat", |s| s.contains(CHAT_MARK));
     h.send(key("F2"));
-    h.wait_for("settings", |s| s.contains("approval mode"));
+    h.wait_for("settings", |s| s.contains("Before it acts"));
     h.key("Escape");
-    h.wait_for("chat again", |s| s.contains(CHAT_MARK) && !s.contains("approval mode"));
+    h.wait_for("chat again", |s| s.contains(CHAT_MARK));
 }
 
 /// Review A5 (terminal view): a list longer than its screen scrolls with the
@@ -319,7 +334,7 @@ fn a_long_session_list_scrolls_with_the_selection() {
     let mut h = Harness::new();
     let mut snap = fixture();
     let sessions: Vec<SessionMetaWire> =
-        (0..30u128).map(|n| meta(1000 + n, &format!("session {n:02}"), false)).collect();
+        (0..60u128).map(|n| meta(1000 + n, &format!("session {n:02}"), false)).collect();
     snap.session_rows = sessions.iter().map(|m| session_row(m, false)).collect();
     snap.sessions = sessions;
     h.push(&snap);
@@ -327,11 +342,11 @@ fn a_long_session_list_scrolls_with_the_selection() {
     h.send(ctrl("o"));
     h.wait_for("first rows", |s| s.contains("session 00"));
     assert_eq!(h.action(), Some(UiAction::ListSessions));
-    assert!(!h.screen().contains("session 20"), "row 20 starts off screen");
-    for _ in 0..20 {
+    assert!(!h.screen().contains("session 50"), "row 50 starts off screen");
+    for _ in 0..50 {
         h.send(key("ArrowDown"));
     }
-    h.wait_for("scrolled", |s| s.contains("session 20") && !s.contains("session 00"));
+    h.wait_for("scrolled", |s| s.contains("session 50") && !s.contains("session 00"));
     h.send(key("Enter"));
-    assert_eq!(h.action(), Some(UiAction::Attach(Uuid::from_u128(1020))));
+    assert_eq!(h.action(), Some(UiAction::Attach(Uuid::from_u128(1050))));
 }

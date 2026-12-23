@@ -22,7 +22,7 @@ use teumi_protocol::ModelWire;
 
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The view reads a process-wide slot, so the tests run one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -49,6 +49,7 @@ impl Harness {
         }));
         options.cache = CacheOptions::off();
         let mut view = AppView::new(options);
+        teumi_app::term::register(&mut view);
         view.load(Root::of::<App>()).expect("load root");
         view.set_focused(true);
         let term = Terminal::new(TestBackend::new(COLS, ROWS)).expect("terminal");
@@ -108,7 +109,7 @@ impl Harness {
     /// Waits until the engine has applied `want` as the composer text. The
     /// host routes Enter from that text, so the next key must not race it.
     fn wait_draft(&mut self, want: &str) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
             self.draw();
             if teumi_app::chat::composer_text() == want {
@@ -169,7 +170,7 @@ fn fixture() -> ViewModelSnapshot {
     }
 }
 
-const CHAT_MARK: &str = "Message";
+const CHAT_MARK: &str = "What should we work on?";
 
 /// The next action that matches `want`, skipping others (the picker sends
 /// `ListModels` when it opens).
@@ -213,7 +214,7 @@ fn open_picker(h: &mut Harness) {
     h.send(key("Enter"));
     // The host applies the picker's open step when it drains actions.
     assert_eq!(action_matching(h, |a| *a == UiAction::ListModels), Some(UiAction::ListModels));
-    h.wait_for("model picker", |s| s.contains("gpt-5"));
+    h.wait_for("model picker", |s| s.contains("GPT-5") && s.contains("in use now"));
 }
 
 /// While a model or a provider is being chosen, the status bar names neither
@@ -223,29 +224,21 @@ fn the_bar_names_no_model_while_one_is_being_chosen() {
     use teumi_mobile_core::view::{StatusKind, StatusPart};
     let mut snapshot = catalog();
     snapshot.shown_provider = "anthropic".into();
-    snapshot.status_parts = vec![
-        StatusPart { kind: StatusKind::Model, text: "claude-opus-5".into() },
-        StatusPart { kind: StatusKind::Usage, text: "1234 tok".into() },
-    ];
-    let bar = |screen: &str| {
-        screen.lines().find(|line| line.contains("1234 tok")).unwrap_or_default().to_string()
-    };
+    snapshot.status_parts =
+        vec![StatusPart { kind: StatusKind::Model, text: "claude-opus-5".into() }];
+    let bar = |screen: &str| screen.lines().last().unwrap_or_default().to_string();
     let mut h = Harness::new();
     h.push(&snapshot);
-    h.wait_for("the model on the chat", |s| bar(s).contains("claude-opus-5"));
-    assert!(bar(&h.screen()).contains("anthropic"));
-    for (command, mark) in [("/model", "gpt-5"), ("/auth", "no providers listed yet")] {
+    h.wait_for("the model on the chat", |s| bar(s).contains("Claude Opus 5"));
+    for (command, mark) in [("/model", "Choose a model"), ("/auth", "Your AI accounts")] {
         h.type_text(command);
         h.settle();
         h.send(key("Enter"));
         // The host opens the screen when it drains the view's actions.
         assert!(h.action().is_some(), "{command} asks for its rows");
-        h.wait_for(command, |s| {
-            s.contains(mark) && s.contains("1234 tok") && !bar(s).contains("claude-opus-5")
-        });
-        assert!(!bar(&h.screen()).contains("anthropic"), "{}", bar(&h.screen()));
+        h.wait_for(command, |s| s.contains(mark) && !bar(s).contains("Opus"));
         h.send(key("Escape"));
-        h.wait_for("the chat again", |s| bar(s).contains("claude-opus-5"));
+        h.wait_for("the chat again", |s| bar(s).contains("Claude Opus 5"));
     }
 }
 
@@ -309,8 +302,7 @@ fn ctrl_v_asks_for_a_paste_and_a_staged_image_shows_its_chip() {
         },
     });
     h.push(&snapshot);
-    h.wait_for("chip", |s| s.contains("[img clipboard.png"));
-    assert!(h.screen().contains("2.0 KB"), "{}", h.screen());
+    h.wait_for("chip", |s| s.contains("clipboard.png, 2.0 KB"));
     h.send(key("Backspace"));
     assert_eq!(action_matching(&mut h, |a| *a == UiAction::Detach), Some(UiAction::Detach));
     teumi_app::chat::clear_staged();

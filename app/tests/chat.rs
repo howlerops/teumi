@@ -16,6 +16,7 @@ use teumi_app::{
     clock::Instant as Clock,
     App, CLIENT,
 };
+use teumi_mobile_core::view::{StatusKind, StatusPart};
 use teumi_mobile_core::{
     entry_lines, ConnectionState, DecisionOption, PendingApprovalView, RenderedRow,
     ViewModelSnapshot, DECISION_LABELS,
@@ -24,7 +25,7 @@ use teumi_view::TranscriptEntry;
 
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The view reads a process-wide slot, so the tests run one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -51,12 +52,7 @@ impl Harness {
         }));
         options.cache = CacheOptions::off();
         let mut view = AppView::new(options);
-        // As the real host does: the mascot is a native component.
-        view.register_component(
-            teumi_app::mascot::COMPONENT,
-            teumi_app::mascot::MascotView::factory(),
-        )
-        .expect("register the mascot");
+        teumi_app::term::register(&mut view);
         view.load(Root::of::<App>()).expect("load root");
         view.set_focused(true);
         let term = Terminal::new(TestBackend::new(COLS, ROWS)).expect("terminal");
@@ -70,10 +66,16 @@ impl Harness {
     fn screen(&self) -> String {
         let buf = self.term.backend().buffer();
         buf.content
-            .chunks(COLS as usize)
+            .chunks(buf.area.width as usize)
             .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The rows of the conversation, without the side panel.
+    fn talk(&self) -> Vec<String> {
+        let cut = |line: &str| line.chars().take(80).collect::<String>().trim_end().to_string();
+        self.screen().lines().map(cut).collect()
     }
 
     /// Draws until the screen satisfies `done`, waking on engine commits.
@@ -170,6 +172,8 @@ fn fixture() -> ViewModelSnapshot {
         running: true,
         running_label: "running".into(),
         status_line: "claude-opus-5 \u{b7} 18.4k tok \u{b7} cache 71% \u{b7} ask".into(),
+        status_parts: vec![StatusPart { kind: StatusKind::Model, text: "claude-opus-5".into() }],
+        approval_mode: Some(teumi_mobile_core::ApprovalModeWire::Ask),
         model: "claude-opus-5".into(),
         provider: "anthropic".into(),
         shown_provider: "anthropic".into(),
@@ -205,28 +209,19 @@ fn pending(snapshot: &mut ViewModelSnapshot) {
 }
 
 #[test]
-fn transcript_rows_render_in_order() {
+fn the_conversation_renders_in_order_without_the_routine_model_notes() {
     let mut h = Harness::new();
-    let snapshot = fixture();
-    h.push(&snapshot);
+    h.push(&fixture());
     h.wait_for("task row", |s| s.contains("fix the router crate"));
     let screen = h.screen();
-    let wanted = [
-        "\u{276f} fix the router crate",
-        "Looking at the router now.",
-        "model: claude-opus-5 (default)",
-    ];
-    let mut at = 0;
-    for text in wanted {
-        let found = screen[at..]
-            .find(text)
-            .unwrap_or_else(|| panic!("missing or out of order: {text:?}\n{screen}"));
-        at += found + text.len();
-    }
+    let task = screen.find("\u{258c} fix the router crate").expect("your message on its bar");
+    let answer = screen.find("Looking at the router now.").expect("the answer");
+    assert!(task < answer, "{screen}");
+    assert!(!screen.contains("(default)"), "a routine model note takes no row\n{screen}");
 }
 
 #[test]
-fn assistant_text_is_marked_and_turns_stand_apart() {
+fn turns_and_paragraphs_stand_apart_on_one_text_column() {
     let mut h = Harness::new();
     let mut snapshot = fixture();
     snapshot.running = false;
@@ -238,76 +233,78 @@ fn assistant_text_is_marked_and_turns_stand_apart() {
     h.push(&snapshot);
     h.wait_for("second turn", |s| s.contains("All pass."));
     let screen = h.screen();
-    let lines: Vec<&str> = screen.lines().collect();
+    let lines = h.talk();
     let at = |needle: &str| {
         lines
             .iter()
             .position(|l| l.contains(needle))
             .unwrap_or_else(|| panic!("no {needle:?}\n{screen}"))
     };
-    assert!(
-        lines[at("Looking at the router now.")].contains("\u{25cf} Looking"),
-        "no mark\n{screen}"
-    );
-    assert!(lines[at("All pass.")].starts_with("  All pass."), "not indented\n{screen}");
+    for text in ["fix the router crate", "Looking at the router now.", "All pass."] {
+        let line = &lines[at(text)];
+        assert_eq!(line[..line.find(text).unwrap()].chars().count(), 2, "{text}\n{screen}");
+    }
     let second = at("now the tests");
     assert!(lines[second - 1].trim().is_empty(), "no blank line before the turn\n{screen}");
-    let first = at("fix the router crate");
-    assert!(
-        first == 0 || !lines[first - 1].trim().is_empty(),
-        "blank line before the first turn\n{screen}"
-    );
+    assert!(lines[second + 1].trim().is_empty(), "no blank line after it\n{screen}");
 }
 
+/// The bottom line says what goes on, how to stop it, and at the right edge
+/// who answers and what it may do. The counts are the side panel's.
 #[test]
-fn status_strings_render_verbatim() {
+fn the_bottom_line_says_what_goes_on_and_who_answers() {
     let mut h = Harness::new();
     h.push(&fixture());
-    h.wait_for("status line", |s| {
-        s.contains("claude-opus-5 \u{b7} 18.4k tok \u{b7} cache 71% \u{b7} ask")
+    let foot = |s: &str| s.lines().last().unwrap_or_default().to_string();
+    h.wait_for("the bottom line", |s| {
+        foot(s).contains("Working, ") && foot(s).contains("s   esc stops it")
     });
     let screen = h.screen();
-    for text in ["connected", "anthropic", "running"] {
-        assert!(screen.contains(text), "missing {text:?}\n{screen}");
-    }
+    assert!(foot(&screen).contains("Claude Opus 5, asks first"), "{screen}");
+    assert!(!screen.contains("connected"), "a good connection takes no words\n{screen}");
+    let mut idle = fixture();
+    idle.running = false;
+    h.push(&idle);
+    h.wait_for("the keys", |s| foot(s).contains("enter sends   / commands   @ files   ? keys"));
 }
 
+/// The top line speaks up when something is wrong, without the address.
 #[test]
-fn header_parts_are_separated_not_run_together() {
+fn a_lost_connection_is_named_at_the_top() {
     let mut h = Harness::new();
-    h.push(&fixture());
-    h.wait_for("status bar", |s| s.contains("anthropic \u{b7} connected"));
-    let screen = h.screen();
-    assert!(!screen.contains("anthropicconnected"), "bar parts ran together\n{screen}");
-    assert!(screen.contains(" running 0s \u{2502} claude-opus-5"), "no elapsed time\n{screen}");
-    assert!(screen.contains("connected \u{2502} esc to interrupt"), "no hint last\n{screen}");
+    let mut snapshot = fixture();
+    snapshot.connection = ConnectionState::Disconnected;
+    snapshot.connection_label = "reconnecting in 4s".into();
+    h.push(&snapshot);
+    h.wait_for("the trouble", |s| {
+        s.lines().next().is_some_and(|line| line.trim_end().ends_with("Reconnecting in 4s"))
+    });
 }
 
 #[test]
-fn a_provider_retry_shows_in_the_header() {
+fn a_provider_retry_shows_in_the_bottom_line() {
     let mut h = Harness::new();
     let mut snapshot = fixture();
     snapshot.running_label = "retrying (2), waiting 2s".into();
     h.push(&snapshot);
-    h.wait_for("retry", |s| s.contains("retrying (2), waiting 2s"));
+    h.wait_for("retry", |s| s.contains("Retrying (2), waiting 2s"));
 }
 
 #[test]
-fn status_sits_under_a_framed_composer() {
+fn the_message_box_stands_between_the_talk_and_the_bottom_line() {
     let mut h = Harness::new();
     h.push(&fixture());
-    h.wait_for("status bar", |s| s.contains("anthropic \u{b7} connected"));
+    h.wait_for("status", |s| s.contains("esc stops it"));
     let screen = h.screen();
-    let rows: Vec<&str> = screen.lines().collect();
+    let rows = h.talk();
     let prompt = rows
         .iter()
-        .rposition(|r| r.trim_start().starts_with(teumi_app::chat::PROMPT_GLYPH.trim()))
-        .unwrap_or_else(|| panic!("no prompt row\n{screen}"));
-    let header =
-        rows.iter().position(|r| r.contains("anthropic \u{b7} connected")).expect("status row");
-    assert!(rows[prompt - 1].trim_start().starts_with('\u{2500}'), "no rule above\n{screen}");
-    assert!(rows[prompt + 1].trim_start().starts_with('\u{2500}'), "no rule below\n{screen}");
-    assert!(header > prompt, "status should sit under the composer\n{screen}");
+        .rposition(|r| r.contains("\u{276f} Add something while it works"))
+        .unwrap_or_else(|| panic!("no message box\n{screen}"));
+    // Without the terminal's colours the box is outlined.
+    assert!(rows[prompt - 1].contains('\u{256d}') && rows[prompt + 1].contains('\u{2570}'));
+    assert_eq!(prompt + 3, rows.len(), "the bottom line follows it\n{screen}");
+    assert!(rows[prompt - 2].trim().is_empty(), "no air over the box\n{screen}");
 }
 
 #[test]
@@ -317,28 +314,54 @@ fn the_last_error_is_marked_and_the_last_note_is_not() {
     snapshot.last_note = Some("resumed session".into());
     snapshot.last_error = Some("provider `anthropic` error: connection error".into());
     h.push(&snapshot);
-    h.wait_for("error row", |s| s.contains("provider `anthropic` error"));
+    h.wait_for("error row", |s| s.contains("\u{2717} Provider `anthropic` error"));
     let screen = h.screen();
-    assert!(
-        screen.contains("\u{2717} provider `anthropic` error: connection error"),
-        "error row has no mark\n{screen}"
-    );
-    assert!(!screen.contains("\u{2717} resumed session"), "note marked as an error\n{screen}");
+    assert!(screen.contains("  Resumed session"), "{screen}");
+    assert!(!screen.contains("\u{2717} Resumed session"), "note marked as an error\n{screen}");
 }
 
+/// The question in plain words, then one answer to a row with its key, the
+/// narrowest yes first and chosen.
 #[test]
-fn approval_options_are_spaced_apart() {
+fn an_approval_is_a_question_with_its_answers_under_it() {
     let mut h = Harness::new();
     let mut snapshot = fixture();
     pending(&mut snapshot);
     h.push(&snapshot);
-    h.wait_for("approval labels", |s| s.contains("allow once"));
+    h.wait_for("the answers", |s| s.contains("Yes, this once"));
     let screen = h.screen();
-    assert!(!screen.contains("oncea "), "approval options ran together\n{screen}");
-    assert!(
-        screen.contains("allow once   a allow all   s allow edit for session   n deny"),
-        "{screen}"
-    );
+    let rows: Vec<&str> = screen.lines().collect();
+    let first = rows.iter().position(|r| r.contains("\u{276f} Yes, this once")).expect("chosen");
+    for (n, (text, key)) in [
+        ("Yes, this once", "y"),
+        ("Yes, and don't ask again about edits this session", "s"),
+        ("Yes to everything for the rest of this run", "a"),
+        ("No", "n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = rows[first + n].trim_matches(|c| c == ' ' || c == '\u{2502}');
+        assert!(row.contains(text) && row.ends_with(&format!(" {key}")), "{row:?}\n{screen}");
+    }
+    assert!(screen.contains("Or type what to do instead"), "{screen}");
+    assert!(screen.contains("Waiting for you"), "{screen}");
+}
+
+/// Up, Down and Enter answer it too, and not under a flying hand.
+#[test]
+fn the_arrows_and_enter_answer_an_approval() {
+    let mut h = Harness::new();
+    h.push(&approval_named("req-1"));
+    h.wait_for("the answers", |s| s.contains("\u{276f} Yes, this once"));
+    let shown = Clock::now();
+    assert!(!h.send_at(key("Enter"), shown), "consumed");
+    assert_eq!(h.host.try_action(), None, "it was typed for something else");
+    let later = shown + Duration::from_secs(1);
+    h.send_at(key("ArrowUp"), later);
+    h.wait_for("the last one chosen", |s| s.contains("\u{276f} No"));
+    h.send_at(key("Enter"), later);
+    assert_eq!(h.action(), Some(decide("req-1", 3)));
 }
 
 #[test]
@@ -368,7 +391,7 @@ fn an_approval_far_from_its_deadline_stays_quiet() {
         p.deadline_ms = Some(now + 600_000);
     }
     h.push(&snapshot);
-    h.wait_for("approval", |s| s.contains("allow once"));
+    h.wait_for("approval", |s| s.contains("Yes, this once"));
     assert!(!h.screen().contains("auto-denies"), "{}", h.screen());
 }
 
@@ -387,22 +410,10 @@ fn an_edit_approval_shows_the_change_itself() {
     h.push(&snapshot);
     h.wait_for("diff rows", |s| s.contains("+ let tier = Tier::Strong;"));
     let screen = h.screen();
-    assert!(screen.contains("- let tier = Tier::Cheap;"), "{screen}");
-    let removed = screen.find("- let tier").unwrap();
-    let options = screen.find("allow once").expect("options");
+    assert!(screen.contains("\u{2212} let tier = Tier::Cheap;"), "{screen}");
+    let removed = screen.find("\u{2212} let tier").unwrap();
+    let options = screen.find("Yes, this once").expect("options");
     assert!(removed < options, "the diff should sit above the options\n{screen}");
-}
-
-#[test]
-fn pending_approval_shows_all_three_labels() {
-    let mut h = Harness::new();
-    let mut snapshot = fixture();
-    pending(&mut snapshot);
-    h.push(&snapshot);
-    h.wait_for("approval labels", |s| {
-        s.contains("allow once") && s.contains("allow all") && s.contains("deny")
-    });
-    assert!(h.screen().contains("edit"));
 }
 
 #[test]
@@ -425,11 +436,11 @@ fn a_during_pending_approval_decides_option_one() {
     let mut snapshot = fixture();
     pending(&mut snapshot);
     h.push(&snapshot);
-    h.wait_for("approval", |s| s.contains("allow all"));
+    h.wait_for("approval", |s| s.contains("Yes, this once"));
     // Each answer hides its strip, so every key meets a fresh request.
     for (id, (name, option)) in [("a", 1), ("y", 0), ("s", 2), ("n", 3)].into_iter().enumerate() {
         h.push(&approval_named(&format!("req-{id}")));
-        h.wait_for("approval", |s| s.contains("allow all"));
+        h.wait_for("approval", |s| s.contains("Yes, this once"));
         h.send(key(name));
         assert_eq!(h.action(), Some(decide(&format!("req-{id}"), option)));
     }
@@ -441,8 +452,7 @@ fn the_session_allow_option_names_the_tool() {
     let mut snapshot = fixture();
     pending(&mut snapshot);
     h.push(&snapshot);
-    h.wait_for("session option", |s| s.contains("s allow edit for session"));
-    assert!(h.screen().contains("n deny"), "{}", h.screen());
+    h.wait_for("session option", |s| s.contains("don't ask again about edits this session"));
 }
 
 /// A call that offers to remember its command shows it on a row of its own,
@@ -467,8 +477,7 @@ fn a_command_that_can_be_remembered_is_offered_on_its_own_row() {
     {
         h.push(&offer(id));
         h.wait_for("the offer", |s| {
-            s.contains("c always allow cargo test in this project")
-                && s.contains("for session   n deny")
+            s.contains("Yes, and always allow cargo test in this project") && s.contains("  No ")
         });
         h.send(key(name));
         assert_eq!(
@@ -479,7 +488,7 @@ fn a_command_that_can_be_remembered_is_offered_on_its_own_row() {
     }
     // A call that offers nothing has no such row, and `c` is typed.
     h.push(&approval_named("d"));
-    h.wait_for("four options", |s| s.contains("n deny") && !s.contains("always allow"));
+    h.wait_for("four options", |s| s.contains("Yes, this once") && !s.contains("always allow"));
 }
 
 #[test]
@@ -488,7 +497,7 @@ fn typing_text_during_an_approval_and_enter_denies_and_steers() {
     let mut snapshot = fixture();
     pending(&mut snapshot);
     h.push(&snapshot);
-    h.wait_for("approval", |s| s.contains("type to deny and steer"));
+    h.wait_for("approval", |s| s.contains("Or type what to do instead"));
     // `a`, `s` and `n` are letters of the steer once it has started.
     // One key at a time, as a person types: the router reads the composer
     // text the engine has applied, so each letter waits for the one before.
@@ -511,7 +520,7 @@ fn a_slash_command_during_an_approval_is_still_a_command() {
     let mut snapshot = fixture();
     pending(&mut snapshot);
     h.push(&snapshot);
-    h.wait_for("approval", |s| s.contains("allow all"));
+    h.wait_for("approval", |s| s.contains("Yes, this once"));
     let mut typed = String::new();
     for c in "/help".chars() {
         h.send(key(&c.to_string()));
@@ -563,9 +572,9 @@ fn a_side_conversation_takes_the_words_and_esc_goes_back() {
         waiting: true,
     });
     h.push(&snapshot);
-    h.wait_for("the question", |s| s.contains("not part of the conversation"));
+    h.wait_for("the question", |s| s.contains("not part of the chat"));
     let shown = h.screen();
-    assert!(shown.contains("why") && shown.contains("thinking..."), "{shown}");
+    assert!(shown.contains("why") && shown.contains("Thinking"), "{shown}");
     assert!(!shown.contains("fix the router crate"), "{shown}");
 
     h.type_text("and then");
@@ -613,22 +622,21 @@ fn a_standing_goal_shows_in_the_header() {
     let mut snapshot = fixture();
     snapshot.goal = "ship the parity packet".into();
     h.push(&snapshot);
-    h.wait_for("goal", |s| s.contains("[goal: ship the parity packet]"));
+    h.wait_for("goal", |s| s.contains("Goal: ship the parity packet"));
     snapshot.goal = String::new();
     h.push(&snapshot);
-    h.wait_for("goal cleared", |s| !s.contains("[goal:"));
+    h.wait_for("goal cleared", |s| !s.contains("Goal:"));
 }
 
-/// On a wide terminal a blank session shows Teumi left of the welcome
-/// banner, as half blocks in the sprite's own colors, and the badge leads
-/// the openers row; an unknown width keeps the plain banner.
+/// A blank session on a wide terminal shows Teumi beside the welcome, as half
+/// blocks in the sprite's own colors, and says what happens when you type; a
+/// narrow one keeps the words.
 #[test]
-fn a_blank_wide_session_shows_teumi_beside_the_welcome() {
+fn a_blank_session_shows_teumi_beside_the_welcome() {
     if !teumi_app::mascot::enabled() {
         return; // NO_COLOR: no mascot to look for.
     }
     let mut h = Harness::new();
-    teumi_app::chat::set_term_cols(usize::from(COLS));
     let blank = ViewModelSnapshot {
         connection: ConnectionState::Connected,
         connection_label: "connected".into(),
@@ -638,18 +646,17 @@ fn a_blank_wide_session_shows_teumi_beside_the_welcome() {
     h.push(&blank);
     let half = |l: &str| l.contains('\u{2580}') || l.contains('\u{2584}');
     h.wait_for("teumi beside the welcome", |s| {
-        s.lines().any(|l| half(l) && l.contains("teumi v"))
-            && s.lines().any(|l| half(l) && l.contains("ctrl+o sessions"))
+        s.lines().any(|l| half(l) && l.contains("Say what you want done, in your own words."))
     });
+    assert!(h.screen().contains("/mode ask makes it check with you first."), "{}", h.screen());
     // The diadem's gold, in true color or as its xterm-256 entry.
     let gold = [ratatui::style::Color::Rgb(217, 165, 32), ratatui::style::Color::Indexed(178)];
     let buf = h.term.backend().buffer();
     assert!(buf.content.iter().any(|c| gold.contains(&c.fg)), "no gold cell\n{}", h.screen());
-    teumi_app::chat::set_term_cols(0);
-    h.push(&ViewModelSnapshot { model: "m2".into(), ..blank });
-    h.wait_for("plain banner", |s| {
-        s.contains("teumi v") && !s.lines().any(|l| half(l) && l.contains("teumi v"))
-    });
+    h.term.backend_mut().resize(60, ROWS);
+    h.draw();
+    let narrow: String = h.term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+    assert!(narrow.contains("  Say what you want done, in your own words."), "{narrow}");
 }
 
 #[test]
@@ -664,31 +671,46 @@ fn streaming_text_appears_and_clears() {
     h.wait_for("streaming text cleared", |s| !s.contains("Migrating the router now"));
 }
 
-/// A live turn: two tool rows, the turn summary, one sub-agent row and a note.
+/// A live turn: a step that is done, one that runs, a helper and a note.
 fn live_activity(snapshot: &mut ViewModelSnapshot) {
-    snapshot.turn_summary_line =
-        Some("\u{23fa} 2 tools \u{b7} read \u{d7}1 \u{b7} bash \u{d7}1".into());
-    snapshot.tool_lines =
-        vec!["\u{2713} read \u{2014} 2.1 KB".into(), "\u{25cf} bash \u{2026}".into()];
-    snapshot.subagent_rows =
-        vec!["\u{23f5} [reviewer] running \u{b7} 1 turns \u{b7} 300 tok \u{b7} last: read".into()];
+    let step = |name: &str, title: &str, done| teumi_view::ToolEvent {
+        name: name.into(),
+        title: Some(title.into()),
+        output_lines: 40,
+        done,
+        ..Default::default()
+    };
+    snapshot.live_tools =
+        vec![step("read", "src/router.rs", true), step("bash", "cargo test", false)];
+    snapshot.agents = vec![teumi_mobile_core::view::AgentRowView {
+        id: "a1".into(),
+        label: "reviewer".into(),
+        text: "\u{23f5} [reviewer] running \u{b7} 1 turns".into(),
+        state: teumi_types::AgentState::Running,
+        state_word: "running".into(),
+        running: true,
+        session_id: None,
+    }];
     snapshot.last_note = Some("compacted 12 events: older turns".into());
 }
 
+/// A window too narrow for the panel has the steps in the conversation.
 #[test]
-fn live_tool_strip_swarm_rows_and_notes_render_verbatim() {
+fn live_steps_helpers_and_notes_stand_under_the_talk_in_order() {
     let mut h = Harness::new();
+    h.term.backend_mut().resize(100, ROWS);
     let mut snapshot = fixture();
     live_activity(&mut snapshot);
     h.push(&snapshot);
-    h.wait_for("live activity", |s| s.contains("compacted 12 events"));
+    h.wait_for("the note", |s| s.contains("Compacted 12 events"));
     let screen = h.screen();
     let wanted = [
-        "\u{23fa} 2 tools \u{b7} read \u{d7}1 \u{b7} bash \u{d7}1",
-        "\u{2713} read \u{2014} 2.1 KB",
-        "\u{25cf} bash \u{2026}",
-        "\u{23f5} [reviewer] running \u{b7} 1 turns \u{b7} 300 tok \u{b7} last: read",
-        "compacted 12 events: older turns",
+        "Looking at the router now.",
+        "\u{2713} Read src/router.rs",
+        "Running cargo test",
+        "[reviewer]",
+        "Compacted 12 events: older turns",
+        "Add something while it works",
     ];
     let mut at = 0;
     for text in wanted {
@@ -697,21 +719,32 @@ fn live_tool_strip_swarm_rows_and_notes_render_verbatim() {
             .unwrap_or_else(|| panic!("missing or out of order: {text:?}\n{screen}"));
         at += found + text.len();
     }
+    snapshot.live_tools.clear();
+    snapshot.agents.clear();
+    h.push(&snapshot);
+    h.wait_for("no steps", |s| !s.contains("cargo test") && !s.contains("reviewer"));
 }
 
+/// A wide one has them in the side panel, unless it is turned off.
 #[test]
-fn turn_summary_and_tool_rows_leave_with_the_turn() {
+fn a_wide_window_has_a_side_panel_that_can_be_turned_off() {
     let mut h = Harness::new();
     let mut snapshot = fixture();
     live_activity(&mut snapshot);
     h.push(&snapshot);
-    h.wait_for("live tool rows", |s| s.contains("bash"));
-    snapshot.turn_summary_line = None;
-    snapshot.tool_lines.clear();
-    snapshot.subagent_rows.clear();
-    h.push(&snapshot);
-    h.wait_for("rows cleared", |s| !s.contains("2 tools"));
-    assert!(!h.screen().contains("reviewer"));
+    h.wait_for("the panel", |s| s.contains("Steps in this turn"));
+    let screen = h.screen();
+    let row = |needle: &str| screen.lines().find(|l| l.contains(needle)).unwrap_or_default();
+    assert!(row("Running cargo test").find('\u{2502}').is_some(), "beside a rule\n{screen}");
+    assert!(
+        screen.contains("\u{2713} Read src/router.rs") && screen.contains("Helpers"),
+        "{screen}"
+    );
+    h.type_text("/panel off");
+    h.send(key("Enter"));
+    assert_eq!(h.action(), None, "the host's own");
+    h.wait_for("no panel", |s| !s.contains("Steps in this turn"));
+    assert!(h.screen().contains("Running cargo test"), "{}", h.screen());
 }
 
 #[test]
@@ -805,7 +838,7 @@ fn esc_denies_a_pending_approval_instead_of_interrupting() {
     let mut snapshot = fixture();
     pending(&mut snapshot);
     h.push(&snapshot);
-    h.wait_for("approval", |s| s.contains("allow all"));
+    h.wait_for("approval", |s| s.contains("Yes, this once"));
     h.send(key("Escape"));
     assert_eq!(h.action(), Some(decide("req-1", 3)));
 }
@@ -847,7 +880,7 @@ fn a_decision_key_inside_the_window_is_ignored_and_the_same_key_after_it_decides
     let mut h = Harness::new();
     let shown = Clock::now();
     h.host.push_at(&approval_named("req-1"), shown);
-    h.wait_for("approval", |s| s.contains("allow all"));
+    h.wait_for("approval", |s| s.contains("Yes, this once"));
     // Typed right as the prompt appears: consumed (the view never sees it),
     // and no decision is sent.
     let early = shown + Duration::from_millis(100);
@@ -864,7 +897,7 @@ fn a_queued_approval_gets_its_own_window_and_a_repush_does_not_restart_it() {
     let mut h = Harness::new();
     let first = Clock::now();
     h.host.push_at(&approval_named("req-1"), first);
-    h.wait_for("first approval", |s| s.contains("allow all"));
+    h.wait_for("first approval", |s| s.contains("Yes, this once"));
     // req-1 is answered a second later; req-2 becomes the front prompt.
     let second = first + Duration::from_secs(1);
     h.host.push_at(&approval_named("req-2"), second);
@@ -881,7 +914,7 @@ fn a_new_prompt_restarts_the_window_even_when_the_last_one_was_old() {
     let mut h = Harness::new();
     let first = Clock::now();
     h.host.push_at(&approval_named("req-1"), first);
-    h.wait_for("first approval", |s| s.contains("allow all"));
+    h.wait_for("first approval", |s| s.contains("Yes, this once"));
     assert!(!h.send_at(key("n"), first + Duration::from_secs(5)));
     assert_eq!(h.action(), Some(decide("req-1", 3)));
     // A later prompt with a fresh id, shown at 10 s: a key at 10.1 s is ignored.
@@ -911,7 +944,7 @@ fn ordinary_typing_during_the_window_still_reaches_the_composer() {
     let mut h = Harness::new();
     let shown = Clock::now();
     h.host.push_at(&approval_named("req-1"), shown);
-    h.wait_for("approval", |s| s.contains("allow all"));
+    h.wait_for("approval", |s| s.contains("Yes, this once"));
     assert!(h.send_at(key("x"), shown + Duration::from_millis(10)));
 }
 
@@ -996,18 +1029,19 @@ fn exit_asks_the_host_to_quit() {
 
 #[test]
 fn the_context_gauge_shows_the_warning_mark_at_eighty_percent() {
-    // The core formats the status line, the gauge and its 80 percent warning
-    // (view::context_label, status_line); the app shows the line verbatim.
+    // The core decides when it is time to say so (`StatusKind::ContextHigh`).
     let mut h = Harness::new();
     let mut snapshot = fixture();
-    snapshot.status_line = "claude-opus-5 · 153k tok · ctx 85%! (153k/180k) · ask".into();
+    snapshot.status_parts =
+        vec![StatusPart { kind: StatusKind::ContextHigh, text: "ctx 85%! (153k/180k)".into() }];
     h.push(&snapshot);
-    h.wait_for("the warning gauge in the status line", |s| s.contains("ctx 85%! (153k/180k)"));
+    h.wait_for("the warning gauge in the status line", |s| s.contains("Memory 85%! (153k/180k)"));
     let mut calm = fixture();
-    calm.status_line = "claude-opus-5 · 74k tok · ctx 41% (74k/180k) · ask".into();
+    calm.context_gauge = Some(teumi_protocol::ContextGaugeWire { used: 74_000, window: 180_000 });
     h.push(&calm);
-    h.wait_for("the calm gauge", |s| s.contains("ctx 41% (74k/180k)"));
-    assert!(!h.screen().contains("41%!"));
+    // A calm one is the side panel's to say.
+    h.wait_for("the calm gauge", |s| s.contains("41% full"));
+    assert!(!h.screen().contains("ctx"));
 }
 
 #[test]
@@ -1059,146 +1093,112 @@ fn a_sign_in_fallback_shows_as_a_bold_warning() {
         screen.lines().enumerate().find(|(_, l)| l.contains("could not sign in")).expect("row");
     let start = line[..line.find("claude-opus-5").expect("model")].chars().count();
     let cell = &h.term.backend().buffer().content[row_index * COLS as usize + start];
-    assert!(cell.modifier.contains(ratatui::style::Modifier::BOLD), "not bold\n{screen}");
+    assert_eq!(cell.fg, ratatui::style::Color::Yellow, "not a warning\n{screen}");
 }
 
 #[test]
-fn the_status_bar_is_one_coloured_line_without_the_address() {
-    use teumi_mobile_core::view::{StatusKind, StatusPart};
+fn your_message_and_the_answer_stand_out_from_what_is_said_on_the_way() {
+    use ratatui::style::{Color, Modifier};
+    use teumi_app::term::ink::{set_terminal, Depth};
     let mut h = Harness::new();
-    let mut snapshot = fixture();
-    snapshot.connection_label =
-        "connected \u{b7} ws://127.0.0.1:7699 \u{b7} started by teumi-app".into();
-    snapshot.status_parts = vec![
-        StatusPart { kind: StatusKind::Model, text: "claude-opus-5".into() },
-        StatusPart { kind: StatusKind::Usage, text: "18.4k tok".into() },
-        StatusPart { kind: StatusKind::ContextHigh, text: "ctx 91%! (182k/200k)".into() },
-    ];
-    h.push(&snapshot);
-    h.wait_for("status bar", |s| s.contains("ctx 91%!"));
-    let screen = h.screen();
-    assert!(!screen.contains("ws://"), "address shown\n{screen}");
-    assert!(!screen.contains("started by"), "own-server note shown\n{screen}");
-    let (row_index, line) =
-        screen.lines().enumerate().find(|(_, l)| l.contains("ctx 91%!")).expect("bar row");
-    assert!(line.contains("claude-opus-5 \u{b7} 18.4k tok \u{b7} ctx 91%!"), "{screen}");
-    let cell_at = |needle: &str| {
-        let start = line[..line.find(needle).expect("needle")].chars().count();
-        h.term.backend().buffer().content[row_index * COLS as usize + start].clone()
-    };
-    use ratatui::style::Modifier;
-    assert!(cell_at("claude-opus-5").modifier.contains(Modifier::BOLD), "model not bold");
-    assert!(cell_at("ctx 91%").modifier.contains(Modifier::BOLD), "full context not bold");
-    assert_ne!(cell_at("claude-opus-5").fg, cell_at("18.4k").fg, "segments share one colour");
-}
-
-#[test]
-fn a_turn_opens_on_a_shaded_prompt_and_narration_is_dim_italic() {
-    use ratatui::style::Modifier;
-    let mut h = Harness::new();
+    // A terminal that says what its colours are gets grounds.
+    set_terminal(Depth::True, Some(((22, 24, 29), (214, 214, 214))));
     let mut snapshot = fixture();
     snapshot.running = false;
     snapshot.running_label = "idle".into();
-    snapshot.history.push(row(TranscriptEntry::ToolSummary {
-        line: "\u{23fa} 2 tools \u{b7} read \u{d7}2".into(),
-        events: Vec::new(),
-    }));
+    let event = teumi_view::ToolEvent { name: "read".into(), done: true, ..Default::default() };
+    snapshot
+        .history
+        .push(row(TranscriptEntry::ToolSummary { line: String::new(), events: vec![event] }));
     snapshot.history.push(row(TranscriptEntry::Assistant { text: "The router is fixed.".into() }));
     h.push(&snapshot);
     h.wait_for("answer", |s| s.contains("The router is fixed."));
     let screen = h.screen();
-    let buf = h.term.backend().buffer();
+    let buf = h.term.backend().buffer().clone();
+    set_terminal(Depth::Indexed, None);
     let cell_of = |needle: &str| {
         let (row_index, line) =
             screen.lines().enumerate().find(|(_, l)| l.contains(needle)).expect(needle);
         let start = line[..line.find(needle).expect(needle)].chars().count();
         (row_index, buf.content[row_index * COLS as usize + start].clone())
     };
-    // The prompt is bold on a band that runs past its text.
+    // Your message is bold on a band that runs past its text.
     let (prompt_row, prompt) = cell_of("fix the router crate");
     assert!(prompt.modifier.contains(Modifier::BOLD), "prompt not bold\n{screen}");
-    let band_end = buf.content[prompt_row * COLS as usize + COLS as usize - 2].clone();
-    assert_eq!(band_end.bg, prompt.bg, "band does not span the row\n{screen}");
-    let (_, plain) = cell_of("The router is fixed.");
-    assert_ne!(prompt.bg, plain.bg, "prompt has no band\n{screen}");
-    // Text before the tools is narration; the last text is the answer.
-    let (_, narration) = cell_of("Looking at the router now.");
-    assert!(narration.modifier.contains(Modifier::ITALIC), "narration not italic\n{screen}");
-    assert!(
-        narration.fg != plain.fg || narration.modifier.contains(Modifier::DIM),
-        "narration not dimmed\n{screen}"
-    );
-    assert!(!plain.modifier.contains(Modifier::ITALIC), "answer italic\n{screen}");
+    assert_eq!(buf.content[prompt_row * COLS as usize + 60].bg, prompt.bg, "{screen}");
+    let (_, answer) = cell_of("The router is fixed.");
+    assert_ne!(prompt.bg, answer.bg, "prompt has no band\n{screen}");
+    // Text before the steps is quieter than the answer, which is plain.
+    let (_, said) = cell_of("Looking at the router now.");
+    assert_eq!(answer.fg, Color::Reset);
+    assert_ne!(said.fg, answer.fg, "{screen}");
 }
 
+/// What a finished turn did is one quiet line, and Ctrl+T opens all of it.
 #[test]
-fn a_tool_call_is_a_titled_block_with_folded_output() {
+fn finished_steps_fold_into_one_line() {
     use teumi_view::ToolEvent;
     let mut h = Harness::new();
     let mut snapshot = fixture();
     snapshot.running = false;
     snapshot.running_label = "idle".into();
-    let output: Vec<String> = (1..=5).map(|i| format!("test case {i} ... ok")).collect();
     let events = vec![
         ToolEvent {
             name: "read".into(),
-            bytes: Some(400),
             done: true,
             title: Some("src/router.rs".into()),
-            output: vec!["fn route() {}".into(); 2],
-            output_lines: 40,
-            ms: Some(12),
+            ms: Some(200),
             ..ToolEvent::default()
         },
         ToolEvent {
             name: "bash".into(),
-            bytes: Some(900),
             done: true,
             title: Some("cargo test -p router".into()),
-            output,
-            output_lines: 5,
+            output: vec!["test case 1 ... ok".into()],
             exit: Some(101),
             ms: Some(9_400),
             ..ToolEvent::default()
         },
     ];
-    snapshot.history.push(row(TranscriptEntry::ToolSummary {
-        line: teumi_view::tool_summary_line(&events),
-        events,
-    }));
+    snapshot.history.push(row(TranscriptEntry::ToolSummary { line: String::new(), events }));
+    snapshot.tool_detail = vec!["\u{2717} bash cargo test -p router".into()];
     h.push(&snapshot);
-    h.wait_for("tool blocks", |s| s.contains("cargo test -p router"));
-    let screen = h.screen();
-    assert!(screen.contains("\u{2713} read  src/router.rs \u{b7} 12ms"), "{screen}");
-    assert!(screen.contains("\u{23bf} 40 lines"), "read shows a count\n{screen}");
-    assert!(
-        screen.contains("\u{2717} bash  cargo test -p router \u{b7} exit 101 \u{b7} 9.4s"),
-        "{screen}"
-    );
-    assert!(screen.contains("\u{23bf} test case 1 ... ok"), "{screen}");
-    assert!(screen.contains("test case 3 ... ok"), "{screen}");
-    assert!(!screen.contains("test case 4 ... ok"), "preview not folded\n{screen}");
-    assert!(screen.contains("\u{2026} 2 more lines \u{b7} ctrl+t to open"), "{screen}");
-    assert!(!screen.contains("fn route() {}"), "a read's content is not previewed\n{screen}");
+    h.wait_for("the line", |s| s.contains("2 steps in 9.6s: 1 command, 1 file read, 1 failed"));
+    assert!(!h.screen().contains("test case 1"), "{}", h.screen());
+    let modifiers = Modifiers { ctrl: true, ..Modifiers::default() };
+    h.send(Input::Key { key: "t".into(), modifiers, release: false });
+    h.wait_for("all of it", |s| s.contains("What it did") && s.contains("cargo test -p router"));
 }
 
 #[test]
-fn the_live_todo_list_sits_over_the_composer_with_its_progress() {
+fn the_plan_of_a_running_turn_stays_at_the_end_of_the_talk() {
     let mut h = Harness::new();
+    h.term.backend_mut().resize(100, ROWS);
     let mut snapshot = fixture();
-    snapshot.todo_rows = vec![
-        "Plan 1/3".into(),
-        "  \u{2713} read the router".into(),
-        "  \u{25b8} fix the match arms".into(),
-        "  \u{25cb} run the tests".into(),
-    ];
+    let item = |text: &str, status: &str| teumi_types::PlanItem {
+        text: text.into(),
+        status: status.into(),
+        done_criteria: String::new(),
+    };
+    snapshot.history.push(row(TranscriptEntry::Plan {
+        items: vec![
+            item("read the router", "done"),
+            item("fix the match arms", "active"),
+            item("run the tests", "pending"),
+        ],
+    }));
+    let long = (0..60).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+    snapshot.history.push(row(TranscriptEntry::Assistant { text: long }));
     h.push(&snapshot);
-    h.wait_for("todo list", |s| s.contains("Plan 1/3"));
+    h.wait_for("the plan", |s| s.contains("Plan  1 of 3 done"));
     let screen = h.screen();
     let rows: Vec<&str> = screen.lines().collect();
-    let title = rows.iter().position(|r| r.contains("Plan 1/3")).expect("title");
-    let prompt = rows.iter().position(|r| r.contains("\u{276f} Message")).expect("composer");
-    assert!(title < prompt, "todo list not over the composer\n{screen}");
+    let at = |needle: &str| {
+        rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("{needle}\n{screen}"))
+    };
+    let title = at("Plan  1 of 3 done");
+    assert!(at("line 59") < title && title < at("Add something while it works"), "{screen}");
+    assert!(rows[title + 1].contains("\u{2713} read the router"), "{screen}");
     assert!(rows[title + 2].contains("\u{25b8} fix the match arms"), "{screen}");
     assert!(rows[title + 3].contains("\u{25cb} run the tests"), "{screen}");
 }
@@ -1237,17 +1237,17 @@ fn no_provider_snapshot() -> ViewModelSnapshot {
 }
 
 #[test]
-fn a_server_with_no_provider_opens_the_setup_screen_with_the_one_line_reason() {
+fn a_server_with_no_provider_asks_for_an_account() {
     let mut h = Harness::new();
     h.push(&no_provider_snapshot());
-    h.wait_for("setup screen", |s| s.contains("step 1 of 2"));
+    h.wait_for("setup screen", |s| s.contains("Connect an AI account"));
     let screen = h.screen();
-    assert!(screen.contains("set up teumi - step 1 of 2: choose a provider"), "{screen}");
-    assert!(screen.contains("anthropic: no API key \u{2014} add one below"), "{screen}");
-    assert!(screen.contains("Anthropic (Claude)"), "the provider list: {screen}");
-    assert!(screen.contains("Groq"), "{screen}");
-    assert!(!screen.contains("could not reach"), "{screen}");
-    assert!(!screen.contains("log"), "no pointer to a log file: {screen}");
+    let at = |needle: &str| screen.find(needle).unwrap_or_else(|| panic!("{needle}\n{screen}"));
+    assert!(at("Use a subscription you have") < at("\u{276f} Claude"), "{screen}");
+    assert!(at("Use an API key") < at("Anthropic") && at("Anthropic") < at("Groq"), "{screen}");
+    assert!(screen.contains("esc skips for now"), "{screen}");
+    assert!(!screen.contains("Opus"), "no model is named before there is one: {screen}");
+    assert!(!screen.contains("could not reach") && !screen.contains("log"), "{screen}");
 }
 
 #[test]
@@ -1255,7 +1255,7 @@ fn a_saved_key_moves_setup_to_the_model_step_and_a_pick_lands_in_the_chat() {
     let mut h = Harness::new();
     let mut snapshot = no_provider_snapshot();
     h.push(&snapshot);
-    h.wait_for("step 1", |s| s.contains("step 1 of 2"));
+    h.wait_for("step 1", |s| s.contains("Connect an AI account"));
     // The server saved a key and cleared its no-provider mark.
     snapshot.providers[1].status = "api key".into();
     snapshot.provider_setup = None;
@@ -1276,14 +1276,11 @@ fn a_saved_key_moves_setup_to_the_model_step_and_a_pick_lands_in_the_chat() {
         },
     ];
     h.push(&snapshot);
-    h.wait_for("step 2", |s| s.contains("step 2 of 2"));
+    h.wait_for("step 2", |s| s.contains("You're signed in to Groq"));
     let screen = h.screen();
-    assert!(
-        screen.contains("set up teumi - step 2 of 2: pick the default model for groq"),
-        "{screen}"
-    );
-    assert!(screen.contains("llama-3.3-70b - groq"), "{screen}");
-    assert!(!screen.contains("claude-opus-5 - anthropic"), "other providers hidden\n{screen}");
+    assert!(screen.contains("Which model should answer?"), "{screen}");
+    assert!(screen.contains("llama-3.3-70b"), "{screen}");
+    assert!(!screen.contains("Opus"), "other providers hidden\n{screen}");
 
     h.send(key("Enter"));
     let mut actions = Vec::new();
@@ -1297,7 +1294,7 @@ fn a_saved_key_moves_setup_to_the_model_step_and_a_pick_lands_in_the_chat() {
         }),
         "the pick is saved as the default: {actions:?}"
     );
-    h.wait_for("chat", |s| !s.contains("step 2 of 2"));
+    h.wait_for("chat", |s| s.contains("What should we work on?"));
 }
 
 #[test]
@@ -1305,42 +1302,42 @@ fn the_approval_strip_goes_the_moment_the_decision_is_sent() {
     let mut h = Harness::new();
     let mut snapshot = approval_named("req-1");
     h.push(&snapshot);
-    h.wait_for("approval", |s| s.contains("allow once"));
+    h.wait_for("approval", |s| s.contains("Yes, this once"));
     h.send(key("y"));
     assert_eq!(h.action(), Some(decide("req-1", 0)));
     // No snapshot has arrived since the answer: the strip is already gone.
-    h.wait_for("strip gone", |s| !s.contains("allow once"));
+    h.wait_for("strip gone", |s| !s.contains("Yes, this once"));
     // A second press is dead (the same approval is never counted twice).
     h.send(key("y"));
     assert_eq!(h.host.try_action(), None);
     // The core still lists the request until the server echoes it: the
     // strip stays hidden through that stale snapshot.
     h.push(&snapshot);
-    h.wait_for("still hidden", |s| !s.contains("allow once"));
+    h.wait_for("still hidden", |s| !s.contains("Yes, this once"));
     // The server refused the answer: the core restored the request and set
     // an error, so the strip returns.
     snapshot.last_error = Some("refused".into());
     h.push(&snapshot);
-    h.wait_for("strip back", |s| s.contains("allow once"));
+    h.wait_for("strip back", |s| s.contains("Yes, this once"));
 }
 
 #[test]
 fn the_next_queued_approval_shows_after_the_first_is_answered() {
     let mut h = Harness::new();
     h.push(&approval_named("req-1"));
-    h.wait_for("first", |s| s.contains("allow once"));
+    h.wait_for("first", |s| s.contains("Yes, this once"));
     h.send(key("y"));
     assert_eq!(h.action(), Some(decide("req-1", 0)));
-    h.wait_for("strip gone", |s| !s.contains("allow once"));
+    h.wait_for("strip gone", |s| !s.contains("Yes, this once"));
     h.push(&approval_named("req-2"));
-    h.wait_for("second", |s| s.contains("allow once"));
+    h.wait_for("second", |s| s.contains("Yes, this once"));
 }
 
-/// A transcript of `n` numbered one-line rows.
+/// A transcript of `n` numbered rows.
 fn numbered(n: usize) -> ViewModelSnapshot {
     let mut snapshot = fixture();
-    snapshot.history =
-        (0..n).map(|i| row(TranscriptEntry::Assistant { text: format!("line {i:03}") })).collect();
+    let text = (0..n).map(|i| format!("line {i:03}")).collect::<Vec<_>>().join("\n");
+    snapshot.history = vec![row(TranscriptEntry::Assistant { text })];
     snapshot
 }
 
@@ -1377,11 +1374,16 @@ fn the_wheel_scrolls_the_chat_and_never_touches_the_message_box() {
     let mut h = Harness::new();
     h.push(&numbered(100));
     h.wait_for("the tail", |s| s.contains("line 099"));
+    // Scrolled first: the strip that says how far takes a row of its own.
+    h.host.wheel_steps(1, 3);
+    h.wait_for("scrolled", |s| s.contains("lines above"));
     // A sent message, so that there is something to recall.
     h.type_text("an earlier message");
     h.wait_for("typed", |s| s.contains("an earlier message"));
     h.send(key("Enter"));
     h.wait_for("sent", |s| !s.contains("an earlier message"));
+    h.host.wheel_steps(1, 3);
+    h.wait_for("scrolled", |s| s.contains("lines above"));
     let tail = span(&h.screen());
     h.host.wheel_steps(1, 3);
     h.wait_for("three rows up", |s| span(s).1 == tail.1 - 3);
@@ -1418,7 +1420,7 @@ fn the_wheel_stops_at_the_first_row_and_turns_back_at_once() {
     h.wait_for("the top", |s| span(s).0 == 0);
     h.settle();
     assert_eq!(span(&h.screen()).0, 0);
-    assert!(h.screen().contains("top of session"), "{}", h.screen());
+    assert!(h.screen().contains("The start of the chat"), "{}", h.screen());
     // The first step down moves the view: nothing past the top was counted.
     h.host.wheel_steps(-1, 3);
     h.settle();
@@ -1476,7 +1478,7 @@ fn another_session_opens_at_its_newest_row() {
 fn the_wheel_moves_the_open_screen_and_not_the_chat_behind_it() {
     let mut h = Harness::new();
     let mut snapshot = numbered(100);
-    snapshot.tool_detail = (0..40).map(|i| format!("tool row {i:02}")).collect();
+    snapshot.tool_detail = (0..60).map(|i| format!("tool row {i:02}")).collect();
     h.push(&snapshot);
     h.wait_for("the tail", |s| s.contains("line 099"));
     // Help: the rows move, and stop at both ends.
@@ -1496,8 +1498,9 @@ fn the_wheel_moves_the_open_screen_and_not_the_chat_behind_it() {
     // The tool panel: it opens at the newest row.
     let modifiers = Modifiers { ctrl: true, ..Modifiers::default() };
     h.send(Input::Key { key: "t".into(), modifiers, release: false });
-    h.wait_for("the panel", |s| s.contains("tool row 39"));
+    h.wait_for("the panel", |s| s.contains("tool row 59"));
     h.host.wheel_steps(3, 3);
-    h.wait_for("older tool rows", |s| s.contains("tool row 19") && !s.contains("tool row 39"));
-    assert!(h.screen().contains("line 099"), "the chat moved behind the panel");
+    h.wait_for("older tool rows", |s| s.contains("tool row 20") && !s.contains("tool row 59"));
+    h.send(key("Escape"));
+    h.wait_for("the chat where it was", |s| s.contains("line 099"));
 }

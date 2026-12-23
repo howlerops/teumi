@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The host's next action, polled for up to [`TIMEOUT`]: the action is
 /// produced on the driver's side, so one read can race under load.
@@ -41,7 +41,7 @@ fn poll_action(mut next: impl FnMut() -> Option<UiAction>) -> Option<UiAction> {
     }
 }
 /// The composer's placeholder: on screen only when the Chat body is.
-const CHAT_MARK: &str = "Message";
+const CHAT_MARK: &str = "What should we work on?";
 
 /// The view reads a process-wide slot, so the tests run one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -68,6 +68,7 @@ impl Harness {
         }));
         options.cache = CacheOptions::off();
         let mut view = AppView::new(options);
+        teumi_app::term::register(&mut view);
         view.load(Root::of::<App>()).expect("load root");
         view.set_focused(true);
         let term = Terminal::new(TestBackend::new(COLS, ROWS)).expect("terminal");
@@ -287,7 +288,7 @@ fn f1_and_a_question_mark_open_help_and_esc_closes_it() {
     h.key("Tab");
     h.wait_for("commands tab", |s| s.contains("/model [name]"));
     h.key("Tab");
-    h.wait_for("shortcuts tab", |s| s.contains("ctrl+o"));
+    h.wait_for("shortcuts tab", |s| s.contains("alt+p or f3"));
     h.key("Escape");
     h.wait_for("chat again", |s| s.contains(CHAT_MARK) && !s.contains("Shortcuts"));
 
@@ -303,14 +304,12 @@ fn model_picker_filters_and_enter_switches_the_model() {
     h.type_text("/model");
     h.key("Enter");
     assert_eq!(poll_action(|| h.action()), Some(UiAction::ListModels));
-    h.wait_for("picker rows", |s| s.contains("claude-haiku-5-5 (recommended cheap)"));
+    h.wait_for("picker rows", |s| s.contains("Claude Haiku 5.5"));
     h.type_text("haiku");
-    h.wait_for("filtered", |s| {
-        s.contains("filter: haiku") && !s.contains("claude-opus-5 (recommended")
-    });
+    h.wait_for("filtered", |s| s.contains("\u{276f} haiku") && !s.contains("Claude Sonnet 5"));
     h.key("Enter");
     assert_eq!(h.action(), Some(UiAction::SelectModel("claude-haiku-5-5".into())));
-    h.wait_for("chat again", |s| s.contains(CHAT_MARK) && !s.contains("filter:"));
+    h.wait_for("chat again", |s| s.contains(CHAT_MARK));
 }
 
 #[test]
@@ -319,15 +318,13 @@ fn esc_clears_the_model_filter_before_closing_the_picker() {
     h.type_text("/model");
     h.key("Enter");
     assert_eq!(poll_action(|| h.action()), Some(UiAction::ListModels));
-    h.wait_for("picker", |s| s.contains("claude-opus-5 (current)"));
+    h.wait_for("picker", |s| s.contains("in use now"));
     h.type_text("zz");
-    h.wait_for("no match", |s| s.contains("filter: zz"));
+    h.wait_for("no match", |s| s.contains("No model fits that."));
     h.key("Escape");
-    h.wait_for("filter cleared", |s| {
-        !s.contains("filter: zz") && s.contains("claude-opus-5 (current)")
-    });
+    h.wait_for("filter cleared", |s| s.contains("Type to search") && s.contains("in use now"));
     h.key("Escape");
-    h.wait_for("chat", |s| s.contains(CHAT_MARK) && !s.contains("filter:"));
+    h.wait_for("chat", |s| s.contains(CHAT_MARK));
 }
 
 #[test]
@@ -337,13 +334,13 @@ fn delete_asks_inline_then_y_sends_the_delete_and_n_cancels() {
     assert_eq!(h.action(), Some(UiAction::ListSessions));
     h.wait_for("sessions", |s| s.contains("router fix"));
     h.key("d");
-    h.wait_for("confirmation", |s| s.contains("delete router fix? y / n"));
+    h.wait_for("confirmation", |s| s.contains("Delete router fix?   y yes"));
     h.key("n");
-    h.wait_for("cancelled", |s| !s.contains("delete router fix?"));
+    h.wait_for("cancelled", |s| !s.contains("Delete router fix?"));
     assert_eq!(h.action(), None);
 
     h.key("d");
-    h.wait_for("confirmation again", |s| s.contains("delete router fix? y / n"));
+    h.wait_for("confirmation again", |s| s.contains("Delete router fix?   y yes"));
     h.key("y");
     assert_eq!(h.action(), Some(UiAction::DeleteSession(Uuid::from_u128(IDS[0]))));
     assert_eq!(h.action(), Some(UiAction::ListSessions));
@@ -353,10 +350,11 @@ fn delete_asks_inline_then_y_sends_the_delete_and_n_cancels() {
 fn the_agent_screen_steers_and_kills_with_confirmation() {
     let mut h = chat_with(vec![agent(AgentState::Running)]);
     h.ctrl_key("a");
-    h.wait_for("agent screen", |s| s.contains("[reviewer] running"));
+    h.wait_for("agent screen", |s| {
+        s.contains("[reviewer]") && s.contains("Type to tell it something")
+    });
     h.type_text("focus on tests");
     h.wait_for("typed", |s| s.contains("focus on tests"));
-    eprintln!("DBG\n{}", h.screen());
     h.key("Enter");
     assert_eq!(
         h.action(),
@@ -364,7 +362,7 @@ fn the_agent_screen_steers_and_kills_with_confirmation() {
     );
 
     h.key("k");
-    h.wait_for("kill confirmation", |s| s.contains("kill reviewer? y / n"));
+    h.wait_for("kill confirmation", |s| s.contains("Kill reviewer?   y yes"));
     h.key("y");
     assert_eq!(h.action(), Some(UiAction::KillAgent(AGENT.into())));
 }
@@ -373,12 +371,14 @@ fn the_agent_screen_steers_and_kills_with_confirmation() {
 fn an_ended_agent_keeps_its_row_and_offers_no_kill() {
     let mut h = chat_with(vec![agent(AgentState::Running)]);
     h.ctrl_key("a");
-    h.wait_for("agent screen", |s| s.contains("[reviewer] running"));
+    h.wait_for("agent screen", |s| {
+        s.contains("[reviewer]") && s.contains("Type to tell it something")
+    });
     h.push(&fixture(vec![agent(AgentState::Killed)]));
-    h.wait_for("final row", |s| s.contains("killed (ended)"));
+    h.wait_for("final row", |s| s.contains("It is done."));
     h.key("k");
     assert_eq!(h.action(), None);
-    assert!(!h.screen().contains("kill reviewer?"), "{}", h.screen());
+    assert!(!h.screen().contains("Kill reviewer?"), "{}", h.screen());
     h.key("Escape");
     h.wait_for("chat", |s| s.contains(CHAT_MARK));
 }
@@ -388,15 +388,17 @@ fn o_opens_an_ended_agents_own_session() {
     let child = Uuid::from_u128(0xc1);
     let mut h = chat_with(vec![agent(AgentState::Running)]);
     h.ctrl_key("a");
-    h.wait_for("agent screen", |s| s.contains("[reviewer] running"));
+    h.wait_for("agent screen", |s| {
+        s.contains("[reviewer]") && s.contains("Type to tell it something")
+    });
     // While it runs, `o` is steer text, not the open control.
     let running =
         AgentRowView { session_id: Some(child.to_string()), ..agent(AgentState::Running) };
     h.push(&fixture(vec![running]));
-    assert!(!h.screen().contains("open transcript"), "{}", h.screen());
+    assert!(!h.screen().contains("opens its own chat"), "{}", h.screen());
     let ended = AgentRowView { session_id: Some(child.to_string()), ..agent(AgentState::Done) };
     h.push(&fixture(vec![ended]));
-    h.wait_for("open hint", |s| s.contains("o open transcript"));
+    h.wait_for("open hint", |s| s.contains("o opens its own chat"));
     h.key("o");
     assert_eq!(h.action(), Some(UiAction::Attach(child)));
 }
@@ -412,5 +414,7 @@ fn ctrl_a_without_agents_does_nothing() {
 /// The `/compact` suggestion row: its command and description on one line
 /// (the terminal aligns them in two columns).
 fn compact_row(screen: &str) -> bool {
-    screen.lines().any(|l| l.contains("/compact") && l.contains("compact this session"))
+    screen
+        .lines()
+        .any(|l| l.contains("/compact") && l.to_lowercase().contains("compact this session"))
 }

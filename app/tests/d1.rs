@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The view reads a process-wide slot, so the tests run one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -51,6 +51,7 @@ impl Harness {
         }));
         options.cache = CacheOptions::off();
         let mut view = AppView::new(options);
+        teumi_app::term::register(&mut view);
         view.load(Root::of::<App>()).expect("load root");
         view.set_focused(true);
         let term = Terminal::new(TestBackend::new(COLS, ROWS)).expect("terminal");
@@ -86,7 +87,7 @@ impl Harness {
 
     /// Waits until the screen shows `what`, waking on engine commits.
     fn settle_on(&mut self, what: &str) {
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + Duration::from_secs(3);
         loop {
             self.draw();
             if self.screen().contains(what) {
@@ -111,7 +112,7 @@ impl Harness {
     /// Waits until the engine has applied `want` as the composer text. The
     /// host routes Enter from that text, so the next key must not race it.
     fn wait_draft(&mut self, want: &str) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
             self.draw();
             if teumi_app::chat::composer_text() == want {
@@ -188,7 +189,7 @@ fn ctrl_t_opens_the_tool_panel_with_the_snapshot_rows_and_esc_closes_it() {
     let open = h.screen();
     assert!(open.contains("\u{2713} read \u{2014} 2.1 KB"), "{open}");
     assert!(open.contains("\u{25cf} bash ls"), "{open}");
-    assert!(open.contains("\u{23fa} 2 tools"), "the title is the snapshot's: {open}");
+    assert!(open.contains("What it did"), "{open}");
     h.send(key("Escape"));
     h.settle();
     assert!(!h.screen().contains("bash ls"), "esc closes the panel");
@@ -197,17 +198,17 @@ fn ctrl_t_opens_the_tool_panel_with_the_snapshot_rows_and_esc_closes_it() {
 #[test]
 fn the_panel_pages_and_jumps_with_the_transcript_keys() {
     let mut h = Harness::new();
-    let rows: Vec<String> = (0..30).map(|i| format!("row {i:02}")).collect();
+    let rows: Vec<String> = (0..60).map(|i| format!("row {i:02}")).collect();
     h.host.push(&snapshot_with_tools(rows));
     h.settle();
     h.send(ctrl("t"));
     h.settle();
     let open = h.screen();
-    assert!(open.contains("row 29") && !open.contains("row 00"), "opens at the newest row");
+    assert!(open.contains("row 59") && !open.contains("row 00"), "opens at the newest row");
     h.send(key("Home"));
     h.settle();
     let top = h.screen();
-    assert!(top.contains("row 00") && !top.contains("row 29"), "home jumps to the top");
+    assert!(top.contains("row 00") && !top.contains("row 59"), "home jumps to the top");
     h.send(key("PageDown"));
     h.settle();
     assert!(h.screen().contains("row 10"), "pgdn moves a page");
@@ -233,7 +234,7 @@ fn connected(h: &mut Harness) {
         connection_label: "connected".into(),
         ..Default::default()
     });
-    h.settle_on("connected");
+    h.settle_on("enter sends");
 }
 
 #[test]
@@ -263,7 +264,7 @@ fn at_completion_lists_workspace_files_and_tab_splices_the_path() {
     h.settle();
     assert!(h.screen().contains("Cargo"), "typed: {}", h.screen());
     let shown = h.screen();
-    assert!(shown.contains("@Cargo.toml"), "{shown}");
+    assert!(shown.contains("\u{276f} Cargo.toml"), "{shown}");
     h.send(key("Tab"));
     h.settle();
     h.send(key("Enter"));
