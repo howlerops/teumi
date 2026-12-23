@@ -78,6 +78,16 @@ pub const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
         include_str!("skills/generative-ui.md"),
     ),
     (
+        "web-page",
+        "make a page to look at or share: a report, a dashboard, a demo",
+        include_str!("skills/web-page.md"),
+    ),
+    (
+        "guided-goal",
+        "ask the user a few questions, then write the goal that a long run works toward",
+        include_str!("skills/guided-goal.md"),
+    ),
+    (
         "simplify",
         "make the changed code smaller and clearer without changing what it does",
         include_str!("skills/simplify.md"),
@@ -101,6 +111,11 @@ pub const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
         "learn",
         "turn what worked in this session into a skill for next time",
         include_str!("skills/learn.md"),
+    ),
+    (
+        "new-workflow",
+        "write a script that drives many agents, to run with /workflow",
+        include_str!("skills/new-workflow.md"),
     ),
 ];
 

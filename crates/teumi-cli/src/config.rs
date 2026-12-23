@@ -131,6 +131,9 @@ pub struct Config {
     /// docs/HANDOFF.md.
     #[serde(default)]
     pub handoff: Option<HandoffConfig>,
+    /// `[cloud]`: your bridge.
+    #[serde(default)]
+    pub cloud: Option<CloudConfig>,
     /// Set by the loader, never read from the file: why a config file that
     /// exists could not be used (the text names the file and the parse
     /// error). The other fields are then defaults plus the environment
@@ -283,6 +286,15 @@ impl PermissionsConfig {
 pub struct HandoffConfig {
     pub carrier: Option<String>,
     pub furrow_store: Option<String>,
+}
+
+/// `[cloud]` section. The tokens the bridge asks for are never read from here:
+/// they come from the environment (docs/CONFIG.md).
+#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+pub struct CloudConfig {
+    /// The bridge's address (`wss://bridge.example.com`), where `/share`
+    /// publishes.
+    pub bridge: Option<String>,
 }
 
 /// `[sessions]` section (Phase 6a). `ttl_days` enables auto-vacuum at
@@ -620,6 +632,9 @@ pub struct VerifyConfig {
     /// spec-driven runs ([`teumi_core::SpecChecks`]).
     #[serde(default)]
     pub spec_checks: Option<SpecChecksSetting>,
+    /// `false`: a run is not sent back to what looks like a shortcut.
+    #[serde(default)]
+    pub corners: Option<bool>,
 }
 
 /// `[verify] spec_checks` value; `true` means `"auto"`, `false` `"off"`.

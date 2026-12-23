@@ -4,7 +4,9 @@
 // the container worker's /wake and /stop with WAKE_TOKEN. Nothing here is
 // browser-facing: run rows never carry a token.
 
+import type { Directory, GithubAccountRow, RunRow, ScheduleRow } from "./directory";
 import { REPO_RE, isLoopback } from "./github";
+import { openValue } from "./vault";
 
 export const RUN_ID_RE = /^[a-z0-9-]{1,64}$/;
 export const RUN_STATES = ["starting", "running", "sleeping", "stopped", "failed"] as const;
@@ -12,6 +14,8 @@ export const RUN_STATES = ["starting", "running", "sleeping", "stopped", "failed
 // no "..", at most 200 characters. The empty string means "not given".
 const REF_RE = /^[A-Za-z0-9._/-]{1,200}$/;
 const CONTAINER_CALL_MS = 10 * 1000;
+// A stop lets the run hand its session off before the container ends.
+const STOP_CALL_MS = 60 * 1000;
 // A status poll rides on the run list, so it gives up sooner than a wake.
 const STATUS_CALL_MS = 4 * 1000;
 
@@ -20,17 +24,7 @@ export interface RunsEnv {
   CONTAINER_URL?: string;
   WAKE_TOKEN?: string;
   HOST_TOKEN?: string;
-}
-
-export interface RunRow {
-  id: string;
-  repo: string;
-  account_id: string;
-  branch: string;
-  state: string;
-  reason: string | null;
-  created_at: number;
-  session_id: string | null;
+  VAULT_KEY?: string;
 }
 
 // The container worker's base URL, or null when it is not usable. https only;
@@ -66,8 +60,11 @@ export function runEnvironment(
   row: { repo: string; branch: string },
   gitToken: string,
   handoffRef: string,
+  task = "",
 ): Record<string, string> {
   return {
+    // Left out when empty: a container worker from before tasks refuses it.
+    ...(task === "" ? {} : { task }),
     run_id: runId,
     bridge_url: bridgeUrl,
     host_token: hostToken,
@@ -97,7 +94,7 @@ export async function containerPost(
       },
       body: JSON.stringify(body),
       redirect: "manual",
-      signal: AbortSignal.timeout(CONTAINER_CALL_MS),
+      signal: AbortSignal.timeout(path === "/stop" ? STOP_CALL_MS : CONTAINER_CALL_MS),
     });
   } catch {
     return { ok: false, reason: "container did not answer" };
@@ -133,4 +130,96 @@ export async function containerRunning(env: RunsEnv, base: string, runId: string
   } catch {
     return null;
   }
+}
+
+// The run routes' config, or null: CONTAINER_URL (https), WAKE_TOKEN, HOST_TOKEN.
+export type RunsConfig = RunsEnv & { base: string; hostToken: string };
+export function runsConfig(env: RunsEnv): RunsConfig | null {
+  const base = containerBase(env);
+  if (base === null || !env.HOST_TOKEN) return null;
+  return { ...env, base, hostToken: env.HOST_TOKEN };
+}
+
+// The GitHub token of an account, or null when the row cannot be opened.
+export async function unsealGithubToken(env: RunsEnv, row: GithubAccountRow): Promise<string | null> {
+  if (!env.VAULT_KEY) return null;
+  try {
+    return await openValue(env.VAULT_KEY, row.id, { nonce: new Uint8Array(row.nonce), ciphertext: new Uint8Array(row.ciphertext) });
+  } catch {
+    return null;
+  }
+}
+
+// The parts of the Directory these use, called on the object itself or on a
+// stub of it.
+type Runs = Pick<Directory, "putRun" | "setRunState">;
+
+// What a new run starts from. "" where it was not given.
+export type RunStart = { repo: string; branch: string; handoff_ref: string; task: string };
+
+// Stores a run and wakes its container. A failed wake is on the row.
+export async function launchRun(
+  config: RunsConfig,
+  dir: Runs,
+  origin: string,
+  account: GithubAccountRow,
+  token: string,
+  start: RunStart,
+  now: number,
+): Promise<string> {
+  const run: RunRow = {
+    id: crypto.randomUUID(),
+    repo: start.repo,
+    account_id: account.id,
+    branch: start.branch,
+    state: "starting",
+    reason: null,
+    created_at: now,
+    session_id: null,
+    handoff_ref: start.handoff_ref,
+  };
+  await dir.putRun(run);
+  const wake = await containerPost(config, config.base, "/wake",
+    runEnvironment(run.id, origin, config.hostToken, run, token, run.handoff_ref, start.task));
+  if (!wake.ok) await dir.setRunState(run.id, "failed", "wake failed: " + wake.reason);
+  return run.id;
+}
+
+// The task a run starts with: text of at most 8000 characters.
+export const TASK_MAX = 8000;
+export function validTask(value: unknown): value is string {
+  return typeof value === "string" && value.length <= TASK_MAX && !value.includes("\u0000");
+}
+
+// --- schedules ---
+
+export const SCHEDULE_LIMIT = 20;
+const DAY_MINUTES = 24 * 60;
+
+export function validZone(zone: string): boolean {
+  try { new Intl.DateTimeFormat("en", { timeZone: zone }); return true; } catch { return false; }
+}
+
+// What the clocks of `zone` are ahead of UTC at `at`, in milliseconds.
+function zoneOffset(at: number, zone: string): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: zone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric",
+    hour: "numeric", minute: "numeric", second: "numeric",
+  }).formatToParts(new Date(at));
+  const n = (type: string) => Number(parts.find((p) => p.type === type)?.value);
+  const local = Date.UTC(n("year"), n("month") - 1, n("day"), n("hour"), n("minute"), n("second"));
+  return local - Math.floor(at / 1000) * 1000;
+}
+
+// The first firing after `now`; null for a schedule that fires once. Whole
+// days keep their time on the clock of the schedule's zone when it moves.
+export function nextAt(row: Pick<ScheduleRow, "next_at" | "every_minutes" | "zone">, now: number): number | null {
+  if (row.every_minutes === null) return null;
+  const step = row.every_minutes * 60 * 1000;
+  let next = row.next_at + Math.max(1, Math.floor((now - row.next_at) / step) + 1) * step;
+  if (row.every_minutes % DAY_MINUTES === 0) {
+    next += zoneOffset(row.next_at, row.zone) - zoneOffset(next, row.zone);
+    if (next <= now) next += step;
+  }
+  return next;
 }

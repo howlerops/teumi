@@ -194,10 +194,10 @@ failed rename puts back whatever was already swapped, so an upgrade never leaves
 The archive is checked against the release's `SHA256SUMS` (SHA-256) before anything
 is extracted or replaced; a missing manifest, a missing entry, a malformed manifest or
 a digest mismatch aborts the upgrade and leaves the installed binaries untouched.
-This catches a corrupted or truncated download and an archive replaced without the
-manifest changing. It does NOT protect against an attacker who can replace both the
-archive and `SHA256SUMS` in the release; that needs signed releases, which this project
-does not have yet. The same checks hold for an update that downloads itself. Downgrades are refused, and redirects are followed only to https.
+`SHA256SUMS` in turn has to be signed with the key the running `teumi` knows, so that
+whoever can change a release's files still cannot get them installed; `install.sh` checks
+the same signature where `ssh-keygen` is there. v0.1.8 and older are not signed and do not
+check. How the key is kept: [docs/RELEASING.md](docs/RELEASING.md). The same checks hold for an update that downloads itself. Downgrades are refused, and redirects are followed only to https.
 When the latest release is the version already running but `teumi-app-tui` cannot
 be found, `teumi upgrade` installs that release again to repair the install.
 
@@ -432,15 +432,24 @@ teumi auth add|login|set|status|logout
                                 # provider credentials (API keys + OAuth);
                                 #   auth set <provider> reads the key from
                                 #   stdin when the key arg is omitted or '-'
+teumi workflow                 # list the workflows; the app runs them (see below)
+teumi agent "<task>" [--with FILE] [--tools a,b]
+                                # in a workflow's script: one agent's answer
 teumi mcp info <name>          # tools with schema costs, resources, prompts
 teumi mcp read <name> <uri>    # read one resource from a configured server
 teumi eval [--models a,b] [--filter TEXT] [--suite mini|edit|long]
             [--arms default,single,routed,pair,pair-fresh] [--repeats N]
                                 # mini-swe evals: verifier-scored task suite
+teumi eval review [--cases N] [--rules FILE] [--max-usd USD]
+                                # does /review find this repo's past bugs?
+                                #   without --max-usd it only lists them
+teumi eval climb <PROMPT> (--cases FILE [--judge CMD] | --review [N]) --max-usd USD [--rounds N]
+                                # improve a prompt against a score
 teumi router eval              # score the model router offline
 teumi bench [--models a,b] [--list] [--delay-ms N] [--json PATH]
                                 # compare models on the fixed task suite
 teumi usage [--last N]         # aggregate token/cost/cache-hit dashboard; subagent rows (the pair partner) priced at their own model, with a lead vs subagents split
+teumi report                   # how the last week went: what repeats, fails and costs
 teumi sessions [list]          # stored sessions with tokens + est. cost
 teumi sessions vacuum --older-than-days N [--dry-run]
                                   # delete stale sessions ([sessions] ttl_days in config)
@@ -485,6 +494,64 @@ for any team whose process has exited (identified by a marker file, never a
 delegate or user worktree). Its `team/<id>` branch is kept, since it holds work
 nobody landed; delete it with `git branch -D team/<id>` once you no longer want it.
 
+## Workflows
+
+A workflow is a script that drives many agents: work that repeats over a list,
+parts that can run side by side, a second agent that checks the first. Any
+script in `.teumi/workflows/` (this project) or `~/.teumi/workflows/`
+(everywhere) is one, in any language; its first comment line is what
+`/workflow` lists it with. Start it with `/workflow <name> <arguments>`, or any
+script by its path: `/workflow scripts/audit.sh src`.
+
+```sh
+# Look for missing tests, one agent per folder
+for dir in "$@"; do
+  teumi agent --name "$dir" --agent explore \
+    "Which public functions in $dir have no test? One per line, or NONE." > "/tmp/$$.${dir##*/}" &
+done
+wait
+cat /tmp/$$.* | teumi agent --tools "" --with - "Which five matter most, and why?"
+```
+
+`teumi agent "<task>"` runs one agent on the session's model, waits, and prints
+its answer; it fails when there is none. `--agent` picks one of `/agent`'s,
+`--tools read,grep` narrows its tools (`""`: none), `--with <file>` gives it a
+file to read first (`-`: the standard input), `--budget` caps its tokens (100k
+unless set) and `--name` names its row. Eight work at once, the others wait, and
+one workflow may start 200.
+
+The script runs in the background, in the project's folder; `/tasks` shows and
+stops it, and its agents stop with it. You can go on talking to the agent, which
+hears what the script printed last when it ends. `/new-workflow <what it should
+do>` has the agent write one. The one that comes with Teumi is `research`
+(`/research <question>`); a `research` of your own takes its place.
+
+## Cloud runs
+
+`/cloud <task>` works on a task in a container of its own in your Cloudflare
+account, on this repository, also while this computer is off. Several can go on
+at once. `/cloud` lists them, with links to follow and steer them in the portal.
+
+- `/cloud move` sends this session there with your changes, commits you have not
+  pushed included; `/cloud move: <message>` has it go on with that message.
+  Meanwhile the session here is read-only.
+- `/cloud back` stops the run and brings the session home: the conversation, the
+  files, and the commits onto your branch. `/cloud back <run>` does it for any
+  run on this repository. It refuses to write over changes that are only here.
+- `/cloud schedule daily 9:00 <task>` starts a new run by itself, at the times
+  `/schedule` takes. `/cloud schedule off <id>` ends that.
+
+A run clones from GitHub and leaves its work, conversation included, on the
+branches `modron/handoff/<id>` there. On a public repository anyone could read
+that, so `/cloud` asks for `--public` first. A run ends by itself ten minutes
+after its last work, because a container costs money while it runs; its session
+stays, and `/cloud wake <run>` or `/cloud back` goes on with it.
+
+It needs your bridge (`[cloud] bridge` in config.toml) with its cloud container
+([cloud/container](cloud/container)), `TEUMI_HOST_TOKEN` in
+`~/.config/teumi/env`, and in the portal a GitHub token that may write to the
+repository and a provider key.
+
 ## Handoff between hosts
 
 `teumi handoff export` moves one session from this host to another: it
@@ -501,7 +568,9 @@ switching branches, and restores the log. The cloud container accepts
 ## Memory, caching, compaction
 
 - **Memory (two tiers):** the workspace's `AGENTS.md` is loaded into the system prompt,
-  or `CLAUDE.md` when there is no `AGENTS.md`. The agent can persist durable facts with the
+  or `CLAUDE.md` when there is no `AGENTS.md`. Rules that need no place there go into
+  `.teumi/rules/*.md`: the agent hears of one only when it breaks it
+  ([docs/CONFIG.md](docs/CONFIG.md)). The agent can persist durable facts with the
   `remember` tool (available on demand), and every later session in the same workspace
   sees them. Memory is inspectable and forgettable (`teumi memory ...`), so nothing is silent.
   The file tools refuse to write `AGENTS.md`, `CLAUDE.md` and `.teumi/`; only a run you start
@@ -633,14 +702,17 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/rewind` | go back to before one of your messages: the conversation, the files or both, shell edits included. The message returns to the composer. What you leave stays in the list (also `/undo`, `/tree`) |
   | `/btw <question>` | ask on the side, also while a run goes on: answered from the conversation, never part of it. Enter asks on, Esc goes back, bare `/btw` reopens it |
   | `/subtask <task>` | a copy of the agent that knows the conversation does this in the background, next to whatever the agent does; stop or steer it like any sub-agent. Its result joins the conversation |
+  | `/research <question>` | deep research: agents look the parts of the question up side by side, another checks what they found against other sources, and the report goes to `research/`. Needs a [web search key](docs/CONFIG.md#web-search-keys) to be any good |
+  | `/workflow [name] [what to give it]` | run a script that drives many agents, in the background (see [Workflows](#workflows)); bare lists them |
+  | `/new-workflow <what it should do>` | have the agent write one |
+  | `/cloud [task]` | work on it in your own cloud (see [Cloud runs](#cloud-runs)); `/cloud move` sends this session there, `/cloud back` brings it home, `/cloud schedule <when> <task>` starts one by itself; bare lists the runs |
   | `/handoff [focus]` | go on in a fresh session that starts from a summary of this one |
-  | `/loop [5m] [x10] <what to do> [until `<command>`]` | do it again and again: the command runs before each round, the agent sees what it said, and the loop ends when it succeeds. `5m` waits between rounds, `x10` is the most rounds (25 without a time). It also ends when you press Esc or three rounds fail in a row; `/loop` shows it, `/loop off` stops it |
-  | `/schedule <when> <what to do>` | once at a time (`30m`, `17:30`, `tomorrow 9:00`, `mon 9am`, `2027-01-04 8:00`) or again and again (`every 2h`, `daily 9:00`, `every fri 16:00`), in this session. `/schedule reset` goes on when the rate limit that stopped it ends. Teumi has to be open in the folder; what it missed once runs at the next start. A session has one loop or schedule |
   | ``/loop [5m] [x10] <what to do> until `<command>` `` | do it again and again: the command runs before each round, the agent sees what it said, and the loop ends when it succeeds. `5m` waits between rounds, `x10` is the most rounds (25 without a time). It also ends when you press Esc or three rounds fail in a row; `/loop` shows it, `/loop off` stops it |
   | `/schedule <when> <what to do>` | once at a time (`30m`, `17:30`, `tomorrow 9:00`, `mon 9am`, `2027-01-04 8:00`) or again and again (`every 2h`, `daily 9:00`, `every fri 16:00`), in this session. `/schedule reset` goes on when the rate limit that stopped it ends. Teumi has to be open in the folder; what it missed once runs at the next start. A session has one loop or schedule |
   | `/recap` | where the conversation stands, in one sentence |
   | `/pause` | hold the agent and its sub-agents before their next step; again lets them go on |
   | `/review [security] [what]` | a reviewer in a fresh context reads the uncommitted changes, or a pull request, branch or commit, and its findings join the conversation, numbered, worst first: say which to fix |
+  | `/guided-goal [idea]` | not sure how to word it? The agent asks a few short questions and puts a `/goal` or `/loop` command into the message box, for you to read and send |
   | `/diff [what]` | read the same change here: `]` and `[` jump between files, `n` pins a note on a line, `s` sends the notes to the agent |
   | `/simplify [what]` | make the changed code smaller and clearer without changing what it does |
   | `/commit [what]` | commit what the agent changed, one commit per change, in the repo's message style; what you staged yourself is committed as it is |
@@ -652,6 +724,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/style [name]` | how answers are written: `concise`, `explanatory`, `learning`, or your own `output-styles/*.md` |
   | `/context` | what fills the context, part by part, and how much of it is old tool output. `/context drop` takes that output out without a model call; the log keeps it, and the newest results stay |
   | `/usage` | tokens, cache and cost of this session by model, sub-agents apart, and of the last days (also `/cost`) |
+  | `/report [advice]` | your last seven days on this machine, counted without a model: what you ask again and again, commands that fail, files that change most, the biggest sessions, and what to do about it. `advice` has a model read that page |
   | `/memory` | what the agent is told at the start and what it remembers; `/memory forget <title>` removes one memory |
   | `/todo` | the agent's whole list for this session, with what makes each step done |
   | `/debug` | versions, settings, tools and the last model calls with their time, tokens and cost |
@@ -662,6 +735,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/restart` | terminal only: start Teumi again in this session, with its settings; installs an update that waits. It does not cut off a running task, and asks before it stops background commands |
   | `/release-notes` | what the last versions of Teumi changed |
   | `/feedback <text>` | tell Teumi's makers. It looks for issues on GitHub that say the same, shows exactly what would be posted, and posts nothing until you pick: add it to one of them, or open a new one. Uses your `gh` sign-in, else your browser |
+  | `/voice` or F4 | terminal only: say your message. F4 listens, F4 again writes it into the message box, unsent; Esc drops it. Speech is recognized on your own computer: `brew install sox whisper-cpp`, then `/voice setup` once. [More](app/README.md) |
   | `/alerts on\|off` | terminal only: a desktop notification or the bell when a turn ends or needs you while you are in another window |
 
   The web bundle needs the NSH CLI (0.6.0), the wasm32 target and wasm-bindgen CLI 0.2.130:
@@ -702,8 +776,12 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   link stops opening a viewer socket, and guests need an invite or an owner sign-in.
   [docs/PORTAL.md](docs/PORTAL.md) is the design. Linked GitHub accounts and Web Push are not built
   yet (ledger C4e and C5).
-- **Publishing pages.** `/share` (alias `/publish`) publishes the last answer as a page through the
-  bridge. The server needs `--bridge <URL>` and the client needs `TEUMI_PUBLISH_TOKEN`.
+- **Publishing pages.** `/share <file>` (alias `/publish`) puts a page of the project on the web:
+  an `.html` file as it is, `.md` and `.txt` rendered. Bare `/share` publishes the transcript.
+  Whoever has the link can read it, sharing the file again in the session keeps the link, and a
+  page is gone a week after its last share. A shared page is sealed: its scripts and styles run,
+  but it loads nothing that is not in the file. `/web-page <what>` has the agent make one that
+  fits. It needs your bridge (`[cloud] bridge` in config.toml) and `TEUMI_PUBLISH_TOKEN`.
 - **The bridge is yours.** The Cloudflare bridge is a Worker in [cloud/bridge](cloud/bridge). You
   deploy it into your own Cloudflare account with `npx wrangler deploy` after your own
   `wrangler login`. Nothing in this repository deploys on your behalf, and nothing is hosted for
@@ -717,6 +795,12 @@ harness overhead on a 50k-file repo. The runner and task generators are in `eval
 
 `teumi bench` compares models on a fixed task suite. `--list` prints the curated free-tier
 model list. `teumi eval` scores verifier-checked mini-swe tasks (see `evals/mini_swe.toml`).
+`teumi eval review` tests `/review` on this repository's own past bugs: it takes the commits
+whose subject says fix, finds the commit their lines came from, and has a reviewer read that
+commit without the fix in sight. `teumi eval climb` improves a prompt on test cases one change at a
+time and keeps a change only when it also holds on the third of the cases it was not made from;
+with `--review` the prompt is `.teumi/review.md`, the project's rules for `/review`. Both stop
+before `--max-usd` (list prices; a review may pass it by its last turn).
 `--suite long` runs many-file tasks (`evals/long_suite.toml`), and `--arms` compares the same
 tasks on one model (`single`), per-turn routing (`routed`) and pair mode with the model leading
 (`pair`, or `pair-fresh` for a new partner session per hand-off). The scorecard shows the resolved

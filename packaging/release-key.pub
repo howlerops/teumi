@@ -1,0 +1,3 @@
+# The public half of the key releases are signed with, one per line as
+# ssh-keygen writes it. install.sh carries the same line; docs/RELEASING.md
+# says how the key is made and replaced. No key yet: signatures are not checked.

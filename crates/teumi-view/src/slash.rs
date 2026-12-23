@@ -189,6 +189,13 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Session,
     },
     SlashSpec {
+        name: "guided-goal",
+        usage: "/guided-goal [rough idea]",
+        about: "a few questions, then a goal with a check that a long run works toward",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
         name: "plan",
         usage: "/plan [task]",
         about: "switch to the plan phase (read-only); with a task, plan it now",
@@ -221,6 +228,27 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         usage: "/subtask <task>",
         about: "a copy of the agent that knows the conversation does this in the background",
         aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "workflow",
+        usage: "/workflow [name] [what to give it]",
+        about: "run a script that drives many agents, in the background; bare lists them",
+        aliases: &["workflows"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "new-workflow",
+        usage: "/new-workflow <what it should do>",
+        about: "have the agent write a workflow of your own",
+        aliases: &[],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "research",
+        usage: "/research <question>",
+        about: "answer it from many web sources, checked against each other, as a report in research/",
+        aliases: &["deep-research"],
         scope: Scope::Session,
     },
     SlashSpec {
@@ -351,8 +379,8 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "share",
-        usage: "/share",
-        about: "publish the transcript as a read-only web page",
+        usage: "/share [file]",
+        about: "publish a page of the project (.html, .md), or the transcript, on the web",
         aliases: &["publish"],
         scope: Scope::Server,
     },
@@ -770,7 +798,7 @@ mod tests {
         assert_eq!(suggestions("/rc"), vec!["remote-control"]);
         assert_eq!(suggestions("/log"), vec!["auth"]);
         assert_eq!(suggestions("/code"), vec!["review"]);
-        assert_eq!(suggestions("/work"), vec!["worktree"]);
+        assert_eq!(suggestions("/workt"), vec!["worktree"]);
         assert_eq!(suggestions("/q"), vec!["exit"]);
         assert_eq!(suggestions("?"), vec!["help"]);
         // Every command appears at most once for the empty token.

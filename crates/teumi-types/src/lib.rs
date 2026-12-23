@@ -327,6 +327,10 @@ pub struct SessionMeta {
     /// clean-up of old sessions leaves it alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    /// A sub-agent's session, and whose (additive). What it spent also stands
+    /// in that session's log, so totals over all sessions leave it out here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_of: Option<SessionId>,
 }
 
 /// Where a forked session came from: the parent session and the number of
@@ -813,20 +817,31 @@ pub const SUBTASK_AGENT: &str = "subtask";
 /// The agent name of a `/review`; as [`SUBTASK_AGENT`].
 pub const REVIEW_AGENT: &str = "review";
 
+/// The agent name of a workflow's agents (`/workflow`); as [`SUBTASK_AGENT`].
+pub const WORKFLOW_AGENT: &str = "workflow";
+
 /// How the message starts that tells a conversation what became of a
 /// `/subtask` or a `/review`; its first line names it, the answer follows.
 pub const SUBTASK_NOTICE_PREFIXES: [&str; 2] = ["[subtask ", "[review "];
 
-/// Whether a sub-agent's row label is one of the user's own, a `/subtask` or
-/// a `/review`, which work without a run.
+/// Whether a sub-agent's row label is one of the user's own (a `/subtask`, a
+/// `/review`, a workflow's agent), which work without a run.
 pub fn is_beside_run(label: &str) -> bool {
     let agent = label.split_whitespace().next().unwrap_or_default();
-    agent == SUBTASK_AGENT || agent == REVIEW_AGENT
+    [SUBTASK_AGENT, REVIEW_AGENT, WORKFLOW_AGENT].contains(&agent)
 }
 
 /// What a request beside the conversation (`/btw`, `/recap`, `/handoff`, a
-/// `/subtask`) is logged as: `<what> (<model>)`. It is no part of a turn.
-pub const SIDE_USAGE: [&str; 5] = ["btw", "recap", "handoff", SUBTASK_AGENT, "/review"];
+/// `/subtask`, a workflow) is logged as: `<what> (<model>)`. It is no part of
+/// a turn.
+pub const SIDE_USAGE: [&str; 6] = [
+    "btw",
+    "recap",
+    "handoff",
+    SUBTASK_AGENT,
+    "/review",
+    WORKFLOW_AGENT,
+];
 
 /// Whether a usage label is one of [`SIDE_USAGE`].
 pub fn is_side_usage(label: &str) -> bool {

@@ -141,6 +141,8 @@ struct MeteredStore {
     /// The session that started this child, when both work in one directory:
     /// a rewind of that session must know what the child's edits replaced.
     lead: Option<SessionId>,
+    /// The session that started this child, wherever either works.
+    owner: Option<SessionId>,
 }
 
 impl MeteredStore {
@@ -230,6 +232,9 @@ impl MeteredStore {
 impl SessionStore for MeteredStore {
     async fn create_session(&self, title: &str) -> Result<SessionMeta> {
         let meta = self.inner.create_session(title).await?;
+        if let Some(owner) = self.owner {
+            self.inner.set_agent_of(meta.id, owner).await?;
+        }
         self.meter
             .state
             .lock()
@@ -253,6 +258,10 @@ impl SessionStore for MeteredStore {
         pinned: Option<bool>,
     ) -> Result<SessionMeta> {
         self.inner.update_meta(id, title, pinned).await
+    }
+
+    async fn set_agent_of(&self, id: SessionId, lead: SessionId) -> Result<()> {
+        self.inner.set_agent_of(id, lead).await
     }
 
     async fn append_batch(&self, id: SessionId, events: &[SessionEvent]) -> Result<()> {
@@ -965,6 +974,10 @@ pub struct ChildOwner {
     /// read-only commands ([`crate::review::reviewer_bash_allowed`]) and is
     /// pre-approved, so a review never prompts.
     pub review_only: bool,
+    /// The user's workflow that started it (`/workflow`). Such a child works
+    /// beside the session's runs: it may ask the user at any time, and ends
+    /// with its workflow ([`stop_workflow`]).
+    pub workflow: Option<uuid::Uuid>,
 }
 
 impl ChildOwner {
@@ -978,6 +991,16 @@ impl ChildOwner {
             background: false,
             resume: None,
             review_only: false,
+            workflow: None,
+        }
+    }
+
+    /// An agent of the workflow `run` in `session`.
+    pub fn for_workflow(session: SessionId, run: uuid::Uuid) -> Self {
+        Self {
+            session: Some(session),
+            workflow: Some(run),
+            ..Self::default()
         }
     }
 
@@ -1020,6 +1043,8 @@ enum Ended {
 /// engine locks. An entry lives exactly as long as its child run.
 struct LiveChild {
     session: SessionId,
+    label: String,
+    workflow: Option<uuid::Uuid>,
     steer: Arc<crate::SteerInbox>,
     /// Taken by the first kill; sending it ends the child's run.
     kill: Option<tokio::sync::oneshot::Sender<()>>,
@@ -1042,7 +1067,9 @@ struct ChildGuard(String);
 impl ChildGuard {
     fn register(
         id: String,
+        label: String,
         session: SessionId,
+        workflow: Option<uuid::Uuid>,
         steer: Arc<crate::SteerInbox>,
         kill: tokio::sync::oneshot::Sender<()>,
     ) -> Self {
@@ -1050,6 +1077,8 @@ impl ChildGuard {
             id.clone(),
             LiveChild {
                 session,
+                label,
+                workflow,
                 steer,
                 kill: Some(kill),
             },
@@ -1088,9 +1117,10 @@ pub fn steer_agent(
 
 /// H3d: stop one live child. Only that child's run ends (its parent run and
 /// siblings continue); its tool call or `delegate_status` entry reports it as
-/// stopped. Errors when `agent` is not a live child of `session`, or when a
+/// stopped. A child that waits for an approval ends once that is answered, so
+/// the caller withdraws what the returned label asked. Errors when `agent` is not a live child of `session`, or when a
 /// stop is already under way.
-pub fn kill_agent(session: SessionId, agent: &str) -> std::result::Result<(), String> {
+pub fn kill_agent(session: SessionId, agent: &str) -> std::result::Result<String, String> {
     let mut children = live_children();
     let child = children
         .get_mut(agent)
@@ -1101,10 +1131,26 @@ pub fn kill_agent(session: SessionId, agent: &str) -> std::result::Result<(), St
             // The receiver lives in the child's own task; a send only fails
             // when that task already ended, which the guard prevents.
             let _ = kill.send(());
-            Ok(())
+            Ok(child.label.clone())
         }
         None => Err(format!("sub-agent `{agent}` is already being stopped")),
     }
+}
+
+/// Stop every live agent of the workflow `run`; returns their labels (see
+/// [`kill_agent`]).
+pub fn stop_workflow(run: uuid::Uuid) -> Vec<String> {
+    let mut children = live_children();
+    children
+        .values_mut()
+        .filter(|child| child.workflow == Some(run))
+        .map(|child| {
+            if let Some(kill) = child.kill.take() {
+                let _ = kill.send(());
+            }
+            child.label.clone()
+        })
+        .collect()
 }
 
 /// H3d: the ids of `session`'s live children (swarm-row ids).
@@ -1360,7 +1406,10 @@ async fn run_child(
     // child's label, and only while the owning run is live. H3d: each ask is
     // bracketed by `WaitingApproval` / `Running` state events.
     config.approver = with_approval_state(
-        child_approver(parent.config.approver.as_ref(), owner.token, &label),
+        match owner.workflow {
+            Some(_) => user_approver(parent.config.approver.as_ref(), &label),
+            None => child_approver(parent.config.approver.as_ref(), owner.token, &label),
+        },
         parent_sink.clone(),
         subagent_id.clone(),
         label.clone(),
@@ -1389,6 +1438,7 @@ async fn run_child(
             inner: Arc::clone(&parent.store),
             meter: Arc::clone(&row.meter),
             lead,
+            owner: owner.session,
         }),
         config,
     };
@@ -1470,9 +1520,16 @@ impl ChildRow {
             meter,
         } = self;
         let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
-        let guard = owner
-            .session
-            .map(|session| ChildGuard::register(id.clone(), session, steer, kill_tx));
+        let guard = owner.session.map(|session| {
+            ChildGuard::register(
+                id.clone(),
+                label.clone(),
+                session,
+                owner.workflow,
+                steer,
+                kill_tx,
+            )
+        });
         let ended = tokio::select! {
             result = async {
                 match owner.resume {
@@ -1599,7 +1656,6 @@ pub async fn subtask(
     let row = ChildRow::begin(parent, &owner, &id, label, task);
     let mut child = parent.clone();
     let steer = Arc::new(crate::SteerInbox::new());
-    let agent = label.to_string();
     child.config.on_tool_event = row.progress_sink();
     // Its words are its own; only the brief comes back.
     child.config.on_delta = None;
@@ -1607,14 +1663,7 @@ pub async fn subtask(
     child.config.jobs_outlive_run = false;
     child.config.intercom = None;
     child.config.approver = with_approval_state(
-        parent.config.approver.clone().map(|ask_user| {
-            Arc::new(move |ask: &crate::ApprovalAsk<'_>| {
-                ask_user(&crate::ApprovalAsk {
-                    call: ask.call,
-                    agent: Some(agent.as_str()),
-                })
-            }) as Arc<crate::Approver>
-        }),
+        user_approver(parent.config.approver.as_ref(), label),
         row.sink.clone(),
         id.clone(),
         label.to_string(),
@@ -1623,6 +1672,7 @@ pub async fn subtask(
         inner: Arc::clone(&parent.store),
         meter: Arc::clone(&row.meter),
         lead: Some(lead),
+        owner: Some(lead),
     });
     let told = format!(
         "[subtask] You are a copy of the agent above. The original goes on with the conversation \
@@ -1711,6 +1761,22 @@ fn with_approval_state(
             state: crate::AgentState::Running,
         });
         allowed
+    }))
+}
+
+/// The approver of an agent the user started beside the session's runs: it may
+/// ask at any time.
+fn user_approver(
+    parent: Option<&Arc<crate::Approver>>,
+    label: &str,
+) -> Option<Arc<crate::Approver>> {
+    let parent = Arc::clone(parent?);
+    let agent = label.to_string();
+    Some(Arc::new(move |ask: &crate::ApprovalAsk<'_>| {
+        parent(&crate::ApprovalAsk {
+            call: ask.call,
+            agent: Some(agent.as_str()),
+        })
     }))
 }
 
@@ -3536,6 +3602,7 @@ mod forward_tests {
             inner: store.clone(),
             meter: Arc::default(),
             lead: Some(lead),
+            owner: Some(lead),
         };
         let id = child.create_session("child").await.unwrap().id;
         let task = SessionEvent::Task { text: "t".into() };

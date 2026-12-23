@@ -244,6 +244,7 @@ call on the diff.
 | Key | Type | Default | Effect |
 |---|---|---|---|
 | `command` | string | none | Shell command for the project's checks, for example `cargo test --quiet`. Registers the `verify` tool (not registered when empty or absent). After a run that changed files, the finish gate re-runs it and feeds failures back, for at most two rounds. |
+| `corners` | boolean | `true` | Before a run that changed files ends, Teumi reads the lines it added, without a model call: unfinished code (`todo!()`, "for now", "placeholder"), tests that are skipped or gone, checks switched off (`#[allow]`, `eslint-disable`, `--no-verify`), errors thrown away. What it finds goes back to the agent once, which does it properly or tells you in a sentence why it stays. Nothing found costs nothing. |
 | `spec_checks` | `"off"`, `"auto"`, `"always"` | `"auto"` | One extra turn on spec-driven runs. When a run that changed files is about to finish and the task cites a spec or contract, or a changed file's doc comment states rules, the model lists the spec rules the visible tests miss (at most 8), asserts them in a throwaway script under the OS temp dir (never in the repo), runs it, fixes any failure and replies in one line. It runs at most once per run, needs three turns and 10% of the token and spend budgets left, and does not count as a workspace change. `auto` skips it when an independent review runs anyway; `always` runs both. `true` means `auto`. |
 
 ## [compaction]
@@ -291,6 +292,19 @@ OpenAI-compatible providers are unaffected.
 | Key | Type | Default | Effect |
 |---|---|---|---|
 | `auto` | bool | `true` | Starting the terminal app looks for a newer release in the background (at most once a day), downloads and checks it, and the next start or `/restart` installs it. `false`: only `teumi upgrade` does. A Homebrew install is only told about it; a build from source never looks. |
+
+## [cloud]
+
+Your bridge ([cloud/bridge](../cloud/bridge)), which you deploy yourself.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `bridge` | string | none | The bridge's address, `wss://bridge.example.com`. `/share` publishes there and `/cloud` starts runs there. `teumi serve --bridge` wins over it. |
+
+What the bridge asks for as proof comes from the environment, or from
+`~/.config/teumi/env`, never from this file: `TEUMI_PUBLISH_TOKEN` for `/share`
+and `TEUMI_HOST_TOKEN` for `/cloud`
+(see [Remote access and publishing](#remote-access-and-publishing)).
 
 ## [handoff]
 
@@ -631,6 +645,38 @@ a symlink that points elsewhere is ignored.
 not affected. Each rule file is capped at 16 KB and all rule files together
 at 48 KB; a cut is marked `[truncated: ...]` in the prompt.
 
+**Rules heard only when broken.** `AGENTS.md` is paid for with every request. A
+rule in `.teumi/rules/<name>.md` (the project's) or `~/.teumi/rules/<name>.md`
+(yours) costs nothing until the agent breaks it:
+
+```markdown
+---
+match: \.unwrap\(\)
+on: edit
+files: src/**/*.rs
+---
+No unwrap outside tests: return the error with `?`.
+```
+
+- `match` is a regular expression (Rust's `regex`; `^` and `$` are line ends).
+- `on` says where it is looked for: `edit` (the default), the text an edit adds,
+  not what was there before; `command`, a `bash` command; `answer`, the final
+  answer.
+- `files` limits an `edit` rule: globs with commas or spaces between them. One
+  without `/` is about the file's name.
+
+An edit or command that breaks a rule is not made, and the agent gets the text
+under the `---`. Each rule speaks once per task: the same call made again goes
+through, so that a rule that does not fit cannot stop the work. What must never
+happen belongs under `[permissions] deny` instead. An answer that breaks a rule
+is asked for once more. `/memory` lists the rules and says why one cannot be
+used. Your own `!commands` are not checked, and the files are read as they are
+at each step, so a change needs no reload.
+
+**Rules for reviews.** `.teumi/review.md` is given to every `/review` reviewer
+(16 KB at most). `teumi eval climb .teumi/review.md --review --max-usd 5`
+improves it against the repository's past bugs.
+
 **Commands.** Each `.claude/commands/<name>.md` is a prompt template. A task
 that starts with `/<name>` is replaced by the file body, with every
 `$ARGUMENTS` replaced by the text after the command word. Frontmatter is
@@ -712,6 +758,8 @@ here is not read by `teumi`.
 | `TEUMI_GOAL_MAX_ITERATIONS` | Iteration cap for `--goal` runs. Default `10`. A non-numeric value is ignored. |
 | `RUST_LOG` | Tracing filter. Replaces the default `info`, or `debug` with `--verbose`. |
 | `TEUMI_HANDOFF_ON_EXIT` | `teumi serve`: `1` or `true` turns on `--handoff-on-exit`. |
+| `TEUMI_EXIT_WHEN_IDLE` | `teumi serve`: stop once nothing has happened for this many minutes and no run, background command or timer is left (same as `--exit-when-idle`; needs remote control). |
+| `TEUMI_RUN_TASK` | `teumi serve --remote-control`: the message its session starts with. |
 | `TEUMI_RUN_ID` | `teumi serve`: the cloud run this serve belongs to (same as `--run-id`; PLAN 10.10). Letters a-z, digits and dashes, 1 to 64. The portal registration then carries it. |
 | `TEUMI_FURROW_BIN` | `teumi handoff` with `carrier = "furrow"`: path of the furrow binary (default: `furrow` on PATH). |
 | `FURROW_RECOVERY_KEY` | `teumi handoff` with `carrier = "furrow"`: the workspace recovery key (required). Furrow's own variables are listed under `[handoff]`. |
@@ -776,7 +824,7 @@ its subdomains. Results are returned as numbered entries marked as untrusted web
 
 | Variable | Read by | Effect |
 |---|---|---|
-| `TEUMI_HOST_TOKEN` | `teumi serve` | Bearer token sent on the bridge tunnel. Needed when the bridge has `HOST_TOKEN` set. Never shown in error text. |
+| `TEUMI_HOST_TOKEN` | `teumi serve` | Bearer token sent on the bridge tunnel. Needed when the bridge has `HOST_TOKEN` set, and for `/cloud`. Never shown in error text. |
 | `TEUMI_HOST_KIND` | `teumi serve` | `cloud` marks the session's host as cloud. Any other value, or unset, means local. |
 | `TEUMI_REMOTE_CONTROL` | `teumi serve` | Bridge URL (`ws://` or `wss://`) to open remote control against at start, as `--remote-control`. The flag wins when both are set. Empty counts as unset. |
 | `TEUMI_PORTAL_CREDENTIALS` | `teumi serve` | `1` or `true` turns on `--portal-credentials`: the owner's provider keys are fetched from the bridge vault (needs `--remote-control` and `TEUMI_HOST_TOKEN`), held in memory only, and used for future turns. A key set in the environment or the env file wins. Set by the cloud container. |
@@ -804,6 +852,8 @@ These are set for hooks and tool-hook children. Do not set them yourself. See
 [Hooks](#hooks) above: `TEUMI_EVENT`, `TEUMI_SESSION_ID`, `TEUMI_WORKING_DIR`,
 `TEUMI_TURN`, `TEUMI_MODEL`, `TEUMI_TOOL_CALLS`, `TEUMI_TOOL_NAME`,
 `TEUMI_TOOL_ARGS`, `TEUMI_TOOL_ARGS_TRUNCATED` and `TEUMI_TOOL_EXIT_CODE`.
+A workflow's script gets `TEUMI_WORKFLOW`, through which `teumi agent` reaches
+the session.
 
 ## Sandbox (command line only)
 
@@ -821,6 +871,7 @@ refuse to run while any sandbox is active.
 | `~/.config/teumi/config.toml` | Configuration file. |
 | `~/.config/teumi/env` | Saved provider keys, mode 0600, sourced at launch. |
 | `~/.teumi/sessions/` | Session transcripts, one JSONL file per session (`--sessions-dir`). |
+| `~/.teumi/workflows/`, `.teumi/workflows/` | Your workflows, everywhere and in this project (README, "Workflows"). |
 | `~/.teumi/memory/` | Workspace memory. Sits beside the sessions directory. |
 | `~/.teumi/daemon.sock` | Daemon socket. |
 | `~/.teumi/serve.sock` | Unix socket of `teumi serve`. |

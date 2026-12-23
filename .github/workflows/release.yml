@@ -58,6 +58,22 @@ jobs:
               echo "::error::a manual release runs on main, not $REF"; exit 1
             fi
           fi
+      # Before anything is built: the secret is there and is the key that
+      # installed copies and install.sh know (docs/RELEASING.md).
+      - name: Check the signing key
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -z "$RELEASE_SIGNING_KEY" ]; then
+            echo "::error::no RELEASE_SIGNING_KEY secret, see docs/RELEASING.md"; exit 1
+          fi
+          umask 077
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$RUNNER_TEMP/key"
+          PUBLIC="$(ssh-keygen -y -f "$RUNNER_TEMP/key" | cut -d' ' -f1,2)"
+          rm -f "$RUNNER_TEMP/key"
+          if ! cut -d' ' -f1,2 packaging/release-key.pub | grep -qxF "$PUBLIC"; then
+            echo "::error::RELEASE_SIGNING_KEY is not a key of packaging/release-key.pub"; exit 1
+          fi
       - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
         with:
           toolchain: 1.99.1
@@ -174,11 +190,20 @@ jobs:
           # Both archive families: SHA256SUMS covers teumi-* and the transition modron-*.
           shasum -a 256 teumi-*.tar.gz modron-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
+      - name: Sign SHA256SUMS
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$RUNNER_TEMP/key"
+          ssh-keygen -Y sign -f "$RUNNER_TEMP/key" -n teumi-release assets/SHA256SUMS
+          rm -f "$RUNNER_TEMP/key"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: SHA256SUMS
-          path: assets/SHA256SUMS
-      - name: Attach SHA256SUMS to the release
+          path: assets/SHA256SUMS*
+      # The signature first: SHA256SUMS makes the release installable.
+      - name: Attach SHA256SUMS and its signature to the release
         # --repo: this job has no checkout, and gh otherwise asks git for the
         # repository.
-        run: gh release upload "$RELEASE_TAG" assets/SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+        run: gh release upload "$RELEASE_TAG" assets/SHA256SUMS.sig assets/SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber

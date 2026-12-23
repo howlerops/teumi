@@ -253,6 +253,7 @@ impl SessionStore for InMemoryStore {
             forked_from: None,
             approval_mode: None,
             pinned: false,
+            agent_of: None,
         };
         sessions.insert(
             meta.id,
@@ -291,6 +292,13 @@ impl SessionStore for InMemoryStore {
         record.meta.title = title.unwrap_or_else(|| record.meta.title.clone());
         record.meta.pinned = pinned.unwrap_or(record.meta.pinned);
         Ok(record.meta.clone())
+    }
+
+    async fn set_agent_of(&self, id: SessionId, lead: SessionId) -> Result<()> {
+        if let Some(record) = lock(&self.sessions).get_mut(&id) {
+            record.meta.agent_of = Some(lead);
+        }
+        Ok(())
     }
 
     async fn fork_at(&self, from: SessionId, turn: Option<u32>) -> Result<SessionId> {

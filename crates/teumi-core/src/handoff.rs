@@ -22,7 +22,8 @@ pub fn handed_off_ref(events: &[SessionEvent]) -> Option<&str> {
 pub fn refusal(session_id: SessionId, carrier_ref: &str) -> String {
     format!(
         "session {session_id} was handed off to another host (ref {carrier_ref}); \
-         run `teumi handoff import {carrier_ref}` on this host to take it back"
+         `/cloud back` brings it home from a cloud run, and `teumi handoff import {carrier_ref}` \
+         from another computer"
     )
 }
 

@@ -20,7 +20,9 @@ mod handoff_furrow;
 pub mod onboarding;
 use daemon as teumi_daemon;
 pub mod auth;
+mod bug_cases;
 mod checksums;
+mod climb;
 pub mod config;
 mod error_line;
 pub mod evals;
@@ -28,9 +30,11 @@ mod mcp_admin;
 mod mcp_preset;
 mod mcp_trust;
 mod secret;
+mod signature;
 mod toolbench;
 pub mod update;
 pub mod upgrade;
+mod workflow_cmd;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::collections::HashMap;
@@ -130,6 +134,48 @@ impl ApprovalChoice {
     }
 }
 
+/// `teumi eval review` and `teumi eval climb`.
+#[derive(clap::Subcommand, Clone, Debug)]
+enum EvalWhat {
+    /// Test /review on bugs this repository once had: does it find them in the
+    /// commits that brought them in? Without --max-usd it only lists them.
+    Review {
+        /// The most it may spend, in dollars at list prices.
+        #[arg(long)]
+        max_usd: Option<f64>,
+        /// How many past bugs.
+        #[arg(long, default_value_t = 10)]
+        cases: usize,
+        /// Rules for the reviewer to test (default: .teumi/review.md).
+        #[arg(long)]
+        rules: Option<PathBuf>,
+    },
+    /// Make a prompt file score better: one change at a time, kept only when
+    /// it also holds on cases it was not made from. Writes a copy beside it.
+    Climb {
+        /// The prompt; with --review the rules for reviews.
+        prompt: PathBuf,
+        /// The most it may spend, in dollars at list prices.
+        #[arg(long)]
+        max_usd: f64,
+        /// Test cases, one JSON object a line: {"input": "...", "expect":
+        /// "words the answer must have"}.
+        #[arg(long, required_unless_present = "review")]
+        cases: Option<PathBuf>,
+        /// A shell command that judges an answer: it reads the answer, knows
+        /// $EVAL_INPUT and $EVAL_EXPECT, and prints 0 to 1 or exits 0 for good.
+        #[arg(long, requires = "cases")]
+        judge: Option<String>,
+        /// Score against this many past bugs, as `teumi eval review` does.
+        #[arg(long, value_name = "BUGS", num_args = 0..=1, default_missing_value = "12",
+              conflicts_with = "cases")]
+        review: Option<usize>,
+        /// Changes to try.
+        #[arg(long, default_value_t = 8)]
+        rounds: u32,
+    },
+}
+
 #[derive(Subcommand, Clone)]
 enum Command {
     /// Team mode: plan the task into up to N independent items, run each in
@@ -192,6 +238,8 @@ enum Command {
         /// Run each task this many times per arm and model.
         #[arg(long, default_value_t = 1)]
         repeats: u32,
+        #[command(subcommand)]
+        what: Option<EvalWhat>,
     },
     /// Upgrade the binary from the latest GitHub release.
     Upgrade {
@@ -276,6 +324,12 @@ enum Command {
         /// the session. Also set by env TEUMI_RUN_ID; [a-z0-9-], 1 to 64.
         #[arg(long = "run-id", value_name = "ID")]
         run_id: Option<String>,
+        /// With --remote-control: stop once nothing has happened for this many
+        /// minutes. No run, background command or timer may be left. Also set
+        /// by env TEUMI_EXIT_WHEN_IDLE (the cloud container sets it). With
+        /// env TEUMI_RUN_TASK the session starts with that task.
+        #[arg(long = "exit-when-idle", value_name = "MINUTES")]
+        exit_when_idle: Option<u32>,
     },
     /// Manage paired remote devices (Phase 3): mint, list, revoke the
     /// bearer tokens remote clients send in their hello frame.
@@ -292,6 +346,17 @@ enum Command {
         #[command(subcommand)]
         action: AuthAction,
     },
+    /// List the workflows, or run one (the app does, for `/workflow <name>`).
+    Workflow {
+        /// The private folder through which its agents reach the session.
+        #[arg(long, hide = true)]
+        folder: Option<PathBuf>,
+        /// The workflow, then what it is given.
+        #[arg(trailing_var_arg = true)]
+        words: Vec<String>,
+    },
+    /// In a workflow's script: have an agent do one task and print its answer.
+    Agent(workflow_cmd::AgentArgs),
     /// Inspect configured MCP servers (tools with schema costs, resources,
     /// prompts) without running the agent.
     Mcp {
@@ -382,6 +447,9 @@ enum Command {
         /// The session id (`teumi sessions list` prints them).
         session: String,
     },
+    /// How the last week's work went, counted from the sessions saved on this
+    /// machine: what repeats, what fails, where the money went. No model call.
+    Report,
     /// Aggregate token/cost dashboard across sessions (provider-reported
     /// usage, catalog-priced costs, cache-hit rates).
     Usage {
@@ -826,6 +894,7 @@ fn runs_without_config(command: Option<&Command>) -> bool {
                 | Command::Memory { .. }
                 | Command::Traces { .. }
                 | Command::Usage { .. }
+                | Command::Report
         )
     )
 }
@@ -1001,6 +1070,13 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         return run_traces(&sessions_dir, session).await;
     }
     // `teumi usage` — the aggregate dashboard (Phase-2a D1).
+    if let Some(Command::Report) = cli.command {
+        let store = teumi_store::JsonlSessionStore::new(&sessions_dir);
+        let now = teumi_types::Timestamp::now();
+        let text = teumi_server::report::text(&store, now).await;
+        println!("{}", text.map_err(|e| anyhow::anyhow!(e))?.trim_end());
+        return Ok(());
+    }
     if let Some(Command::Usage { last }) = cli.command {
         return run_usage(&sessions_dir, last).await;
     }
@@ -1027,8 +1103,12 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         delay_ms,
         arms,
         repeats,
+        what,
     }) = cli.command.clone()
     {
+        if let Some(what) = what {
+            return run_eval_of(&cli, &cfg, what).await;
+        }
         return crate::evals::run_evals(
             &cli,
             &cfg,
@@ -1093,6 +1173,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         handoff_on_exit,
         portal_credentials,
         run_id,
+        exit_when_idle,
     }) = &cli.command
     {
         // The flag wins over TEUMI_REMOTE_CONTROL (see rc::resolve_remote_control).
@@ -1187,11 +1268,23 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 provider_reloader: Some(provider_reloader),
                 workspace_reloader: Some(workspace_reloader),
                 mcp_control: Some(mcp_admin::control(working_dir.clone())),
+                handoff_control: Some(handoff_control(sessions_dir.clone())),
+                run_task: teumi_core::brand::env_var("TEUMI_RUN_TASK"),
+                exit_when_idle: exit_when_idle
+                    .or_else(|| {
+                        teumi_core::brand::env_var("TEUMI_EXIT_WHEN_IDLE")?
+                            .parse()
+                            .ok()
+                    })
+                    .map(|minutes| std::time::Duration::from_secs(u64::from(minutes) * 60)),
                 listen: Some(listen.clone()),
                 socket: socket.clone(),
                 sessions_dir: Some(sessions_dir.clone()),
                 for_app: *for_app,
-                bridge_base: bridge.clone(),
+                bridge_base: bridge
+                    .clone()
+                    .or_else(|| cfg.cloud.as_ref()?.bridge.clone())
+                    .filter(|bridge| !bridge.trim().is_empty()),
                 require_token: *require_token,
                 allowed_origins: allow_origin.clone(),
                 remote_control: remote,
@@ -1209,6 +1302,18 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     // `teumi auth …` — subscription token management (Phase 5d X3).
     if let Some(Command::Auth { action }) = cli.command {
         return crate::auth::run_auth(action, cli.provider.map(|p| p.id())).await;
+    }
+
+    // Workflows need no provider here: the session's server has one.
+    match cli.command {
+        Some(Command::Workflow { folder, words }) => {
+            match workflow_cmd::run(&cli.working_dir, folder.as_deref(), &words)? {
+                0 => return Ok(()),
+                code => std::process::exit(code),
+            }
+        }
+        Some(Command::Agent(args)) => return workflow_cmd::agent(args),
+        _ => {}
     }
 
     // `teumi mcp add <preset>` — writes a preset server entry to config.toml.
@@ -1586,6 +1691,54 @@ fn build_agent_with(
     build_agent_opt(cli, cfg, interactive, sinks, mcp, false)
 }
 
+/// `teumi eval review | climb`. Their sessions go to a folder that leaves with
+/// the run, not to the user's.
+async fn run_eval_of(cli: &Cli, cfg: &config::Config, what: EvalWhat) -> anyhow::Result<()> {
+    let dir = &cli.working_dir;
+    let max_usd = match &what {
+        EvalWhat::Review { max_usd, .. } => *max_usd,
+        EvalWhat::Climb { max_usd, .. } => Some(*max_usd),
+    };
+    let sessions = tempfile::tempdir()?;
+    let paid = match max_usd {
+        None => None,
+        Some(max_usd) => {
+            let sinks = AgentSinks::for_mode(RunMode::HEADLESS);
+            let mut engine = build_agent_with(cli, cfg, false, sinks, &[])?.engine;
+            engine.store = Arc::new(JsonlSessionStore::new(sessions.path()));
+            let plan = climb::Plan::new(&engine, max_usd)?;
+            Some((engine, plan))
+        }
+    };
+    match (what, &paid) {
+        (EvalWhat::Review { cases, rules, .. }, paid) => {
+            let paid = paid.as_ref().map(|(engine, plan)| (engine, plan));
+            climb::run_review(paid, dir, cases, rules.as_deref()).await
+        }
+        (
+            EvalWhat::Climb {
+                prompt,
+                cases,
+                judge,
+                review,
+                rounds,
+                ..
+            },
+            Some((engine, plan)),
+        ) => {
+            let from = match (&cases, review) {
+                (Some(cases), _) => climb::Source::File {
+                    cases,
+                    judge: judge.as_deref(),
+                },
+                (None, bugs) => climb::Source::PastBugs(bugs.unwrap_or_default()),
+            };
+            climb::run_climb(engine, plan, &prompt, from, rounds, dir).await
+        }
+        (EvalWhat::Climb { .. }, None) => anyhow::bail!("--max-usd is needed"),
+    }
+}
+
 /// [`build_agent_with`] that can build an engine with NO provider
 /// (`allow_no_provider`): `teumi serve` uses it so the app can open its
 /// first-run setup instead of the server exiting 1. The engine then names
@@ -1869,6 +2022,7 @@ fn build_agent_opt(
         approver: sinks.approver,
         async_router,
         self_check_on_finish: true,
+        catch_corners: cfg.verify.as_ref().and_then(|v| v.corners).unwrap_or(true),
         spec_checks: cfg
             .verify
             .as_ref()
@@ -4443,6 +4597,26 @@ fn entry_title_cli(label: &str) -> &str {
     label.get(11..).unwrap_or(label)
 }
 
+/// How the server moves a session to the cloud and back (`/cloud`): always as
+/// refs on `origin`, which is what the container can fetch.
+fn handoff_control(sessions: PathBuf) -> teumi_server::cloud::HandoffControl {
+    use teumi_server::cloud::{HandoffControl, HandoffStep};
+    HandoffControl(Arc::new(move |step, id, dir| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        match step {
+            HandoffStep::Export => {
+                let carrier = handoff::Carrier::Git;
+                let sent = handoff::export(carrier, &sessions, dir, Some(id), Some("origin"));
+                Ok(runtime.block_on(sent)?.tree_ref)
+            }
+            HandoffStep::Import => runtime.block_on(handoff::bring_home(&sessions, dir, id)),
+            HandoffStep::Reclaim => handoff::reclaim(&sessions, id).map(|()| String::new()),
+        }
+    }))
+}
+
 /// `teumi handoff export|import` (C6c): the carrier comes from `[handoff]`.
 async fn run_handoff(
     action: HandoffAction,
@@ -4877,6 +5051,11 @@ async fn run_usage(sessions_dir: &Path, last: Option<usize>) -> anyhow::Result<(
         .list()
         .await
         .map_err(|err| anyhow::anyhow!("cannot list sessions: {err}"))?;
+    // A sub-agent's spend stands in its lead's log too.
+    let sessions: Vec<_> = sessions
+        .into_iter()
+        .filter(|meta| meta.agent_of.is_none())
+        .collect();
     if sessions.is_empty() {
         println!("no sessions in {}", sessions_dir.display());
         return Ok(());

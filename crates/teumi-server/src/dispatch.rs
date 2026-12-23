@@ -46,6 +46,9 @@ pub struct ServerState {
     /// Session -> share key (minted by /remote-control; used to auth
     /// page publishes).
     pub rc_keys: std::sync::Mutex<HashMap<SessionId, String>>,
+    /// The page id of each file shared (`/share <file>`), so that sharing it
+    /// again updates its page.
+    pub shared_pages: std::sync::Mutex<HashMap<(SessionId, std::path::PathBuf), String>>,
     /// Set when `teumi serve` starts its exit (see `BoundServer::begin_exit`).
     /// A registration stopped after this keeps its portal entry, so the
     /// portal lists the session offline instead of racing a DELETE against
@@ -401,7 +404,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
             }
         }
         Payload::SkillsReq { session_id }
-        | Payload::PageReq { session_id, .. }
+        | Payload::Workflow { session_id, .. }
         | Payload::ForgetFact { session_id, .. }
         | Payload::Feedback { session_id, .. }
         | Payload::SendFeedback { session_id, .. } => match session_id {
@@ -419,8 +422,14 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::AutomationRemove { .. }
         | Payload::RemoteControl { .. }
         | Payload::PublishPage { .. }
+        | Payload::ShareFile { .. }
         | Payload::AuthStart { .. }
         | Payload::AuthSetKey { .. }
+        | Payload::PageReq {
+            page: teumi_protocol::PageKind::Cloud
+ | teumi_protocol::PageKind::Report | teumi_protocol::PageKind::ReportAdvice,
+            ..
+        }
         // Its value would pass the bridge; without one, see below.
         | Payload::SetSecret { value: Some(_), .. }
         | Payload::AuthRemove { .. }
@@ -429,7 +438,12 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::PersistDefaultModel { .. }
         | Payload::SetSkillHidden { .. }
         | Payload::Mcp { .. }
+        | Payload::Cloud { .. }
         | Payload::Reload {} => Err(SERVER_WIDE),
+        Payload::PageReq { session_id, .. } => match session_id {
+            Some(id) if own(id) => Ok(Owner),
+            _ => Err(OTHER_SESSION),
+        },
         Payload::Welcome { .. }
         | Payload::Snapshot { .. }
         | Payload::Event { .. }
@@ -531,7 +545,7 @@ fn is_guest(ctx: &ConnCtx, trusted: bool) -> bool {
 /// payload that can make the model or a shell do something belongs here.
 fn acts_in(ctx: &ConnCtx, payload: &Payload) -> Option<SessionId> {
     match payload {
-        Payload::Submit { session_id, .. } => *session_id,
+        Payload::Submit { session_id, .. } | Payload::Workflow { session_id, .. } => *session_id,
         Payload::Steer { session_id, .. }
         | Payload::SteerAgent { session_id, .. }
         | Payload::Enqueue { session_id, .. }
@@ -940,7 +954,24 @@ async fn dispatch_frame(
             title,
             content_md,
         } => {
-            handle_publish_page(state, ctx, request_id, session_id, title, content_md).await;
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move {
+                    crate::share::transcript(&state, session_id, title, content_md).await
+                },
+            );
+        }
+        Payload::ShareFile { session_id, path } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::share::file(&state, session_id, &path).await },
+            );
         }
         Payload::AuthStart {
             session_id,
@@ -1044,6 +1075,18 @@ async fn dispatch_frame(
             };
             send(ctx, answer);
         }
+        Payload::Workflow { session_id, text } => {
+            match crate::workflow::start(state, session_id, &text, guest).await {
+                Ok((id, text)) => {
+                    send(ctx, reply(request_id, Some(id), Payload::Note { text }));
+                    // Like Submit: who starts it watches it.
+                    if ctx.subscription.is_none() {
+                        attach(state, ctx, None, id).await;
+                    }
+                }
+                Err(text) => send(ctx, error(request_id, text)),
+            }
+        }
         Payload::Review { session_id, what } => {
             answer_later(
                 ctx,
@@ -1139,13 +1182,15 @@ async fn dispatch_frame(
                 }
             }
         }
-        Payload::Mcp { action, name } => {
-            let (out, backlog) = (ctx.out.clone(), ctx.backlog.clone());
-            // Seconds to minutes: a sign-in waits for the browser.
-            let say: crate::mcp::Say = Arc::new(move |text| {
-                let frame = reply(request_id, None, Payload::Note { text });
-                enqueue_on(&out, backlog.as_deref(), Outbound::Reply(Box::new(frame)));
+        Payload::Cloud { session_id, text } => {
+            let say = say_on(ctx, request_id);
+            answer_later(ctx, state, request_id, session_id, move |state| {
+                crate::cloud::act(state, session_id, text, say)
             });
+        }
+        Payload::Mcp { action, name } => {
+            // Seconds to minutes: a sign-in waits for the browser.
+            let say = say_on(ctx, request_id);
             answer_later(ctx, state, request_id, None, move |state| async move {
                 crate::mcp::act(&state, action, name, say).await
             });
@@ -1875,6 +1920,15 @@ async fn handle_router_defaults_req(
     );
 }
 
+/// Notes on the way to the answer of `request_id`.
+fn say_on(ctx: &ConnCtx, request_id: Option<u64>) -> crate::mcp::Say {
+    let (out, backlog) = (ctx.out.clone(), ctx.backlog.clone());
+    Arc::new(move |text| {
+        let frame = reply(request_id, None, Payload::Note { text });
+        enqueue_on(&out, backlog.as_deref(), Outbound::Reply(Box::new(frame)));
+    })
+}
+
 /// Send `work`'s answer when it is there, without holding the connection.
 fn answer_later<F, W>(
     ctx: &ConnCtx,
@@ -2147,7 +2201,21 @@ fn queued_run_starter(state: std::sync::Weak<ServerState>) -> RunStarter {
     })
 }
 
-/// Build the run that continues a known session with `task`. Re-arms the
+/// Start `task` in the session, which may still be empty (a cloud run's first).
+pub(crate) async fn start_task(
+    state: &Arc<ServerState>,
+    id: SessionId,
+    task: &str,
+) -> Result<(), String> {
+    let events = state.store.event_count(id).await;
+    let has_events = events.map_err(|e| e.to_string())? > 0;
+    name_new_session(state, id, task).await;
+    let handle = ensure_session_for(state, id);
+    let run = resume_run(&handle, task.to_string(), Vec::new(), has_events);
+    state.hub.start_run(id, run)
+}
+
+/// Build the run that continues a known session with `task`. Sets the
 /// adoption pin, then wraps the task with the standing goal, exactly as a
 /// Submit to a known session always has. `has_events` picks resume (the
 /// log has events) over a fresh run in an empty `new_session` shell.
@@ -2157,10 +2225,11 @@ fn resume_run(
     attachments: Vec<teumi_core::Attachment>,
     has_events: bool,
 ) -> RunFuture {
-    // Re-arm the adoption pin: a known session always runs in itself, even
-    // when an earlier run already consumed the pin without writing an event
-    // (LG-e).
-    handle.rearm_adoption();
+    // An empty session is adopted by the run, even when an earlier one already
+    // consumed the pin without writing an event (LG-e). One with events is
+    // resumed by its id: a pin left there would hand the session to the first
+    // sub-agent of the run.
+    handle.set_adoption(!has_events);
     let id = handle.id;
     let engine = handle.engine_cell().clone();
     let goal = handle_goal(handle);
@@ -2323,47 +2392,6 @@ fn forget_session_state(state: &Arc<ServerState>, session_id: SessionId) {
     }
     state.tasks.remove(&session_id);
     crate::wake::forget(state, session_id);
-}
-
-async fn handle_publish_page(
-    state: &Arc<ServerState>,
-    ctx: &mut ConnCtx,
-    request_id: Option<u64>,
-    session_id: SessionId,
-    title: String,
-    content_md: String,
-) {
-    let Some(bridge) = state.bridge_base.clone() else {
-        send(
-            ctx,
-            error(
-                request_id,
-                "no bridge configured - serve with --bridge <url> first",
-            ),
-        );
-        return;
-    };
-    let key = match crate::rc::share_key_for(state, &session_id) {
-        Some(key) => key,
-        None => {
-            // Mint a share key the same way remote-control does;
-            // the bridge authenticates agent posts by it.
-            let key = crate::rc::share_key();
-            state
-                .rc_keys
-                .lock()
-                .unwrap()
-                .insert(session_id, key.clone());
-            key
-        }
-    };
-    match crate::rc::publish_page(&bridge, &key, session_id, &title, &content_md).await {
-        Ok(url) => send(
-            ctx,
-            reply(request_id, Some(session_id), Payload::PagePublished { url }),
-        ),
-        Err(e) => send(ctx, error(request_id, e.to_string())),
-    }
 }
 
 async fn handle_auth_start(
@@ -3006,7 +3034,7 @@ async fn submit(
 
 /// A session made empty by `new_session` takes its first task as its title,
 /// as a session made by `submit` does. A title the client chose stays.
-async fn name_new_session(state: &Arc<ServerState>, id: SessionId, task: &str) {
+pub(crate) async fn name_new_session(state: &Arc<ServerState>, id: SessionId, task: &str) {
     let unnamed = session_meta(state, id)
         .await
         .is_some_and(|meta| meta.title == NEW_SESSION_TITLE);
@@ -3282,6 +3310,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Handoff { .. } => "handoff",
         Payload::HandoffReady { .. } => "handoff_ready",
         Payload::Subtask { .. } => "subtask",
+        Payload::Workflow { .. } => "workflow",
         Payload::Review { .. } => "review",
         Payload::DiffReq { .. } => "diff_req",
         Payload::Diff { .. } => "diff",
@@ -3298,6 +3327,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Skills { .. } => "skills",
         Payload::SetSkillHidden { .. } => "set_skill_hidden",
         Payload::Mcp { .. } => "mcp",
+        Payload::Cloud { .. } => "cloud",
         Payload::Reload {} => "reload",
         Payload::Reloaded { .. } => "reloaded",
         Payload::AuthSetKey { .. } => "auth_set_key",
@@ -3316,6 +3346,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::AutomationRemove { .. } => "automation_remove",
         Payload::Automations { .. } => "automations",
         Payload::PublishPage { .. } => "publish_page",
+        Payload::ShareFile { .. } => "share_file",
         Payload::PagePublished { .. } => "page_published",
         Payload::MergeTask { .. } => "merge_task",
         Payload::TaskCreated { .. } => "task_created",
@@ -3378,6 +3409,7 @@ mod tests {
             tasks: crate::tasks::TaskRegistry::new(),
             bridge_base: None,
             rc_keys: std::sync::Mutex::new(HashMap::new()),
+            shared_pages: Default::default(),
             portal_exiting: Default::default(),
             rc_tunnels: std::sync::Mutex::new(HashMap::new()),
         });
@@ -4085,6 +4117,14 @@ mod tests {
                 [false, false, false, false],
             ),
             (
+                "share_file",
+                Payload::ShareFile {
+                    session_id: own,
+                    path: text(),
+                },
+                [false, false, false, false],
+            ),
+            (
                 "publish_page",
                 Payload::PublishPage {
                     session_id: own,
@@ -4237,6 +4277,22 @@ mod tests {
                 [false, true, false, false],
             ),
             (
+                "cloud",
+                Payload::Cloud {
+                    session_id: Some(own),
+                    text: text(),
+                },
+                [false, false, false, false],
+            ),
+            (
+                "workflow",
+                Payload::Workflow {
+                    session_id: Some(own),
+                    text: text(),
+                },
+                [false, true, false, false],
+            ),
+            (
                 "review",
                 Payload::Review {
                     session_id: own,
@@ -4358,6 +4414,7 @@ mod tests {
         "automation_remove",
         "remote_control",
         "publish_page",
+        "share_file",
         "auth_providers",
         "auth_start",
         "auth_set_key",
@@ -4374,6 +4431,8 @@ mod tests {
         "recap",
         "handoff",
         "subtask",
+        "cloud",
+        "workflow",
         "review",
         "diff_req",
         "page_req",

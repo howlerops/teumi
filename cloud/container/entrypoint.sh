@@ -4,7 +4,8 @@
 # environment, set by the container worker from the bridge's wake body (the
 # Worker still names them MODRON_*; serve reads either prefix):
 #   MODRON_RUN_ID, MODRON_BRIDGE_URL, MODRON_HOST_TOKEN, MODRON_REPO,
-#   MODRON_BRANCH (optional), MODRON_GIT_TOKEN, MODRON_HANDOFF_REF (optional).
+#   MODRON_BRANCH (optional), MODRON_GIT_TOKEN, MODRON_HANDOFF_REF (optional),
+#   TEUMI_RUN_TASK (optional; read by serve).
 # Nothing here prints them.
 set -eu
 
@@ -14,6 +15,8 @@ RUN_ID="${MODRON_RUN_ID:?MODRON_RUN_ID is required}"
 BRANCH="${MODRON_BRANCH:-}"
 HANDOFF="${MODRON_HANDOFF_REF:-}"
 GIT_TOKEN="${MODRON_GIT_TOKEN:-}"
+# Elsewhere only in tests.
+WORKSPACE="${TEUMI_WORKSPACE:-/workspace}"
 
 # Reject anything that is not a plain owner/name before it reaches a URL.
 if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
@@ -37,17 +40,27 @@ git_as_token() {
   )
 }
 
-git_as_token clone --quiet "https://github.com/${REPO}.git" /workspace/repo
-cd /workspace/repo
+git_as_token clone --quiet "https://github.com/${REPO}.git" "$WORKSPACE/repo"
+cd "$WORKSPACE/repo"
 
 if [ -n "$BRANCH" ]; then
   git_as_token checkout --quiet "$BRANCH"
 fi
 
 # Optional handoff import (C6c): HANDOFF_REF is a `modron/handoff/<id>` ref
-# (or `teumi/handoff/<id>`) or a session id from `teumi handoff export` on another host. The import
-# fetches from origin, so it runs with the same subshell header.
+# (or `teumi/handoff/<id>`) or a session id from `teumi handoff export` on another host. The
+# branch goes to the commit the session was on, which GitHub may not have on
+# any branch. The import fetches from origin, so it runs with the same
+# subshell header.
 if [ -n "$HANDOFF" ]; then
+  case "$HANDOFF" in
+    */*) handoff_ref="$HANDOFF" ;;
+    *) handoff_ref="modron/handoff/$HANDOFF" ;;
+  esac
+  git_as_token fetch --quiet origin "$handoff_ref"
+  if base="$(git rev-parse --quiet --verify 'FETCH_HEAD^')"; then
+    git checkout --quiet -B "$(git symbolic-ref --quiet --short HEAD || echo cloud)" "$base"
+  fi
   (
     if [ -n "$GIT_TOKEN" ]; then
       basic="$(printf 'x-access-token:%s' "$GIT_TOKEN" | base64 | tr -d '\n')"
@@ -74,11 +87,14 @@ export TEUMI_RUN_ID="$RUN_ID"
 # Loopback only: nothing listens on a public interface. --bridge sets the
 # relay base for share/publish. --remote-control opens the tunnel at start,
 # with no client attached; --run-id makes the session it registers carry the
-# run id, so the portal links the run and the session.
+# run id, so the portal links the run and the session. --exit-when-idle ends
+# the container once the work is done, after the hand-off above: a container
+# costs money as long as it runs.
 exec teumi serve \
   --listen 127.0.0.1:7699 \
   --bridge "$BRIDGE" \
   --remote-control "$BRIDGE" \
   --run-id "$RUN_ID" \
   --portal-credentials \
-  --handoff-on-exit
+  --handoff-on-exit \
+  --exit-when-idle 10

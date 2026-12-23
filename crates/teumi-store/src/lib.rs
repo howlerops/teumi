@@ -386,16 +386,26 @@ impl Inner {
         title: Option<String>,
         pinned: Option<bool>,
     ) -> Result<SessionMeta> {
+        self.change_meta(id, |meta| {
+            if let Some(title) = title {
+                meta.title = title;
+            }
+            if let Some(pinned) = pinned {
+                meta.pinned = pinned;
+            }
+        })
+    }
+
+    fn change_meta(
+        &self,
+        id: SessionId,
+        change: impl FnOnce(&mut SessionMeta),
+    ) -> Result<SessionMeta> {
         let guard = self.session_lock(id);
         let _held = guard.lock().unwrap_or_else(|e| e.into_inner());
         // The file, not the cache: another process may have appended.
         let mut meta = self.read_meta(id)?;
-        if let Some(title) = title {
-            meta.title = title;
-        }
-        if let Some(pinned) = pinned {
-            meta.pinned = pinned;
-        }
+        change(&mut meta);
         self.write_meta(&meta)?;
         self.caches
             .lock()
@@ -421,6 +431,7 @@ impl Inner {
             forked_from: None,
             approval_mode: self.new_session_mode.clone(),
             pinned: false,
+            agent_of: None,
         };
         // Drop any cached handle first: File::create truncates, and a stale
         // cached offset would silently append after the truncation point.
@@ -646,6 +657,7 @@ impl JsonlSessionStore {
             forked_from: None,
             approval_mode: None,
             pinned: false,
+            agent_of: None,
         });
         if let Some(title) = title {
             meta.title = title.to_string();
@@ -829,6 +841,12 @@ impl SessionStore for JsonlSessionStore {
     ) -> Result<SessionMeta> {
         self.block(move |inner| inner.update_meta_sync(id, title, pinned))
             .await
+    }
+
+    async fn set_agent_of(&self, id: SessionId, lead: SessionId) -> Result<()> {
+        self.block(move |inner| inner.change_meta(id, |meta| meta.agent_of = Some(lead)))
+            .await?;
+        Ok(())
     }
 
     async fn delete(&self, id: SessionId) -> Result<bool> {

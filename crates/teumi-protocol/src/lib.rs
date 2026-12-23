@@ -367,6 +367,10 @@ pub enum Payload {
         title: String,
         content_md: String,
     },
+    /// Publish a file of the project, a page the agent made (`/share <file>`):
+    /// `.html` as it is, `.md` and `.txt` rendered. Shared again in the same
+    /// session it keeps its address. Answered by `page_published`.
+    ShareFile { session_id: Uuid, path: String },
     /// Ask for provider auth status rows (answered by `auth_providers`).
     /// (The reply-shaped `AuthProviders { rows: [] }` still works for
     /// older clients; new clients send this.)
@@ -579,7 +583,13 @@ pub enum Payload {
     /// Answer to `automations_list` and both mutations.
     Automations { rows: Vec<AutomationWire> },
     /// Answer to `publish_page`: the share URL of the rendered page.
-    PagePublished { url: String },
+    PagePublished {
+        url: String,
+        /// What the user should know about it: something the page needs and
+        /// does not have.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     /// Answer to `auth_providers`: one row per registry provider. `setup`
     /// (additive) is present only while the server runs with no usable
     /// provider (it started without a key or sign-in): the provider it
@@ -806,6 +816,25 @@ pub enum Payload {
     /// on when the session's run ends, and settles with `agent_finished`;
     /// the session's agent is told the result. Answered by a `note`.
     Subtask { session_id: Uuid, task: String },
+    /// Run a workflow, a script that drives many agents (`/workflow`): its
+    /// name, then its arguments. It is a background command of the session
+    /// (`jobs_changed`); its agents are swarm rows like a `subtask`. Needs an
+    /// idle session; without one it starts a new session, as `submit` does.
+    /// Answered by a `note`.
+    Workflow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        text: String,
+    },
+    /// Work in the owner's cloud (`/cloud`): `text` is what the user typed. A
+    /// task starts a run of its own; `move` sends the session there and
+    /// `back` brings it home. Answered by a `note`, and by a new `snapshot`
+    /// when the session's log changed. Refused through a bridge.
+    Cloud {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        text: String,
+    },
     /// Have a change reviewed in a fresh context (`/review`), beside the
     /// session. `what` is what the user typed: `security` first looks for
     /// security problems only, then a pull request, a branch, a commit or a
@@ -1209,6 +1238,16 @@ pub enum PageKind {
     Debug,
     /// The MCP servers and how they stand (`/mcp`).
     Mcp,
+    /// The workflows that can run here (`/workflow`).
+    Workflows,
+    /// The owner's cloud runs and schedules (`/cloud`). Refused through a
+    /// bridge.
+    Cloud,
+    /// How the last week's work went, over all sessions (`/report`). Refused
+    /// through a bridge.
+    Report,
+    /// The same with a model's advice, which costs one request.
+    ReportAdvice,
 }
 
 /// An issue that may already say what the feedback says.

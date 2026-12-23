@@ -436,8 +436,9 @@ impl Driver {
                 Err(reason) => self.client.note_local_error(reason),
             }
         }
-        // The message a rewind went back before is the user's to change and
-        // send again, unless they have typed something else.
+        // The message a rewind went back before, or the command an interview
+        // ended on, is the user's to change and send, unless they have typed
+        // something else.
         if let Some(prompt) = self.client.take_rewind_prompt() {
             if crate::chat::composer_text().trim().is_empty() {
                 crate::chat::offer_text(prompt);
@@ -828,6 +829,13 @@ fn apply(client: &RemoteClient, action: UiAction) {
             client.note_local(set_statusline(&command));
             Ok(())
         }
+        UiAction::Voice(what) => {
+            let note = run_voice(what);
+            if !note.is_empty() {
+                client.note_local(note);
+            }
+            Ok(())
+        }
         UiAction::Shell { command, private: false } => client.shell(command),
         UiAction::Shell { command, private: true } => client.shell_private(command),
         UiAction::ListSessions => client.list_sessions(),
@@ -896,6 +904,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
                 .join("\n\n");
             client.publish_page(s, SHARE_TITLE, content)
         }),
+        UiAction::ShareFile(path) => with_session(client, |s| client.share_file(s, path)),
         UiAction::RemoteControl(url) => with_session(client, |s| client.remote_control(s, &url)),
         UiAction::DeleteSession(id) => client.delete_session(id),
         UiAction::SteerAgent { agent, text } => client.steer_agent(agent, text),
@@ -937,6 +946,8 @@ fn apply(client: &RemoteClient, action: UiAction) {
         }),
         UiAction::Timer(rounds, text) => with_session(client, |s| client.timer(s, rounds, text)),
         UiAction::Subtask(task) => with_session(client, |s| client.subtask(s, task)),
+        UiAction::Cloud(text) => client.cloud(client.state().session_id, text),
+        UiAction::Workflow(text) => client.workflow(client.state().session_id, text),
         UiAction::Diff(what) => with_session(client, |s| client.request_diff(s, what)),
         UiAction::Page(page) => client.request_page(client.state().session_id, page),
         UiAction::DropOutput => with_session(client, |s| client.drop_output(s)),
@@ -1073,6 +1084,17 @@ fn push_alert(text: String) {
     crate::outbox::push_alert(text);
     #[cfg(target_arch = "wasm32")]
     drop(text);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_voice(what: crate::chat::Voice) -> String {
+    crate::voice::run(what)
+}
+
+/// A browser and a phone's keyboard have dictation of their own.
+#[cfg(target_arch = "wasm32")]
+fn run_voice(_what: crate::chat::Voice) -> String {
+    String::new()
 }
 
 #[cfg(not(target_arch = "wasm32"))]

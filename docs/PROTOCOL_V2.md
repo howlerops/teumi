@@ -715,6 +715,13 @@ All additive.
   approvals at any time, and settles with `agent_finished`. Its result joins the
   conversation as a message that starts with `[subtask finished]`: at once
   between runs, before the next model request during one.
+- `Workflow { session_id?, text }` runs a script that drives many agents: its
+  name (or its path), then its arguments. Needs an idle session; without one it
+  makes a session, which a client that watches none is attached to, as with
+  `Submit`. Answered by a `Note`. The script is a background command of the
+  session (`jobs_changed`, `stop_job`). Its agents are swarm rows labelled
+  `workflow`, eight at once at most, which may ask for approvals at any time
+  and end with the script.
 - `Pause { session_id, paused }` holds the session's agent and every sub-agent
   before their next model request or tool call, or lets them go on. Refused
   while nothing runs. Every client gets `PauseChanged { paused }`, and
@@ -748,6 +755,18 @@ On a tunnel both are Owner-only and refused on a share link.
 
 ## 20. Pages and feedback
 
+- `ShareFile { session_id, path }` publishes a file of the session's project on
+  the bridge: `.html` as it is, `.md` and `.txt` rendered. Nothing hidden and
+  nothing outside the project. Shared again in the same session it keeps its
+  address. Answered by `PagePublished { url, note? }`; `note` says what the
+  page lacks (something it loads from elsewhere). Refused on every tunnel, like
+  `PublishPage`.
+- `Cloud { session_id?, text }` works in the owner's cloud; `text` is what was
+  typed after `/cloud` (a task, `move`, `back`, `schedule ...`). Answered by
+  `Note`s, the last of which says what came of it, or by an `Error`. A session
+  that goes or comes back is sent to every client as a new `Snapshot`. Refused
+  on every tunnel.
+
 All additive. `session_id` is absent before the first message of a client.
 
 - `PageReq { session_id?, page }` is answered to the asker by
@@ -755,12 +774,16 @@ All additive. `session_id` is absent before the first message of a client.
   heading. Effect: the reader screen (the diff screen without notes). `page` is
   one of
   - `release_notes`: what the last ten releases changed, from GitHub;
+  - `cloud`: the owner's cloud runs and schedules (refused on every tunnel);
   - `context`: what fills the session's context, part by part, and how much of
     it `drop_output` would take out;
   - `usage`: tokens, cache and cost of the session by model, and by day;
   - `memory`: the instruction files and the remembered facts;
   - `todo`: the agent's list in full;
   - `debug`: versions, settings, tools and the last model calls;
+  - `report`: the last seven days over all sessions, counted; `report_advice`:
+    the same with a model's advice, one request. Both only for the owner's
+    own clients: they show other sessions' titles and messages;
   - `mcp`: the MCP servers, how each stands and its tools.
 - `DropOutput { session_id }` takes old tool output out of what the model reads,
   without a model call. The newest five results, short ones, and those of

@@ -1,13 +1,15 @@
 # teumi cloud container
 
 Runs `teumi serve` in a Cloudflare Container for one cloud run (PLAN 10.10).
-The owner starts a run from the portal: the bridge (`cloud/bridge`) calls this
+The owner starts a run from the portal or with `/cloud`: the bridge (`cloud/bridge`) calls this
 Worker's `POST /wake` with the run's environment, and the container clones the
 repo, starts `teumi serve --remote-control --run-id <id>`, and registers its
-session with the bridge. The container sleeps after 10 minutes without
-requests. `POST /stop` destroys it. `POST /status` (`{ run_id }`, same bearer)
-answers `{ running }`: the bridge polls it on each run list, so a container the
-platform stopped after its idle timeout shows as `sleeping` (PLAN 10.10).
+session with the bridge. When nothing is left to do for 10 minutes, serve hands
+its session off and ends, and the container with it (6 hours after the last
+request the platform would end it anyway). `POST /stop` sends SIGTERM, waits up
+to 40 seconds for that hand-off, and destroys what still runs. `POST /status`
+(`{ run_id }`, same bearer) answers `{ running }`: the bridge polls it on each
+run list, so a run whose container ended shows as `sleeping` (PLAN 10.10).
 
 Status: the wake path, the entrypoint and the bridge side are tested locally
 (`cloud/bridge/test/cloud.mjs`, the e2e scenario P6). The image is built in CI
@@ -28,6 +30,7 @@ Those values arrive per run, in the wake body from the bridge:
 | `branch` | `MODRON_BRANCH` | Optional branch to check out. |
 | `git_token` | `MODRON_GIT_TOKEN` | The owner's GitHub token for the account (clone, handoff push). |
 | `handoff_ref` | `MODRON_HANDOFF_REF` | Optional handoff to import before serving. |
+| `task` | `TEUMI_RUN_TASK` | Optional message the session starts with. |
 
 Unknown fields, non-string values, over-long values and malformed repo, ref or
 run id values are refused with 400 before any container starts.
@@ -57,12 +60,12 @@ at start and after each reconnect.
 `entrypoint.sh` clones with the git token through `GIT_CONFIG_*` inside a
 subshell: the header is set for that one `git` and is never on a command line,
 never in `.git/config`, and never in `teumi serve`'s environment. It checks out
-`MODRON_BRANCH` when given and imports `MODRON_HANDOFF_REF` when given. Then it
-execs:
+`MODRON_BRANCH` when given and imports `MODRON_HANDOFF_REF` when given, with
+the branch on the commit that session was on. Then it execs:
 
     teumi serve --listen 127.0.0.1:7699 --bridge <bridge_url> \
       --remote-control <bridge_url> --run-id <run_id> \
-      --portal-credentials --handoff-on-exit
+      --portal-credentials --handoff-on-exit --exit-when-idle 10
 
 `MODRON_GIT_TOKEN` stays in serve's environment for one use: the handoff push
 on exit. `teumi serve` passes it to that push only, as a `GIT_CONFIG_*` header
@@ -74,9 +77,8 @@ process has it removed from its environment (`crates/teumi-core/src/hooks.rs`,
 
 `teumi serve --handoff-on-exit` exports the run's session when it receives
 SIGTERM or ctrl+c, and pushes it to `origin` with the git token (see above).
-This depends on the platform delivering SIGTERM and waiting for the process
-before it sleeps the container. That is unverified on a live container. The
-hand-off has a 30 second limit.
+The Worker's stop waits for that. The hand-off has a 30 second limit. Not
+tried on a live container yet.
 
 ## Trigger
 
@@ -117,9 +119,9 @@ with the Worker.
 
 ## Known gaps
 
-- **Containers API shape unverified live.** `start`, `running`,
-  `setInactivityTimeout` and `destroy` follow the Containers docs as summarised
-  (the source marks them UNVERIFIED). Check them on a real deploy.
+- **Not tried on a live container.** `start` (with `enableInternet`: without
+  it the clone cannot work), `running`, `setInactivityTimeout`, `signal`,
+  `monitor` and `destroy` follow Cloudflare's docs of 2026-12-23.
 - **A running container keeps its first environment.** A wake for a running
   run does not restart it with a new git token; re-issuing a token takes a
   stop then a wake.

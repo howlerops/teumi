@@ -6,9 +6,8 @@
 //! was replaced in the release while `SHA256SUMS` was left unchanged.
 //!
 //! What this does NOT detect: someone who can replace both the archive and
-//! `SHA256SUMS` in the release. Stopping that needs signed releases, which
-//! this project does not have yet. Do not read a matching digest as proof of
-//! origin.
+//! `SHA256SUMS` in the release. The signature over `SHA256SUMS` is there for
+//! that (`crate::signature`). Do not read a matching digest as proof of origin.
 //!
 //! Format rules (strict, lowercase only): each non-blank line is 64 lowercase
 //! hex characters, then two spaces or a space and `*` (binary marker), then a

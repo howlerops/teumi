@@ -68,4 +68,5 @@ deploy` from your own login is still the only way to publish it.
 `cloud/container/` holds the image and the Worker that wakes one `teumi serve`
 per cloud run. It is deployed by hand-triggered GitHub Actions only: see
 `cloud/container/README.md` for the repository secrets, the trigger and the
-known gaps (the serve tunnel is not started by the container yet).
+known gaps. Runs start from the portal, or from Teumi with `/cloud` (README.md,
+"Cloud runs").

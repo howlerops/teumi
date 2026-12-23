@@ -24,7 +24,7 @@ use teumi_mobile_core::{ApprovalModeWire, Effort, Phase, SandboxPolicy};
 use teumi_protocol::{CommandWire, McpAction, PageKind, MIN_CONTEXT_LIMIT};
 use teumi_view::slash::{slash_lookup, SLASH_COMMANDS};
 
-use crate::chat::{UiAction, WEB_CONTROLS};
+use crate::chat::{UiAction, Voice, WEB_CONTROLS};
 use crate::nav::{NavStep, PickerKind, Screen};
 use crate::theme::Choice;
 
@@ -132,6 +132,13 @@ pub const LOCAL: &[Entry] = &[
         ),
     },
     Entry {
+        name: Cow::Borrowed("report"),
+        usage: Cow::Borrowed("/report [advice]"),
+        about: Cow::Borrowed(
+            "how your last week went, counted on this machine; `advice` has a model read it",
+        ),
+    },
+    Entry {
         name: Cow::Borrowed("mcp"),
         usage: Cow::Borrowed("/mcp [login <name> | logout <name> | reconnect]"),
         about: Cow::Borrowed("the MCP servers: which run, their tools, and signing in to them"),
@@ -143,17 +150,24 @@ pub const LOCAL: &[Entry] = &[
     },
 ];
 
-/// The app's own commands for this target: [`LOCAL`] and the shared
-/// crate's `APP_COMMANDS` (`/clear`, `/context`, `/theme`), plus `/cloud` on
-/// the web (the owner's Cloud screen; the terminal has no bridge to show
-/// it), or `/restart` and `/alerts` on the terminal (the web has push
-/// notifications in Settings).
+/// The app's own commands for this target: [`LOCAL`], the shared crate's
+/// `APP_COMMANDS` (`/clear`, `/context`, `/theme`) and `/cloud` (on the web the
+/// owner's Cloud screen, in the terminal runs of this repository), plus
+/// `/restart` and `/alerts` on the terminal (the web has push notifications in
+/// Settings).
 pub fn local_entries() -> Vec<Entry> {
     let mut entries = LOCAL.to_vec();
     entries.extend(teumi_view::slash::APP_COMMANDS.iter().map(spec_entry));
     if WEB_CONTROLS {
         entries.push(spec_entry(&teumi_view::slash::CLOUD_COMMAND));
     } else {
+        entries.push(Entry {
+            name: Cow::Borrowed("cloud"),
+            usage: Cow::Borrowed("/cloud [task | move | back | schedule <when> <task>]"),
+            about: Cow::Borrowed(
+                "work in your own cloud, also while this computer is off; bare lists the runs",
+            ),
+        });
         entries.push(Entry {
             name: Cow::Borrowed("restart"),
             usage: Cow::Borrowed("/restart"),
@@ -164,6 +178,13 @@ pub fn local_entries() -> Vec<Entry> {
             usage: Cow::Borrowed("/statusline [command|off]"),
             about: Cow::Borrowed(
                 "a status line of your own: a command that reads the session as JSON",
+            ),
+        });
+        entries.push(Entry {
+            name: Cow::Borrowed("voice"),
+            usage: Cow::Borrowed("/voice [setup [base|small|turbo]]"),
+            about: Cow::Borrowed(
+                "say it: f4 listens, f4 again writes it into the message box, on this computer",
             ),
         });
         entries.push(Entry {
@@ -319,6 +340,12 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
             _ => usage("restart"),
         },
         "statusline" if !WEB_CONTROLS => UiAction::Statusline(args.to_string()),
+        "voice" if !WEB_CONTROLS => UiAction::Voice(match args.split_once(' ') {
+            None if args.is_empty() => Voice::Toggle,
+            None if args == "setup" => Voice::Setup(String::new()),
+            Some(("setup", model)) => Voice::Setup(model.trim().to_string()),
+            _ => return usage("voice"),
+        }),
         "alerts" if !WEB_CONTROLS => match args {
             "" => UiAction::Alerts(None),
             "on" => UiAction::Alerts(Some(true)),
@@ -379,13 +406,26 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "btw" => UiAction::AskSide(args.to_string()),
         "subtask" if args.is_empty() => usage("subtask"),
         "subtask" => UiAction::Subtask(args.to_string()),
+        "workflow" | "workflows" if args.is_empty() => page(PageKind::Workflows),
+        "workflow" | "workflows" => UiAction::Workflow(args.to_string()),
+        "report" if args.is_empty() => page(PageKind::Report),
+        "report" if args == "advice" => page(PageKind::ReportAdvice),
+        "report" => usage("report"),
+        "cloud" if WEB_CONTROLS => UiAction::Nav(NavStep::Open(Screen::Cloud)),
+        "cloud" if args.is_empty() => page(PageKind::Cloud),
+        "cloud" => UiAction::Cloud(args.to_string()),
+        "research" | "deep-research" if args.is_empty() => usage("research"),
+        "research" | "deep-research" => UiAction::Workflow(format!("research {args}")),
+        "new-workflow" if args.is_empty() => usage("new-workflow"),
         "loop" => UiAction::Timer(true, args.to_string()),
         "schedule" => UiAction::Timer(false, args.to_string()),
         "recap" => UiAction::Recap,
         "handoff" => UiAction::Handoff((!args.is_empty()).then(|| args.to_string())),
         "pause" => UiAction::Pause,
         // Skills the engine expands from the typed line.
-        "init" | "learn" => UiAction::Send(line.trim().to_string()),
+        "init" | "learn" | "new-workflow" | "guided-goal" => {
+            UiAction::Send(line.trim().to_string())
+        }
         "goal" => UiAction::SetGoal(args.to_string()),
         "agent" | "persona" if args.is_empty() => {
             UiAction::Nav(NavStep::OpenPicker(PickerKind::Agent))
@@ -476,7 +516,6 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
             Err(_) => usage("fork"),
         },
         "tasks" => UiAction::Nav(NavStep::Open(Screen::Tasks)),
-        "cloud" if WEB_CONTROLS => UiAction::Nav(NavStep::Open(Screen::Cloud)),
         "allow" | "deny" if args.is_empty() => {
             UiAction::Nav(NavStep::OpenToolList(word == "allow"))
         }
@@ -499,7 +538,8 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         // Bare `/worktree` opens the tasks screen; with a title it creates the task.
         "worktree" | "worktrees" if args.is_empty() => UiAction::Nav(NavStep::Open(Screen::Tasks)),
         "worktree" | "worktrees" => UiAction::CreateTask(args.to_string()),
-        "share" | "publish" => UiAction::Share,
+        "share" | "publish" if args.is_empty() => UiAction::Share,
+        "share" | "publish" => UiAction::ShareFile(args.to_string()),
         "remote-control" | "rc" if args.is_empty() => usage("remote-control"),
         "remote-control" | "rc" => UiAction::RemoteControl(args.to_string()),
         // Not a built-in. A project command or skill the server listed is a
@@ -555,15 +595,6 @@ mod tests {
         assert_eq!(run("/fork 0"), UiAction::Fork(Some(0)));
         // Not a number: the usage line, nothing sent.
         assert!(matches!(run("/fork two"), UiAction::Notice(_)));
-    }
-
-    #[test]
-    fn cloud_is_a_web_only_command() {
-        // The native tests are the terminal target: no /cloud there, so it is
-        // not a built-in and, not being a listed project command, is a local
-        // notice like any unknown word (never a model turn).
-        assert!(is_unknown(&run_with("/cloud", &[])));
-        assert!(!local_entries().iter().any(|e| e.name == "cloud"));
     }
 
     fn names(list: &[&str]) -> Vec<CommandWire> {
@@ -834,6 +865,14 @@ mod tests {
         assert_eq!(run("/loop x3 go"), UiAction::Timer(true, "x3 go".into()));
         assert_eq!(run("/schedule 9am go"), UiAction::Timer(false, "9am go".into()));
         assert_eq!(run("/subtask fix it"), UiAction::Subtask("fix it".into()));
+        assert_eq!(
+            run("/research why is it blue?"),
+            UiAction::Workflow("research why is it blue?".into())
+        );
+        assert_eq!(run("/workflow a b"), UiAction::Workflow("a b".into()));
+        assert_eq!(run("/cloud"), UiAction::Nav(NavStep::OpenPage(PageKind::Cloud)));
+        assert_eq!(run("/cloud move"), UiAction::Cloud("move".into()));
+        assert!(matches!(run("/research"), UiAction::Notice(_)));
         assert!(matches!(run("/subtask"), UiAction::Notice(_)));
         assert_eq!(run("/handoff"), UiAction::Handoff(None));
         assert_eq!(run("/handoff the UI"), UiAction::Handoff(Some("the UI".into())));

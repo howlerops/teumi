@@ -50,6 +50,17 @@ use crate::ui_chat;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+/// What `/voice` and its keys ask for (terminal only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Voice {
+    /// Start listening, or stop and write it down.
+    Toggle,
+    /// Stop listening and forget it.
+    Drop,
+    /// Fetch a speech model; empty picks one.
+    Setup(String),
+}
+
 /// What the user asked the client to do. The host or the view sends these;
 /// the session driver (`crate::session`) turns them into core calls.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +117,8 @@ pub enum UiAction {
     /// `/statusline`: the user's status line command; empty asks for it,
     /// `off` removes it.
     Statusline(String),
+    /// `/voice` or F4: dictation.
+    Voice(Voice),
     /// Sessions screen: refresh the list (the core's `list_sessions`).
     ListSessions,
     /// Attach to a session from its start (the core's `attach`).
@@ -267,6 +280,12 @@ pub enum UiAction {
     Recap,
     Handoff(Option<String>),
     Subtask(String),
+    /// Publish a file of the project as a page.
+    ShareFile(String),
+    /// Work in the owner's cloud: what was typed after `/cloud`.
+    Cloud(String),
+    /// Run a workflow: its name and arguments.
+    Workflow(String),
     /// `/mcp login`, `logout`, `reconnect` and `/browser`.
     Mcp(teumi_protocol::McpAction, String),
     /// `/loop` (true) or `/schedule`, with what follows it.
@@ -654,6 +673,7 @@ pub enum Key {
     F1,
     /// F3: the model picker (Alt+P, for a terminal whose Alt types letters).
     F3,
+    F4,
     /// Tab: completes the selected command suggestion.
     Tab,
     /// Shift+Tab: flips the approval mode.
@@ -670,7 +690,7 @@ pub enum Key {
     /// PageUp and PageDown: page the transcript.
     PageUp,
     PageDown,
-    /// Any other key (dead keys, F-keys other than F1 to F3): always the
+    /// Any other key (dead keys, F-keys other than F1 to F4): always the
     /// composer's.
     Other,
 }
@@ -703,6 +723,7 @@ pub fn host_key(name: &str) -> Key {
         "F2" => Key::F2,
         "F1" => Key::F1,
         "F3" => Key::F3,
+        "F4" => Key::F4,
         "Tab" => Key::Tab,
         "BackTab" => Key::BackTab,
         "ArrowLeft" => Key::Left,
@@ -760,6 +781,8 @@ pub struct KeyFacts {
     pub running: bool,
     /// The side conversation (`/btw`) is in place of the transcript.
     pub side: bool,
+    /// The microphone is open (`/voice`).
+    pub listening: bool,
     /// Whether a sent input is recalled into the composer.
     pub recalling: bool,
     /// How many sent inputs can be recalled.
@@ -952,6 +975,9 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
             _ => NavStep::Open(Screen::Models),
         });
     }
+    if key == Key::F4 && !facts.web && facts.screen == Screen::Chat {
+        return Routed::Action(UiAction::Voice(Voice::Toggle));
+    }
     match key {
         Key::F2 => return Routed::Nav(NavStep::Open(Screen::Settings)),
         Key::F1 => return Routed::Nav(NavStep::Open(Screen::Help)),
@@ -1030,6 +1056,7 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
         | Key::F1
         | Key::F2
         | Key::F3
+        | Key::F4
         | Key::Left
         | Key::Right
         | Key::Delete
@@ -1127,6 +1154,9 @@ pub fn submit_action(task: &str) -> UiAction {
 /// cleared; a scrolled-up transcript returns to the live tail; otherwise
 /// nothing happens (staged image chips are never cleared by Esc).
 fn escape_route(facts: &KeyFacts, draft: &str) -> Routed {
+    if facts.listening {
+        return Routed::Action(UiAction::Voice(Voice::Drop));
+    }
     if let Some(count) = facts.approval_options {
         return match count {
             0 => Routed::Ignored,
@@ -1664,7 +1694,9 @@ impl Model {
             status_line: s.status_line.clone(),
             status_parts: s.status_parts.clone(),
             #[cfg(not(target_arch = "wasm32"))]
-            custom_status: crate::statusline::line(),
+            custom_status: Some(crate::voice::line())
+                .filter(|line| !line.is_empty())
+                .unwrap_or_else(crate::statusline::line),
             #[cfg(target_arch = "wasm32")]
             custom_status: String::new(),
             error: s.last_error.clone(),
@@ -2138,6 +2170,12 @@ pub fn offer_text(text: String) {
     if let Ok(mut slot) = OFFERED_TEXT.lock() {
         *slot = Some(text);
     }
+}
+
+/// Dictated words for the composer, apart from what stands there.
+pub fn offer_words(words: &str) {
+    let apart = draft_text().ends_with(|c: char| !c.is_whitespace());
+    offer_text(format!("{}{words}", if apart { " " } else { "" }));
 }
 
 fn take_offered_text() -> Option<String> {
@@ -2747,6 +2785,10 @@ impl Host {
             confirming: self.nav.confirming(),
             running: self.running,
             side: self.side,
+            #[cfg(not(target_arch = "wasm32"))]
+            listening: crate::voice::listening(),
+            #[cfg(target_arch = "wasm32")]
+            listening: false,
             recalling: history_pos().is_some(),
             history_len: HISTORY.lock().map(|h| h.len()).unwrap_or(0),
             auth_keying: self.nav.auth_keying(),
@@ -4831,6 +4873,7 @@ mod tests {
         confirming: false,
         running: false,
         side: false,
+        listening: false,
         recalling: false,
         history_len: 0,
         tool_panel: false,

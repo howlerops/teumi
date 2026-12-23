@@ -368,6 +368,10 @@ impl SessionStore for CleanStore {
         self.inner.update_meta(id, title, pinned).await
     }
 
+    async fn set_agent_of(&self, id: SessionId, lead: SessionId) -> Result<()> {
+        self.inner.set_agent_of(id, lead).await
+    }
+
     async fn event_count(&self, id: SessionId) -> Result<u64> {
         self.inner.event_count(id).await
     }

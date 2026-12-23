@@ -1299,6 +1299,15 @@ impl RemoteClient {
         ))
     }
 
+    /// Publish a file of the project as a page; its URL lands in
+    /// `state().last_note`.
+    pub fn share_file(&self, session_id: Uuid, path: String) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::ShareFile { session_id, path },
+        ))
+    }
+
     /// Open a remote-control tunnel for the session; the share URL lands
     /// in `state().last_note` (the server notes it too).
     pub fn remote_control(&self, session_id: Uuid, bridge_url: &str) -> Result<(), ClientError> {
@@ -1541,8 +1550,9 @@ impl RemoteClient {
         ))
     }
 
-    /// The message a rewind of this client went back before, once: a client
-    /// puts it into an empty composer.
+    /// What the user may want to send next, once: the message a rewind of this
+    /// client went back before, or the command a `/guided-goal` interview ended
+    /// on. A client puts it into an empty composer.
     pub fn take_rewind_prompt(&self) -> Option<String> {
         self.shared.state.lock().unwrap().rewind_prompt.take()
     }
@@ -1616,6 +1626,23 @@ impl RemoteClient {
         self.send_frame(Frame::request(
             self.next_request_id(),
             Payload::Subtask { session_id, task },
+        ))
+    }
+
+    /// Run a workflow; `text` is its name and arguments. Without a session it
+    /// starts one.
+    pub fn workflow(&self, session_id: Option<Uuid>, text: String) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Workflow { session_id, text },
+        ))
+    }
+
+    /// Work in the owner's cloud; `text` is as typed after `/cloud`.
+    pub fn cloud(&self, session_id: Option<Uuid>, text: String) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Cloud { session_id, text },
         ))
     }
 
@@ -2439,15 +2466,21 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
                 format!("merge aborted: {summary}")
             });
         }
-        Payload::PagePublished { url } => {
-            vm.last_note = Some(format!("published: {url}"));
+        Payload::PagePublished { url, note } => {
+            let note = note.map(|note| format!(" - {note}")).unwrap_or_default();
+            vm.last_note = Some(format!("published: {url}{note}"));
         }
         // Desktop parity (app_state.rs folds this into last_note too): the
         // share URL lands in the note, which the TSX renders in the chat.
         Payload::RemoteControlStarted { url } => {
             vm.last_note = Some(format!("remote-control live: {url} - open on any device"));
         }
-        Payload::TurnDone { summary } => fold_turn_done(vm, fold, &summary),
+        Payload::TurnDone { summary } => {
+            fold_turn_done(vm, fold, &summary);
+            if let Some(command) = crate::view::goal_command(&vm.history) {
+                *rewind_prompt = Some(command);
+            }
+        }
         Payload::TurnFailed { error } => fold_turn_unfinished(vm, fold, Some(error)),
         Payload::TurnAborted {} => fold_turn_unfinished(vm, fold, None),
         Payload::Note { text } => {

@@ -89,6 +89,32 @@ mouse = false      # the terminal keeps the mouse: plain drags select there,
 scroll_lines = 3   # rows a wheel step scrolls, 1 to 20
 ```
 
+Dictation (`src/voice.rs`): F4 or `/voice` starts listening, F4 again writes
+what was said into the message box, unsent, and Esc drops it. A recording ends
+by itself after five minutes and its file is deleted once it is written down.
+It takes two programs: a recorder (`rec` from sox or `ffmpeg` on a Mac;
+`arecord`, `parecord`, `rec` or `ffmpeg` on Linux) and whisper.cpp
+(`whisper-cli`), on a Mac `brew install sox whisper-cpp`. `/voice setup
+[base|small|turbo]` fetches a speech model from whisper.cpp's page on Hugging
+Face into `~/.teumi/models` (60, 190 or 574 MB; `small` without a name, `turbo`
+is the most accurate) and checks it against the published SHA-1. A Mac asks
+once whether the terminal may use the microphone. Nothing is sent anywhere,
+unless you name a service of your own in `app.toml`:
+
+```toml
+voice_language = "en"     # default: found out from what you say
+voice_model = "turbo"     # which of the fetched models, or a path
+voice_record = "..."      # a command that records to {file} until Ctrl+C
+voice_transcribe = "..."  # a command that prints the words in {file}
+```
+
+A speech service instead, on one line (quotes inside the value stay as they
+are); your recordings then go to that service:
+
+```toml
+voice_transcribe = "curl -sf https://api.openai.com/v1/audio/transcriptions -H "Authorization: Bearer $OPENAI_API_KEY" -F model=whisper-1 -F response_format=text -F file=@{file}"
+```
+
 A status line of your own: `/statusline <command>` (saved as `statusline` in
 the same file; `/statusline off` removes it) shows the first line that the
 command prints above Teumi's status bar. The command runs with `sh -c` in the
@@ -289,9 +315,17 @@ the transcript (`ViewModelSnapshot.side`), Enter asks on, and Esc or the web's
 `back to the conversation` control returns. A run goes on meanwhile, and its
 approvals still show. The client holds the side conversation until another
 session opens; bare `/btw` shows it again. `/subtask <task>` starts a copy of
-the agent, a row like any sub-agent. `/recap` answers with a note, `/handoff
+the agent, a row like any sub-agent. `/workflow <name>` and `/research
+<question>` start a script that drives many agents, rows like it (`/workflow`
+alone lists the scripts). `/recap` answers with a note, `/handoff
 [focus]` opens the fresh session when its summary is written, and `/pause`
 holds the session or lets it go on (`paused` on the status line).
+
+`/share <file>` publishes a page of the project on the bridge, `/share` alone
+the transcript; the address shows as a note. In the terminal `/cloud` lists
+the owner's cloud runs on the reader screen, and what follows it goes to the
+server as typed (`UiAction::Cloud`), which answers with a note; on the web it
+opens the Cloud screen.
 
 `/review [security] [what]` has a fresh reviewer read a change (a pull request,
 branch, commit or range; bare: the uncommitted changes, else the branch) and
@@ -301,6 +335,11 @@ and `[` jump between files, `n` or Enter pins a note on the selected line, `d`
 takes it off, `s` sends the notes as one message. On the web a tap selects a
 line and the controls under the rows do the rest. Leaving with unsent notes
 asks first.
+
+`/guided-goal` is a skill whose interview ends with a `/goal` or `/loop` command
+on the reply's last line; the client puts it into the composer, unsent
+(`teumi_view::goal_command`). `/report` and `/report advice` open pages on the
+reader screen.
 
 `/release-notes` opens a page on the same screen, wrapped to the terminal and
 without notes. `/feedback <text>` opens a list: the issues that may say the same,

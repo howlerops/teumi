@@ -25,6 +25,7 @@
 //! - [`pairing`]: device tokens and the auth gate.
 
 pub mod automations;
+pub mod cloud;
 pub mod dispatch;
 mod github;
 pub mod hub;
@@ -32,14 +33,17 @@ mod mcp;
 mod pages;
 pub mod pairing;
 pub mod rc;
+pub mod report;
 pub mod rewind;
 pub mod serve;
+mod share;
 mod side;
 pub mod tasks;
 pub mod unix;
 pub mod usage;
 pub mod wake;
 mod when;
+pub mod workflow;
 pub mod workspace;
 pub mod ws;
 

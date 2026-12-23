@@ -40,11 +40,36 @@ pub async fn read(
             let engine = state.hub.template().ok_or("no engine yet")?;
             ("MCP servers", crate::mcp::page(&engine.config.mcp))
         }
+        PageKind::Cloud => ("cloud", crate::cloud::page(state).await?),
+        PageKind::Report => {
+            let text = crate::report::text(state.store.as_ref(), Timestamp::now()).await?;
+            ("report", text)
+        }
+        PageKind::ReportAdvice => ("report", advice(state, session).await?),
+        PageKind::Workflows => {
+            let dir = engine(state, session).await?.config.working_dir;
+            ("workflows", crate::workflow::page(&dir))
+        }
     };
     Ok(Payload::Page {
         title: title.into(),
         text,
     })
+}
+
+/// The report with a model's advice ahead of it.
+async fn advice(state: &Arc<ServerState>, session: Option<SessionId>) -> Result<String, String> {
+    let report = crate::report::text(state.store.as_ref(), Timestamp::now()).await?;
+    let engine = engine(state, session).await?;
+    let said = engine.read_report(session, &report).await;
+    let said = said.map_err(|e| e.to_string())?;
+    Ok(format!(
+        "# advice\n{}\n\n{report}",
+        said.lines()
+            .map(sanitize_display)
+            .collect::<Vec<_>>()
+            .join("\n")
+    ))
 }
 
 /// The session's engine, or the one a new session would get.
@@ -73,7 +98,7 @@ async fn events(
 }
 
 /// Rows with the first column to the left and the others to the right.
-fn table(rows: &[Vec<String>]) -> String {
+pub(crate) fn table(rows: &[Vec<String>]) -> String {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let wide = |at: usize| {
         rows.iter()
@@ -242,6 +267,8 @@ async fn usage(state: &Arc<ServerState>, session: Option<SessionId>) -> Result<S
     let recent: Vec<_> = sessions
         .iter()
         .filter(|meta| (now - meta.updated_at).as_hours() < 30 * 24)
+        // Its spend stands in its lead's log too.
+        .filter(|meta| meta.agent_of.is_none())
         .collect();
     for meta in recent.iter().take(USAGE_SESSIONS) {
         let log = state.store.load(meta.id).await.unwrap_or_default();
@@ -328,6 +355,17 @@ fn memory(engine: &Engine) -> String {
     for source in teumi_core::context::project_rule_sources(dir) {
         out.push_str(&sanitize_display(&source));
         out.push('\n');
+    }
+    let (rules, wrong) = teumi_core::rules::list(dir, engine.config.skills.home());
+    if !rules.is_empty() || !wrong.is_empty() {
+        out.push_str("\n# rules it hears only when it breaks them\n");
+        for rule in rules {
+            let source = sanitize_display(&rule.source);
+            out.push_str(&format!("{source}, on {}\n", rule.on.label()));
+        }
+        for why in wrong {
+            out.push_str(&format!("not used: {}\n", sanitize_display(&why)));
+        }
     }
     match &engine.config.memory_root {
         None => out.push_str("\nTeumi remembers nothing between sessions here.\n"),

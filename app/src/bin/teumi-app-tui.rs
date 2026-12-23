@@ -51,7 +51,7 @@ mod terminal {
         painter::{rewrite, CellBackend, Repair, Rows},
         session::{self, Live, LiveOptions, Status},
         startup::{self, Args, Plan, ServerChild, ServerSpec},
-        statusline, App,
+        statusline, voice, App,
     };
     use teumi_mobile_core::{default_socket_path, device_token_from_env};
     use teumi_protocol::ConfigPatch;
@@ -650,6 +650,10 @@ mod terminal {
 
         let mut live = live;
         let line_tx = status_wake;
+        let voice_tx = std::sync::Mutex::new(line_tx.clone());
+        voice::on_change(move || {
+            let _ = voice_tx.lock().unwrap_or_else(|e| e.into_inner()).send(());
+        });
         let mut statusline =
             statusline::Runner::new(teumi_app::theme::FileStore::default_path().as_deref(), &dir);
         let settings = mouse::Settings::load();
@@ -685,6 +689,10 @@ mod terminal {
                 let mut redraw = wake_rx.try_iter().count() > 0;
                 redraw |= host.tick_now();
                 redraw |= select.borrow_mut().expire(Instant::now());
+                if let Some(note) = voice::take_note() {
+                    host.note(&note);
+                    redraw = true;
+                }
                 match copying.as_ref().map(|done| done.try_recv()) {
                     None | Some(Err(mpsc::TryRecvError::Empty)) => {}
                     Some(done) => {
@@ -809,6 +817,7 @@ mod terminal {
         })();
         let (session, changes) = (host.session(), host.config_changes());
         restore_terminal();
+        voice::end();
         result?;
         Ok(Left { reason: status.fatal(), session, changes })
     }
