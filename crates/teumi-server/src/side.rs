@@ -81,15 +81,10 @@ pub async fn handoff(
     state.store.append(fresh, &summary).await.map_err(plain)?;
     let handle = crate::dispatch::ensure_session_for(state, fresh);
     let config = &engine.config;
+    let pick = state.store.saved_model_pick(id);
     let patch = ConfigPatch {
-        model: engine
-            .selector
-            .pinned()
-            .then(|| config.default_model.clone()),
-        provider: engine
-            .selector
-            .pinned()
-            .then(|| config.default_provider.clone()),
+        model: pick.as_ref().map(|pick| pick.model.clone()),
+        provider: pick.map(|pick| pick.provider),
         style: config.style.as_ref().map(|style| style.name.clone()),
         effort: config.effort,
         approval_mode: state

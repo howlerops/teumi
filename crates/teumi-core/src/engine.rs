@@ -1863,19 +1863,18 @@ impl Engine {
             )
             .await?;
         state.transcript.push(ask);
-        let context_tokens = estimate_context_tokens(system, &[], &state.transcript);
-        let choice = self.selector.select(&SelectRequest {
-            task: task.to_string(),
-            action: ActionKind::Chat,
-            context_tokens,
-            budget_remaining_usd: None,
-        });
-        // The run's model; an auth fallback the run switched to wins.
-        let choice = match state.run_tier_override.as_ref() {
-            Some((primary, fallback)) if *primary == choice.model => fallback.clone(),
-            _ => choice,
+        // The model of the run's last turn, whatever chose it (the router, a
+        // role, an auth fallback): it is the one the session shows, and its
+        // cache holds this prompt.
+        let (provider, model) = match &state.warm_request {
+            Some((provider, request)) => (Arc::clone(provider), request.model.clone()),
+            None => self.resolve_provider(&self.selector.select(&SelectRequest {
+                task: task.to_string(),
+                action: ActionKind::Chat,
+                context_tokens: estimate_context_tokens(system, &[], &state.transcript),
+                budget_remaining_usd: None,
+            }))?,
         };
-        let (provider, model) = self.resolve_provider(&choice)?;
         let (messages, uncached_tail) = self.turn_messages(state);
         let request = Arc::new(TurnRequest {
             model: model.clone(),
@@ -3275,6 +3274,41 @@ impl Engine {
                 .unwrap_or(choice),
             _ => choice,
         }
+    }
+
+    /// The `(model, provider)` the next turn starts on, for the status
+    /// surface: what the selector is fixed to, or the plan role in the plan
+    /// phase, after the same provider resolution a turn applies. `None` when
+    /// the router chooses turn by turn. Computed, never stored: a stored
+    /// label drifts from where requests go.
+    pub fn next_model(&self) -> Option<(String, String)> {
+        let fixed = self.selector.fixed().map(|(model, provider)| ModelChoice {
+            model,
+            provider,
+            reason: String::new(),
+            confident: true,
+            context_window: None,
+        });
+        let base = fixed.clone().unwrap_or_else(|| ModelChoice {
+            model: self.config.default_model.clone(),
+            provider: self.config.default_provider.clone(),
+            reason: String::new(),
+            confident: true,
+            context_window: None,
+        });
+        let choice = match self.plan_role().filter(|_| !self.selector.pinned()) {
+            Some(role) => self.role_choice(base, role, "plan").or(fixed)?,
+            None => fixed?,
+        };
+        if !self.providers.contains_key(&choice.provider)
+            && self.providers.contains_key(&self.config.default_provider)
+        {
+            return Some((
+                self.config.default_model.clone(),
+                self.config.default_provider.clone(),
+            ));
+        }
+        Some((choice.model, choice.provider))
     }
 
     /// The `plan` role, live only while the run phase is `plan`.

@@ -208,6 +208,18 @@ impl SessionStore for BroadcastingStore {
         self.inner.save_approval_mode(id, mode)
     }
 
+    fn saved_model_pick(&self, id: SessionId) -> Option<teumi_types::ModelPick> {
+        self.inner.saved_model_pick(id)
+    }
+
+    fn save_model_pick(
+        &self,
+        id: SessionId,
+        pick: Option<teumi_types::ModelPick>,
+    ) -> teumi_core::Result<()> {
+        self.inner.save_model_pick(id, pick)
+    }
+
     /// Fork at a user turn (V4). The inner store creates the new transcript
     /// and copies the kept prefix; this wrapper only forwards it. The copy
     /// bypasses `append`, so attached clients of the fork get the full log
@@ -313,6 +325,18 @@ impl SessionStore for PinnedCreateStore {
         mode: teumi_core::ApprovalMode,
     ) -> teumi_core::Result<()> {
         self.inner.save_approval_mode(id, mode)
+    }
+
+    fn saved_model_pick(&self, id: SessionId) -> Option<teumi_types::ModelPick> {
+        self.inner.saved_model_pick(id)
+    }
+
+    fn save_model_pick(
+        &self,
+        id: SessionId,
+        pick: Option<teumi_types::ModelPick>,
+    ) -> teumi_core::Result<()> {
+        self.inner.save_model_pick(id, pick)
     }
 
     async fn fork_at(&self, from: SessionId, turn: Option<u32>) -> teumi_core::Result<SessionId> {
@@ -439,8 +463,6 @@ pub struct SessionHandle {
     /// Cumulative provider-reported usage (folded from Usage events).
     usage: Mutex<Usage>,
     /// Status-line labels.
-    model: Mutex<String>,
-    provider: Mutex<String>,
     goal: Mutex<String>,
     /// The persona last switched to (`/agent <name>`, a ConfigPatch
     /// `persona`); `None` until one is set on this server.
@@ -511,12 +533,17 @@ impl Drop for SubtaskSlot {
 /// What a session's config held before its first persona switch, so
 /// `persona: ""` can put it back exactly (the persona's system prompt, model,
 /// provider and the allow/deny entries it added).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct PersonaBase {
     system: String,
     role_prompt: String,
     model: String,
     provider: String,
+    selector: Arc<dyn teumi_core::ModelSelector>,
+    tier_fallbacks: Option<Arc<teumi_core::TierFallbacks>>,
+    /// The selector a persona's own model put in place, while it stands: a
+    /// `/model` pick made since is not a persona's to undo.
+    forced: Option<Arc<dyn teumi_core::ModelSelector>>,
     allow: Vec<String>,
     deny: Vec<String>,
 }
@@ -548,8 +575,12 @@ impl SessionHandle {
             adopt_reload(&mut slot, &fresh)
         };
         if adopted {
-            *lock(&self.model) = fresh.config.default_model.clone();
-            *lock(&self.provider) = fresh.config.default_provider.clone();
+            self.publish(Payload::ConfigChanged {
+                patch: ConfigPatch {
+                    serving: Some(self.serving()),
+                    ..ConfigPatch::default()
+                },
+            });
         }
     }
 
@@ -815,6 +846,7 @@ impl SessionHandle {
                 config.style.as_ref().map(|s| s.name.clone()),
             )
         };
+        let serving = self.serving();
         let remembered = self.remembered();
         let paused = self.engine_cell().config.pause.is_paused();
         let tracker = lock(&self.tracker);
@@ -868,8 +900,9 @@ impl SessionHandle {
                 Vec::new()
             },
             cumulative_usage: *lock(&self.usage),
-            model: lock(&self.model).clone(),
-            provider: self.provider_label(),
+            model: serving.model,
+            provider: serving.provider,
+            model_auto: serving.auto,
             goal: lock(&self.goal).clone(),
             persona: lock(&self.persona).clone(),
             style,
@@ -1738,9 +1771,34 @@ impl SessionHandle {
             .join("\n")
     }
 
-    /// The provider this session's next turn goes to (the status label).
-    pub fn provider_label(&self) -> String {
-        lock(&self.provider).clone()
+    /// The model and provider this session's next turn starts on (the
+    /// status labels), read from the engine that will run it.
+    pub fn serving(&self) -> teumi_protocol::ServingWire {
+        let engine = self.engine_cell();
+        let next = engine.next_model();
+        let auto = next.is_none();
+        let (model, provider) = next.unwrap_or_else(|| {
+            (
+                engine.config.default_model.clone(),
+                engine.config.default_provider.clone(),
+            )
+        });
+        teumi_protocol::ServingWire {
+            model,
+            provider,
+            auto,
+        }
+    }
+
+    /// [`Self::serving`] after `patch` was applied, when it holds something
+    /// that can move the model; what a client put there itself is dropped.
+    pub fn moved_serving(&self, patch: &ConfigPatch) -> Option<teumi_protocol::ServingWire> {
+        (patch.model.is_some()
+            || patch.provider.is_some()
+            || patch.persona.is_some()
+            || patch.phase.is_some()
+            || patch.roles.is_some())
+        .then(|| self.serving())
     }
 
     /// Somebody who is not at this machine is about to act in this session.
@@ -1785,39 +1843,44 @@ impl SessionHandle {
     /// human note (published as `ConfigChanged` by the caller).
     pub fn apply_config(&self, patch: &ConfigPatch) -> anyhow::Result<()> {
         // Validate and compute everything first, then commit the config, the
-        // selector and the status labels together (LG-a): a rejected patch
-        // leaves all three exactly as they were. The engine lock spans the
+        // selector together (LG-a): a rejected patch leaves both exactly as
+        // they were. The engine lock spans the
         // whole read-modify-write so two SetConfigs cannot interleave.
         let mut slot = self.engine_cell();
         let mut engine = slot.clone();
         let mut config = engine.config.clone();
-        // Label values this patch would set; committed only on success.
-        let mut model_label: Option<String> = None;
-        let mut provider_label: Option<String> = None;
+        // A model or a provider somebody picked, saved with the session once
+        // the patch commits.
+        let mut pick: Option<teumi_types::ModelPick> = None;
 
-        if let Some(model) = &patch.model {
-            config.default_model = model.clone();
+        // The provider beside a persona is the label this server announced
+        // with it, sent back by an app that restarted: not a pick.
+        let provider_picked = patch.provider.is_some() && patch.persona.is_none();
+        if patch.model.is_some() || provider_picked {
+            // Without a model, the provider's own: its first strong catalog
+            // model, unless the session's model is already one of its.
+            let model = patch.model.clone().unwrap_or_else(|| {
+                let current = engine
+                    .next_model()
+                    .map_or_else(|| config.default_model.clone(), |(model, _)| model);
+                let provider = patch.provider.as_deref().unwrap_or_default();
+                match teumi_router::lookup(&current) {
+                    Some(info) if info.provider == provider => current,
+                    _ => teumi_router::catalog()
+                        .iter()
+                        .find(|m| m.provider == provider && m.tier == teumi_router::Tier::Strong)
+                        .map_or(current, |m| m.name.clone()),
+                }
+            });
             // Provider follows the model through the catalog unless the
             // patch names one explicitly.
             let provider = patch
                 .provider
                 .clone()
-                .or_else(|| teumi_router::lookup(model).map(|info| info.provider.clone()));
-            if let Some(provider) = provider {
-                config.default_provider = provider;
-            }
-            // Pin the selector: the router would otherwise keep routing to
-            // its own cheap/strong tiers (the live bug the TUI guards).
-            engine.selector = Arc::new(teumi_core::PinnedSelector::new(
-                model,
-                config.default_provider.clone(),
-                teumi_core::PINNED_BY_MODEL_REASON,
-            ));
-            model_label = Some(model.clone());
-            provider_label = Some(config.default_provider.clone());
-        } else if let Some(provider) = &patch.provider {
-            config.default_provider = provider.clone();
-            provider_label = Some(provider.clone());
+                .or_else(|| teumi_router::lookup(&model).map(|info| info.provider.clone()))
+                .unwrap_or_else(|| config.default_provider.clone());
+            pin_pick(&mut engine, &mut config, &model, &provider);
+            pick = Some(teumi_types::ModelPick { model, provider });
         }
         if let Some(sandbox) = patch.sandbox {
             if !teumi_core::sandbox::is_supported(sandbox) {
@@ -1892,12 +1955,15 @@ impl SessionHandle {
             // `persona: ""` clears the persona: the config the first switch
             // replaced comes back. With no persona set this is a no-op.
             if let Some(base) = lock(&self.persona_base).clone() {
+                let forces = base.forces(&engine);
                 config.system = base.system;
                 config.role_prompt = base.role_prompt;
-                config.default_model = base.model.clone();
-                model_label = Some(base.model);
-                config.default_provider = base.provider.clone();
-                provider_label = Some(base.provider);
+                if forces {
+                    config.default_model = base.model;
+                    config.default_provider = base.provider;
+                    config.tier_fallbacks = base.tier_fallbacks;
+                    engine.selector = base.selector;
+                }
                 config.approvals.allow = base.allow;
                 config.approvals.deny = base.deny;
             }
@@ -1922,19 +1988,19 @@ impl SessionHandle {
             })?;
             // The first switch saves what it is about to replace; later
             // switches keep that original base.
-            let base_role = lock(&self.persona_base)
-                .as_ref()
-                .map_or_else(|| config.role_prompt.clone(), |b| b.role_prompt.clone());
-            if lock(&self.persona_base).is_none() {
-                persona_base_commit = Some(Some(PersonaBase {
-                    system: config.system.clone(),
-                    role_prompt: config.role_prompt.clone(),
-                    model: config.default_model.clone(),
-                    provider: config.default_provider.clone(),
-                    allow: config.approvals.allow.clone(),
-                    deny: config.approvals.deny.clone(),
-                }));
-            }
+            let saved = lock(&self.persona_base).clone();
+            let mut base = saved.unwrap_or_else(|| PersonaBase {
+                system: config.system.clone(),
+                role_prompt: config.role_prompt.clone(),
+                model: config.default_model.clone(),
+                provider: config.default_provider.clone(),
+                selector: Arc::clone(&engine.selector),
+                tier_fallbacks: config.tier_fallbacks.clone(),
+                forced: None,
+                allow: config.approvals.allow.clone(),
+                deny: config.approvals.deny.clone(),
+            });
+            let base_role = base.role_prompt.clone();
             if let Some(system) = spec.system {
                 config.system = system;
             }
@@ -1945,14 +2011,38 @@ impl SessionHandle {
                 ("", Some(role)) => role,
                 (base, Some(role)) => format!("{base}\n\n{role}"),
             };
+            if base.forces(&engine) {
+                // The last persona's model goes with it.
+                config.default_model = base.model.clone();
+                config.default_provider = base.provider.clone();
+                config.tier_fallbacks = base.tier_fallbacks.clone();
+                engine.selector = Arc::clone(&base.selector);
+            } else {
+                // A model picked since the last switch is the one to go
+                // back to.
+                base.model = config.default_model.clone();
+                base.provider = config.default_provider.clone();
+                base.tier_fallbacks = config.tier_fallbacks.clone();
+                base.selector = Arc::clone(&engine.selector);
+            }
+            base.forced = None;
             if let Some(model) = spec.model {
+                let provider = spec
+                    .provider
+                    .or_else(|| teumi_router::lookup(&model).map(|info| info.provider.clone()))
+                    .unwrap_or_else(|| config.default_provider.clone());
                 config.default_model = model.clone();
-                model_label = Some(model);
-            }
-            if let Some(provider) = spec.provider {
                 config.default_provider = provider.clone();
-                provider_label = Some(provider);
+                // Its model answers, not whatever routing would choose.
+                config.tier_fallbacks = None;
+                engine.selector = Arc::new(teumi_core::subagent::ForcedSelector::new(
+                    Arc::clone(&engine.selector),
+                    model,
+                    provider,
+                ));
+                base.forced = Some(Arc::clone(&engine.selector));
             }
+            persona_base_commit = Some(Some(base));
             config.approvals.allow.extend(spec.allow);
             config.approvals.deny.extend(spec.deny);
         }
@@ -1981,8 +2071,8 @@ impl SessionHandle {
                 .map_err(anyhow::Error::msg)?;
         }
 
-        // Everything validated: commit the config, the selector and the
-        // labels in one step.
+        // Everything validated: commit the config and the selector in one
+        // step.
         if chosen_mode == Some(teumi_core::ApprovalMode::ApproveAll) {
             // Yolo was chosen, so it applies to remote clients too. A choice
             // of ask or deny leaves the hold on: a run that started before
@@ -1991,11 +2081,10 @@ impl SessionHandle {
         }
         engine.config = config;
         *slot = engine;
-        if let Some(model) = model_label {
-            *lock(&self.model) = model;
-        }
-        if let Some(provider) = provider_label {
-            *lock(&self.provider) = provider;
+        if let Some(pick) = pick {
+            if let Err(error) = self.shared_store.save_model_pick(self.id, Some(pick)) {
+                tracing::warn!(session = %self.id, %error, "the picked model was not saved with the session");
+            }
         }
         if let Some(goal) = goal_label {
             *lock(&self.goal) = goal;
@@ -2071,6 +2160,34 @@ pub(crate) fn parse_rule_set(rules: &[RuleWire]) -> Result<RuleSet, String> {
         })
         .collect::<Result<Vec<Rule>, String>>()?;
     Ok(RuleSet::new(parsed))
+}
+
+impl PersonaBase {
+    /// Whether the engine still runs the model the persona brought.
+    fn forces(&self, engine: &Engine) -> bool {
+        self.forced
+            .as_ref()
+            .is_some_and(|forced| Arc::ptr_eq(forced, &engine.selector))
+    }
+}
+
+/// Put `model` on `provider` in charge of every turn because somebody picked
+/// it. The router cannot route elsewhere, and a refused key is an error to
+/// show, never a reason to answer with a model nobody picked.
+fn pin_pick(
+    engine: &mut Engine,
+    config: &mut teumi_core::EngineConfig,
+    model: &str,
+    provider: &str,
+) {
+    config.default_model = model.to_string();
+    config.default_provider = provider.to_string();
+    config.tier_fallbacks = None;
+    engine.selector = Arc::new(teumi_core::PinnedSelector::new(
+        model,
+        provider,
+        teumi_core::PINNED_BY_MODEL_REASON,
+    ));
 }
 
 /// Register the rebuilt providers on `engine`. An engine that had none also
@@ -2292,6 +2409,7 @@ impl SessionHub {
         };
         template.config.default_model = model.to_string();
         template.config.default_provider = provider.to_string();
+        template.config.tier_fallbacks = None;
         template.selector = Arc::new(teumi_core::PinnedSelector::new(
             model,
             provider,
@@ -2556,6 +2674,13 @@ impl SessionHub {
                 config.approvals.mode_defaulted = false;
             }
         }
+        // The model picked in this session goes on answering it, unless this
+        // server was started with another one or lost its provider.
+        if let Some(pick) = shared_store.saved_model_pick(id) {
+            if !config.model_flagged && engine.providers.contains_key(&pick.provider) {
+                pin_pick(&mut engine, &mut config, &pick.model, &pick.provider);
+            }
+        }
         // One steer inbox per session, owned by the handle. The engine
         // drains it between model turns; `SetConfig` clones this config
         // (apply_config), so the inbox survives config patches.
@@ -2593,8 +2718,6 @@ impl SessionHub {
             reasoning: Mutex::new(String::new()),
             live_approval: Mutex::new(VecDeque::new()),
             usage: Mutex::new(Usage::default()),
-            model: Mutex::new(engine.config.default_model.clone()),
-            provider: Mutex::new(engine.config.default_provider.clone()),
             goal: Mutex::new(String::new()),
             persona: Mutex::new(None),
             persona_base: Mutex::new(None),
@@ -3894,7 +4017,7 @@ mod tests {
         assert_eq!(choice.model, "claude-haiku-5-5");
         assert_eq!(choice.provider, "anthropic");
         assert_eq!(choice.reason, teumi_core::PINNED_BY_MODEL_REASON);
-        assert_eq!(handle.provider_label(), "anthropic");
+        assert_eq!(handle.serving().provider, "anthropic");
         assert_eq!(handle.live_state().provider, "anthropic");
 
         hub.apply_default_model("claude-opus-5-5", "anthropic");

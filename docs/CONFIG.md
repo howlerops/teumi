@@ -47,7 +47,7 @@ Sources of truth in the code:
 | Key | Type | Default | Effect |
 |---|---|---|---|
 | `default_provider` | string | `anthropic` | Provider used when `--provider` is not given. Accepted ids: `anthropic`, `openai-compat`, `openai-responses`, `chatgpt`, `zai`, `mock`, and the free-tier ids in the environment section. Env: `TEUMI_DEFAULT_PROVIDER`. |
-| `default_model` | string | see note | Model used when `--model` is not given. Env: `TEUMI_DEFAULT_MODEL`. |
+| `default_model` | string | see note | Model that answers when `--model` is not given. Env: `TEUMI_DEFAULT_MODEL`. |
 | `max_input_tokens` | integer | `180000` | Per-turn cap on the assembled context (pre-flight estimate). Env: `TEUMI_MAX_INPUT_TOKENS`. `--max-input-tokens` overrides both. |
 | `max_total_tokens` | integer | `2000000` | Cumulative token cap for one run, from provider-reported usage. It counts the lead's own turns (every token, cached included). Usage a partner or sub-agent spends is not counted here: each child is bounded by its own budget and turn cap (see `[pair]` and agent `budget_tokens`). Child usage still shows in the run's totals and in its USD spend, which the `--max-cost` flag caps when you set it (unset by default: no spend cap). Env: `TEUMI_MAX_TOTAL_TOKENS`. `--max-total-tokens` overrides both. |
 | `effort` | string | unset (provider default) | Reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. Sent on main-loop and escalation requests and inherited by sub-agents. Not sent on compaction, reviewer or router calls. `--effort` overrides it. |
@@ -60,9 +60,20 @@ Sources of truth in the code:
 
 Note on `default_model`: the engine default is `claude-sonnet-5-5`. When neither
 `--model` nor `default_model` is set, the first strong-tier catalog model of the
-chosen provider is used instead (`claude-opus-5-5` for `anthropic`). Without
-`--provider`, the router picks the model for each turn. With `--provider`, the
-run is pinned to one model for every turn.
+chosen provider is used instead (`claude-opus-5-5` for `anthropic`).
+
+Which model answers: `--model`, or a `/model` pick in the session, answers every
+turn. So does `default_model`, unless `[pair] lead` names another lead, or
+`[router]`, `[judge]` or `[kev]` is set beside it (then each turn is routed);
+`[roles]` still applies over it. With neither, `--provider` pins its own default
+model, pair mode's lead answers, or, without a pair, the router picks for each
+turn. A model you chose is never swapped for another when its key or sign-in is
+refused: the turn fails and says so. When the provider of `default_model` has no
+key or sign-in at start, a note says so and Teumi picks from your other
+providers. The status line names the model that answers; while the router picks
+for each turn it says `auto model` between runs. A `/model` pick is kept with its
+session, so opening the session again goes on with it (`--model` and `--provider`
+win for that start).
 
 ## [permissions]
 
@@ -378,7 +389,7 @@ Turn it off for one run with `--no-pair`, or for good with `enabled = false`.
 | Key | Type | Default | Effect |
 |---|---|---|---|
 | `enabled` | bool | unset (automatic) | `true` always tries pair mode, `false` never does. |
-| `lead` | string (model id) | the run's model if you chose one (`--model`, `default_model`, `--provider`), else the strongest model you are signed in to | Lead model. |
+| `lead` | string (model id) | the run's model if you chose one (`default_model`, `--provider`), else the strongest model you are signed in to | Lead model. `--model` wins over it. |
 | `partner` | string (model id) | picked as above | Partner model. Must be a model your providers reach. |
 | `partner_max_turns` | integer | 80 | Model turns the partner may take per hand-off (at most 200). At the limit the partner checks in (see below). |
 | `partner_budget_tokens` | integer | 1000000 | Token budget per hand-off, price-weighted: uncached input counts 1, cache reads 0.1, output 5 (cache writes count 1). A partner re-sending a large cached conversation each turn spends little of it. At most 50000000. At the limit the partner checks in (see below). |
@@ -731,7 +742,8 @@ One optional model id per kind of work. A blank value counts as unset.
 | `summary` | string (model id) | unset | Model for compaction summaries. |
 
 A pinned run ignores the `plan`, `subagent` and `summary` roles. A pin comes from
-`--provider` or from a persona with `model`.
+`--model`, `--provider`, a `/model` pick, pair mode's lead or a persona with
+`model`.
 
 Each role model runs on the provider that serves it: the model catalog
 maps the id to a provider you are signed in to, falling back to the

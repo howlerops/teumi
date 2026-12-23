@@ -142,7 +142,7 @@ fn chat_frame(
                 // One status caption; the screen's own bar has "back", so
                 // the openers are not repeated here.
                 let _ = &actions;
-                move || ui_chat::screen_status(model)
+                move || ui_chat::screen_status(model, nav)
             }))
     } else {
         frame
@@ -292,14 +292,18 @@ fn chat_frame(
                 )
             }
         }))
-        .child(status_dock(model, actions))
+        .child(status_dock(model, nav, actions))
 }
 
 /// The terminal's status surface, under the open screen (on the chat, right
 /// under the composer): the segmented status bar (`chat::status_bar`: live
 /// run, model and usage, provider and connection, the key hint) and the
 /// openers. Nothing on the web, which draws its own bar and strip.
-fn status_dock(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> AnyElement {
+fn status_dock(
+    model: Signal<Model>,
+    nav: Signal<NavView>,
+    actions: UnboundedSender<UiAction>,
+) -> AnyElement {
     if WEB_CONTROLS {
         return view().into_element();
     }
@@ -309,7 +313,7 @@ fn status_dock(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> AnyE
             move || model.with(|m| !m.custom_status.is_empty()),
             move || text(move || model.with(|m| m.custom_status.clone())).text_color(muted()),
         ))
-        .child(chat::status_bar_line(model))
+        .child(chat::status_bar_line(model, nav))
         // Teumi's badge leads the openers row, which has room to spare; the
         // status bar above keeps the whole width.
         .child(view().flex_row().child(chat::mascot_badge()).child(nav_bar(actions)))

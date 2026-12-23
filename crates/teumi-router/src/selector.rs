@@ -177,6 +177,12 @@ impl HeuristicSelector {
 }
 
 impl ModelSelector for HeuristicSelector {
+    /// One model on both tiers and no per-action override: there is nothing
+    /// to route between.
+    fn fixed(&self) -> Option<(String, String)> {
+        (self.cheap == self.strong && self.overrides.is_empty()).then(|| self.strong.clone())
+    }
+
     fn select(&self, req: &SelectRequest) -> ModelChoice {
         if let Some(choice) = self.pre_tier(req) {
             return choice;

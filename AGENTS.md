@@ -64,7 +64,10 @@ rule, not by memory.
    follows the provider; config changes apply to future turns only.
 4. **Status surface.** These facts are visible at all times: connection state,
    current model and provider, cumulative tokens (and cache %), turn and tool
-   counts, approval mode, running or idle.
+   counts, approval mode, running or idle. The model is the one answering now,
+   or the one the next turn starts on (docs/PROTOCOL_V2.md section 7a), never
+   a stored setting; the model picker and the credentials screen leave it and
+   the provider out, since they are about to change.
 5. **Streaming.** Assistant text streams into a visible in-flight buffer;
    reasoning streams only when the user opted in; buffers commit to history at
    TurnDone and clear on abort.

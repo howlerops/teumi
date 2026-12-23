@@ -252,6 +252,7 @@ impl SessionStore for InMemoryStore {
             message_count: 0,
             forked_from: None,
             approval_mode: None,
+            model_pick: None,
             pinned: false,
             agent_of: None,
         };
@@ -275,6 +276,17 @@ impl SessionStore for InMemoryStore {
         if let Some(record) = lock(&self.sessions).get_mut(&id) {
             record.meta.approval_mode =
                 (mode != crate::ApprovalMode::ApproveAll).then(|| mode.word().to_string());
+        }
+        Ok(())
+    }
+
+    fn saved_model_pick(&self, id: SessionId) -> Option<teumi_types::ModelPick> {
+        lock(&self.sessions).get(&id)?.meta.model_pick.clone()
+    }
+
+    fn save_model_pick(&self, id: SessionId, pick: Option<teumi_types::ModelPick>) -> Result<()> {
+        if let Some(record) = lock(&self.sessions).get_mut(&id) {
+            record.meta.model_pick = pick;
         }
         Ok(())
     }
@@ -397,6 +409,10 @@ impl ModelSelector for StaticSelector {
             confident: true,
             context_window: None,
         }
+    }
+
+    fn fixed(&self) -> Option<(String, String)> {
+        Some((self.model.clone(), self.provider.clone()))
     }
 }
 

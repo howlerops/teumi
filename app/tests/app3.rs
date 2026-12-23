@@ -216,6 +216,39 @@ fn open_picker(h: &mut Harness) {
     h.wait_for("model picker", |s| s.contains("gpt-5"));
 }
 
+/// While a model or a provider is being chosen, the status bar names neither
+/// the session's old model nor its provider: the screen says which is which.
+#[test]
+fn the_bar_names_no_model_while_one_is_being_chosen() {
+    use teumi_mobile_core::view::{StatusKind, StatusPart};
+    let mut snapshot = catalog();
+    snapshot.shown_provider = "anthropic".into();
+    snapshot.status_parts = vec![
+        StatusPart { kind: StatusKind::Model, text: "claude-opus-5".into() },
+        StatusPart { kind: StatusKind::Usage, text: "1234 tok".into() },
+    ];
+    let bar = |screen: &str| {
+        screen.lines().find(|line| line.contains("1234 tok")).unwrap_or_default().to_string()
+    };
+    let mut h = Harness::new();
+    h.push(&snapshot);
+    h.wait_for("the model on the chat", |s| bar(s).contains("claude-opus-5"));
+    assert!(bar(&h.screen()).contains("anthropic"));
+    for (command, mark) in [("/model", "gpt-5"), ("/auth", "no providers listed yet")] {
+        h.type_text(command);
+        h.settle();
+        h.send(key("Enter"));
+        // The host opens the screen when it drains the view's actions.
+        assert!(h.action().is_some(), "{command} asks for its rows");
+        h.wait_for(command, |s| {
+            s.contains(mark) && s.contains("1234 tok") && !bar(s).contains("claude-opus-5")
+        });
+        assert!(!bar(&h.screen()).contains("anthropic"), "{}", bar(&h.screen()));
+        h.send(key("Escape"));
+        h.wait_for("the chat again", |s| bar(s).contains("claude-opus-5"));
+    }
+}
+
 #[test]
 fn shift_s_saves_the_highlighted_model_and_provider_as_the_default() {
     let mut h = Harness::new();

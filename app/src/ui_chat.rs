@@ -604,11 +604,14 @@ pub fn dock(
 /// The status caption above a non-chat screen (web): the connection state
 /// word and the status strip's facts on one muted line, so the status
 /// surface stays in view outside the chat.
-pub(crate) fn screen_status(model: Signal<Model>) -> impl IntoElement {
+pub(crate) fn screen_status(model: Signal<Model>, nav: Signal<NavView>) -> impl IntoElement {
     ui::gutter(view().flex_col().w_full().pt(px(8.0))).child(
         text(move || {
+            let chooses_model = nav.with(NavView::chooses_model);
             model.with(|m| {
-                join_facts(&[first_fact(&m.connection), &m.provider, &m.running, &m.status_line])
+                let facts = chat::status_facts(m, chooses_model);
+                let provider = if chooses_model { "" } else { &m.provider };
+                join_facts(&[first_fact(&m.connection), provider, &m.running, &facts])
             })
         })
         .text_size(px(13.0))

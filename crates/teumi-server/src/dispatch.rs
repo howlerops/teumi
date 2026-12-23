@@ -1623,14 +1623,15 @@ async fn dispatch_frame(
             match handle.apply_config(&patch) {
                 Ok(()) => {
                     let new_limit = patch.max_input_tokens.is_some();
-                    // A model (or persona) switch moves the provider with it
-                    // through the catalog; clients only learn that from the
-                    // patch, so name the provider the server resolved.
+                    // Several settings move the model the next turn starts
+                    // on, and the provider follows it; clients only learn
+                    // that from the patch, so name what the server resolved.
                     let mut patch = patch;
-                    if patch.provider.is_none()
-                        && (patch.model.is_some() || patch.persona.is_some())
-                    {
-                        patch.provider = Some(handle.provider_label());
+                    patch.serving = handle.moved_serving(&patch);
+                    if let (None, Some(serving)) = (&patch.provider, &patch.serving) {
+                        if patch.model.is_some() || patch.persona.is_some() {
+                            patch.provider = Some(serving.provider.clone());
+                        }
                     }
                     // The list is the server's to say, never the client's.
                     patch.secrets = None;
@@ -2151,6 +2152,10 @@ async fn decide_plan(
             send(ctx, error(request_id, e.to_string()));
             return;
         }
+        let patch = ConfigPatch {
+            serving: handle.moved_serving(&patch),
+            ..patch
+        };
         handle.publish(Payload::ConfigChanged { patch });
     }
     if let Err(message) = handle.decide_plan(decision) {
@@ -2864,13 +2869,21 @@ fn handle_persist_default_model(
     match crate::tasks::persist_default_model_toml(&model, &provider) {
         Ok(()) => {
             state.hub.apply_default_model(&model, &provider);
+            // The file may hold something that outranks a default.
+            let overruled = crate::tasks::default_model_overruled_by(&model)
+                .map(|what| {
+                    format!("; {what} in config.toml chooses the model again after a restart")
+                })
+                .unwrap_or_default();
             send(
                 ctx,
                 reply(
                     request_id,
                     None,
                     Payload::Note {
-                        text: format!("default model saved: {model} ({provider}) for new sessions"),
+                        text: format!(
+                            "default model saved: {model} ({provider}) for new sessions{overruled}"
+                        ),
                     },
                 ),
             );
