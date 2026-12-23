@@ -782,7 +782,10 @@ fn automation_row(
 /// The open inline form (automations and tasks): one field per line, the
 /// refusal, and the save and cancel controls. The form's keyboard hint is not
 /// drawn: the two buttons are the same actions.
-fn form_card(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
+pub(crate) fn form_card(
+    nav: Signal<NavView>,
+    actions: UnboundedSender<UiAction>,
+) -> impl IntoElement {
     when(
         move || nav.with(|n| n.form.is_some()),
         move || {

@@ -788,6 +788,24 @@ pub enum Payload {
     /// on when the session's run ends, and settles with `agent_finished`;
     /// the session's agent is told the result. Answered by a `note`.
     Subtask { session_id: Uuid, task: String },
+    /// Have a change reviewed in a fresh context (`/review`), beside the
+    /// session. `what` is what the user typed: `security` first looks for
+    /// security problems only, then a pull request, a branch, a commit or a
+    /// range (nothing: the uncommitted changes, or the branch), and the rest
+    /// says what to look at. A swarm row like a `subtask`; the ranked findings
+    /// join the conversation. Answered by a `note`.
+    Review { session_id: Uuid, what: String },
+    /// Ask for a change's diff (`/diff`); `what` names it as in `review`,
+    /// without `security` or a note. Answered by `diff`.
+    DiffReq { session_id: Uuid, what: String },
+    /// The reply to `diff_req`: what the change is and its unified diff. UI
+    /// effect: the diff screen shows it. `cut` says the end is missing.
+    Diff {
+        title: String,
+        diff: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cut: bool,
+    },
     /// Hold the session's agent and every sub-agent before their next step,
     /// or let them go on (`/pause`). Refused while nothing runs; a run that
     /// starts, and one that ends with nothing left beside it, lifts it.

@@ -4,7 +4,10 @@
 use crate::hub::{SessionHandle, SubtaskSlot};
 use crate::ServerState;
 use std::sync::Arc;
-use teumi_core::{subagent, Engine, Message, SessionEvent, SessionId};
+use teumi_core::changes::{self, Checkout};
+use teumi_core::review::{self, Focus};
+use teumi_core::subagent::{self, ExploreReport};
+use teumi_core::{Engine, Message, SessionEvent, SessionId};
 use teumi_protocol::{ConfigPatch, Payload};
 use teumi_types::SideTurn;
 
@@ -140,51 +143,129 @@ async fn work(
     copy: SessionId,
     task: String,
 ) {
-    let id = handle.id;
-    let done = subagent::subtask(&engine, id, copy, &slot.label, &task).await;
+    let done = subagent::subtask(&engine, handle.id, copy, &slot.label, &task).await;
     drop(slot);
-    let mut events = Vec::new();
-    let text = match done {
+    let text = match &done {
         Ok(report) if report.killed => format!("[subtask stopped by the user] {task}"),
-        Ok(report) => {
-            events.push(SessionEvent::Usage {
-                model: format!("subtask ({})", report.model),
-                usage: report.usage,
-            });
-            format!("[subtask finished] {task}\n\n{}", report.brief)
-        }
+        Ok(report) => format!("[subtask finished] {task}\n\n{}", report.brief),
         Err(error) => format!("[subtask failed] {task}\n\n{error}"),
     };
+    settle(&handle, &engine, "subtask", done.ok(), text).await;
+}
+
+/// Tell the conversation what came of work beside it, and log its cost.
+async fn settle(
+    handle: &Arc<SessionHandle>,
+    engine: &Engine,
+    what: &str,
+    report: Option<ExploreReport>,
+    text: String,
+) {
+    let id = handle.id;
+    let cost = report.map(|report| SessionEvent::Usage {
+        model: format!("{what} ({})", report.model),
+        usage: report.usage,
+    });
     // Between runs the result joins the conversation at once; a run hears of
     // it before its next model request.
-    match handle.fence_for_rewind() {
-        Ok(_fence) => {
-            events.push(SessionEvent::Message {
-                parent_id: None,
-                message: Message::user(text),
-            });
-            append(&engine, id, &events).await;
-        }
+    let fence = handle.fence_for_rewind();
+    let message = match fence {
+        Ok(_) => Some(SessionEvent::Message {
+            parent_id: None,
+            message: Message::user(text),
+        }),
         Err(_) => {
             teumi_core::jobs::tell(id, text);
-            append(&engine, id, &events).await;
+            None
+        }
+    };
+    for event in cost.iter().chain(&message) {
+        if let Err(error) = engine.store.append(id, event).await {
+            tracing::warn!(session = %id, %error, "a side result is not saved");
         }
     }
 }
 
-async fn append(engine: &Engine, id: SessionId, events: &[SessionEvent]) {
-    for event in events {
-        if let Err(error) = engine.store.append(id, event).await {
-            tracing::warn!(session = %id, %error, "a subtask's result is not saved");
-        }
-    }
+/// The word that makes a `/review` look for security problems only.
+const SECURITY: &str = "security";
+/// Bytes of a diff a reviewer reads.
+const REVIEW_DIFF_BYTES: usize = 200 * 1024;
+
+/// Start a reviewer on the change `what` names, beside the session.
+pub async fn review(
+    state: &Arc<ServerState>,
+    id: SessionId,
+    what: &str,
+) -> Result<Payload, String> {
+    let handle = opened(state, id).await?;
+    let engine = handle.engine_cell().clone();
+    let dir = engine.config.working_dir.clone();
+    let (focus, what) = match what.trim().split_once(char::is_whitespace) {
+        Some((SECURITY, rest)) => (Focus::Security, rest),
+        None if what.trim() == SECURITY => (Focus::Security, ""),
+        _ => (Focus::Everything, what),
+    };
+    let (target, note) = changes::split_target(&dir, what).await;
+    let change = changes::read(&dir, &target, REVIEW_DIFF_BYTES).await?;
+    let label = subagent::child_label(teumi_types::REVIEW_AGENT, Some(&change.title), "");
+    let slot = handle.subtask_slot(label)?;
+    // Another commit's files are read from a checkout of their own.
+    let checkout = match &change.head {
+        Some(sha) => Some(Checkout::of(&dir, sha).await?),
+        None => None,
+    };
+    let kind = match focus {
+        Focus::Security => "security review",
+        Focus::Everything => "review",
+    };
+    let text = format!("{kind} started: {}", quoted(&change.title));
+    tokio::spawn(async move {
+        let done = subagent::target_review(
+            &engine,
+            id,
+            &slot.label,
+            &review::target_review_prompt(&change, &note),
+            focus,
+            checkout.as_ref().map_or(dir.as_path(), Checkout::path),
+            // Tests and builds run only on what is on disk here already.
+            checkout.is_none(),
+        )
+        .await;
+        drop((slot, checkout));
+        let text = match &done {
+            Ok(report) if report.killed => {
+                format!("[review stopped by the user] {}", change.title)
+            }
+            Ok(report) => review::target_review_report(&change, &report.brief),
+            Err(error) => format!("[review failed] {}\n\n{error}", change.title),
+        };
+        settle(&handle, &engine, "/review", done.ok(), text).await;
+    });
+    Ok(Payload::Note { text })
+}
+
+/// Bytes of a diff a client shows.
+const SHOWN_DIFF_BYTES: usize = 400 * 1024;
+
+pub async fn diff(state: &Arc<ServerState>, id: SessionId, what: &str) -> Result<Payload, String> {
+    let dir = known(state, id).await?.working_dir();
+    let change = changes::read(&dir, what, SHOWN_DIFF_BYTES).await?;
+    Ok(Payload::Diff {
+        title: change.title,
+        diff: change.diff,
+        cut: change.cut,
+    })
 }
 
 /// The session's handle, when there is such a session and a model to ask.
 async fn opened(state: &Arc<ServerState>, id: SessionId) -> Result<Arc<SessionHandle>, String> {
-    if let Some(setup) = state.hub.provider_setup() {
-        return Err(setup.reason);
+    match state.hub.provider_setup() {
+        Some(setup) => Err(setup.reason),
+        None => known(state, id).await,
     }
+}
+
+async fn known(state: &Arc<ServerState>, id: SessionId) -> Result<Arc<SessionHandle>, String> {
     state
         .store
         .event_count(id)

@@ -19,6 +19,7 @@ pub mod bitmap_compact;
 pub mod board;
 pub mod budget;
 pub mod builtin_skills;
+pub mod changes;
 pub mod compact;
 pub mod context;
 pub mod credential_overlay;

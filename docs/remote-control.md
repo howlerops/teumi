@@ -186,7 +186,7 @@ and every connection under `--require-token`, including one from this machine).
 
 - **Watching changes nothing.** The session keeps its mode.
 - **Acting makes the session ask.** When someone elsewhere submits, steers, queues,
-  starts a subtask, runs a shell line, decides a plan, sets a goal or arms a wake in a session that is in
+  starts a subtask or a review, runs a shell line, decides a plan, sets a goal or arms a wake in a session that is in
   yolo only by default, the session switches to `ask` for everyone, also in a run already
   under way. Everyone attached sees a note, and the mode is saved with the session.
 - **What they create asks.** New sessions, forks, handoffs and worktree tasks started from

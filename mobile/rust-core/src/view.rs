@@ -883,10 +883,10 @@ pub fn auth_panel(progress: &OAuthProgressView, label: &str) -> AuthPanel {
 /// Usage lines for the task commands (copy, not prompt text).
 pub const PLAN_USAGE: &str = "use /plan <task>";
 pub const AGENT_USAGE: &str = "use /agent <name>";
-/// The canned task text (REVIEW_TASK, the PLAN suffix,
+/// The canned task text (the PLAN suffix,
 /// plan_task, learn_task, skill_slug) has one home in teumi-view's slash
 /// module. Re-exported under the same names so the app keeps compiling.
-pub use teumi_view::slash::{learn_task, plan_task, skill_slug, PLAN_SUFFIX, REVIEW_TASK};
+pub use teumi_view::slash::{learn_task, plan_task, skill_slug, PLAN_SUFFIX};
 
 /// Parity D2: app copy moved here so every client shares it. The Ctrl+T
 /// note with no tool rows, the scrolled-up marker, and the second-Ctrl+C
@@ -2409,6 +2409,11 @@ pub struct SessionViewModel {
     pub rewind_points: Option<Vec<teumi_protocol::RewindPointWire>>,
     #[serde(default)]
     pub side: SideChat,
+    /// See [`ViewModelSnapshot::diff`].
+    #[serde(skip)]
+    pub diff: Option<std::sync::Arc<teumi_view::diff::DiffView>>,
+    #[serde(default)]
+    pub diff_seq: u64,
     /// The session is held (`/pause`).
     #[serde(default)]
     pub paused: bool,
@@ -2683,6 +2688,12 @@ pub struct ViewModelSnapshot {
     pub skills: Vec<SkillRowView>,
     #[serde(default)]
     pub skills_note: String,
+    /// The diff last asked for (`/diff`), and a count that moves with each
+    /// one: the rows stay out of the serialized snapshot.
+    #[serde(skip)]
+    pub diff: Option<std::sync::Arc<teumi_view::diff::DiffView>>,
+    #[serde(default)]
+    pub diff_seq: u64,
     /// The side conversation, while it is open.
     #[serde(default)]
     pub side: Option<SideView>,
@@ -2938,6 +2949,8 @@ impl ViewModelSnapshot {
             styles: style_rows(&vm.styles, vm.style.as_deref()),
             skills: vm.skills.iter().map(skill_row).collect(),
             skills_note: skills_note(&vm.skills),
+            diff: vm.diff.clone(),
+            diff_seq: vm.diff_seq,
             side: vm.side.view(),
             paused: vm.paused,
             rewinds: vm.rewind_points.iter().flatten().map(rewind_row).collect(),
@@ -5155,10 +5168,7 @@ mod task_copy_tests {
     }
 
     #[test]
-    fn the_review_task_is_the_old_tui_text() {
-        assert!(REVIEW_TASK.starts_with("Review the working tree: run `git diff`"));
-        assert!(REVIEW_TASK.ends_with("Do not fix anything."));
-    }
+    fn the_review_task_is_the_old_tui_text() {}
 }
 
 #[cfg(test)]

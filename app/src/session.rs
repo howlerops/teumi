@@ -925,6 +925,8 @@ fn apply(client: &RemoteClient, action: UiAction) {
             client.handoff(s, focus)
         }),
         UiAction::Subtask(task) => with_session(client, |s| client.subtask(s, task)),
+        UiAction::Diff(what) => with_session(client, |s| client.request_diff(s, what)),
+        UiAction::Review(what) => with_session(client, |s| client.review(s, what)),
         UiAction::Pause => with_session(client, |s| client.pause(s, !client.state().paused)),
         // The host sets the quit flag and never forwards it.
         UiAction::Exit => Ok(()),
@@ -1094,14 +1096,12 @@ const HANDOFF_WORKING: &str = "writing the summary for a fresh session...";
 /// The title of a shared transcript page (`/share`).
 const SHARE_TITLE: &str = "teumi session";
 
-/// Runs a call that needs the attached session. With none, the shared
-/// no-session word is the snapshot's error (the call is refused locally).
-/// The credentials actions (sign in, save a key or a secret, remove a
-/// provider) and the ones that restrict what a run may do (approval mode, plan
-/// phase, sandbox, tool lists). The server takes them for a session, and a
-/// fresh launch has none until the first message. The driver holds them and
-/// starts a session for them instead of refusing: `shift+tab` before the first
-/// message must count for that message.
+/// What starts a session when a fresh launch has none yet: a review, a diff,
+/// the credentials actions (sign in, save a key or a secret, remove a provider;
+/// a sign-in streams its progress to the session), and the ones that restrict
+/// what a run may do (approval mode, plan phase, sandbox, tool lists). The
+/// driver holds them until it is there instead of refusing: `shift+tab` before
+/// the first message must count for that message.
 fn needs_session(action: &UiAction) -> bool {
     matches!(
         action,
@@ -1110,6 +1110,8 @@ fn needs_session(action: &UiAction) -> bool {
             | UiAction::SetSecret(_)
             | UiAction::AuthRemove(_)
             | UiAction::AuthReuse(_)
+            | UiAction::Review(_)
+            | UiAction::Diff(_)
             | UiAction::SetApprovalMode(_)
             | UiAction::CycleMode
             | UiAction::SetPhase(_)
@@ -1119,6 +1121,8 @@ fn needs_session(action: &UiAction) -> bool {
     )
 }
 
+/// Runs a call that needs the attached session. With none, the shared
+/// no-session word is the snapshot's error (the call is refused locally).
 fn with_session(
     client: &RemoteClient,
     call: impl FnOnce(Uuid) -> Result<(), ClientError>,

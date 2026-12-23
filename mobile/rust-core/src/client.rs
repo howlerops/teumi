@@ -1606,6 +1606,25 @@ impl RemoteClient {
         ))
     }
 
+    /// Have a change reviewed beside the conversation; `what` is as typed
+    /// after `/review`.
+    pub fn review(&self, session_id: Uuid, what: String) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Review { session_id, what },
+        ))
+    }
+
+    /// Ask for a change's diff; it lands in `state().diff`.
+    pub fn request_diff(&self, session_id: Uuid, what: String) -> Result<(), ClientError> {
+        // The screen shows a refusal in place of the diff, so not an old one.
+        self.clear_local_error();
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::DiffReq { session_id, what },
+        ))
+    }
+
     /// Hold the session's agents, or let them go on.
     pub fn pause(&self, session_id: Uuid, paused: bool) -> Result<(), ClientError> {
         self.send_frame(Frame::request(
@@ -1967,17 +1986,14 @@ fn implies_run(payload: &Payload) -> bool {
         }
         Payload::Tool { activity } => match activity {
             WireToolActivity::Start { .. } => true,
-            WireToolActivity::SubagentStarted { label, .. } => !is_subtask(label),
+            WireToolActivity::SubagentStarted { label, .. } => !teumi_types::is_beside_run(label),
             _ => false,
         },
-        Payload::ApprovalRequested { agent, .. } => !agent.as_deref().is_some_and(is_subtask),
+        Payload::ApprovalRequested { agent, .. } => {
+            !agent.as_deref().is_some_and(teumi_types::is_beside_run)
+        }
         _ => false,
     }
-}
-
-/// Whether a row label is a `/subtask`'s, which works without a run.
-fn is_subtask(label: &str) -> bool {
-    label.split_whitespace().next() == Some(teumi_types::SUBTASK_AGENT)
 }
 
 fn fold_frame(shared: &Shared, frame: Frame) {
@@ -2199,6 +2215,14 @@ fn fold_frame(shared: &Shared, frame: Frame) {
                         .push(teumi_types::SideTurn { question, answer }),
                 }
             }
+        }
+        Payload::Diff { title, diff, cut } => {
+            vm.diff = Some(Arc::new(teumi_view::diff::DiffView {
+                title,
+                rows: teumi_view::diff::diff_rows(&diff),
+                cut,
+            }));
+            vm.diff_seq += 1;
         }
         Payload::HandoffReady { session_id, text } => {
             vm.last_note = Some(text);

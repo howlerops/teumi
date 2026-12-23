@@ -802,13 +802,23 @@ pub struct SideTurn {
 /// the session's run, so its frames say nothing about one.
 pub const SUBTASK_AGENT: &str = "subtask";
 
+/// The agent name of a `/review`; as [`SUBTASK_AGENT`].
+pub const REVIEW_AGENT: &str = "review";
+
 /// How the message starts that tells a conversation what became of a
-/// `/subtask`; its first line names the task, the answer follows.
-pub const SUBTASK_NOTICE_PREFIX: &str = "[subtask ";
+/// `/subtask` or a `/review`; its first line names it, the answer follows.
+pub const SUBTASK_NOTICE_PREFIXES: [&str; 2] = ["[subtask ", "[review "];
+
+/// Whether a sub-agent's row label is one of the user's own, a `/subtask` or
+/// a `/review`, which work without a run.
+pub fn is_beside_run(label: &str) -> bool {
+    let agent = label.split_whitespace().next().unwrap_or_default();
+    agent == SUBTASK_AGENT || agent == REVIEW_AGENT
+}
 
 /// What a request beside the conversation (`/btw`, `/recap`, `/handoff`, a
 /// `/subtask`) is logged as: `<what> (<model>)`. It is no part of a turn.
-pub const SIDE_USAGE: [&str; 4] = ["btw", "recap", "handoff", SUBTASK_AGENT];
+pub const SIDE_USAGE: [&str; 5] = ["btw", "recap", "handoff", SUBTASK_AGENT, "/review"];
 
 /// Whether a usage label is one of [`SIDE_USAGE`].
 pub fn is_side_usage(label: &str) -> bool {

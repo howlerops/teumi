@@ -2,6 +2,7 @@
 //! MIT — github.com/obra/superpowers), embedded so every workspace has
 //! them without repo-local files. Repo skills with the same name
 //! OVERRIDE the built-in: users can reshape the methodology per repo.
+//! `simplify` is Teumi's own, and runs only when the user types it.
 
 /// (name, description, body) for every built-in skill.
 pub const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
@@ -75,6 +76,11 @@ pub const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
         "emit tables, charts, and forms the clients render natively (teumi-ui fenced JSON)",
         include_str!("skills/generative-ui.md"),
     ),
+    (
+        "simplify",
+        "make the changed code smaller and clearer without changing what it does",
+        include_str!("skills/simplify.md"),
+    ),
 ];
 
 /// Lookup a built-in skill's body by name.
@@ -103,7 +109,10 @@ mod tests {
                 body.contains(&format!("name: {name}")),
                 "{name} frontmatter"
             );
-            assert!(body.contains("superpowers"), "{name} keeps its attribution");
+            assert!(
+                body.contains("superpowers") || *name == "simplify",
+                "{name} keeps its attribution"
+            );
         }
     }
 }
