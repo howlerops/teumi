@@ -634,6 +634,10 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/btw <question>` | ask on the side, also while a run goes on: answered from the conversation, never part of it. Enter asks on, Esc goes back, bare `/btw` reopens it |
   | `/subtask <task>` | a copy of the agent that knows the conversation does this in the background, next to whatever the agent does; stop or steer it like any sub-agent. Its result joins the conversation |
   | `/handoff [focus]` | go on in a fresh session that starts from a summary of this one |
+  | `/loop [5m] [x10] <what to do> [until `<command>`]` | do it again and again: the command runs before each round, the agent sees what it said, and the loop ends when it succeeds. `5m` waits between rounds, `x10` is the most rounds (25 without a time). It also ends when you press Esc or three rounds fail in a row; `/loop` shows it, `/loop off` stops it |
+  | `/schedule <when> <what to do>` | once at a time (`30m`, `17:30`, `tomorrow 9:00`, `mon 9am`, `2027-01-04 8:00`) or again and again (`every 2h`, `daily 9:00`, `every fri 16:00`), in this session. `/schedule reset` goes on when the rate limit that stopped it ends. Teumi has to be open in the folder; what it missed once runs at the next start. A session has one loop or schedule |
+  | ``/loop [5m] [x10] <what to do> until `<command>` `` | do it again and again: the command runs before each round, the agent sees what it said, and the loop ends when it succeeds. `5m` waits between rounds, `x10` is the most rounds (25 without a time). It also ends when you press Esc or three rounds fail in a row; `/loop` shows it, `/loop off` stops it |
+  | `/schedule <when> <what to do>` | once at a time (`30m`, `17:30`, `tomorrow 9:00`, `mon 9am`, `2027-01-04 8:00`) or again and again (`every 2h`, `daily 9:00`, `every fri 16:00`), in this session. `/schedule reset` goes on when the rate limit that stopped it ends. Teumi has to be open in the folder; what it missed once runs at the next start. A session has one loop or schedule |
   | `/recap` | where the conversation stands, in one sentence |
   | `/pause` | hold the agent and its sub-agents before their next step; again lets them go on |
   | `/review [security] [what]` | a reviewer in a fresh context reads the uncommitted changes, or a pull request, branch or commit, and its findings join the conversation, numbered, worst first: say which to fix |
@@ -646,6 +650,14 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/secret NAME` | give the session's commands a value as `$NAME`: you paste it into a field that hides it, and the agent, the transcript and the screen show `[secret NAME]` instead. Kept in memory until the server stops; bare `/secret` lists them, `d` takes one away |
   | `/skills` | what each skill costs in tokens; Enter keeps one from the model (saved for every session), `/skill-name` still runs it |
   | `/style [name]` | how answers are written: `concise`, `explanatory`, `learning`, or your own `output-styles/*.md` |
+  | `/context` | what fills the context, part by part, and how much of it is old tool output. `/context drop` takes that output out without a model call; the log keeps it, and the newest results stay |
+  | `/usage` | tokens, cache and cost of this session by model, sub-agents apart, and of the last days (also `/cost`) |
+  | `/memory` | what the agent is told at the start and what it remembers; `/memory forget <title>` removes one memory |
+  | `/todo` | the agent's whole list for this session, with what makes each step done |
+  | `/debug` | versions, settings, tools and the last model calls with their time, tokens and cost |
+  | `/statusline [command\|off]` | terminal only: a status line of your own, see [app/README.md](app/README.md) |
+  | `/browser [on\|chrome\|playwright\|off]` | give the agent a browser. `on` takes your own running Chrome (144 or newer, with your sign-ins; allow remote debugging once at `chrome://inspect/#remote-debugging`, and Chrome asks each time), or a separate one through Playwright. Needs Node.js |
+  | `/mcp` | the MCP servers: which run, why one does not, and their tools. `/mcp login <name>` signs in to one with a `url` in the browser, `/mcp logout <name>` forgets it, `/mcp reconnect` starts them again |
   | `/reload` | read config, agents, skills and MCP servers again without a restart |
   | `/restart` | terminal only: start Teumi again in this session, with its settings; installs an update that waits. It does not cut off a running task, and asks before it stops background commands |
   | `/release-notes` | what the last versions of Teumi changed |

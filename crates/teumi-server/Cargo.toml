@@ -10,6 +10,7 @@ license.workspace = true
 teumi-core = { path = "../teumi-core", version = "0.1.0" }
 teumi-protocol = { path = "../teumi-protocol", version = "0.1.0" }
 teumi-view = { path = "../teumi-view", version = "0.1.0" }
+jiff.workspace = true
 teumi-store = { path = "../teumi-store", version = "0.1.0" }
 # Catalog lookups so `SetConfig { model }` follows the provider like the TUI.
 teumi-router = { path = "../teumi-router", version = "0.1.0" }

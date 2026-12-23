@@ -16,10 +16,14 @@
 //! time; an unset variable is a connect error that names the variable, never
 //! its value. Header values are never logged.
 //!
-//! Out of scope: the legacy HTTP+SSE transport (GET endpoint discovery), OAuth
-//! flows, and server-initiated requests (sampling, roots, elicitation). Server
+//! A 401 is answered with the token of a browser sign-in ([`crate::oauth`]),
+//! renewed once, or it is [`NeedsSignIn`].
+//!
+//! Out of scope: the legacy HTTP+SSE transport (GET endpoint discovery) and
+//! server-initiated requests (sampling, roots, elicitation). Server
 //! messages other than the awaited response are skipped.
 
+use crate::oauth::{Bearer, TokenStore};
 use crate::MAX_LINE_BYTES;
 use anyhow::anyhow;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
@@ -47,7 +51,23 @@ pub(crate) struct HttpLink {
     session: Option<HeaderValue>,
     protocol_version: Option<HeaderValue>,
     next_id: u64,
+    /// A browser sign-in's token, unless config sets `Authorization`.
+    bearer: Option<Bearer>,
 }
+
+/// The server wants a sign-in and there is none that it takes.
+#[derive(Debug)]
+pub struct NeedsSignIn {
+    pub server: String,
+}
+
+impl std::fmt::Display for NeedsSignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "it wants a sign-in: /mcp login {}", self.server)
+    }
+}
+
+impl std::error::Error for NeedsSignIn {}
 
 impl HttpLink {
     pub(crate) fn new(
@@ -55,7 +75,15 @@ impl HttpLink {
         url: &str,
         headers: &[(String, String)],
         init_params: Value,
+        store: Option<TokenStore>,
     ) -> anyhow::Result<Self> {
+        let bearer = store
+            .filter(|_| {
+                !headers
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case("authorization"))
+            })
+            .map(|store| Bearer::new(store, server_name, url));
         // The url itself may carry secrets in its query, so it never appears
         // in an error message.
         let url = reqwest::Url::parse(url)
@@ -99,6 +127,7 @@ impl HttpLink {
             session: None,
             protocol_version: None,
             next_id: 0,
+            bearer,
         })
     }
 
@@ -181,23 +210,53 @@ impl HttpLink {
         timeout: Duration,
     ) -> anyhow::Result<Option<Value>> {
         let body = serde_json::to_vec(message)?;
-        let mut request = self
-            .client
-            .post(self.url.clone())
-            .headers(self.headers.clone())
-            .timeout(timeout)
-            .body(body);
         let sent_session = self.session.is_some();
-        if let Some(session) = &self.session {
-            request = request.header(MCP_SESSION_ID, session.clone());
-        }
-        if let Some(version) = &self.protocol_version {
-            request = request.header(MCP_PROTOCOL_VERSION, version.clone());
-        }
-        let mut response = request
-            .send()
-            .await
-            .map_err(|e| transport_error(method, e))?;
+        let mut token = match &self.bearer {
+            Some(bearer) => bearer.token(None).await,
+            None => None,
+        };
+        let mut again = true;
+        let mut response = loop {
+            let mut request = self
+                .client
+                .post(self.url.clone())
+                .headers(self.headers.clone())
+                .timeout(timeout)
+                .body(body.clone());
+            if let Some(token) = &token {
+                request = request.bearer_auth(token);
+            }
+            if let Some(session) = &self.session {
+                request = request.header(MCP_SESSION_ID, session.clone());
+            }
+            if let Some(version) = &self.protocol_version {
+                request = request.header(MCP_PROTOCOL_VERSION, version.clone());
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|e| transport_error(method, e))?;
+            let Some(bearer) = self
+                .bearer
+                .as_ref()
+                .filter(|_| response.status() == StatusCode::UNAUTHORIZED)
+            else {
+                break response;
+            };
+            // A token can end early: renew it once.
+            let renewed = match &token {
+                Some(refused) if again => bearer.token(Some(refused)).await,
+                _ => None,
+            };
+            if renewed.is_none() {
+                return Err(NeedsSignIn {
+                    server: bearer.server().to_string(),
+                }
+                .into());
+            }
+            token = renewed;
+            again = false;
+        };
         if let Some(session) = response.headers().get(MCP_SESSION_ID) {
             self.session = Some(session.clone());
         }

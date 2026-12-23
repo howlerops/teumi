@@ -466,10 +466,21 @@ pub(crate) fn resolve_inside(
     resolved.starts_with(&base).then_some(resolved)
 }
 
+/// The events a resumed run may see: after a rewind ([`rewind_range`]), and
+/// without the tool output that was dropped (`/context drop`).
+fn rewind_view<'a>(
+    events: &'a [SessionEvent],
+    cut: Option<u64>,
+    end: Option<u64>,
+    earlier: &[(u64, u64)],
+) -> std::borrow::Cow<'a, [SessionEvent]> {
+    crate::context_use::without_dropped(rewind_range(events, cut, end, earlier))
+}
+
 /// The events a resumed run may see after a rewind. No cut: everything.
 /// Cut only: `events[..cut]`. Cut and end: `events[..cut]` followed by
 /// `events[end..]`, i.e. only the abandoned range `[cut, end)` is skipped.
-fn rewind_view<'a>(
+fn rewind_range<'a>(
     events: &'a [SessionEvent],
     cut: Option<u64>,
     end: Option<u64>,
@@ -2707,63 +2718,74 @@ impl Engine {
     /// across turns; an empty/missing memory contributes nothing, so the
     /// prompt is byte-identical to the memory-less assembly then.
     pub(crate) fn assemble_system(&self, tools: &[ToolSpec]) -> String {
-        let memory = context::load_memory(&self.config.working_dir);
-        let base = if self.config.system.is_empty() {
-            context::build_system_prompt(tools, "")
-        } else {
-            self.config.system.clone()
+        self.system_sections(tools)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    /// [`Self::assemble_system`] in its parts, in order, each with a label
+    /// for `/context`; a part that is not there is empty.
+    pub(crate) fn system_sections(&self, tools: &[ToolSpec]) -> Vec<(&'static str, String)> {
+        let config = &self.config;
+        let dir = &config.working_dir;
+        let mut out = vec![(
+            "Teumi's instructions",
+            if config.system.is_empty() {
+                context::build_system_prompt(tools, "")
+            } else {
+                config.system.clone()
+            },
+        )];
+        let titled = |title: &str, text: &str| match text.trim() {
+            "" => String::new(),
+            text => format!("\n\n{title}{text}"),
         };
-        let base = match self.config.role_prompt.trim() {
-            "" => base,
-            role => format!("{base}\n\n## Your role\n{role}"),
-        };
-        let base = match &self.config.style {
-            None => base,
-            Some(style) => format!("{base}\n\n{}", style.section()),
-        };
-        let memory_block = context::memory_section(&memory);
-        let system = if memory_block.is_empty() {
-            base
-        } else {
-            format!("{base}{memory_block}")
-        };
+        out.push(("agent role", titled("## Your role\n", &config.role_prompt)));
+        let style = config.style.as_ref().map(|style| style.section());
+        out.push((
+            "output style",
+            style.map_or_else(String::new, |section| format!("\n\n{section}")),
+        ));
+        out.push((
+            "AGENTS.md or CLAUDE.md",
+            context::memory_section(&context::load_memory(dir)),
+        ));
         // Other agents' rule files (.cursor/rules, copilot, GEMINI.md,
         // .windsurfrules): text only, capped, empty when none exist (V1).
-        let system = format!(
-            "{system}{}",
-            context::project_rules_section(&self.config.working_dir)
-        );
+        out.push(("other rule files", context::project_rules_section(dir)));
         // Skills index (Phase 4): names + descriptions only; the model loads
         // a body via the `skill` tool when it wants the workflow.
-        let system = match self.config.skills.index(&self.config.working_dir) {
-            index if index.is_empty() => system,
-            index => format!(
-                "{system}\n\n## Skills\n{index}\nCall the `skill` tool to load full instructions before following one."
-            ),
-        };
-        let system = format!("{system}{}", self.config.secrets.section());
+        out.push((
+            "skills list",
+            match config.skills.index(dir) {
+                index if index.is_empty() => String::new(),
+                index => format!(
+                    "\n\n## Skills\n{index}\nCall the `skill` tool to load full instructions before following one."
+                ),
+            },
+        ));
+        out.push(("names of secrets", config.secrets.section()));
         // Subagents (first-class delegation): the named agents `delegate`
         // can start, with their one-line descriptions, so the model can
         // pick one. Only when the tool is registered.
-        let system = if self.tools.get("delegate").is_some() {
-            match context::agents_section(&self.config.personas) {
-                section if section.is_empty() => system,
-                section => format!("{system}{section}"),
-            }
-        } else {
-            system
-        };
-        let system = match &self.config.memory_root {
-            Some(root) => context::with_user_memory(
-                &system,
-                &context::load_user_memory(root, &self.config.working_dir),
+        out.push((
+            "agents list",
+            match self.tools.get("delegate") {
+                Some(_) => context::agents_section(&config.personas),
+                None => String::new(),
+            },
+        ));
+        let (project, global) = match &config.memory_root {
+            Some(root) => (
+                context::with_user_memory("", &context::load_user_memory(root, dir)),
+                context::with_global_memory("", &context::load_global_memory(root)),
             ),
-            None => system,
+            None => Default::default(),
         };
-        match &self.config.memory_root {
-            Some(root) => context::with_global_memory(&system, &context::load_global_memory(root)),
-            None => system,
-        }
+        out.push(("remembered about this project", project));
+        out.push(("remembered about you", global));
+        out
     }
 
     /// Resolve (provider, model) for a selector choice, falling back to the
@@ -3752,6 +3774,18 @@ impl Engine {
         command: &str,
         private: bool,
     ) -> Result<UserShellOutcome> {
+        self.run_user_shell_within(session_id, command, private, None)
+            .await
+    }
+
+    /// [`Engine::run_user_shell`] with a time limit of its own.
+    pub async fn run_user_shell_within(
+        &self,
+        session_id: SessionId,
+        command: &str,
+        private: bool,
+        limit: Option<std::time::Duration>,
+    ) -> Result<UserShellOutcome> {
         let command = command.trim();
         if command.is_empty() {
             return Ok(UserShellOutcome::refused("usage: !<shell command>"));
@@ -3768,7 +3802,10 @@ impl Engine {
                 "no `bash` tool is registered; shell passthrough needs it",
             ));
         }
-        let args = serde_json::json!({ "command": command });
+        let mut args = serde_json::json!({ "command": command });
+        if let Some(limit) = limit {
+            args["timeout_ms"] = serde_json::json!(limit.as_millis() as u64);
+        }
         // Checked before any hook runs, so a refused command never reaches
         // the hook either. `execute_tool` repeats the same check.
         if let Some(reason) = self.user_shell_refusal("bash", &args) {
@@ -5157,17 +5194,25 @@ impl Engine {
             &tool_specs,
             &resumed_transcript(&events, self.config.compaction.tail_messages),
         );
+        Ok(ContextGauge {
+            used,
+            window: self.context_window(used),
+        })
+    }
+
+    /// The window the context meter measures against (see
+    /// [`Self::context_gauge`]).
+    pub(crate) fn context_window(&self, used: u64) -> u64 {
         let choice = self.selector.select(&SelectRequest {
             task: String::new(),
             action: ActionKind::Chat,
             context_tokens: used,
             budget_remaining_usd: None,
         });
-        let window = choice
+        choice
             .context_window
             .unwrap_or(self.config.max_input_tokens)
-            .min(self.config.max_input_tokens);
-        Ok(ContextGauge { used, window })
+            .min(self.config.max_input_tokens)
     }
 }
 
@@ -5190,10 +5235,10 @@ struct CompactionOutcome {
 /// The user-role message that replaces the summarized older transcript. The
 /// label is byte-stable: resumed sessions and tests match on it.
 fn compact_state_message(summary: &str) -> Message {
-    Message::user(format!(
-        "Conversation compacted; summary of earlier work:\n{summary}"
-    ))
+    Message::user(format!("{COMPACTED_LABEL}\n{summary}"))
 }
+
+pub(crate) const COMPACTED_LABEL: &str = "Conversation compacted; summary of earlier work:";
 
 /// Whether the event carries transcript content (counts toward the tail).
 pub(crate) fn is_transcript_item(event: &SessionEvent) -> bool {
@@ -5332,6 +5377,8 @@ fn events_to_messages<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
             SessionEvent::Plan { .. } => {}
             // A team stage note is for the transcript only (never a message).
             SessionEvent::Progress { .. } => {}
+            // Already applied to the results (`context_use::without_dropped`).
+            SessionEvent::OutputDropped { .. } => {}
             SessionEvent::Rewound { note, .. } => {
                 if !note.is_empty() {
                     messages.push(Message::user(note.clone()));

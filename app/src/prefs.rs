@@ -6,7 +6,10 @@ use std::path::Path;
 
 fn value_of(line: &str, key: &str) -> Option<String> {
     let (name, value) = line.split_once('=')?;
-    (name.trim() == key).then(|| value.trim().trim_matches('"').to_string())
+    let value = value.trim();
+    // One pair of quotes: the value may end with quotes of its own.
+    let bare = value.strip_prefix('"').and_then(|value| value.strip_suffix('"'));
+    (name.trim() == key).then(|| bare.unwrap_or(value).to_string())
 }
 
 /// The value of `key`, when the file has one.

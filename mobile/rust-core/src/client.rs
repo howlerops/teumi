@@ -32,8 +32,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use teumi_protocol::{
-    ApprovalModeWire, ConfigPatch, ContextGaugeWire, Decision, ErrorKind, Frame, Payload,
-    PlanDecision, WireDelta, WireToolActivity, DEFAULT_PORT, PROTOCOL_VERSION,
+    ApprovalModeWire, ConfigPatch, ContextGaugeWire, Decision, ErrorKind, Frame, McpAction,
+    Payload, PlanDecision, WireDelta, WireToolActivity, DEFAULT_PORT, PROTOCOL_VERSION,
 };
 use teumi_types::{Attachment, Effort, Phase, SandboxPolicy, SessionEvent, ToolActivity};
 use teumi_view::TranscriptEntry;
@@ -1638,6 +1638,22 @@ impl RemoteClient {
         ))
     }
 
+    /// Take old tool output out of what the model reads (`/context drop`).
+    pub fn drop_output(&self, session_id: Uuid) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::DropOutput { session_id },
+        ))
+    }
+
+    /// Remove a remembered fact by its title.
+    pub fn forget_fact(&self, session_id: Option<Uuid>, title: String) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::ForgetFact { session_id, title },
+        ))
+    }
+
     /// Prepare feedback about Teumi: `state().feedback` gets what would be
     /// posted and the issues like it. Posts nothing.
     pub fn feedback(&self, session_id: Option<Uuid>, text: String) -> Result<(), ClientError> {
@@ -1666,6 +1682,34 @@ impl RemoteClient {
                 title: draft.title,
                 body: draft.body,
                 issue,
+            },
+        ))
+    }
+
+    /// `/mcp login`, `logout` and `reconnect`, and `/browser`. Notes tell how
+    /// it goes.
+    pub fn mcp(&self, action: McpAction, name: impl Into<String>) -> Result<(), ClientError> {
+        let name = name.into();
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Mcp { action, name },
+        ))
+    }
+
+    /// `/loop` (`rounds`) and `/schedule`, as typed. The server answers with a
+    /// note.
+    pub fn timer(
+        &self,
+        session_id: Uuid,
+        rounds: bool,
+        text: impl Into<String>,
+    ) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Timer {
+                session_id,
+                rounds,
+                text: text.into(),
             },
         ))
     }
@@ -2175,6 +2219,7 @@ fn fold_frame(shared: &Shared, frame: Frame) {
         Payload::PlanDecided { .. } => vm.plan_pending = None,
         Payload::WorkspaceChanged { dirty } => vm.workspace_dirty = Some(dirty),
         Payload::JobsChanged { jobs } => vm.jobs = jobs,
+        Payload::WakeChanged { wake } => vm.wake = wake,
         Payload::JobOutput { job, text, cut } => {
             vm.job_output = Some(JobOutputView::new(job, &text, cut));
         }

@@ -81,6 +81,10 @@ fn wrapped(view: &DiffView, cols: usize) -> DiffView {
 }
 
 fn wrap(text: &str, width: usize, indent: &str) -> Vec<String> {
+    // As it is: the spaces of a table stay.
+    if text.chars().count() <= width {
+        return vec![text.to_string()];
+    }
     let mut out = vec![String::new()];
     for word in text.split(' ') {
         let line = out.last_mut().expect("never empty");

@@ -74,6 +74,8 @@ pub struct ServeOptions {
     /// Rebuilds agents, permissions, hooks and MCP servers for `/reload`.
     /// `None` = `/reload` answers with an error.
     pub workspace_reloader: Option<crate::workspace::WorkspaceReloader>,
+    /// What `/mcp login` and `/browser` do.
+    pub mcp_control: Option<crate::mcp::McpControl>,
 }
 
 /// Time the on-exit hand-off may take before `teumi serve` exits without it.
@@ -300,6 +302,9 @@ pub async fn bind_server(engine: Engine, options: &ServeOptions) -> anyhow::Resu
     }
     if let Some(reloader) = &options.workspace_reloader {
         hub.set_workspace_reloader(reloader.clone());
+    }
+    if let Some(control) = &options.mcp_control {
+        hub.set_mcp_control(control.clone());
     }
 
     // Task records persist under the server's data dir (the parent of the

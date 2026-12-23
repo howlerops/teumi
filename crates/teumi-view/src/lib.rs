@@ -834,6 +834,11 @@ pub fn tool_summary_line(events: &[ToolEvent]) -> String {
     line
 }
 
+/// How the note on the end of a `/loop` begins; clients keep it on the screen.
+pub const LOOP_DONE: &str = "loop done";
+/// The same, for a loop that ended without its goal.
+pub const LOOP_ENDED: &str = "loop ended";
+
 /// One model call inside a user turn, for the turn footer and the detail
 /// panel.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1300,6 +1305,12 @@ impl ReplayFolder {
                 self.entries
                     .push(TranscriptEntry::Note { text: text.clone() });
             }
+            SessionEvent::OutputDropped { call_ids } => {
+                self.flush_tools();
+                self.entries.push(TranscriptEntry::Note {
+                    text: dropped_note(call_ids.len()),
+                });
+            }
             SessionEvent::Rewound { files, .. } => {
                 self.flush_tools();
                 self.flush_turn();
@@ -1410,6 +1421,14 @@ pub fn replay_idle(events: &[SessionEvent]) -> Vec<TranscriptEntry> {
     }
     folder.finish_turn();
     folder.into_entries()
+}
+
+/// The transcript line for output taken out of the context (`/context drop`).
+pub fn dropped_note(calls: usize) -> String {
+    let s = if calls == 1 { "" } else { "s" };
+    format!(
+        "the agent no longer reads the output of {calls} old tool call{s}; it is still shown here"
+    )
 }
 
 /// The transcript row of a rewind: where the conversation goes on from is

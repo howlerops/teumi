@@ -21,7 +21,7 @@ use teumi_mobile_core::view::{
     SLASH_UNKNOWN_LABEL,
 };
 use teumi_mobile_core::{ApprovalModeWire, Effort, Phase, SandboxPolicy};
-use teumi_protocol::{CommandWire, PageKind, MIN_CONTEXT_LIMIT};
+use teumi_protocol::{CommandWire, McpAction, PageKind, MIN_CONTEXT_LIMIT};
 use teumi_view::slash::{slash_lookup, SLASH_COMMANDS};
 
 use crate::chat::{UiAction, WEB_CONTROLS};
@@ -117,8 +117,42 @@ pub const LOCAL: &[Entry] = &[
     },
     Entry {
         name: Cow::Borrowed("context"),
-        usage: Cow::Borrowed("/context"),
-        about: Cow::Borrowed("context window, tokens and cache use"),
+        usage: Cow::Borrowed("/context [drop]"),
+        about: Cow::Borrowed(
+            "what fills the context; drop: take old tool output out, no model call",
+        ),
+    },
+    Entry {
+        name: Cow::Borrowed("usage"),
+        usage: Cow::Borrowed("/usage"),
+        about: Cow::Borrowed("tokens and cost of this session and the last days, by model"),
+    },
+    Entry {
+        name: Cow::Borrowed("memory"),
+        usage: Cow::Borrowed("/memory [forget <title>]"),
+        about: Cow::Borrowed("what the agent reads at the start and remembers between sessions"),
+    },
+    Entry {
+        name: Cow::Borrowed("todo"),
+        usage: Cow::Borrowed("/todo"),
+        about: Cow::Borrowed("the agent's to-do list for this session, in full"),
+    },
+    Entry {
+        name: Cow::Borrowed("debug"),
+        usage: Cow::Borrowed("/debug"),
+        about: Cow::Borrowed(
+            "versions, settings and the last model calls, to find out what went wrong",
+        ),
+    },
+    Entry {
+        name: Cow::Borrowed("mcp"),
+        usage: Cow::Borrowed("/mcp [login <name> | logout <name> | reconnect]"),
+        about: Cow::Borrowed("the MCP servers: which run, their tools, and signing in to them"),
+    },
+    Entry {
+        name: Cow::Borrowed("browser"),
+        usage: Cow::Borrowed("/browser [on | chrome | playwright | off]"),
+        about: Cow::Borrowed("give the agent a browser: your own Chrome first"),
     },
     Entry {
         name: Cow::Borrowed("theme"),
@@ -143,6 +177,13 @@ pub fn local_entries() -> Vec<Entry> {
             name: Cow::Borrowed("restart"),
             usage: Cow::Borrowed("/restart"),
             about: Cow::Borrowed("start Teumi again in this session (installs a waiting update)"),
+        });
+        entries.push(Entry {
+            name: Cow::Borrowed("statusline"),
+            usage: Cow::Borrowed("/statusline [command|off]"),
+            about: Cow::Borrowed(
+                "a status line of your own: a command that reads the session as JSON",
+            ),
         });
         entries.push(Entry {
             name: Cow::Borrowed("alerts"),
@@ -295,6 +336,7 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
             "now" => UiAction::Restart { now: true },
             _ => usage("restart"),
         },
+        "statusline" if !WEB_CONTROLS => UiAction::Statusline(args.to_string()),
         "alerts" if !WEB_CONTROLS => match args {
             "" => UiAction::Alerts(None),
             "on" => UiAction::Alerts(Some(true)),
@@ -348,13 +390,15 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "plan" => UiAction::Plan(plan_task(args)),
         "review" | "code-review" => UiAction::Review(args.to_string()),
         "diff" => UiAction::Nav(NavStep::OpenDiff(args.to_string())),
-        "release-notes" | "changelog" => UiAction::Nav(NavStep::OpenPage(PageKind::ReleaseNotes)),
+        "release-notes" | "changelog" => page(PageKind::ReleaseNotes),
         "feedback" if args.is_empty() => usage("feedback"),
         "feedback" => UiAction::Nav(NavStep::Feedback(args.to_string())),
         "btw" if args.is_empty() => UiAction::ShowSide(true),
         "btw" => UiAction::AskSide(args.to_string()),
         "subtask" if args.is_empty() => usage("subtask"),
         "subtask" => UiAction::Subtask(args.to_string()),
+        "loop" => UiAction::Timer(true, args.to_string()),
+        "schedule" => UiAction::Timer(false, args.to_string()),
         "recap" => UiAction::Recap,
         "handoff" => UiAction::Handoff((!args.is_empty()).then(|| args.to_string())),
         "pause" => UiAction::Pause,
@@ -369,10 +413,36 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "style" => UiAction::SetStyle(args.to_string()),
         "skills" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Skills)),
         "reload" => UiAction::Reload,
+        "browser" => UiAction::Mcp(McpAction::Browser, args.to_string()),
+        "mcp" => {
+            let (what, name) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+            let act = |action| UiAction::Mcp(action, name.trim().to_string());
+            match what {
+                "" => page(PageKind::Mcp),
+                "login" => act(McpAction::Login),
+                "logout" => act(McpAction::Logout),
+                "reconnect" => act(McpAction::Reconnect),
+                _ => usage("mcp"),
+            }
+        }
         "rewind" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Rewind)),
         "exit" | "quit" | "q" => UiAction::Exit,
         "clear" => UiAction::Clear,
-        "context" => UiAction::Context,
+        "context" => match args {
+            "" => page(PageKind::Context),
+            "drop" => UiAction::DropOutput,
+            _ => usage("context"),
+        },
+        "usage" | "cost" => page(PageKind::Usage),
+        "memory" => match args.split_once(' ') {
+            None if args.is_empty() => page(PageKind::Memory),
+            Some(("forget", title)) if !title.trim().is_empty() => {
+                UiAction::ForgetFact(title.trim().to_string())
+            }
+            _ => usage("memory"),
+        },
+        "todo" | "todos" => page(PageKind::Todo),
+        "debug" => page(PageKind::Debug),
         // Bare forms show the current settings through the /context note.
         "max-tokens" => match args {
             "" => UiAction::Context,
@@ -455,6 +525,10 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         _ if commands.iter().any(|c| c.name == raw_word) => UiAction::Send(line.trim().to_string()),
         _ => UiAction::Notice(SLASH_UNKNOWN_LABEL.to_string()),
     }
+}
+
+fn page(page: PageKind) -> UiAction {
+    UiAction::Nav(NavStep::OpenPage(page))
 }
 
 #[cfg(test)]
@@ -564,6 +638,10 @@ mod tests {
         assert_eq!(run("/style Concise"), UiAction::SetStyle("Concise".into()));
         assert_eq!(run("/skills"), UiAction::Nav(NavStep::OpenPicker(PickerKind::Skills)));
         assert_eq!(run("/reload"), UiAction::Reload);
+        assert_eq!(run("/mcp"), run("/mcp "));
+        assert_eq!(run("/mcp login  jira"), UiAction::Mcp(McpAction::Login, "jira".into()));
+        assert_eq!(run("/mcp reconnect"), UiAction::Mcp(McpAction::Reconnect, "".into()));
+        assert_eq!(run("/browser on"), UiAction::Mcp(McpAction::Browser, "on".into()));
     }
 
     #[test]
@@ -758,6 +836,12 @@ mod tests {
         assert_eq!(run("/changelog"), UiAction::Nav(NavStep::OpenPage(PageKind::ReleaseNotes)));
         assert_eq!(run("/feedback it hangs"), UiAction::Nav(NavStep::Feedback("it hangs".into())));
         assert!(matches!(run("/feedback"), UiAction::Notice(_)));
+        assert_eq!(run("/context"), page(PageKind::Context));
+        assert_eq!(run("/context drop"), UiAction::DropOutput);
+        assert_eq!(run("/memory forget build notes"), UiAction::ForgetFact("build notes".into()));
+        for unclear in ["/memory forget", "/memory x", "/context all"] {
+            assert!(matches!(run(unclear), UiAction::Notice(_)), "{unclear}");
+        }
         assert_eq!(run("/diff main"), UiAction::Nav(NavStep::OpenDiff("main".into())));
         assert_eq!(run("/learn Fix Parser"), UiAction::Send("/learn Fix Parser".into()));
         assert_eq!(run("/code-review security 12"), UiAction::Review("security 12".into()));
@@ -765,6 +849,8 @@ mod tests {
         assert_eq!(run("/plan"), UiAction::SetPhase(Phase::Plan));
         assert_eq!(run("/btw why"), UiAction::AskSide("why".into()));
         assert_eq!(run("/btw"), UiAction::ShowSide(true));
+        assert_eq!(run("/loop x3 go"), UiAction::Timer(true, "x3 go".into()));
+        assert_eq!(run("/schedule 9am go"), UiAction::Timer(false, "9am go".into()));
         assert_eq!(run("/subtask fix it"), UiAction::Subtask("fix it".into()));
         assert!(matches!(run("/subtask"), UiAction::Notice(_)));
         assert_eq!(run("/handoff"), UiAction::Handoff(None));

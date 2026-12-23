@@ -242,6 +242,16 @@ pub enum Payload {
         every_minutes: Option<u32>,
         prompt: String,
     },
+    /// `/loop` and `/schedule`, as typed: the server reads the time in its own
+    /// time zone. Arms the session's one wake like `wake`; empty `text` asks
+    /// what is armed and `off` removes it. Answered by a `note`.
+    Timer {
+        session_id: Uuid,
+        /// `/loop`: rounds in this session, until a command succeeds.
+        #[serde(default)]
+        rounds: bool,
+        text: String,
+    },
     /// Cancel the session's armed wake (publishes `WakeChanged { wake: None }`).
     /// Errors when no wake is armed.
     CancelWake { session_id: Uuid },
@@ -707,6 +717,14 @@ pub enum Payload {
         name: String,
         hidden: bool,
     },
+    /// `/mcp` and `/browser`: act on the MCP servers. `name` is the server's,
+    /// and for `browser` what the user typed. Notes tell how it goes; the
+    /// answer is a `note` or an `error`.
+    Mcp {
+        action: McpAction,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        name: String,
+    },
     /// `/reload`: read config.toml, agents and MCP servers again without a
     /// restart. Answered by `reloaded` or `error` (nothing changed then).
     Reload {},
@@ -816,6 +834,16 @@ pub enum Payload {
     /// The reply to `page_req`: lines of text, a heading starts with `#`. UI
     /// effect: the reader screen shows it.
     Page { title: String, text: String },
+    /// Take old tool output out of what the model reads, without a model call
+    /// (`/context drop`). Refused while a run goes on. Answered by a `note`.
+    DropOutput { session_id: Uuid },
+    /// Remove a remembered fact by its title (`/memory forget`). Answered by
+    /// a `note`.
+    ForgetFact {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        title: String,
+    },
     /// Prepare feedback about Teumi for its issues on GitHub (`/feedback`).
     /// Posts nothing; answered by `feedback_draft`.
     Feedback {
@@ -1149,12 +1177,38 @@ pub struct CommandWire {
     pub summary: String,
 }
 
+/// What `mcp` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAction {
+    /// Start every server again, reading the config afresh.
+    Reconnect,
+    /// Sign in to a server in the browser of the server's machine.
+    Login,
+    /// Forget that sign-in.
+    Logout,
+    /// `/browser`: give the agent a browser, or take it away.
+    Browser,
+}
+
 /// A page a client can ask for (`page_req`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PageKind {
     /// What the latest releases of Teumi changed.
     ReleaseNotes,
+    /// What fills the session's context (`/context`).
+    Context,
+    /// Tokens and cost: the session, and the last days (`/usage`).
+    Usage,
+    /// What the agent is told at the start and what it remembers (`/memory`).
+    Memory,
+    /// The agent's list for the session, in full (`/todo`).
+    Todo,
+    /// Versions, settings and the last model calls (`/debug`).
+    Debug,
+    /// The MCP servers and how they stand (`/mcp`).
+    Mcp,
 }
 
 /// An issue that may already say what the feedback says.
@@ -1174,18 +1228,18 @@ pub struct RewindPointWire {
     /// branch, its last message.
     pub text: String,
     /// The user turn, as `fork` counts them; 0 for a branch.
-    #[serde(default, skip_serializing_if = "is_zero_turn")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub turn: u32,
     /// How many messages a branch that a rewind left holds; absent for a
     /// message of the conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<u32>,
     /// Files that differ now from how they stood then.
-    #[serde(default, skip_serializing_if = "is_zero_turn")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub files: u32,
 }
 
-fn is_zero_turn(n: &u32) -> bool {
+fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
@@ -1456,7 +1510,7 @@ pub struct LiveState {
 }
 
 /// A scheduled wake on the wire (H5a): when it next fires and what it runs.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeWire {
     /// Epoch seconds of the next firing.
     pub next_at_unix: u64,
@@ -1465,6 +1519,19 @@ pub struct WakeWire {
     pub every_minutes: Option<u32>,
     /// The task the wake runs when it fires.
     pub prompt: String,
+    /// The next firing on the server's clock, for people (`Thu 17:30`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub at: String,
+    /// `/loop`: the most rounds it runs; 0 for a wake that is no loop. A loop
+    /// without `every_minutes` starts the next round as soon as one ends.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rounds: u32,
+    /// Rounds started so far.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub round: u32,
+    /// The command that ends the loop when it succeeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
 }
 
 /// Why a `Notify` frame was sent (snake_case on the wire).
@@ -2455,6 +2522,7 @@ mod tests {
                     next_at_unix: 1_800_000_000,
                     every_minutes: Some(30),
                     prompt: "poll".into(),
+                    ..WakeWire::default()
                 }),
             },
         );
@@ -2505,6 +2573,7 @@ mod tests {
                 next_at_unix: 42,
                 every_minutes: None,
                 prompt: "later".into(),
+                ..WakeWire::default()
             }),
             ..LiveState::default()
         };

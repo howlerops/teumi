@@ -94,6 +94,9 @@ pub enum UiAction {
     PinSession(Uuid, bool),
     /// `/alerts [on|off]` (terminal): None shows the setting.
     Alerts(Option<bool>),
+    /// `/statusline`: the user's status line command; empty asks for it,
+    /// `off` removes it.
+    Statusline(String),
     /// Sessions screen: refresh the list (the core's `list_sessions`).
     ListSessions,
     /// Attach to a session from its start (the core's `attach`).
@@ -255,12 +258,20 @@ pub enum UiAction {
     Recap,
     Handoff(Option<String>),
     Subtask(String),
+    /// `/mcp login`, `logout`, `reconnect` and `/browser`.
+    Mcp(teumi_protocol::McpAction, String),
+    /// `/loop` (true) or `/schedule`, with what follows it.
+    Timer(bool, String),
     /// `/review [security] [target] [note]`, as typed after the command.
     Review(String),
     /// `/diff`: read a change for the diff screen (`NavStep::OpenDiff` asks).
     Diff(String),
     /// Read a page for the reader screen (`NavStep::OpenPage` asks).
     Page(teumi_protocol::PageKind),
+    /// `/context drop`: take old tool output out of the context.
+    DropOutput,
+    /// `/memory forget <title>`.
+    ForgetFact(String),
     /// `/feedback`: prepare it and look for issues like it. Posts nothing.
     Feedback(String),
     /// Post the prepared feedback: a new issue, or a comment on this one.
@@ -344,8 +355,8 @@ static OWNS_SERVER: AtomicBool = AtomicBool::new(false);
 /// A line the empty composer shows in place of the idle hints: an update that
 /// waits, or the one this start installed.
 static NOTICE: Mutex<Option<String>> = Mutex::new(None);
-/// Set with it, until the host has drawn it.
-static NOTICE_NEW: AtomicBool = AtomicBool::new(false);
+/// Something outside the session changed, until the host has drawn it.
+static REDRAW: AtomicBool = AtomicBool::new(false);
 
 /// Whether the app left to start again (`/restart`).
 pub fn restart_requested() -> bool {
@@ -360,7 +371,13 @@ pub fn set_owns_server(owns: bool) {
 /// Shows `text` in the empty composer instead of the idle hints.
 pub fn set_notice(text: Option<String>) {
     *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = text;
-    NOTICE_NEW.store(true, Ordering::SeqCst);
+    redraw();
+}
+
+/// Has the host draw again what is not in a snapshot (a notice, the user's
+/// status line).
+pub fn redraw() {
+    REDRAW.store(true, Ordering::SeqCst);
 }
 
 fn notice() -> Option<String> {
@@ -1482,6 +1499,8 @@ pub struct Model {
     /// The status line's parts with their kinds (the terminal's segmented
     /// bar colours them). Empty: the bar shows `status_line` as one part.
     pub status_parts: Vec<teumi_mobile_core::view::StatusPart>,
+    /// The line of the user's own command (`statusline` in `app.toml`).
+    pub custom_status: String,
     pub lines: Vec<Line>,
     /// `lines` are the side conversation's (`/btw`), not the transcript.
     pub side: bool,
@@ -1583,6 +1602,10 @@ impl Model {
             is_running: s.running,
             status_line: s.status_line.clone(),
             status_parts: s.status_parts.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            custom_status: crate::statusline::line(),
+            #[cfg(target_arch = "wasm32")]
+            custom_status: String::new(),
             error: s.last_error.clone(),
             lines: if s.history.is_empty() && !s.running {
                 // A blank idle session shows the welcome banner; the first
@@ -2011,7 +2034,16 @@ pub const LINK_NOTE_TTL: std::time::Duration = std::time::Duration::from_secs(20
 
 /// Whether a note that appeared at `since` has expired by `now`.
 pub fn note_expired(text: &str, since: Instant, now: Instant) -> bool {
-    let ttl = if text.contains("https://") { LINK_NOTE_TTL } else { NOTE_TTL };
+    // How a loop ended is for someone who was away.
+    if text.starts_with(teumi_view::LOOP_DONE) || text.starts_with(teumi_view::LOOP_ENDED) {
+        return false;
+    }
+    let ttl = if text.contains("https://") {
+        LINK_NOTE_TTL
+    } else {
+        // A long note takes longer to read.
+        NOTE_TTL + std::time::Duration::from_millis(50) * text.len().saturating_sub(40) as u32
+    };
     now >= since + ttl
 }
 
@@ -2310,7 +2342,7 @@ impl Host {
 
     /// [`Host::tick`] on the app clock (the terminal loop and the web frame).
     pub fn tick_now(&mut self) -> bool {
-        if NOTICE_NEW.swap(false, Ordering::SeqCst) {
+        if REDRAW.swap(false, Ordering::SeqCst) {
             self.republish();
             return true;
         }
@@ -2392,6 +2424,11 @@ impl Host {
                 QUIT.store(true, Ordering::SeqCst);
             }
         }
+    }
+
+    /// The session as it stands, for what is not the screen.
+    pub fn snapshot(&self) -> Option<&ViewModelSnapshot> {
+        self.raw.as_ref()
     }
 
     /// The settings changed in this session (see `ViewModelSnapshot`).
@@ -5846,6 +5883,10 @@ mod view_floor_tests {
         let start = Instant::now();
         assert!(!note_expired("saved", start, start + Duration::from_millis(1999)));
         assert!(note_expired("saved", start, start + Duration::from_millis(2000)));
+        let long = "scheduled for Thu 09:00: look at the build. Teumi has to be open then";
+        assert!(!note_expired(long, start, start + Duration::from_secs(3)));
+        assert!(note_expired(long, start, start + Duration::from_secs(4)));
+        assert!(!note_expired("loop done: 2 rounds", start, start + Duration::from_secs(9999)));
         assert!(!note_expired("posted: https://x", start, start + Duration::from_secs(19)));
 
         let raw = ViewModelSnapshot {

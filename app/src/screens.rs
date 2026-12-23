@@ -304,6 +304,10 @@ fn status_dock(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> AnyE
     }
     view()
         .flex_col()
+        .child(when(
+            move || model.with(|m| !m.custom_status.is_empty()),
+            move || text(move || model.with(|m| m.custom_status.clone())).text_color(muted()),
+        ))
         .child(chat::status_bar_line(model))
         // Teumi's badge leads the openers row, which has room to spare; the
         // status bar above keeps the whole width.

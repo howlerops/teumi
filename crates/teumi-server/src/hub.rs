@@ -380,6 +380,10 @@ pub struct SessionHandle {
     /// with the run slot held, so an interrupt and a new run's start cannot
     /// interleave their writes (LG-c).
     aborted: AtomicBool,
+    /// How the last run ended: its error, or `None` when it went well.
+    failed: Mutex<Option<String>>,
+    /// When the rate limit that stopped a run ends, as the provider said.
+    limit_ends: Mutex<Option<u64>>,
     /// Mirror of the run slot's occupancy, written under the slot lock, so
     /// [`live_state`](Self::live_state) reads it without taking the slot
     /// (the snapshot holds the seq lock and must not nest under the slot).
@@ -1260,6 +1264,13 @@ impl SessionHandle {
         lock(&self.text).clear();
         lock(&self.reasoning).clear();
         lock(&self.tracker).clear_turn();
+        *lock(&self.failed) = match &end {
+            RunEnd::Turn(Err(error)) | RunEnd::Shell(Err(error)) => Some(error.to_string()),
+            _ => None,
+        };
+        let looping = lock(&self.wake)
+            .as_ref()
+            .is_some_and(|armed| armed.wire.rounds > 0);
         if lock(&self.subtasks).is_empty() && self.engine_cell().config.pause.set(false) {
             self.publish_locked(&mut seq, Payload::PauseChanged { paused: false });
         }
@@ -1299,13 +1310,16 @@ impl SessionHandle {
                         summary: WireRunSummary::from(&summary),
                     },
                 );
-                self.publish_locked(
-                    &mut seq,
-                    Payload::Notify {
-                        kind: NotifyKind::Done,
-                        text: notify_done_text(self.id, title.as_deref()),
-                    },
-                );
+                // A loop says when it ends, not after every round.
+                if !looping {
+                    self.publish_locked(
+                        &mut seq,
+                        Payload::Notify {
+                            kind: NotifyKind::Done,
+                            text: notify_done_text(self.id, title.as_deref()),
+                        },
+                    );
+                }
                 // A plan-phase run that produced a plan waits for its
                 // decision: the queue stays put until `decide_plan`.
                 if self.propose_plan_locked(&mut seq) {
@@ -1327,9 +1341,53 @@ impl SessionHandle {
                         text: notify_failed_text(&error.to_string()),
                     },
                 );
+                if let Some(note) = self.limit_note(&error.to_string(), looping) {
+                    self.publish_locked(&mut seq, Payload::Note { text: note });
+                }
                 None
             }
         }
+    }
+
+    /// A rate limit with a known end stopped the run: remember the end and say
+    /// how to go on then.
+    fn limit_note(&self, error: &str, looping: bool) -> Option<String> {
+        let wait = teumi_core::retry_after_seconds(error)?;
+        let clock = jiff::Zoned::now();
+        let ends = u64::try_from(clock.timestamp().as_second())
+            .ok()?
+            .saturating_add(wait);
+        *lock(&self.limit_ends) = Some(ends);
+        (wait >= 60 && !looping).then(|| {
+            format!(
+                "the limit ends at {}: /schedule reset goes on then",
+                crate::when::shown(ends, &clock)
+            )
+        })
+    }
+
+    /// When the rate limit that stopped a run ends.
+    pub(crate) fn limit_ends(&self) -> Option<u64> {
+        *lock(&self.limit_ends)
+    }
+
+    /// Why a loop does not go on after the run that just ended: the user
+    /// stopped it, or it waits for a decision on its plan.
+    pub(crate) fn loop_stopper(&self) -> Option<&'static str> {
+        if self.aborted.load(Ordering::Relaxed) {
+            Some("you stopped the run")
+        } else if self.deleting.load(Ordering::Relaxed) || self.rewinding.load(Ordering::Relaxed) {
+            Some("the session changed")
+        } else if self.plan_pending() {
+            Some("a plan waits for your decision")
+        } else {
+            None
+        }
+    }
+
+    /// The error of the last run, when it failed.
+    pub(crate) fn last_failure(&self) -> Option<String> {
+        lock(&self.failed).clone()
     }
 
     /// What a finished run leaves to do (caller holds the seq lock): the
@@ -1967,6 +2025,7 @@ fn adopt_workspace(engine: &mut Engine, fresh: &Engine, old_rules: &RuleSet) {
     config.personas = new.personas.clone();
     config.hooks = new.hooks.clone();
     config.skills = new.skills.clone();
+    config.mcp = Arc::clone(&new.mcp);
     if config.approvals.rules == *old_rules {
         config.approvals.rules = new.approvals.rules.clone();
     }
@@ -1999,6 +2058,7 @@ struct HubInner {
     wake_owner: Mutex<std::collections::HashSet<SessionId>>,
     /// `/reload` (set by `teumi serve`).
     workspace_reloader: OnceLock<crate::workspace::WorkspaceReloader>,
+    mcp_control: OnceLock<crate::mcp::McpControl>,
 }
 
 /// This server's claims on sessions in a directory it shares.
@@ -2043,6 +2103,7 @@ impl SessionHub {
                 leases: Mutex::new(None),
                 wake_owner: Mutex::new(std::collections::HashSet::new()),
                 workspace_reloader: OnceLock::new(),
+                mcp_control: OnceLock::new(),
             }),
         }
     }
@@ -2065,6 +2126,15 @@ impl SessionHub {
     /// Install the `/reload` rebuilder (first one wins).
     pub fn set_workspace_reloader(&self, reloader: crate::workspace::WorkspaceReloader) {
         let _ = self.inner.workspace_reloader.set(reloader);
+    }
+
+    /// Install what `/mcp login` and `/browser` do (first one wins).
+    pub fn set_mcp_control(&self, control: crate::mcp::McpControl) {
+        let _ = self.inner.mcp_control.set(control);
+    }
+
+    pub(crate) fn mcp_control(&self) -> Option<crate::mcp::McpControl> {
+        self.inner.mcp_control.get().cloned()
     }
 
     pub(crate) fn workspace_reloader(&self) -> Option<crate::workspace::WorkspaceReloader> {
@@ -2190,6 +2260,11 @@ impl SessionHub {
 
     pub fn set_engine(&self, engine: Engine) {
         *lock(&self.inner.template) = Some(engine);
+    }
+
+    /// The engine a new session starts from.
+    pub fn template(&self) -> Option<Engine> {
+        lock(&self.inner.template).clone()
     }
 
     /// The approval mode a session started now begins in, for a client at
@@ -2399,6 +2474,8 @@ impl SessionHub {
             pending: Mutex::new(HashMap::new()),
             gate_order: Mutex::new(()),
             aborted: AtomicBool::new(false),
+            failed: Mutex::new(None),
+            limit_ends: Mutex::new(None),
             busy: AtomicBool::new(false),
             deleting: AtomicBool::new(false),
             rewinding: AtomicBool::new(false),
