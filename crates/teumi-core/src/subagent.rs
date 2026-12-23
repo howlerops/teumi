@@ -684,6 +684,65 @@ pub async fn review_child(
     .await
 }
 
+/// Token and turn ceilings of a `/review`.
+const TARGET_REVIEW_MAX_TOKENS: u64 = 400_000;
+const TARGET_REVIEW_MAX_TURNS: u32 = 40;
+
+/// `/review`: a reviewer in a fresh context on a change the user pointed at,
+/// beside whatever `lead` does. It works in `dir`; without `runs_code` it has
+/// no `bash`, so nothing of a change from elsewhere is ever run. The report's
+/// brief is the reviewer's reply (see [`crate::review::parse_review`]).
+pub async fn target_review(
+    parent: &Engine,
+    lead: SessionId,
+    label: &str,
+    prompt: &str,
+    focus: crate::review::Focus,
+    dir: &std::path::Path,
+    runs_code: bool,
+) -> Result<ExploreReport> {
+    let mut persona = crate::PersonaSpec {
+        system: Some(crate::review::target_reviewer_system(focus)),
+        max_turns: Some(TARGET_REVIEW_MAX_TURNS),
+        ..crate::PersonaSpec::default()
+    };
+    // The configured review model, or the session's own.
+    if let Some(reviewer) = parent
+        .config
+        .reviewer
+        .as_ref()
+        .filter(|r| !r.model.is_empty())
+    {
+        let base = parent.selector.select(&SelectRequest {
+            task: prompt.to_string(),
+            action: ActionKind::Chat,
+            context_tokens: crate::estimate_tokens(prompt),
+            budget_remaining_usd: None,
+        });
+        if let Some((provider, model)) = parent.resolve_model_ref(&reviewer.model, &base.provider) {
+            persona.model = Some(model);
+            persona.provider = Some(provider);
+        }
+    }
+    let tools: Vec<String> = crate::review::INDEPENDENT_REVIEWER_TOOLS
+        .iter()
+        .filter(|tool| runs_code || **tool != "bash")
+        .map(|tool| tool.to_string())
+        .collect();
+    delegate_owned_inner(
+        ChildOwner::for_session(Some(lead)).detached().review_only(),
+        Some(label),
+        parent,
+        prompt,
+        Some(&persona),
+        Some(&tools),
+        TARGET_REVIEW_MAX_TOKENS,
+        Some(dir),
+        false,
+    )
+    .await
+}
+
 /// `bash` for an independent reviewer: runs the inner tool only for commands
 /// [`crate::review::reviewer_bash_allowed`] accepts.
 struct ReviewerBash(Arc<dyn crate::Tool>);

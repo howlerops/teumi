@@ -10,6 +10,7 @@ pub mod clipboard;
 pub mod clock;
 pub mod cloud;
 pub mod demo;
+pub mod diff;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod files;
 pub mod help;

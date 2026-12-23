@@ -38,6 +38,10 @@ const MIME = {
   '.wasm': 'application/wasm', '.json': 'application/json', '.webmanifest': 'application/manifest+json',
   '.bin': 'application/octet-stream', '.png': 'image/png', '.svg': 'image/svg+xml',
 };
+const DIFF = [
+  'diff --git a/src/a.rs b/src/a.rs', '--- a/src/a.rs', '+++ b/src/a.rs', '@@ -1,2 +1,2 @@',
+  ' fn a() {', '-    let old = 1;', '+    let new = 2;', '',
+].join('\n');
 const STREAM = 'Migrating the router now';
 const TIMEOUT = 60000;
 
@@ -330,6 +334,8 @@ function startWsServer(opts = {}) {
             send({ session: SESSION, seq: 8, type: 'o_auth_progress', provider: frame.provider, stage: 'done', message: 'signed in with your subscription' });
             send({ session: SESSION, seq: 9, type: 'note', text: 'OpenAI / ChatGPT: signed in with your subscription' });
           }, 300);
+        } else if (frame.type === 'diff_req') {
+          send({ session: SESSION, seq: 10, type: 'diff', title: 'uncommitted changes', diff: DIFF });
         } else if (frame.type === 'list_sessions') {
           // The sessions screen's refresh: answer with the scripted rows.
           send({ session: SESSION, seq: 3, type: 'sessions', sessions: opts.sessions || [] });
@@ -1532,6 +1538,36 @@ async function testModelPickerSendsConfig(browser, base) {
   }
 }
 
+// The diff screen: /diff asks for the change and shows its lines; a tap picks
+// one, a note goes on it, and the send control submits the notes.
+async function testDiffNotes(browser, base) {
+  const ws = await startWsServer({ quiet: true });
+  try {
+    const { page, errors } = await openIdle(browser, base, ws);
+    await page.waitForFunction(() => document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName), null, { timeout: TIMEOUT });
+    await page.keyboard.type('/diff');
+    await page.waitForFunction(() => document.activeElement.value === '/diff', null, { timeout: TIMEOUT });
+    await page.waitForTimeout(300);
+    await page.keyboard.press('Enter');
+    await waitFrame(ws, 'diff_req', (f) => f.what === '');
+    await page.waitForFunction(() => document.body.innerText.includes('let new = 2;'), null, { timeout: TIMEOUT });
+    await page.getByText('let new = 2;').first().click();
+    await tapLabel(page, 'note');
+    await page.waitForFunction(() => document.body.innerText.includes('cancel'), null, { timeout: TIMEOUT });
+    await page.keyboard.type('why two');
+    await tapLabel(page, 'save');
+    await page.waitForFunction(() => document.body.innerText.includes('1 note'), null, { timeout: TIMEOUT });
+    await tapLabel(page, 'send notes');
+    const frame = await waitFrame(ws, 'submit');
+    const text = JSON.stringify(frame);
+    if (!text.includes('src/a.rs:2') || !text.includes('why two')) throw new Error('the notes were ' + text);
+    if (errors.length) throw new Error('page errors: ' + errors.join('; '));
+    await page.close();
+  } finally {
+    ws.close();
+  }
+}
+
 // A forced disconnect and reconnect (the path that panicked on wasm32 when the
 // driver read std time): no page error or console error, before or after it.
 async function testNoErrorsAcrossReconnect(browser, base) {
@@ -2181,6 +2217,7 @@ if (require.main === module) (async () => {
     ['(j3) Part B: listed project commands are in the popup and sent; an unlisted /word is a local notice', () => testProjectCommands(browser, base)],
     ['(k) effort tap sends set_config', () => testEffortTapSendsConfig(browser, base)],
     ['(l) typing /co shows the compact suggestion', () => testSlashSuggestions(browser, base)],
+    ['/diff shows a change, takes a note and sends it', () => testDiffNotes(browser, base)],
     ['(m) model picker row sends set_config with the model', () => testModelPickerSendsConfig(browser, base)],
     ['(n) delete asks inline, then the yes control sends delete_session', () => testDeleteAfterConfirmation(browser, base)],
     ['(t) no page or console error for a few seconds and across a forced reconnect', () => testNoErrorsAcrossReconnect(browser, base)],

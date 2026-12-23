@@ -16,6 +16,7 @@
 //!   protocol snapshot).
 
 pub mod agents;
+pub mod diff;
 pub mod errors;
 pub mod export;
 pub mod gen_ui;
@@ -1152,7 +1153,11 @@ impl ReplayFolder {
                         .starts_with("Before finishing:");
                     // What a `/subtask` answers is for the user as well.
                     let (note, answer) = match message.content.split_once("\n\n") {
-                        Some(parts) if parts.0.starts_with(teumi_types::SUBTASK_NOTICE_PREFIX) => {
+                        Some(parts)
+                            if teumi_types::SUBTASK_NOTICE_PREFIXES
+                                .iter()
+                                .any(|prefix| parts.0.starts_with(prefix)) =>
+                        {
                             parts
                         }
                         _ => (message.content.as_str(), ""),

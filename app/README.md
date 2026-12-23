@@ -274,7 +274,16 @@ the agent, a row like any sub-agent. `/recap` answers with a note, `/handoff
 [focus]` opens the fresh session when its summary is written, and `/pause`
 holds the session or lets it go on (`paused` on the status line).
 
-Task commands: `/review`, `/learn [title]` and `/plan <task>`
+`/review [security] [what]` has a fresh reviewer read a change (a pull request,
+branch, commit or range; bare: the uncommitted changes, else the branch) and
+puts its findings into the conversation. `/diff [what]` opens the same change on
+the diff screen (`src/diff.rs`): the arrows, PgUp, PgDn, Home and End move, `]`
+and `[` jump between files, `n` or Enter pins a note on the selected line, `d`
+takes it off, `s` sends the notes as one message. On the web a tap selects a
+line and the controls under the rows do the rest. Leaving with unsent notes
+asks first.
+
+Task commands: `/learn [title]` and `/plan <task>`
 submit the canned task text the old terminal sent (shared in
 `mobile/rust-core` `view.rs`); `/plan <task>` switches to the plan phase and
 submits. `/goal <text>` sets the stop condition; `/goal` alone clears it.
