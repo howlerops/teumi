@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use teumi_core::{Phase, SessionId};
 use teumi_protocol::{
-    ConfigPatch, Decision, ForkOriginWire, Frame, ModelWire, PageKind, Payload, PlanDecision,
+    ConfigPatch, Decision, ForkOriginWire, Frame, ModelWire, Payload, PlanDecision,
     SessionMetaWire, PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, Notify};
@@ -278,6 +278,7 @@ fn scoped_gate(scope: SessionId, payload: &Payload) -> Result<(), &'static str> 
         Payload::Wake { .. } | Payload::CancelWake { .. } => {
             Err("a wake cannot be set or cancelled on a share link")
         }
+        // Among them `shell`, and `timer`, whose loops run a command.
         _ => Err("this request is not allowed on a share link"),
     }
 }
@@ -365,6 +366,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::ExportSession { session_id }
         | Payload::SetSecret { session_id, value: None, .. }
         | Payload::Wake { session_id, .. }
+        | Payload::Timer { session_id, .. }
         | Payload::CancelWake { session_id }
         | Payload::ExplainRule { session_id, .. }
         | Payload::Fork { session_id, .. }
@@ -390,6 +392,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Subtask { session_id, .. }
         | Payload::Review { session_id, .. }
         | Payload::DiffReq { session_id, .. }
+        | Payload::DropOutput { session_id }
         | Payload::Pause { session_id, .. } => {
             if own(session_id) {
                 Ok(Owner)
@@ -399,6 +402,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         }
         Payload::SkillsReq { session_id }
         | Payload::PageReq { session_id, .. }
+        | Payload::ForgetFact { session_id, .. }
         | Payload::Feedback { session_id, .. }
         | Payload::SendFeedback { session_id, .. } => match session_id {
             Some(id) if own(id) => Ok(Owner),
@@ -424,6 +428,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::PersistRouter { .. }
         | Payload::PersistDefaultModel { .. }
         | Payload::SetSkillHidden { .. }
+        | Payload::Mcp { .. }
         | Payload::Reload {} => Err(SERVER_WIDE),
         Payload::Welcome { .. }
         | Payload::Snapshot { .. }
@@ -534,6 +539,7 @@ fn acts_in(ctx: &ConnCtx, payload: &Payload) -> Option<SessionId> {
         | Payload::Shell { session_id, .. }
         | Payload::Subtask { session_id, .. }
         | Payload::Review { session_id, .. }
+        | Payload::Timer { session_id, .. }
         | Payload::Wake { session_id, .. } => Some(*session_id),
         // The goal is text the next run gets. A patch that sets a mode is a
         // choice of its own.
@@ -1057,11 +1063,31 @@ async fn dispatch_frame(
             );
         }
         Payload::PageReq { session_id, page } => {
-            answer_later(ctx, state, request_id, session_id, move |_| async move {
-                match page {
-                    PageKind::ReleaseNotes => crate::github::release_notes().await,
-                }
-            });
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::pages::read(&state, session_id, page).await },
+            );
+        }
+        Payload::DropOutput { session_id } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::pages::drop_output(&state, session_id).await },
+            );
+        }
+        Payload::ForgetFact { session_id, title } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::pages::forget(&state, session_id, &title).await },
+            );
         }
         Payload::Feedback { session_id, text } => {
             answer_later(ctx, state, request_id, session_id, move |_| async move {
@@ -1112,6 +1138,17 @@ async fn dispatch_frame(
                     send(ctx, error(request_id, format!("could not save it: {e:#}")));
                 }
             }
+        }
+        Payload::Mcp { action, name } => {
+            let (out, backlog) = (ctx.out.clone(), ctx.backlog.clone());
+            // Seconds to minutes: a sign-in waits for the browser.
+            let say: crate::mcp::Say = Arc::new(move |text| {
+                let frame = reply(request_id, None, Payload::Note { text });
+                enqueue_on(&out, backlog.as_deref(), Outbound::Reply(Box::new(frame)));
+            });
+            answer_later(ctx, state, request_id, None, move |state| async move {
+                crate::mcp::act(&state, action, name, say).await
+            });
         }
         Payload::Reload {} => {
             // MCP servers can take seconds to start: this connection goes on
@@ -1430,6 +1467,24 @@ async fn dispatch_frame(
                 }
             }
         },
+        Payload::Timer {
+            session_id,
+            rounds,
+            text,
+        } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move {
+                    let clock = crate::wake::system_clock();
+                    crate::wake::timer_command(&state, session_id, rounds, &text, clock)
+                        .await
+                        .map(|text| Payload::Note { text })
+                },
+            );
+        }
         Payload::CancelWake { session_id } => {
             if let Err(message) = crate::wake::cancel(state, session_id) {
                 send(
@@ -3193,6 +3248,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::ContextChanged { .. } => "context_changed",
         Payload::WorkspaceChanged { .. } => "workspace_changed",
         Payload::Wake { .. } => "wake",
+        Payload::Timer { .. } => "timer",
         Payload::CancelWake { .. } => "cancel_wake",
         Payload::WakeChanged { .. } => "wake_changed",
         Payload::Notify { .. } => "notify",
@@ -3231,6 +3287,8 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Diff { .. } => "diff",
         Payload::PageReq { .. } => "page_req",
         Payload::Page { .. } => "page",
+        Payload::DropOutput { .. } => "drop_output",
+        Payload::ForgetFact { .. } => "forget_fact",
         Payload::Feedback { .. } => "feedback",
         Payload::FeedbackDraft { .. } => "feedback_draft",
         Payload::SendFeedback { .. } => "send_feedback",
@@ -3239,6 +3297,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::SkillsReq { .. } => "skills_req",
         Payload::Skills { .. } => "skills",
         Payload::SetSkillHidden { .. } => "set_skill_hidden",
+        Payload::Mcp { .. } => "mcp",
         Payload::Reload {} => "reload",
         Payload::Reloaded { .. } => "reloaded",
         Payload::AuthSetKey { .. } => "auth_set_key",
@@ -3638,6 +3697,13 @@ mod tests {
             private: false,
         };
         assert!(scoped_gate(own, &shell).is_err());
+        // A loop's `until` is a shell command too.
+        let timer = Payload::Timer {
+            session_id: own,
+            rounds: true,
+            text: "x1 go until `ls`".into(),
+        };
+        assert!(scoped_gate(own, &timer).is_err());
     }
 
     /// S7: a wake outlives the connection that armed it, so the legacy
@@ -4146,6 +4212,15 @@ mod tests {
                 [false, true, false, false],
             ),
             (
+                "timer",
+                Payload::Timer {
+                    session_id: own,
+                    rounds: false,
+                    text: text(),
+                },
+                [false, true, false, false],
+            ),
+            (
                 "handoff",
                 Payload::Handoff {
                     session_id: own,
@@ -4181,7 +4256,20 @@ mod tests {
                 "page_req",
                 Payload::PageReq {
                     session_id: Some(own),
-                    page: PageKind::ReleaseNotes,
+                    page: teumi_protocol::PageKind::ReleaseNotes,
+                },
+                [false, true, false, false],
+            ),
+            (
+                "drop_output",
+                Payload::DropOutput { session_id: own },
+                [false, true, false, false],
+            ),
+            (
+                "forget_fact",
+                Payload::ForgetFact {
+                    session_id: Some(own),
+                    title: text(),
                 },
                 [false, true, false, false],
             ),
@@ -4250,6 +4338,7 @@ mod tests {
         "dequeue",
         "compact",
         "wake",
+        "timer",
         "cancel_wake",
         "approve",
         "decide_plan",
@@ -4288,6 +4377,8 @@ mod tests {
         "review",
         "diff_req",
         "page_req",
+        "drop_output",
+        "forget_fact",
         "feedback",
         "send_feedback",
         "pause",
@@ -4881,6 +4972,8 @@ mod tests {
                 "recap",
                 "diff_req",
                 "page_req",
+                "drop_output",
+                "forget_fact",
                 "feedback",
                 "send_feedback",
                 "pause",

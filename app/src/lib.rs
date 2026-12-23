@@ -33,6 +33,8 @@ pub mod session;
 pub mod slash;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod startup;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod statusline;
 pub mod suggest;
 pub mod theme;
 pub mod ui;

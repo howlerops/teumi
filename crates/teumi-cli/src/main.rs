@@ -24,6 +24,7 @@ mod checksums;
 pub mod config;
 mod error_line;
 pub mod evals;
+mod mcp_admin;
 mod mcp_preset;
 mod mcp_trust;
 mod secret;
@@ -41,6 +42,7 @@ use teumi_core::{
     SessionId, SessionStore, StreamDelta, Usage,
 };
 use teumi_providers::{provider_from_env, RetryingProvider};
+use teumi_server::usage::{cache_hit_column, cost_text, subagent_split, usage_row_cost, Spend};
 use teumi_store::JsonlSessionStore;
 use teumi_tools::{default_registry_with_memory, VerifyTool};
 
@@ -486,6 +488,10 @@ enum McpAction {
         /// The resource URI to read.
         uri: String,
     },
+    /// Sign in to a configured server with a `url`, in the browser.
+    Login { name: String },
+    /// Forget that sign-in.
+    Logout { name: String },
     /// Trust a project MCP server (`.mcp.json` or `.cursor/mcp.json`) for the
     /// current workspace, or every one with `--all`. Undeclared servers never
     /// start; a changed definition needs trust again.
@@ -1155,22 +1161,23 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             teumi_core::credential_overlay::enable();
             teumi_server::rc::refresh_portal_credentials_logged(bridge, token).await;
         }
-        let mcp = spawn_mcp_servers(&cfg, &working_dir).await?;
+        let mcp = spawn_mcp_servers(&cfg, &working_dir).await;
         // No usable provider is not fatal here: the app opens its first-run
         // setup against this server (see `serve_provider_setup`).
-        let agent = build_agent_opt(
+        let mut agent = build_agent_opt(
             &cli,
             &cfg,
             false,
             AgentSinks::for_mode(RunMode::HEADLESS),
-            &mcp,
+            &mcp.tools,
             true,
         )?;
+        agent.engine.config.mcp = Arc::new(mcp.status);
         let provider_setup = serve_provider_setup(&agent.engine);
         if let Some(setup) = &provider_setup {
             eprintln!("note: {} (the app opens its setup)", setup.reason);
         }
-        let mcp: SharedMcp = Arc::new(std::sync::Mutex::new(Arc::new(mcp)));
+        let mcp: SharedMcp = Arc::new(std::sync::Mutex::new(Arc::new(mcp.tools)));
         let provider_reloader = serve_provider_reloader(&cli, Arc::clone(&mcp));
         let workspace_reloader = serve_workspace_reloader(&cli, mcp);
         return teumi_server::run_serve(
@@ -1179,6 +1186,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 provider_setup,
                 provider_reloader: Some(provider_reloader),
                 workspace_reloader: Some(workspace_reloader),
+                mcp_control: Some(mcp_admin::control(working_dir.clone())),
                 listen: Some(listen.clone()),
                 socket: socket.clone(),
                 sessions_dir: Some(sessions_dir.clone()),
@@ -1212,6 +1220,23 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("no home directory: cannot find config.toml"))?;
         println!("{}", crate::mcp_preset::add_preset(&path, preset, *force)?);
         return Ok(());
+    }
+
+    match &cli.command {
+        Some(Command::Mcp {
+            action: McpAction::Login { name },
+        }) => {
+            let say: teumi_server::Say = Arc::new(|text| println!("{text}"));
+            println!("{}", mcp_admin::login(&cli.working_dir, name, say).await?);
+            return Ok(());
+        }
+        Some(Command::Mcp {
+            action: McpAction::Logout { name },
+        }) => {
+            println!("{}", mcp_admin::logout(&cli.working_dir, name)?);
+            return Ok(());
+        }
+        _ => {}
     }
 
     // `teumi mcp info …` — server inspection (Phase 5e).
@@ -1333,7 +1358,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     };
 
     let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let mcp = spawn_mcp_servers(&cfg, &working_dir).await?;
+    let mcp = spawn_mcp_servers(&cfg, &working_dir).await;
     let agent = build_agent_with(
         &cli,
         &cfg,
@@ -1343,7 +1368,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         } else {
             RunMode::HEADLESS
         }),
-        &mcp,
+        &mcp.tools,
     )?;
     note_yolo_default(&agent.engine.config.approvals);
     let compaction_tail_messages = agent.engine.config.compaction.tail_messages;
@@ -1740,6 +1765,7 @@ fn build_agent_opt(
     )
     .map_err(anyhow::Error::msg)?;
     let mut engine_config = EngineConfig {
+        mcp: Default::default(),
         working_dir: working_dir.clone(),
         system: persona
             .as_ref()
@@ -2275,8 +2301,9 @@ fn serve_workspace_reloader(cli: &Cli, mcp: SharedMcp) -> teumi_server::Workspac
                 anyhow::bail!("{problem}");
             }
             let cfg = config::load();
-            let fresh = Arc::new(spawn_mcp_servers(&cfg, &cli.working_dir).await?);
-            let agent = build_agent_opt(
+            let set = start_mcp_servers(&cfg, &cli.working_dir).await;
+            let fresh = Arc::new(set.tools);
+            let mut agent = build_agent_opt(
                 &cli,
                 &cfg,
                 false,
@@ -2288,6 +2315,7 @@ fn serve_workspace_reloader(cli: &Cli, mcp: SharedMcp) -> teumi_server::Workspac
                 fresh.iter().map(|r| r.server.as_str()).collect();
             let (mcp_servers, mcp_tools) = (servers.len(), fresh.len());
             *mcp.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+            agent.engine.config.mcp = Arc::new(set.status);
             Ok(teumi_server::WorkspaceReload {
                 engine: agent.engine,
                 mcp_servers,
@@ -2765,13 +2793,13 @@ async fn run_daemon(action: DaemonAction, cli: &Cli, cfg: &config::Config) -> an
                 return Ok(());
             }
             // Build the engine with the current config.
-            let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await?;
+            let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await;
             let agent = build_agent_with(
                 cli,
                 cfg,
                 false,
                 AgentSinks::for_mode(RunMode::HEADLESS),
-                &mcp,
+                &mcp.tools,
             )?;
             let daemon = teumi_daemon::Daemon::new(agent.engine);
             println!("starting daemon (ctrl+c to stop)…");
@@ -2788,51 +2816,112 @@ pub struct McpRegistration {
     pub info: teumi_mcp::McpToolInfo,
 }
 
-/// Spawn every configured MCP server and collect its tools (Phase 5a).
-/// Per-server schema cost is enforced here — a server whose tools would
-/// fatten the prompt past its budget is refused with an actionable error.
-async fn spawn_mcp_servers(
-    cfg: &config::Config,
-    working_dir: &Path,
-) -> anyhow::Result<Vec<McpRegistration>> {
+/// What starting the MCP servers came to.
+#[derive(Default)]
+pub struct McpSet {
+    pub tools: Vec<McpRegistration>,
+    pub status: Vec<teumi_core::McpServerStatus>,
+}
+
+/// Start every configured MCP server, all at once, and collect their tools
+/// (Phase 5a). One that does not start, wants a sign-in or costs more than its
+/// budget is left out and says why; the others and the run go on.
+async fn spawn_mcp_servers(cfg: &config::Config, working_dir: &Path) -> McpSet {
+    let set = start_mcp_servers(cfg, working_dir).await;
+    for status in &set.status {
+        let reason = match &status.state {
+            teumi_core::McpState::Ready { .. } => continue,
+            teumi_core::McpState::SignIn => format!(
+                "it wants a sign-in: `teumi mcp login {}`, or /mcp login in the app",
+                status.name
+            ),
+            teumi_core::McpState::Failed { reason } => reason.clone(),
+        };
+        eprintln!("note: MCP server `{}` is left out: {reason}", status.name);
+    }
+    set
+}
+
+async fn start_mcp_servers(cfg: &config::Config, working_dir: &Path) -> McpSet {
     // Teumi's own [mcp.servers] first, then project servers the user trusted
     // for this workspace (V1). A name clash keeps the config entry. The
     // workspace is the effective working dir (`--working-dir`), never the
     // process cwd.
-    let mut servers: Vec<(String, config::McpServerConfig)> = cfg
+    let mut servers: Vec<(String, config::McpServerConfig, bool)> = cfg
         .mcp
         .as_ref()
         .map(|mcp| {
             mcp.servers
                 .iter()
-                .map(|(n, s)| (n.clone(), s.clone()))
+                .map(|(n, s)| (n.clone(), s.clone(), false))
                 .collect()
         })
         .unwrap_or_default();
     let configured = mcp_trust::configured_names(cfg);
-    servers.extend(mcp_trust::trusted_servers(working_dir, &configured));
-    let mut out = Vec::new();
-    for (name, server) in &servers {
-        let (handle, tools) = connect_mcp_server(name, server).await?;
-        let total: u64 = tools.iter().map(|t| t.schema_tokens).sum();
-        let cap = server.max_schema_tokens.unwrap_or(20_000);
-        if total > cap {
-            return Err(anyhow::anyhow!(
-                "MCP server `{name}` tool schemas cost {total} est. tokens (cap {cap}) — \
-                 drop tools from the server or raise max_schema_tokens"
-            ));
-        }
-        tracing::info!(server = %name, tools = tools.len(), schema_tokens = total,
-            "mcp server ready");
-        for info in tools {
-            out.push(McpRegistration {
-                server: name.clone(),
-                handle: Arc::clone(&handle),
-                info,
+    let trusted = mcp_trust::trusted_servers(working_dir, &configured);
+    servers.extend(trusted.into_iter().map(|(n, s)| (n, s, true)));
+    let started: Vec<_> = servers
+        .into_iter()
+        .map(|(name, server, from_project)| {
+            let task = tokio::spawn({
+                let (name, server) = (name.clone(), server.clone());
+                async move { connect_mcp_server(&name, &server).await }
             });
-        }
+            (name, server, from_project, task)
+        })
+        .collect();
+    let mut set = McpSet::default();
+    for (name, server, from_project, task) in started {
+        let connected = task.await.unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+        let state = match connected {
+            Ok((handle, tools)) => {
+                let total: u64 = tools.iter().map(|t| t.schema_tokens).sum();
+                let cap = server.max_schema_tokens.unwrap_or(20_000);
+                if total > cap {
+                    teumi_core::McpState::Failed {
+                        reason: format!(
+                            "its tool schemas cost {total} est. tokens (cap {cap}): drop tools \
+                             from the server or raise max_schema_tokens"
+                        ),
+                    }
+                } else {
+                    tracing::info!(server = %name, tools = tools.len(), schema_tokens = total,
+                        "mcp server ready");
+                    let names = tools.iter().map(|t| t.name.clone()).collect();
+                    set.tools
+                        .extend(tools.into_iter().map(|info| McpRegistration {
+                            server: name.clone(),
+                            handle: Arc::clone(&handle),
+                            info,
+                        }));
+                    teumi_core::McpState::Ready {
+                        tools: names,
+                        tokens: total,
+                    }
+                }
+            }
+            Err(e) if e.is::<teumi_mcp::NeedsSignIn>() => teumi_core::McpState::SignIn,
+            Err(e) => teumi_core::McpState::Failed {
+                reason: e.to_string(),
+            },
+        };
+        let signed_in = server.url.as_deref().is_some_and(|url| {
+            mcp_sign_ins().is_some_and(|store| store.load(&name, url).is_some())
+        });
+        set.status.push(teumi_core::McpServerStatus {
+            remote: server.url.is_some(),
+            from_project,
+            signed_in,
+            state,
+            name,
+        });
     }
-    Ok(out)
+    set
+}
+
+/// Where browser sign-ins to MCP servers are kept.
+fn mcp_sign_ins() -> Option<teumi_mcp::oauth::TokenStore> {
+    teumi_mcp::oauth::TokenStore::default_store().ok()
 }
 
 /// The selector plus the auth-fallback candidates derived alongside it
@@ -3646,7 +3735,13 @@ async fn connect_mcp_server(
             .unwrap_or_default()
             .into_iter()
             .collect();
-        return teumi_mcp::McpServerHandle::connect_http(name, url, &headers).await;
+        return teumi_mcp::McpServerHandle::connect_http_signed_in(
+            name,
+            url,
+            &headers,
+            mcp_sign_ins(),
+        )
+        .await;
     }
     let env: Vec<(String, String)> = server.env.clone().unwrap_or_default().into_iter().collect();
     let args = server.args.clone().unwrap_or_default();
@@ -3749,7 +3844,7 @@ async fn run_bench(
         anyhow::bail!("--models parsed to an empty list");
     }
     let suite = bench_suite();
-    let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await?;
+    let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await;
 
     // Multi-provider support: each model's provider comes from the catalog;
     // the union of providers is built once. Free tiers all speak
@@ -3803,10 +3898,10 @@ async fn run_bench(
         suite.len(),
         models.len(),
         cli.provider.map(|p| p.id()).unwrap_or("zai (default)"),
-        if mcp.is_empty() {
+        if mcp.status.is_empty() {
             String::new()
         } else {
-            format!(", {} mcp servers", mcp.len())
+            format!(", {} mcp servers", mcp.status.len())
         }
     );
 
@@ -3837,7 +3932,7 @@ async fn run_bench(
                 cfg,
                 false,
                 AgentSinks::for_mode(RunMode::HEADLESS),
-                &mcp,
+                &mcp.tools,
             )?;
             // Re-wire the engine onto the multi-provider map (the builder
             // only registers the run's default provider).
@@ -4104,7 +4199,7 @@ async fn run_team_cli(
     // Refused before any provider or MCP server is set up.
     opts.check().map_err(anyhow::Error::msg)?;
     let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await?;
+    let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await;
     let agent = build_agent_with(
         cli,
         cfg,
@@ -4114,7 +4209,7 @@ async fn run_team_cli(
         } else {
             RunMode::HEADLESS
         }),
-        &mcp,
+        &mcp.tools,
     )?;
     let summary = agent.engine.run_team(task, opts).await?;
     println!("{}", summary.answer);
@@ -4128,13 +4223,13 @@ async fn run_team_cli(
 
 async fn run_chat(cli: &Cli, cfg: &config::Config) -> anyhow::Result<()> {
     use std::io::Write as _;
-    let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await?;
+    let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await;
     let agent = build_agent_with(
         cli,
         cfg,
         true,
         AgentSinks::for_mode(RunMode::INTERACTIVE_STREAM),
-        &mcp,
+        &mcp.tools,
     )?;
     println!("teumi chat — one session, streaming answers. /exit or Ctrl-D to quit.");
     println!(
@@ -4788,36 +4883,15 @@ async fn run_usage(sessions_dir: &Path, last: Option<usize>) -> anyhow::Result<(
     }
     let shown = last.unwrap_or(sessions.len()).min(sessions.len());
 
-    let mut order: Vec<String> = Vec::new();
-    let mut per_model: HashMap<String, Usage> = HashMap::new();
+    let mut spend = Spend::default();
     let mut sessions_with_usage = 0usize;
-    let mut compactions = 0usize;
     let (mut trimmed_bytes, mut trimmed_results) = (0u64, 0u32);
     for meta in sessions.iter().take(shown) {
         let events = store.load(meta.id).await.unwrap_or_default();
         let (bytes, results) = teumi_view::trimmed_totals(&events);
         trimmed_bytes += bytes;
         trimmed_results += results;
-        let mut saw_usage = false;
-        for event in &events {
-            match event {
-                SessionEvent::Usage { model, usage } => {
-                    saw_usage = true;
-                    if !order.contains(model) {
-                        order.push(model.clone());
-                    }
-                    let entry = per_model.entry(model.clone()).or_default();
-                    entry.input_tokens += usage.input_tokens;
-                    entry.output_tokens += usage.output_tokens;
-                    entry.cached_input_tokens += usage.cached_input_tokens;
-                }
-                SessionEvent::Compaction { .. } => compactions += 1,
-                _ => {}
-            }
-        }
-        if saw_usage {
-            sessions_with_usage += 1;
-        }
+        sessions_with_usage += usize::from(spend.add(&events));
     }
 
     println!(
@@ -4830,28 +4904,13 @@ async fn run_usage(sessions_dir: &Path, last: Option<usize>) -> anyhow::Result<(
             String::new()
         }
     );
-    if per_model.is_empty() {
+    if spend.is_empty() {
         println!("no usage events recorded yet");
         return Ok(());
     }
 
-    println!(
-        "{:<24} {:>10} {:>10} {:>10} {:>10} {:>14}",
-        "model", "input", "output", "cached", "cache hit", "est. cost"
-    );
-    let mut total = Usage::default();
-    let mut total_cost = 0.0;
-    for model in &order {
-        let usage = &per_model[model];
-        total.input_tokens += usage.input_tokens;
-        total.output_tokens += usage.output_tokens;
-        total.cached_input_tokens += usage.cached_input_tokens;
-        let cost = usage_row_cost(model, usage);
-        total_cost += cost;
-        print_usage_row(model, usage, cost);
-    }
-    print_usage_row("total", &total, total_cost);
-    print_subagent_split(&order, &per_model);
+    print_spend(&spend);
+    let compactions = spend.compactions;
     if compactions > 0 {
         println!("autocompactions: {compactions}");
     }
@@ -4894,20 +4953,9 @@ fn print_compaction_lines(events: &[SessionEvent], baseline: usize, tail_message
 /// (K3): cached/input (input includes cached), `0%` when nothing was cached. Unknown models
 /// get `n/a` instead of a made-up price.
 fn print_usage_table(events: &[SessionEvent]) -> anyhow::Result<()> {
-    let mut order: Vec<String> = Vec::new();
-    let mut per_model: HashMap<String, Usage> = HashMap::new();
-    for event in events {
-        if let SessionEvent::Usage { model, usage } = event {
-            if !order.contains(model) {
-                order.push(model.clone());
-            }
-            let entry = per_model.entry(model.clone()).or_default();
-            entry.input_tokens += usage.input_tokens;
-            entry.output_tokens += usage.output_tokens;
-            entry.cached_input_tokens += usage.cached_input_tokens;
-        }
-    }
-    if per_model.is_empty() {
+    let mut spend = Spend::default();
+    spend.add(events);
+    if spend.is_empty() {
         return Ok(());
     }
 
@@ -4916,55 +4964,23 @@ fn print_usage_table(events: &[SessionEvent]) -> anyhow::Result<()> {
         "usage per model (provider-reported; cost is ESTIMATED from the catalog; \
          cache hit = cached/input, input includes cached):"
     );
+    print_spend(&spend);
+    Ok(())
+}
+
+/// One row per model, the total, and what subagents took of it.
+fn print_spend(spend: &Spend) {
     println!(
         "{:<24} {:>10} {:>10} {:>10} {:>10} {:>14}",
         "model", "input", "output", "cached", "cache hit", "est. cost"
     );
-    let mut total = Usage::default();
-    let mut total_cost = 0.0;
-    for model in &order {
-        let usage = &per_model[model];
-        total.input_tokens += usage.input_tokens;
-        total.output_tokens += usage.output_tokens;
-        total.cached_input_tokens += usage.cached_input_tokens;
-        let cost = usage_row_cost(model, usage);
-        total_cost += cost;
-        print_usage_row(model, usage, cost);
+    for model in &spend.order {
+        let usage = &spend.per_model[model];
+        print_usage_row(model, usage, usage_row_cost(model, usage));
     }
-    print_usage_row("total", &total, total_cost);
-    print_subagent_split(&order, &per_model);
-    Ok(())
-}
-
-/// Estimated USD for one usage row, cache reads at the cache rate. A
-/// `subagent (tool: model)` row (the pair partner, or any subagent) is
-/// priced at the model that ran it. `NaN` when the catalog has no price
-/// for the model: no made-up number.
-fn usage_row_cost(label: &str, usage: &Usage) -> f64 {
-    let model = teumi_core::subagent::delegated_model(label).unwrap_or(label);
-    match teumi_router::lookup(model) {
-        Some(info) => teumi_core::usage_cost_usd((info.input_per_m, info.output_per_m), usage),
-        None => f64::NAN,
-    }
-}
-
-/// Lead and subagent spend side by side, `None` when no subagent ran (or
-/// nothing has a price). Unpriced rows count as $0.
-fn subagent_split(order: &[String], per_model: &HashMap<String, Usage>) -> Option<(f64, f64)> {
-    let mut lead = 0.0;
-    let mut sub = 0.0;
-    let mut saw_sub = false;
-    for label in order {
-        let cost = usage_row_cost(label, &per_model[label]);
-        let cost = if cost.is_nan() { 0.0 } else { cost };
-        if label.starts_with("subagent (") {
-            saw_sub = true;
-            sub += cost;
-        } else {
-            lead += cost;
-        }
-    }
-    (saw_sub && lead + sub > 0.0).then_some((lead, sub))
+    let (total, cost) = spend.total();
+    print_usage_row("total", &total, cost);
+    print_subagent_split(&spend.order, &spend.per_model);
 }
 
 /// One line under the usage table when subagents ran: how the estimated
@@ -4978,20 +4994,8 @@ fn print_subagent_split(order: &[String], per_model: &HashMap<String, Usage>) {
     }
 }
 
-/// Provider-reported cache-hit rate as a rounded percentage, the same
-/// figure the app's status surface shows (`teumi_view::cache_hit_pct`:
-/// cached input over all input, and `input_tokens` already includes the
-/// cached part). `0%` when nothing was cached, never a blank or a guess.
-fn cache_hit_column(usage: &Usage) -> String {
-    format!("{:.0}%", teumi_view::cache_hit_pct(usage).unwrap_or(0.0))
-}
-
 fn print_usage_row(model: &str, usage: &Usage, cost: f64) {
-    let cost_cell = if cost.is_nan() {
-        "n/a".to_string()
-    } else {
-        format!("${:.4}", cost)
-    };
+    let cost_cell = cost_text(cost);
     println!(
         "{:<24} {:>10} {:>10} {:>10} {:>10} {:>14}",
         model,

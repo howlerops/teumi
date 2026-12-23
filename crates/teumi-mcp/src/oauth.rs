@@ -1,0 +1,575 @@
+//! Signing in to an HTTP MCP server in the browser (the MCP authorization
+//! spec: OAuth 2.1 with PKCE, protected resource metadata, and dynamic client
+//! registration).
+//!
+//! A server that wants a sign-in answers 401. [`SignIn::start`] finds its
+//! authorization server, registers Teumi there unless config.toml names a
+//! client, and gives the address to open; [`SignIn::finish`] waits for the
+//! browser and stores the tokens. They live in one owner-only file per server,
+//! together with the server's url: a config entry that points somewhere else
+//! later never gets them.
+
+use anyhow::{anyhow, bail, Context};
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use teumi_core::auth::oauth as shared;
+
+const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+/// Metadata and token answers are small.
+const MAX_ANSWER: usize = 256 * 1024;
+/// Renew this long before the token ends.
+const RENEW_EARLY_SECS: u64 = 60;
+
+/// What the store keeps for one server.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Tokens {
+    /// The MCP server these are for.
+    pub url: String,
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    /// Epoch seconds; absent when the server did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    pub token_endpoint: String,
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+}
+
+impl std::fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tokens")
+            .field("url", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Where the tokens are kept: `<dir>/<server>.json`.
+#[derive(Clone, Debug)]
+pub struct TokenStore {
+    dir: PathBuf,
+}
+
+impl TokenStore {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// Beside Teumi's own sign-ins.
+    pub fn default_store() -> anyhow::Result<Self> {
+        let file = shared::auth_file()?;
+        let dir = file.parent().unwrap_or(Path::new("."));
+        Ok(Self::new(dir.join("mcp")))
+    }
+
+    fn path(&self, server: &str) -> PathBuf {
+        // A server's name is a config key and may hold anything.
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        let name: String = server
+            .bytes()
+            .map(|b| match char::from(b) {
+                c if plain(c) => c.to_string(),
+                _ => format!("%{b:02x}"),
+            })
+            .collect();
+        self.dir.join(format!("{name}.json"))
+    }
+
+    /// The tokens for `server`, when they were given for this `url`.
+    pub fn load(&self, server: &str, url: &str) -> Option<Tokens> {
+        let text = std::fs::read_to_string(self.path(server)).ok()?;
+        let tokens: Tokens = serde_json::from_str(&text).ok()?;
+        (tokens.url == url).then_some(tokens)
+    }
+
+    pub fn save(&self, server: &str, tokens: &Tokens) -> anyhow::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        let text = serde_json::to_string_pretty(tokens)?;
+        teumi_core::auth::write_private(&self.path(server), &text)?;
+        Ok(())
+    }
+
+    /// Whether there was something to remove.
+    pub fn remove(&self, server: &str) -> anyhow::Result<bool> {
+        match std::fs::remove_file(self.path(server)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+fn is_loopback(url: &Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+    )
+}
+
+/// An address a sign-in may use: https, or plain http on this machine when the
+/// MCP server is there too. One elsewhere has no business on this machine.
+fn safe_url(text: &str, what: &str, local: bool) -> anyhow::Result<Url> {
+    let url = Url::parse(text).map_err(|_| anyhow!("the server gave an invalid {what}"))?;
+    match (url.scheme(), is_loopback(&url)) {
+        ("https", false) => Ok(url),
+        ("http" | "https", true) if local => Ok(url),
+        (_, true) => bail!("the server's {what} points at this computer"),
+        _ => bail!("the server's {what} is not https"),
+    }
+}
+
+fn client(for_url: &Url) -> anyhow::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        // A redirect could carry a code or a token somewhere else.
+        .redirect(reqwest::redirect::Policy::none());
+    if is_loopback(for_url) {
+        builder = builder.no_proxy();
+    }
+    Ok(builder.build()?)
+}
+
+/// The JSON body of a small answer. Never quotes it: it may hold tokens.
+async fn read_json(mut response: reqwest::Response) -> anyhow::Result<Value> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_ANSWER {
+            bail!("the answer is too long");
+        }
+    }
+    serde_json::from_slice(&body).map_err(|_| anyhow!("the answer is not JSON"))
+}
+
+async fn get_json(url: &Url) -> Option<Value> {
+    let response = client(url).ok()?.get(url.clone()).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    read_json(response).await.ok()
+}
+
+/// `url` with a well-known `name` before its path, then without the path.
+fn well_known(url: &Url, name: &str) -> Vec<Url> {
+    let path = url.path().trim_end_matches('/');
+    let at = |path: String| {
+        let mut url = url.clone();
+        url.set_path(&path);
+        url.set_query(None);
+        url.set_fragment(None);
+        url
+    };
+    let mut out = vec![at(format!("/.well-known/{name}{path}"))];
+    if !path.is_empty() {
+        out.push(at(format!("/.well-known/{name}")));
+    }
+    out
+}
+
+/// `resource_metadata="..."` of a `WWW-Authenticate` header.
+fn resource_metadata(header: &str) -> Option<String> {
+    let rest = &header[header.find("resource_metadata=")? + "resource_metadata=".len()..];
+    let value = match rest.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next()?,
+        None => rest.split([',', ' ']).next()?,
+    };
+    Some(value.to_string())
+}
+
+/// What a sign-in needs to know about the server that gives the tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Endpoints {
+    authorize: Url,
+    token: Url,
+    register: Option<Url>,
+    scope: Option<String>,
+}
+
+/// The authorization server of the MCP server at `url`: named by its resource
+/// metadata, or the server itself (the spec's older form).
+async fn discover(url: &Url) -> anyhow::Result<Endpoints> {
+    let local = is_loopback(url);
+    let challenge = challenge(url).await;
+    let mut places = Vec::new();
+    if let Some(named) = challenge.as_deref().and_then(resource_metadata) {
+        places.push(safe_url(&named, "sign-in address", local)?);
+    }
+    places.extend(well_known(url, "oauth-protected-resource"));
+    let mut resource = Value::Null;
+    for place in &places {
+        if let Some(found) = get_json(place).await {
+            resource = found;
+            break;
+        }
+    }
+    let issuer = match resource["authorization_servers"][0].as_str() {
+        Some(named) => safe_url(named, "sign-in address", local)?,
+        None => {
+            let mut origin = url.clone();
+            origin.set_path("/");
+            origin.set_query(None);
+            origin
+        }
+    };
+    let mut places = well_known(&issuer, "oauth-authorization-server");
+    places.extend(well_known(&issuer, "openid-configuration"));
+    // OpenID puts the name after the path as well.
+    let mut after = issuer.clone();
+    after.set_path(&format!(
+        "{}/.well-known/openid-configuration",
+        issuer.path().trim_end_matches('/')
+    ));
+    places.push(after);
+    let mut meta = Value::Null;
+    for place in &places {
+        if let Some(found) = get_json(place).await {
+            if found["authorization_endpoint"].is_string() {
+                meta = found;
+                break;
+            }
+        }
+    }
+    let endpoint = |name: &str, usual: &str| match meta[name].as_str() {
+        Some(text) => safe_url(text, "sign-in address", local),
+        None => {
+            let mut url = issuer.clone();
+            url.set_path(usual);
+            Ok(url)
+        }
+    };
+    let known = meta.is_object();
+    if known {
+        let methods = meta["code_challenge_methods_supported"].as_array();
+        if methods.is_some_and(|m| !m.iter().any(|m| m == "S256")) {
+            bail!("the server's sign-in does not support PKCE, which Teumi needs");
+        }
+    }
+    let register = if known && !meta["registration_endpoint"].is_string() {
+        None
+    } else {
+        Some(endpoint("registration_endpoint", "/register")?)
+    };
+    let scopes = resource["scopes_supported"].as_array();
+    let scope = scopes.map(|scopes| {
+        let names: Vec<&str> = scopes.iter().filter_map(Value::as_str).collect();
+        names.join(" ")
+    });
+    Ok(Endpoints {
+        authorize: endpoint("authorization_endpoint", "/authorize")?,
+        token: endpoint("token_endpoint", "/token")?,
+        register,
+        scope: scope.filter(|scope| !scope.is_empty()),
+    })
+}
+
+/// The `WWW-Authenticate` header of an unauthorized request.
+async fn challenge(url: &Url) -> Option<String> {
+    let request = client(url).ok()?.post(url.clone()).json(&json!({
+        "jsonrpc": "2.0", "id": 0, "method": "ping",
+    }));
+    let accept = "application/json, text/event-stream";
+    let response = request.header("accept", accept).send().await.ok()?;
+    let header = response.headers().get("www-authenticate")?;
+    header.to_str().ok().map(str::to_string)
+}
+
+/// A sign-in on its way.
+pub struct SignIn {
+    server: String,
+    url: String,
+    /// The address the user opens.
+    pub open: String,
+    port: u16,
+    state: String,
+    verifier: String,
+    redirect: String,
+    token: Url,
+    client_id: String,
+    client_secret: Option<String>,
+}
+
+impl SignIn {
+    /// `client_id` is the one config.toml names, for a server that registers
+    /// no clients by itself.
+    pub async fn start(server: &str, url: &str, client_id: Option<&str>) -> anyhow::Result<Self> {
+        let address = safe_url(url, "address", true)?;
+        let endpoints = discover(&address).await?;
+        let port = shared::probe_callback_port();
+        let redirect = format!("http://127.0.0.1:{port}/callback");
+        let (client_id, client_secret) = match (client_id, &endpoints.register) {
+            (Some(id), _) => (id.to_string(), None),
+            (None, Some(register)) => register_client(register, &redirect).await?,
+            (None, None) => bail!(
+                "this server registers no clients by itself: create one there with the redirect \
+                 http://127.0.0.1:{port}/callback and set oauth_client_id in [mcp.servers.{server}]"
+            ),
+        };
+        let (verifier, challenge) = shared::pkce_pair(None)?;
+        let state = shared::random_token()?;
+        let mut open = endpoints.authorize.clone();
+        {
+            let mut query = open.query_pairs_mut();
+            query
+                .append_pair("response_type", "code")
+                .append_pair("client_id", &client_id)
+                .append_pair("redirect_uri", &redirect)
+                .append_pair("code_challenge", &challenge)
+                .append_pair("code_challenge_method", "S256")
+                .append_pair("state", &state)
+                .append_pair("resource", url);
+            if let Some(scope) = &endpoints.scope {
+                query.append_pair("scope", scope);
+            }
+        }
+        Ok(Self {
+            server: server.to_string(),
+            url: url.to_string(),
+            open: open.into(),
+            port,
+            state,
+            verifier,
+            redirect,
+            token: endpoints.token,
+            client_id,
+            client_secret,
+        })
+    }
+
+    /// Opens the browser when asked, waits for it to come back, and stores the
+    /// tokens.
+    pub async fn finish(self, store: &TokenStore, open_browser: bool) -> anyhow::Result<()> {
+        let open = open_browser.then_some(self.open.as_str());
+        let code = shared::wait_for_callback(self.port, &self.state, open).await?;
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", &self.redirect),
+            ("client_id", &self.client_id),
+            ("code_verifier", &self.verifier),
+            ("resource", &self.url),
+        ];
+        if let Some(secret) = &self.client_secret {
+            form.push(("client_secret", secret));
+        }
+        let answer = post_form(&self.token, &form)
+            .await
+            .context("the sign-in did not finish")?;
+        let tokens = Tokens {
+            url: self.url.clone(),
+            token_endpoint: self.token.to_string(),
+            client_id: self.client_id.clone(),
+            client_secret: self.client_secret.clone(),
+            access_token: String::new(),
+            refresh_token: None,
+            expires_at: None,
+        };
+        store.save(&self.server, &with_answer(tokens, &answer)?)
+    }
+}
+
+/// `tokens` with what a token endpoint answered. A refresh token that is not
+/// replaced stays.
+fn with_answer(tokens: Tokens, answer: &Value) -> anyhow::Result<Tokens> {
+    let text = |name: &str| answer[name].as_str().map(str::to_string);
+    Ok(Tokens {
+        access_token: text("access_token").ok_or_else(|| anyhow!("the server gave no token"))?,
+        refresh_token: text("refresh_token").or(tokens.refresh_token),
+        expires_at: answer["expires_in"].as_u64().map(|secs| now() + secs),
+        ..tokens
+    })
+}
+
+async fn post_form(url: &Url, form: &[(&str, &str)]) -> anyhow::Result<Value> {
+    // reqwest's own form body needs a feature this build does not have.
+    let mut body = Url::parse("http://form")?;
+    body.query_pairs_mut().extend_pairs(form);
+    let response = client(url)?
+        .post(url.clone())
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("accept", "application/json")
+        .body(body.query().unwrap_or_default().to_string())
+        .send()
+        .await
+        .map_err(|e| anyhow!("no answer: {}", e.without_url()))?;
+    let status = response.status();
+    let answer = read_json(response).await;
+    if status.is_success() {
+        return answer;
+    }
+    // OAuth's error codes are short words, safe to show.
+    let code = answer.ok().and_then(|a| a["error"].as_str().map(short));
+    bail!("HTTP {} {}", status.as_u16(), code.unwrap_or_default())
+}
+
+fn short(text: &str) -> String {
+    let plain = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ');
+    text.chars().filter(plain).take(60).collect()
+}
+
+async fn register_client(
+    register: &Url,
+    redirect: &str,
+) -> anyhow::Result<(String, Option<String>)> {
+    let response = client(register)?
+        .post(register.clone())
+        .json(&json!({
+            "client_name": "Teumi",
+            "redirect_uris": [redirect],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        }))
+        .send()
+        .await
+        .map_err(|e| anyhow!("no answer: {}", e.without_url()))?;
+    if !response.status().is_success() {
+        bail!(
+            "the server did not register Teumi (HTTP {}): create a client there and set \
+             oauth_client_id",
+            response.status().as_u16()
+        );
+    }
+    let answer = read_json(response).await?;
+    let id = answer["client_id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("the server registered Teumi without a client id"))?;
+    let secret = answer["client_secret"].as_str().map(str::to_string);
+    Ok((id.to_string(), secret))
+}
+
+/// The bearer an HTTP server gets, renewed when it is about to end.
+#[derive(Clone, Debug)]
+pub(crate) struct Bearer {
+    store: TokenStore,
+    server: String,
+    url: String,
+}
+
+impl Bearer {
+    pub(crate) fn new(store: TokenStore, server: &str, url: &str) -> Self {
+        Self {
+            store,
+            server: server.to_string(),
+            url: url.to_string(),
+        }
+    }
+
+    pub(crate) fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// The access token, if there is a sign-in. `refused` names one that the
+    /// server just turned down.
+    pub(crate) async fn token(&self, refused: Option<&str>) -> Option<String> {
+        // Read every time: another window may have renewed it.
+        let tokens = self.store.load(&self.server, &self.url)?;
+        let ends = |at: u64| at <= now() + RENEW_EARLY_SECS;
+        let stale = refused.is_some_and(|token| token == tokens.access_token);
+        if !stale && !tokens.expires_at.is_some_and(ends) {
+            return Some(tokens.access_token);
+        }
+        match self.renew(&tokens).await {
+            Ok(tokens) => Some(tokens.access_token),
+            Err(error) => {
+                tracing::warn!(server = %self.server, %error, "the MCP sign-in was not renewed");
+                (!stale).then_some(tokens.access_token)
+            }
+        }
+    }
+
+    async fn renew(&self, tokens: &Tokens) -> anyhow::Result<Tokens> {
+        let refresh = tokens
+            .refresh_token
+            .as_deref()
+            .ok_or_else(|| anyhow!("the server gave no way to renew it"))?;
+        let mut form = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("client_id", &tokens.client_id),
+            ("resource", &tokens.url),
+        ];
+        if let Some(secret) = &tokens.client_secret {
+            form.push(("client_secret", secret));
+        }
+        let local = Url::parse(&tokens.url).is_ok_and(|url| is_loopback(&url));
+        let endpoint = safe_url(&tokens.token_endpoint, "sign-in address", local)?;
+        let answer = post_form(&endpoint, &form).await?;
+        let tokens = with_answer(tokens.clone(), &answer)?;
+        self.store.save(&self.server, &tokens)?;
+        Ok(tokens)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_places_to_look_follow_the_spec() {
+        let url = Url::parse("https://a.test/mcp/v1?x=1").unwrap();
+        let found: Vec<String> = well_known(&url, "oauth-protected-resource")
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "https://a.test/.well-known/oauth-protected-resource/mcp/v1",
+                "https://a.test/.well-known/oauth-protected-resource"
+            ]
+        );
+        let header = r#"Bearer error="x", resource_metadata="https://a.test/meta""#;
+        assert_eq!(
+            resource_metadata(header).as_deref(),
+            Some("https://a.test/meta")
+        );
+        assert_eq!(resource_metadata("Bearer"), None);
+        assert!(safe_url("http://a.test/token", "address", true).is_err());
+        assert!(safe_url("http://127.0.0.1:9/token", "address", true).is_ok());
+        assert!(safe_url("http://127.0.0.1:9/token", "address", false).is_err());
+    }
+
+    #[test]
+    fn tokens_stay_with_the_address_they_were_given_for() {
+        let dir = std::env::temp_dir().join(format!("teumi-mcp-{}-{}", std::process::id(), now()));
+        let store = TokenStore::new(&dir);
+        let tokens = Tokens {
+            url: "https://a.test/mcp".into(),
+            access_token: "s3cret".into(),
+            refresh_token: Some("again".into()),
+            expires_at: None,
+            token_endpoint: "https://a.test/token".into(),
+            client_id: "me".into(),
+            client_secret: None,
+        };
+        store.save("../a b", &tokens).unwrap();
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "inside its folder"
+        );
+        let load = |url: &str| store.load("../a b", url).map(|t| t.access_token);
+        assert_eq!(load("https://a.test/mcp").as_deref(), Some("s3cret"));
+        assert_eq!(load("https://evil.test/mcp"), None);
+        assert!(!format!("{tokens:?}").contains("s3cret"));
+
+        let renewed = with_answer(tokens, &json!({"access_token": "two", "expires_in": 60}));
+        let renewed = renewed.unwrap();
+        assert_eq!(renewed.refresh_token.as_deref(), Some("again"));
+        assert!(renewed.expires_at.is_some());
+        assert!(store.remove("../a b").unwrap());
+        assert!(!store.remove("../a b").unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

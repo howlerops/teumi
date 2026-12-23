@@ -51,7 +51,7 @@ mod terminal {
         painter::{rewrite, CellBackend, Repair, Rows},
         session::{self, Live, LiveOptions, Status},
         startup::{self, Args, Plan, ServerChild, ServerSpec},
-        App,
+        statusline, App,
     };
     use teumi_mobile_core::{default_socket_path, device_token_from_env};
     use teumi_protocol::ConfigPatch;
@@ -453,7 +453,7 @@ mod terminal {
             live.status.set_note(teumi_mobile_core::view::OWN_SERVER_NOTE);
         }
         teumi_app::chat::set_owns_server(startup::owns_server());
-        let outcome = run(live);
+        let outcome = run(live, folder(&args).unwrap_or_default());
         // What a restart takes along, but only from a server that forgets it.
         let kept = startup::owns_server();
         // The app's own server stops here (unless --keep-server).
@@ -615,7 +615,7 @@ mod terminal {
 
     /// Runs the UI until Ctrl+C, Esc during a reconnect, or the driver's own
     /// stop.
-    fn run(live: Option<Live>) -> io::Result<Left> {
+    fn run(live: Option<Live>, dir: String) -> io::Result<Left> {
         let status: Arc<Status> =
             live.as_ref().map(|live| Arc::clone(&live.status)).unwrap_or_default();
         let (mut host, client) = link();
@@ -629,7 +629,7 @@ mod terminal {
         host.restore_theme(teumi_app::theme::saved_installed());
         *teumi_app::CLIENT.lock().expect("client slot") = Some(client);
         let (wake_tx, wake_rx) = mpsc::channel::<()>();
-        let update_tx = wake_tx.clone();
+        let (update_tx, status_wake) = (wake_tx.clone(), wake_tx.clone());
         watch_for_update(move || {
             let _ = update_tx.send(());
         });
@@ -649,6 +649,9 @@ mod terminal {
         view.set_focused(true);
 
         let mut live = live;
+        let line_tx = status_wake;
+        let mut statusline =
+            statusline::Runner::new(teumi_app::theme::FileStore::default_path().as_deref(), &dir);
         let settings = mouse::Settings::load();
         let capture = settings.capture();
         let suspend = Suspend::install()?;
@@ -697,6 +700,11 @@ mod terminal {
                         redraw |= demo.pump(&mut host, start.elapsed().as_millis() as u64);
                     }
                 }
+                let wake = line_tx.clone();
+                statusline.tick(host.snapshot(), move || {
+                    teumi_app::chat::redraw();
+                    let _ = wake.send(());
+                });
                 write_outbox(focused, last_key.elapsed())?;
                 if let Some(rows) = repair.tick(host.running(), Instant::now()) {
                     rewrite(rows);

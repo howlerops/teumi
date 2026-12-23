@@ -580,7 +580,7 @@ fn a_side_conversation_takes_the_words_and_esc_goes_back() {
 }
 
 #[test]
-fn context_command_shows_the_snapshot_numbers_as_a_note() {
+fn a_bare_limit_command_shows_the_snapshot_numbers_as_a_note() {
     let mut h = Harness::new();
     let mut snapshot = fixture();
     snapshot.running = false;
@@ -589,8 +589,8 @@ fn context_command_shows_the_snapshot_numbers_as_a_note() {
     snapshot.session_cache_pct = Some(33.0);
     h.push(&snapshot);
     h.wait_for("transcript", |s| s.contains("fix the router crate"));
-    h.type_text("/context");
-    h.wait_for("the command typed", |_| teumi_app::chat::composer_text() == "/context");
+    h.type_text("/max-tokens");
+    h.wait_for("the command typed", |_| teumi_app::chat::composer_text() == "/max-tokens");
     h.send(key("Enter"));
     // The host makes the note when it pumps the action; the action never
     // reaches the driver, so every pump returns nothing.

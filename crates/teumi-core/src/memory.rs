@@ -698,7 +698,7 @@ fn is_safe_rel_target(target: &str) -> bool {
 }
 
 /// `label` is `{YYYY-MM-DD} {title}`; return the title part.
-fn entry_title(label: &str) -> &str {
+pub fn entry_title(label: &str) -> &str {
     label.get(11..).unwrap_or(label)
 }
 

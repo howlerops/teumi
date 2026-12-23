@@ -267,18 +267,24 @@ pub(crate) async fn check_status(
 ) -> Result<reqwest::Response> {
     let status = response.status();
     if !status.is_success() {
-        // Read the header before `text()` consumes the response. Only the
-        // delay-seconds form is honored; HTTP-dates are ignored.
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<u64>().ok());
+        // Read the headers before `text()` consumes the response.
+        let header = |name: &str| {
+            let value = response.headers().get(name)?.to_str().ok()?;
+            value.trim().parse::<u64>().ok()
+        };
+        // Only the delay-seconds form is honored; HTTP-dates are ignored.
+        let retry_after = header("retry-after");
+        let limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+        let resets_at = header("anthropic-ratelimit-unified-reset").filter(|_| limited);
         let text = response
             .text()
             .await
             .map_err(|err| crate::transport_error(provider_id, err))?;
         let mut err = crate::http_error(provider_id, status, &text);
+        let retry_after = retry_after.or_else(|| {
+            let wait = limited.then(|| reset_wait(resets_at, &text, now_epoch()));
+            wait.flatten()
+        });
         if let (Some(seconds), Error::Provider { message, .. }) = (retry_after, &mut err) {
             message.push_str(&crate::retry::retry_after_tag(seconds));
         }
@@ -324,6 +330,29 @@ pub(crate) async fn json_instead_of_stream(
             provider: provider_id.to_string(),
             message: format!("malformed response: {err}"),
         })
+}
+
+fn now_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// Seconds until a usage limit ends, from a response that has no
+/// `Retry-After`: the time a header gave, or `resets_in_seconds` /
+/// `resets_at` in the error's body (the ChatGPT backend).
+fn reset_wait(resets_at: Option<u64>, body: &str, now: u64) -> Option<u64> {
+    let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let field = |name: &str| {
+        let value = body.pointer("/error").unwrap_or(&body).get(name)?;
+        value.as_u64().or_else(|| value.as_f64().map(|n| n as u64))
+    };
+    let until = |at: u64| at.checked_sub(now);
+    resets_at
+        .and_then(until)
+        .or_else(|| field("resets_in_seconds"))
+        .or_else(|| field("resets_at").and_then(until))
+        .filter(|seconds| (1..=60 * 24 * 60 * 60).contains(seconds))
 }
 
 /// Text + status-check + parse tail for a response already in hand (the
@@ -650,6 +679,16 @@ mod tests {
             provider: "test".into(),
             message,
         }));
+    }
+
+    #[test]
+    fn a_usage_limit_says_when_it_ends() {
+        let body = r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":5400}}"#;
+        assert_eq!(reset_wait(None, body, 1000), Some(5400));
+        assert_eq!(reset_wait(Some(1600), body, 1000), Some(600));
+        assert_eq!(reset_wait(Some(900), "busy", 1000), None);
+        let body = r#"{"error":{"resets_at":4000}}"#;
+        assert_eq!(reset_wait(None, body, 1000), Some(3000));
     }
 
     /// A 429 carrying `Retry-After: <seconds>` keeps the canonical

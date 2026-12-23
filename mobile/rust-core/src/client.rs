@@ -32,8 +32,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use teumi_protocol::{
-    ApprovalModeWire, ConfigPatch, ContextGaugeWire, Decision, ErrorKind, Frame, Payload,
-    PlanDecision, WireDelta, WireToolActivity, DEFAULT_PORT, PROTOCOL_VERSION,
+    ApprovalModeWire, ConfigPatch, ContextGaugeWire, Decision, ErrorKind, Frame, McpAction,
+    Payload, PlanDecision, WireDelta, WireToolActivity, DEFAULT_PORT, PROTOCOL_VERSION,
 };
 use teumi_types::{Attachment, Effort, Phase, SandboxPolicy, SessionEvent, ToolActivity};
 use teumi_view::TranscriptEntry;
@@ -1651,6 +1651,22 @@ impl RemoteClient {
         ))
     }
 
+    /// Take old tool output out of what the model reads (`/context drop`).
+    pub fn drop_output(&self, session_id: Uuid) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::DropOutput { session_id },
+        ))
+    }
+
+    /// Remove a remembered fact by its title.
+    pub fn forget_fact(&self, session_id: Option<Uuid>, title: String) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::ForgetFact { session_id, title },
+        ))
+    }
+
     /// Prepare feedback about Teumi: `state().feedback` gets what would be
     /// posted and the issues like it. Posts nothing.
     pub fn feedback(&self, session_id: Option<Uuid>, text: String) -> Result<(), ClientError> {
@@ -1679,6 +1695,34 @@ impl RemoteClient {
                 title: draft.title,
                 body: draft.body,
                 issue,
+            },
+        ))
+    }
+
+    /// `/mcp login`, `logout` and `reconnect`, and `/browser`. Notes tell how
+    /// it goes.
+    pub fn mcp(&self, action: McpAction, name: impl Into<String>) -> Result<(), ClientError> {
+        let name = name.into();
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Mcp { action, name },
+        ))
+    }
+
+    /// `/loop` (`rounds`) and `/schedule`, as typed. The server answers with a
+    /// note.
+    pub fn timer(
+        &self,
+        session_id: Uuid,
+        rounds: bool,
+        text: impl Into<String>,
+    ) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::Timer {
+                session_id,
+                rounds,
+                text: text.into(),
             },
         ))
     }
@@ -2228,9 +2272,8 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
         }
         Payload::PlanDecided { .. } => vm.plan_pending = None,
         Payload::WorkspaceChanged { dirty } => vm.workspace_dirty = Some(dirty),
-        // The status surface's wake line: set, replaced, or cleared.
-        Payload::WakeChanged { wake } => vm.wake = wake,
         Payload::JobsChanged { jobs } => vm.jobs = jobs,
+        Payload::WakeChanged { wake } => vm.wake = wake,
         Payload::JobOutput { job, text, cut } => {
             vm.job_output = Some(JobOutputView::new(job, &text, cut));
         }
@@ -3841,7 +3884,7 @@ mod shell_input_tests {
 #[cfg(test)]
 mod review_tests {
     use super::*;
-    use teumi_protocol::{LiveState, WakeWire};
+    use teumi_protocol::LiveState;
     use teumi_types::{Message, ModelRoles, ToolCall, ToolOutcome};
     use teumi_view::{ToolEvent, TranscriptEntry};
 
@@ -3959,44 +4002,6 @@ mod review_tests {
         fold_frame(&shared, turn_done(session, 2));
         let st = shared.state.lock().unwrap();
         assert_eq!(summaries(&ViewModelSnapshot::from_vm(&st.vm)), 1);
-    }
-
-    /// A7: `WakeChanged` and `LiveState.wake` set and clear the status
-    /// surface's wake part.
-    #[test]
-    fn the_armed_wake_shows_on_the_status_line_and_clears() {
-        let session = Uuid::new_v4();
-        let shared = Shared::new(ConnectOptions::default());
-        let far = teumi_view::now_epoch_ms().unwrap_or(0) / 1000 + 90 * 60;
-        let wake = WakeWire {
-            next_at_unix: far,
-            every_minutes: None,
-            prompt: "check the build".into(),
-        };
-        let live = LiveState {
-            wake: Some(wake.clone()),
-            ..LiveState::default()
-        };
-        fold_frame(&shared, snapshot(session, Vec::new(), live));
-        let state = || ViewModelSnapshot::from_vm(&shared.state.lock().unwrap().vm);
-        let snap = state();
-        assert!(
-            snap.wake_label.starts_with("wakes in 1h "),
-            "{}",
-            snap.wake_label
-        );
-        assert!(snap.status_parts.iter().any(|p| p.text == snap.wake_label));
-        assert!(snap.status_line.contains(&snap.wake_label));
-        let changed = |wake| Frame::event(Some(session), 2, Payload::WakeChanged { wake });
-        fold_frame(&shared, changed(None));
-        let snap = state();
-        assert_eq!(snap.wake_label, "");
-        assert!(!snap.status_line.contains("wakes"));
-        fold_frame(&shared, changed(Some(wake)));
-        assert!(state().status_line.contains("wakes in 1h "));
-        // A snapshot with no wake is the whole truth: it clears the line.
-        fold_frame(&shared, snapshot(session, Vec::new(), LiveState::default()));
-        assert_eq!(state().wake_label, "");
     }
 
     /// A7: the model roles come from the snapshot and from `ConfigChanged`;

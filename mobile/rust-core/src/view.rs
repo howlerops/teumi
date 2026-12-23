@@ -1187,6 +1187,15 @@ pub fn jobs_running_label(running: usize) -> String {
     format!("{running} in background")
 }
 
+/// What the status line says of an armed `/loop` or `/schedule`.
+pub fn wake_label(wake: &teumi_protocol::WakeWire) -> String {
+    if wake.rounds > 0 {
+        return format!("loop {} of {}", wake.round, wake.rounds);
+    }
+    let at = teumi_view::sanitize_display(&wake.at);
+    format!("next run {}", if at.is_empty() { "scheduled" } else { &at })
+}
+
 fn job_command(job: &teumi_types::BackgroundJob) -> String {
     let line = teumi_view::sanitize_display(&job.command.trim().replace('\n', " "));
     if line.chars().count() <= JOB_COMMAND_CHARS {
@@ -2467,6 +2476,9 @@ pub struct SessionViewModel {
     pub workspace_dirty: Option<u32>,
     /// Background shell commands (`JobsChanged`, snapshot), oldest first.
     pub jobs: Vec<teumi_types::BackgroundJob>,
+    /// The armed `/loop` or `/schedule` (`WakeChanged`, snapshot).
+    #[serde(default)]
+    pub wake: Option<teumi_protocol::WakeWire>,
     /// The last `JobOutput` answer.
     pub job_output: Option<JobOutputView>,
     /// The per-turn context cap (`max_input_tokens`), the autocompaction
@@ -2489,10 +2501,6 @@ pub struct SessionViewModel {
     /// Permission rules in evaluation order (`ConfigPatch.rules`,
     /// snapshot).
     pub rules: Vec<RuleWire>,
-    /// The session's armed wake (`WakeChanged`, `LiveState.wake`); `None`
-    /// when no wake is armed.
-    #[serde(default)]
-    pub wake: Option<teumi_protocol::WakeWire>,
     /// The named model roles in force (`ConfigPatch.roles`,
     /// `LiveState.roles`); an unset role is the router's choice.
     #[serde(default)]
@@ -2785,6 +2793,9 @@ pub struct ViewModelSnapshot {
     pub effort_label: String,
     /// `ctx 41% (74k/180k)`, empty when the context is unknown.
     pub context_label: String,
+    /// The numbers behind it.
+    #[serde(default)]
+    pub context_gauge: Option<ContextGaugeWire>,
     /// The autocompaction line for `/context` ([`compaction_note`]): the
     /// limit, the trigger and the tokens left before it. Empty until the
     /// server reports its settings.
@@ -2796,9 +2807,6 @@ pub struct ViewModelSnapshot {
     /// ([`model_role_rows`]); an unset role's value is [`ROLE_UNSET_LABEL`].
     #[serde(default)]
     pub model_roles: Vec<(String, String)>,
-    /// `wakes in 12m`, empty when no wake is armed ([`teumi_view::wake_label`]).
-    #[serde(default)]
-    pub wake_label: String,
     /// Transcript rows dropped from the front of `history` by its cap: row
     /// `i` of `history` is row `history_dropped + i` of the session. A view
     /// that remembers a place in the transcript (the `/clear` floor) keeps
@@ -2963,18 +2971,6 @@ impl ViewModelSnapshot {
         if vm.trim_output == Some(false) {
             part(StatusKind::Warning, TRIM_OFF_LABEL.to_string());
         }
-        // The armed wake, counted down from the clock (`WakeChanged`).
-        let wake_label = vm
-            .wake
-            .as_ref()
-            .map(|wake| {
-                let now = teumi_view::now_epoch_ms().unwrap_or(0) / 1000;
-                teumi_view::wake_label(wake.next_at_unix, now)
-            })
-            .unwrap_or_default();
-        if !wake_label.is_empty() {
-            part(StatusKind::Setting, wake_label.clone());
-        }
         if let Some(folder) = session_folder_name(vm) {
             part(StatusKind::Folder, format!("in {folder}"));
         }
@@ -2985,6 +2981,9 @@ impl ViewModelSnapshot {
         let running = vm.jobs.iter().filter(|j| job_runs(j)).count();
         if running > 0 {
             part(StatusKind::Setting, jobs_running_label(running));
+        }
+        if let Some(wake) = &vm.wake {
+            part(StatusKind::Setting, wake_label(wake));
         }
         // How many files the run left changed (`*3`), hidden at zero.
         if let Some(dirty) = vm.workspace_dirty.filter(|n| *n > 0) {
@@ -3087,6 +3086,7 @@ impl ViewModelSnapshot {
             phase_label: phase_label(vm.phase).to_string(),
             effort_label: effort_label(vm.effort),
             context_label: context_label(vm.context),
+            context_gauge: vm.context,
             compaction_note: with_trim_note(
                 compaction_note(
                     vm.context,
@@ -3102,7 +3102,6 @@ impl ViewModelSnapshot {
                 .map(|rule| format!("{} {}", rule.effect, rule.spec))
                 .collect(),
             model_roles: model_role_rows(&vm.roles),
-            wake_label,
             history_dropped: vm.history_dropped,
             cumulative_usage: vm.cumulative_usage,
             cumulative_tokens: vm.cumulative_usage.total(),
@@ -3589,15 +3588,15 @@ pub(crate) fn fold_snapshot(
     vm.context = live.context;
     vm.workspace_dirty = live.workspace_dirty;
     vm.jobs = live.jobs.clone();
+    vm.wake = live.wake.clone();
     vm.job_output = None;
     vm.context_limit = live.max_input_tokens;
     vm.auto_compact = live.auto_compact;
     vm.compact_threshold = live.compact_threshold;
     vm.trim_output = live.trim_output;
     vm.rules = live.rules.clone();
-    // The armed wake and the model roles are the snapshot's whole truth too
-    // (absent on the wire means none armed, every role unset).
-    vm.wake = live.wake.clone();
+    // The model roles are the snapshot's whole truth too (absent on the
+    // wire means every role unset).
     vm.roles = live.roles.clone();
     // C5: the server's real approval mode and sandbox (an absent field
     // keeps the client's default), and the server's allow/deny lists, so

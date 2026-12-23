@@ -22,6 +22,7 @@ pub mod builtin_skills;
 pub mod changes;
 pub mod compact;
 pub mod context;
+pub mod context_use;
 pub mod credential_overlay;
 pub mod delegation;
 pub mod engine;
@@ -1184,6 +1185,8 @@ pub struct EngineConfig {
     /// The user's skills: their personal folders and the names they hid
     /// from the model. Shared by every session that clones this config.
     pub skills: skills::SkillSettings,
+    /// The MCP servers and how each one stands (`/mcp`).
+    pub mcp: Arc<Vec<McpServerStatus>>,
     /// Shell commands the user allowed for good, per project: a `bash` call
     /// that would be asked about runs when they cover it. An `ask` or `deny`
     /// rule comes first, and deny mode refuses as before.
@@ -1395,6 +1398,7 @@ impl Default for EngineConfig {
             role_prompt: String::new(),
             style: None,
             skills: Default::default(),
+            mcp: Default::default(),
             remembered: Default::default(),
             secrets: Default::default(),
             pause: Default::default(),
@@ -1501,6 +1505,43 @@ impl std::fmt::Debug for Engine {
             .field("config", &self.config)
             .finish()
     }
+}
+
+/// One configured MCP server, as it was when it was last started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpServerStatus {
+    pub name: String,
+    /// Reached over HTTP, else a program on this machine.
+    pub remote: bool,
+    /// From the project's files, else from config.toml.
+    pub from_project: bool,
+    /// The user signed in to it in the browser.
+    pub signed_in: bool,
+    pub state: McpState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpState {
+    Ready {
+        tools: Vec<String>,
+        /// What the tools' descriptions cost when all are read.
+        tokens: u64,
+    },
+    /// It wants a sign-in: `/mcp login <name>`.
+    SignIn,
+    Failed {
+        reason: String,
+    },
+}
+
+/// Marks how long a provider asked to wait, at the end of its error's text:
+/// ` [retry-after=<seconds>s]`.
+pub const RETRY_AFTER_TAG: &str = " [retry-after=";
+
+/// The seconds a provider's error asks to wait (see [`RETRY_AFTER_TAG`]).
+pub fn retry_after_seconds(error: &str) -> Option<u64> {
+    let start = error.rfind(RETRY_AFTER_TAG)? + RETRY_AFTER_TAG.len();
+    error[start..].strip_suffix("s]")?.parse().ok()
 }
 
 /// What a user-issued `!command` produced (see [`Engine::run_user_shell`]).

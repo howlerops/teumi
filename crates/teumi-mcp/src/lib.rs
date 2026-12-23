@@ -17,6 +17,9 @@
 //! way visibly — no silent prompt fattening.
 
 mod http;
+pub mod oauth;
+
+pub use http::NeedsSignIn;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -332,11 +335,23 @@ impl McpServerHandle {
         url: &str,
         headers: &[(String, String)],
     ) -> anyhow::Result<(Arc<Mutex<McpServerHandle>>, Vec<McpToolInfo>)> {
+        Self::connect_http_signed_in(server_name, url, headers, None).await
+    }
+
+    /// [`Self::connect_http`] with the sign-ins `/mcp login` made. A server
+    /// that wants one and has none is [`NeedsSignIn`].
+    pub async fn connect_http_signed_in(
+        server_name: &str,
+        url: &str,
+        headers: &[(String, String)],
+        sign_ins: Option<oauth::TokenStore>,
+    ) -> anyhow::Result<(Arc<Mutex<McpServerHandle>>, Vec<McpToolInfo>)> {
         let link = http::HttpLink::new(
             server_name,
             url,
             headers,
             initialize_params(HTTP_PROTOCOL_VERSION),
+            sign_ins,
         )?;
         let handle = Self {
             transport: Transport::Http(link),
@@ -367,7 +382,12 @@ impl McpServerHandle {
         let init = self
             .request("initialize", initialize_params(protocol_version))
             .await
-            .map_err(|e| anyhow::anyhow!("MCP server `{server_name}` initialize failed: {e}"))?;
+            .map_err(|e| {
+                if e.is::<NeedsSignIn>() {
+                    return e;
+                }
+                anyhow::anyhow!("MCP server `{server_name}` initialize failed: {e}")
+            })?;
         self.transport.adopt_protocol_version(&init);
         self.notify("notifications/initialized", json!({})).await;
         let tools = self

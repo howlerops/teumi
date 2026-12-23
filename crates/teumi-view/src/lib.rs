@@ -39,26 +39,6 @@ pub fn tools_label(calls: u32) -> String {
     format!("{calls} tool{}", if calls == 1 { "" } else { "s" })
 }
 
-/// The status line's wake part, from the armed wake's next firing and the
-/// clock (both epoch seconds): `wakes in 12m`, `wakes in 2h 05m`,
-/// `wakes in 3d 4h`. Minutes round up, so a wake under a minute away reads
-/// `wakes in 1m`; one that is due reads `wakes now`.
-pub fn wake_label(next_at_unix: u64, now_unix: u64) -> String {
-    let left = next_at_unix.saturating_sub(now_unix);
-    if left == 0 {
-        return "wakes now".to_string();
-    }
-    let minutes = left.div_ceil(60);
-    let (days, hours, mins) = (minutes / 1440, minutes % 1440 / 60, minutes % 60);
-    if days > 0 {
-        format!("wakes in {days}d {hours}h")
-    } else if hours > 0 {
-        format!("wakes in {hours}h {mins:02}m")
-    } else {
-        format!("wakes in {mins}m")
-    }
-}
-
 /// The attach control's label (web; the terminal attaches with Ctrl+V).
 pub const ATTACH_LABEL: &str = "attach";
 
@@ -867,6 +847,11 @@ pub fn tool_summary_line(events: &[ToolEvent]) -> String {
     line
 }
 
+/// How the note on the end of a `/loop` begins; clients keep it on the screen.
+pub const LOOP_DONE: &str = "loop done";
+/// The same, for a loop that ended without its goal.
+pub const LOOP_ENDED: &str = "loop ended";
+
 /// One model call inside a user turn, for the turn footer and the detail
 /// panel.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1333,6 +1318,12 @@ impl ReplayFolder {
                 self.entries
                     .push(TranscriptEntry::Note { text: text.clone() });
             }
+            SessionEvent::OutputDropped { call_ids } => {
+                self.flush_tools();
+                self.entries.push(TranscriptEntry::Note {
+                    text: dropped_note(call_ids.len()),
+                });
+            }
             SessionEvent::Rewound { files, .. } => {
                 self.flush_tools();
                 self.flush_turn();
@@ -1443,6 +1434,14 @@ pub fn replay_idle(events: &[SessionEvent]) -> Vec<TranscriptEntry> {
     }
     folder.finish_turn();
     folder.into_entries()
+}
+
+/// The transcript line for output taken out of the context (`/context drop`).
+pub fn dropped_note(calls: usize) -> String {
+    let s = if calls == 1 { "" } else { "s" };
+    format!(
+        "the agent no longer reads the output of {calls} old tool call{s}; it is still shown here"
+    )
 }
 
 /// The transcript row of a rewind: where the conversation goes on from is
@@ -2779,19 +2778,6 @@ mod tool_block_tests {
 #[cfg(test)]
 mod status_label_tests {
     use super::*;
-
-    #[test]
-    fn the_wake_label_counts_down_in_minutes_hours_and_days() {
-        assert_eq!(wake_label(1_000, 1_000), "wakes now");
-        assert_eq!(wake_label(900, 1_000), "wakes now");
-        assert_eq!(wake_label(1_030, 1_000), "wakes in 1m");
-        assert_eq!(wake_label(1_000 + 12 * 60, 1_000), "wakes in 12m");
-        assert_eq!(wake_label(1_000 + 125 * 60, 1_000), "wakes in 2h 05m");
-        assert_eq!(
-            wake_label(1_000 + (3 * 24 + 4) * 3600, 1_000),
-            "wakes in 3d 4h"
-        );
-    }
 
     #[test]
     fn counts_are_singular_at_one() {

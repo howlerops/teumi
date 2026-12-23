@@ -950,6 +950,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "windows-link",
 ]
 
 [[package]]
@@ -1893,6 +1894,7 @@ dependencies = [
  "async-trait",
  "dirs",
  "futures",
+ "jiff",
  "reqwest",
  "serde",
  "serde_json",

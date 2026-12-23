@@ -349,6 +349,10 @@ pub struct McpServerConfig {
     /// expanded at connect time; secrets belong in the environment, not here.
     #[serde(default)]
     pub headers: Option<std::collections::BTreeMap<String, String>>,
+    /// The client id for `/mcp login`, for a server that registers no clients
+    /// by itself.
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
     /// Refuse the server if its tools' combined schema cost exceeds this
     /// (prompt budget is a product principle; default 20_000 tokens).
     pub max_schema_tokens: Option<u64>,

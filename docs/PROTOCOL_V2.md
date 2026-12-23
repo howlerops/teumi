@@ -176,6 +176,17 @@ Notify { session_id, kind: approval | done | failed | paused,
          text }                                                // server
 ```
 
+`Timer { session_id, rounds, text }` is `/schedule` or, with `rounds`,
+`/loop`, as the user typed it: the server reads the time in its own time zone
+and arms the session's one wake. Empty `text` asks what is armed, `off` removes
+it; answered by a `Note`. `WakeWire` says the rest: `at` (the time in words),
+and for a loop `rounds` (the most), `round` (started so far) and `until` (the
+command that ends it). Without `every_minutes` a round follows the last at once.
+UI effect: the status line shows `loop 2 of 25` or `next run Thu 17:30`; the
+`Note` at a loop's end (`loop done`, `loop ended`) stays until the next note.
+On a tunnel it is Owner-only, and a share link may not send it, because a loop
+runs a command.
+
 `Notify` is what the hub (Durable Object) turns into a push notification
 for devices that are not attached. A sleeping cloud container is restored
 by `Wake`, by `Submit`/`Steer`/`Enqueue`, or by an approval decision.
@@ -742,7 +753,29 @@ All additive. `session_id` is absent before the first message of a client.
 - `PageReq { session_id?, page }` is answered to the asker by
   `Page { title, text }`: lines of text, where a line that starts with `# ` is a
   heading. Effect: the reader screen (the diff screen without notes). `page` is
-  `release_notes`: what the last ten releases changed, from GitHub.
+  one of
+  - `release_notes`: what the last ten releases changed, from GitHub;
+  - `context`: what fills the session's context, part by part, and how much of
+    it `drop_output` would take out;
+  - `usage`: tokens, cache and cost of the session by model, and by day;
+  - `memory`: the instruction files and the remembered facts;
+  - `todo`: the agent's list in full;
+  - `debug`: versions, settings, tools and the last model calls;
+  - `mcp`: the MCP servers, how each stands and its tools.
+- `DropOutput { session_id }` takes old tool output out of what the model reads,
+  without a model call. The newest five results, short ones, and those of
+  `skill`, `ask_user` and `delegate` stay. Refused while a run goes on. The log
+  gains `OutputDropped { call_ids }` and keeps the output itself; clients show
+  one line. Answered by a `Note`.
+- `ForgetFact { session_id?, title }` removes a remembered fact, from the
+  project's memory or else from the one every project shares. Answered by a
+  `Note`.
+- `Mcp { action: reconnect | login | logout | browser, name }` acts on the MCP
+  servers; `name` is the server's, and for `browser` what the user typed
+  (`on`, `chrome`, `playwright`, `off`, or empty to ask). `login` opens the
+  browser on the server's machine and waits for it. `Note`s tell how it goes; the
+  answer is a `Note` or an `Error`. Refused on every tunnel and share link, like
+  `Reload`.
 - `Feedback { session_id?, text }` prepares feedback about Teumi and posts
   nothing. Answered by `FeedbackDraft { title, body, matches, can_post, note? }`:
   exactly what would be posted, and up to four issues (`{ number, title, open }`)
@@ -753,4 +786,4 @@ All additive. `session_id` is absent before the first message of a client.
   only for a row the user picked. Answered by a `Note` with the link. Without
   `gh` the server opens the browser on the issue form, filled in.
 
-On a tunnel all three are Owner-only and refused on a share link.
+On a tunnel all of these are Owner-only and refused on a share link.
