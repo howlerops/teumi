@@ -1291,6 +1291,12 @@ impl ReplayFolder {
                 self.entries
                     .push(TranscriptEntry::Note { text: text.clone() });
             }
+            SessionEvent::OutputDropped { call_ids } => {
+                self.flush_tools();
+                self.entries.push(TranscriptEntry::Note {
+                    text: dropped_note(call_ids.len()),
+                });
+            }
             SessionEvent::Rewound { files, .. } => {
                 self.flush_tools();
                 self.flush_turn();
@@ -1401,6 +1407,14 @@ pub fn replay_idle(events: &[SessionEvent]) -> Vec<TranscriptEntry> {
     }
     folder.finish_turn();
     folder.into_entries()
+}
+
+/// The transcript line for output taken out of the context (`/context drop`).
+pub fn dropped_note(calls: usize) -> String {
+    let s = if calls == 1 { "" } else { "s" };
+    format!(
+        "the agent no longer reads the output of {calls} old tool call{s}; it is still shown here"
+    )
 }
 
 /// The transcript row of a rewind: where the conversation goes on from is

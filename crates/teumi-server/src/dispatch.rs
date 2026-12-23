@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use teumi_core::{Phase, SessionId};
 use teumi_protocol::{
-    ConfigPatch, Decision, ForkOriginWire, Frame, ModelWire, PageKind, Payload, PlanDecision,
+    ConfigPatch, Decision, ForkOriginWire, Frame, ModelWire, Payload, PlanDecision,
     SessionMetaWire, PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, Notify};
@@ -371,6 +371,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Subtask { session_id, .. }
         | Payload::Review { session_id, .. }
         | Payload::DiffReq { session_id, .. }
+        | Payload::DropOutput { session_id }
         | Payload::Pause { session_id, .. } => {
             if own(session_id) {
                 Ok(Owner)
@@ -380,6 +381,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         }
         Payload::SkillsReq { session_id }
         | Payload::PageReq { session_id, .. }
+        | Payload::ForgetFact { session_id, .. }
         | Payload::Feedback { session_id, .. }
         | Payload::SendFeedback { session_id, .. } => match session_id {
             Some(id) if own(id) => Ok(Owner),
@@ -953,11 +955,31 @@ async fn dispatch_frame(
             );
         }
         Payload::PageReq { session_id, page } => {
-            answer_later(ctx, state, request_id, session_id, move |_| async move {
-                match page {
-                    PageKind::ReleaseNotes => crate::github::release_notes().await,
-                }
-            });
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::pages::read(&state, session_id, page).await },
+            );
+        }
+        Payload::DropOutput { session_id } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::pages::drop_output(&state, session_id).await },
+            );
+        }
+        Payload::ForgetFact { session_id, title } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::pages::forget(&state, session_id, &title).await },
+            );
         }
         Payload::Feedback { session_id, text } => {
             answer_later(ctx, state, request_id, session_id, move |_| async move {
@@ -3056,6 +3078,8 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Diff { .. } => "diff",
         Payload::PageReq { .. } => "page_req",
         Payload::Page { .. } => "page",
+        Payload::DropOutput { .. } => "drop_output",
+        Payload::ForgetFact { .. } => "forget_fact",
         Payload::Feedback { .. } => "feedback",
         Payload::FeedbackDraft { .. } => "feedback_draft",
         Payload::SendFeedback { .. } => "send_feedback",
@@ -3928,7 +3952,20 @@ mod tests {
                 "page_req",
                 Payload::PageReq {
                     session_id: Some(own),
-                    page: PageKind::ReleaseNotes,
+                    page: teumi_protocol::PageKind::ReleaseNotes,
+                },
+                [false, true, false, false],
+            ),
+            (
+                "drop_output",
+                Payload::DropOutput { session_id: own },
+                [false, true, false, false],
+            ),
+            (
+                "forget_fact",
+                Payload::ForgetFact {
+                    session_id: Some(own),
+                    title: text(),
                 },
                 [false, true, false, false],
             ),
@@ -4035,6 +4072,8 @@ mod tests {
         "review",
         "diff_req",
         "page_req",
+        "drop_output",
+        "forget_fact",
         "feedback",
         "send_feedback",
         "pause",

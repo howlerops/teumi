@@ -41,6 +41,7 @@ use teumi_core::{
     SessionId, SessionStore, StreamDelta, Usage,
 };
 use teumi_providers::{provider_from_env, RetryingProvider};
+use teumi_server::usage::{cache_hit_column, cost_text, subagent_split, usage_row_cost, Spend};
 use teumi_store::JsonlSessionStore;
 use teumi_tools::{default_registry_with_memory, VerifyTool};
 
@@ -4629,36 +4630,15 @@ async fn run_usage(sessions_dir: &Path, last: Option<usize>) -> anyhow::Result<(
     }
     let shown = last.unwrap_or(sessions.len()).min(sessions.len());
 
-    let mut order: Vec<String> = Vec::new();
-    let mut per_model: HashMap<String, Usage> = HashMap::new();
+    let mut spend = Spend::default();
     let mut sessions_with_usage = 0usize;
-    let mut compactions = 0usize;
     let (mut trimmed_bytes, mut trimmed_results) = (0u64, 0u32);
     for meta in sessions.iter().take(shown) {
         let events = store.load(meta.id).await.unwrap_or_default();
         let (bytes, results) = teumi_view::trimmed_totals(&events);
         trimmed_bytes += bytes;
         trimmed_results += results;
-        let mut saw_usage = false;
-        for event in &events {
-            match event {
-                SessionEvent::Usage { model, usage } => {
-                    saw_usage = true;
-                    if !order.contains(model) {
-                        order.push(model.clone());
-                    }
-                    let entry = per_model.entry(model.clone()).or_default();
-                    entry.input_tokens += usage.input_tokens;
-                    entry.output_tokens += usage.output_tokens;
-                    entry.cached_input_tokens += usage.cached_input_tokens;
-                }
-                SessionEvent::Compaction { .. } => compactions += 1,
-                _ => {}
-            }
-        }
-        if saw_usage {
-            sessions_with_usage += 1;
-        }
+        sessions_with_usage += usize::from(spend.add(&events));
     }
 
     println!(
@@ -4671,28 +4651,13 @@ async fn run_usage(sessions_dir: &Path, last: Option<usize>) -> anyhow::Result<(
             String::new()
         }
     );
-    if per_model.is_empty() {
+    if spend.is_empty() {
         println!("no usage events recorded yet");
         return Ok(());
     }
 
-    println!(
-        "{:<24} {:>10} {:>10} {:>10} {:>10} {:>14}",
-        "model", "input", "output", "cached", "cache hit", "est. cost"
-    );
-    let mut total = Usage::default();
-    let mut total_cost = 0.0;
-    for model in &order {
-        let usage = &per_model[model];
-        total.input_tokens += usage.input_tokens;
-        total.output_tokens += usage.output_tokens;
-        total.cached_input_tokens += usage.cached_input_tokens;
-        let cost = usage_row_cost(model, usage);
-        total_cost += cost;
-        print_usage_row(model, usage, cost);
-    }
-    print_usage_row("total", &total, total_cost);
-    print_subagent_split(&order, &per_model);
+    print_spend(&spend);
+    let compactions = spend.compactions;
     if compactions > 0 {
         println!("autocompactions: {compactions}");
     }
@@ -4735,20 +4700,9 @@ fn print_compaction_lines(events: &[SessionEvent], baseline: usize, tail_message
 /// (K3): cached/(input+cached), `0%` when nothing was cached. Unknown models
 /// get `n/a` instead of a made-up price.
 fn print_usage_table(events: &[SessionEvent]) -> anyhow::Result<()> {
-    let mut order: Vec<String> = Vec::new();
-    let mut per_model: HashMap<String, Usage> = HashMap::new();
-    for event in events {
-        if let SessionEvent::Usage { model, usage } = event {
-            if !order.contains(model) {
-                order.push(model.clone());
-            }
-            let entry = per_model.entry(model.clone()).or_default();
-            entry.input_tokens += usage.input_tokens;
-            entry.output_tokens += usage.output_tokens;
-            entry.cached_input_tokens += usage.cached_input_tokens;
-        }
-    }
-    if per_model.is_empty() {
+    let mut spend = Spend::default();
+    spend.add(events);
+    if spend.is_empty() {
         return Ok(());
     }
 
@@ -4757,55 +4711,23 @@ fn print_usage_table(events: &[SessionEvent]) -> anyhow::Result<()> {
         "usage per model (provider-reported; cost is ESTIMATED from the catalog; \
          cache hit = cached/input):"
     );
+    print_spend(&spend);
+    Ok(())
+}
+
+/// One row per model, the total, and what subagents took of it.
+fn print_spend(spend: &Spend) {
     println!(
         "{:<24} {:>10} {:>10} {:>10} {:>10} {:>14}",
         "model", "input", "output", "cached", "cache hit", "est. cost"
     );
-    let mut total = Usage::default();
-    let mut total_cost = 0.0;
-    for model in &order {
-        let usage = &per_model[model];
-        total.input_tokens += usage.input_tokens;
-        total.output_tokens += usage.output_tokens;
-        total.cached_input_tokens += usage.cached_input_tokens;
-        let cost = usage_row_cost(model, usage);
-        total_cost += cost;
-        print_usage_row(model, usage, cost);
+    for model in &spend.order {
+        let usage = &spend.per_model[model];
+        print_usage_row(model, usage, usage_row_cost(model, usage));
     }
-    print_usage_row("total", &total, total_cost);
-    print_subagent_split(&order, &per_model);
-    Ok(())
-}
-
-/// Estimated USD for one usage row, cache reads at the cache rate. A
-/// `subagent (tool: model)` row (the pair partner, or any subagent) is
-/// priced at the model that ran it. `NaN` when the catalog has no price
-/// for the model: no made-up number.
-fn usage_row_cost(label: &str, usage: &Usage) -> f64 {
-    let model = teumi_core::subagent::delegated_model(label).unwrap_or(label);
-    match teumi_router::lookup(model) {
-        Some(info) => teumi_core::usage_cost_usd((info.input_per_m, info.output_per_m), usage),
-        None => f64::NAN,
-    }
-}
-
-/// Lead and subagent spend side by side, `None` when no subagent ran (or
-/// nothing has a price). Unpriced rows count as $0.
-fn subagent_split(order: &[String], per_model: &HashMap<String, Usage>) -> Option<(f64, f64)> {
-    let mut lead = 0.0;
-    let mut sub = 0.0;
-    let mut saw_sub = false;
-    for label in order {
-        let cost = usage_row_cost(label, &per_model[label]);
-        let cost = if cost.is_nan() { 0.0 } else { cost };
-        if label.starts_with("subagent (") {
-            saw_sub = true;
-            sub += cost;
-        } else {
-            lead += cost;
-        }
-    }
-    (saw_sub && lead + sub > 0.0).then_some((lead, sub))
+    let (total, cost) = spend.total();
+    print_usage_row("total", &total, cost);
+    print_subagent_split(&spend.order, &spend.per_model);
 }
 
 /// One line under the usage table when subagents ran: how the estimated
@@ -4819,27 +4741,8 @@ fn print_subagent_split(order: &[String], per_model: &HashMap<String, Usage>) {
     }
 }
 
-/// Provider-reported cache-hit rate as a rounded percentage: cached input
-/// over all input (`cached_input_tokens` is the cache-read PORTION of
-/// `input_tokens`, see teumi-types `Usage`). `0%` when nothing was
-/// cached - never a blank or a guess.
-fn cache_hit_column(usage: &Usage) -> String {
-    let all_input = usage.input_tokens;
-    if all_input == 0 {
-        return "0%".to_string();
-    }
-    format!(
-        "{:.0}%",
-        (usage.cached_input_tokens as f64 / all_input as f64) * 100.0
-    )
-}
-
 fn print_usage_row(model: &str, usage: &Usage, cost: f64) {
-    let cost_cell = if cost.is_nan() {
-        "n/a".to_string()
-    } else {
-        format!("${:.4}", cost)
-    };
+    let cost_cell = cost_text(cost);
     println!(
         "{:<24} {:>10} {:>10} {:>10} {:>10} {:>14}",
         model,

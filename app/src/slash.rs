@@ -117,8 +117,32 @@ pub const LOCAL: &[Entry] = &[
     },
     Entry {
         name: Cow::Borrowed("context"),
-        usage: Cow::Borrowed("/context"),
-        about: Cow::Borrowed("context window, tokens and cache use"),
+        usage: Cow::Borrowed("/context [drop]"),
+        about: Cow::Borrowed(
+            "what fills the context; drop: take old tool output out, no model call",
+        ),
+    },
+    Entry {
+        name: Cow::Borrowed("usage"),
+        usage: Cow::Borrowed("/usage"),
+        about: Cow::Borrowed("tokens and cost of this session and the last days, by model"),
+    },
+    Entry {
+        name: Cow::Borrowed("memory"),
+        usage: Cow::Borrowed("/memory [forget <title>]"),
+        about: Cow::Borrowed("what the agent reads at the start and remembers between sessions"),
+    },
+    Entry {
+        name: Cow::Borrowed("todo"),
+        usage: Cow::Borrowed("/todo"),
+        about: Cow::Borrowed("the agent's to-do list for this session, in full"),
+    },
+    Entry {
+        name: Cow::Borrowed("debug"),
+        usage: Cow::Borrowed("/debug"),
+        about: Cow::Borrowed(
+            "versions, settings and the last model calls, to find out what went wrong",
+        ),
     },
     Entry {
         name: Cow::Borrowed("theme"),
@@ -143,6 +167,13 @@ pub fn local_entries() -> Vec<Entry> {
             name: Cow::Borrowed("restart"),
             usage: Cow::Borrowed("/restart"),
             about: Cow::Borrowed("start Teumi again in this session (installs a waiting update)"),
+        });
+        entries.push(Entry {
+            name: Cow::Borrowed("statusline"),
+            usage: Cow::Borrowed("/statusline [command|off]"),
+            about: Cow::Borrowed(
+                "a status line of your own: a command that reads the session as JSON",
+            ),
         });
         entries.push(Entry {
             name: Cow::Borrowed("alerts"),
@@ -295,6 +326,7 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
             "now" => UiAction::Restart { now: true },
             _ => usage("restart"),
         },
+        "statusline" if !WEB_CONTROLS => UiAction::Statusline(args.to_string()),
         "alerts" if !WEB_CONTROLS => match args {
             "" => UiAction::Alerts(None),
             "on" => UiAction::Alerts(Some(true)),
@@ -348,7 +380,7 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "plan" => UiAction::Plan(plan_task(args)),
         "review" | "code-review" => UiAction::Review(args.to_string()),
         "diff" => UiAction::Nav(NavStep::OpenDiff(args.to_string())),
-        "release-notes" | "changelog" => UiAction::Nav(NavStep::OpenPage(PageKind::ReleaseNotes)),
+        "release-notes" | "changelog" => page(PageKind::ReleaseNotes),
         "feedback" if args.is_empty() => usage("feedback"),
         "feedback" => UiAction::Nav(NavStep::Feedback(args.to_string())),
         "btw" if args.is_empty() => UiAction::ShowSide(true),
@@ -372,7 +404,21 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "rewind" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Rewind)),
         "exit" | "quit" | "q" => UiAction::Exit,
         "clear" => UiAction::Clear,
-        "context" => UiAction::Context,
+        "context" => match args {
+            "" => page(PageKind::Context),
+            "drop" => UiAction::DropOutput,
+            _ => usage("context"),
+        },
+        "usage" | "cost" => page(PageKind::Usage),
+        "memory" => match args.split_once(' ') {
+            None if args.is_empty() => page(PageKind::Memory),
+            Some(("forget", title)) if !title.trim().is_empty() => {
+                UiAction::ForgetFact(title.trim().to_string())
+            }
+            _ => usage("memory"),
+        },
+        "todo" | "todos" => page(PageKind::Todo),
+        "debug" => page(PageKind::Debug),
         // Bare forms show the current settings through the /context note.
         "max-tokens" => match args {
             "" => UiAction::Context,
@@ -455,6 +501,10 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         _ if commands.iter().any(|c| c.name == raw_word) => UiAction::Send(line.trim().to_string()),
         _ => UiAction::Notice(SLASH_UNKNOWN_LABEL.to_string()),
     }
+}
+
+fn page(page: PageKind) -> UiAction {
+    UiAction::Nav(NavStep::OpenPage(page))
 }
 
 #[cfg(test)]
@@ -758,6 +808,12 @@ mod tests {
         assert_eq!(run("/changelog"), UiAction::Nav(NavStep::OpenPage(PageKind::ReleaseNotes)));
         assert_eq!(run("/feedback it hangs"), UiAction::Nav(NavStep::Feedback("it hangs".into())));
         assert!(matches!(run("/feedback"), UiAction::Notice(_)));
+        assert_eq!(run("/context"), page(PageKind::Context));
+        assert_eq!(run("/context drop"), UiAction::DropOutput);
+        assert_eq!(run("/memory forget build notes"), UiAction::ForgetFact("build notes".into()));
+        for unclear in ["/memory forget", "/memory x", "/context all"] {
+            assert!(matches!(run(unclear), UiAction::Notice(_)), "{unclear}");
+        }
         assert_eq!(run("/diff main"), UiAction::Nav(NavStep::OpenDiff("main".into())));
         assert_eq!(run("/learn Fix Parser"), UiAction::Send("/learn Fix Parser".into()));
         assert_eq!(run("/code-review security 12"), UiAction::Review("security 12".into()));

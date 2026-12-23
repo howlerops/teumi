@@ -2717,6 +2717,9 @@ pub struct ViewModelSnapshot {
     pub effort_label: String,
     /// `ctx 41% (74k/180k)`, empty when the context is unknown.
     pub context_label: String,
+    /// The numbers behind it.
+    #[serde(default)]
+    pub context_gauge: Option<ContextGaugeWire>,
     /// The autocompaction line for `/context` ([`compaction_note`]): the
     /// limit, the trigger and the tokens left before it. Empty until the
     /// server reports its settings.
@@ -2984,6 +2987,7 @@ impl ViewModelSnapshot {
             phase_label: phase_label(vm.phase).to_string(),
             effort_label: effort_label(vm.effort),
             context_label: context_label(vm.context),
+            context_gauge: vm.context,
             compaction_note: with_trim_note(
                 compaction_note(
                     vm.context,

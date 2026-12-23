@@ -398,6 +398,14 @@ async fn todo(state: &Arc<ServerState>, session: Option<SessionId>) -> Result<St
     Ok(out)
 }
 
+/// A setting as its wire word.
+fn word<T: serde::Serialize>(value: T) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(word)) => word,
+        _ => "unknown".into(),
+    }
+}
+
 async fn debug(state: &Arc<ServerState>, session: Option<SessionId>) -> Result<String, String> {
     let engine = engine(state, session).await?;
     let config = &engine.config;
@@ -415,11 +423,8 @@ async fn debug(state: &Arc<ServerState>, session: Option<SessionId>) -> Result<S
         rows.extend([
             ("session", id.to_string()),
             ("model", format!("{} ({})", live.model, live.provider)),
-            (
-                "approvals",
-                format!("{:?}", live.approval_mode).to_lowercase(),
-            ),
-            ("sandbox", format!("{:?}", live.sandbox).to_lowercase()),
+            ("approvals", word(live.approval_mode)),
+            ("sandbox", word(live.sandbox)),
         ]);
     }
     let mut providers: Vec<&str> = engine.providers.keys().map(String::as_str).collect();
@@ -441,30 +446,36 @@ async fn debug(state: &Arc<ServerState>, session: Option<SessionId>) -> Result<S
     }
 
     let events = events(state, session).await?;
-    let traces: Vec<Vec<String>> = events
-        .iter()
-        .filter_map(|event| match event {
-            SessionEvent::TurnTrace {
-                turn,
-                model,
-                latency_ms,
-                usage,
-                cost_usd,
-                failure_label,
-                ..
-            } => Some(vec![
-                format!("{turn}  {model}"),
-                latency_ms.map_or("-".into(), |ms| format!("{:.1}s", ms as f64 / 1000.0)),
-                usage.map_or("-".into(), |u| {
-                    compact_tokens(u.input_tokens + u.output_tokens)
-                }),
-                usage.map_or("-".into(), |u| cache_hit_column(&u)),
-                cost_usd.map_or("-".into(), cost_text),
-                failure_label.clone().unwrap_or_default(),
-            ]),
-            _ => None,
-        })
-        .collect();
+    let mut traces: Vec<Vec<String>> = Vec::new();
+    for event in &events {
+        let SessionEvent::TurnTrace {
+            turn,
+            model,
+            latency_ms,
+            usage,
+            cost_usd,
+            failure_label,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        let ended = failure_label.clone().unwrap_or_default();
+        // The record that closes a run made no call of its own.
+        if let (None, Some(last)) = (usage, traces.last_mut()) {
+            last[5] = ended;
+            continue;
+        }
+        let tokens = |u: Usage| compact_tokens(u.input_tokens + u.output_tokens);
+        traces.push(vec![
+            format!("{turn}  {}", sanitize_display(model)),
+            latency_ms.map_or("-".into(), |ms| format!("{:.1}s", ms as f64 / 1000.0)),
+            usage.map_or("-".into(), tokens),
+            usage.map_or("-".into(), |u| cache_hit_column(&u)),
+            cost_usd.map_or("-".into(), cost_text),
+            ended,
+        ]);
+    }
     out.push_str("\n# model calls, the latest last\n");
     if traces.is_empty() {
         out.push_str("none yet\n");

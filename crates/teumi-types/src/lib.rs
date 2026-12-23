@@ -500,6 +500,13 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         note: String,
     },
+    /// The user took the output of these tool calls out of what the model
+    /// reads (`/context drop`, additive). The results stay in the log and in
+    /// the transcript; the model gets a short note in their place. Clients
+    /// fold it as one transcript note.
+    OutputDropped {
+        call_ids: Vec<String>,
+    },
 }
 
 /// The reviewer's verdict for one review round.

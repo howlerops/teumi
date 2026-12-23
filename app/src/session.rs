@@ -779,6 +779,10 @@ fn apply(client: &RemoteClient, action: UiAction) {
             client.note_local(set_alerts(on));
             Ok(())
         }
+        UiAction::Statusline(command) => {
+            client.note_local(set_statusline(&command));
+            Ok(())
+        }
         UiAction::Shell { command, private: false } => client.shell(command),
         UiAction::Shell { command, private: true } => client.shell_private(command),
         UiAction::ListSessions => client.list_sessions(),
@@ -888,6 +892,8 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::Subtask(task) => with_session(client, |s| client.subtask(s, task)),
         UiAction::Diff(what) => with_session(client, |s| client.request_diff(s, what)),
         UiAction::Page(page) => client.request_page(client.state().session_id, page),
+        UiAction::DropOutput => with_session(client, |s| client.drop_output(s)),
+        UiAction::ForgetFact(title) => client.forget_fact(client.state().session_id, title),
         UiAction::Feedback(text) => client.feedback(client.state().session_id, text),
         UiAction::SendFeedback(issue) => client.send_feedback(client.state().session_id, issue),
         UiAction::Review(what) => with_session(client, |s| client.review(s, what)),
@@ -1022,6 +1028,16 @@ fn push_alert(text: String) {
     crate::outbox::push_alert(text);
     #[cfg(target_arch = "wasm32")]
     drop(text);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn set_statusline(command: &str) -> String {
+    crate::statusline::configure(crate::theme::FileStore::default_path().as_deref(), command)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn set_statusline(_command: &str) -> String {
+    String::new()
 }
 
 /// `/alerts [on|off]` on the terminal: saves the choice; returns the note.

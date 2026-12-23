@@ -22,6 +22,7 @@ pub mod builtin_skills;
 pub mod changes;
 pub mod compact;
 pub mod context;
+pub mod context_use;
 pub mod credential_overlay;
 pub mod delegation;
 pub mod engine;

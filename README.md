@@ -623,6 +623,12 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/secret NAME` | give the session's commands a value as `$NAME`: you paste it into a field that hides it, and the agent, the transcript and the screen show `[secret NAME]` instead. Kept in memory until the server stops; bare `/secret` lists them, `d` takes one away |
   | `/skills` | what each skill costs in tokens; Enter keeps one from the model (saved for every session), `/skill-name` still runs it |
   | `/style [name]` | how answers are written: `concise`, `explanatory`, `learning`, or your own `output-styles/*.md` |
+  | `/context` | what fills the context, part by part, and how much of it is old tool output. `/context drop` takes that output out without a model call; the log keeps it, and the newest results stay |
+  | `/usage` | tokens, cache and cost of this session by model, sub-agents apart, and of the last days (also `/cost`) |
+  | `/memory` | what the agent is told at the start and what it remembers; `/memory forget <title>` removes one memory |
+  | `/todo` | the agent's whole list for this session, with what makes each step done |
+  | `/debug` | versions, settings, tools and the last model calls with their time, tokens and cost |
+  | `/statusline [command\|off]` | terminal only: a status line of your own, see [app/README.md](app/README.md) |
   | `/reload` | read config, agents, skills and MCP servers again without a restart |
   | `/restart` | terminal only: start Teumi again in this session, with its settings; installs an update that waits. It does not cut off a running task, and asks before it stops background commands |
   | `/release-notes` | what the last versions of Teumi changed |

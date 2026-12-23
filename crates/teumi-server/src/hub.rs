@@ -2116,6 +2116,11 @@ impl SessionHub {
         *lock(&self.inner.template) = Some(engine);
     }
 
+    /// The engine a new session starts from.
+    pub fn template(&self) -> Option<Engine> {
+        lock(&self.inner.template).clone()
+    }
+
     /// The configured personas (`[agents.<name>]`), read from the engine
     /// template every session starts from. Empty before a template is set.
     pub fn personas(&self) -> std::collections::BTreeMap<String, teumi_core::PersonaSpec> {

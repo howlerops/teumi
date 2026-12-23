@@ -256,7 +256,10 @@ async fn opened(state: &Arc<ServerState>, id: SessionId) -> Result<Arc<SessionHa
     }
 }
 
-async fn known(state: &Arc<ServerState>, id: SessionId) -> Result<Arc<SessionHandle>, String> {
+pub(crate) async fn known(
+    state: &Arc<ServerState>,
+    id: SessionId,
+) -> Result<Arc<SessionHandle>, String> {
     state
         .store
         .event_count(id)

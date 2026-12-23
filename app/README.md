@@ -88,6 +88,23 @@ mouse = false      # the terminal keeps the mouse: plain drags select there,
 scroll_lines = 3   # rows a wheel step scrolls, 1 to 20
 ```
 
+A status line of your own: `/statusline <command>` (saved as `statusline` in
+the same file; `/statusline off` removes it) shows the first line that the
+command prints above Teumi's status bar. The command runs with `sh -c` in the
+session's folder, on your machine and as you, again whenever the session
+changed (at most twice a second, 5 seconds each) and reads the session as JSON
+on its input. The field names are Claude Code's, so its status line scripts
+work: `session_id`, `cwd`, `version`, `model.id`, `model.display_name`,
+`workspace.current_dir`, `workspace.project_dir`, `cost.total_cost_usd`,
+`context_window.used_percentage`, `.context_window_size`,
+`.total_input_tokens`, `.total_output_tokens`. Teumi adds `provider`,
+`effort`, `approval_mode`, `goal`, `running` and `background_commands`.
+Colours the command prints are dropped.
+
+```sh
+/statusline jq -r '"\(.model.id) \(.context_window.used_percentage)% $\(.cost.total_cost_usd)"'
+```
+
 Connection line: `connected` / `connecting` / `disconnected` (the core's
 words), then the address, then `started by teumi-app` when the app started
 the server. If the connection drops, the app shows `disconnected`, retries

@@ -810,6 +810,16 @@ pub enum Payload {
     /// The reply to `page_req`: lines of text, a heading starts with `#`. UI
     /// effect: the reader screen shows it.
     Page { title: String, text: String },
+    /// Take old tool output out of what the model reads, without a model call
+    /// (`/context drop`). Refused while a run goes on. Answered by a `note`.
+    DropOutput { session_id: Uuid },
+    /// Remove a remembered fact by its title (`/memory forget`). Answered by
+    /// a `note`.
+    ForgetFact {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+        title: String,
+    },
     /// Prepare feedback about Teumi for its issues on GitHub (`/feedback`).
     /// Posts nothing; answered by `feedback_draft`.
     Feedback {
@@ -1149,6 +1159,16 @@ pub struct CommandWire {
 pub enum PageKind {
     /// What the latest releases of Teumi changed.
     ReleaseNotes,
+    /// What fills the session's context (`/context`).
+    Context,
+    /// Tokens and cost: the session, and the last days (`/usage`).
+    Usage,
+    /// What the agent is told at the start and what it remembers (`/memory`).
+    Memory,
+    /// The agent's list for the session, in full (`/todo`).
+    Todo,
+    /// Versions, settings and the last model calls (`/debug`).
+    Debug,
 }
 
 /// An issue that may already say what the feedback says.

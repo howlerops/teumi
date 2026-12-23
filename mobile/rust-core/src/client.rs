@@ -1638,6 +1638,22 @@ impl RemoteClient {
         ))
     }
 
+    /// Take old tool output out of what the model reads (`/context drop`).
+    pub fn drop_output(&self, session_id: Uuid) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::DropOutput { session_id },
+        ))
+    }
+
+    /// Remove a remembered fact by its title.
+    pub fn forget_fact(&self, session_id: Option<Uuid>, title: String) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::ForgetFact { session_id, title },
+        ))
+    }
+
     /// Prepare feedback about Teumi: `state().feedback` gets what would be
     /// posted and the issues like it. Posts nothing.
     pub fn feedback(&self, session_id: Option<Uuid>, text: String) -> Result<(), ClientError> {
