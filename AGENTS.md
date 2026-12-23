@@ -105,6 +105,7 @@ rule, not by memory.
 | Help | General, Commands and Shortcuts tabs; General is what most people need | General and Commands only (the shortcuts are terminal keys) |
 | Empty session | Teumi beside the welcome on a wide terminal, the words alone on a narrow one | One empty-state block with the same title, tagline and model line |
 | Alerts and push | `/alerts` (on by default): OSC 9 or the bell, only while the window has no focus | "notify this device" row in settings, web push through the bridge |
+| Program status | What Teumi does now, for a terminal that lists its programs, such as Herdr: `idle`, `working`, `blocked` (an approval or a plan), `done` and `error` until the next key, cleared on every way out (OSC 7501, `app/src/report.rs`). Written once per change, between two frames, and never into a pipe | None: a browser tab has no such list |
 | `/copy` and `/export` | Clipboard tool, or OSC 52 over SSH; a file in the current folder | Browser clipboard; a download |
 | Lists and settings | Full pages with a title, a search field where typing filters, and rows in groups (chats by folder and day, models by provider) | The web's own lists; the filter and the order of the rows are shared |
 | Quick model switch | Alt+P or F3 (a Mac's Option may type a letter instead) | The same keys |

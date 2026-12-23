@@ -54,6 +54,7 @@ mod terminal {
         mouse::{self, Capture, Select, Selected},
         outbox,
         painter::{rewrite, CellBackend, Repair, Rows},
+        report::{Report, Reports},
         session::{self, Live, LiveOptions, Status},
         startup::{self, Args, Plan, ServerChild, ServerSpec},
         statusline,
@@ -200,6 +201,32 @@ mod terminal {
     /// What was asked of the mouse (given back on exit).
     static CAPTURED: std::sync::Mutex<Option<Capture>> = std::sync::Mutex::new(None);
 
+    /// What the terminal was told about the work (`teumi_app::report`), taken
+    /// back by [`restore_terminal`].
+    static REPORTS: Reports = Reports::new();
+
+    /// The bytes that tell the terminal about `report`, if there is one that
+    /// can read them and it does not know yet.
+    fn told(report: Report) -> &'static str {
+        static LISTENS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let listens = LISTENS.get_or_init(|| {
+            io::IsTerminal::is_terminal(&io::stdout())
+                && std::env::var("TERM").is_ok_and(|term| term != "dumb")
+        });
+        if *listens {
+            REPORTS.say(report)
+        } else {
+            ""
+        }
+    }
+
+    /// [`told`], written at once: for when the UI loop does not run.
+    fn tell(report: Report) {
+        use std::io::Write;
+        let mut out = io::stdout();
+        let _ = out.write_all(told(report).as_bytes()).and_then(|()| out.flush());
+    }
+
     fn run_steps(steps: &[Step]) -> io::Result<()> {
         let mut out = io::stdout();
         for step in steps {
@@ -254,6 +281,7 @@ mod terminal {
     /// panic hook calls it too).
     fn restore_terminal() {
         use std::io::Write;
+        let _ = io::stdout().write_all(REPORTS.clear().as_bytes());
         let _ = io::stdout().write_all(teumi_app::picture::leave().as_bytes());
         let keyboard = KEYS_PUSHED.swap(false, std::sync::atomic::Ordering::SeqCst);
         let capture = CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -313,6 +341,8 @@ mod terminal {
             .and_then(|mut file| io::Write::write_all(&mut file, text.as_bytes()))
             .map_err(failed)?;
         restore_terminal();
+        // You write, and nobody looks at the turn until you are back.
+        tell(Report::Idle);
         // Through the shell: the variable may hold flags (`code --wait`).
         let status = std::process::Command::new("sh")
             .arg("-c")
@@ -355,6 +385,7 @@ mod terminal {
     fn message_screen(lines: &[String]) -> io::Result<()> {
         terminal::enable_raw_mode()?;
         execute!(io::stdout(), EnterAlternateScreen)?;
+        tell(Report::Error);
         let text = lines.join("\n");
         let result = (|| -> io::Result<()> {
             let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
@@ -475,7 +506,11 @@ mod terminal {
         );
         install_panic_hook();
         // With a server of its own or not: the shell gets its terminal back.
-        startup::stop_on_signal(restore_terminal);
+        startup::stop_on_signal(|| {
+            // The UI loop goes on until the process ends.
+            REPORTS.end();
+            restore_terminal();
+        });
         let log = log_path();
         session::trace(format!("plan {plan:?}"));
         let (live, server) = match plan {
@@ -652,12 +687,13 @@ mod terminal {
         .unwrap_or_else(|e| panic!("cannot start the session driver: {e}"))
     }
 
-    /// Writes what waits for the terminal, between two frames: clipboard text
-    /// (`/copy`), and an alert when the user is away. `focused` is what the
-    /// terminal last reported.
-    fn write_outbox(focused: Option<bool>, since_key: Duration) -> io::Result<()> {
+    /// Writes what waits for the terminal, between two frames: what Teumi
+    /// does now, clipboard text (`/copy`), and an alert when the user is
+    /// away. `focused` is what the terminal last reported.
+    fn write_outbox(report: Report, focused: Option<bool>, since_key: Duration) -> io::Result<()> {
         use std::io::Write;
         let mut text = teumi_app::picture::update(&term::frame().marks.pictures);
+        text.push_str(told(report));
         text.push_str(&outbox::take_terminal().concat());
         // One alert is enough for several events at once: the newest.
         if let Some(alert) = outbox::take_alerts().pop() {
@@ -787,7 +823,7 @@ mod terminal {
                     teumi_app::chat::redraw();
                     let _ = wake.send(());
                 });
-                write_outbox(focused, last_key.elapsed())?;
+                write_outbox(host.report(), focused, last_key.elapsed())?;
                 if let Some(rows) = repair.tick(host.running(), Instant::now()) {
                     rewrite(rows);
                 }
@@ -807,6 +843,7 @@ mod terminal {
                     // way to the host and never passes for an arrow key.
                     if let Some(step) = mouse::wheel_step(&event) {
                         last_key = Instant::now();
+                        host.seen();
                         let (steps, rest) =
                             mouse::drain_wheel(step, || next_event(&mut None, Duration::ZERO))?;
                         kept = rest;
@@ -819,9 +856,15 @@ mod terminal {
                         Event::FocusLost => focused = Some(false),
                         Event::Key(_) | Event::Paste(_) => {
                             last_key = Instant::now();
+                            host.seen();
                             select.borrow_mut().cancel();
                         }
-                        Event::Mouse(_) => last_key = Instant::now(),
+                        Event::Mouse(m) => {
+                            last_key = Instant::now();
+                            if matches!(m.kind, event::MouseEventKind::Down(_)) {
+                                host.seen();
+                            }
+                        }
                         _ => {}
                     }
                     return Ok(match event {

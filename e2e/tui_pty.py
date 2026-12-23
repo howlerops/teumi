@@ -2,7 +2,7 @@
 """Drive the terminal app under a pty for e2e T1 (run by run.mjs, python3 -I).
 
 Config (JSON file path in argv[1]): bin, serve_bin, url, home, cwd, out,
-mode (t1 default, t2, t3, t4, t4b, t5, t6, t7, t7b) and marks (a directory for progress markers the
+mode (t1 default, t2, t3, t4, t4b, t5, t6, t7, t7b, t8) and marks (a directory for progress markers the
 Node side waits on in t4).
 Starts `teumi-app-tui --provider mock --approval-mode ask` with TEUMI_BIN and TEUMI_URL set and
 HOME private, then: waits until it is ready, types a task, waits for the
@@ -83,7 +83,10 @@ def pump(seconds):
 # The first answer of an approval, the first-run page, and the empty message box.
 ASKS = "yesthisonce"
 FIRST_RUN = "useanapikey"
-EMPTY = ("What should we work on?", "Ask for the next change", "Add something while it works")
+EMPTY = (
+    "What should we work on?", "Ask for the next change", "Add something while it works",
+    "Say what to do instead",  # after a turn you stopped
+)
 
 
 def recent():
@@ -124,6 +127,11 @@ def wait_approval(timeout):
         if ASKS in recent():
             return True
     return False
+
+
+def told(since=0):
+    """What the app told the terminal about its work (OSC 7501), in order."""
+    return [m.decode() for m in re.findall(rb"\x1b\]7501;([^\x07\x1b]*)\x1b\\", buf[since:])]
 
 
 def mark(name):
@@ -188,7 +196,7 @@ if res["connected"]:
 
 mode = res["mode"]
 reaped = None
-if res["connected"] and mode in ("t1", "t2", "t3"):
+if res["connected"] and mode in ("t1", "t2", "t3", "t8"):
     os.write(fd, b"e2e tui task\r")
     res["sent"].append("task")
     res["approval"] = wait_approval(60)
@@ -234,6 +242,20 @@ if mode == "t3" and res["approval"]:
         reaped = reaped_status  # the app exited on its own: keep its status
     res["alive_after_first"] = done == 0
     res["interrupt_tail"] = text()[-600:]
+
+if mode == "t8" and res["approval"]:
+    # Allowed for the rest of the run, the turn runs to its end.
+    pump(0.5)
+    at = len(buf)
+    os.write(fd, b"a")
+    res["sent"].append("a")
+    res["done"] = wait_for(lambda: "state=done:app=teumi" in told(at), 60)
+    pump(0.5)
+    res["told_turn"] = told(at)
+    at = len(buf)
+    os.write(fd, b"x")
+    pump(0.5)
+    res["told_back"] = told(at)
 
 if mode == "t4" and res["connected"]:
     # Ctrl+J inside a draft adds a line; the draft is submitted as one task.
@@ -368,11 +390,13 @@ if mode == "t7b" and res["connected"]:
     os.kill(pid, signal.SIGTSTP)
     res["stopped"] = wait_for(stopped, 5)
     res["off_on_stop"] = all(m in buf[at:] for m in MOUSE_OFF)
+    res["told_on_stop"] = told(at)
     at = len(buf)
     screen.reset()  # the shell draws over the app's screen meanwhile
     os.kill(pid, signal.SIGCONT)
     res["redrawn"] = wait_for(lambda: ready() and composer() in EMPTY, 10)
     res["on_again"] = all(m in buf[at:] for m in MOUSE_ON)
+    res["told_again"] = told(at)
     at = len(buf)
     os.kill(pid, signal.SIGTERM)
     res["off_on_term"] = wait_for(lambda: all(m in buf[at:] for m in MOUSE_OFF), 10)
@@ -411,6 +435,7 @@ pump(1.0)
 res["mouse_left_on"] = [
     m.decode()[1:] for m in MOUSE_ON if buf.rfind(m) > buf.rfind(m[:-1] + b"l")
 ]
+res["told"] = told()
 res["resume_line"] = "--session" in text()
 res["tail"] = text()[-2500:]
 
