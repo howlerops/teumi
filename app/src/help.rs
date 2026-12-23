@@ -126,6 +126,46 @@ pub fn bindings() -> Vec<Binding> {
             expect: || Routed::Nav(NavStep::Attach(session_id())),
         },
         Binding {
+            label: "n / enter (diff)",
+            what: "pins a note on the selected line",
+            key: Key::Char('n'),
+            chord: false,
+            alt: false,
+            facts: || with(|f| f.screen = Screen::Diff),
+            draft: "",
+            expect: || Routed::Nav(NavStep::OpenForm(FormKind::DiffNote)),
+        },
+        Binding {
+            label: "d (diff)",
+            what: "takes the selected line's note off",
+            key: Key::Char('d'),
+            chord: false,
+            alt: false,
+            facts: || with(|f| f.screen = Screen::Diff),
+            draft: "",
+            expect: || Routed::Nav(NavStep::DiffDelete),
+        },
+        Binding {
+            label: "s (diff)",
+            what: "sends the notes to the agent and returns to chat",
+            key: Key::Char('s'),
+            chord: false,
+            alt: false,
+            facts: || with(|f| f.screen = Screen::Diff),
+            draft: "",
+            expect: || Routed::Nav(NavStep::DiffSend),
+        },
+        Binding {
+            label: "] / [ (diff)",
+            what: "the next and the previous file",
+            key: Key::Char(']'),
+            chord: false,
+            alt: false,
+            facts: || with(|f| f.screen = Screen::Diff),
+            draft: "",
+            expect: || Routed::Nav(NavStep::DiffFile(1)),
+        },
+        Binding {
             label: "ctrl+v",
             what: "paste an image from the clipboard as a chip for the next message",
             key: Key::Char('v'),
@@ -679,7 +719,12 @@ pub fn tab_lines(tab: HelpTab) -> Vec<String> {
             // The list screens' keys come last, as they always have.
             let (list_keys, keys): (Vec<Binding>, Vec<Binding>) = bindings()
                 .into_iter()
-                .partition(|b| matches!((b.facts)().screen, Screen::Automations | Screen::Tasks));
+                .partition(|b| {
+                    matches!(
+                        (b.facts)().screen,
+                        Screen::Automations | Screen::Tasks | Screen::Diff
+                    )
+                });
             let mut lines: Vec<String> =
                 keys.iter().map(|b| format!("{}   {}", b.label, b.what)).collect();
             lines.extend(HOST_BINDINGS.iter().map(|(label, what)| format!("{label}   {what}")));

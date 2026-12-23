@@ -287,3 +287,80 @@ async fn a_pause_holds_the_run_until_it_is_lifted_or_stopped() {
         .await;
     assert!(!handle.live_state().paused);
 }
+
+/// `/review` reads the change itself, asks a fresh context about it, and puts
+/// the findings, ranked, into the conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_review_puts_ranked_findings_into_the_conversation() {
+    let (server, mut client, session, model) = started(vec![
+        text_turn("started"),
+        text_turn("VERDICT: NEEDS_FIX\nP2 a:2 - late. Fix: sort.\nP1 a:1 - wrong. Fix: 2."),
+        text_turn("fixed"),
+    ])
+    .await;
+    let handle = server.server.state.hub.handle(&session).unwrap();
+    let dir = handle.working_dir();
+    let out = std::process::Command::new("sh")
+        .args(["-ec", "git init -q; echo one > a"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let review = |what: &str| Payload::Review {
+        session_id: session,
+        what: what.into(),
+    };
+    client.send(review("nope")).await;
+    let refused = client
+        .recv_until(|p| matches!(p, Payload::Error { .. }))
+        .await;
+    assert!(error_text(&refused.payload).contains("`nope`"));
+
+    client
+        .send(Payload::DiffReq {
+            session_id: session,
+            what: String::new(),
+        })
+        .await;
+    let shown = client
+        .recv_until(|p| matches!(p, Payload::Diff { .. }))
+        .await;
+    assert!(
+        matches!(&shown.payload, Payload::Diff { title, diff, cut: false }
+        if title == "uncommitted changes" && diff.contains("+one"))
+    );
+
+    client.send(review("security mind the ones")).await;
+    let note = client
+        .recv_until(|p| matches!(p, Payload::Note { .. }))
+        .await;
+    assert!(matches!(&note.payload, Payload::Note { text }
+        if text == "security review started: uncommitted changes"));
+    let said = client
+        .recv_until(|p| {
+            matches!(p, Payload::Event { event: SessionEvent::Message { message, .. } }
+                if message.content.starts_with("[review finished] uncommitted changes"))
+        })
+        .await;
+    let Payload::Event {
+        event: SessionEvent::Message { message, .. },
+    } = said.payload
+    else {
+        unreachable!()
+    };
+    assert!(message
+        .content
+        .contains("1. **P1** `a:1` wrong. Fix: 2.\n2. **P2** `a:2`"));
+    let asked = &model.requests()[1];
+    assert!(asked.system.contains("security problems it introduces"));
+    assert_eq!(asked.messages.len(), 1, "it does not see the conversation");
+    let text = &asked.messages[0].content;
+    assert!(text.contains("+one") && text.contains("mind the ones"));
+
+    client.send(submit(session, "fix 1")).await;
+    client
+        .recv_until(|p| matches!(p, Payload::TurnDone { .. }))
+        .await;
+    let last = &model.requests()[2];
+    assert!(last.messages[2].content.contains("1. **P1**"));
+}

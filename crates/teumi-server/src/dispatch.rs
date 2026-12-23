@@ -369,6 +369,8 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Btw { session_id, .. }
         | Payload::Recap { session_id }
         | Payload::Subtask { session_id, .. }
+        | Payload::Review { session_id, .. }
+        | Payload::DiffReq { session_id, .. }
         | Payload::Pause { session_id, .. } => {
             if own(session_id) {
                 Ok(Owner)
@@ -440,6 +442,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::RewindPoints { .. }
         | Payload::Rewound { .. }
         | Payload::BtwAnswer { .. }
+        | Payload::Diff { .. }
         | Payload::HandoffReady { .. }
         | Payload::PauseChanged { .. }
         | Payload::Reloaded { .. }
@@ -925,6 +928,24 @@ async fn dispatch_frame(
                 Err(text) => error(request_id, text),
             };
             send(ctx, answer);
+        }
+        Payload::Review { session_id, what } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::side::review(&state, session_id, &what).await },
+            );
+        }
+        Payload::DiffReq { session_id, what } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::side::diff(&state, session_id, &what).await },
+            );
         }
         Payload::Pause { session_id, paused } => {
             let done = match state.hub.handle(&session_id) {
@@ -2994,6 +3015,9 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Handoff { .. } => "handoff",
         Payload::HandoffReady { .. } => "handoff_ready",
         Payload::Subtask { .. } => "subtask",
+        Payload::Review { .. } => "review",
+        Payload::DiffReq { .. } => "diff_req",
+        Payload::Diff { .. } => "diff",
         Payload::Pause { .. } => "pause",
         Payload::PauseChanged { .. } => "pause_changed",
         Payload::SkillsReq { .. } => "skills_req",
@@ -3844,6 +3868,22 @@ mod tests {
                 [false, true, false, false],
             ),
             (
+                "review",
+                Payload::Review {
+                    session_id: own,
+                    what: text(),
+                },
+                [false, true, false, false],
+            ),
+            (
+                "diff_req",
+                Payload::DiffReq {
+                    session_id: own,
+                    what: text(),
+                },
+                [false, true, false, false],
+            ),
+            (
                 "pause",
                 Payload::Pause {
                     session_id: own,
@@ -3925,6 +3965,8 @@ mod tests {
         "recap",
         "handoff",
         "subtask",
+        "review",
+        "diff_req",
         "pause",
         "skills_req",
         "set_skill_hidden",

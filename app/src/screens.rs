@@ -31,6 +31,10 @@ use teumi_mobile_core::view::{
     TASKS_TITLE_LABEL, TASK_FORM_HINT, TASK_MERGE_LABEL, TASK_NEW_LABEL,
 };
 
+use crate::diff::{
+    DiffTone, DIFF_DELETE_LABEL, DIFF_FORM_HINT, DIFF_HINT, DIFF_NEXT_LABEL, DIFF_NOTE_LABEL,
+    DIFF_SEND_LABEL, DIFF_TITLE,
+};
 use crate::help::{HELP_TABS, HELP_VISIBLE};
 use crate::nav::{FormKind, NavStep, NavView, PickerRow, Screen};
 use teumi_mobile_core::view::REMOVE_LABEL;
@@ -251,6 +255,15 @@ fn chat_frame(
                 )
             }
         }))
+        .child(when(move || nav.with(|n| n.screen == Screen::Diff), {
+            let actions = actions.clone();
+            move || {
+                ui::screen(
+                    scaffold(nav, actions.clone(), DIFF_TITLE),
+                    diff_body(nav, window_h, actions.clone()),
+                )
+            }
+        }))
         .child(when(move || nav.with(|n| n.screen == Screen::Help), {
             let actions = actions.clone();
             move || {
@@ -334,6 +347,140 @@ fn automations_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) ->
         }))
         .child(form_body(nav, actions.clone()))
         .child(confirm_line(nav, actions))
+}
+
+/// The window less this is the diff's height on the web: its header, the
+/// status caption, the title line, the controls and an open note.
+const DIFF_CHROME_H: f32 = 300.0;
+
+/// The diff screen (`/diff`): what the change is, its rows with the notes
+/// pinned under them, and the note being written.
+fn diff_body(
+    nav: Signal<NavView>,
+    window_h: Signal<f32>,
+    actions: UnboundedSender<UiAction>,
+) -> impl IntoElement {
+    let list_ref = element_ref();
+    let applied = std::cell::Cell::new(0u64);
+    effect(move || {
+        let (scroll, at) = nav.with(|n| (n.diff.scroll, n.diff.at));
+        if applied.replace(scroll) != scroll {
+            list_ref.scroll_to_index(at as u32, Percentage(0.5), Points(0.0), false);
+        }
+    });
+    let rows = virtual_list(move || nav.with(|n| n.diff.lines.len()), {
+        let actions = actions.clone();
+        move |at: nsh_core::element::Position| diff_line(nav, at, actions.clone())
+    })
+    .element_ref(&list_ref)
+    .estimated_item_size(px(if WEB_CONTROLS { 20.0 } else { 16.0 }))
+    .h(move || {
+        let window = window_h.get();
+        // The terminal's layout takes what the lines around it leave.
+        px(if WEB_CONTROLS { (window - DIFF_CHROME_H).max(200.0) } else { window })
+    });
+    let confirm_actions = actions.clone();
+    let form_actions = actions.clone();
+    view()
+        .flex_col()
+        .when(!WEB_CONTROLS, |v| v.size_full())
+        .child(
+            text(move || nav.with(|n| format!("{DIFF_TITLE}: {}", n.diff.title)))
+                .text_color(move || token_ink(style_token(Style::Bold))),
+        )
+        .child(when(
+            move || nav.with(|n| n.diff.message.is_some()),
+            move || {
+                text(move || nav.with(|n| n.diff.message.clone().unwrap_or_default()))
+                    .text_color(muted())
+            },
+        ))
+        .child(rows)
+        .child(when(
+            move || nav.with(|n| n.form.is_some()),
+            move || {
+                if WEB_CONTROLS {
+                    ui_screens::form_card(nav, form_actions.clone()).into_element()
+                } else {
+                    form_body(nav, form_actions.clone()).into_element()
+                }
+            },
+        ))
+        .child(when(
+            move || nav.with(|n| n.form.is_none() && n.confirm.is_none()),
+            move || {
+                if WEB_CONTROLS {
+                    diff_controls(nav, actions.clone()).into_element()
+                } else {
+                    text(DIFF_HINT).text_color(muted()).into_element()
+                }
+            },
+        ))
+        .child(confirm_line(nav, confirm_actions))
+}
+
+/// One line of the diff. The selected row is on the accent band; a tap on the
+/// web selects.
+fn diff_line(
+    nav: Signal<NavView>,
+    at: nsh_core::element::Position,
+    actions: UnboundedSender<UiAction>,
+) -> AnyElement {
+    let tone = move || nav.with(|n| n.diff.lines.get(at.index()).map(|l| l.tone));
+    let line = text(move || {
+        nav.with(|n| n.diff.lines.get(at.index()).map(|l| l.text.clone()).unwrap_or_default())
+    })
+    .text_color(move || {
+        token_ink(style_token(match tone() {
+            Some(DiffTone::File) => Style::Bold,
+            Some(DiffTone::Dim) => Style::Meta,
+            Some(DiffTone::Added) => Style::Added,
+            Some(DiffTone::Removed) => Style::Removed,
+            Some(DiffTone::Note) => Style::Warning,
+            Some(DiffTone::Plain) | None => Style::Plain,
+        }))
+    });
+    let selected = move || nav.with(|n| n.diff.at == at.index());
+    if !WEB_CONTROLS {
+        return view()
+            .w_full()
+            .style_when(selected, |s| s.bg(tok("accent")))
+            .child(line)
+            .into_element();
+    }
+    view()
+        .w_full()
+        .role(AccessibilityRole::Button)
+        .style_when(selected, |s| s.bg(tok("accent")))
+        .on_press(move || {
+            if let Some(row) = nav.with(|n| n.diff.lines.get(at.index()).map(|l| l.row)) {
+                let _ = actions.send(UiAction::Nav(NavStep::DiffSelect(row)));
+            }
+        })
+        .child(line.font_family(MONO_STACK).text_size(px(13.0)))
+        .into_element()
+}
+
+/// The web's controls: a note on the selected line, its removal, the next
+/// file, and the send once there is something to send.
+fn diff_controls(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
+    let control = move |label, step: NavStep, shown: fn(&NavView) -> bool| {
+        let actions = actions.clone();
+        when(
+            move || nav.with(shown),
+            move || tap(label, actions.clone(), UiAction::Nav(step.clone())),
+        )
+    };
+    let any: fn(&NavView) -> bool = |n| !n.diff.lines.is_empty();
+    let noted: fn(&NavView) -> bool =
+        |n| n.diff.lines.get(n.diff.at + 1).is_some_and(|l| l.tone == DiffTone::Note);
+    view()
+        .flex_row()
+        .flex_wrap()
+        .child(control(DIFF_NOTE_LABEL, NavStep::OpenForm(FormKind::DiffNote), any))
+        .child(control(DIFF_DELETE_LABEL, NavStep::DiffDelete, noted))
+        .child(control(DIFF_NEXT_LABEL, NavStep::DiffFile(1), any))
+        .child(control(DIFF_SEND_LABEL, NavStep::DiffSend, |n| n.diff.notes > 0))
 }
 
 /// The tasks screen (`/tasks`, `/worktree`): the filter, the rows (title,
@@ -517,6 +664,7 @@ fn form_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl I
                 text(move || {
                     nav.with(|n| match n.form.as_ref().map(|f| f.kind) {
                         Some(FormKind::Automation) => AUTOMATION_FORM_HINT,
+                        Some(FormKind::DiffNote) => DIFF_FORM_HINT,
                         _ => TASK_FORM_HINT,
                     })
                     .to_string()

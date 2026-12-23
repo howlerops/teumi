@@ -255,6 +255,10 @@ pub enum UiAction {
     Recap,
     Handoff(Option<String>),
     Subtask(String),
+    /// `/review [security] [target] [note]`, as typed after the command.
+    Review(String),
+    /// `/diff`: read a change for the diff screen (`NavStep::OpenDiff` asks).
+    Diff(String),
     Pause,
     /// `/exit`, `/quit`, `/q`: leave the app. The host sets the quit flag
     /// ([`quit_requested`]) and the terminal loop exits; never sent on.
@@ -1150,6 +1154,7 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
             };
         }
         Screen::Automations | Screen::Tasks => return route_list_screen_key(key, facts),
+        Screen::Diff => return route_diff_key(key, facts),
         Screen::Cloud => {
             // The masked token entry and the branch field have the DOM focus
             // and take their own keys (the composer passes them through).
@@ -1234,14 +1239,7 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
 fn route_list_screen_key(key: Key, facts: &KeyFacts) -> Routed {
     use crate::nav::FormKind;
     if facts.form_open {
-        return match key {
-            Key::Escape => Routed::Nav(NavStep::FormCancel),
-            Key::Enter => Routed::Nav(NavStep::FormEnter),
-            Key::Tab => Routed::Nav(NavStep::FormNext),
-            Key::Backspace => Routed::Nav(NavStep::FormBack),
-            Key::Char(c) => Routed::Nav(NavStep::FormChar(c)),
-            _ => Routed::Ignored,
-        };
+        return route_form_key(key);
     }
     let automations = facts.screen == Screen::Automations;
     let tasks = facts.screen == Screen::Tasks;
@@ -1273,6 +1271,43 @@ fn route_list_screen_key(key: Key, facts: &KeyFacts) -> Routed {
         Key::Char(c) => Routed::Nav(NavStep::Filter(c)),
         _ => Routed::Ignored,
     }
+}
+
+/// The keys while an inline form is open.
+fn route_form_key(key: Key) -> Routed {
+    match key {
+        Key::Escape => Routed::Nav(NavStep::FormCancel),
+        Key::Enter => Routed::Nav(NavStep::FormEnter),
+        Key::Tab => Routed::Nav(NavStep::FormNext),
+        Key::Backspace => Routed::Nav(NavStep::FormBack),
+        Key::Char(c) => Routed::Nav(NavStep::FormChar(c)),
+        _ => Routed::Ignored,
+    }
+}
+
+/// The diff screen: move by line, page or file, and keep notes.
+fn route_diff_key(key: Key, facts: &KeyFacts) -> Routed {
+    const PAGE: isize = SCROLL_PAGE as isize;
+    /// More rows than a diff has.
+    const EDGE: isize = 1 << 30;
+    if facts.form_open {
+        return route_form_key(key);
+    }
+    Routed::Nav(match key {
+        Key::Escape | Key::Char('q') => NavStep::Back,
+        Key::Up | Key::Char('k') => NavStep::Move(-1),
+        Key::Down | Key::Char('j') => NavStep::Move(1),
+        Key::PageUp => NavStep::Move(-PAGE),
+        Key::PageDown | Key::Char(' ') => NavStep::Move(PAGE),
+        Key::Home => NavStep::Move(-EDGE),
+        Key::End => NavStep::Move(EDGE),
+        Key::Char(']') | Key::Tab => NavStep::DiffFile(1),
+        Key::Char('[') | Key::BackTab => NavStep::DiffFile(-1),
+        Key::Enter | Key::Char('n') => NavStep::OpenForm(crate::nav::FormKind::DiffNote),
+        Key::Char('d') => NavStep::DiffDelete,
+        Key::Char('s') => NavStep::DiffSend,
+        _ => return Routed::Ignored,
+    })
 }
 
 /// The plan answer for `approve`. A revise carries the trimmed draft as its
@@ -1664,7 +1699,7 @@ pub fn style_of(entry: &TranscriptEntry) -> Style {
 /// `text` as this target can draw it: the terminal takes it without tabs
 /// and control characters ([`teumi_view::terminal_text`]), before it is
 /// wrapped; the browser takes it as it is.
-fn shown(text: &str) -> String {
+pub(crate) fn shown(text: &str) -> String {
     if WEB_CONTROLS {
         text.to_string()
     } else {
@@ -2626,6 +2661,9 @@ impl Host {
             Screen::Chat if self.tool_panel.is_some() => self.tools_step(ToolsStep::Move(-rows)),
             Screen::Chat | Screen::Agent => self.scroll(ScrollStep::Lines(rows)),
             Screen::Help => self.nav_step(NavStep::HelpScroll(-rows)),
+            Screen::Diff if !self.nav.confirming() && !self.nav.form_open() => {
+                self.nav_step(NavStep::Move(-rows))
+            }
             Screen::Sessions
             | Screen::Settings
             | Screen::Models

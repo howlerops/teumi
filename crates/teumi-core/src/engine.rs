@@ -620,7 +620,11 @@ const REVIEW_LIST_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// or exits non-zero. Output past `cap` bytes stops the producer and returns
 /// `cap + 1` bytes, so the caller can tell the output was cut.
 /// Stdout is read incrementally so a huge output is never buffered whole.
-async fn git_stdout(dir: &std::path::Path, args: &[&str], cap: usize) -> Option<Vec<u8>> {
+pub(crate) async fn git_stdout(
+    dir: &std::path::Path,
+    args: &[&str],
+    cap: usize,
+) -> Option<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     let mut child = tokio::process::Command::new("git")
         .args(args)
@@ -713,13 +717,20 @@ async fn committed_paths_since(dir: &std::path::Path, head: &str) -> Vec<String>
 }
 
 async fn git_diff_text(dir: &std::path::Path) -> Option<String> {
+    working_diff(dir, REVIEW_DIFF_MAX_BYTES)
+        .await
+        .map(truncate_review_diff)
+}
+
+/// [`git_diff_text`] without its marker: about `cap` bytes of tracked changes,
+/// then the new files.
+pub(crate) async fn working_diff(dir: &std::path::Path, cap: usize) -> Option<String> {
     let read = async {
-        let tracked =
-            match git_stdout(dir, &["diff", "--no-color", "HEAD"], REVIEW_DIFF_MAX_BYTES).await {
-                Some(text) => text,
-                // No HEAD yet (a repository without commits): plain diff.
-                None => git_stdout(dir, &["diff", "--no-color"], REVIEW_DIFF_MAX_BYTES).await?,
-            };
+        let tracked = match git_stdout(dir, &["diff", "--no-color", "HEAD"], cap).await {
+            Some(text) => text,
+            // No HEAD yet (a repository without commits): plain diff.
+            None => git_stdout(dir, &["diff", "--no-color"], cap).await?,
+        };
         let mut text = String::from_utf8_lossy(&tracked).into_owned();
         let listing = git_stdout(
             dir,
@@ -749,10 +760,7 @@ async fn git_diff_text(dir: &std::path::Path) -> Option<String> {
         }
         Some(text)
     };
-    let text = tokio::time::timeout(REVIEW_DIFF_TIMEOUT, read)
-        .await
-        .ok()??;
-    Some(truncate_review_diff(text))
+    tokio::time::timeout(REVIEW_DIFF_TIMEOUT, read).await.ok()?
 }
 
 /// Finish-gate bound: verification feedback rounds before the run may end

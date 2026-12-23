@@ -9,7 +9,7 @@
 //! [`SlashSpec::aliases`]; the TUI-only words are listed, with reasons, in
 //! the test `every_tui_catalog_command_is_shared_or_tui_only`.
 //!
-//! The canned task text that `/review`, `/plan <task>` and `/learn`
+//! The canned task text that `/plan <task>` and `/learn`
 //! submit also lives here, so every client sends the same words.
 
 /// One slash command.
@@ -246,9 +246,16 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "review",
-        usage: "/review",
-        about: "review the working diff",
+        usage: "/review [security] [pull request, branch or commit]",
+        about: "a reviewer in a fresh context ranks what is wrong; bare: the uncommitted changes, or the branch",
         aliases: &["code-review"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
+        name: "diff",
+        usage: "/diff [pull request, branch or commit]",
+        about: "read a change here, pin notes on its lines and send them; bare: the uncommitted changes, or the branch",
+        aliases: &[],
         scope: Scope::Session,
     },
     SlashSpec {
@@ -400,8 +407,6 @@ pub fn suggestions(token: &str) -> Vec<&'static str> {
 // byte-identical to the TUI's.
 // ---------------------------------------------------------------------------
 
-/// `/review`: the review task (findings only, nothing fixed).
-pub const REVIEW_TASK: &str = "Review the working tree: run `git diff` (and `git status`), then report findings only \u{2014} bugs, risks, and gaps, each with file:line references. Do not fix anything.";
 /// The suffix `/plan <task>` appends to the task.
 pub const PLAN_SUFFIX: &str = "(Plan first: produce a concrete, step-by-step plan with file references. Do NOT edit any files yet \u{2014} wait for approval.)";
 
@@ -719,11 +724,7 @@ mod tests {
     #[test]
     fn canned_prompts_match_the_old_tui_text() {
         // Literal copies of the old TUI's task text (crates/modron-tui/src/
-        // lib.rs, CodeReview / Plan / Learn arms, ~2570-2715).
-        assert_eq!(
-            REVIEW_TASK,
-            "Review the working tree: run `git diff` (and `git status`), then report findings only \u{2014} bugs, risks, and gaps, each with file:line references. Do not fix anything."
-        );
+        // lib.rs, Plan / Learn arms, ~2570-2715).
         assert_eq!(
             plan_task("add tests"),
             "add tests\n\n(Plan first: produce a concrete, step-by-step plan with file references. Do NOT edit any files yet \u{2014} wait for approval.)"

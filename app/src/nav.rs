@@ -77,6 +77,8 @@ pub enum Screen {
     /// Task sessions (`/tasks`, `/worktree`): the list, the inline create
     /// form, attach, and the inline merge confirmation.
     Tasks,
+    /// A change's diff (`/diff`), with notes to pin on its lines.
+    Diff,
     /// A list of values (`/mode`, `/sandbox`, `/effort`, `/agent`, `/theme`,
     /// or their Settings rows): type to filter, Enter applies and closes.
     Picker,
@@ -97,6 +99,18 @@ pub enum NavStep {
     Open(Screen),
     /// Open the agent screen for a sub-agent id (Chat only).
     OpenAgent(String),
+    /// `/diff [what]`: open the diff screen and ask for that change.
+    OpenDiff(String),
+    /// A tap on a line of the diff: select its row.
+    DiffSelect(usize),
+    /// The next (1) or the previous (-1) file of the diff.
+    DiffFile(isize),
+    /// Takes the note off the selected row.
+    DiffDelete,
+    /// Sends the notes to the agent and returns to the chat.
+    DiffSend,
+    /// The unsent notes may go: leave the diff.
+    DiffLeave,
     /// Esc with no filter text: back one screen (never past Chat).
     Back,
     /// Esc with filter text: clear the filter first.
@@ -451,6 +465,8 @@ pub enum FormKind {
     Automation,
     /// The task title.
     Task,
+    /// The note on the selected line of a diff.
+    DiffNote,
 }
 
 impl FormKind {
@@ -460,6 +476,7 @@ impl FormKind {
                 vec![AUTOMATION_NAME_LABEL, AUTOMATION_PROMPT_LABEL, AUTOMATION_INTERVAL_LABEL]
             }
             FormKind::Task => vec![TASK_TITLE_LABEL],
+            FormKind::DiffNote => vec![crate::diff::DIFF_NOTE_LABEL],
         }
     }
 }
@@ -717,6 +734,8 @@ pub struct NavView {
     pub tasks_total: usize,
     /// The end of the selected background command's output.
     pub job_output: Vec<String>,
+    /// The diff on show.
+    pub diff: crate::diff::DiffPane,
     /// The inline form, while one is open.
     pub form: Option<FormView>,
     /// The snapshot's last note (a task's status or merge result) while it
@@ -862,6 +881,7 @@ pub struct Nav {
     /// The `/rewind` rows, and the line above them.
     rewinds: Vec<RewindRowView>,
     rewind_note: String,
+    diff: crate::diff::DiffState,
     /// When the last task status refresh was asked for (Tasks only).
     task_refresh_at: Option<Instant>,
     /// How many task rows the refreshes so far have been asked to cover.
@@ -1085,6 +1105,7 @@ impl Nav {
     /// then keeps the selection inside the list it now shows.
     pub fn observe(&mut self, snapshot: &ViewModelSnapshot) {
         self.last_error = snapshot.last_error.clone();
+        self.diff.observe(snapshot.diff_seq, snapshot.diff.as_ref());
         self.all = snapshot
             .sessions
             .iter()
@@ -1258,9 +1279,10 @@ impl Nav {
             .collect()
     }
 
-    /// Whether an inline form is open on the automations or tasks screen.
+    /// Whether an inline form is open on the automations, tasks or diff screen.
     pub fn form_open(&self) -> bool {
-        self.form.is_some() && matches!(self.top(), Screen::Automations | Screen::Tasks)
+        self.form.is_some()
+            && matches!(self.top(), Screen::Automations | Screen::Tasks | Screen::Diff)
     }
 
     /// Whether the Tasks screen is on top.
@@ -1513,6 +1535,7 @@ impl Nav {
             Screen::Settings => self.settings.len(),
             Screen::Automations => self.visible_automations().len(),
             Screen::Tasks => self.visible_tasks().len(),
+            Screen::Diff => self.diff.len(),
             Screen::Picker => self.visible_picker().len(),
             Screen::Cloud => 0,
             Screen::CloudRepos => self.cloud.repos.len(),
@@ -1535,6 +1558,7 @@ impl Nav {
     fn leave_to_chat(&mut self) {
         self.setup = None;
         self.stack.clear();
+        self.diff.close();
         self.picker = None;
         self.filter.clear();
         self.selected = 0;
@@ -1585,6 +1609,11 @@ impl Nav {
                 }
                 self.leave_to_chat();
                 vec![UiAction::CreateTask(title)]
+            }
+            FormKind::DiffNote => {
+                self.form = None;
+                self.diff.set_note(self.selected, &form.values[0]);
+                Vec::new()
             }
         }
     }
@@ -1684,6 +1713,40 @@ impl Nav {
                     self.push(Screen::Agent);
                 }
             }
+            NavStep::OpenDiff(what) => {
+                if self.top() != Screen::Diff {
+                    self.push(Screen::Diff);
+                }
+                self.selected = 0;
+                self.diff.open();
+                return vec![UiAction::Diff(what)];
+            }
+            NavStep::DiffSelect(row) if self.top() == Screen::Diff && self.form.is_none() => {
+                self.selected = row.min(self.list_len().saturating_sub(1));
+            }
+            NavStep::DiffFile(delta) if self.top() == Screen::Diff => {
+                self.selected = self.diff.file_from(self.selected, delta);
+                self.diff.reveal();
+            }
+            NavStep::DiffDelete if self.top() == Screen::Diff => {
+                self.diff.set_note(self.selected, "");
+            }
+            NavStep::DiffSend if self.top() == Screen::Diff => {
+                if let Some(message) = self.diff.message() {
+                    self.leave_to_chat();
+                    return vec![UiAction::Send(message)];
+                }
+            }
+            NavStep::DiffLeave if self.top() == Screen::Diff => {
+                self.diff.close();
+                return self.apply(NavStep::Back);
+            }
+            NavStep::Back if self.top() == Screen::Diff && self.diff.has_notes() => {
+                self.pending = Some(Pending {
+                    text: self.diff.drop_question(),
+                    actions: vec![UiAction::Nav(NavStep::DiffLeave)],
+                });
+            }
             NavStep::Back => {
                 if self.top() == Screen::Agent {
                     self.agent_id = None;
@@ -1724,6 +1787,9 @@ impl Nav {
                 let last = self.list_len().saturating_sub(1) as isize;
                 self.selected = (self.selected as isize + delta).clamp(0, last) as usize;
                 let mut actions: Vec<UiAction> = self.status_for_selected().into_iter().collect();
+                if self.top() == Screen::Diff {
+                    self.diff.reveal();
+                }
                 // Past the rows the refreshes covered so far: ask for the next batch.
                 if self.top() == Screen::Tasks && self.selected >= self.task_covered {
                     actions.push(UiAction::RefreshTaskStatuses);
@@ -1735,10 +1801,16 @@ impl Nav {
             NavStep::OpenForm(kind) => {
                 let fits = matches!(
                     (kind, self.top()),
-                    (FormKind::Automation, Screen::Automations) | (FormKind::Task, Screen::Tasks)
-                );
+                    (FormKind::Automation, Screen::Automations)
+                        | (FormKind::Task, Screen::Tasks)
+                        | (FormKind::DiffNote, Screen::Diff)
+                ) && (kind != FormKind::DiffNote || !self.diff.is_empty());
                 if fits {
-                    self.form = Some(Form::new(kind));
+                    let mut form = Form::new(kind);
+                    if kind == FormKind::DiffNote {
+                        form.values[0] = self.diff.note(self.selected).to_string();
+                    }
+                    self.form = Some(form);
                     self.form_error = None;
                 }
             }
@@ -2223,6 +2295,10 @@ impl Nav {
             picker: picker_all.into_iter().skip(picker_start).take(PICKER_SLOTS).collect(),
             theme: self.theme,
             theme_change: self.theme_change,
+            diff: match self.top() {
+                Screen::Diff => self.diff.pane(self.selected, self.last_error.as_deref()),
+                _ => crate::diff::DiffPane::default(),
+            },
             help_tab: self.help_tab,
             help_rows: help::rows_for(self.help_tab),
             help_scroll: self.help_scroll.min(self.help_max_scroll()),

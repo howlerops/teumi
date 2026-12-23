@@ -698,3 +698,24 @@ All additive.
 On a tunnel all of them are Owner-only and refused on a share link, but for
 `Handoff`, which is refused for every role like `new_session`: a tunnel serves
 one session.
+
+## 19. Review and diff
+
+All additive. `what` names a change as the user types it: a pull request
+(`#12`, `12` or its URL), a branch (against the commit it left the default
+branch at), a commit, or a range. Nothing: the uncommitted changes and new
+files, or the branch when there are none.
+
+- `Review { session_id, what }` starts a reviewer with a fresh context on that
+  change. `what` may start with `security`, and may end with a note for the
+  reviewer. Answered by a `Note`, or by an `Error` when there is no such change.
+  It works like a `Subtask` (section 18): a swarm row, and a result that joins
+  the conversation as a message, here one that starts with `[review finished]`
+  and numbers the findings, the worst first. A change that is not checked out is
+  read in a worktree of its own, where the reviewer runs nothing.
+- `DiffReq { session_id, what }` is answered to the asker by
+  `Diff { title, diff, cut }`: what the change is and its unified diff, up to
+  400 KB; `cut` says that there is more. Effect: the diff screen. The notes a
+  user pins there stay in the client and go out as an ordinary message.
+
+On a tunnel both are Owner-only and refused on a share link.
