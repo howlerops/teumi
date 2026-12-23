@@ -618,7 +618,15 @@ mod tests {
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        // Another process writes it: a test that forks while this one holds the
+        // file open for writing would make running it fail as "text file busy".
+        let text = dir.join(format!("{name}.txt"));
+        std::fs::write(&text, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg(&text)
+            .arg(&path)
+            .status();
+        assert!(copied.unwrap().success());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
