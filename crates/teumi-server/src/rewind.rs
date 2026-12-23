@@ -4,6 +4,7 @@
 use crate::hub::SessionHandle;
 use crate::ServerState;
 use std::sync::Arc;
+use teumi_core::fsguard;
 use teumi_core::rewind::{rewind_points, rewind_to, Rewind, RewindScope};
 use teumi_core::{SessionEvent, SessionId};
 use teumi_protocol::{Payload, RewindPointWire};
@@ -29,7 +30,8 @@ pub async fn point_rows(
     let events = state.store.load(id).await?;
     let dir = crate::dispatch::ensure_session_for(state, id).working_dir();
     // It reads every file the session changed.
-    tokio::task::spawn_blocking(move || rows(&events, &dir))
+    let folder = dir.clone();
+    fsguard::run_within(&folder, fsguard::READ_LIMIT, move || rows(&events, &dir))
         .await
         .map_err(|e| teumi_core::Error::Session(e.to_string()))
 }

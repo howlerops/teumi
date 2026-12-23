@@ -9,7 +9,7 @@
 //! (`EngineConfig::resume_from_event`).
 
 use crate::engine::{prior_state, resolve_inside, PriorState};
-use crate::{b64, SessionEvent, SessionId, SessionStore};
+use crate::{b64, fsguard, SessionEvent, SessionId, SessionStore};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -205,7 +205,15 @@ pub async fn rewind_to(
         return Err(refuse(text));
     }
 
-    let (restores, kept) = plan_restores(&events[index..], working_dir)?;
+    // The files may be on a drive that does not answer: that must cost
+    // neither the caller's thread nor the session.
+    let stalled = |e: fsguard::Stalled| refuse(format!("nothing was rewound: {e}"));
+    let (since, dir) = (events[index..].to_vec(), working_dir.to_path_buf());
+    let (restores, kept) = fsguard::run_within(working_dir, fsguard::READ_LIMIT, move || {
+        plan_restores(&since, &dir)
+    })
+    .await
+    .map_err(stalled)??;
     let changed: Vec<String> = restores.iter().map(|r| r.path.clone()).collect();
     let mut out = Rewind {
         prompt: match &events[index] {
@@ -237,7 +245,11 @@ pub async fn rewind_to(
         if !backups.is_empty() {
             store.append_batch(session_id, &backups).await?;
         }
-        write_all(&restores)?;
+        fsguard::run_within(working_dir, fsguard::WRITE_LIMIT, move || {
+            write_all(&restores)
+        })
+        .await
+        .map_err(|e| refuse(format!("the files may be only partly put back: {e}")))??;
         out.files = changed.clone();
     }
     let note = model_note(&events[index], scope, &changed, &out.kept);

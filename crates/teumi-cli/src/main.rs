@@ -689,8 +689,28 @@ impl Cli {
     }
 }
 
-#[tokio::main]
-async fn main() {
+/// How long a finished process waits for work that is still blocked, such as
+/// a file on a drive that does not answer.
+const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn main() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("error: cannot start the async runtime: {e}");
+            std::process::exit(1);
+        }
+    };
+    runtime.block_on(async_main());
+    // Dropping the runtime would wait for blocked threads for as long as
+    // they are blocked.
+    runtime.shutdown_timeout(SHUTDOWN_WAIT);
+}
+
+async fn async_main() {
     // `teumi app ...` is intercepted before clap: every later argument,
     // including `--` and flags teumi also defines, reaches the app as typed.
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();

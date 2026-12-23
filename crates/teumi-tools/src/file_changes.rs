@@ -48,6 +48,10 @@ const MAX_ROWS: usize = 40;
 const MAX_DIFF_CELLS: usize = 1_000_000;
 /// `git` gets this long to answer; past it the git half is skipped.
 const GIT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long the look at the tree before a command, and the one after it, may
+/// take before the section is left out. Every step in it has its own limit;
+/// this one is for a drive that does not answer.
+pub const LOOK_LIMIT: Duration = Duration::from_secs(10);
 /// The whole after-the-command comparison stops reading files past this.
 const COMPARE_BUDGET: Duration = Duration::from_millis(2500);
 /// Content kept, in all, for paths that were already dirty.
@@ -390,6 +394,10 @@ fn changes_since(
         .unwrap_or(started);
     let touched: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let dirs: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mounts = root
+        .canonicalize()
+        .map(|root| teumi_core::fsguard::network_mounts_below(&root))
+        .unwrap_or_default();
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .hidden(false)
@@ -400,7 +408,9 @@ fn changes_since(
                 .map(|n| n.get().clamp(2, 8))
                 .unwrap_or(4),
         )
-        .filter_entry(|entry| entry.file_name() != ".git");
+        .filter_entry(move |entry| {
+            entry.file_name() != ".git" && !mounts.iter().any(|m| m == entry.path())
+        });
     builder.build_parallel().run(|| {
         Box::new(|entry| {
             let Ok(entry) = entry else {
@@ -941,16 +951,18 @@ fn git_root(dir: &Path) -> Option<PathBuf> {
 /// Paths (relative to the root) that `git status` lists: modified, added,
 /// deleted or untracked. Renames list both sides.
 fn git_dirty(root: &Path) -> Option<HashSet<String>> {
-    let out = git(
-        root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--no-renames",
-        ],
-    )?;
+    // Not into network drives mounted inside the tree.
+    let excludes = teumi_core::fsguard::git_excludes(root);
+    let mut args = vec![
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--no-renames",
+        "--",
+    ];
+    args.extend(excludes.iter().map(String::as_str));
+    let out = git(root, &args)?;
     let mut paths = HashSet::new();
     let mut entries = out.split(|b| *b == 0).filter(|e| !e.is_empty());
     while let Some(entry) = entries.next() {

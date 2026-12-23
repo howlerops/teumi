@@ -85,13 +85,10 @@ impl Tool for ReadMinifiedTool {
         if declared > MAX_INPUT_BYTES {
             return Ok(too_large(declared));
         }
-        use tokio::io::AsyncReadExt;
+        // Blocking on purpose, as in `read`.
+        use std::io::Read as _;
         let mut buf = Vec::new();
-        if let Err(e) = tokio::fs::File::from_std(file)
-            .take(MAX_INPUT_BYTES + 1)
-            .read_to_end(&mut buf)
-            .await
-        {
+        if let Err(e) = file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut buf) {
             return Ok(tool_err(
                 NAME,
                 format!("cannot read {}: {e}", path.display()),

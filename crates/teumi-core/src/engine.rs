@@ -10,6 +10,7 @@ use crate::bitmap_compact;
 use crate::budget::BudgetGovernor;
 use crate::compact;
 use crate::context;
+use crate::fsguard;
 use crate::hooks;
 use crate::parallel::{self, CallClass};
 use crate::permissions::{RuleEffect, RuleSet, Verdict};
@@ -350,6 +351,35 @@ fn is_short_ack(text: &str) -> bool {
 /// Held while a checkpoint reads the log length and appends.
 static CHECKPOINT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// A checkpoint's path, prior content and "not captured" flag.
+type PriorEvent = (String, Option<String>, bool);
+
+/// The checkpoints for `files`, without those outside `working_dir`.
+fn prior_events(
+    working_dir: &std::path::Path,
+    files: Vec<crate::rewind::PriorFile>,
+) -> Result<Vec<PriorEvent>> {
+    use crate::rewind::Before;
+    let base = std::fs::canonicalize(working_dir)
+        .map_err(|e| Error::Session(format!("the project folder is not readable: {e}")))?;
+    let mut events = Vec::new();
+    for file in files {
+        let Some(path) = resolve_inside(&base, &file.path.to_string_lossy()) else {
+            continue;
+        };
+        let path = path.strip_prefix(&base).unwrap_or(&path);
+        let (prior, uncaptured) = match file.before {
+            Before::Absent => (None, false),
+            Before::Content(bytes) if bytes.len() as u64 <= SNAPSHOT_CAP => {
+                (Some(crate::b64::encode(&bytes)), false)
+            }
+            Before::Content(_) | Before::Unknown => (None, true),
+        };
+        events.push((path.to_string_lossy().into_owned(), prior, uncaptured));
+    }
+    Ok(events)
+}
+
 /// Largest file whose prior bytes a checkpoint captures (D8).
 const SNAPSHOT_CAP: u64 = 256 * 1024;
 
@@ -620,11 +650,31 @@ const REVIEW_LIST_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// or exits non-zero. Output past `cap` bytes stops the producer and returns
 /// `cap + 1` bytes, so the caller can tell the output was cut.
 /// Stdout is read incrementally so a huge output is never buffered whole.
+///
+/// A `git` that waits on a drive that does not answer is given up after
+/// [`REVIEW_DIFF_TIMEOUT`].
 pub(crate) async fn git_stdout(
     dir: &std::path::Path,
     args: &[&str],
     cap: usize,
 ) -> Option<Vec<u8>> {
+    folder_answers(dir).await.ok()?;
+    tokio::time::timeout(REVIEW_DIFF_TIMEOUT, git_stdout_unbounded(dir, args, cap))
+        .await
+        .ok()?
+}
+
+/// Whether `dir` answers. Starting a process in a folder that does not
+/// blocks the calling thread until it does, so this comes first.
+async fn folder_answers(dir: &std::path::Path) -> std::result::Result<(), fsguard::Stalled> {
+    let folder = dir.to_path_buf();
+    fsguard::run(dir, fsguard::CHECK_LIMIT, move || {
+        let _ = std::fs::metadata(folder);
+    })
+    .await
+}
+
+async fn git_stdout_unbounded(dir: &std::path::Path, args: &[&str], cap: usize) -> Option<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     let mut child = tokio::process::Command::new("git")
         .args(args)
@@ -732,13 +782,17 @@ pub(crate) async fn working_diff(dir: &std::path::Path, cap: usize) -> Option<St
             None => git_stdout(dir, &["diff", "--no-color"], cap).await?,
         };
         let mut text = String::from_utf8_lossy(&tracked).into_owned();
-        let listing = git_stdout(
-            dir,
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-            REVIEW_LIST_MAX_BYTES,
-        )
+        let base = dir.to_path_buf();
+        let excludes = fsguard::run_within(dir, REVIEW_DIFF_TIMEOUT, move || {
+            fsguard::git_excludes(&base)
+        })
         .await
-        .unwrap_or_default();
+        .ok()?;
+        let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
+        args.extend(excludes.iter().map(String::as_str));
+        let listing = git_stdout(dir, &args, REVIEW_LIST_MAX_BYTES)
+            .await
+            .unwrap_or_default();
         if listing.len() <= REVIEW_LIST_MAX_BYTES {
             let paths: Vec<String> = listing
                 .split(|byte| *byte == 0)
@@ -746,10 +800,16 @@ pub(crate) async fn working_diff(dir: &std::path::Path, cap: usize) -> Option<St
                 .map(|path| String::from_utf8_lossy(path).into_owned())
                 .collect();
             let (paths, left_out) = review::select_untracked(paths);
-            let files: Vec<review::UntrackedFile> = paths
-                .into_iter()
-                .map(|path| read_untracked(dir, path))
-                .collect();
+            let base = dir.to_path_buf();
+            let files: Vec<review::UntrackedFile> =
+                fsguard::run_within(dir, REVIEW_DIFF_TIMEOUT, move || {
+                    paths
+                        .into_iter()
+                        .map(|path| read_untracked(&base, path))
+                        .collect()
+                })
+                .await
+                .ok()?;
             let section = review::render_new_files(&files, left_out);
             if !section.is_empty() {
                 if !text.is_empty() && !text.ends_with('\n') {
@@ -1074,7 +1134,7 @@ impl Engine {
         }
         // A `/<name>` task naming a project command or a skill is expanded
         // here, so every client that submits the line gets it (V1).
-        let expanded = self.expand_command(task);
+        let expanded = self.expand_command(task).await;
         let task = expanded.as_deref().unwrap_or(task);
         let meta = self.store.create_session(&session_title(task)).await?;
         self.store
@@ -1130,7 +1190,7 @@ impl Engine {
             })?;
             return self.run_team_in(Some(session_id), &goal, opts).await;
         }
-        let expanded = self.expand_command(task);
+        let expanded = self.expand_command(task).await;
         let task = expanded.as_deref().unwrap_or(task);
         let events = self.store.load(session_id).await?;
         if events.is_empty() {
@@ -1197,7 +1257,7 @@ impl Engine {
         let _run = crate::run_scope().begin(session_id);
         let _jobs = crate::jobs::RunJobs::new(session_id, self.config.jobs_outlive_run);
         let tool_specs = self.tools.specs_prompt();
-        let system = self.assemble_system(&tool_specs);
+        let system = self.system_prompt(&tool_specs).await?;
         // Cache-discipline audit key: one hash over the exact wire prefix
         // (system + tool specs) — a change across turns means prefix
         // instability (cache busts), visible in TurnTrace records.
@@ -1696,7 +1756,7 @@ impl Engine {
             return Ok(());
         };
         for text in inbox.drain() {
-            let text = self.expand_command(&text).unwrap_or(text);
+            let text = self.expand_command(&text).await.unwrap_or(text);
             self.store
                 .append(session_id, &SessionEvent::Task { text: text.clone() })
                 .await?;
@@ -2141,15 +2201,20 @@ impl Engine {
     /// Prompting calls, `bash`, `verify`, a directory-wide `replace` and any
     /// mutation while a `pre_tool`/`post_tool` hook is configured (a hook
     /// may assume one call at a time) run alone.
-    fn parallel_class(&self, call: &ToolCall, prompts: bool) -> CallClass {
+    ///
+    /// Resolving a path asks the file system. When that does not answer, the
+    /// call runs on its own terms: a read overlaps, a mutation runs alone.
+    async fn parallel_class(&self, call: &ToolCall, prompts: bool) -> CallClass {
         if prompts {
             return CallClass::Barrier;
         }
         let name = call.name.as_str();
         if !FILE_MUTATING_TOOLS.contains(&name) {
             return match (name, call.arguments.get("path").and_then(|v| v.as_str())) {
-                ("read", Some(path)) => resolve_inside(&self.config.working_dir, path)
-                    .map_or(CallClass::ReadOpaque, CallClass::ReadFile),
+                ("read", Some(path)) => self
+                    .resolve_for_plan(path)
+                    .await
+                    .map_or(CallClass::ReadOpaque, |(path, _)| CallClass::ReadFile(path)),
                 _ => CallClass::ReadOpaque,
             };
         }
@@ -2160,15 +2225,47 @@ impl Engine {
         let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) else {
             return CallClass::Barrier;
         };
-        let Some(resolved) = resolve_inside(&self.config.working_dir, path) else {
+        let Some((resolved, is_file)) = self.resolve_for_plan(path).await else {
             return CallClass::Barrier;
         };
         // A sweep is one-file only when it names a file; a directory (or no
         // path) searches an unknown set.
-        if name == "replace" && !resolved.is_file() {
+        if name == "replace" && !is_file {
             return CallClass::Barrier;
         }
         CallClass::WriteFile(resolved)
+    }
+
+    /// [`crate::delegation::scan_contract_files`] in the working dir; nothing
+    /// when it does not answer.
+    async fn scan_contract_files(
+        &self,
+        paths: Vec<String>,
+    ) -> Vec<crate::delegation::ContractFlag> {
+        let dir = self.config.working_dir.clone();
+        fsguard::run_within(&self.config.working_dir, fsguard::CHECK_LIMIT, move || {
+            crate::delegation::scan_contract_files(&dir, &paths)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// [`resolve_inside`] for the wave planner, and whether the path is a
+    /// file. `None` also when the file system takes its time: the plan does
+    /// without, and the tool call itself, which the user can see, does the
+    /// waiting.
+    async fn resolve_for_plan(&self, path: &str) -> Option<(std::path::PathBuf, bool)> {
+        const PLAN_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+        let (dir, raw) = (self.config.working_dir.clone(), path.to_string());
+        fsguard::run_within(&dir.join(path), PLAN_LIMIT, move || {
+            resolve_inside(&dir, &raw).map(|resolved| {
+                let is_file = resolved.is_file();
+                (resolved, is_file)
+            })
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn dispatch_turn_tools(
@@ -2263,10 +2360,14 @@ impl Engine {
         // Waves (see `parallel`): neighbours that cannot affect each other
         // run concurrently, everything else runs in order. Results stay in
         // call order either way.
-        let classes: Vec<CallClass> = tool_calls
-            .iter()
-            .map(|call| self.parallel_class(call, prompts(call)))
-            .collect();
+        let prompting: Vec<bool> = tool_calls.iter().map(&prompts).collect();
+        let classes: Vec<CallClass> = futures::future::join_all(
+            tool_calls
+                .iter()
+                .zip(prompting)
+                .map(|(call, prompts)| self.parallel_class(call, prompts)),
+        )
+        .await;
         let mut dispatched: Vec<(ToolOutcome, bool)> = Vec::with_capacity(tool_calls.len());
         for (start, end) in parallel::plan_waves(&classes) {
             if end - start == 1 {
@@ -2477,7 +2578,7 @@ impl Engine {
         // Spec-aware routing: which of the candidate files carry contracts.
         let contracts = if signals.units() > 0 && signals.units() >= policy.min_units {
             let tokens = crate::delegation::path_tokens(&signals.failing_units.join("\n"));
-            crate::delegation::scan_contract_files(&self.config.working_dir, &tokens)
+            self.scan_contract_files(tokens).await
         } else {
             Vec::new()
         };
@@ -2568,13 +2669,33 @@ impl Engine {
         lookup(model).map_or(0.0, |price| crate::usage_cost_usd(price, usage))
     }
 
+    /// [`Self::assemble_system`], for a working dir that may not answer: it
+    /// reads the project's instruction files.
+    async fn system_prompt(&self, tools: &[ToolSpec]) -> Result<String> {
+        let (engine, tools) = (self.clone(), tools.to_vec());
+        fsguard::run_within(&self.config.working_dir, fsguard::CHECK_LIMIT, move || {
+            engine.assemble_system(&tools)
+        })
+        .await
+        .map_err(|stalled| Error::Other(stalled.into()))
+    }
+
     /// The task behind a typed `/<name>`: a project command
     /// (`.claude/commands/<name>.md`) first, then a skill. `None` for any
-    /// other task.
-    fn expand_command(&self, task: &str) -> Option<String> {
-        let dir = &self.config.working_dir;
-        context::expand_project_command(dir, task)
-            .or_else(|| self.config.skills.expand_command(dir, task))
+    /// other task, and when the files do not answer.
+    async fn expand_command(&self, task: &str) -> Option<String> {
+        if !task.trim_start().starts_with('/') {
+            return None;
+        }
+        let (dir, task) = (self.config.working_dir.clone(), task.to_string());
+        let skills = self.config.skills.clone();
+        fsguard::run_within(&self.config.working_dir, fsguard::CHECK_LIMIT, move || {
+            context::expand_project_command(&dir, &task)
+                .or_else(|| skills.expand_command(&dir, &task))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// System prompt for the whole run: `config.system` if the caller set one,
@@ -2922,11 +3043,17 @@ impl Engine {
     ) -> Result<Option<SessionEvent>> {
         // Only paths that resolve inside the working dir are checkpointed
         // (A3): anything else records nothing.
-        let Some(resolved) = resolve_inside(&self.config.working_dir, path) else {
+        let (dir, raw) = (self.config.working_dir.clone(), path.to_string());
+        let prior = fsguard::run(&dir.join(path), fsguard::CHECK_LIMIT, move || {
+            resolve_inside(&dir, &raw).map(|resolved| prior_state(&resolved))
+        })
+        .await
+        .map_err(|stalled| Error::Other(stalled.into()))?;
+        let Some(prior) = prior else {
             tracing::warn!(path = %path, "checkpoint skipped: path resolves outside the working dir");
             return Ok(None);
         };
-        let (prior_content_b64, uncaptured) = match prior_state(&resolved) {
+        let (prior_content_b64, uncaptured) = match prior {
             PriorState::Absent => (None, false),
             PriorState::Captured(encoded) => (Some(encoded), false),
             PriorState::Uncaptured => (None, true),
@@ -2957,6 +3084,20 @@ impl Engine {
         call: &ToolCall,
         ctx: &ToolCtx,
     ) -> Result<()> {
+        // Ask for the file once before taking the lock: a drive that does not
+        // answer must not hold up every other session's checkpoints.
+        if let ("write" | "edit" | "edit_lines", Some(path)) = (
+            call.name.as_str(),
+            call.arguments.get("path").and_then(|v| v.as_str()),
+        ) {
+            let file = self.config.working_dir.join(path);
+            let asked = file.clone();
+            fsguard::run(&file, fsguard::CHECK_LIMIT, move || {
+                let _ = std::fs::symlink_metadata(asked);
+            })
+            .await
+            .map_err(|stalled| Error::Other(stalled.into()))?;
+        }
         let _guard = CHECKPOINT_LOCK.lock().await;
         if call.name == "replace" {
             let paths = match self.tools.get("replace") {
@@ -2990,24 +3131,16 @@ impl Engine {
         if files.is_empty() {
             return Ok(());
         }
+        // Paths are resolved before the lock is taken: see
+        // `record_checkpoint`.
+        let dir = self.config.working_dir.clone();
+        let events =
+            fsguard::run_within(&self.config.working_dir, fsguard::CHECK_LIMIT, move || {
+                prior_events(&dir, files)
+            })
+            .await
+            .map_err(|stalled| Error::Other(stalled.into()))??;
         let _guard = CHECKPOINT_LOCK.lock().await;
-        let base = std::fs::canonicalize(&self.config.working_dir)
-            .map_err(|e| Error::Session(format!("the project folder is not readable: {e}")))?;
-        let mut events: Vec<(String, Option<String>, bool)> = Vec::new();
-        for file in files {
-            let Some(path) = resolve_inside(&base, &file.path.to_string_lossy()) else {
-                continue;
-            };
-            let path = path.strip_prefix(&base).unwrap_or(&path);
-            let (prior, uncaptured) = match file.before {
-                crate::rewind::Before::Absent => (None, false),
-                crate::rewind::Before::Content(bytes) if bytes.len() as u64 <= SNAPSHOT_CAP => {
-                    (Some(crate::b64::encode(&bytes)), false)
-                }
-                crate::rewind::Before::Content(_) | crate::rewind::Before::Unknown => (None, true),
-            };
-            events.push((path.to_string_lossy().into_owned(), prior, uncaptured));
-        }
         let event_index = self.store.event_count(session_id).await? + events.len() as u64;
         for (path, prior_content_b64, uncaptured) in events {
             self.store
@@ -3439,9 +3572,15 @@ impl Engine {
         // cannot work is refused before any approval prompt, with one line.
         if !user_typed && call.name == "bash" && self.config.shell_preflight {
             if let Some(command) = call.arguments.get("command").and_then(|c| c.as_str()) {
-                if let Some(reason) =
-                    crate::bash_preflight::preflight(command, &self.config.working_dir)
-                {
+                // A drive that does not answer refuses nothing: `bash` has
+                // its own time limit.
+                let (text, dir) = (command.to_string(), self.config.working_dir.clone());
+                let refusal = fsguard::run_within(
+                    &self.config.working_dir,
+                    fsguard::CHECK_LIMIT,
+                    move || crate::bash_preflight::preflight(&text, &dir),
+                );
+                if let Some(reason) = refusal.await.ok().flatten() {
                     return (
                         ToolOutcome::err(format!("refused before running (preflight): {reason}")),
                         false,
@@ -3497,7 +3636,13 @@ impl Engine {
 
         // From here the tool runs, whatever it returns: a bash call that
         // wrote before failing has still mutated the workspace.
-        let mut outcome = match tool.execute(call.arguments.clone(), ctx).await {
+        if call.name == "bash" {
+            if let Err(stalled) = folder_answers(&ctx.working_dir).await {
+                return (ToolOutcome::err(format!("bash: {stalled}")), false);
+            }
+        }
+        let run = fsguard::execute_tool(&tool, &call.name, call.arguments.clone(), ctx);
+        let mut outcome = match run.await {
             Ok(outcome) => outcome,
             Err(err) => ToolOutcome::err(format!("tool `{}` failed to run: {err}", call.name)),
         };
@@ -3937,7 +4082,7 @@ impl Engine {
         ordered.extend(lead.iter().take(SPEC_SHARE).cloned());
         ordered.extend(delegated.iter().skip(SPEC_SHARE).cloned());
         ordered.extend(lead.iter().skip(SPEC_SHARE).cloned());
-        let flags = crate::delegation::scan_contract_files(&self.config.working_dir, &ordered);
+        let flags = self.scan_contract_files(ordered).await;
         let spec_driven = review::task_cites_spec(task) || !flags.is_empty();
         if !spec_driven {
             return Ok(false);
@@ -4342,7 +4487,13 @@ impl Engine {
             persona.provider = Some(provider_id);
         }
 
-        let specs = self.collect_spec_docs(task, diff);
+        let (engine, task_text, diff_text) = (self.clone(), task.to_string(), diff.to_string());
+        let specs =
+            fsguard::run_within(&self.config.working_dir, fsguard::CHECK_LIMIT, move || {
+                engine.collect_spec_docs(&task_text, &diff_text)
+            })
+            .await
+            .unwrap_or_default();
         let specs_text = review::render_spec_context(&specs);
         let prompt = match &scope {
             Some(files) => review::build_delegated_prompt(task, diff, &specs_text, files),
@@ -4503,11 +4654,9 @@ impl Engine {
             return None;
         }
         let paths = review::changed_paths(&diff);
-        let spec = gate != crate::ReviewGate::Delegated
-            && (review::task_cites_spec(task)
-                || !crate::delegation::scan_contract_files(&self.config.working_dir, &paths)
-                    .is_empty());
         let wide = gate == crate::ReviewGate::Auto && paths.len() > self.config.review_min_files;
+        let spec = gate != crate::ReviewGate::Delegated
+            && (review::task_cites_spec(task) || !self.scan_contract_files(paths).await.is_empty());
         match gate {
             crate::ReviewGate::Spec => spec.then_some(ReviewScope::Full),
             crate::ReviewGate::Delegated => Some(ReviewScope::Files(state.delegated_files.clone())),
@@ -4960,7 +5109,7 @@ impl Engine {
         }
         let events = self.rewound_events(session_id).await?;
         let tool_specs = self.tools.specs_prompt();
-        let system = self.assemble_system(&tool_specs);
+        let system = self.system_prompt(&tool_specs).await?;
         let tokens_before = estimate_context_tokens(
             &system,
             &tool_specs,
@@ -5002,7 +5151,7 @@ impl Engine {
     pub async fn context_gauge(&self, session_id: SessionId) -> Result<ContextGauge> {
         let events = self.rewound_events(session_id).await?;
         let tool_specs = self.tools.specs_prompt();
-        let system = self.assemble_system(&tool_specs);
+        let system = self.system_prompt(&tool_specs).await?;
         let used = estimate_context_tokens(
             &system,
             &tool_specs,
