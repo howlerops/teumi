@@ -864,7 +864,7 @@ impl Team<'_> {
         self.note(progress::verifying(round)).await;
         let ctx = ToolCtx {
             sandbox: self.engine.config.sandbox,
-            working_dir: self.work.clone(),
+            working_dir: worktree::folder_in(&self.work, &self.main),
             engine: Some(Arc::new(self.engine.clone())),
             session_id: None,
         };
@@ -1725,6 +1725,26 @@ mod tests {
         assert_ne!(head, base, "the user's branch moved");
         git(dir.path(), &["merge-base", "--is-ancestor", &base, &head]);
         assert_no_team_state(dir.path());
+    }
+
+    /// A session in a folder of the repository means that folder, and so do
+    /// the agents it starts, each in a worktree of the whole repository.
+    #[tokio::test]
+    async fn a_team_started_in_a_subfolder_works_in_that_folder() {
+        let dir = repo();
+        let app = dir.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        std::fs::write(app.join("here.txt"), "x").unwrap();
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-qm", "app"]);
+        let h = harness(&app, plan_and_workers(TWO_FILES), None, |_| {});
+        let summary = h.engine.run_team("make the files", opts(2)).await.unwrap();
+        assert!(summary.answer.contains("landed:"), "{}", summary.answer);
+        for name in ["a.txt", "b.txt"] {
+            assert!(app.join(name).exists(), "{name} in the folder");
+            assert!(!dir.path().join(name).exists(), "{name} not at the top");
+        }
+        assert_no_team_state(&app);
     }
 
     #[tokio::test]
