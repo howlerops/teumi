@@ -16,16 +16,16 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.13"
+version = "0.1.14"
 edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-teumi-core = { path = "crates/teumi-core", version = "0.1.13" }
-teumi-providers = { path = "crates/teumi-providers", version = "0.1.13" }
-teumi-tools = { path = "crates/teumi-tools", version = "0.1.13" }
-teumi-store = { path = "crates/teumi-store", version = "0.1.13" }
-teumi-router = { path = "crates/teumi-router", version = "0.1.13" }
+teumi-core = { path = "crates/teumi-core", version = "0.1.14" }
+teumi-providers = { path = "crates/teumi-providers", version = "0.1.14" }
+teumi-tools = { path = "crates/teumi-tools", version = "0.1.14" }
+teumi-store = { path = "crates/teumi-store", version = "0.1.14" }
+teumi-router = { path = "crates/teumi-router", version = "0.1.14" }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time", "process", "io-util", "io-std", "sync", "fs", "signal", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
