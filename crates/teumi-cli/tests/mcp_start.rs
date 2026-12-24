@@ -301,6 +301,42 @@ fn a_task_sent_before_a_server_is_ready_gets_its_tools_while_it_runs() {
     assert!(!last.contains("still starting: hung, slow. "), "{last}");
 }
 
+/// An editor gives up on an agent that does not answer its first message.
+#[test]
+fn an_editor_gets_its_answer_while_a_server_hangs() {
+    let rig = Rig::new(&["hung"]);
+    let mut acp = Command::new(env!("CARGO_BIN_EXE_teumi"));
+    acp.env_clear().env("HOME", rig.path("home"));
+    if let Some(path) = std::env::var_os("PATH") {
+        acp.env("PATH", path);
+    }
+    let mut acp = acp
+        .current_dir(rig.dir.path())
+        .env("ZAI_API_KEY", "made-up")
+        .env("ZAI_BASE_URL", &rig.models)
+        .arg("acp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let ask = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": 1}});
+    writeln!(acp.stdin.as_mut().unwrap(), "{ask}").unwrap();
+    let (said, heard) = std::sync::mpsc::channel();
+    let mut out = std::io::BufReader::new(acp.stdout.take().unwrap());
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::BufRead::read_line(&mut out, &mut line);
+        let _ = said.send(line);
+    });
+    let line = heard.recv_timeout(WAIT);
+    let _ = acp.kill();
+    let _ = acp.wait();
+    let line = line.expect("an answer before the server gives up");
+    assert!(line.contains("protocolVersion"), "{line}");
+}
+
 /// The first start of all: nothing in the home folder, no key, no server.
 #[test]
 fn an_empty_home_is_enough_to_start() {

@@ -1841,9 +1841,10 @@ pub(crate) fn child_config(
         }
     }
     EngineConfig {
-        working_dir: working_dir
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| parent.working_dir.clone()),
+        working_dir: match working_dir {
+            Some(tree) => crate::worktree::folder_in(tree, &parent.working_dir),
+            None => parent.working_dir.clone(),
+        },
         system: persona.and_then(|p| p.system.clone()).unwrap_or_default(),
         role_prompt: persona
             .and_then(|p| p.instructions.clone())
@@ -3619,7 +3620,10 @@ mod forward_tests {
             owner: Some(lead),
         };
         let id = child.create_session("child").await.unwrap().id;
-        let task = SessionEvent::Task { text: "t".into() };
+        let task = SessionEvent::Task {
+            text: "t".into(),
+            attachments: Vec::new(),
+        };
         let edit = SessionEvent::Checkpoint {
             path: "a.txt".into(),
             prior_content_b64: Some("b25l".into()),

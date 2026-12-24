@@ -2991,6 +2991,7 @@ mod tests {
                     last_seq: 1,
                     events: vec![SessionEvent::Task {
                         text: "hello".into(),
+                        attachments: Vec::new(),
                     }],
                     live: LiveState {
                         running: true,

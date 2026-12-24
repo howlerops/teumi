@@ -490,7 +490,13 @@ async fn broadcasting_store_persists_then_fans_out() {
     // Unknown sessions must fail at the inner store, not fabricate one.
     let ghost = uuid::Uuid::new_v4();
     assert!(store
-        .append(ghost, &SessionEvent::Task { text: "x".into() })
+        .append(
+            ghost,
+            &SessionEvent::Task {
+                text: "x".into(),
+                attachments: Vec::new()
+            }
+        )
         .await
         .is_err());
 
@@ -504,6 +510,7 @@ async fn broadcasting_store_persists_then_fans_out() {
             meta.id,
             &SessionEvent::Task {
                 text: "hello".into(),
+                attachments: Vec::new(),
             },
         )
         .await
@@ -516,7 +523,7 @@ async fn broadcasting_store_persists_then_fans_out() {
     let frame = parse_live(rx.recv().await.unwrap());
     match frame.payload {
         Payload::Event { event } => match event {
-            SessionEvent::Task { text } => assert_eq!(text, "hello"),
+            SessionEvent::Task { text, .. } => assert_eq!(text, "hello"),
             other => panic!("expected task event, got {other:?}"),
         },
         other => panic!("expected event frame, got {other:?}"),

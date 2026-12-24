@@ -822,6 +822,7 @@ async fn in_run_compaction_prunes_a_tool_call_left_unanswered_earlier() {
     for event in [
         SessionEvent::Task {
             text: "an earlier question".into(),
+            attachments: Vec::new(),
         },
         SessionEvent::Message {
             parent_id: None,

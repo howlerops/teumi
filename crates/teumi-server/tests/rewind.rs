@@ -40,7 +40,7 @@ fn tasks(events: &[SessionEvent]) -> Vec<&str> {
     events
         .iter()
         .filter_map(|e| match e {
-            SessionEvent::Task { text } => Some(text.as_str()),
+            SessionEvent::Task { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect()

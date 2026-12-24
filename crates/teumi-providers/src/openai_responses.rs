@@ -281,18 +281,9 @@ impl OpenAiResponsesProvider {
             Ok(path) => Some(teumi_core::auth::RefreshFileLock::acquire(&path).await),
             Err(_) => None,
         };
-        if let Ok(Some(disk)) = chatgpt::load() {
-            let rotated = disk.access_token != stale_access
-                && disk
-                    .refresh_token
-                    .as_deref()
-                    .is_some_and(|token| token != refresh_token);
-            if rotated {
-                *self.auth.write().expect("auth lock") = StoredAuth {
-                    access_token: disk.access_token,
-                    refresh_token: disk.refresh_token,
-                    account_id: disk.account_id,
-                };
+        if let Ok(disk) = chatgpt::load() {
+            if let Some(adopted) = adopt_from_disk(disk, &stale_access, &refresh_token)? {
+                *self.auth.write().expect("auth lock") = adopted;
                 return Ok(true);
             }
         }
@@ -322,6 +313,33 @@ impl OpenAiResponsesProvider {
         *self.auth.write().expect("auth lock") = new_auth;
         Ok(true)
     }
+}
+
+/// What the token file says before this process spends its refresh token:
+/// `Some` holds the tokens another Teumi already rotated, `None` means they
+/// are still the ones in use. No file means the user signed out: a refresh
+/// would write the sign-in back to disk.
+fn adopt_from_disk(
+    disk: Option<chatgpt::ChatGptAuth>,
+    stale_access: &str,
+    refresh_token: &str,
+) -> Result<Option<StoredAuth>> {
+    let Some(disk) = disk else {
+        return Err(Error::Provider {
+            provider: PROVIDER_ID.into(),
+            message: "not signed in: the stored ChatGPT sign-in was removed".into(),
+        });
+    };
+    let rotated = disk.access_token != stale_access
+        && disk
+            .refresh_token
+            .as_deref()
+            .is_some_and(|token| token != refresh_token);
+    Ok(rotated.then_some(StoredAuth {
+        access_token: disk.access_token,
+        refresh_token: disk.refresh_token,
+        account_id: disk.account_id,
+    }))
 }
 
 #[async_trait]
@@ -909,6 +927,27 @@ mod tests {
             reasoning_summary: false,
             uncached_tail: 0,
         }
+    }
+
+    /// A session that is still running when the user signs out must not write
+    /// the sign-in back at its next refresh.
+    #[test]
+    fn a_removed_sign_in_is_not_refreshed_back() {
+        let disk = |access: &str, refresh: &str| {
+            Some(chatgpt::ChatGptAuth {
+                access_token: access.into(),
+                refresh_token: Some(refresh.into()),
+                account_id: "acct".into(),
+            })
+        };
+        let Err(err) = adopt_from_disk(None, "at-1", "rt-1") else {
+            panic!("signed out");
+        };
+        assert!(err.to_string().contains("not signed in"), "{err}");
+        let same = adopt_from_disk(disk("at-1", "rt-1"), "at-1", "rt-1").unwrap();
+        assert!(same.is_none(), "these are ours to refresh");
+        let rotated = adopt_from_disk(disk("at-2", "rt-2"), "at-1", "rt-1").unwrap();
+        assert_eq!(rotated.expect("another Teumi's").access_token, "at-2");
     }
 
     #[test]

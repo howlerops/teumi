@@ -492,6 +492,7 @@ mod tests {
                 meta.id,
                 &SessionEvent::Task {
                     text: "do it".into(),
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -518,7 +519,13 @@ mod tests {
 
         assert!(store.load(Uuid::new_v4()).await.is_err());
         assert!(store
-            .append(Uuid::new_v4(), &SessionEvent::Task { text: "x".into() })
+            .append(
+                Uuid::new_v4(),
+                &SessionEvent::Task {
+                    text: "x".into(),
+                    attachments: Vec::new()
+                }
+            )
             .await
             .is_err());
     }

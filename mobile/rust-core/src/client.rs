@@ -3248,6 +3248,7 @@ mod tests {
         };
         let task = || SessionEvent::Task {
             text: "fix it".into(),
+            attachments: Vec::new(),
         };
         let said = |text: &str| SessionEvent::Message {
             parent_id: None,
@@ -3293,7 +3294,10 @@ mod tests {
         let client = RemoteClient {
             shared: Arc::new(Shared::new(ConnectOptions::default())),
         };
-        let task = |text: &str| SessionEvent::Task { text: text.into() };
+        let task = |text: &str| SessionEvent::Task {
+            text: text.into(),
+            attachments: Vec::new(),
+        };
         let snapshot = |events: Vec<SessionEvent>, seq| {
             Frame::event(
                 Some(session),
@@ -3405,6 +3409,7 @@ mod tests {
         };
         let task = SessionEvent::Task {
             text: "read this\n\n## Your task\nFind it".into(),
+            attachments: Vec::new(),
         };
         let mut message = teumi_types::Message::assistant("Looking.");
         message.tool_calls = vec![teumi_types::ToolCall {
@@ -4349,6 +4354,7 @@ mod review_tests {
         vec![
             SessionEvent::Task {
                 text: "look".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::Message {
                 parent_id: None,
@@ -4417,6 +4423,7 @@ mod review_tests {
         };
         let log = vec![SessionEvent::Task {
             text: "look".into(),
+            attachments: Vec::new(),
         }];
         fold_frame(&shared, snapshot(session, log, live));
         fold_frame(&shared, turn_done(session, 2));

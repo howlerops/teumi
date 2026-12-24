@@ -580,7 +580,7 @@ async fn fork_copies_the_log_under_a_fresh_id() {
     {
         Payload::Snapshot { events, .. } => {
             assert!(events.iter().any(
-                |e| matches!(e, teumi_core::SessionEvent::Task { text } if text == "original")
+                |e| matches!(e, teumi_core::SessionEvent::Task { text, .. } if text == "original")
             ));
         }
         other => panic!("expected snapshot, got {other:?}"),
@@ -656,7 +656,7 @@ async fn fork_at_turn_keeps_that_turn_and_lists_its_parent() {
             let tasks: Vec<&str> = events
                 .iter()
                 .filter_map(|e| match e {
-                    teumi_core::SessionEvent::Task { text } => Some(text.as_str()),
+                    teumi_core::SessionEvent::Task { text, .. } => Some(text.as_str()),
                     _ => None,
                 })
                 .collect();
