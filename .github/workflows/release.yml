@@ -213,3 +213,24 @@ jobs:
         env:
           SIGN_ONLY: ${{ inputs.sign_only }}
         run: scripts/publish-release.sh "$RELEASE_TAG" "$GITHUB_SHA" assets
+
+  # The site shows this release's docs next. That is a run of its own (site.yml),
+  # so whatever happens there, the release is out and this run stays green.
+  # GitHub starts no workflow for a release made with this token, except when asked.
+  site:
+    name: start the site update
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start site.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh workflow run site.yml --ref main ||
+            echo "::warning::the release is out, but the site update did not start. Start the workflow Site on main by hand"
