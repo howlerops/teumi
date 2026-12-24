@@ -37,7 +37,7 @@ const KILL_GRACE: Duration = Duration::from_secs(2);
 pub const USAGE: &str =
     "usage: teumi-app-tui [--demo | --url <ws url> | --socket <path>] [--token <t>]
                  [--session <uuid> | --new | --continue] [--provider <p>] [--model <m>]
-                 [--keep-server] [--insecure-lan]
+                 [--pair | --no-pair] [--keep-server] [--insecure-lan]
                  [--approval-mode <ask|yolo|deny>] [--effort <low|medium|high|xhigh|max>] [--goal <text>]
                  [--agent <name>] [--sandbox <off|seatbelt|bwrap>]
                  [--allow <tool>]... [--deny <tool>]...
@@ -52,8 +52,9 @@ pub const USAGE: &str =
             [permissions] mode in config.toml changes it
   --approval-mode, --effort, --goal, --agent, --sandbox, --allow and --deny set the
             attached session's config (future turns only)
-  --provider, --model, --working-dir and --sessions-dir go to a server the
-            app starts; the last two are refused with --url and --socket
+  --provider, --model, --pair, --no-pair, --working-dir and --sessions-dir
+            go to a server the app starts; the last two are refused with
+            --url and --socket
   --insecure-lan allows plain ws:// to a non-loopback host (trusted LAN only)
   env: TEUMI_URL (server url), TEUMI_BIN (the teumi binary),
        TEUMI_DEVICE_TOKEN (device token, when --token is not given)
@@ -72,6 +73,8 @@ pub struct Args {
     pub cont: bool,
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// `--pair` or `--no-pair`: pair mode on or off, whatever the settings say.
+    pub pair: Option<bool>,
     pub keep_server: bool,
     pub insecure_lan: bool,
     pub approval_mode: Option<ApprovalModeWire>,
@@ -125,6 +128,13 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String
             "--demo" => out.demo = true,
             "--new" => out.new = true,
             "--continue" => out.cont = true,
+            "--pair" | "--no-pair" => {
+                let pair = flag == "--pair";
+                if out.pair.is_some_and(|before| before != pair) {
+                    return Err("--pair and --no-pair are exclusive".into());
+                }
+                out.pair = Some(pair);
+            }
             "--keep-server" => out.keep_server = true,
             "--insecure-lan" => out.insecure_lan = true,
             "--yolo" | "--approve-all" => out.approval_mode = Some(ApprovalModeWire::ApproveAll),
@@ -387,8 +397,10 @@ fn own_plan(
     }
     let answers = probe_unix(&env.socket);
     // A flag for the server asks for one started with it.
-    let server_flags =
-        args.provider.is_some() || args.model.is_some() || args.sessions_dir.is_some();
+    let server_flags = args.provider.is_some()
+        || args.model.is_some()
+        || args.pair.is_some()
+        || args.sessions_dir.is_some();
     let usable = env.running.as_ref().is_some_and(|r| !r.for_app && r.serves(&env.folder));
     if answers && usable && !server_flags {
         let url = format!("unix:{}", env.socket.display());
@@ -619,6 +631,8 @@ pub struct ServerSpec {
     pub for_app: bool,
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// `--pair` or `--no-pair` of the server.
+    pub pair: Option<bool>,
     /// `--approval-mode` of the server, so every session it starts has it.
     pub approval_mode: Option<ApprovalModeWire>,
     pub log: PathBuf,
@@ -738,6 +752,9 @@ impl ServerChild {
         }
         if let Some(model) = &spec.model {
             cmd.args(["--model", model]);
+        }
+        if let Some(pair) = spec.pair {
+            cmd.arg(if pair { "--pair" } else { "--no-pair" });
         }
         if let Some(mode) = spec.approval_mode {
             cmd.args(["--approval-mode", mode.label()]);
@@ -1041,6 +1058,8 @@ mod tests {
         // A model for the server needs a server started with it.
         let model = Args { model: Some("m".into()), ..args() };
         assert_eq!(decide(&model, &env, |_| true, |_| true, bin), own());
+        let alone = Args { pair: Some(false), ..args() };
+        assert_eq!(decide(&alone, &env, |_| true, |_| true, bin), own());
     }
 
     #[test]
@@ -1318,6 +1337,8 @@ mod tests {
                 }),
             ),
             (vec!["--insecure-lan"], Box::new(|a: &Args| a.insecure_lan)),
+            (vec!["--pair"], Box::new(|a: &Args| a.pair == Some(true))),
+            (vec!["--no-pair"], Box::new(|a: &Args| a.pair == Some(false))),
         ];
         for (flags, check) in cases {
             let parsed = parse_args(flags.iter().map(|s| s.to_string())).expect("parse");
@@ -1335,9 +1356,29 @@ mod tests {
             (vec!["--approval-mode", "maybe"], "use ask, yolo or deny"),
             (vec!["--allow"], "needs a value"),
             (vec!["--frobnicate"], "unknown argument --frobnicate"),
+            (vec!["--pair", "--no-pair"], "exclusive"),
         ] {
             let err = parse_args(flags.iter().map(|s| s.to_string())).expect_err("error");
             assert!(err.contains(want), "{flags:?}: {err}");
+        }
+    }
+
+    /// `teumi` hands its own flags to this app, and the two are built apart:
+    /// every flag it can send must be known here.
+    #[test]
+    fn every_flag_teumi_hands_over_is_known() {
+        let source = include_str!("../../crates/teumi-cli/src/app.rs");
+        let sent: Vec<&str> = source
+            .split("args.push(\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .filter(|word| word.starts_with("--"))
+            .collect();
+        assert!(sent.len() > 15 && sent.contains(&"--no-pair"), "{sent:?}");
+        for flag in sent {
+            if let Err(err) = parse_args([flag.to_string(), "ask".to_string()]) {
+                assert_ne!(err, format!("unknown argument {flag}"));
+            }
         }
     }
 
