@@ -14,6 +14,8 @@ env:
 # Same-ref pushes/PRs supersede each other. NOTE: a GitHub-hosted runner
 # loss (macOS capacity, spot reclamation) also cancels the run — that
 # needs a manual re-run; we deliberately do NOT vendor a retry action.
+# A release publishes a commit only when this workflow passed on it
+# (scripts/release-gate.sh).
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -203,9 +205,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # An Intel Mac: GitHub often has no Apple silicon one free, and a job
+        # that gets none is cancelled after 15 minutes. GitHub retires its
+        # macOS 15 machines on 2027-11-29.
+        os: [ubuntu-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
@@ -220,7 +225,7 @@ jobs:
       - name: Tests (offline — the mock provider is the acceptance harness)
         run: cargo test --workspace
       - name: Startup performance gate (the ~6ms promise — fails above 50ms)
-        if: matrix.os == 'macos-latest'
+        if: runner.os == 'macOS'
         run: |
           cargo build --release -p teumi-cli
           cat > /tmp/startup_gate.py <<'PY'
@@ -248,6 +253,8 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Offline install.sh checks (fake curl)
         run: scripts/test-install.sh
+      - name: Offline release script checks (fake gh)
+        run: scripts/test-release.sh
 
   deny:
     name: supply chain (cargo-deny)
@@ -271,10 +278,9 @@ jobs:
       matrix:
         include:
           # macOS is not built here: the macOS test job already compiles
-          # everything on macOS, and hosted macOS arm64 runners are often
-          # unavailable (jobs cancelled before starting). The release still
-          # builds macOS in release.yml; scripts/release-mac-local.sh is the
-          # fallback when that job cannot get a runner.
+          # everything on macOS, and release.yml builds its archives on Linux
+          # (scripts/mac-on-linux/build.sh). A practice run of that workflow
+          # shows whether a branch still builds.
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
