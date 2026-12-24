@@ -17,8 +17,9 @@ import { git, has, waits } from './due.mjs';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..'), args = process.argv.slice(2), go = args.includes('--go');
 const odd = args.filter((a) => !['--go', '--with-labels'].includes(a));
 if (odd.length) { console.error(`launch: I don't know ${odd.join(' ')}`); process.exit(2); }
-// The release the pages describe. Raise it when a change to the docs alone describes something that isn't out.
+// The release the pages describe. Raise it when the docs move on to a newer one.
 const NEEDS = '0.1.15';
+
 // The one version that gets to see the Cloudflare token.
 const WRANGLER = 'wrangler@4.177.0';
 
