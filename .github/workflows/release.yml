@@ -145,8 +145,7 @@ jobs:
           if [ "$TARGET" = aarch64-apple-darwin ]; then
             scripts/mac-on-linux/build.sh
           else
-            cargo build --release --locked --target "$TARGET" -p teumi-cli
-            cargo build --release --locked --target "$TARGET" --manifest-path app/Cargo.toml --bin teumi-app-tui
+            scripts/linux-build.sh
           fi
       - name: Package
         env:
@@ -154,6 +153,14 @@ jobs:
         run: |
           scripts/package-release.sh "$TARGET" "target/$TARGET/release/teumi" \
             "app/target/$TARGET/release/teumi-app-tui" dist
+      # Debian 10 has glibc 2.28, the oldest one these programs are built for.
+      # A practice run only: a release does not wait for Docker Hub.
+      - name: Start the Linux programs on Debian 10
+        if: ${{ inputs.practice && matrix.target == 'x86_64-unknown-linux-gnu' }}
+        run: |
+          docker run --rm -v "$PWD:/teumi:ro" -w /teumi \
+            python:3.8-slim-buster@sha256:8799b0564103a9f36cfb8a8e1c562e11a9a6f2e3bb214e2adc23982b36a04511 \
+            scripts/start-release.sh "${RELEASE_TAG#v}" dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: archives-${{ matrix.target }}
