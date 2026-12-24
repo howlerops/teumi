@@ -17,7 +17,7 @@ enabled = false
 # partner = "claude-haiku-5-5"
 ```
 
-> hydra: For now, `--no-pair` works for one-off jobs, but the terminal app refuses it with "unknown argument". Use the setting above for the app.
+To turn it off for one run only, start with `teumi --no-pair`. An app that calls that an "unknown argument" is older than the flag: use the setting above, or run `teumi upgrade`.
 
 ## Sub-agents
 

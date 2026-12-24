@@ -117,6 +117,28 @@ fn a_server_the_app_starts_has_no_terminal() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// `teumi --no-pair` and `teumi --pair` are flags of the server.
+#[test]
+fn a_server_the_app_starts_is_told_about_pair_mode() {
+    let dir = std::env::temp_dir().join(format!("teumi-pair-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("dir");
+    let bin = dir.join("fake-serve");
+    fs::write(&bin, "#!/bin/sh\necho \"error: $*\" >&2\nexit 1\n").expect("script");
+    let mut mode = fs::metadata(&bin).expect("meta").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+    fs::set_permissions(&bin, mode).expect("chmod");
+    let told = |pair| {
+        let listen = format!("127.0.0.1:{}", free_port());
+        let (bin, log) = (bin.clone(), dir.join("log"));
+        let spec = ServerSpec { bin, listen, pair, log, ..ServerSpec::default() };
+        ServerChild::start(&spec, Duration::from_secs(5)).err().expect("it stopped").to_string()
+    };
+    assert!(told(Some(false)).contains(" --no-pair"));
+    assert!(told(Some(true)).contains(" --pair"));
+    assert!(!told(None).contains("pair"), "the settings decide");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A server that never answers: the app names what that one was doing, not
 /// what another window's server wrote to the same log.
 #[test]
@@ -185,6 +207,7 @@ fn spec(bin: PathBuf, listen: &str) -> ServerSpec {
         for_app: true,
         provider: Some("mock".into()),
         model: None,
+        pair: None,
         approval_mode: None,
         log: PathBuf::from(HOME).join("serve.log"),
         dir: Some(REPO.into()),
