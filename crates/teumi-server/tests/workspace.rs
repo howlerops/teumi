@@ -120,7 +120,7 @@ async fn a_skill_runs_by_name_and_can_be_kept_from_the_model() {
         })
         .await;
     let Payload::Event {
-        event: SessionEvent::Task { text },
+        event: SessionEvent::Task { text, .. },
     } = task.payload
     else {
         unreachable!()

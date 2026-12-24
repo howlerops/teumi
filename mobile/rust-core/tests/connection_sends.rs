@@ -100,6 +100,7 @@ fn run_frames(session: Uuid) -> Vec<Frame> {
             Payload::Event {
                 event: teumi_types::SessionEvent::Task {
                     text: "count the files".into(),
+                    attachments: Vec::new(),
                 },
             },
         ),
@@ -243,7 +244,10 @@ async fn snapshot_over_200_kb_does_not_stop_later_sends() {
     let big = "x".repeat(260 * 1024);
     let snap = snapshot(
         session,
-        vec![teumi_types::SessionEvent::Task { text: big }],
+        vec![teumi_types::SessionEvent::Task {
+            text: big,
+            attachments: Vec::new(),
+        }],
         false,
     );
     run_variant("large snapshot", session, snap, vec![]).await;

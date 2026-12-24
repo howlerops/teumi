@@ -146,7 +146,7 @@ pub async fn agent_log(
         // A `/subtask` starts from a copy of the conversation: its own work
         // begins at what it was told.
         let told = |event: &SessionEvent| {
-            matches!(event, SessionEvent::Task { text }
+            matches!(event, SessionEvent::Task { text, .. }
                 if text.starts_with(teumi_types::SUBTASK_TASK_PREFIX))
         };
         let own = log.iter().rposition(told).unwrap_or(0);

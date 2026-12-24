@@ -43,7 +43,7 @@ async fn timer(client: &mut WsClient, session: SessionId, rounds: bool, text: &s
 /// How often the session was given `task`.
 async fn asked(state: &teumi_server::ServerState, session: SessionId, task: &str) -> usize {
     let events = state.store.load(session).await.unwrap();
-    let given = |e: &&SessionEvent| matches!(e, SessionEvent::Task { text } if text == task);
+    let given = |e: &&SessionEvent| matches!(e, SessionEvent::Task { text, .. } if text == task);
     events.iter().filter(given).count()
 }
 

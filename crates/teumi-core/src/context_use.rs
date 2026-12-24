@@ -263,7 +263,10 @@ mod tests {
 
     fn log() -> Vec<SessionEvent> {
         let big = "line of output\n".repeat(200);
-        let mut events = vec![SessionEvent::Task { text: "go".into() }];
+        let mut events = vec![SessionEvent::Task {
+            text: "go".into(),
+            attachments: Vec::new(),
+        }];
         events.extend(call("a", "bash", &big));
         events.extend(call("b", "skill", &big));
         events.extend(call("c", "read", "short"));

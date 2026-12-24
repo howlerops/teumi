@@ -444,7 +444,7 @@ async fn resume_reconstructs_transcript_and_continues_same_session() {
         "Task + ModelSelected + Usage + TurnTrace + Message + terminal TurnTrace"
     );
     assert!(
-        matches!(events_after.first(), Some(SessionEvent::Task { ref text }) if text == "start work")
+        matches!(events_after.first(), Some(SessionEvent::Task { ref text, .. }) if text == "start work")
     );
     assert!(events_after
         .iter()
@@ -529,6 +529,7 @@ async fn normal_resume_prunes_unanswered_tool_call_from_interrupted_run() {
             meta.id,
             &SessionEvent::Task {
                 text: "start work".into(),
+                attachments: Vec::new(),
             },
         )
         .await
@@ -580,6 +581,7 @@ async fn normal_resume_prunes_only_the_unanswered_call_of_a_partial_turn() {
             meta.id,
             &SessionEvent::Task {
                 text: "start work".into(),
+                attachments: Vec::new(),
             },
         )
         .await
@@ -644,7 +646,13 @@ async fn rewound_range_stays_out_but_later_work_survives_every_resume() {
     let meta = store.create_session("rewound").await.unwrap();
     for text in ["kept task", "abandoned task"] {
         store
-            .append(meta.id, &SessionEvent::Task { text: text.into() })
+            .append(
+                meta.id,
+                &SessionEvent::Task {
+                    text: text.into(),
+                    attachments: Vec::new(),
+                },
+            )
             .await
             .unwrap();
         store

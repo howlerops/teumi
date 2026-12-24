@@ -1935,6 +1935,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.30.0",
  "toml",
+ "toml_edit",
  "tracing",
  "uuid",
 ]

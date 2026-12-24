@@ -930,7 +930,10 @@ mod tests {
     }
 
     fn task_line(text: &str) -> String {
-        event_line(&SessionEvent::Task { text: text.into() })
+        event_line(&SessionEvent::Task {
+            text: text.into(),
+            attachments: Vec::new(),
+        })
     }
 
     /// Walks the non-ignored files of `dir` into a comparable map: content and
@@ -1034,6 +1037,7 @@ mod tests {
                     meta.id,
                     &SessionEvent::Task {
                         text: (*text).into(),
+                        attachments: Vec::new(),
                     },
                 )
                 .await
@@ -1069,7 +1073,7 @@ mod tests {
     async fn messages(store_root: &Path, id: SessionId) -> Vec<String> {
         let events = JsonlSessionStore::new(store_root).load(id).await.unwrap();
         let text = |event| match event {
-            SessionEvent::Task { text } => text,
+            SessionEvent::Task { text, .. } => text,
             other => panic!("{other:?}"),
         };
         events.into_iter().map(text).collect()
@@ -1097,7 +1101,10 @@ mod tests {
         git_ok(b, &["commit", "-q", "-m", "in the cloud"]);
         std::fs::write(b.join("README.md"), "more\n").unwrap();
         let store = JsonlSessionStore::new(&fx.store_b);
-        let two = SessionEvent::Task { text: "two".into() };
+        let two = SessionEvent::Task {
+            text: "two".into(),
+            attachments: Vec::new(),
+        };
         store.append(id, &two).await.unwrap();
         left_by_the_cloud(&fx, id).await;
 
@@ -1292,6 +1299,7 @@ mod tests {
                 id,
                 &SessionEvent::Task {
                     text: "second".into(),
+                    attachments: Vec::new(),
                 },
             )
             .await

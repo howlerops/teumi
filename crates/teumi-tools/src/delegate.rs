@@ -2095,6 +2095,7 @@ mod phase5i_tests {
                 session,
                 &teumi_core::SessionEvent::Task {
                     text: "Make the flaky parser test pass".into(),
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -2163,7 +2164,10 @@ mod phase5i_tests {
         providers.insert("mock".into(), mock.clone());
         let store = Arc::new(InMemoryStore::default());
         let lead = store.create_session("lead").await.unwrap().id;
-        let task = |text: &str| teumi_core::SessionEvent::Task { text: text.into() };
+        let task = |text: &str| teumi_core::SessionEvent::Task {
+            text: text.into(),
+            attachments: Vec::new(),
+        };
         store
             .append(lead, &task("Make the flaky parser test pass"))
             .await
@@ -3277,6 +3281,7 @@ mod phase5i_tests {
                 lead,
                 &teumi_core::SessionEvent::Task {
                     text: "Fix 8 modules".into(),
+                    attachments: Vec::new(),
                 },
             )
             .await

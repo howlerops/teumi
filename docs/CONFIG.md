@@ -752,9 +752,8 @@ command = "npx"
 args = ["-y", "@playwright/mcp@latest"]
 ```
 
-The entry is appended as a block, so existing comments and layout stay as they are.
-An entry with the same name is never replaced unless you pass `--force`; that
-replacement rewrites the file and drops its comments. The command needs Node.js.
+The rest of the file keeps its comments and layout. An entry with the same name is
+never replaced unless you pass `--force`. The command needs Node.js.
 `npx` fetches the package on first run. Restart teumi to load the server.
 
 ## Project files from other agents (rules, commands, MCP)

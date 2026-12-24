@@ -762,7 +762,7 @@ pub fn asked_for(events: &[SessionEvent], agent: &OtherAgent) -> bool {
                     last_answer = &message.content;
                 }
             }
-            SessionEvent::Task { text } => {
+            SessionEvent::Task { text, .. } => {
                 let typed = teumi_types::typed_task(text);
                 if typed.contains(NOTE_OPEN) {
                     continue;
@@ -1074,7 +1074,10 @@ mod tests {
     #[test]
     fn only_the_users_own_word_starts_another_agent() {
         let asked = |text: &str, program: &str| {
-            let task = SessionEvent::Task { text: text.into() };
+            let task = SessionEvent::Task {
+                text: text.into(),
+                attachments: Vec::new(),
+            };
             asked_for(&[task], agent(program))
         };
         for text in [
@@ -1110,7 +1113,10 @@ mod tests {
             message: Message::assistant(text),
             parent_id: None,
         };
-        let task = |text: &str| SessionEvent::Task { text: text.into() };
+        let task = |text: &str| SessionEvent::Task {
+            text: text.into(),
+            attachments: Vec::new(),
+        };
         let events = |answer: &str, yes: &str| vec![task("make an issue"), said(answer), task(yes)];
         let codex = agent("codex");
         assert!(asked_for(

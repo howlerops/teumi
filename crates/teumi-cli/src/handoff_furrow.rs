@@ -611,6 +611,7 @@ esac
                     meta.id,
                     &SessionEvent::Task {
                         text: (*text).into(),
+                        attachments: Vec::new(),
                     },
                 )
                 .await
@@ -762,7 +763,8 @@ esac
                 &format!(
                     "{}\n",
                     serde_json::to_string(&SessionEvent::Task {
-                        text: "other".into()
+                        text: "other".into(),
+                        attachments: Vec::new()
                     })
                     .unwrap()
                 ),

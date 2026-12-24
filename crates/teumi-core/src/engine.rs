@@ -202,50 +202,86 @@ const MAX_PLAN_NUDGES: u32 = 3;
 const PLAN_CHURN_NUDGE: &str = "\n[harness] The last turns only edited the plan. Do the work now, \
 and send plan updates in the same turn as the tool calls that do it.";
 
-/// Restore attachments an in-run compaction would drop. The rebuilt
-/// transcript comes from the event log, and a `Task` event stores text only,
-/// so the user's images and documents live on the in-memory messages alone.
-/// A user message that survived in the verbatim tail gets its attachments
-/// back in place (matched by text, newest first). Images of a user message
-/// that was summarized are returned for the compact-state message, so the
-/// picture the task is about stays in context; summarized documents are
-/// dropped with their message (their text is unbounded, and shrinking the
-/// context is the point of the compaction).
-fn carry_attachments(old: &[Message], rebuilt: &mut [Message]) -> Vec<crate::Attachment> {
-    let mut summarized = Vec::new();
-    // Rebuilt messages before this index are still unclaimed.
-    let mut unclaimed = rebuilt.len();
-    for message in old.iter().rev() {
-        if message.role != Role::User
-            || message.attachments.is_empty()
-            // An earlier compact state: its bitmap is stale, and the images
-            // it carried are tracked by the run state.
-            || message.content.starts_with(COMPACTED_LABEL)
-        {
-            continue;
-        }
-        let found = rebuilt[..unclaimed].iter().rposition(|candidate| {
-            candidate.role == Role::User
-                && candidate.attachments.is_empty()
-                && candidate.content == message.content
-        });
-        match found {
-            Some(index) => {
-                rebuilt[index].attachments = message.attachments.clone();
-                unclaimed = index;
+/// The images the compact state carries: those of the newest summarized task
+/// that came with any, so the picture the work is about stays in view.
+/// Summarized documents go with their message (their text is unbounded, and
+/// shrinking the context is the point of the compaction).
+fn summarized_images(older: &[SessionEvent]) -> Vec<crate::Attachment> {
+    // Messages of the user since the model last answered.
+    let mut unanswered = 0;
+    for event in older.iter().rev().filter(|e| is_transcript_item(e)) {
+        match event {
+            SessionEvent::Task { attachments, .. } => {
+                let images: Vec<_> = attachments.iter().filter(|a| is_image(a)).collect();
+                if !images.is_empty() && unanswered <= RESENDS {
+                    return images.into_iter().cloned().collect();
+                }
+                unanswered += 1;
             }
-            None => summarized.extend(
-                message
-                    .attachments
-                    .iter()
-                    .filter(|a| matches!(a, crate::Attachment::Image { .. }))
-                    .cloned(),
-            ),
+            SessionEvent::UserShell { .. } => unanswered += 1,
+            SessionEvent::Message { message, .. } if message.role == Role::User => unanswered += 1,
+            _ => unanswered = 0,
         }
     }
-    // Collected newest first; hand them back in conversation order.
-    summarized.reverse();
-    summarized
+    Vec::new()
+}
+
+fn is_image(attachment: &crate::Attachment) -> bool {
+    matches!(attachment, crate::Attachment::Image { .. })
+}
+
+/// What stands in a message for pictures [`limit_images`] took out of it.
+const IMAGE_LEFT_OUT: &str = "[a picture was attached here; it is not sent again]";
+
+/// Earlier pictures one request carries at most, newest first. A picture
+/// stays in the conversation from the message it came with on, and providers
+/// refuse a request that is too large or, past 20 pictures, too detailed.
+const MAX_IMAGES: usize = 20;
+const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// How many more messages of the user a picture goes out with when the model
+/// never answered the one it came with. The first may be a "try again" after
+/// a lost connection. A picture that the provider refuses must not stay in
+/// every request from then on, or the session could not go on.
+const RESENDS: usize = 1;
+
+/// Takes earlier pictures out of a request where they do not fit
+/// ([`MAX_IMAGES`]), were not answered ([`RESENDS`]), or where the `model`
+/// may not read any: some providers refuse the whole request for one. With
+/// `own_images` the current task brought pictures of its own, and those go
+/// out in any case.
+pub(crate) fn limit_images(messages: &mut [Message], model: &str, own_images: bool) {
+    let sees = bitmap_compact::vision_capable(model);
+    let mut own = own_images;
+    let (mut count, mut bytes, mut unanswered) = (0, 0, 0);
+    for message in messages.iter_mut().rev() {
+        if message.role != Role::User {
+            unanswered = 0;
+            continue;
+        }
+        // The compact state's pictures were looked at when it was built.
+        let answered = unanswered <= RESENDS || message.content.starts_with(COMPACTED_LABEL);
+        unanswered += 1;
+        let sizes = message.attachments.iter().filter_map(|a| match a {
+            crate::Attachment::Image { data, .. } => Some(data.len()),
+            crate::Attachment::Document { .. } => None,
+        });
+        let (images, size) = sizes.fold((0, 0), |(n, sum), len| (n + 1, sum + len));
+        if images == 0 {
+            continue;
+        }
+        if std::mem::take(&mut own) {
+            (count, bytes) = (count + images, bytes + size);
+            continue;
+        }
+        let fits = count + images <= MAX_IMAGES && bytes + size <= MAX_IMAGE_BYTES;
+        if sees && answered && fits {
+            (count, bytes) = (count + images, bytes + size);
+            continue;
+        }
+        message.attachments.retain(|a| !is_image(a));
+        message.content = format!("{IMAGE_LEFT_OUT}\n{}", message.content);
+    }
 }
 
 /// The `timing` object the engine stamps into a tool outcome's `meta`
@@ -1148,10 +1184,8 @@ struct RunLoopState {
     /// nudges this run has appended (see [`PLAN_CHURN_NUDGE`]).
     plan_only_turns: u32,
     plan_nudges: u32,
-    /// Images of user messages this run's compactions summarized. They ride
-    /// on the compact-state message from then on (see
-    /// [`carry_attachments`]).
-    summarized_images: Vec<crate::Attachment>,
+    /// This run's task came with pictures (see [`limit_images`]).
+    own_images: bool,
     job_marks: std::collections::HashMap<String, u32>,
     /// The "your background commands stop with this run" note was sent.
     warned_unfinished_jobs: bool,
@@ -1255,6 +1289,9 @@ impl Drop for KeepWarm {
 
 impl RunLoopState {
     fn new(transcript: Vec<Message>, max_total_tokens: u64) -> Self {
+        let own_images = transcript
+            .last()
+            .is_some_and(|task| task.attachments.iter().any(is_image));
         Self {
             transcript,
             governor: BudgetGovernor::new(max_total_tokens),
@@ -1288,7 +1325,7 @@ impl RunLoopState {
             only_small_writes: true,
             plan_only_turns: 0,
             plan_nudges: 0,
-            summarized_images: Vec::new(),
+            own_images,
             job_marks: Default::default(),
             warned_unfinished_jobs: false,
             review_feedback_rounds: 0,
@@ -1350,6 +1387,7 @@ impl Engine {
                 meta.id,
                 &SessionEvent::Task {
                     text: task.to_string(),
+                    attachments: attachments.clone(),
                 },
             )
             .await?;
@@ -1437,6 +1475,7 @@ impl Engine {
                 session_id,
                 &SessionEvent::Task {
                     text: task.to_string(),
+                    attachments: attachments.clone(),
                 },
             )
             .await?;
@@ -1887,7 +1926,7 @@ impl Engine {
                 budget_remaining_usd: None,
             }))?,
         };
-        let (messages, uncached_tail) = self.turn_messages(state);
+        let (messages, uncached_tail) = self.turn_messages(state, &model);
         let request = Arc::new(TurnRequest {
             model: model.clone(),
             system: system.to_string(),
@@ -2004,8 +2043,9 @@ impl Engine {
     ///
     /// Returns the messages and how many of them at the end are
     /// request-only ([`TurnRequest::uncached_tail`]).
-    fn turn_messages(&self, state: &RunLoopState) -> (Vec<Message>, usize) {
+    fn turn_messages(&self, state: &RunLoopState, model: &str) -> (Vec<Message>, usize) {
         let mut messages = state.transcript.clone();
+        limit_images(&mut messages, model, state.own_images);
         let mut transient = 0;
         let plan = plan_tail_message(self.config.phase, state.current_plan.as_deref());
         let plan = plan.map(|message| message.content);
@@ -2051,7 +2091,13 @@ impl Engine {
         for text in inbox.drain() {
             let text = self.expand_command(&text).await.unwrap_or(text);
             self.store
-                .append(session_id, &SessionEvent::Task { text: text.clone() })
+                .append(
+                    session_id,
+                    &SessionEvent::Task {
+                        text: text.clone(),
+                        attachments: Vec::new(),
+                    },
+                )
                 .await?;
             state.transcript.push(Message::user(text));
         }
@@ -2201,16 +2247,7 @@ impl Engine {
                 if !state.models_used.contains(&outcome.model) {
                     state.models_used.push(outcome.model);
                 }
-                let mut rebuilt = outcome.transcript;
-                let summarized = carry_attachments(&state.transcript, &mut rebuilt);
-                state.summarized_images.extend(summarized);
-                if let Some(compact_state) = rebuilt.first_mut() {
-                    // Before the bitmap, in conversation order.
-                    compact_state
-                        .attachments
-                        .splice(0..0, state.summarized_images.iter().cloned());
-                }
-                state.transcript = rebuilt;
+                state.transcript = outcome.transcript;
                 state.turns_since_compaction = 0;
                 context_tokens = estimate_context_tokens(system, tool_specs, &state.transcript);
                 // The context changed materially: re-route once.
@@ -2322,7 +2359,7 @@ impl Engine {
 
             // Shared by Arc: retries/escalation re-send it without
             // re-cloning the transcript.
-            let (messages, uncached_tail) = self.turn_messages(state);
+            let (messages, uncached_tail) = self.turn_messages(state, &model);
             let request = std::sync::Arc::new(TurnRequest {
                 model: model.clone(),
                 system: system.to_string(),
@@ -5402,7 +5439,7 @@ impl Engine {
             .await?;
         state.transcript.push(handoff);
 
-        let (messages, uncached_tail) = self.turn_messages(state);
+        let (messages, uncached_tail) = self.turn_messages(state, &model);
         let request = std::sync::Arc::new(TurnRequest {
             model: model.clone(),
             system: format!("{system}{ESCALATION_SYSTEM_ADDENDUM}"),
@@ -5674,6 +5711,7 @@ impl Engine {
         // persisted `Compaction` event stays text-shaped, so old logs and
         // non-vision resumes are unaffected.
         let mut compact_message = compact_state_message(&summary);
+        compact_message.attachments = summarized_images(&events[..older.len()]);
         if let Some(bitmap) = self.compaction_bitmap(&older_text, next_model) {
             compact_message.attachments.push(bitmap);
         }
@@ -5813,8 +5851,8 @@ impl Engine {
 /// tool calls pruned, then the compaction-aware reconstruction. Shared by
 /// [`Engine::compact_session`] and [`Engine::context_gauge`].
 pub(crate) fn resumed_transcript(events: &[SessionEvent], tail_messages: usize) -> Vec<Message> {
-    let (summary, tail, after) = context_parts(events, tail_messages);
-    let mut messages: Vec<Message> = summary.map(compact_state_message).into_iter().collect();
+    let (compact_state, tail, after) = context_parts(events, tail_messages);
+    let mut messages: Vec<Message> = compact_state.into_iter().collect();
     // Pruned per part: a call and its result are always on the same side of
     // a compaction (it runs between turns), and the boundary is counted on
     // the unpruned log, exactly as the compaction recorded it.
@@ -5825,7 +5863,7 @@ pub(crate) fn resumed_transcript(events: &[SessionEvent], tail_messages: usize) 
     messages
 }
 
-/// The events a rebuilt context is made of: the last compaction's summary
+/// What a rebuilt context is made of: the last compaction's state message
 /// (if any), the verbatim tail that compaction kept, and everything after
 /// it. The tail starts where the `Compaction` event's `summarized_events`
 /// count says it did when the compaction ran; only a count that does not fit
@@ -5835,7 +5873,7 @@ pub(crate) fn resumed_transcript(events: &[SessionEvent], tail_messages: usize) 
 fn context_parts(
     events: &[SessionEvent],
     tail_messages: usize,
-) -> (Option<&str>, &[SessionEvent], &[SessionEvent]) {
+) -> (Option<Message>, &[SessionEvent], &[SessionEvent]) {
     let last_compaction = events
         .iter()
         .enumerate()
@@ -5852,11 +5890,9 @@ fn context_parts(
         Some((idx, summary, summarized_events)) => {
             let before = &events[..idx];
             let boundary = compact::compaction_boundary(before, summarized_events, tail_messages);
-            (
-                Some(summary.as_str()),
-                &before[boundary..],
-                &events[idx + 1..],
-            )
+            let mut state = compact_state_message(summary);
+            state.attachments = summarized_images(&before[..boundary]);
+            (Some(state), &before[boundary..], &events[idx + 1..])
         }
     }
 }
@@ -5980,7 +6016,12 @@ fn events_to_messages<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
     for event in events {
         match event {
             SessionEvent::TurnTrace { .. } => {}
-            SessionEvent::Task { text } => messages.push(Message::user(text.clone())),
+            SessionEvent::Task { text, attachments } => {
+                messages.push(Message::user_with_attachments(
+                    text.clone(),
+                    attachments.clone(),
+                ));
+            }
             SessionEvent::UserShell {
                 command,
                 output,
@@ -6042,8 +6083,8 @@ pub(crate) fn reconstruct_transcript(
 ) -> Vec<Message> {
     // The standing plan is not replayed here: `run_loop` re-injects the
     // current plan as a transient tail on every model turn (H2a).
-    let (summary, tail, after) = context_parts(events, tail_messages);
-    let mut messages: Vec<Message> = summary.map(compact_state_message).into_iter().collect();
+    let (compact_state, tail, after) = context_parts(events, tail_messages);
+    let mut messages: Vec<Message> = compact_state.into_iter().collect();
     messages.extend(events_to_messages(tail));
     messages.extend(events_to_messages(after));
     messages
@@ -6165,12 +6206,15 @@ mod tests {
     #[test]
     fn rewind_view_skips_only_the_abandoned_range() {
         use super::rewind_view;
-        let ev = |t: &str| crate::SessionEvent::Task { text: t.into() };
+        let ev = |t: &str| crate::SessionEvent::Task {
+            text: t.into(),
+            attachments: Vec::new(),
+        };
         let events = vec![ev("a"), ev("b"), ev("c"), ev("d"), ev("e")];
         let texts = |v: &[crate::SessionEvent]| -> Vec<String> {
             v.iter()
                 .map(|e| match e {
-                    crate::SessionEvent::Task { text } => text.clone(),
+                    crate::SessionEvent::Task { text, .. } => text.clone(),
                     _ => String::new(),
                 })
                 .collect()
@@ -6225,7 +6269,10 @@ mod tests {
             arguments: serde_json::json!({"path": "a.rs"}),
         }];
         let events = vec![
-            SessionEvent::Task { text: "t".into() },
+            SessionEvent::Task {
+                text: "t".into(),
+                attachments: Vec::new(),
+            },
             SessionEvent::Message {
                 parent_id: None,
                 message: assistant_with_call,
@@ -6270,7 +6317,10 @@ mod tests {
             },
         ];
         let multi_events = [
-            SessionEvent::Task { text: "t".into() },
+            SessionEvent::Task {
+                text: "t".into(),
+                attachments: Vec::new(),
+            },
             SessionEvent::Message {
                 parent_id: None,
                 message: multi,
@@ -6307,7 +6357,10 @@ mod tests {
         // Orphan result (its call is not in the slice): dropped, so no
         // tool message reaches the provider without an assistant call.
         let orphan = vec![
-            SessionEvent::Task { text: "t".into() },
+            SessionEvent::Task {
+                text: "t".into(),
+                attachments: Vec::new(),
+            },
             SessionEvent::ToolResult {
                 call_id: "gone".into(),
                 outcome: ToolOutcome::ok("stray"),
@@ -6325,7 +6378,10 @@ mod tests {
 
         // A text-only trailing assistant stays.
         let text_only = vec![
-            SessionEvent::Task { text: "t".into() },
+            SessionEvent::Task {
+                text: "t".into(),
+                attachments: Vec::new(),
+            },
             SessionEvent::Message {
                 parent_id: None,
                 message: Message::assistant("done, no tools"),
@@ -6570,7 +6626,7 @@ mod tests {
         let events = engine.store.load(summary.session_id).await.unwrap();
         assert!(events
             .iter()
-            .any(|e| matches!(e, SessionEvent::Task { text } if text == "use tabs")));
+            .any(|e| matches!(e, SessionEvent::Task { text, .. } if text == "use tabs")));
     }
 
     #[tokio::test]
@@ -6594,9 +6650,9 @@ mod tests {
         assert!(matches!(second[pos].role, Role::User));
         assert!(matches!(second[pos - 1].role, Role::Tool));
         let events = engine.store.load(summary.session_id).await.unwrap();
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, SessionEvent::Task { text } if text == "also check the logs")));
+        assert!(events.iter().any(
+            |e| matches!(e, SessionEvent::Task { text, .. } if text == "also check the logs")
+        ));
     }
 
     #[tokio::test]
@@ -8919,6 +8975,7 @@ mod tests {
                 session,
                 &SessionEvent::Task {
                     text: "first".into(),
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -12211,7 +12268,7 @@ mod user_shell_tests {
             .unwrap()
             .into_iter()
             .filter_map(|event| match event {
-                SessionEvent::Task { text } => Some(text),
+                SessionEvent::Task { text, .. } => Some(text),
                 _ => None,
             })
             .collect()
