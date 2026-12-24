@@ -42,18 +42,23 @@ anywhere else. (The one-file copy asks Google Fonts instead.)
 
 ## Putting it on the web
 
-The site isn't hosted yet, and no workflow builds or deploys it. It is set up for
-`teumi.howlerops.com` on Cloudflare, as plain files with no code behind them.
+It updates itself. After every release, and when a change to `site/` reaches main,
+`.github/workflows/site.yml` runs `node site/launch.mjs --go`, which builds, checks,
+deploys and looks at the live site. The site is plain files on Cloudflare, with no code
+behind them.
+
+It never shows what no release has yet. A fix to the docs goes live on merge; docs that
+came with a change to the program wait for the release. **When you write docs for
+something unreleased in a pull request of their own, raise `NEEDS` in `launch.mjs` to the
+next version.** The rules and the Cloudflare token are in
+[docs/RELEASING.md](../docs/RELEASING.md), "The site".
 
 ```sh
-node site/launch.mjs         # build and check, nothing goes public
-npx wrangler login           # once, with the account that has howlerops.com
-node site/launch.mjs --go    # deploy, then check the live site
+node site/launch.mjs                  # build and check, and say what would wait
+node --test site/launch.test.mjs      # which pages go live, with stand-ins for GitHub and Cloudflare
 ```
 
-- Every later change goes out the same way. `npx wrangler rollback`, run in `site/`,
-  brings back the version before.
+- By hand, from a clean checkout of main with its tags: `npx wrangler login` once, then
+  `node site/launch.mjs --go`.
 - For another address, change `SITE` in `build.mjs` and the route in `wrangler.jsonc`.
-- It stops while the pages carry "Next version" labels, or before the release they
-  describe is out (`NEEDS` in `launch.mjs`).
 - `src/card.png` is the picture people see when they share a link.

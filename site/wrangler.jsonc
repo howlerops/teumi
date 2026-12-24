@@ -1,8 +1,8 @@
 {
   // Hosting for the site: plain files on Cloudflare, no code runs, so there is
   // nothing to pay for (requests to static files are free and not counted).
-  // Don't deploy by hand: `node site/launch.mjs` checks the site first, and
-  // `node site/launch.mjs --go` puts it on the web.
+  // `node site/launch.mjs --go` deploys it, after its checks. The workflow
+  // .github/workflows/site.yml runs that.
   "name": "teumi-site",
   "compatibility_date": "2026-12-01",
   "assets": {

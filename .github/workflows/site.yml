@@ -1,0 +1,90 @@
+name: Site
+
+# Keeps teumi.howlerops.com up to date (site/, docs/RELEASING.md "The site").
+# release.yml starts it after every release, and a change to site/ on main
+# starts it too. site/launch.mjs decides which pages go up, so that the docs
+# never show what no release has yet. It is not part of CI on purpose: a site
+# that fails must not hold up a release.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - .github/workflows/site.yml
+  pull_request:
+    paths:
+      - "site/**"
+      - .github/workflows/site.yml
+      # The commands page is made from these.
+      - app/src/slash.rs
+      - crates/teumi-view/src/slash.rs
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: site builds, links work
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+      # Its notes say whether this goes live on merge or with the next release.
+      - name: Build and check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node site/launch.mjs
+      - name: Tests (which pages go live)
+        run: node --test site/launch.test.mjs
+
+  deploy:
+    name: update teumi.howlerops.com
+    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # The Cloudflare token is a secret of this environment, and the environment
+    # is open to main alone. As a repository secret, any branch could read it.
+    environment:
+      name: site
+      url: https://teumi.howlerops.com
+    # One at a time. A run that waits gives way to a newer one, which looks at
+    # everything again.
+    concurrency:
+      group: site-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Check that there is a Cloudflare token
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error title=The site was not updated::$name is missing. Save it as a secret of the environment 'site' (docs/RELEASING.md, 'The Cloudflare token'), then run this again. Releases are not affected."
+              exit 1
+            fi
+          done
+      # The newest main, also when an older run is started again.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+      - name: Build, check, deploy, look at the live site
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: "false"
+        run: node site/launch.mjs --go

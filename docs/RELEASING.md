@@ -20,8 +20,53 @@ the version is not used up and everybody stays on the one before.
 3. Put the new version and the two `teumi-*` digests of `SHA256SUMS` into
    `packaging/teumi.rb`, and copy it to `howlerops/homebrew-tap`.
 
+The site needs no step: the release starts its update ("The site" below).
+
 A practice run (`practice`) does all of it on any branch, but signs, tags and
 publishes nothing. Its archives are on the run's page for two weeks.
+
+## The site
+
+`site.yml` puts the docs of a release on teumi.howlerops.com. The last job of
+`release.yml` starts it, as a run of its own: when it fails, the release is out
+all the same, and only the site stays as it was. Start it again under Actions >
+Site, on main.
+
+A change to `site/` starts it too when it reaches main, so a fix to the docs
+does not wait for a release. `site/launch.mjs` decides what goes up:
+
+- The pages of main, when they describe nothing that the latest release lacks.
+- Otherwise the pages of the latest release's tag, or nothing when those (or
+  newer ones) are live already. The run says which change is waiting. This is
+  so when, since that release, a pull request changed `site/` and the program
+  together, the slash commands changed, a "Next version" label is up, or
+  `NEEDS` in `site/launch.mjs` is above the latest release.
+
+So once docs for something new are on main, later fixes wait with them. Docs for
+something new that come in a pull request without the program need `NEEDS`
+raised to the next version: nothing else gives them away.
+
+A pull request that touches the site is built and checked, without the token.
+`https://teumi.howlerops.com/version.json` says which commit is live. To go
+back by hand, run `npx wrangler rollback` in `site/`; the next update replaces it.
+
+### The Cloudflare token
+
+It can change the Worker `teumi-site` and nothing else, and only runs on main
+can read it. In Cloudflare, under Manage account > Account API tokens, create a
+token with one policy: scope Specified Workers, `teumi-site`, role Editor. Its
+custom domain is there already, so the token needs no access to the domain;
+another address does (Workers Routes, Write, for that zone).
+
+In GitHub, under Settings > Environments, the environment `site` allows only the
+branch `main` ("Selected branches and tags") and holds two secrets:
+
+- `CLOUDFLARE_API_TOKEN`: the token;
+- `CLOUDFLARE_ACCOUNT_ID`: the ID of the account that has the Worker.
+
+Keep them out of the repository secrets, which a workflow on any branch can read.
+Without them the run stops and says so. A token that expired or leaked: make a
+new one, replace the secret, delete the old one in Cloudflare.
 
 ## When a run fails
 

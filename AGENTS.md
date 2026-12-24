@@ -25,6 +25,10 @@ LEDGER.md; frozen cross-crate contracts live in crates/teumi-core/src/lib.rs.
    `brand::project_dirs` (`.teumi/` first, then `.modron/`). Do not retype
    either spelling. Wire identifiers the other side parses keep their old
    value (docs/PROTOCOL_V2.md section 12); do not rename one without reading it.
+9. The site (`site/`) goes live by itself when a change to it reaches main,
+   unless the same pull request changes the program: then it waits for the
+   release. Docs for something unreleased in a pull request of their own need
+   `NEEDS` in `site/launch.mjs` raised to the next version (site/README.md).
 
 ## UI/UX parity contract (terminal target <-> web target)
 
