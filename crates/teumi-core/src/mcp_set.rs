@@ -3,6 +3,9 @@
 //! and filled while the process works. Every engine that shares the set (each
 //! session, a run in progress, its subagents) has a tool from the moment its
 //! server is ready.
+//!
+//! A set may lie over another one ([`McpSet::over`]): a session with servers
+//! of its own has those and the ones of the process.
 
 use crate::{McpServerStatus, McpState, Tool};
 use std::collections::BTreeMap;
@@ -32,6 +35,9 @@ pub struct McpSet {
     changed: watch::Sender<()>,
     /// The work that fills the set; it ends with it.
     work: Mutex<Vec<AbortHandle>>,
+    /// The set this one lies over. A server of this one hides the one of the
+    /// same name there, with all its tools.
+    under: Option<Arc<McpSet>>,
 }
 
 impl Default for McpSet {
@@ -41,6 +47,7 @@ impl Default for McpSet {
             state: Mutex::default(),
             changed: watch::Sender::new(()),
             work: Mutex::default(),
+            under: None,
         }
     }
 }
@@ -78,6 +85,14 @@ impl McpSet {
         set
     }
 
+    /// A set with the servers of `under` and its own, which are still to be
+    /// named ([`Self::list`]).
+    pub fn over(under: Arc<McpSet>) -> Self {
+        let mut set = Self::looking();
+        set.under = Some(under);
+        set
+    }
+
     /// Names the servers; each one is [`McpState::Starting`] until
     /// [`Self::settle`] says what came of it.
     pub fn list(&self, servers: Vec<McpServerStatus>) {
@@ -110,22 +125,28 @@ impl McpSet {
 
     /// How each server stands, in the order they were named.
     pub fn servers(&self) -> Vec<McpServerStatus> {
-        lock(&self.state).servers.clone()
+        let mut servers = lock(&self.state).servers.clone();
+        let theirs = self.under.iter().flat_map(|under| under.servers());
+        let theirs: Vec<_> = theirs.filter(|s| !self.has_own(&s.name)).collect();
+        servers.extend(theirs);
+        servers
+    }
+
+    /// Whether `server` is one of this set and not only of the one under it.
+    fn has_own(&self, server: &str) -> bool {
+        lock(&self.state).servers.iter().any(|s| s.name == server)
     }
 
     /// Whether the servers are still being looked up.
     pub fn is_looking(&self) -> bool {
-        lock(&self.state).looking
+        lock(&self.state).looking || self.under.as_ref().is_some_and(|under| under.is_looking())
     }
 
     /// The servers that are still starting.
     pub fn starting(&self) -> Vec<String> {
-        lock(&self.state)
-            .servers
-            .iter()
-            .filter(|s| s.state == McpState::Starting)
-            .map(|s| s.name.clone())
-            .collect()
+        let servers = self.servers().into_iter();
+        let starting = servers.filter(|s| s.state == McpState::Starting);
+        starting.map(|s| s.name).collect()
     }
 
     /// Whether a server may still bring tools.
@@ -135,26 +156,46 @@ impl McpSet {
 
     /// Changes whenever tools join or a server turns out not to run.
     pub fn revision(&self) -> u64 {
-        lock(&self.state).revision
+        let under = self.under.as_ref().map_or(0, |under| under.revision());
+        lock(&self.state).revision + under
     }
 
     pub fn tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        lock(&self.state).tools.get(name).cloned()
+        let own = lock(&self.state).tools.get(name).cloned();
+        own.or_else(|| {
+            let under = self.under.as_ref()?;
+            self.shows(under, name).then(|| under.tool(name)).flatten()
+        })
     }
 
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        lock(&self.state).tools.values().cloned().collect()
+        self.by_name().into_values().collect()
+    }
+
+    fn by_name(&self) -> BTreeMap<String, Arc<dyn Tool>> {
+        let mut tools = lock(&self.state).tools.clone();
+        if let Some(under) = &self.under {
+            for (name, tool) in under.by_name() {
+                if !tools.contains_key(&name) && self.shows(under, &name) {
+                    tools.insert(name, tool);
+                }
+            }
+        }
+        tools
+    }
+
+    /// Whether `tool` of `under` is to be seen here: its server is not hidden.
+    fn shows(&self, under: &Self, tool: &str) -> bool {
+        under.server_of(tool).is_none_or(|s| !self.has_own(&s.name))
     }
 
     /// The server a tool's name points to, whether it has the tool or not.
     pub fn server_of(&self, tool: &str) -> Option<McpServerStatus> {
-        lock(&self.state)
-            .servers
-            .iter()
+        let servers = self.servers().into_iter();
+        servers
             .filter(|s| is_of(tool, &s.name))
             // `mcp__a__b__c` is the tool of a server `a__b` when there is one.
             .max_by_key(|s| s.name.len())
-            .cloned()
     }
 
     /// Waits until `done` holds for the set or `limit` has passed (none: as
@@ -163,14 +204,23 @@ impl McpSet {
         let deadline = limit.map(|limit| Instant::now() + limit);
         // Before the first look, so that no change is missed.
         let mut changed = self.changed.subscribe();
+        let mut under = self.under.as_ref().map(|under| under.changed.subscribe());
         loop {
             if done(self) {
                 return true;
             }
-            // The sender is ours: it outlives the wait.
-            let next = changed.changed();
+            // The senders are ours: they outlive the wait.
+            let next = async {
+                match &mut under {
+                    None => drop(changed.changed().await),
+                    Some(under) => tokio::select! {
+                        _ = changed.changed() => {}
+                        _ = under.changed() => {}
+                    },
+                }
+            };
             match deadline {
-                None => drop(next.await),
+                None => next.await,
                 Some(deadline) => {
                     if tokio::time::timeout_at(deadline, next).await.is_err() {
                         return done(self);
@@ -314,6 +364,40 @@ mod tests {
         assert!(names(&nested).is_empty());
         assert!(child.get("mcp__b__t").is_none());
         assert!(child.is_on_demand("mcp__a__t"));
+    }
+
+    #[tokio::test]
+    async fn a_set_over_another_has_both_and_hides_what_has_its_name() {
+        let under = Arc::new(McpSet::looking());
+        let set = Arc::new(McpSet::over(Arc::clone(&under)));
+        set.list(vec![server("a", McpState::Starting)]);
+        assert!(set.is_looking());
+        // A change of the one under it ends a wait too.
+        let call = tokio::spawn({
+            let set = Arc::clone(&set);
+            async move { set.tool_when_ready("mcp__b__t").await.is_some() }
+        });
+        tokio::task::yield_now().await;
+        under.list(vec![ready("a"), server("b", McpState::Starting)]);
+        let before = set.revision();
+        under.settle(ready("a"), tool("mcp__a__old"));
+        under.settle(ready("b"), tool("mcp__b__t"));
+        assert!(call.await.unwrap());
+        assert_ne!(set.revision(), before);
+
+        let names = |set: &McpSet| -> Vec<String> {
+            let tools = set.tools().into_iter();
+            tools.map(|tool| tool.spec().name).collect()
+        };
+        assert_eq!(set.starting(), ["a"]);
+        assert_eq!(names(&set), ["mcp__b__t"]);
+        assert!(set.tool("mcp__a__old").is_none());
+        set.settle(ready("a"), tool("mcp__a__t"));
+        assert_eq!(names(&set), ["mcp__a__t", "mcp__b__t"]);
+        assert_eq!(set.servers().len(), 2);
+        assert!(set.is_settled());
+        // Nothing of it reaches the one under it.
+        assert_eq!(names(&under), ["mcp__a__old", "mcp__b__t"]);
     }
 
     #[tokio::test]
