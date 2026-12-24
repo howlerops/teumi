@@ -542,6 +542,7 @@ impl Engine {
                 session_id,
                 &SessionEvent::Task {
                     text: goal.to_string(),
+                    attachments: Vec::new(),
                 },
             )
             .await?;

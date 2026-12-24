@@ -483,7 +483,10 @@ mod tests {
         let inner: Arc<dyn SessionStore> = Arc::new(InMemoryStore::new());
         let store = secrets.guard_store(inner.clone());
         let id = store.create_session(VALUE).await.unwrap().id;
-        let task = SessionEvent::Task { text: VALUE.into() };
+        let task = SessionEvent::Task {
+            text: VALUE.into(),
+            attachments: Vec::new(),
+        };
         store.append(id, &task).await.unwrap();
         store.append_batch(id, &[task]).await.unwrap();
         let kept = serde_json::to_string(&inner.load(id).await.unwrap()).unwrap();

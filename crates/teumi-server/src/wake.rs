@@ -747,6 +747,7 @@ mod tests {
                 id,
                 &SessionEvent::Task {
                     text: "earlier work".into(),
+                    attachments: Vec::new(),
                 },
             )
             .await

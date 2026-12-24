@@ -5323,7 +5323,10 @@ mod tests {
         for (trusted, want) in [(true, ApproveAll), (false, Ask)] {
             let (state, _dir) = test_state_with(vec![], defaulted_yolo());
             let source = state.store.create_session("s").await.unwrap().id;
-            let task = teumi_core::SessionEvent::Task { text: "t".into() };
+            let task = teumi_core::SessionEvent::Task {
+                text: "t".into(),
+                attachments: Vec::new(),
+            };
             state.store.append(source, &task).await.unwrap();
             let (mut ctx, _rx) = authed_ctx();
             for payload in [
@@ -5495,6 +5498,7 @@ mod tests {
                 id,
                 &teumi_core::SessionEvent::Task {
                     text: "earlier".into(),
+                    attachments: Vec::new(),
                 },
             )
             .await

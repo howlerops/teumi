@@ -94,12 +94,13 @@ pub fn replayable_blocks<'a>(
 
 impl SessionEvent {
     /// Drop what only the server needs before the event leaves it (H7b-2,
-    /// PLAN 10.7 rule 6): the provider-native blocks of a message, and the
-    /// file content a checkpoint keeps. Snapshots, live frames and ACP call
+    /// PLAN 10.7 rule 6): the provider-native blocks of a message, the file
+    /// content a checkpoint keeps, and a task's attachments. Snapshots, live frames and ACP call
     /// this at the send boundary; the stored line keeps them.
     pub fn strip_provider_blocks(&mut self) {
         match self {
             SessionEvent::Message { message, .. } => message.provider_blocks.clear(),
+            SessionEvent::Task { attachments, .. } => attachments.clear(),
             SessionEvent::Checkpoint {
                 prior_content_b64, ..
             } => *prior_content_b64 = None,
@@ -358,8 +359,13 @@ pub struct ForkOrigin {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionEvent {
+    /// What the user asked. `attachments` are the pictures and documents sent
+    /// with it (additive: older logs have none, and a task without any is
+    /// written as before). Clients get the event without them.
     Task {
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
     },
     /// A shell command the user ran with `!` or `!!` (not a model tool
     /// call). A non-private entry joins the model context as a labelled user
@@ -1032,6 +1038,34 @@ mod tests {
         assert!(!wire_line.contains("provider_blocks"), "{wire_line}");
         let stored_line = serde_json::to_string(&stored).unwrap();
         assert!(stored_line.contains("provider_blocks"), "{stored_line}");
+    }
+
+    /// A task's pictures are for the log and the model. A client does not get
+    /// them, and a task without any is the line it always was.
+    #[test]
+    fn a_task_keeps_its_attachments_in_the_log_only() {
+        let task = |attachments| SessionEvent::Task {
+            text: "look".into(),
+            attachments,
+        };
+        let stored = task(vec![Attachment::Image {
+            media_type: "image/png".into(),
+            data: "aGk=".into(),
+        }]);
+        let line = serde_json::to_string(&stored).unwrap();
+        match serde_json::from_str(&line).unwrap() {
+            SessionEvent::Task { attachments, .. } => assert_eq!(attachments.len(), 1),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let old = r#"{"type":"task","text":"look"}"#;
+        let mut wire = stored;
+        wire.strip_provider_blocks();
+        assert_eq!(serde_json::to_string(&wire).unwrap(), old);
+        assert_eq!(serde_json::to_string(&task(vec![])).unwrap(), old);
+        assert!(matches!(
+            serde_json::from_str(old).unwrap(),
+            SessionEvent::Task { attachments, .. } if attachments.is_empty()
+        ));
     }
 
     #[test]

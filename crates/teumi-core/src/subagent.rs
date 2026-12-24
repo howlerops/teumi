@@ -3619,7 +3619,10 @@ mod forward_tests {
             owner: Some(lead),
         };
         let id = child.create_session("child").await.unwrap().id;
-        let task = SessionEvent::Task { text: "t".into() };
+        let task = SessionEvent::Task {
+            text: "t".into(),
+            attachments: Vec::new(),
+        };
         let edit = SessionEvent::Checkpoint {
             path: "a.txt".into(),
             prior_content_b64: Some("b25l".into()),

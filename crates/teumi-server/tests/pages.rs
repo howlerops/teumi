@@ -46,7 +46,10 @@ async fn the_pages_show_the_session_and_old_output_can_go() {
     let mut fresh = state.hub.handle(&session).unwrap().engine_cell().clone();
     fresh.providers.insert("mock".into(), model.clone());
     assert!(state.hub.apply_reload(&fresh));
-    let task = SessionEvent::Task { text: "go".into() };
+    let task = SessionEvent::Task {
+        text: "go".into(),
+        attachments: Vec::new(),
+    };
     state.store.append(session, &task).await.unwrap();
     for n in 0..8 {
         let mut message = Message::assistant("");

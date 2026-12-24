@@ -1146,7 +1146,7 @@ impl ReplayFolder {
     /// boundary closes. `push` returns exactly what this appended.
     fn fold_event(&mut self, event: &SessionEvent) {
         match event {
-            SessionEvent::Task { text } => {
+            SessionEvent::Task { text, .. } => {
                 self.flush_tools();
                 self.flush_turn();
                 // A background command woke the session, or `/retry` ran the
@@ -1547,7 +1547,10 @@ mod trim_stat_tests {
 
     #[test]
     fn a_replay_leaves_out_what_a_rewind_left() {
-        let task = |text: &str| SessionEvent::Task { text: text.into() };
+        let task = |text: &str| SessionEvent::Task {
+            text: text.into(),
+            attachments: Vec::new(),
+        };
         let events = vec![
             task("one"),
             task("two"),
@@ -1899,6 +1902,7 @@ mod tests {
         vec![
             SessionEvent::Task {
                 text: "read a.rs".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::Message {
                 parent_id: None,
@@ -2264,7 +2268,10 @@ mod turn_meta_tests {
     }
 
     fn task(text: &str) -> SessionEvent {
-        SessionEvent::Task { text: text.into() }
+        SessionEvent::Task {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
     }
 
     #[test]
@@ -2428,7 +2435,10 @@ mod shell_tests {
     #[test]
     fn replay_folds_a_handed_off_fact_into_one_note() {
         let events = vec![
-            SessionEvent::Task { text: "t".into() },
+            SessionEvent::Task {
+                text: "t".into(),
+                attachments: Vec::new(),
+            },
             SessionEvent::HandedOff {
                 to: None,
                 at: teumi_types::Timestamp::now(),
@@ -2445,7 +2455,10 @@ mod shell_tests {
         // Team stage notes replay as transcript notes, in log order, and
         // flush no tool rows of their own.
         let events = vec![
-            SessionEvent::Task { text: "t".into() },
+            SessionEvent::Task {
+                text: "t".into(),
+                attachments: Vec::new(),
+            },
             SessionEvent::Progress {
                 text: "team plan: 2 item(s)".into(),
             },
@@ -2531,14 +2544,20 @@ mod shell_tests {
     #[test]
     fn old_task_encoded_shell_text_still_replays_as_a_task() {
         let text = "Shell command run by the user with `!` (not a model tool call):\n$ ls\nx";
-        let entries = replay(&[SessionEvent::Task { text: text.into() }]);
+        let entries = replay(&[SessionEvent::Task {
+            text: text.into(),
+            attachments: Vec::new(),
+        }]);
         assert!(matches!(&entries[..], [TranscriptEntry::Task { .. }]));
     }
 
     #[test]
     fn a_background_command_that_wakes_the_session_is_not_the_users_words() {
         let text = format!("{} finished] Go on.", teumi_types::JOB_NOTICE_PREFIX);
-        let entries = replay(&[SessionEvent::Task { text: text.clone() }]);
+        let entries = replay(&[SessionEvent::Task {
+            text: text.clone(),
+            attachments: Vec::new(),
+        }]);
         assert!(matches!(&entries[..], [TranscriptEntry::User { text: t }] if *t == text));
     }
 }

@@ -184,6 +184,7 @@ async fn handshake_attach_snapshot_folds_the_full_state() {
     let session = session_id();
     let events = vec![teumi_types::SessionEvent::Task {
         text: "read a.rs".into(),
+        attachments: Vec::new(),
     }];
 
     let server = tokio::spawn(async move {
@@ -318,6 +319,7 @@ async fn live_streaming_commits_on_turn_done() {
                 Payload::Event {
                     event: teumi_types::SessionEvent::Task {
                         text: "count the files".into(),
+                        attachments: Vec::new(),
                     },
                 },
             ),
@@ -785,6 +787,7 @@ async fn disconnect_then_reconnect_resumes_from_last_seq() {
     let persisted = vec![
         teumi_types::SessionEvent::Task {
             text: "deploy the thing".into(),
+            attachments: Vec::new(),
         },
         teumi_types::SessionEvent::Usage {
             model: "m".into(),
@@ -835,6 +838,7 @@ async fn disconnect_then_reconnect_resumes_from_last_seq() {
         let mut full_log = persisted;
         full_log.push(teumi_types::SessionEvent::Task {
             text: "again".into(),
+            attachments: Vec::new(),
         });
         full_log.push(teumi_types::SessionEvent::Usage {
             model: "m".into(),
@@ -2838,6 +2842,7 @@ async fn a_lagged_stream_is_re_attached_from_the_start() {
                 9,
                 vec![teumi_types::SessionEvent::Task {
                     text: "resynced".into(),
+                    attachments: Vec::new(),
                 }],
                 LiveState::default(),
             ),

@@ -229,7 +229,7 @@ async fn a_subtask_asks_on_its_own_and_reports_into_the_conversation() {
     let Payload::AgentLog { count, events, .. } = log.payload else {
         unreachable!()
     };
-    let SessionEvent::Task { text } = &events[0] else {
+    let SessionEvent::Task { text, .. } = &events[0] else {
         panic!("{events:?}")
     };
     assert_eq!(teumi_types::agent_task(text), "do the side job");

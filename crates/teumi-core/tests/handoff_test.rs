@@ -37,6 +37,7 @@ async fn handed_off_session_refuses_runs_and_compaction_until_a_longer_log_arriv
             meta.id,
             &SessionEvent::Task {
                 text: "first".into(),
+                attachments: Vec::new(),
             },
         )
         .await
@@ -69,6 +70,7 @@ async fn handed_off_session_refuses_runs_and_compaction_until_a_longer_log_arriv
             meta.id,
             &SessionEvent::Task {
                 text: "from the other host".into(),
+                attachments: Vec::new(),
             },
         )
         .await

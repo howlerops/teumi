@@ -143,7 +143,7 @@ fn render_events<'a>(
     for event in events {
         match event {
             SessionEvent::TurnTrace { .. } => {}
-            SessionEvent::Task { text } => {
+            SessionEvent::Task { text, .. } => {
                 push_line(&mut out, &format!("[TASK] {text}"));
             }
             SessionEvent::UserShell {
@@ -363,7 +363,10 @@ mod tests {
     use serde_json::json;
 
     fn task_event(text: &str) -> SessionEvent {
-        SessionEvent::Task { text: text.into() }
+        SessionEvent::Task {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
     }
 
     fn user_event(text: &str) -> SessionEvent {
@@ -762,7 +765,10 @@ mod tests {
     /// count, whatever `tail_messages` is now.
     #[test]
     fn compaction_boundary_follows_the_recorded_count() {
-        let task = |t: &str| SessionEvent::Task { text: t.into() };
+        let task = |t: &str| SessionEvent::Task {
+            text: t.into(),
+            attachments: Vec::new(),
+        };
         let usage = SessionEvent::Usage {
             model: "m".into(),
             usage: Default::default(),
