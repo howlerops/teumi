@@ -226,12 +226,9 @@ impl MeteredStore {
             }
         }
     }
-}
 
-#[async_trait]
-impl SessionStore for MeteredStore {
-    async fn create_session(&self, title: &str) -> Result<SessionMeta> {
-        let meta = self.inner.create_session(title).await?;
+    /// Books the child's session.
+    async fn opened(&self, meta: SessionMeta) -> Result<SessionMeta> {
         if let Some(owner) = self.owner {
             self.inner.set_agent_of(meta.id, owner).await?;
         }
@@ -241,6 +238,19 @@ impl SessionStore for MeteredStore {
             .unwrap_or_else(|p| p.into_inner())
             .session = Some(meta.id);
         Ok(meta)
+    }
+}
+
+#[async_trait]
+impl SessionStore for MeteredStore {
+    async fn create_session(&self, title: &str) -> Result<SessionMeta> {
+        let meta = self.inner.create_session(title).await?;
+        self.opened(meta).await
+    }
+
+    async fn create_session_as(&self, id: SessionId, title: &str) -> Result<SessionMeta> {
+        let meta = self.inner.create_session_as(id, title).await?;
+        self.opened(meta).await
     }
 
     async fn append(&self, id: SessionId, event: &SessionEvent) -> Result<()> {

@@ -430,6 +430,10 @@ pub trait ModelProvider: Send + Sync {
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     async fn create_session(&self, title: &str) -> Result<SessionMeta>;
+    /// The session `id`, which a client named before it had anything to keep:
+    /// made when it is not there, an error when it has a conversation.
+    /// Required, so a wrapping store cannot forget to forward it.
+    async fn create_session_as(&self, id: SessionId, title: &str) -> Result<SessionMeta>;
     async fn append(&self, id: SessionId, event: &SessionEvent) -> Result<()>;
     /// Full event log for a session.
     async fn load(&self, id: SessionId) -> Result<Vec<SessionEvent>>;

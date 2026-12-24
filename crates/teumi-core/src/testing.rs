@@ -242,10 +242,19 @@ impl InMemoryStore {
 #[async_trait]
 impl SessionStore for InMemoryStore {
     async fn create_session(&self, title: &str) -> Result<SessionMeta> {
+        self.create_session_as(Uuid::new_v4(), title).await
+    }
+
+    async fn create_session_as(&self, id: SessionId, title: &str) -> Result<SessionMeta> {
         let mut sessions = lock(&self.sessions);
+        match sessions.get(&id) {
+            None => {}
+            Some(there) if there.events.is_empty() => return Ok(there.meta.clone()),
+            Some(_) => return Err(Error::Session(format!("session {id} is there already"))),
+        }
         let now = teumi_types::Timestamp::now();
         let meta = SessionMeta {
-            id: Uuid::new_v4(),
+            id,
             title: title.to_string(),
             created_at: now,
             updated_at: now,
