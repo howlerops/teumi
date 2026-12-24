@@ -428,10 +428,20 @@ impl McpServerHandle {
         secrets.extend(args.iter().filter(|a| !a.contains('/')).map(String::as_str));
         let said = said.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let said = reason_in(&said, &secrets);
-        Err(match said.is_empty() {
-            true => error,
-            false => anyhow::anyhow!("{error}. It says: {said}{}", withheld(&said, env)),
-        })
+        if said.is_empty() {
+            return Err(error);
+        }
+        // That a pipe broke says nothing next to its own words.
+        let text = error.to_string();
+        let ended = text.contains("Broken pipe") || text.contains("closed its stdout");
+        let what = match ended {
+            true => format!("MCP server `{server_name}` ended at its start"),
+            false => text,
+        };
+        Err(anyhow::anyhow!(
+            "{what}. It says: {said}{}",
+            withheld(&said, env)
+        ))
     }
 
     /// Connect to a Streamable HTTP MCP endpoint, run the initialize
@@ -513,10 +523,13 @@ impl McpServerHandle {
             })?;
         self.transport.adopt_protocol_version(&init);
         self.notify("notifications/initialized", json!({})).await;
-        let tools = self
-            .list_all("tools/list", "tools")
-            .await
-            .map_err(|e| anyhow::anyhow!("MCP server `{server_name}` tools/list failed: {e}"))?;
+        let tools = self.list_all("tools/list", "tools").await.map_err(|e| {
+            // Some greet everybody and ask for the sign-in only here.
+            if e.is::<NeedsSignIn>() {
+                return e;
+            }
+            anyhow::anyhow!("MCP server `{server_name}` tools/list failed: {e}")
+        })?;
         Ok(parse_tools(&json!({ "tools": tools })))
     }
 

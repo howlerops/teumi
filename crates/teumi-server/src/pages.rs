@@ -38,7 +38,10 @@ pub async fn read(
         PageKind::Debug => ("debug", debug(state, session).await?),
         PageKind::Mcp => {
             let engine = state.hub.template().ok_or("no engine yet")?;
-            ("MCP servers", crate::mcp::page(engine.tools.mcp()))
+            (
+                "MCP servers",
+                crate::mcp::page(engine.tools.mcp(), &state.hub.mcp_not_signed_in()),
+            )
         }
         PageKind::Cloud => ("cloud", crate::cloud::page(state).await?),
         PageKind::Report => {

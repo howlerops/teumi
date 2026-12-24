@@ -3,6 +3,7 @@
 
 use crate::dispatch::ServerState;
 use crate::mcp::Say;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use teumi_core::{McpServerStatus, McpState};
 use teumi_protocol::{McpAction, Payload, SyncRow, SyncState, SYNC_LOGIN};
@@ -96,7 +97,9 @@ pub(crate) async fn act(
     }
     let mut rows = blocking(move || (control.rows)()).await?;
     let servers = crate::mcp::servers(state);
-    rows.iter_mut().for_each(|row| stands(row, &servers));
+    let failed = state.hub.mcp_not_signed_in().clone();
+    rows.iter_mut()
+        .for_each(|row| stands(row, &servers, &failed));
     Ok(Payload::Sync {
         rows,
         text,
@@ -106,7 +109,7 @@ pub(crate) async fn act(
 
 /// Puts on the row of a server that was brought in how it stands: on is not
 /// yet running.
-fn stands(row: &mut SyncRow, servers: &[McpServerStatus]) {
+fn stands(row: &mut SyncRow, servers: &[McpServerStatus], failed: &BTreeMap<String, String>) {
     let name = row.id.strip_prefix("mcp:");
     let Some(name) = name.and_then(|id| id.rsplit('/').next()) else {
         return;
@@ -119,7 +122,10 @@ fn stands(row: &mut SyncRow, servers: &[McpServerStatus]) {
         Some(McpState::Ready { .. }) => return,
         Some(McpState::SignIn) => {
             row.sign_in = name.to_string();
-            "needs your sign-in".to_string()
+            match failed.get(name) {
+                Some(why) => format!("needs your sign-in; the last one did not work: {why}"),
+                None => "needs your sign-in".to_string(),
+            }
         }
         Some(McpState::Starting) => "starting".into(),
         Some(McpState::Failed { reason }) => format!("not running: {reason}"),

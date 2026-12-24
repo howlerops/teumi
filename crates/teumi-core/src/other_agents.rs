@@ -370,6 +370,8 @@ pub fn left_out_lines(servers: &[McpServerStatus], about: Option<&str>) -> Strin
 pub fn servers_section(servers: &[McpServerStatus], has: impl Fn(&str) -> bool) -> String {
     let mut ready = Vec::new();
     let mut out = Vec::new();
+    let waiting = servers.iter().filter(|s| s.state == McpState::SignIn);
+    let waiting = waiting.count();
     for server in servers {
         let also = servers.iter().filter_map(|other| match &other.state {
             McpState::Same { name } if *name == server.name => Some(other.name.as_str()),
@@ -394,7 +396,7 @@ pub fn servers_section(servers: &[McpServerStatus], has: impl Fn(&str) -> bool) 
             )),
             McpState::Failed { .. } => {
                 out.push(format!(
-                    "{} (it did not start: /mcp says why{also})",
+                    "{} (it did not start: `tool_search` with its name says why{also})",
                     server.name
                 ));
             }
@@ -413,10 +415,13 @@ pub fn servers_section(servers: &[McpServerStatus], has: impl Fn(&str) -> bool) 
     }
     if !out.is_empty() {
         text.push_str(&format!(
-            "\nNot available: {}. When a task needs one of these, tell the user so and do not \
-             look for another way to it.",
+            "\nNot available: {}. When a task needs one of these, tell the user so, with the reason, \
+             and do not look for another way to it.",
             out.join(", ")
         ));
+        if waiting > 1 {
+            text.push_str(" `/mcp login` with no name signs in to all that wait, in one go.");
+        }
     }
     text
 }

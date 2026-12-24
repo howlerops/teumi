@@ -322,6 +322,9 @@ impl Server {
             .flatten()
             .flat_map(|map| map.keys().map(String::as_str))
             .collect();
+        let secret = self.config.oauth_client_secret.as_ref();
+        let keys = keys.into_iter().chain(secret.map(|_| "client secret"));
+        let keys: Vec<&str> = keys.collect();
         if !keys.is_empty() {
             out.push_str(&format!(", with its {}", keys.join(", ")));
         }
@@ -346,6 +349,8 @@ impl Server {
             url: self.config.url.as_deref().map(fill),
             headers: map(&self.config.headers),
             cwd: self.config.cwd.as_deref().map(fill),
+            oauth_client_id: self.config.oauth_client_id.as_deref().map(fill),
+            oauth_client_secret: self.config.oauth_client_secret.as_deref().map(fill),
             ..self.config.clone()
         }
     }
@@ -359,6 +364,7 @@ fn unset_variable(filled: &McpServerConfig) -> Option<String> {
     values.into_iter().find_map(|value| {
         let (_, rest) = value.split_once("${")?;
         let (name, _) = rest.split_once('}')?;
+        let name = name.strip_prefix("env:").unwrap_or(name);
         let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
         (!name.is_empty() && name.chars().all(plain)).then(|| name.to_string())
     })
@@ -370,8 +376,8 @@ fn is_a_name(arg: &str) -> bool {
     arg.chars().all(plain) && arg.len() <= if arg.contains('/') { 80 } else { 24 }
 }
 
-/// `${NAME}`, `${NAME:-other}`, opencode's `{env:NAME}` and `{file:path}`, and
-/// the folders Claude Code names. A variable that is not set stays as it is:
+/// `${NAME}`, `${NAME:-other}`, Cursor's `${env:NAME}`, opencode's `{env:NAME}`
+/// and `{file:path}`, and the folders Claude Code and Cursor name. A variable that is not set stays as it is:
 /// the start then says which one is missing.
 fn fill(text: &str, root: &Path, working_dir: &Path) -> String {
     let mut out = String::new();
@@ -394,9 +400,12 @@ fn fill(text: &str, root: &Path, working_dir: &Path) -> String {
         let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
         let value = match what {
             "CLAUDE_PLUGIN_ROOT" => Some(root.to_string_lossy().to_string()),
-            "CLAUDE_PROJECT_DIR" => Some(working_dir.to_string_lossy().to_string()),
+            "CLAUDE_PROJECT_DIR" | "workspaceFolder" => {
+                Some(working_dir.to_string_lossy().to_string())
+            }
+            "userHome" => dirs::home_dir().map(|home| home.to_string_lossy().to_string()),
             _ => match what.split_once(':') {
-                Some(("env", name)) if rest.starts_with('{') => var(name),
+                Some(("env", name)) => var(name),
                 Some(("file", path)) if rest.starts_with('{') => {
                     std::fs::read_to_string(under(root, path))
                         .ok()
@@ -508,6 +517,65 @@ fn pairs(value: &Value, key: &str) -> BTreeMap<String, String> {
     map.into_iter().flatten().filter_map(pair).collect()
 }
 
+/// The app of the user's own that a server is signed in to with, which each
+/// tool writes in its way.
+fn app(raw: &Value, config: &mut McpServerConfig) {
+    let null = Value::Null;
+    let (oauth, auth) = (
+        raw.get("oauth").unwrap_or(&null),
+        raw.get("auth").unwrap_or(&null),
+    );
+    let find = |keys: &[&str]| {
+        let mut found = keys.iter().filter_map(|key| {
+            let list = |place: &Value| match words(place, key) {
+                words if words.is_empty() => None,
+                words => Some(words.join(" ")),
+            };
+            // `auth` in lower case is what oh my pi got for itself.
+            let upper = (*key == key.to_uppercase()).then_some(auth);
+            let places = [Some(oauth), upper].into_iter().flatten();
+            let mut found = places.filter_map(|place| text(place, key).or_else(|| list(place)));
+            found.next()
+        });
+        found.next().filter(|found| !found.trim().is_empty())
+    };
+    let secret = find(&["clientSecret", "client_secret", "CLIENT_SECRET"]);
+    let port = oauth.get("callbackPort").and_then(Value::as_u64);
+    let port = port.map(|port| format!("http://localhost:{port}/callback"));
+    let redirect = find(&["redirectUri", "callback_url", "callbackUrl"]).or(port);
+    let Some(id) = find(&["clientId", "client_id", "CLIENT_ID"]) else {
+        return;
+    };
+    // One of Claude Code's or Cursor's own stays theirs.
+    let theirs = teumi_mcp::oauth::is_of_another_tool(&id);
+    // oh my pi keeps the id that it registered itself in the same place.
+    let its_own = text(auth, "clientId").as_ref() == Some(&id);
+    if theirs || (its_own && secret.is_none() && redirect.is_none()) {
+        return;
+    }
+    config.oauth_client_id = Some(id);
+    config.oauth_client_secret = secret;
+    config.oauth_redirect = redirect;
+    config.oauth_scope = find(&["scope", "scopes"]);
+}
+
+/// The variables in a `.env` file.
+fn env_file(path: &Path) -> BTreeMap<String, String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let line = |line: &str| {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let (name, value) = line.split_once('=')?;
+        let (name, value) = (name.trim(), value.trim());
+        let quoted = |quote: char| value.strip_prefix(quote)?.strip_suffix(quote);
+        let value = quoted('"').or_else(|| quoted('\'')).unwrap_or(value);
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let is_name = !name.is_empty() && name.chars().all(plain);
+        is_name.then(|| (name.to_string(), value.to_string()))
+    };
+    text.lines().filter_map(line).collect()
+}
+
 /// One server's definition in Teumi's shape.
 fn server(shape: Shape, raw: &Value) -> (McpServerConfig, bool, Option<String>) {
     let mut config = McpServerConfig {
@@ -557,6 +625,7 @@ fn server(shape: Shape, raw: &Value) -> (McpServerConfig, bool, Option<String>) 
         config.env = None;
         config.cwd = None;
         config.headers = (!headers.is_empty()).then_some(headers);
+        app(raw, &mut config);
     } else {
         config.args = config.args.filter(|args| !args.is_empty());
     }
@@ -604,7 +673,7 @@ fn servers_in(
     scope: &str,
     tool: &'static str,
     shape: Shape,
-    root: &Path,
+    (root, working_dir): (&Path, &Path),
     file: &Value,
 ) -> Vec<Server> {
     let map = match shape {
@@ -624,7 +693,14 @@ fn servers_in(
         .flatten()
         .filter(|(_, raw)| is_server(raw))
         .map(|(name, raw)| {
-            let (config, off, cannot) = server(shape, raw);
+            let (mut config, off, cannot) = server(shape, raw);
+            // Cursor's.
+            if let Some(file) = text(raw, "envFile").filter(|_| config.url.is_none()) {
+                let env = config.env.get_or_insert_default();
+                for (name, value) in env_file(&under(root, &fill(&file, root, working_dir))) {
+                    env.entry(name).or_insert(value);
+                }
+            }
             Server {
                 scope: scope.to_string(),
                 tool,
@@ -710,7 +786,7 @@ fn installed(place: &Place, dir: &Path, settings: &Value) -> Vec<Plugin> {
         .collect()
 }
 
-fn plugin_servers(plugin: &Plugin, tool: &'static str) -> Vec<Server> {
+fn plugin_servers(place: &Place, plugin: &Plugin, tool: &'static str) -> Vec<Server> {
     let manifest = read_json(&plugin.root.join(".claude-plugin/plugin.json")).unwrap_or_default();
     let mut files = vec![".mcp.json"];
     if tool == OMP_PLUGINS {
@@ -740,13 +816,23 @@ fn plugin_servers(plugin: &Plugin, tool: &'static str) -> Vec<Server> {
             Some(_) => map,
             None => serde_json::json!({ "mcpServers": map }),
         };
-        let found = servers_in(&scope, tool, Shape::McpServers, &plugin.root, &map);
+        let found = servers_in(
+            &scope,
+            tool,
+            Shape::McpServers,
+            (&plugin.root, &place.working_dir),
+            &map,
+        );
         for server in found {
             out.retain(|other| other.name != server.name);
             out.push(server);
         }
     }
     for server in &mut out {
+        // An app in there is the plugin's maker's, for the tool it is made for.
+        server.config.oauth_client_id = None;
+        server.config.oauth_client_secret = None;
+        server.config.oauth_redirect = None;
         let config = serde_json::to_string(&server.config).unwrap_or_default();
         if config.contains("${user_config.") && server.cannot.is_none() {
             server.cannot = Some("it needs settings that only Claude Code keeps".into());
@@ -766,6 +852,40 @@ fn settings_of(path: &Path, shape: Shape) -> Option<Value> {
         Err(error) => {
             tracing::warn!(path = %path.display(), %error, "cannot read another tool's settings");
             None
+        }
+    }
+}
+
+/// `$NAME` for a whole value, which Gemini CLI and Copilot CLI take too.
+fn dollars_as_variables(servers: &mut [Server]) {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    for server in servers {
+        let maps = [&mut server.config.env, &mut server.config.headers];
+        for value in maps.into_iter().flatten().flat_map(|map| map.values_mut()) {
+            let name = value.strip_prefix('$').unwrap_or_default();
+            let number = name.starts_with(|c: char| c.is_ascii_digit());
+            if name.len() > 1 && !number && name.chars().all(plain) {
+                *value = format!("${{{name}}}");
+            }
+        }
+    }
+}
+
+/// Claude Code starts with the variables in `env` of its settings, so a
+/// server's `${NAME}` may be one of those.
+fn variables_of_claude(place: &Place, servers: &mut [Server]) {
+    let settings = read_json(&place.home.join(".claude/settings.json")).unwrap_or_default();
+    let set = pairs(&settings, "env");
+    let set = set
+        .iter()
+        .filter(|(name, _)| std::env::var_os(name).is_none());
+    for (name, value) in set {
+        let written = format!("${{{name}}}");
+        for server in servers.iter_mut() {
+            let maps = [&mut server.config.env, &mut server.config.headers];
+            for text in maps.into_iter().flatten().flat_map(|map| map.values_mut()) {
+                *text = text.replace(&written, value);
+            }
         }
     }
 }
@@ -799,13 +919,25 @@ fn servers(place: &Place) -> Vec<Server> {
                 continue;
             };
             let scope = format!("sync:{}", tool.id);
-            found.extend(servers_in(&scope, tool.name, *shape, &root, &value));
+            found.extend(servers_in(
+                &scope,
+                tool.name,
+                *shape,
+                (&root, &place.working_dir),
+                &value,
+            ));
             // Claude Code keeps a project's private servers there too.
             let dir = mcp_trust::workspace_key(&place.working_dir);
             let project = value.get("projects").and_then(|p| p.get(&dir));
             if let Some(project) = project.filter(|_| tool.id == "claude") {
                 let scope = format!("{scope}:{dir}");
-                found.extend(servers_in(&scope, tool.name, *shape, &root, project));
+                found.extend(servers_in(
+                    &scope,
+                    tool.name,
+                    *shape,
+                    (&root, &place.working_dir),
+                    project,
+                ));
                 let off = words(project, "disabledMcpServers");
                 let off: HashSet<String> = off.iter().map(|name| plain_name(name)).collect();
                 for server in found.iter_mut().filter(|s| off.contains(&s.name)) {
@@ -820,21 +952,36 @@ fn servers(place: &Place) -> Vec<Server> {
             };
             let dir = mcp_trust::workspace_key(&place.working_dir);
             let scope = format!("sync:{}:{dir}:{file}", tool.id);
-            let here = servers_in(&scope, tool.name, *shape, &place.working_dir, &value);
+            let here = servers_in(
+                &scope,
+                tool.name,
+                *shape,
+                (&place.working_dir, &place.working_dir),
+                &value,
+            );
             found.extend(here.into_iter().map(|server| Server {
                 project: Some(file.to_string()),
                 ..server
             }));
         }
-        if tool.id == "omp" {
-            names_as_variables(&mut found);
+        match tool.id {
+            "omp" => names_as_variables(&mut found),
+            "claude" => variables_of_claude(place, &mut found),
+            "gemini" | "copilot" => dollars_as_variables(&mut found),
+            _ => {}
         }
         out.extend(found);
     }
     let claude = plugins(place);
-    out.extend(claude.iter().flat_map(|p| plugin_servers(p, PLUGINS)));
+    let mut found: Vec<Server> = claude
+        .iter()
+        .flat_map(|plugin| plugin_servers(place, plugin, PLUGINS))
+        .collect();
+    variables_of_claude(place, &mut found);
+    out.extend(found);
     let omp = omp_plugins(place);
-    out.extend(omp.iter().flat_map(|p| plugin_servers(p, OMP_PLUGINS)));
+    let found = omp.iter();
+    out.extend(found.flat_map(|plugin| plugin_servers(place, plugin, OMP_PLUGINS)));
     out.extend(project_servers(place));
     out
 }
@@ -1558,7 +1705,6 @@ pub fn run(working_dir: &Path, all: bool) -> anyhow::Result<()> {
         if done.servers || done.agents {
             println!("A window of Teumi that is open takes it with /reload.");
         }
-        say_sign_ins(working_dir);
         return Ok(());
     }
     let rows = rows(&place, &configured)?;
@@ -1582,22 +1728,7 @@ pub fn run(working_dir: &Path, all: bool) -> anyhow::Result<()> {
     if rows.iter().any(|row| row.is_new()) {
         println!("\n`teumi sync --all` brings in what is new. In the app, /sync picks one by one.");
     }
-    say_sign_ins(working_dir);
     Ok(())
-}
-
-/// Which servers over the network have no sign-in here. Whether one wants it
-/// shows only when it starts.
-fn say_sign_ins(working_dir: &Path) {
-    let lineup = crate::mcp_lineup::of(&config::load(), working_dir);
-    let without = lineup.without_sign_in();
-    if let Some(one) = without.first() {
-        println!(
-            "\nNo sign-in here yet: {}. A server that wants one says so in /mcp; `teumi mcp \
-             login {one}` signs in.",
-            without.join(", ")
-        );
-    }
 }
 
 #[cfg(all(test, unix))]
@@ -1812,14 +1943,26 @@ mod tests {
         ] {
             let raw = serde_json::json!({"command": "/usr/bin/npx", "args": args});
             let file = serde_json::json!({"mcpServers": {"a": raw}});
-            let found = servers_in("s", "t", Shape::McpServers, Path::new("/"), &file);
+            let found = servers_in(
+                "s",
+                "t",
+                Shape::McpServers,
+                (Path::new("/"), Path::new("/")),
+                &file,
+            );
             assert_eq!(found[0].about(), shown);
         }
         let file = serde_json::json!({"mcpServers": {"a": {
             "url": "https://me:secret@mcp.acme.dev/x?key=1",
             "headers": {"Authorization": "Bearer abc"},
         }}});
-        let found = servers_in("s", "t", Shape::McpServers, Path::new("/"), &file);
+        let found = servers_in(
+            "s",
+            "t",
+            Shape::McpServers,
+            (Path::new("/"), Path::new("/")),
+            &file,
+        );
         assert_eq!(found[0].about(), "mcp.acme.dev, with its Authorization");
     }
 
@@ -1942,6 +2085,79 @@ mod tests {
         assert_eq!(filled("${NOT_SET_HERE} $5 {x}"), "${NOT_SET_HERE} $5 {x}");
         assert_eq!(filled("{file:./key}"), "from a file");
         assert_eq!(filled("${CLAUDE_PROJECT_DIR}/a"), "/work/a");
+    }
+
+    #[test]
+    fn keys_come_along_from_where_the_other_tools_have_them() {
+        let home = Home::new();
+        home.write(
+            ".claude/settings.json",
+            r#"{"env": {"TEUMI_TEST_DB_KEY": "from settings"}}"#,
+        );
+        home.write(
+            ".claude.json",
+            &mcp(&serde_json::json!({
+                "db": {"command": "db", "env": {"KEY": "${TEUMI_TEST_DB_KEY}"}},
+                "path": {"command": "p", "env": {"P": "${env:PATH}"}},
+            })),
+        );
+        home.write(
+            ".cursor/db.env",
+            "# mine\nexport A=1\nB=\"two\"\n\nnot a line\n",
+        );
+        home.write(
+            ".cursor/mcp.json",
+            &mcp(&serde_json::json!({"filed": {"command": "f", "envFile": "db.env"}})),
+        );
+        home.write(
+            ".gemini/settings.json",
+            &mcp(&serde_json::json!({"dollar": {"command": "d", "env": {"P": "$PATH"}}})),
+        );
+        let place = home.place();
+        let servers = servers(&place);
+        let env = |name: &str| {
+            let server = servers.iter().find(|server| server.name == name).unwrap();
+            server.filled(&place.working_dir).env.unwrap()
+        };
+        assert_eq!(env("db")["KEY"], "from settings");
+        let path = std::env::var("PATH").unwrap();
+        assert_eq!(env("path")["P"], path);
+        assert_eq!(env("dollar")["P"], path);
+        let filed = env("filed");
+        assert_eq!((filed["A"].as_str(), filed["B"].as_str()), ("1", "two"));
+        assert_eq!(filed.len(), 2);
+        // The names show and the values do not.
+        assert!(home.rows().iter().any(|row| row.detail.contains("KEY")));
+        assert!(!format!("{:?}", home.rows()).contains("from settings"));
+    }
+
+    #[test]
+    fn an_app_of_the_users_own_comes_along_and_another_tools_does_not() {
+        let app = |raw: serde_json::Value| {
+            let mut raw = raw;
+            raw["url"] = "https://chat.test/mcp".into();
+            let (config, ..) = server(Shape::McpServers, &raw);
+            let id = config.oauth_client_id?;
+            Some((id, config.oauth_client_secret, config.oauth_redirect))
+        };
+        let back = |port: u16| Some(format!("http://localhost:{port}/callback"));
+        let mine = serde_json::json!({"oauth": {"clientId": "mine", "callbackPort": 3118}});
+        assert_eq!(app(mine), Some(("mine".into(), None, back(3118))));
+        let cursor = serde_json::json!({"auth": {"CLIENT_ID": "mine", "CLIENT_SECRET": "${S}"}});
+        assert_eq!(
+            app(cursor),
+            Some(("mine".into(), Some("${S}".into()), None))
+        );
+        // Claude Code's own app at Slack.
+        let id = "1601185624273.8899143856786";
+        let theirs = serde_json::json!({"oauth": {"clientId": id, "callbackPort": 3118}});
+        assert_eq!(app(theirs), None);
+        // What oh my pi registered for itself.
+        let own = serde_json::json!({
+            "oauth": {"clientId": "omp-1"},
+            "auth": {"type": "oauth", "clientId": "omp-1", "credentialId": "x"},
+        });
+        assert_eq!(app(own), None);
     }
 
     fn mcp(servers: &serde_json::Value) -> String {

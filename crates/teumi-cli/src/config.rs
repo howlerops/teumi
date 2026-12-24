@@ -375,6 +375,16 @@ pub struct McpServerConfig {
     /// by itself.
     #[serde(default)]
     pub oauth_client_id: Option<String>,
+    /// That client's secret, if it has one: better as `${ENV_VAR}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_secret: Option<String>,
+    /// The redirect address that client was registered with, for one that
+    /// takes no other: `http://localhost:3118/callback`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_redirect: Option<String>,
+    /// The scopes to ask for, instead of all that the server offers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_scope: Option<String>,
     /// `"sse"` for a server that still has the transport from before
     /// Streamable HTTP. Any other value is the same as none.
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
