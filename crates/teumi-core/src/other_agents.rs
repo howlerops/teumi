@@ -897,6 +897,7 @@ mod tests {
             remote: false,
             from_project: true,
             signed_in: false,
+            note: String::new(),
             state,
         }
     }

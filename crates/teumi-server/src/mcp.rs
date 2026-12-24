@@ -112,7 +112,9 @@ pub fn came_of(tried: &[(String, Option<String>)], servers: &[McpServerStatus]) 
     }];
     let works = servers.iter().filter_map(|server| match &server.state {
         McpState::Ready { tools, .. } => {
-            Some(format!("{} ({})", server.name, plural(tools.len(), "tool")))
+            let tools = plural(tools.len(), "tool");
+            let note = noted(server, ", with ", "");
+            Some(format!("{} ({tools}{note})", server.name))
         }
         _ => None,
     });
@@ -124,7 +126,9 @@ pub fn came_of(tried: &[(String, Option<String>)], servers: &[McpServerStatus]) 
         let tried = tried.iter().find(|(name, _)| *name == server.name);
         let why = match (&server.state, tried.and_then(|(_, why)| why.as_ref())) {
             (McpState::SignIn, Some(why)) => format!("no sign-in, {why}"),
-            (McpState::SignIn, None) => "it wants a sign-in".into(),
+            (McpState::SignIn, None) => {
+                format!("it wants a sign-in{}", noted(server, " (", ")"))
+            }
             (McpState::Failed { reason }, _) => reason.clone(),
             (McpState::Starting, _) => "still starting".into(),
             _ => return None,
@@ -156,12 +160,26 @@ fn plural(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
+/// The word on another agent's sign-in, between `open` and `close`.
+fn noted(server: &McpServerStatus, open: &str, close: &str) -> String {
+    match server.note.is_empty() {
+        true => String::new(),
+        false => format!("{open}{}{close}", server.note),
+    }
+}
+
 /// One line on each server.
 fn state_words(server: &McpServerStatus) -> String {
     match &server.state {
         McpState::Starting => "starting".into(),
-        McpState::Ready { tools, .. } => format!("ready, {}", plural(tools.len(), "tool")),
-        McpState::SignIn => format!("wants a sign-in: /mcp login {}", server.name),
+        McpState::Ready { tools, .. } => {
+            let tools = plural(tools.len(), "tool");
+            format!("ready, {tools}{}", noted(server, ", with ", ""))
+        }
+        McpState::SignIn => {
+            let note = noted(server, " (", ")");
+            format!("wants a sign-in: /mcp login {}{note}", server.name)
+        }
         McpState::Failed { reason } => format!("not running: {reason}"),
         McpState::Same { name } => format!("the same server as {name}, which runs for both"),
         McpState::Known { from } => format!("in {from}, not brought in: /sync"),
@@ -335,6 +353,7 @@ mod tests {
             remote: name == "tracker",
             from_project: false,
             signed_in: false,
+            note: String::new(),
             state,
         };
         let tools = vec!["open".to_string(), "click".to_string()];
@@ -382,6 +401,7 @@ mod tests {
             remote: true,
             from_project: true,
             signed_in: false,
+            note: String::new(),
             state,
         };
         let ready = McpState::Ready {

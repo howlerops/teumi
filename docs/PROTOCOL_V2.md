@@ -653,7 +653,8 @@ All additive.
   `state` (`new`, `on`, `partly`, `changed`, `fixed`, `no`), `main` and
   `sign_in?` (the name of an MCP server that waits for the user's sign-in). The
   id `all` is every `main` row that is new, and `login:<name>` signs in to that
-  server in the browser; `login:` alone signs in to every server that waits. `Note`s on the way say how far it is. Effect: the `/sync` list, `text`
+  server in the browser; `login:` alone signs in to every server that waits.
+  `sign-ins`, never `main`, lets Teumi use the sign-ins that other agents saved. `Note`s on the way say how far it is. Effect: the `/sync` list, `text`
   above it, and the slash popup's `command_rows`.
 - A `Task` event for `/name args` holds the typed line, then
   `<skill name="...">` and the instructions, then `</skill>` as its last line.

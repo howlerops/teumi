@@ -351,6 +351,10 @@ pub struct McpConfig {
     /// Server name → launch config. Names appear in tool ids.
     #[serde(default)]
     pub servers: std::collections::BTreeMap<String, McpServerConfig>,
+    /// Use the sign-ins to MCP servers that Claude Code and oh my pi saved,
+    /// for a server that has none here. They are only read. Default off.
+    #[serde(default)]
+    pub reuse_sign_ins: Option<bool>,
 }
 
 /// One MCP server: a stdio child (`command`) or a Streamable HTTP endpoint

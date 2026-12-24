@@ -251,42 +251,69 @@ fn one_command_signs_in_to_all_and_says_what_works() {
     assert!(!text.contains("sign in to wiki"), "{text}");
 }
 
+fn until<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(40);
+    loop {
+        if let Some(found) = look() {
+            return found;
+        }
+        assert!(Instant::now() < end, "no {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The server of the app's window, and what the window has.
+struct App {
+    child: std::process::Child,
+    client: RemoteClient,
+}
+
+impl App {
+    fn start(rig: &Rig) -> Self {
+        let socket = rig.path("s");
+        let child = rig
+            .teumi()
+            .args(["serve", "--for-app", "--listen", "disabled", "--socket"])
+            .arg(&socket)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        until("server", || UnixStream::connect(&socket).ok());
+        let client = RemoteClient::connect(&format!("unix:{}", socket.display()), None).unwrap();
+        until("connection", || {
+            (client.state().connection == ConnectionState::Connected).then_some(())
+        });
+        Self { child, client }
+    }
+
+    /// The note on `/sync` that begins with `start`.
+    fn note(&self, start: &str) -> String {
+        until(start, || {
+            let note = self.client.state().sync_note;
+            note.starts_with(start).then_some(note)
+        })
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[test]
 fn the_first_row_of_sync_signs_in_to_all() {
     let rig = Rig::new();
-    let socket = rig.path("s");
-    let mut child = rig
-        .teumi()
-        .args(["serve", "--for-app", "--listen", "disabled", "--socket"])
-        .arg(&socket)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    fn until<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
-        let end = Instant::now() + Duration::from_secs(40);
-        loop {
-            if let Some(found) = look() {
-                return found;
-            }
-            assert!(Instant::now() < end, "no {what}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-    until("server", || UnixStream::connect(&socket).ok());
-    let client = RemoteClient::connect(&format!("unix:{}", socket.display()), None).unwrap();
-    until("connection", || {
-        (client.state().connection == ConnectionState::Connected).then_some(())
-    });
+    let app = App::start(&rig);
+    let client = &app.client;
     client.request_sync().unwrap();
     until("rows", || {
         (client.state().sync.first()?.id == "all").then_some(())
     });
     client.sync_set(vec!["all".into()], true).unwrap();
-    let said = until("the servers", || {
-        let note = client.state().sync_note;
-        note.starts_with("Brought in").then_some(note)
-    });
+    let said = app.note("Brought in");
     assert!(
         said.contains("/mcp login goes through all of them"),
         "{said}"
@@ -297,10 +324,7 @@ fn the_first_row_of_sync_signs_in_to_all() {
         "{first:?}"
     );
     client.sync_set(vec![first.id], true).unwrap();
-    let said = until("the end", || {
-        let note = client.state().sync_note;
-        note.starts_with("Signed in to").then_some(note)
-    });
+    let said = app.note("Signed in to");
     assert!(said.starts_with("Signed in to 2 of 4. Working: "), "{said}");
     for part in ["wiki (1 tool)", "late (1 tool)", "free (1 tool)"] {
         assert!(said.contains(part), "{said}");
@@ -317,6 +341,119 @@ fn the_first_row_of_sync_signs_in_to_all() {
         .find(|row| row.text.contains("MCP server closed"));
     let text = &row.unwrap().text;
     assert!(text.contains("the last one did not work"), "{text}");
-    let _ = child.kill();
-    let _ = child.wait();
+}
+
+/// What Claude Code and oh my pi saved, for `wiki` and three more.
+fn lend(rig: &Rig) -> (PathBuf, String) {
+    let text = std::fs::read_to_string(rig.path("home/.claude.json")).unwrap();
+    let all: Value = serde_json::from_str(&text).unwrap();
+    let one = |name: &str, token: &str, until: u64| {
+        let url = &all["mcpServers"][name]["url"];
+        json!({
+            "serverName": name, "serverUrl": url, "clientId": "theirs",
+            "accessToken": token, "refreshToken": "not-to-be-used", "expiresAt": until,
+        })
+    };
+    let later = 4_000_000_000_000;
+    let saved = json!({
+        "claudeAiOauth": {"accessToken": "not-to-be-used"},
+        "mcpOAuth": {
+            "wiki|1": one("wiki", "for-wiki", later),
+            "late|2": one("late", "for-late", 1_000_000_000_000),
+            "closed|3": one("closed", "an-old-one", later),
+        },
+    })
+    .to_string();
+    rig.write("home/.claude/.credentials.json", &saved);
+    (rig.path("home/.claude/.credentials.json"), saved)
+}
+
+#[test]
+fn the_sign_ins_of_other_agents_are_used_once_the_user_says_so() {
+    let rig = Rig::new();
+    let (file, saved) = lend(&rig);
+    let text = rig.says(&["sync", "--all"]);
+    // No part of all that is new, and offered.
+    assert!(line(&text, "wiki").ends_with("wants a sign-in"), "{text}");
+    let list = rig.says(&["sync"]);
+    assert!(
+        list.contains("use the sign-ins that Claude Code and oh my pi saved"),
+        "{list}"
+    );
+
+    let text = rig.says(&["sync", "--sign-ins", "on"]);
+    let text = format!("{text}{}", rig.says(&["sync"]));
+    assert!(
+        line(&text, "wiki").ends_with("works, 1 tool, with Claude Code's sign-in"),
+        "{text}"
+    );
+    let late = line(&text, "late");
+    assert!(
+        late.contains("wants a sign-in (Claude Code's sign-in has run out"),
+        "{text}"
+    );
+    assert!(
+        line(&text, "closed").contains("was turned down there"),
+        "{text}"
+    );
+    assert!(line(&text, "no").ends_with("wants a sign-in"), "{text}");
+
+    // One of Teumi's own takes over; theirs stays as it was, and here is no
+    // copy of it.
+    let text = rig.says(&["mcp", "login", "wiki"]);
+    assert!(!text.contains("Claude Code's"), "{text}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+    let text = rig.says(&["mcp", "login"]);
+    assert!(line(&text, "wiki").ends_with("works, 1 tool"), "{text}");
+    assert!(line(&text, "late").ends_with("works, 1 tool"), "{text}");
+    let config = std::fs::read_to_string(rig.path("home/.config/teumi/config.toml")).unwrap();
+    assert!(config.contains("reuse_sign_ins = true"), "{config}");
+    let found = Command::new("grep")
+        .args(["-rlE", "not-to-be-used|an-old-one"])
+        .arg(rig.path("home"))
+        .output()
+        .unwrap();
+    let found = String::from_utf8_lossy(&found.stdout).to_string();
+    assert_eq!(found.trim(), file.display().to_string());
+
+    rig.says(&["mcp", "logout", "wiki"]);
+    let text = rig.says(&["sync", "--sign-ins", "off"]);
+    let text = format!("{text}{}", rig.says(&["sync"]));
+    assert!(line(&text, "wiki").ends_with("wants a sign-in"), "{text}");
+}
+
+#[test]
+fn a_row_of_sync_turns_the_sign_ins_of_other_agents_on_and_off() {
+    let rig = Rig::new();
+    lend(&rig);
+    rig.says(&["sync", "--all"]);
+    let app = App::start(&rig);
+    let client = &app.client;
+    client.request_sync().unwrap();
+    let row = |id: &str| {
+        let rows = client.state().sync;
+        rows.into_iter().find(|row| row.id == id)
+    };
+    let server = |name: &str| {
+        let rows = client.state().sync;
+        let named = format!("MCP server {name}");
+        let row = rows.into_iter().find(|row| row.text.contains(&named));
+        row.map(|row| row.text).unwrap_or_default()
+    };
+    let offered = until("the row", || row("sign-ins"));
+    client.sync_set(vec![offered.id], true).unwrap();
+    app.note("Teumi uses the sign-ins");
+    until("wiki", || {
+        server("wiki")
+            .contains("works with Claude Code's sign-in")
+            .then_some(())
+    });
+    let late = server("late");
+    assert!(late.contains("Claude Code's sign-in has run out"), "{late}");
+
+    client.sync_set(vec!["sign-ins".into()], false).unwrap();
+    app.note("Teumi leaves the sign-ins");
+    until("no loan", || {
+        (!server("wiki").contains("Claude Code's")).then_some(())
+    });
 }

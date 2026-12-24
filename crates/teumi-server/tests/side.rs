@@ -667,6 +667,7 @@ async fn a_sign_in_starts_from_the_sync_list() {
         remote: true,
         from_project: true,
         signed_in: false,
+        note: String::new(),
         state,
     };
     let set = McpSet::looking();

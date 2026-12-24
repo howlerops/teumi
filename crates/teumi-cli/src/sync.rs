@@ -21,6 +21,7 @@ use serde_json::Value;
 use teumi_core::skills::{Skill, SkillSettings};
 use teumi_core::{McpServerStatus, McpState};
 
+use teumi_mcp::borrowed::Lenders;
 use teumi_server::{sync_total, SyncControl, SyncDone, SyncRow, SyncState, SYNC_ALL};
 
 use crate::config::{self, McpServerConfig};
@@ -1106,6 +1107,7 @@ pub fn synced(place: &Place, taken: &[String]) -> Synced {
             remote: server.config.url.is_some(),
             from_project: server.project.is_some(),
             signed_in: false,
+            note: String::new(),
             state,
         });
     }
@@ -1678,7 +1680,72 @@ fn left_behind(found: &[Found]) -> String {
 fn rows(place: &Place, configured: &[String]) -> anyhow::Result<Vec<SyncRow>> {
     let store = TrustStore::open(place.trust.clone()).map_err(|e| anyhow!("{e}"))?;
     let found = scan(place, configured, &store);
-    Ok(found.into_iter().map(|found| found.row).collect())
+    let sign_ins = sign_ins_row(&found, reuses_sign_ins());
+    let rows = found.into_iter().map(|found| found.row);
+    Ok(sign_ins.into_iter().chain(rows).collect())
+}
+
+/// The id of the row that lets Teumi use the other agents' sign-ins.
+const SIGN_INS: &str = "sign-ins";
+
+fn reuses_sign_ins() -> bool {
+    let mcp = config::load().mcp;
+    mcp.and_then(|mcp| mcp.reuse_sign_ins).unwrap_or(false)
+}
+
+/// The row for it, where another agent has a server that may want a sign-in.
+/// It is no part of "all that is new": the user says so by itself.
+fn sign_ins_row(found: &[Found], on: bool) -> Option<SyncRow> {
+    let lends = found.iter().any(|Found { row, what }| {
+        let remote = matches!(what, What::Server(server) if server.config.url.is_some());
+        remote && ["Claude Code", "oh my pi"].contains(&row.from.as_str())
+    });
+    (on || lends).then(|| SyncRow {
+        id: SIGN_INS.into(),
+        from: "MCP servers".into(),
+        text: "use the sign-ins that Claude Code and oh my pi saved".into(),
+        detail: "only read while they hold, never renewed or copied".into(),
+        state: if on { SyncState::On } else { SyncState::New },
+        main: false,
+        sign_in: String::new(),
+    })
+}
+
+/// Lets Teumi use the other agents' sign-ins, or no more, and says so.
+pub fn use_sign_ins(on: bool) -> anyhow::Result<String> {
+    let path = config::config_path().ok_or_else(|| anyhow!("no home directory"))?;
+    teumi_server::config_file::edit_file(&path, |table| {
+        let mcp = table
+            .entry("mcp")
+            .or_insert_with(|| toml::Value::Table(Default::default()));
+        let mcp = mcp
+            .as_table_mut()
+            .ok_or_else(|| anyhow!("`mcp` is not a table"))?;
+        mcp.insert("reuse_sign_ins".into(), on.into());
+        Ok(())
+    })?;
+    if let Some(lenders) = lenders() {
+        lenders.forget();
+    }
+    Ok(match on {
+        true => "Teumi uses the sign-ins that Claude Code and oh my pi saved, where it has none \
+                 of its own. It only reads them. macOS may ask you whether it may"
+            .into(),
+        false => "Teumi leaves the sign-ins of Claude Code and oh my pi alone".into(),
+    })
+}
+
+/// The other agents' sign-ins, when Teumi may use them. One for all servers:
+/// it asks the Keychain once.
+pub fn lenders() -> Option<std::sync::Arc<Lenders>> {
+    static LENDERS: std::sync::OnceLock<std::sync::Arc<Lenders>> = std::sync::OnceLock::new();
+    if !reuses_sign_ins() {
+        return None;
+    }
+    let home = dirs::home_dir()?;
+    let omp = omp_agent_dir().unwrap_or_else(|| home.join(".omp/agent"));
+    let new = || std::sync::Arc::new(Lenders::new(home, omp));
+    Some(std::sync::Arc::clone(LENDERS.get_or_init(new)))
 }
 
 pub fn control(working_dir: PathBuf) -> SyncControl {
@@ -1689,6 +1756,13 @@ pub fn control(working_dir: PathBuf) -> SyncControl {
             rows(&place, &configured(&place))
         }),
         set: std::sync::Arc::new(move |ids, on| {
+            if ids == [SIGN_INS] {
+                return Ok(SyncDone {
+                    text: use_sign_ins(on)?,
+                    servers: true,
+                    ..SyncDone::default()
+                });
+            }
             let place = Place::of(&working_dir)?;
             set(&place, &configured(&place), ids, on)
         }),

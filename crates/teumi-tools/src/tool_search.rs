@@ -346,6 +346,7 @@ mod tests {
             remote: false,
             from_project: false,
             signed_in: false,
+            note: String::new(),
             state,
         };
         let set = Arc::new(McpSet::looking());
@@ -392,6 +393,7 @@ mod tests {
             remote: true,
             from_project: false,
             signed_in: false,
+            note: String::new(),
             state,
         };
         let set = Arc::new(McpSet::looking());

@@ -224,6 +224,7 @@ mod tests {
             remote: false,
             from_project: false,
             signed_in: false,
+            note: String::new(),
             state,
         }
     }

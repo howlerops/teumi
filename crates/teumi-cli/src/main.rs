@@ -369,6 +369,10 @@ enum Command {
         /// Bring in all that is new. Nothing is copied: these are links.
         #[arg(long)]
         all: bool,
+        /// Whether Teumi uses the sign-ins to MCP servers that Claude Code
+        /// and oh my pi saved. They are only read, and never renewed.
+        #[arg(long, value_name = "on|off", value_parser = ["on", "off"])]
+        sign_ins: Option<String>,
     },
     /// Inspect configured MCP servers (tools with schema costs, resources,
     /// prompts) without running the agent.
@@ -1351,8 +1355,13 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         _ => {}
     }
 
-    if let Some(Command::Sync { all }) = cli.command {
-        sync::run(&working_dir, all)?;
+    if let Some(Command::Sync { all, sign_ins }) = cli.command {
+        if let Some(word) = &sign_ins {
+            println!("{}", sync::use_sign_ins(word == "on")?);
+        }
+        if all || sign_ins.is_none() {
+            sync::run(&working_dir, all)?;
+        }
         // Brought in is not yet running: say so here, not in the next task.
         mcp_admin::print_stand(&working_dir, &[], !all).await;
         return Ok(());
@@ -3150,12 +3159,14 @@ impl McpStart {
             remote: self.server.url.is_some(),
             from_project: self.from_project,
             signed_in: false,
+            note: String::new(),
             state: teumi_core::McpState::Starting,
         }
     }
 
     /// Connects and puts what came of it into `set`, if that is still there.
     async fn start(self, set: std::sync::Weak<McpSet>) {
+        let loan = self.loan().await;
         // On a task of its own, so that a panic is a server that failed and
         // not one that starts forever; it ends with this one.
         let mut connect = tokio::task::JoinSet::new();
@@ -3174,9 +3185,7 @@ impl McpStart {
             tracing::info!(server = %self.name, tools = tools.len(), schema_tokens = tokens,
                 "mcp server ready");
         }
-        row.signed_in = self.server.url.as_deref().is_some_and(|url| {
-            mcp_sign_ins().is_some_and(|store| store.load(&self.name, url).is_some())
-        });
+        self.tell_sign_in(&mut row, &loan);
         let Some(set) = set.upgrade() else { return };
         let left_out = match &row.state {
             teumi_core::McpState::SignIn => Some(format!(
@@ -3190,6 +3199,38 @@ impl McpStart {
             eprintln!("note: MCP server `{}` is left out: {reason}", self.name);
         }
         set.settle(row, tools);
+    }
+
+    /// What another agent has for the server, when Teumi has no sign-in to
+    /// it. Asked before the server is, which waits less long than macOS does
+    /// for the user's word.
+    async fn loan(&self) -> teumi_mcp::borrowed::Loan {
+        let none = teumi_mcp::borrowed::Loan::None;
+        let sign_in = self.server.url.clone().zip(mcp_sign_ins());
+        let Some((url, store)) = sign_in.filter(|_| !mcp_admin::has_key(&self.server)) else {
+            return none;
+        };
+        let name = self.name.clone();
+        let loan = tokio::task::spawn_blocking(move || store.loan(&name, &url, None));
+        loan.await.unwrap_or(none)
+    }
+
+    /// Whose sign-in the server has, or why another agent's does not do.
+    fn tell_sign_in(
+        &self,
+        row: &mut teumi_core::McpServerStatus,
+        loan: &teumi_mcp::borrowed::Loan,
+    ) {
+        use teumi_core::McpState::{Ready, SignIn};
+        use teumi_mcp::borrowed::Loan;
+        row.signed_in = self.server.url.as_deref().is_some_and(|url| {
+            mcp_sign_ins().is_some_and(|store| store.load(&self.name, url).is_some())
+        });
+        row.note = match (&row.state, loan) {
+            (Ready { .. }, Loan::Token { .. }) | (SignIn, Loan::Not { .. }) => loan.words(),
+            (SignIn, Loan::Token { .. }) => format!("{} was turned down there", loan.words()),
+            _ => String::new(),
+        };
     }
 
     fn state(
@@ -3250,9 +3291,14 @@ type McpConnection = (
     Vec<teumi_mcp::McpToolInfo>,
 );
 
-/// Where browser sign-ins to MCP servers are kept.
+/// Where browser sign-ins to MCP servers are kept, with those of the user's
+/// other agents when Teumi may use them.
 fn mcp_sign_ins() -> Option<teumi_mcp::oauth::TokenStore> {
-    teumi_mcp::oauth::TokenStore::default_store().ok()
+    let store = teumi_mcp::oauth::TokenStore::default_store().ok()?;
+    Some(match sync::lenders() {
+        Some(lenders) => store.with_lenders(lenders),
+        None => store,
+    })
 }
 
 /// The selector plus the auth-fallback candidates derived alongside it
