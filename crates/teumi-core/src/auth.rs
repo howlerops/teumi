@@ -995,14 +995,17 @@ pub mod discovery {
         #[test]
         fn a_keychain_that_does_not_let_teumi_in_is_told_from_an_empty_one() {
             use super::Kept;
-            use std::os::unix::fs::PermissionsExt as _;
             let dir = std::env::temp_dir().join(format!("teumi-keychain-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let said = |name: &str, script: &str| {
                 let file = dir.join(name);
-                std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
-                let mode = std::fs::Permissions::from_mode(0o755);
-                std::fs::set_permissions(&file, mode).unwrap();
+                // Written by another program: a file that this one has open
+                // for writing cannot be started, and a program that another
+                // test starts just then has it open for a moment longer.
+                let write = r#"printf '%s\n' '#!/bin/sh' "$1" > "$0" && chmod 755 "$0""#;
+                let mut sh = std::process::Command::new("sh");
+                let written = sh.args(["-c", write]).arg(&file).arg(script).status();
+                assert!(written.unwrap().success());
                 super::in_keychain(file.to_str().unwrap(), super::KEYCHAIN_WAIT)
             };
             // The arguments: find-generic-password -s <service> [-w].
