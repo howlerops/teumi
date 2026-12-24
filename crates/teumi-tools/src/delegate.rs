@@ -2839,11 +2839,14 @@ mod phase5i_tests {
         (Arc::new(engine), events)
     }
 
-    /// The id of the first sub-agent the events announce (2s budget).
+    /// The id of the first sub-agent that has paid for a turn (10s budget).
+    /// Its start is announced before that turn, when it has spent nothing.
     async fn wait_for_started(events: &Mutex<Vec<teumi_core::ToolActivity>>) -> String {
-        for _ in 0..400 {
+        for _ in 0..2_000 {
             let found = events.lock().unwrap().iter().find_map(|e| match e {
-                teumi_core::ToolActivity::SubagentStarted { id, .. } => Some(id.clone()),
+                teumi_core::ToolActivity::SubagentProgress { id, tokens, .. } if *tokens > 0 => {
+                    Some(id.clone())
+                }
                 _ => None,
             });
             if let Some(id) = found {
