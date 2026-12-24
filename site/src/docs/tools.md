@@ -63,4 +63,4 @@ pre_tool = "./scripts/check-step.sh"
 
 ## Your editor
 
-`teumi acp` speaks the Agent Client Protocol, so an editor that supports it, like Zed, can run Teumi inside. Sessions in an editor always ask before they act, unless you chose yolo yourself.
+`teumi acp` speaks the Agent Client Protocol, so an editor that supports it, like Zed, can run Teumi inside. Sessions in an editor always ask before they act, unless you chose yolo yourself. MCP servers that the editor sets up for a session work in Teumi too, for that session.

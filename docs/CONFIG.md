@@ -741,10 +741,30 @@ The app never waits for a server: the window opens first, and each server's
 tools join when it is ready, also in the middle of a task. `/mcp` shows which
 are still starting. The model is told their names meanwhile, and when it looks
 for a tool that one of them may bring, it waits up to 15 seconds. A server that
-has not answered after a minute is left out. One-shot runs (`teumi "..."`) and
-`teumi acp` still wait for every server before they begin.
+has not answered after a minute is left out. `teumi acp` does not wait either.
+One-shot runs (`teumi "..."`) still wait for every server before they begin.
 
 Not supported over HTTP: server-initiated requests.
+
+### Servers from an ACP client
+
+An editor or another program that runs `teumi acp` can bring MCP servers of its
+own: `mcpServers` in `session/new` and `session/load`, over stdio, HTTP or SSE.
+
+- They belong to that session, next to the servers above, and stop when it is
+  closed (`session/close`) or the client goes. `session/load` starts the ones in
+  that request.
+- One with the name of a server above stands in for it in that session.
+- The name becomes a part of the tools' names, so other characters than ASCII
+  letters, digits, `-` and `_` turn into `_`, and it is cut at 32: `Shared notes` has
+  `mcp__Shared_notes__search`. A second one of the same name gets `_2`.
+- Headers and variables are used as the client sent them (`${NAME}` is not
+  replaced), kept in memory only, and left out of errors and logs. The headers go
+  to no other address, and none of your sign-ins is used for such a server.
+- Their tools ask first, as for every MCP tool. `--allow mcp__<server>__<tool>`
+  or an `allow` rule spares the question.
+- A server that does not start is left out, and the model can say why. An entry
+  that cannot be read is an error (`-32602`), and no session starts.
 
 ### Built-in preset: `chrome`
 
