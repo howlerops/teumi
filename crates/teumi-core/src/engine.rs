@@ -1667,6 +1667,7 @@ impl Engine {
                 state.answer = turn.response.text.clone();
             }
 
+            self.count_background_spend(session_id, &mut state);
             // USD spend cap (A3): computed from provider-reported usage and
             // the injected price lookup — an honest estimate, checked after
             // the turn so the turn's real usage is what trips it.
@@ -2534,6 +2535,23 @@ impl Engine {
         Ok(())
     }
 
+    /// Adds what this session's background children spent to the run, once per
+    /// child, as soon as it has settled. Their usage is in the log already:
+    /// the child's own task writes it, so it counts without a run too.
+    fn count_background_spend(&self, session_id: SessionId, state: &mut RunLoopState) {
+        let mut children = self
+            .config
+            .background_subagents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for child in children.values_mut().filter(|c| c.lead == Some(session_id)) {
+            if let Some(spent) = child.uncharged.take() {
+                add_usage(&mut state.total, &spent.usage);
+                state.spend_usd += spent.spend_usd;
+            }
+        }
+    }
+
     /// The engine handle a tool (or a review) spawns children through: this
     /// engine, with the run's spend so far recorded, so a child's USD cap is
     /// what is left of the run's cap (see [`EngineConfig::spent_usd`]).
@@ -2969,6 +2987,7 @@ impl Engine {
         session_id: SessionId,
         state: &mut RunLoopState,
     ) -> Result<RunSummary> {
+        self.count_background_spend(session_id, state);
         // Phase 13 self-improving memory: a completed run is a success
         // signal for every memory it surfaced. (Failures currently go
         // unrecorded — an errored run returns Err before this point.)
@@ -7200,6 +7219,59 @@ mod tests {
             )),
             "the log names the child's model"
         );
+    }
+
+    /// A background child counts toward its own lead's run (totals and USD
+    /// cap) once, though the run never asks for its result; the map is shared
+    /// by every session of a server.
+    #[tokio::test]
+    async fn a_background_child_counts_toward_its_leads_run_only() {
+        let store = Arc::new(crate::testing::InMemoryStore::default());
+        let provider = crate::testing::MockProvider::new()
+            .then_text("first")
+            .then_text("second")
+            .then_text("third");
+        let mut providers: std::collections::HashMap<String, Arc<dyn ModelProvider>> =
+            std::collections::HashMap::new();
+        providers.insert("mock".into(), Arc::new(provider));
+        let engine = Engine {
+            selector: Arc::new(crate::testing::StaticSelector::new("m", "mock")),
+            providers,
+            tools: Arc::new(ToolRegistry::new()),
+            store,
+            config: EngineConfig {
+                max_cost_usd: Some(0.5),
+                ..EngineConfig::default()
+            },
+        };
+        let lead = engine.run_task("hello").await.unwrap().session_id;
+        let settled = |lead: SessionId, tokens: u64| crate::BackgroundDelegate {
+            label: "delegate".into(),
+            lead: Some(lead),
+            status: crate::BackgroundStatus::default(),
+            uncharged: Some(crate::subagent::ChildSpend {
+                usage: Usage {
+                    input_tokens: tokens,
+                    ..Usage::default()
+                },
+                turns: 1,
+                spend_usd: 0.75,
+                model: "cheap".into(),
+            }),
+        };
+        {
+            let mut children = engine.config.background_subagents.lock().unwrap();
+            children.insert("mine".into(), settled(lead, 5_000));
+            children.insert("theirs".into(), settled(SessionId::new_v4(), 90_000));
+        }
+        let first = engine.run_task_resuming(lead, "go").await.unwrap();
+        assert!(first.answer.contains("spend cap"), "{}", first.answer);
+        assert!((5_000..90_000).contains(&first.usage.total()));
+        let second = engine.run_task_resuming(lead, "go on").await.unwrap();
+        assert!(!second.answer.contains("spend cap"), "{}", second.answer);
+        assert!(second.usage.total() < 5_000, "counted once");
+        let children = engine.config.background_subagents.lock().unwrap();
+        assert!(children["theirs"].uncharged.is_some(), "not this lead's");
     }
 
     /// A tool that takes a while, like a partner working on a hand-off.

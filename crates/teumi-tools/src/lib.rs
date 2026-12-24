@@ -54,7 +54,9 @@ mod write;
 
 pub use bash::BashTool;
 pub use board::BoardTool;
-pub use delegate::{DelegateStatusTool, DelegateTool, MergeWorktreeTool};
+pub use delegate::{
+    settle_background_delegates, DelegateStatusTool, DelegateTool, MergeWorktreeTool,
+};
 pub use edit::EditTool;
 pub use edit_lines::EditLinesTool;
 pub use explore::ExploreTool;

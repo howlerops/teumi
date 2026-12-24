@@ -1585,7 +1585,9 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             &goal,
             max_iters,
         )
-        .await?;
+        .await;
+        teumi_tools::settle_background_delegates(CHILD_EXIT_GRACE).await;
+        let outcome = outcome?;
         eprintln!(
             "goal run: {} iteration(s) — {}",
             outcome.iterations,
@@ -1597,20 +1599,22 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         );
         outcome.summary
     } else {
-        match resume_session_id {
+        let done = match resume_session_id {
             Some(session_id) => {
                 agent
                     .engine
                     .run_task_resuming_with_attachments(session_id, &task, attachments)
-                    .await?
+                    .await
             }
             None => {
                 agent
                     .engine
                     .run_task_with_attachments(&task, attachments)
-                    .await?
+                    .await
             }
-        }
+        };
+        teumi_tools::settle_background_delegates(CHILD_EXIT_GRACE).await;
+        done?
     };
 
     // One load serves both stderr compaction progress and the usage table.
@@ -1637,6 +1641,10 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// How long background sub-agents, which end with the process, get to write
+/// what they spent.
+const CHILD_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// `~/.teumi/sessions`, with an honest in-cwd fallback when the platform
 /// has no home directory.
@@ -4561,6 +4569,7 @@ async fn run_chat(cli: &Cli, cfg: &config::Config) -> anyhow::Result<()> {
             ),
         }
     }
+    teumi_tools::settle_background_delegates(CHILD_EXIT_GRACE).await;
     if let Some(id) = session_id {
         println!("session: {id} — resume with --resume {id}");
     }

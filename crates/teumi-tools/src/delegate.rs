@@ -104,6 +104,40 @@ pub fn abort_background_delegates() -> usize {
     aborted
 }
 
+/// Writes what a background child spent to its lead's log, like the usage of
+/// a child the lead waited for.
+async fn log_spend(
+    engine: &teumi_core::Engine,
+    lead: teumi_core::SessionId,
+    spent: &teumi_core::subagent::ChildSpend,
+) {
+    if spent.usage.total() == 0 {
+        return;
+    }
+    let event = teumi_core::SessionEvent::Usage {
+        model: match spent.model.as_str() {
+            "" => format!("subagent ({NAME})"),
+            model => format!("subagent ({NAME}: {model})"),
+        },
+        usage: spent.usage,
+    };
+    if let Err(error) = engine.store.append(lead, &event).await {
+        tracing::warn!(session = %lead, %error, "a background subagent's cost is not saved");
+    }
+}
+
+/// Stops the background delegates of a process that is about to end, and
+/// waits until each has written what it spent, at most `limit`.
+pub async fn settle_background_delegates(limit: std::time::Duration) {
+    let end = tokio::time::Instant::now() + limit;
+    while running_background_count(&mut background_tasks()) > 0 && tokio::time::Instant::now() < end
+    {
+        // Again each time: one that was only just started joins late.
+        teumi_core::subagent::stop_background();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 /// The child's tool filter: the call's list narrowed to the agent's list.
 /// A call can narrow an agent's tools, never widen them.
 fn narrow_tools(asked: Option<Vec<String>>, allowed: Option<Vec<String>>) -> Option<Vec<String>> {
@@ -1549,6 +1583,7 @@ impl Tool for DelegateTool {
                 id.clone(),
                 teumi_core::BackgroundDelegate {
                     label: row_label.clone(),
+                    lead: ctx.session_id,
                     status: teumi_core::BackgroundStatus::Running,
                     uncharged: None,
                 },
@@ -1578,15 +1613,19 @@ impl Tool for DelegateTool {
                     Some(&child_dir),
                 )
                 .await;
+                let spent = match &report {
+                    Ok(report) => Some(teumi_core::subagent::ChildSpend::of(report)),
+                    Err(e) => teumi_core::subagent::failed_spend(e),
+                };
+                // Into the lead's log now: its run may be over, and nobody
+                // may ever ask for this child's result.
+                if let (Some(lead), Some(spent)) = (owner.session, &spent) {
+                    log_spend(&engine, lead, spent).await;
+                }
                 let mut guard = registry.lock().unwrap();
                 if let Some(entry) = guard.get_mut(&task_id) {
-                    // The lead's run charges this when `delegate_status`
-                    // next reports the entry (once: the report takes it).
-                    entry.uncharged = match &report {
-                        Ok(report) => Some(teumi_core::subagent::ChildSpend::of(report)),
-                        Err(e) => teumi_core::subagent::failed_spend(e),
-                    };
-                    let failed = entry.uncharged.clone().unwrap_or_default();
+                    let failed = spent.clone().unwrap_or_default();
+                    entry.uncharged = spent;
                     entry.status = match report {
                         Ok(report) if report.killed => teumi_core::BackgroundStatus::Killed {
                             brief: report.brief,
@@ -1746,15 +1785,10 @@ impl Tool for DelegateStatusTool {
             return Ok(tool_err(NAME, "no engine attached", MAX_BYTES));
         };
         let registry = engine.config.background_subagents.clone();
-        let mut guard = registry.lock().unwrap();
-        // A settled child's spend is charged to the run that reads its
-        // status, once: taking it here leaves nothing for the next call.
+        let guard = registry.lock().unwrap();
         if let Some(id) = args.get("id").and_then(|v| v.as_str()) {
-            return match guard.get_mut(id) {
-                Some(entry) => {
-                    let spend = entry.uncharged.take();
-                    Ok(charged(ToolOutcome::ok(format_status(id, entry)), spend))
-                }
+            return match guard.get(id) {
+                Some(entry) => Ok(ToolOutcome::ok(format_status(id, entry))),
                 None => Ok(tool_err(
                     NAME,
                     format!(
@@ -1767,15 +1801,11 @@ impl Tool for DelegateStatusTool {
         if guard.is_empty() {
             return Ok(ToolOutcome::ok("no background subagents"));
         }
-        let mut lines = Vec::new();
-        let mut spend: Option<teumi_core::subagent::ChildSpend> = None;
-        for (id, entry) in guard.iter_mut() {
-            lines.push(format_status(id, entry));
-            if let Some(spent) = entry.uncharged.take() {
-                spend.get_or_insert_with(Default::default).add(&spent);
-            }
-        }
-        Ok(charged(ToolOutcome::ok(lines.join("\n")), spend))
+        let lines: Vec<String> = guard
+            .iter()
+            .map(|(id, entry)| format_status(id, entry))
+            .collect();
+        Ok(ToolOutcome::ok(lines.join("\n")))
     }
 }
 
@@ -2652,17 +2682,36 @@ mod phase5i_tests {
         assert_eq!(out.usage.map(|u| u.total()), Some(300), "{}", out.content);
     }
 
-    /// C4: a background child's spend reaches the run through the
-    /// `delegate_status` call that reports it, exactly once.
+    /// The `Usage` rows in a session's log, as (label, tokens).
+    async fn logged_usage(
+        engine: &teumi_core::Engine,
+        session: teumi_core::SessionId,
+    ) -> Vec<(String, u64)> {
+        let events = engine.store.load(session).await.unwrap();
+        events
+            .iter()
+            .filter_map(|event| match event {
+                teumi_core::SessionEvent::Usage { model, usage } => {
+                    Some((model.clone(), usage.total()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// C4: a background child's spend is in its lead's log once it has
+    /// settled, though nobody reads its result, and reading it adds nothing.
     #[tokio::test]
-    async fn a_settled_background_child_is_charged_once_by_delegate_status() {
+    async fn a_background_child_nobody_asks_about_is_charged_once() {
         let _guard = BG_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_with(
             MockProvider::new().then_response(billed("background result", false)),
             None,
         );
-        let ctx = ctx_with(&engine, dir.path());
+        let lead = engine.store.create_session("lead").await.unwrap().id;
+        let mut ctx = ctx_with(&engine, dir.path());
+        ctx.session_id = Some(lead);
         let started = DelegateTool::default()
             .execute(
                 serde_json::json!({"task": "work", "background": true}),
@@ -2673,39 +2722,43 @@ mod phase5i_tests {
         assert!(!started.is_error, "{started:?}");
         assert!(started.usage.is_none(), "nothing spent yet");
 
-        let mut charged_total = 0;
-        let mut done = false;
-        for _ in 0..100 {
-            let status = DelegateStatusTool
-                .execute(serde_json::json!({}), &ctx)
-                .await
-                .unwrap();
-            charged_total += status.usage.map_or(0, |u| u.total());
-            if status.content.contains("done") {
-                done = true;
-                break;
-            }
-            assert!(status.usage.is_none(), "a running child charges nothing");
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        while running_background_count(&mut background_tasks()) > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        assert!(done, "the background child must settle");
-        assert_eq!(charged_total, 150, "charged by the call that saw it done");
-        // Later reads, by id or as a list, charge nothing more.
-        let id = engine
-            .config
-            .background_subagents
-            .lock()
-            .unwrap()
-            .keys()
-            .next()
-            .cloned()
+        let row = [("subagent (delegate: mock-model)".to_string(), 150)];
+        assert_eq!(logged_usage(&engine, lead).await, row);
+
+        let status = DelegateStatusTool
+            .execute(serde_json::json!({}), &ctx)
+            .await
             .unwrap();
-        for args in [serde_json::json!({}), serde_json::json!({"id": id})] {
-            let again = DelegateStatusTool.execute(args, &ctx).await.unwrap();
-            assert!(again.content.contains("done (150 tok"), "{again:?}");
-            assert!(again.usage.is_none(), "{again:?}");
-            assert!(again.meta.is_none(), "{again:?}");
-        }
+        assert!(status.content.contains("done (150 tok"), "{status:?}");
+        assert!(status.usage.is_none(), "{status:?}");
+        assert_eq!(logged_usage(&engine, lead).await, row);
+    }
+
+    /// The process ends while a child works: the child stops, and what it
+    /// spent up to then is in the lead's log.
+    #[tokio::test]
+    async fn a_background_child_is_charged_when_the_process_ends() {
+        let _guard = BG_TEST_LOCK.lock().await;
+        let (engine, events) = blocking_engine();
+        let lead = engine.store.create_session("lead").await.unwrap().id;
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_with(&engine, dir.path());
+        ctx.session_id = Some(lead);
+        DelegateTool::default()
+            .execute(
+                serde_json::json!({"task": "work", "background": true}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        wait_for_started(&events).await;
+        settle_background_delegates(std::time::Duration::from_secs(5)).await;
+        let logged = logged_usage(&engine, lead).await;
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert_eq!(logged[0].1, 1_050);
     }
 
     #[tokio::test]
@@ -2722,6 +2775,7 @@ mod phase5i_tests {
                 id.clone(),
                 teumi_core::BackgroundDelegate {
                     label: "delegate".into(),
+                    lead: None,
                     status: teumi_core::BackgroundStatus::Running,
                     uncharged: None,
                 },

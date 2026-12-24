@@ -1049,6 +1049,8 @@ struct LiveChild {
     session: SessionId,
     label: String,
     workflow: Option<uuid::Uuid>,
+    /// Detached (see [`ChildOwner::background`]).
+    background: bool,
     steer: Arc<crate::SteerInbox>,
     /// Taken by the first kill; sending it ends the child's run.
     kill: Option<tokio::sync::oneshot::Sender<()>>,
@@ -1073,7 +1075,7 @@ impl ChildGuard {
         id: String,
         label: String,
         session: SessionId,
-        workflow: Option<uuid::Uuid>,
+        owner: &ChildOwner,
         steer: Arc<crate::SteerInbox>,
         kill: tokio::sync::oneshot::Sender<()>,
     ) -> Self {
@@ -1082,7 +1084,8 @@ impl ChildGuard {
             LiveChild {
                 session,
                 label,
-                workflow,
+                workflow: owner.workflow,
+                background: owner.background,
                 steer,
                 kill: Some(kill),
             },
@@ -1138,6 +1141,16 @@ pub fn kill_agent(session: SessionId, agent: &str) -> std::result::Result<String
             Ok(child.label.clone())
         }
         None => Err(format!("sub-agent `{agent}` is already being stopped")),
+    }
+}
+
+/// Stop every live detached child in this process, for a process that is about
+/// to end: a stopped child still reports what it spent.
+pub fn stop_background() {
+    for child in live_children().values_mut().filter(|c| c.background) {
+        if let Some(kill) = child.kill.take() {
+            let _ = kill.send(());
+        }
     }
 }
 
@@ -1532,14 +1545,7 @@ impl ChildRow {
         } = self;
         let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
         let guard = owner.session.map(|session| {
-            ChildGuard::register(
-                id.clone(),
-                label.clone(),
-                session,
-                owner.workflow,
-                steer,
-                kill_tx,
-            )
+            ChildGuard::register(id.clone(), label.clone(), session, owner, steer, kill_tx)
         });
         let ended = tokio::select! {
             result = async {
