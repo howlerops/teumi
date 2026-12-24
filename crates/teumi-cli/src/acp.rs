@@ -6,6 +6,9 @@
 //! - `initialize` → protocol version + capabilities
 //! - `session/new` → creates an agent session bound to a working directory
 //! - `session/load` → binds an ACP session to an existing Teumi session
+//! - `mcpServers` of both → MCP servers (stdio, HTTP, SSE) for that session
+//!   alone, next to those of the config ([`acp_servers`])
+//! - `session/close` → stops the session's prompt and its MCP servers
 //! - `session/prompt` → runs the engine (first prompt: `run_task`;
 //!   subsequent: `run_task_resuming` — ACP sessions map to Teumi sessions).
 //!   An unknown `sessionId` is a JSON-RPC error (-32602).
@@ -23,7 +26,7 @@
 //! Deliberately not yet: fs proxies (Teumi tools run locally in the session
 //! cwd), MCP-over-ACP passthrough.
 
-use crate::{begin_mcp_servers, build_agent_with, config, AgentSinks, Cli};
+use crate::{acp_servers, begin_mcp_servers, build_agent_with, config, AgentSinks, Cli};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -63,7 +66,10 @@ pub fn initialize_result() -> Value {
         "protocolVersion": 1,
         "agentCapabilities": {
             "loadSession": true,
-            "promptCapabilities": {"embeddedContext": false}
+            "promptCapabilities": {"embeddedContext": false},
+            // stdio is a must and has no field.
+            "mcpCapabilities": {"http": true, "sse": true},
+            "sessionCapabilities": {"close": {}}
         },
         "authMethods": []
     })
@@ -189,8 +195,8 @@ pub fn route_initialize(params: &Value) -> Value {
 }
 
 /// `session/load`: the editor passes a Teumi session id (from a previous
-/// run's footer or `teumi sessions`); we hand back a fresh ACP session id
-/// whose first prompt will resume that Teumi session.
+/// run's footer or `teumi sessions`). The session goes on under that id, whose
+/// first prompt resumes the Teumi session.
 pub fn load_session_result(session_id: &str) -> Value {
     json!({"sessionId": session_id})
 }
@@ -225,15 +231,24 @@ pub fn session_cwd(params: &Value, launch_dir: &std::path::Path) -> std::path::P
 /// `working_dir` pinned to the session cwd — every tool call (bash, edit,
 /// write, skills) then runs in the editor's project, not the launch dir.
 /// Providers, tool registry, store, and background-subagent registry are
-/// Arc-shared across sessions.
+/// Arc-shared across sessions. A session whose client brings MCP servers has a
+/// registry of its own, with the same tools and those servers. An error says
+/// which server cannot be read.
 fn session_engine(
     base: &teumi_core::Engine,
     params: &Value,
     launch_dir: &std::path::Path,
-) -> teumi_core::Engine {
+) -> Result<teumi_core::Engine, String> {
+    let cwd = session_cwd(params, launch_dir);
+    let servers = acp_servers::of(params, &cwd)?;
     let mut engine = base.clone();
-    engine.config.working_dir = session_cwd(params, launch_dir);
-    engine
+    if !servers.is_empty() {
+        let mut tools = teumi_core::ToolRegistry::clone(&base.tools);
+        tools.set_mcp(acp_servers::begin(servers, base.tools.mcp()));
+        engine.tools = Arc::new(tools);
+    }
+    engine.config.working_dir = cwd;
+    Ok(engine)
 }
 
 /// Extract the text of a session/prompt request (concatenated text blocks).
@@ -534,12 +549,21 @@ impl Server {
         self.reply(json_error(id, code, message));
     }
 
-    fn new_session(&mut self, resume: Option<teumi_core::SessionId>, params: &Value) -> String {
-        let id = uuid::Uuid::new_v4().to_string();
-        let engine = session_engine(&self.base, params, &self.launch_dir);
-        self.sessions
-            .insert(id.clone(), AcSession { resume, engine });
-        id
+    /// Starts the session `acp` and answers the request `id`.
+    fn start_session(
+        &mut self,
+        id: Option<Value>,
+        acp: String,
+        resume: Option<teumi_core::SessionId>,
+        params: &Value,
+    ) {
+        match session_engine(&self.base, params, &self.launch_dir) {
+            Ok(engine) => {
+                self.reply(json_response(id, load_session_result(&acp)));
+                self.sessions.insert(acp, AcSession { resume, engine });
+            }
+            Err(why) => self.reply_err(id, -32602, &why),
+        }
     }
 
     /// Route one inbound JSON-RPC message.
@@ -565,8 +589,13 @@ impl Server {
                 None => self.reply_err(id, -32602, "missing sessionId"),
                 Some(teumi_id) => match teumi_id.parse::<teumi_core::SessionId>() {
                     Ok(parsed) => {
-                        let acp = self.new_session(Some(parsed), &params);
-                        self.reply(json_response(id, load_session_result(&acp)));
+                        // One of this process has an id of its own: the Teumi
+                        // session behind it, if it was prompted yet.
+                        let resume = match self.sessions.get(&teumi_id) {
+                            Some(known) => known.resume,
+                            None => Some(parsed),
+                        };
+                        self.start_session(id, teumi_id, resume, &params);
                     }
                     Err(_) => self.reply_err(
                         id,
@@ -576,8 +605,18 @@ impl Server {
                 },
             },
             "session/new" => {
-                let acp = self.new_session(None, &params);
-                self.reply(json_response(id, load_session_result(&acp)));
+                let acp = uuid::Uuid::new_v4().to_string();
+                self.start_session(id, acp, None, &params);
+            }
+            "session/close" => {
+                let session_id = params.get("sessionId").and_then(Value::as_str);
+                let session_id = session_id.unwrap_or_default();
+                self.cancel(session_id);
+                // Its MCP servers stop with its engine.
+                match self.sessions.remove(session_id) {
+                    Some(_) => self.reply(json_response(id, json!({}))),
+                    None => self.reply_err(id, -32002, "unknown sessionId"),
+                }
             }
             "session/prompt" => self.prompt(id, &params),
             "session/cancel" => {

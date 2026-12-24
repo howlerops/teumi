@@ -18,6 +18,8 @@ pub struct McpStart {
     pub server: McpServerConfig,
     /// From the project's files or another coding agent, not config.toml.
     pub from_project: bool,
+    /// From the program that drives Teumi over ACP, for one session.
+    pub by_client: bool,
 }
 
 pub struct Lineup {
@@ -46,6 +48,7 @@ pub fn of(cfg: &config::Config, working_dir: &Path) -> Lineup {
             name,
             server,
             from_project,
+            by_client: false,
         }
     };
     let own = cfg.mcp.iter().flat_map(|mcp| mcp.servers.clone());
@@ -177,6 +180,7 @@ mod tests {
                 ..McpServerConfig::default()
             },
             from_project: true,
+            by_client: false,
         }
     }
 

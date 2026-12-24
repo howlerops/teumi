@@ -169,11 +169,20 @@ fn reason_in(said: &[u8], secrets: &[&str]) -> String {
             .any(|word| line.contains(word))
     };
     let line = lines().find(tells).or_else(|| lines().next());
-    let mut line = line.unwrap_or_default().to_string();
-    for secret in secrets.iter().filter(|secret| secret.len() >= 6) {
-        line = line.replace(secret, "***");
-    }
+    let line = hide(line.unwrap_or_default(), secrets);
     line.chars().take(LAST_WORDS_CHARS).collect()
+}
+
+/// `text` without the secrets in it. Very short ones are words like any other.
+fn hide(text: &str, secrets: &[impl AsRef<str>]) -> String {
+    let secrets = secrets.iter().map(AsRef::as_ref);
+    let mut secrets: Vec<&str> = secrets.filter(|secret| secret.len() >= 6).collect();
+    // One may be a part of another.
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    let start = text.to_string();
+    secrets
+        .into_iter()
+        .fold(start, |text, secret| text.replace(secret, "***"))
 }
 
 /// A word on the variable that a server asks for and that Teumi has and keeps
@@ -219,6 +228,8 @@ pub struct McpServerHandle {
     transport: Transport,
     /// How long to wait for one response.
     timeout: Duration,
+    /// The values of its headers and variables: no error shows them.
+    secrets: Vec<String>,
 }
 
 /// The transport variants a handle can sit on.
@@ -238,6 +249,8 @@ struct StdioLink {
     /// so every later call would read garbage frames. Refuse instead of
     /// desyncing; the fix is restarting the MCP server.
     poisoned: bool,
+    /// The values of its variables: no log shows them.
+    secrets: Vec<String>,
 }
 
 impl StdioLink {
@@ -284,6 +297,7 @@ impl StdioLink {
             let value: Value = match serde_json::from_str(line.trim()) {
                 Ok(v) => v,
                 Err(e) => {
+                    let line = hide(&line, &self.secrets);
                     tracing::warn!(line = %line, error = %e, "non-JSON line from MCP server");
                     continue;
                 }
@@ -298,6 +312,7 @@ impl StdioLink {
                     .ok_or_else(|| anyhow::anyhow!("response missing result: {value}"));
             }
             // Notifications / other ids: logged, skipped.
+            let line = hide(&line, &self.secrets);
             tracing::debug!(line = %line, "skipping non-matching MCP message");
         }
     }
@@ -408,6 +423,7 @@ impl McpServerHandle {
             .take()
             .ok_or_else(|| anyhow::anyhow!("MCP server `{server_name}` has no stdout"))?;
         let said = last_words(child.stderr.take());
+        let secrets: Vec<String> = env.iter().map(|(_, value)| value.clone()).collect();
         let handle = Self {
             transport: Transport::Stdio(StdioLink {
                 child,
@@ -415,8 +431,10 @@ impl McpServerHandle {
                 stdout: BufReader::new(stdout),
                 next_id: 0,
                 poisoned: false,
+                secrets: secrets.clone(),
             }),
             timeout: CALL_TIMEOUT,
+            secrets,
         };
         let connected = Self::connect(server_name, handle, STDIO_PROTOCOL_VERSION).await;
         let Err(error) = connected else {
@@ -469,13 +487,43 @@ impl McpServerHandle {
             url,
             headers,
             initialize_params(HTTP_PROTOCOL_VERSION),
-            sign_ins,
+            http::Access::Config(sign_ins),
         )?;
+        Self::connect_link(server_name, link).await
+    }
+
+    async fn connect_link(
+        server_name: &str,
+        link: http::HttpLink,
+    ) -> anyhow::Result<(Arc<Mutex<McpServerHandle>>, Vec<McpToolInfo>)> {
         let handle = Self {
+            secrets: link.secrets.clone(),
             transport: Transport::Http(link),
             timeout: CALL_TIMEOUT,
         };
         Self::connect(server_name, handle, HTTP_PROTOCOL_VERSION).await
+    }
+
+    /// Connects to a server that another program told Teumi of, over the older
+    /// HTTP+SSE transport when `sse`. `headers` are sent as they are: no
+    /// `${ENV_VAR}` in them is one of Teumi's, no sign-in of the user joins
+    /// them, and no redirect takes them to another address.
+    pub async fn connect_given(
+        server_name: &str,
+        url: &str,
+        headers: &[(String, String)],
+        sse: bool,
+    ) -> anyhow::Result<(Arc<Mutex<McpServerHandle>>, Vec<McpToolInfo>)> {
+        let version = match sse {
+            true => STDIO_PROTOCOL_VERSION,
+            false => HTTP_PROTOCOL_VERSION,
+        };
+        let params = initialize_params(version);
+        let link = http::HttpLink::new(server_name, url, headers, params, http::Access::Given)?;
+        match sse {
+            true => Self::connect_sse_link(server_name, link).await,
+            false => Self::connect_link(server_name, link).await,
+        }
     }
 
     /// [`Self::connect_http_signed_in`] over the older HTTP+SSE transport.
@@ -486,8 +534,17 @@ impl McpServerHandle {
         sign_ins: Option<oauth::TokenStore>,
     ) -> anyhow::Result<(Arc<Mutex<McpServerHandle>>, Vec<McpToolInfo>)> {
         let params = initialize_params(STDIO_PROTOCOL_VERSION);
-        let link = http::HttpLink::new(server_name, url, headers, params, sign_ins)?;
+        let access = http::Access::Config(sign_ins);
+        let link = http::HttpLink::new(server_name, url, headers, params, access)?;
+        Self::connect_sse_link(server_name, link).await
+    }
+
+    async fn connect_sse_link(
+        server_name: &str,
+        link: http::HttpLink,
+    ) -> anyhow::Result<(Arc<Mutex<McpServerHandle>>, Vec<McpToolInfo>)> {
         let handle = Self {
+            secrets: link.secrets.clone(),
             transport: Transport::Sse(Box::new(sse::SseLink::new(link))),
             timeout: CALL_TIMEOUT,
         };
@@ -570,7 +627,18 @@ impl McpServerHandle {
 
     /// One request/response round trip on whichever transport is live.
     async fn request(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
-        self.transport.request(method, params, self.timeout).await
+        let answer = self.transport.request(method, params, self.timeout).await;
+        answer.map_err(|error| {
+            // It is known by its type, and has the server's name only.
+            if error.is::<NeedsSignIn>() {
+                return error;
+            }
+            let text = error.to_string();
+            match hide(&text, &self.secrets) {
+                hidden if hidden == text => error,
+                hidden => anyhow::anyhow!(hidden),
+            }
+        })
     }
 
     async fn notify(&mut self, method: &str, params: Value) {

@@ -13,6 +13,7 @@
 //! writes; the answer and usage table go to stdout.
 
 pub mod acp;
+mod acp_servers;
 pub mod app;
 pub mod daemon;
 mod handoff;
@@ -3170,8 +3171,13 @@ impl McpStart {
         // On a task of its own, so that a panic is a server that failed and
         // not one that starts forever; it ends with this one.
         let mut connect = tokio::task::JoinSet::new();
-        let (name, server) = (self.name.clone(), self.server.clone());
-        connect.spawn(async move { connect_mcp_server(&name, &server).await });
+        let (name, server, by_client) = (self.name.clone(), self.server.clone(), self.by_client);
+        connect.spawn(async move {
+            match by_client {
+                true => connect_given_server(&name, &server).await,
+                false => connect_mcp_server(&name, &server).await,
+            }
+        });
         let connected = match connect.join_next().await {
             Some(Ok(connected)) => connected,
             Some(Err(error)) => Err(error.into()),
@@ -3206,6 +3212,9 @@ impl McpStart {
     /// for the user's word.
     async fn loan(&self) -> teumi_mcp::borrowed::Loan {
         let none = teumi_mcp::borrowed::Loan::None;
+        if self.by_client {
+            return none;
+        }
         let sign_in = self.server.url.clone().zip(mcp_sign_ins());
         let Some((url, store)) = sign_in.filter(|_| !mcp_admin::has_key(&self.server)) else {
             return none;
@@ -3223,7 +3232,8 @@ impl McpStart {
     ) {
         use teumi_core::McpState::{Ready, SignIn};
         use teumi_mcp::borrowed::Loan;
-        row.signed_in = self.server.url.as_deref().is_some_and(|url| {
+        let url = self.server.url.as_deref().filter(|_| !self.by_client);
+        row.signed_in = url.is_some_and(|url| {
             mcp_sign_ins().is_some_and(|store| store.load(&self.name, url).is_some())
         });
         row.note = match (&row.state, loan) {
@@ -4071,6 +4081,25 @@ async fn connect_mcp_server(
     let args = server.args.clone().unwrap_or_default();
     let cwd = server.cwd.as_deref();
     teumi_mcp::McpServerHandle::spawn_in(name, &server.command, &args, &env, cwd).await
+}
+
+/// [`connect_mcp_server`] for a server that an ACP client named: a remote one
+/// gets the client's headers as they are, and none of the user's sign-ins.
+async fn connect_given_server(
+    name: &str,
+    server: &config::McpServerConfig,
+) -> anyhow::Result<McpConnection> {
+    let Some(url) = &server.url else {
+        return connect_mcp_server(name, server).await;
+    };
+    let headers: Vec<_> = server
+        .headers
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let sse = server.kind.as_deref() == Some("sse");
+    teumi_mcp::McpServerHandle::connect_given(name, url, &headers, sse).await
 }
 
 fn validate_compact_threshold(threshold: f64, source: &str) -> anyhow::Result<f64> {

@@ -53,6 +53,18 @@ pub(crate) struct HttpLink {
     next_id: u64,
     /// A browser sign-in's token, unless config sets `Authorization`.
     bearer: Option<Bearer>,
+    /// The values of the headers and of the url's query: no error shows them.
+    pub(crate) secrets: Vec<String>,
+}
+
+/// Who named the server, and so what its requests carry.
+pub(crate) enum Access {
+    /// The user's settings: `${ENV_VAR}` in a header is a variable, and one of
+    /// their browser sign-ins may join.
+    Config(Option<TokenStore>),
+    /// Another program ([`crate::McpServerHandle::connect_given`]): its
+    /// headers and nothing else.
+    Given,
 }
 
 /// The server wants a sign-in and there is none that it takes.
@@ -75,8 +87,12 @@ impl HttpLink {
         url: &str,
         headers: &[(String, String)],
         init_params: Value,
-        store: Option<TokenStore>,
+        access: Access,
     ) -> anyhow::Result<Self> {
+        let (store, given) = match access {
+            Access::Config(store) => (store, false),
+            Access::Given => (None, true),
+        };
         let bearer = store
             .filter(|_| {
                 !headers
@@ -94,14 +110,23 @@ impl HttpLink {
             ));
         }
         let mut map = HeaderMap::new();
+        let mut secrets: Vec<String> = url.query_pairs().map(|(_, v)| v.into_owned()).collect();
+        secrets.extend(url.password().map(str::to_string));
         for (name, template) in headers {
-            let value = expand_env_templates(name, template, teumi_core::brand::env_var)
-                .map_err(|e| anyhow!("MCP server `{server_name}`: {e}"))?;
+            let value = match given {
+                true => template.clone(),
+                false => expand_env_templates(name, template, teumi_core::brand::env_var)
+                    .map_err(|e| anyhow!("MCP server `{server_name}`: {e}"))?,
+            };
+            // A server may repeat the key alone, without the `Bearer`.
+            secrets.extend(value.rsplit_once(' ').map(|(_, key)| key.to_string()));
+            secrets.push(value.clone());
             let header_name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| anyhow!("MCP server `{server_name}`: invalid header name `{name}`"))?;
-            let header_value = HeaderValue::from_str(&value).map_err(|_| {
+            let mut header_value = HeaderValue::from_str(&value).map_err(|_| {
                 anyhow!("MCP server `{server_name}`: header `{name}` has an invalid value")
             })?;
+            header_value.set_sensitive(true);
             map.insert(header_name, header_value);
         }
         map.insert(
@@ -116,6 +141,15 @@ impl HttpLink {
         if matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
             builder = builder.no_proxy();
         }
+        if given {
+            builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let first = attempt.previous().first().map(reqwest::Url::origin);
+                match first == Some(attempt.url().origin()) && attempt.previous().len() < 10 {
+                    true => attempt.follow(),
+                    false => attempt.stop(),
+                }
+            }));
+        }
         let client = builder
             .build()
             .map_err(|e| anyhow!("MCP server `{server_name}`: HTTP client failed: {e}"))?;
@@ -128,6 +162,7 @@ impl HttpLink {
             protocol_version: None,
             next_id: 0,
             bearer,
+            secrets,
         })
     }
 
@@ -221,6 +256,12 @@ impl HttpLink {
                 .send()
                 .await
                 .map_err(|e| transport_error(method, e))?;
+            if response.status().is_redirection() {
+                return Err(anyhow!(
+                    "the server sends `{method}` on to another address (HTTP {}): name that one",
+                    response.status()
+                ));
+            }
             let no = response.status() == StatusCode::UNAUTHORIZED;
             if no && self.bearer.is_none() && self.headers.contains_key(AUTHORIZATION) {
                 return Err(anyhow!(
@@ -284,7 +325,8 @@ impl HttpLink {
         }
         if !status.is_success() {
             let snippet = match read_body(&mut response, MAX_BODY_BYTES, method).await {
-                Ok(bytes) => String::from_utf8_lossy(&bytes)
+                // Before it is cut: half a key is one too.
+                Ok(bytes) => crate::hide(&String::from_utf8_lossy(&bytes), &self.secrets)
                     .chars()
                     .take(ERROR_SNIPPET_CHARS)
                     .collect::<String>(),
