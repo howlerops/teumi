@@ -513,10 +513,13 @@ impl McpServerHandle {
             })?;
         self.transport.adopt_protocol_version(&init);
         self.notify("notifications/initialized", json!({})).await;
-        let tools = self
-            .list_all("tools/list", "tools")
-            .await
-            .map_err(|e| anyhow::anyhow!("MCP server `{server_name}` tools/list failed: {e}"))?;
+        let tools = self.list_all("tools/list", "tools").await.map_err(|e| {
+            // Some greet everybody and ask for the sign-in only here.
+            if e.is::<NeedsSignIn>() {
+                return e;
+            }
+            anyhow::anyhow!("MCP server `{server_name}` tools/list failed: {e}")
+        })?;
         Ok(parse_tools(&json!({ "tools": tools })))
     }
 

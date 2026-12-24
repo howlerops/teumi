@@ -1488,7 +1488,8 @@ pub struct SyncRow {
     pub sign_in: String,
 }
 
-/// Before a server's name, the id of its sign-in in `sync_set`.
+/// Before a server's name, the id of its sign-in in `sync_set`. With no name it
+/// is the sign-in to every server that waits for one.
 pub const SYNC_LOGIN: &str = "login:";
 
 impl SyncRow {

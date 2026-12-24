@@ -1,17 +1,27 @@
 //! `/mcp login`, `/mcp logout` and `/browser` in the app, and their `teumi mcp`
 //! commands.
 
-use crate::{config, mcp_lineup, mcp_preset};
+use crate::config::{self, McpServerConfig};
+use crate::mcp_lineup::{self, McpStart};
+use crate::mcp_preset;
 use anyhow::{anyhow, bail};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use teumi_mcp::oauth::{SignIn, TokenStore};
+use std::time::Duration;
+use teumi_core::{McpServerStatus, McpState};
+use teumi_mcp::oauth::{App, SignIn, TokenStore};
 use teumi_server::{McpAction, McpControl, McpDone, Say};
 
 /// The first Chrome that lets a program join it without a restart.
 const CHROME_JOINS: u32 = 144;
 
 const CHROME_SETTING: &str = "chrome://inspect/#remote-debugging";
+
+/// How long the user has for one sign-in of several: the next one waits.
+const ONE_OF_SEVERAL: Duration = Duration::from_secs(150);
+
+/// How long a server has to say how it stands.
+const CHECK: Duration = Duration::from_secs(45);
 
 const BROWSER_USAGE: &str = "/browser on: your own Chrome, or a separate browser when it cannot \
      join yours; /browser chrome or /browser playwright picks one; /browser off takes it away";
@@ -21,13 +31,23 @@ pub fn control(working_dir: PathBuf) -> McpControl {
         let dir = working_dir.clone();
         Box::pin(async move {
             match action {
-                McpAction::Login => login(&dir, &name, say).await.map(|text| McpDone {
+                McpAction::Login if name.is_empty() => {
+                    let sign_ins = login_all(&dir, say).await?;
+                    Ok(McpDone {
+                        restart: sign_ins.iter().any(|(_, why)| why.is_none()),
+                        sign_ins,
+                        ..McpDone::default()
+                    })
+                }
+                McpAction::Login => login(&dir, &name, say).await.map(|(name, text)| McpDone {
                     text,
+                    sign_ins: vec![(name, None)],
                     restart: true,
                 }),
                 McpAction::Logout => logout(&dir, &name).map(|text| McpDone {
                     text,
                     restart: true,
+                    ..McpDone::default()
                 }),
                 McpAction::Browser => {
                     let path = config::config_path()
@@ -40,9 +60,14 @@ pub fn control(working_dir: PathBuf) -> McpControl {
     }))
 }
 
-/// An HTTP server the user set up, trusted or brought in: the name it runs
-/// under, its url and its client id.
-fn http_server(dir: &Path, name: &str) -> anyhow::Result<(String, String, Option<String>)> {
+/// Whether it has a key of its own, and a sign-in would not count.
+fn has_key(server: &McpServerConfig) -> bool {
+    let mut headers = server.headers.iter().flatten();
+    headers.any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+}
+
+/// An HTTP server the user set up, trusted or brought in.
+fn http_server(dir: &Path, name: &str) -> anyhow::Result<McpStart> {
     let lineup = mcp_lineup::of(&config::load(), dir);
     let remote = lineup.start.iter().filter(|s| s.server.url.is_some());
     let remote: Vec<&str> = remote.map(|s| s.name.as_str()).collect();
@@ -60,37 +85,161 @@ fn http_server(dir: &Path, name: &str) -> anyhow::Result<(String, String, Option
             None => bail!("no MCP server `{name}`. With a url: {known}"),
         }
     };
-    let (name, server) = (&start.name, &start.server);
-    let url = server
-        .url
-        .clone()
-        .ok_or_else(|| anyhow!("`{name}` is a program on this machine: it has no sign-in here"))?;
-    let has_key = server.headers.as_ref().is_some_and(|headers| {
-        headers
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("authorization"))
-    });
-    if has_key {
+    if start.server.url.is_none() {
+        bail!("`{name}` is a program on this machine: it has no sign-in here");
+    }
+    if has_key(&start.server) {
         bail!("`{name}` has an Authorization header in its config, which it uses instead");
     }
-    Ok((name.clone(), url, server.oauth_client_id.clone()))
+    Ok(start.clone())
 }
 
-/// Signs in to `name` in the browser. `say` tells the address.
-pub async fn login(dir: &Path, name: &str, say: Say) -> anyhow::Result<String> {
-    let (name, url, client_id) = http_server(dir, name)?;
-    let sign_in = SignIn::start(&name, &url, client_id.as_deref()).await?;
-    say(format!(
-        "sign in to {name} in the browser that opens. If none does: {}",
-        sign_in.open
-    ));
-    sign_in.finish(&TokenStore::default_store()?, true).await?;
-    Ok(format!("signed in to {name}"))
+/// One sign-in in the browser. `tell` makes the words for its address.
+async fn sign_in(
+    McpStart { name, server, .. }: &McpStart,
+    limit: Option<Duration>,
+    tell: impl FnOnce(&str),
+) -> anyhow::Result<()> {
+    let url = server.url.as_deref().unwrap_or_default();
+    let app = App {
+        id: server.oauth_client_id.clone(),
+        secret: server.oauth_client_secret.clone(),
+        redirect: server.oauth_redirect.clone(),
+        scope: server.oauth_scope.clone(),
+    };
+    let sign_in = SignIn::start(name, url, &app).await?;
+    let mut address = sign_in.open.clone();
+    if let Some(back) = &sign_in.comes_back_to {
+        address.push_str(&format!(
+            " . If the page there refuses the redirect address, add exactly {back} to your app, or \
+             set oauth_redirect to the one it has"
+        ));
+    }
+    tell(&address);
+    let store = TokenStore::default_store()?;
+    match limit {
+        Some(limit) => sign_in.finish_within(&store, true, limit).await,
+        None => sign_in.finish(&store, true).await,
+    }
+}
+
+/// How each of `servers` stands: all are asked at once.
+async fn check(servers: Vec<McpStart>) -> Vec<McpServerStatus> {
+    let mut asked = tokio::task::JoinSet::new();
+    for (at, start) in servers.into_iter().enumerate() {
+        asked.spawn(async move {
+            let connect = crate::connect_mcp_server(&start.name, &start.server);
+            let connected = tokio::time::timeout(CHECK, connect).await;
+            let late = || format!("it did not answer within {} seconds", CHECK.as_secs());
+            let connected = connected.unwrap_or_else(|_| Err(anyhow!(late())));
+            let mut row = start.row();
+            row.state = start.state(connected, 0, &mut Vec::new());
+            (at, row)
+        });
+    }
+    let mut rows: Vec<_> = asked.join_all().await;
+    rows.sort_by_key(|(at, _)| *at);
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+/// Signs in to every server that waits for it, one after another: one that
+/// does not work does not stop the others. Gives each one's name, and the
+/// reason for one that did not work.
+pub async fn login_all(dir: &Path, say: Say) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    say("looking up which servers wait for a sign-in".into());
+    let lineup = mcp_lineup::of(&config::load(), dir);
+    let remote = |start: &McpStart| start.server.url.is_some() && !has_key(&start.server);
+    let mut servers: Vec<McpStart> = lineup.start.into_iter().filter(remote).collect();
+    let stand = check(servers.clone()).await;
+    let waits = |name: &str| {
+        let mut waiting = stand.iter().filter(|row| row.state == McpState::SignIn);
+        waiting.any(|row| row.name == name)
+    };
+    servers.retain(|start| waits(&start.name));
+    let mut done = Vec::new();
+    for (i, start) in servers.iter().enumerate() {
+        let tell = |address: &str| {
+            say(format!(
+                "{} of {}: sign in to {} in the browser that opens, or say no there to go on. \
+                 If none opens: {address}",
+                i + 1,
+                servers.len(),
+                start.name
+            ));
+        };
+        let failed = sign_in(start, Some(ONE_OF_SEVERAL), tell).await.err();
+        done.push((start.name.clone(), failed.map(|e| format!("{e:#}"))));
+    }
+    Ok(done)
+}
+
+/// `teumi mcp login` with no name: signs in to all, then says how every server
+/// stands, a line to each.
+pub async fn run_login_all(dir: &Path) -> anyhow::Result<()> {
+    let say: Say = Arc::new(|text| println!("{text}"));
+    let tried = login_all(dir, say).await?;
+    if tried.is_empty() {
+        println!("no server waits for a sign-in");
+    }
+    print_stand(dir, &tried, false).await;
+    Ok(())
+}
+
+/// How the servers stand, a line to each: with `remote` only those over the
+/// network, which starts no program.
+pub async fn print_stand(dir: &Path, tried: &[(String, Option<String>)], remote: bool) {
+    let mut lineup = mcp_lineup::of(&config::load(), dir);
+    lineup
+        .start
+        .retain(|start| !remote || start.server.url.is_some());
+    if lineup.start.is_empty() {
+        return;
+    }
+    println!("\nChecking the MCP servers...");
+    let mut rows = check(lineup.start).await;
+    let failed = |row: &McpServerStatus| matches!(row.state, McpState::Failed { .. });
+    rows.extend(lineup.out.into_iter().filter(failed));
+    let width = rows.iter().map(|row| row.name.chars().count()).max();
+    let width = width.unwrap_or(0);
+    for row in &rows {
+        let tried = tried.iter().find(|(name, _)| *name == row.name);
+        let words = match (&row.state, tried.and_then(|(_, why)| why.as_ref())) {
+            (McpState::Ready { tools, .. }, _) => match tools.len() {
+                1 => "works, 1 tool".into(),
+                n => format!("works, {n} tools"),
+            },
+            (McpState::SignIn, Some(why)) => format!("no sign-in: {why}"),
+            (McpState::SignIn, None) => "wants a sign-in".into(),
+            (McpState::Failed { reason }, _) => format!("does not start: {reason}"),
+            _ => continue,
+        };
+        let line = teumi_view::sanitize_display(&format!("{:<width$}  {words}", row.name));
+        println!("  {line}");
+    }
+    let waits = |row: &&McpServerStatus| row.state == McpState::SignIn;
+    if tried.is_empty() && rows.iter().any(|row| waits(&row)) {
+        println!("\n`teumi mcp login` signs in to every one that wants it, in the browser.");
+    }
+}
+
+/// Signs in to `name` in the browser, and gives the name it runs under and
+/// what to say. `say` tells the address.
+pub async fn login(dir: &Path, name: &str, say: Say) -> anyhow::Result<(String, String)> {
+    let start = http_server(dir, name)?;
+    let name = start.name.clone();
+    let tell = |address: &str| {
+        say(format!(
+            "sign in to {name} in the browser that opens. If none does: {address}"
+        ));
+    };
+    sign_in(&start, None, tell).await?;
+    let text = format!("signed in to {name}");
+    Ok((name, text))
 }
 
 pub fn logout(dir: &Path, name: &str) -> anyhow::Result<String> {
     // One that is no longer set up may still have a sign-in.
-    let runs_as = http_server(dir, name).map(|(name, ..)| name);
+    let runs_as = http_server(dir, name).map(|start| start.name);
     let name = match &runs_as {
         Ok(name) => name,
         Err(_) if !name.is_empty() => name,
@@ -123,6 +272,7 @@ fn browser(path: &Path, what: &str) -> anyhow::Result<McpDone> {
         Ok(McpDone {
             text: about,
             restart: true,
+            ..McpDone::default()
         })
     };
     let joins = |version: Option<u32>| version.is_some_and(|v| v >= CHROME_JOINS);
@@ -142,6 +292,7 @@ fn browser(path: &Path, what: &str) -> anyhow::Result<McpDone> {
             Ok(McpDone {
                 text: format!("{now}. {BROWSER_USAGE}"),
                 restart: false,
+                ..McpDone::default()
             })
         }
         "off" => {
@@ -160,6 +311,7 @@ fn browser(path: &Path, what: &str) -> anyhow::Result<McpDone> {
                 }
                 .into(),
                 restart: gone,
+                ..McpDone::default()
             })
         }
         "on" | "chrome" | "playwright" if !runs("npx") => {

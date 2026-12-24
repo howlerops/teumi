@@ -140,7 +140,7 @@ pub const LOCAL: &[Entry] = &[
     },
     Entry {
         name: Cow::Borrowed("mcp"),
-        usage: Cow::Borrowed("/mcp [login <name> | logout <name> | reconnect]"),
+        usage: Cow::Borrowed("/mcp [login [name] | logout <name> | reconnect]"),
         about: Cow::Borrowed("the MCP servers: which run, their tools, and signing in to them"),
     },
     Entry {

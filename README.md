@@ -732,7 +732,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/secret NAME` | give the session's commands a value as `$NAME`: you paste it into a field that hides it, and the agent, the transcript and the screen show `[secret NAME]` instead. Kept in memory until the server stops; bare `/secret` lists them, `d` takes one away |
   | `/skills` | what each skill costs in tokens; Enter keeps one from the model (saved for every session), `/skill-name` still runs it |
   | `/rules [what the rule is]` | house rules the agent hears when it breaks them, and only then. `/rules no unwrap outside tests` works out a pattern that catches it, shows you what it would find in your code today, and saves it for this project or for all of yours; bare `/rules` lists, changes and removes them |
-  | `/sync` | what your other coding agents have (Claude Code, Codex, opencode, pi, oh my pi, Cursor and more): Enter brings in their skills, commands, agents and MCP servers, or takes them out. Nothing is copied, and none of them has to be installed; a server that waits for your sign-in has a row that starts it. Also `teumi sync --all` |
+  | `/sync` | what your other coding agents have (Claude Code, Codex, opencode, pi, oh my pi, Cursor and more): Enter brings in their skills, commands, agents and MCP servers, or takes them out. Nothing is copied, and none of them has to be installed; a server that waits for your sign-in has a row that starts it, and several have one row for all. Also `teumi sync --all` |
   | `/style [name]` | how answers are written: `concise`, `explanatory`, `learning`, or your own `output-styles/*.md` |
   | `/context` | what fills the context, part by part, and how much of it is old tool output. `/context drop` takes that output out without a model call; the log keeps it, and the newest results stay |
   | `/usage` | tokens, cache and cost of this session by model, sub-agents apart, and of the last days (also `/cost`) |
@@ -742,7 +742,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/debug` | versions, settings, tools and the last model calls with their time, tokens and cost |
   | `/statusline [command\|off]` | terminal only: a status line of your own, see [app/README.md](app/README.md) |
   | `/browser [on\|chrome\|playwright\|off]` | give the agent a browser. `on` takes your own running Chrome (144 or newer, with your sign-ins; allow remote debugging once at `chrome://inspect/#remote-debugging`, and Chrome asks each time), or a separate one through Playwright. Needs Node.js |
-  | `/mcp` | the MCP servers: which run, why one does not, and their tools. `/mcp login <name>` signs in to one with a `url` in the browser, `/mcp logout <name>` forgets it, `/mcp reconnect` starts them again |
+  | `/mcp` | the MCP servers: which run, why one does not, and their tools. `/mcp login` signs in to every one that waits for it in the browser, one after another, and ends with which work and why others do not; `/mcp login <name>` signs in to one, `/mcp logout <name>` forgets it, `/mcp reconnect` starts them again |
   | `/reload` | read config, agents, skills and MCP servers again without a restart |
   | `/restart` | terminal only: start Teumi again in this session, with its settings; installs an update that waits. It does not cut off a running task, and asks before it stops background commands |
   | `/release-notes` | what the last versions of Teumi changed |

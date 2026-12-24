@@ -687,7 +687,7 @@ async fn a_sign_in_starts_from_the_sync_list() {
             let text = format!("signed in to {name}");
             Ok(McpDone {
                 text,
-                restart: false,
+                ..McpDone::default()
             })
         })
     })));

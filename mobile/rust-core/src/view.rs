@@ -1421,8 +1421,15 @@ pub fn sync_rows(rows: &[teumi_protocol::SyncRow]) -> Vec<SyncRowView> {
             can_toggle: true,
         }
     });
-    let waits = rows.iter().filter(|row| !row.sign_in.is_empty());
-    let sign_ins = waits.map(|row| SyncRowView {
+    let waits = || rows.iter().filter(|row| !row.sign_in.is_empty());
+    let count = waits().count();
+    let sign_in_all = (count > 1).then(|| SyncRowView {
+        id: teumi_protocol::SYNC_LOGIN.into(),
+        text: format!("Sign in to all {count} servers - one after another in your browser"),
+        on: false,
+        can_toggle: true,
+    });
+    let sign_ins = waits().map(|row| SyncRowView {
         id: format!("{}{}", teumi_protocol::SYNC_LOGIN, row.sign_in),
         text: format!("Sign in to {} - opens your browser", row.sign_in),
         on: false,
@@ -1441,6 +1448,7 @@ pub fn sync_rows(rows: &[teumi_protocol::SyncRow]) -> Vec<SyncRowView> {
         }
     };
     all.into_iter()
+        .chain(sign_in_all)
         .chain(sign_ins)
         .chain(rows.iter().map(one))
         .collect()
@@ -6202,6 +6210,15 @@ mod app4_shared_copy_tests {
             true,
         );
         waits.sign_in = "jira".into();
+        let mut other = waits.clone();
+        other.sign_in = "wiki".into();
+        let seen = sync_rows(&[waits.clone(), other]);
+        assert_eq!(seen[0].id, "login:");
+        assert_eq!(
+            seen[0].text,
+            "Sign in to all 2 servers - one after another in your browser"
+        );
+        assert_eq!((seen[1].id.as_str(), seen.len()), ("login:jira", 5));
         let seen = sync_rows(&[waits]);
         assert_eq!(seen[0].id, "login:jira");
         assert_eq!(seen[0].text, "Sign in to jira - opens your browser");

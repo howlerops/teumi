@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use teumi_mcp::oauth::{SignIn, TokenStore};
+use teumi_mcp::oauth::{App, SignIn, TokenStore};
 use teumi_mcp::{McpServerHandle, NeedsSignIn};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -158,7 +158,9 @@ async fn a_browser_sign_in_opens_the_server_and_renews_itself() {
     assert!(error.is::<NeedsSignIn>(), "{error}");
     assert!(error.to_string().contains("/mcp login tracker"));
 
-    let sign_in = SignIn::start("tracker", &url, None).await.unwrap();
+    let sign_in = SignIn::start("tracker", &url, &App::default())
+        .await
+        .unwrap();
     let asked = pairs(sign_in.open.split_once('?').unwrap().1);
     assert!(sign_in.open.starts_with(&format!("{base}/ask?")));
     assert_eq!(asked["client_id"], "teumi-1");
@@ -206,5 +208,109 @@ async fn a_browser_sign_in_opens_the_server_and_renews_itself() {
         )
         .unwrap();
     assert!(connect().await.err().unwrap().is::<NeedsSignIn>());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A stand-in that lets in only an app it knows: no registration endpoint, and
+/// a token only for the right secret.
+async fn closed_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let at = base.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let (head, body) = request(&mut socket).await.unwrap();
+            let path = head.split_whitespace().nth(1).unwrap_or("");
+            let answer = match path {
+                "/.well-known/oauth-authorization-server" => json!({
+                    "authorization_endpoint": format!("{at}/ask"),
+                    "token_endpoint": format!("{at}/token"),
+                }),
+                "/token" if pairs(&body)["client_secret"] == "made-up-secret" => {
+                    json!({"ok": true, "access_token": "in"})
+                }
+                "/token" => json!({"ok": false, "error": "bad_client_secret"}),
+                _ => json!({}),
+            }
+            .to_string();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", answer.len());
+            let _ = socket
+                .write_all(format!("{head}Connection: close\r\n\r\n{answer}").as_bytes())
+                .await;
+        }
+    });
+    base
+}
+
+#[tokio::test]
+async fn an_app_of_the_users_own_gets_in_where_none_is_registered() {
+    let url = format!("{}/mcp", closed_server().await);
+    let start = |app: App| {
+        let url = url.clone();
+        async move { SignIn::start("chat", &url, &app).await }
+    };
+    let error = start(App::default()).await.err().unwrap().to_string();
+    assert!(error.contains("registered there beforehand"), "{error}");
+    assert!(error.contains("[mcp.servers.chat]"), "{error}");
+
+    // What another tool signs in with is not Teumi's.
+    let theirs = App {
+        id: Some("1601185624273.8899143856786".into()),
+        ..App::default()
+    };
+    let error = start(theirs).await.err().unwrap().to_string();
+    assert!(error.contains("another tool's own"), "{error}");
+
+    // The address the app has, and that one alone.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let redirect = format!("http://localhost:{port}/callback");
+    let app = |secret: &str| App {
+        id: Some("mine".into()),
+        secret: Some(secret.into()),
+        redirect: Some(redirect.clone()),
+        scope: Some("search:read".into()),
+    };
+    let error = start(app("x")).await.err().unwrap().to_string();
+    assert!(error.contains(&format!("uses port {port}")), "{error}");
+    drop(held);
+    let error = start(app("${TEUMI_TEST_NOT_SET}")).await.err().unwrap();
+    assert!(error.to_string().contains("TEUMI_TEST_NOT_SET"), "{error}");
+
+    let dir = std::env::temp_dir().join(format!("teumi-own-app-{}", std::process::id()));
+    let store = TokenStore::new(&dir);
+    for (secret, gets_in) in [("wrong-secret", false), ("made-up-secret", true)] {
+        let sign_in = start(app(secret)).await.unwrap();
+        assert_eq!(sign_in.comes_back_to.as_deref(), Some(redirect.as_str()));
+        let asked = pairs(sign_in.open.split_once('?').unwrap().1);
+        assert_eq!(asked["client_id"], "mine");
+        assert_eq!(asked["redirect_uri"], redirect);
+        assert_eq!(asked["scope"], "search:read");
+        assert!(!sign_in.open.contains(secret));
+        let finish = tokio::spawn({
+            let store = store.clone();
+            async move { sign_in.finish(&store, false).await }
+        });
+        let browser = reqwest::Client::builder().no_proxy().build().unwrap();
+        let back = format!("{redirect}?code=c&state={}", asked["state"]);
+        while browser.get(&back).send().await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let done = finish.await.unwrap();
+        assert_eq!(done.is_ok(), gets_in);
+        if let Err(error) = done {
+            let error = format!("{error:#}");
+            assert!(error.contains("bad_client_secret"), "{error}");
+            assert!(!error.contains(secret), "{error}");
+        }
+    }
+    assert!(store.load("chat", &url).is_some());
+
+    // Nobody comes back: it ends when it is told to.
+    let sign_in = start(app("made-up-secret")).await.unwrap();
+    let limit = std::time::Duration::from_millis(50);
+    let error = sign_in.finish_within(&store, false, limit).await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("did not come back"), "{error}");
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -284,12 +284,55 @@ async fn challenge(url: &Url) -> Option<String> {
     header.to_str().ok().map(str::to_string)
 }
 
+/// The app a sign-in goes by, for a server that lets in only apps registered
+/// there beforehand. With nothing set Teumi registers itself.
+#[derive(Clone, Default)]
+pub struct App {
+    pub id: Option<String>,
+    /// May be `${NAME}`, a variable that holds it.
+    pub secret: Option<String>,
+    /// The redirect address the app was registered with, on this machine and
+    /// with a port: `http://localhost:3118/callback`.
+    pub redirect: Option<String>,
+    /// Instead of all that the server offers.
+    pub scope: Option<String>,
+}
+
+/// Ids of apps at Slack that are Claude Code's and Cursor's, which their users
+/// have in their settings. With one of them the server would take Teumi for
+/// that tool.
+const APPS_OF_OTHERS: [&str; 2] = ["1601185624273.8899143856786", "3660753192626.8903469228982"];
+
+/// Whether an app is one that another coding tool signs in with.
+pub fn is_of_another_tool(client_id: &str) -> bool {
+    APPS_OF_OTHERS.contains(&client_id.trim())
+}
+
+/// Where the browser comes back to with an app that names no address.
+fn usual_redirect() -> String {
+    format!("http://127.0.0.1:{}/callback", shared::CALLBACK_PORT)
+}
+
+/// The port and the text of a redirect address that comes back to
+/// [`shared::wait_for_callback`].
+fn redirect_port(redirect: &str) -> anyhow::Result<u16> {
+    let url = Url::parse(redirect)
+        .ok()
+        .filter(|url| url.scheme() == "http" && is_loopback(url) && url.path() == "/callback");
+    url.and_then(|url| url.port())
+        .ok_or_else(|| anyhow!("its redirect address must be like http://localhost:3118/callback"))
+}
+
 /// A sign-in on its way.
 pub struct SignIn {
     server: String,
     url: String,
     /// The address the user opens.
     pub open: String,
+    /// With an app of the user's own: where the browser comes back to, which
+    /// the app has to allow. Its page says no when it does not, and nobody
+    /// tells Teumi.
+    pub comes_back_to: Option<String>,
     port: u16,
     state: String,
     verifier: String,
@@ -300,20 +343,46 @@ pub struct SignIn {
 }
 
 impl SignIn {
-    /// `client_id` is the one config.toml names, for a server that registers
-    /// no clients by itself.
-    pub async fn start(server: &str, url: &str, client_id: Option<&str>) -> anyhow::Result<Self> {
+    pub async fn start(server: &str, url: &str, app: &App) -> anyhow::Result<Self> {
         let address = safe_url(url, "address", true)?;
         let endpoints = discover(&address).await?;
-        let port = shared::probe_callback_port();
-        let redirect = format!("http://127.0.0.1:{port}/callback");
-        let (client_id, client_secret) = match (client_id, &endpoints.register) {
-            (Some(id), _) => (id.to_string(), None),
-            (None, Some(register)) => register_client(register, &redirect).await?,
-            (None, None) => bail!(
-                "this server registers no clients by itself: create one there with the redirect \
-                 http://127.0.0.1:{port}/callback and set oauth_client_id in [mcp.servers.{server}]"
-            ),
+        if app.id.as_deref().is_some_and(is_of_another_tool) {
+            bail!(
+                "the oauth_client_id it is set up with is another tool's own (Claude Code's or \
+                 Cursor's), and Teumi does not sign in as that. {}",
+                make_an_app(server)
+            );
+        }
+        let (port, redirect) = match (&app.redirect, &app.id) {
+            (Some(redirect), _) => (redirect_port(redirect)?, redirect.clone()),
+            // An app is registered with one address: another port is refused.
+            (None, Some(_)) => (shared::CALLBACK_PORT, usual_redirect()),
+            (None, None) => {
+                let port = shared::probe_callback_port();
+                (port, format!("http://127.0.0.1:{port}/callback"))
+            }
+        };
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+            bail!(
+                "the browser has to come back to {redirect}, and another program uses port \
+                 {port}: close that one and try again"
+            );
+        }
+        let (client_id, client_secret) = match (&app.id, &endpoints.register) {
+            (Some(id), _) => {
+                let secret = app.secret.as_deref().map(|secret| {
+                    let var = teumi_core::brand::env_var;
+                    crate::http::expand_env_templates("oauth_client_secret", secret, var)
+                });
+                (
+                    id.clone(),
+                    secret
+                        .transpose()
+                        .map_err(|e| anyhow!(e.replacen("header ", "", 1)))?,
+                )
+            }
+            (None, Some(register)) => register_client(server, register, &redirect).await?,
+            (None, None) => bail!("{}", wants_an_app(server)),
         };
         let (verifier, challenge) = shared::pkce_pair(None)?;
         let state = shared::random_token()?;
@@ -328,7 +397,7 @@ impl SignIn {
                 .append_pair("code_challenge_method", "S256")
                 .append_pair("state", &state)
                 .append_pair("resource", url);
-            if let Some(scope) = &endpoints.scope {
+            if let Some(scope) = app.scope.as_ref().or(endpoints.scope.as_ref()) {
                 query.append_pair("scope", scope);
             }
         }
@@ -336,6 +405,7 @@ impl SignIn {
             server: server.to_string(),
             url: url.to_string(),
             open: open.into(),
+            comes_back_to: app.id.is_some().then(|| redirect.clone()),
             port,
             state,
             verifier,
@@ -349,8 +419,22 @@ impl SignIn {
     /// Opens the browser when asked, waits for it to come back, and stores the
     /// tokens.
     pub async fn finish(self, store: &TokenStore, open_browser: bool) -> anyhow::Result<()> {
+        self.finish_within(store, open_browser, shared::CALLBACK_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::finish`], for a user who has `limit` to answer in the browser.
+    pub async fn finish_within(
+        self,
+        store: &TokenStore,
+        open_browser: bool,
+        limit: Duration,
+    ) -> anyhow::Result<()> {
         let open = open_browser.then_some(self.open.as_str());
-        let code = shared::wait_for_callback(self.port, &self.state, open).await?;
+        let back = shared::wait_for_callback(self.port, &self.state, open);
+        let code = tokio::time::timeout(limit, back)
+            .await
+            .map_err(|_| anyhow!("the browser did not come back within {}", spoken(limit)))??;
         let mut form = vec![
             ("grant_type", "authorization_code"),
             ("code", &code),
@@ -378,12 +462,42 @@ impl SignIn {
     }
 }
 
+fn spoken(time: Duration) -> String {
+    match time.as_secs() {
+        secs if secs >= 120 => format!("{} minutes", secs / 60),
+        secs => format!("{secs} seconds"),
+    }
+}
+
+/// A server that does not register Teumi, and what to do about it.
+fn wants_an_app(server: &str) -> String {
+    format!(
+        "it lets in only apps that were registered there beforehand, and Teumi cannot register \
+         itself. {}",
+        make_an_app(server)
+    )
+}
+
+fn make_an_app(server: &str) -> String {
+    format!(
+        "Create an app of your own there with the redirect address {}, then set url, \
+         oauth_client_id and, if the app has a secret, oauth_client_secret = \"${{A_VARIABLE}}\" in \
+         [mcp.servers.{server}] of config.toml",
+        usual_redirect()
+    )
+}
+
 /// `tokens` with what a token endpoint answered. A refresh token that is not
 /// replaced stays.
 fn with_answer(tokens: Tokens, answer: &Value) -> anyhow::Result<Tokens> {
     let text = |name: &str| answer[name].as_str().map(str::to_string);
+    // Slack says no with a 200.
+    let no_token = || match answer["error"].as_str() {
+        Some(code) => anyhow!("the server gave no token: {}", short(code)),
+        None => anyhow!("the server gave no token"),
+    };
     Ok(Tokens {
-        access_token: text("access_token").ok_or_else(|| anyhow!("the server gave no token"))?,
+        access_token: text("access_token").ok_or_else(no_token)?,
         refresh_token: text("refresh_token").or(tokens.refresh_token),
         expires_at: answer["expires_in"].as_u64().map(|secs| now() + secs),
         ..tokens
@@ -418,6 +532,7 @@ fn short(text: &str) -> String {
 }
 
 async fn register_client(
+    server: &str,
     register: &Url,
     redirect: &str,
 ) -> anyhow::Result<(String, Option<String>)> {
@@ -434,11 +549,8 @@ async fn register_client(
         .await
         .map_err(|e| anyhow!("no answer: {}", e.without_url()))?;
     if !response.status().is_success() {
-        bail!(
-            "the server did not register Teumi (HTTP {}): create a client there and set \
-             oauth_client_id",
-            response.status().as_u16()
-        );
+        let status = response.status().as_u16();
+        bail!("{} (it answered HTTP {status})", wants_an_app(server));
     }
     let answer = read_json(response).await?;
     let id = answer["client_id"]
@@ -538,6 +650,21 @@ mod tests {
         assert!(safe_url("http://a.test/token", "address", true).is_err());
         assert!(safe_url("http://127.0.0.1:9/token", "address", true).is_ok());
         assert!(safe_url("http://127.0.0.1:9/token", "address", false).is_err());
+    }
+
+    #[test]
+    fn a_redirect_comes_back_to_this_machine() {
+        let port = |text: &str| redirect_port(text).ok();
+        assert_eq!(port("http://localhost:3118/callback"), Some(3118));
+        assert_eq!(port("http://127.0.0.1:3118/callback"), Some(3118));
+        for bad in [
+            "http://localhost/callback",
+            "http://localhost:3118/other",
+            "https://evil.test:3118/callback",
+            "3118",
+        ] {
+            assert_eq!(port(bad), None, "{bad}");
+        }
     }
 
     #[test]

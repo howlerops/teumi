@@ -20,14 +20,18 @@ pub type Say = Arc<dyn Fn(String) + Send + Sync>;
 type ControlFuture = Pin<Box<dyn Future<Output = anyhow::Result<McpDone>> + Send>>;
 
 /// What came of it.
+#[derive(Default)]
 pub struct McpDone {
     pub text: String,
+    /// The servers that a sign-in was tried for: no reason means it worked.
+    pub sign_ins: Vec<(String, Option<String>)>,
     /// The servers have to start again for it to count.
     pub restart: bool,
 }
 
 /// Sign-in, sign-out and the browser's server entry (set by `teumi serve`).
-/// The name is the server's, or for `browser` what the user typed.
+/// The name is the server's, or for `browser` what the user typed. A login
+/// with no name is for every server that waits for one.
 #[derive(Clone)]
 pub struct McpControl(pub Arc<dyn Fn(McpAction, String, Say) -> ControlFuture + Send + Sync>);
 
@@ -45,6 +49,8 @@ pub(crate) async fn act(
 ) -> Result<Payload, String> {
     let name = name.trim().to_string();
     let mut text = String::new();
+    let mut tried = Vec::new();
+    let every = action == McpAction::Login && name.is_empty();
     let mut restart = action == McpAction::Reconnect;
     if !restart {
         let control = state
@@ -53,8 +59,23 @@ pub(crate) async fn act(
             .ok_or("this server cannot do that; use `teumi mcp` on its machine")?;
         let done = (control.0)(action, name.clone(), Arc::clone(&say))
             .await
-            .map_err(|e| format!("{e:#}"))?;
+            .map_err(|e| {
+                let why = format!("{e:#}");
+                if action == McpAction::Login {
+                    let mut failed = state.hub.mcp_not_signed_in();
+                    failed.insert(name.clone(), why.clone());
+                }
+                why
+            })?;
         (text, restart) = (done.text, done.restart);
+        tried = done.sign_ins;
+        let mut failed = state.hub.mcp_not_signed_in();
+        for (server, why) in &tried {
+            match why {
+                Some(why) => failed.insert(server.clone(), why.clone()),
+                None => failed.remove(server),
+            };
+        }
     }
     if restart {
         say("starting the MCP servers (a new one is downloaded first)".into());
@@ -66,12 +87,56 @@ pub(crate) async fn act(
                     gap(&text)
                 )
             })?;
+        if every {
+            return Ok(Payload::Note {
+                text: came_of(&tried, &servers(state)),
+            });
+        }
         let all = servers(state);
         let one: Vec<McpServerStatus> = all.iter().filter(|s| s.name == name).cloned().collect();
         let shown = if one.is_empty() { &all[..] } else { &one[..] };
         text = format!("{text}{}{}", gap(&text), short(shown));
+    } else if every {
+        text = came_of(&tried, &servers(state));
     }
     Ok(Payload::Note { text })
+}
+
+/// What signing in to every server came to: which work, and which do not and
+/// why.
+pub fn came_of(tried: &[(String, Option<String>)], servers: &[McpServerStatus]) -> String {
+    let done = tried.iter().filter(|(_, why)| why.is_none()).count();
+    let mut parts = vec![match tried.len() {
+        0 => "No server waits for a sign-in".to_string(),
+        all => format!("Signed in to {done} of {all}"),
+    }];
+    let works = servers.iter().filter_map(|server| match &server.state {
+        McpState::Ready { tools, .. } => {
+            Some(format!("{} ({})", server.name, plural(tools.len(), "tool")))
+        }
+        _ => None,
+    });
+    let works: Vec<String> = works.collect();
+    if !works.is_empty() {
+        parts.push(format!("Working: {}", works.join(", ")));
+    }
+    let not = servers.iter().filter_map(|server| {
+        let tried = tried.iter().find(|(name, _)| *name == server.name);
+        let why = match (&server.state, tried.and_then(|(_, why)| why.as_ref())) {
+            (McpState::SignIn, Some(why)) => format!("no sign-in, {why}"),
+            (McpState::SignIn, None) => "it wants a sign-in".into(),
+            (McpState::Failed { reason }, _) => reason.clone(),
+            (McpState::Starting, _) => "still starting".into(),
+            _ => return None,
+        };
+        Some(format!("{}: {}", server.name, why.trim_end_matches('.')))
+    });
+    let not: Vec<String> = not.collect();
+    if !not.is_empty() {
+        parts.push(format!("Not working: {}", not.join("; ")));
+        parts.push("/mcp shows this again".into());
+    }
+    sanitize_display(&parts.join(". "))
 }
 
 fn gap(text: &str) -> &'static str {
@@ -112,15 +177,33 @@ pub(crate) fn trouble_of(servers: &[McpServerStatus]) -> String {
     if !starting.is_empty() {
         parts.push(format!("Still starting: {}", starting.join(", ")));
     }
+    let waiting = servers.iter().filter(|s| s.state == McpState::SignIn);
+    let waiting: Vec<&str> = waiting.map(|s| s.name.as_str()).collect();
+    if waiting.len() > 1 {
+        parts.push(format!(
+            "{} need a sign-in: /mcp login goes through all of them",
+            waiting.join(", ")
+        ));
+    }
     parts.extend(servers.iter().filter_map(|server| {
         let name = &server.name;
         match &server.state {
+            McpState::SignIn if waiting.len() > 1 => None,
             McpState::SignIn => Some(format!("{name} needs a sign-in: /mcp login {name}")),
             McpState::Failed { reason } => Some(format!("{name} is not running: {reason}")),
             _ => None,
         }
     }));
     sanitize_display(&parts.join(". "))
+}
+
+/// The one step for several servers that wait for a sign-in.
+fn login_to_all(servers: &[McpServerStatus]) -> Option<String> {
+    let waiting = servers.iter().filter(|s| s.state == McpState::SignIn);
+    match waiting.count() {
+        0 | 1 => None,
+        n => Some(format!("/mcp login signs in to all {n}, one after another")),
+    }
 }
 
 fn short(servers: &[McpServerStatus]) -> String {
@@ -159,7 +242,10 @@ pub(crate) fn tell_trouble(state: &Arc<ServerState>, say: Say) {
 }
 
 /// The `/mcp` page.
-pub(crate) fn page(mcp: &McpSet) -> String {
+pub(crate) fn page(
+    mcp: &McpSet,
+    not_signed_in: &std::collections::BTreeMap<String, String>,
+) -> String {
     if mcp.is_looking() {
         return "Looking up the MCP servers. Open this page again in a moment.\n".into();
     }
@@ -182,6 +268,9 @@ pub(crate) fn page(mcp: &McpSet) -> String {
         let line = format!("{:<width$}  {}", server.name, state_words(server));
         out.push_str(&format!("{}\n", sanitize_display(&line)));
     }
+    if let Some(all) = login_to_all(&servers) {
+        out.push_str(&format!("\n{all}\n"));
+    }
     let one = |server: &&McpServerStatus| !matches!(server.state, McpState::Same { .. });
     for server in servers.iter().filter(one) {
         out.push_str(&format!("\n# {}\n", sanitize_display(&server.name)));
@@ -201,6 +290,11 @@ pub(crate) fn page(mcp: &McpSet) -> String {
                 "joins your running Chrome (144 or newer) once you allow remote debugging at \
                  chrome://inspect/#remote-debugging\n",
             );
+        }
+        let why = not_signed_in.get(&server.name);
+        if let Some(why) = why.filter(|_| server.state == McpState::SignIn) {
+            let line = format!("the last sign-in did not work: {why}");
+            out.push_str(&format!("{}\n", sanitize_display(&line)));
         }
         if server.signed_in {
             out.push_str("signed in through the browser\n");
@@ -224,8 +318,8 @@ pub(crate) fn page(mcp: &McpSet) -> String {
         }
     }
     out.push_str(
-        "\n/mcp reconnect starts them all again. /mcp login <name> and /mcp logout <name> are \
-         for servers with a sign-in in the browser.\n",
+        "\n/mcp reconnect starts them all again. /mcp login signs in to every server that waits \
+         for it, in the browser; /mcp login <name> and /mcp logout <name> are for one.\n",
     );
     out
 }
@@ -262,9 +356,13 @@ mod tests {
             ),
         ];
         let set = McpSet::looking();
-        assert!(page(&set).contains("Looking up"));
+        let none = std::collections::BTreeMap::new();
+        assert!(page(&set, &none).contains("Looking up"));
         set.list(all);
-        let text = page(&set);
+        let failed = [("tracker".to_string(), "you said no".to_string())];
+        let text = page(&set, &failed.into());
+        assert!(text.contains("did not work: you said no\n"), "{text}");
+        assert!(!text.contains("signs in to all"), "{text}");
         assert!(text.contains("new      starting\n"), "{text}");
         assert!(text.contains("chrome   ready, 2 tools\n"), "{text}");
         assert!(
@@ -274,6 +372,47 @@ mod tests {
         assert!(text.contains("old      not running: no such"), "{text}");
         assert!(!text.contains('\u{1b}'), "{text}");
         assert!(text.contains("  click\n"), "{text}");
-        assert!(page(&McpSet::default()).contains("/browser on"));
+        assert!(page(&McpSet::default(), &none).contains("/browser on"));
+    }
+
+    #[test]
+    fn signing_in_to_all_ends_with_what_works_and_what_does_not() {
+        let server = |name: &str, state| McpServerStatus {
+            name: name.into(),
+            remote: true,
+            from_project: true,
+            signed_in: false,
+            state,
+        };
+        let ready = McpState::Ready {
+            tools: vec!["find".into()],
+            tokens: 10,
+        };
+        let gone = McpState::Failed {
+            reason: "no such program.".into(),
+        };
+        let servers = [
+            server("wiki", McpState::SignIn),
+            server("chat", McpState::SignIn),
+            server("db", gone),
+        ];
+        let text = trouble_of(&servers);
+        assert_eq!(
+            text,
+            "wiki, chat need a sign-in: /mcp login goes through all of them. db is not running: \
+             no such program."
+        );
+        let mut after = servers.to_vec();
+        after[0].state = ready;
+        let tried = [
+            ("wiki".to_string(), None),
+            ("chat".to_string(), Some("it lets nobody in".to_string())),
+        ];
+        assert_eq!(
+            came_of(&tried, &after),
+            "Signed in to 1 of 2. Working: wiki (1 tool). Not working: chat: no sign-in, it lets \
+             nobody in; db: no such program. /mcp shows this again"
+        );
+        assert_eq!(came_of(&[], &[]), "No server waits for a sign-in");
     }
 }
