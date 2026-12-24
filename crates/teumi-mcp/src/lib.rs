@@ -130,6 +130,14 @@ const LAST_WORDS_CHARS: usize = 240;
 /// How long a server that did not start may take to end its error output.
 const LAST_WORDS_WAIT: Duration = Duration::from_secs(1);
 
+/// Held while a server is started: one after the other. macOS has no `pipe2`,
+/// so a program that starts while the pipes of another are made may get those
+/// too, and then keeps them open for as long as it runs.
+static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// How long an answer may still take after the server's process has ended.
+const LAST_ANSWER_WAIT: Duration = Duration::from_secs(3);
+
 /// The end of what a server writes to its error output. It is read for as long
 /// as the server runs, or that would stop at a full pipe; the task ends with
 /// the output.
@@ -256,6 +264,20 @@ struct StdioLink {
     poisoned: bool,
     /// The values of its variables: no log shows them.
     secrets: Vec<String>,
+    /// Another process answers for the one that was started, which has ended:
+    /// that end says nothing any more.
+    outlived: bool,
+}
+
+/// Resolves once `child` has ended and nothing can be expected of it. The end
+/// of its output does not tell: a program that it started may keep that open,
+/// and on macOS so may one that Teumi started at the same moment ([`START`]).
+async fn ended(child: &mut Child) -> std::process::ExitStatus {
+    let Ok(status) = child.wait().await else {
+        return std::future::pending().await;
+    };
+    tokio::time::sleep(LAST_ANSWER_WAIT).await;
+    status
 }
 
 impl StdioLink {
@@ -272,6 +294,7 @@ impl StdioLink {
                  (remove and re-add it in config)"
             ));
         }
+        let ended_before = matches!(self.child.try_wait(), Ok(Some(_)));
         self.next_id += 1;
         let id = self.next_id;
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
@@ -279,12 +302,13 @@ impl StdioLink {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let mut line = String::new();
-            let read = match tokio::time::timeout_at(
-                deadline,
-                read_capped_line(&mut self.stdout, &mut line, MAX_LINE_BYTES),
-            )
-            .await
-            {
+            let read = async {
+                tokio::select! {
+                    read = read_capped_line(&mut self.stdout, &mut line, MAX_LINE_BYTES) => Ok(read),
+                    status = ended(&mut self.child), if !self.outlived => Err(status),
+                }
+            };
+            let read = match tokio::time::timeout_at(deadline, read).await {
                 // A timeout mid-line tears the framing: every later read on
                 // this stream would misparse. Poison the handle.
                 Err(_) => {
@@ -293,8 +317,12 @@ impl StdioLink {
                         "timed out waiting for `{method}` response (connection marked unusable)"
                     ));
                 }
-                Ok(Err(e)) => return Err(anyhow::anyhow!("read failed: {e}")),
-                Ok(Ok(n)) => n,
+                Ok(Err(status)) => {
+                    self.poisoned = true;
+                    return Err(anyhow::anyhow!("server ended ({status})"));
+                }
+                Ok(Ok(Err(e))) => return Err(anyhow::anyhow!("read failed: {e}")),
+                Ok(Ok(Ok(n))) => n,
             };
             if read == 0 {
                 return Err(anyhow::anyhow!("server closed its stdout"));
@@ -308,6 +336,7 @@ impl StdioLink {
                 }
             };
             if value.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                self.outlived |= ended_before;
                 if let Some(error) = value.get("error") {
                     return Err(anyhow::anyhow!("server error: {error}"));
                 }
@@ -416,7 +445,11 @@ impl McpServerHandle {
             // Dropping the handle kills the server — no orphaned children
             // when a registration is dropped at shutdown.
             .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| {
+        let started = {
+            let _alone = START.lock().unwrap_or_else(|e| e.into_inner());
+            cmd.spawn()
+        };
+        let mut child = started.map_err(|e| {
             anyhow::anyhow!("MCP server `{server_name}` ({command}) failed to start: {e}")
         })?;
         let stdin = child
@@ -437,6 +470,7 @@ impl McpServerHandle {
                 next_id: 0,
                 poisoned: false,
                 secrets: secrets.clone(),
+                outlived: false,
             }),
             timeout: CALL_TIMEOUT,
             secrets,
@@ -458,7 +492,8 @@ impl McpServerHandle {
         }
         // That a pipe broke says nothing next to its own words.
         let text = error.to_string();
-        let ended = text.contains("Broken pipe") || text.contains("closed its stdout");
+        let ends = ["Broken pipe", "closed its stdout", "server ended"];
+        let ended = ends.iter().any(|end| text.contains(end));
         let what = match ended {
             true => format!("MCP server `{server_name}` ended at its start"),
             false => text,
@@ -911,6 +946,39 @@ mod tests {
         let error = McpServerHandle::spawn("late", "sh", &args, &[]).await;
         let error = error.err().unwrap().to_string();
         assert!(error.contains("It says: Error: no database"), "{error}");
+    }
+
+    /// `sleep` keeps the output of the server open after its end, as another
+    /// server does on a Mac that was started at the same moment.
+    #[tokio::test]
+    async fn the_end_of_a_server_is_seen_though_its_output_stays_open() {
+        let start = std::time::Instant::now();
+        let args = ["-c".to_string(), "sleep 30 & exit 3".to_string()];
+        let error = McpServerHandle::spawn("ends", "sh", &args, &[]).await;
+        let error = error.err().unwrap().to_string();
+        assert!(error.contains("server ended (exit status: 3)"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{error}");
+    }
+
+    /// Some start the real server and end: it answers in their place, and may
+    /// take its time once it is known to.
+    #[tokio::test]
+    async fn a_server_that_goes_on_without_its_launcher_is_kept() {
+        let server = r#"
+            n=0
+            while read -r line; do
+              case "$line" in *'"id"'*) n=$((n + 1)) ;; *) continue ;; esac
+              [ $n -lt 3 ] || sleep 4
+              echo "{\"jsonrpc\":\"2.0\",\"id\":$n,\"result\":{\"tools\":[{\"name\":\"t\"}],\"content\":[]}}"
+            done"#;
+        let script = format!("exec 3<&0; ({server}) <&3 & exit 0");
+        let args = ["-c".to_string(), script];
+        let (handle, tools) = McpServerHandle::spawn("launched", "sh", &args, &[])
+            .await
+            .unwrap();
+        assert_eq!(tools.len(), 1);
+        let called = handle.lock().await.call_tool("t", json!({})).await;
+        assert!(!called.unwrap().is_error);
     }
 
     #[tokio::test]
