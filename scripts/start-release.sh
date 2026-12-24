@@ -63,10 +63,17 @@ while ended is None and time.time() < until:
     done, status = os.waitpid(pid, os.WNOHANG)
     if done:
         ended = status
+print(f"drew {drawn} bytes,", "stayed open" if ended is None else f"ended with status {ended}", flush=True)
 if ended is None:
     os.kill(pid, signal.SIGKILL)
-    os.waitpid(pid, 0)
-print(f"drew {drawn} bytes,", "stayed open" if ended is None else f"ended with status {ended}")
+    # macOS lets no program go while its terminal has output that nobody reads.
+    os.close(terminal)
+    until = time.time() + 10
+    while os.waitpid(pid, os.WNOHANG)[0] == 0:
+        if time.time() > until:
+            print("note: it was told to stop and is not gone after 10 seconds", flush=True)
+            break
+        time.sleep(0.05)
 sys.exit(0 if ended is None and drawn > 500 else 1)
 PY
 clean python3 "$WORK/open_app.py" "$APP" --demo || fail "the app did not stay open"
