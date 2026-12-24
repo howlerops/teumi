@@ -1409,6 +1409,23 @@ pub struct BackgroundDelegate {
     pub uncharged: Option<subagent::ChildSpend>,
 }
 
+/// In front of a document's name, the path under which `read` finds a document
+/// that came with a message of the session.
+pub const ATTACHMENT_PATH: &str = "attachment:";
+
+/// The text of the newest document called `name` in a session's log.
+pub fn document_in<'a>(events: &'a [SessionEvent], name: &str) -> Option<&'a str> {
+    events.iter().rev().find_map(|event| {
+        let SessionEvent::Task { attachments, .. } = event else {
+            return None;
+        };
+        attachments.iter().rev().find_map(|a| match a {
+            Attachment::Document { name: n, text } if n == name => Some(text.as_str()),
+            _ => None,
+        })
+    })
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum BackgroundStatus {
     #[default]

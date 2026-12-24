@@ -726,7 +726,7 @@ fn labels(attachments: &[teumi_core::Attachment]) -> Vec<String> {
 
 /// C2: the task (and its picture) is older than the kept tail, so it is
 /// summarized. The picture rides on the compact-state message instead of
-/// vanishing; a summarized document goes with its message.
+/// vanishing; a summarized document is named there, for `read` to fetch.
 #[tokio::test]
 async fn an_image_of_a_summarized_task_stays_on_the_compact_state() {
     let provider = scripted_provider();
@@ -752,6 +752,17 @@ async fn an_image_of_a_summarized_task_stays_on_the_compact_state() {
         labels(&post[0].attachments),
         labels(&[picture()]),
         "mock-model is not a vision model, so no bitmap: only the user's image"
+    );
+    assert!(
+        post[0].content.ends_with("need it: attachment:notes.txt"),
+        "{}",
+        post[0].content
+    );
+    assert!(!post[0].content.contains("the notes"), "its text is not");
+    let summarized = &requests[2].messages[0].content;
+    assert!(
+        summarized.contains("[ATTACHED DOCUMENT] notes.txt"),
+        "{summarized}"
     );
 }
 
@@ -786,6 +797,7 @@ async fn attachments_of_a_task_in_the_kept_tail_survive_compaction() {
     let post = &requests[3].messages;
     assert!(post[0].content.starts_with("Conversation compacted;"));
     assert!(post[0].attachments.is_empty(), "nothing summarized had one");
+    assert!(!post[0].content.contains("attachment:"), "nor a document");
     assert_eq!(post[1].role, Role::User);
     assert_eq!(post[1].content, TASK);
     assert_eq!(

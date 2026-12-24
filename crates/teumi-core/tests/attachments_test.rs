@@ -141,7 +141,8 @@ async fn a_resumed_session_still_has_the_pictures_and_documents() {
 }
 
 /// `/compact`, then a restart: the picture of a summarized message rides on
-/// the summary, as it does while a run compacts itself.
+/// the summary, as it does while a run compacts itself, and a document is
+/// named there.
 #[tokio::test]
 async fn a_picture_outlives_a_compaction_and_a_restart() {
     let rig = Rig::new();
@@ -160,6 +161,9 @@ async fn a_picture_outlives_a_compaction_and_a_restart() {
     assert!(request.messages[0]
         .content
         .starts_with("Conversation compacted;"));
+    assert!(request.messages[0]
+        .content
+        .ends_with("need it: attachment:n"));
     assert_eq!(sent(&request.messages[..1]), ["image:a"]);
     assert_eq!(sent(&request.messages), ["image:a"], "once");
 }

@@ -204,8 +204,7 @@ and send plan updates in the same turn as the tool calls that do it.";
 
 /// The images the compact state carries: those of the newest summarized task
 /// that came with any, so the picture the work is about stays in view.
-/// Summarized documents go with their message (their text is unbounded, and
-/// shrinking the context is the point of the compaction).
+/// Documents are named instead (see [`summarized_documents`]).
 fn summarized_images(older: &[SessionEvent]) -> Vec<crate::Attachment> {
     // Messages of the user since the model last answered.
     let mut unanswered = 0;
@@ -224,6 +223,39 @@ fn summarized_images(older: &[SessionEvent]) -> Vec<crate::Attachment> {
         }
     }
     Vec::new()
+}
+
+/// Documents named after a summary at most, newest first.
+const MAX_NAMED_DOCUMENTS: usize = 20;
+
+/// The line on the compact state that names the documents of the summarized
+/// messages ("" without any). Their text can be long, and shrinking the
+/// context is the point of the compaction, so the model reads one again
+/// (the `read` tool, [`crate::document_in`]) only when it needs it.
+fn summarized_documents(older: &[SessionEvent]) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for attachment in older.iter().rev().flat_map(|event| match event {
+        SessionEvent::Task { attachments, .. } => attachments.as_slice(),
+        _ => &[],
+    }) {
+        if let crate::Attachment::Document { name, .. } = attachment {
+            if names.len() < MAX_NAMED_DOCUMENTS && !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+    }
+    if names.is_empty() {
+        return String::new();
+    }
+    let paths: Vec<String> = names
+        .iter()
+        .map(|name| format!("{}{name}", crate::ATTACHMENT_PATH))
+        .collect();
+    format!(
+        "\n\nThe user attached these documents earlier. Their text is not repeated here; use \
+         `read` with the path as written when you need it: {}",
+        paths.join(", ")
+    )
 }
 
 fn is_image(attachment: &crate::Attachment) -> bool {
@@ -5731,6 +5763,9 @@ impl Engine {
         // non-vision resumes are unaffected.
         let mut compact_message = compact_state_message(&summary);
         compact_message.attachments = summarized_images(&events[..older.len()]);
+        compact_message
+            .content
+            .push_str(&summarized_documents(&events[..older.len()]));
         if let Some(bitmap) = self.compaction_bitmap(&older_text, next_model) {
             compact_message.attachments.push(bitmap);
         }
@@ -5911,6 +5946,9 @@ fn context_parts(
             let boundary = compact::compaction_boundary(before, summarized_events, tail_messages);
             let mut state = compact_state_message(summary);
             state.attachments = summarized_images(&before[..boundary]);
+            state
+                .content
+                .push_str(&summarized_documents(&before[..boundary]));
             (Some(state), &before[boundary..], &events[idx + 1..])
         }
     }

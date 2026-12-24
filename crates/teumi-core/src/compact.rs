@@ -143,8 +143,13 @@ fn render_events<'a>(
     for event in events {
         match event {
             SessionEvent::TurnTrace { .. } => {}
-            SessionEvent::Task { text, .. } => {
+            SessionEvent::Task { text, attachments } => {
                 push_line(&mut out, &format!("[TASK] {text}"));
+                for attachment in attachments {
+                    if let crate::Attachment::Document { name, .. } = attachment {
+                        push_line(&mut out, &format!("[ATTACHED DOCUMENT] {name}"));
+                    }
+                }
             }
             SessionEvent::UserShell {
                 command,
