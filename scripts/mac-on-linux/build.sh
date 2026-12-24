@@ -13,7 +13,9 @@ set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE/../.."
 TARGET=aarch64-apple-darwin
-TOOLS="${MAC_TOOLS:-$PWD/target/mac-on-linux-tools}"
+# Not inside the checkout: zig then names its folders relative to the current
+# one, and build scripts that run elsewhere do not find them.
+TOOLS="${XDG_CACHE_HOME:-$HOME/.cache}/teumi-mac-on-linux"
 
 python3 -m pip install --quiet --disable-pip-version-check --no-deps --require-hashes \
     --only-binary :all: --upgrade --target "$TOOLS" -r "$HERE/requirements.txt"
