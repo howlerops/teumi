@@ -15,7 +15,7 @@ const odd = args.filter((a) => !['--go', '--with-labels'].includes(a));
 if (odd.length) { console.error(`launch: I don't know ${odd.join(' ')}`); process.exit(2); }
 const stop = [], warn = [];
 // The release the pages describe. Raise it when the docs move on to a newer one.
-const NEEDS = '0.1.15';
+const NEEDS = '0.1.16';
 
 build();
 const files = readdirSync(dist, { recursive: true }).map((f) => f.split('\\').join('/')).filter((f) => statSync(join(dist, f)).isFile());
