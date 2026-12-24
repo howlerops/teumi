@@ -529,6 +529,7 @@ mod terminal {
                     for_app: !args.keep_server,
                     provider: args.provider.clone(),
                     model: args.model.clone(),
+                    pair: args.pair,
                     approval_mode: args.approval_mode,
                     log: log.clone(),
                     dir: None,
