@@ -4315,7 +4315,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-app"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "crossterm",
  "futures-util",
@@ -4346,7 +4346,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-mobile-core"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "futures-timer",
  "futures-util",
@@ -4367,7 +4367,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-protocol"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "serde",
  "serde_json",
@@ -4378,7 +4378,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-types"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "jiff",
  "serde",
@@ -4388,7 +4388,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-view"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "js-sys",
  "serde",
