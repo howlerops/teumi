@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -177,12 +178,11 @@ impl Rig {
     }
 
     fn serve(&self, args: &[&str]) -> Served<'_> {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let listen = format!("127.0.0.1:{port}");
+        // Its socket only, never a port that was free a moment ago: while
+        // another test starts a program, that port still takes connections,
+        // or somebody else has it by the time the server wants it.
+        let socket = self.dir.path().join("s.sock");
+        let _ = std::fs::remove_file(&socket);
         let home = self.dir.path().join("home");
         let mut command = Command::new(env!("CARGO_BIN_EXE_teumi"));
         // Nothing of the machine's own: no real key can be read or used.
@@ -208,22 +208,22 @@ impl Rig {
             // system's own config folder is another one too).
             .env("XDG_CONFIG_HOME", home.join("elsewhere"))
             .args(args)
-            .args(["serve", "--listen", &listen, "--socket"])
-            .arg(self.dir.path().join("s.sock"))
+            .args(["serve", "--listen", "disabled", "--socket"])
+            .arg(&socket)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
             .unwrap();
         let end = Instant::now() + WAIT;
-        while TcpStream::connect(&listen).is_err() {
+        while UnixStream::connect(&socket).is_err() {
             assert!(Instant::now() < end, "no server: {}", self.read_log());
             std::thread::sleep(Duration::from_millis(30));
         }
         Served {
             rig: self,
             child,
-            url: format!("ws://{listen}"),
+            url: format!("unix:{}", socket.display()),
             app: None,
         }
     }
