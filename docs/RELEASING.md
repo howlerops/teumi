@@ -45,9 +45,9 @@ library. `check.py` then compares every page of the programs with their ad-hoc
 signature, without which Apple silicon does not start them.
 
 `scripts/mac-on-linux/start.sh <version> <folder>` starts the finished programs
-on an Apple silicon Mac without installing them. The release does it too when
-GitHub has such a Mac free, and does not wait for it. Do it by hand after a
-change to the build: `gh run download <run> --repo howlerops/teumi --name
+on an Apple silicon Mac without installing them. No release does this, because
+GitHub rarely has such a Mac free. Do it by hand after a change to the build:
+`gh run download <run> --repo howlerops/teumi --name
 archives-aarch64-apple-darwin --dir <folder>` takes the files of a practice run.
 
 Should the Linux build ever be the problem, build on a Mac from the release's

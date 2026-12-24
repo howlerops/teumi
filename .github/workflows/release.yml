@@ -161,23 +161,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # An extra look at the macOS programs on Apple silicon, when GitHub has such a
-  # Mac free. Nothing waits for it, and it fails no release.
-  start:
-    name: start on Apple silicon (if there is a Mac)
-    needs: build
-    continue-on-error: true
-    runs-on: macos-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: archives-aarch64-apple-darwin
-          path: assets
-      - name: Start both programs
-        run: scripts/mac-on-linux/start.sh "${RELEASE_TAG#v}" assets
-
   # Signs, tags and publishes, in this order and only here. Run it again when
   # it fails: it starts over from the same archives.
   publish:
