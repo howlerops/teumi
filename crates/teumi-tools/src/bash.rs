@@ -584,7 +584,7 @@ fn trim_output(command: &str, text: &str, code: Option<i32>) -> Option<(String, 
 /// the same relay summary and cap the untrimmed path applies, so savings
 /// are counted against what really would have been sent.
 fn untrimmed_view_len(text: &str, truncated: bool) -> usize {
-    const PLACEHOLDER: &str = "/run/user/1000/teumi-relay/1766000000-0123abcd.txt";
+    const PLACEHOLDER: &str = "/run/user/1000/teumi-relay/1766000000-12345-1-0123abcd.txt";
     let shown = if text.len() > RELAY_THRESHOLD_BYTES {
         summarize_relayed(text, Path::new(PLACEHOLDER))
     } else {
@@ -650,12 +650,25 @@ fn relay_to_dir(dir: &Path, text: &str) -> Option<PathBuf> {
         return None;
     }
     prune_old_relays(dir, RELAY_RETENTION);
-    let name = format!("{}-{}.txt", chrono_now_compact(), fnv8(text.as_bytes()));
-    let path = dir.join(name);
+    let path = dir.join(relay_name(text, "txt"));
     create_private_file(&path)
         .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
         .ok()?;
     Some(path)
+}
+
+/// A file name nobody else in the relay directory takes. Every Teumi of this
+/// user writes there, and one Teumi writes there from several commands at a
+/// time, so the time and the content alone can be the same twice.
+fn relay_name(content: &str, extension: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!(
+        "{}-{}-{}-{}.{extension}",
+        chrono_now_compact(),
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        fnv8(content.as_bytes())
+    )
 }
 
 /// Bytes of output a background command's log keeps. A chatty server left
@@ -691,19 +704,12 @@ impl JobLog {
 /// Send both streams of a running command to a new private log file: what
 /// they captured so far first, then everything that follows.
 fn redirect_to_log(command: &str, out: &SharedCapture, err: &SharedCapture) -> Option<PathBuf> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let dir = relay_dir();
     if !prepare_private_dir(&dir) {
         return None;
     }
     prune_old_relays(&dir, RELAY_RETENTION);
-    let path = dir.join(format!(
-        "{}-{}-{}-{}.log",
-        chrono_now_compact(),
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        fnv8(command.as_bytes())
-    ));
+    let path = dir.join(relay_name(command, "log"));
     let log = Arc::new(Mutex::new(JobLog {
         file: create_private_file(&path).ok()?,
         room: MAX_LOG_BYTES,
@@ -1268,6 +1274,22 @@ mod tests {
         assert!(!old.exists(), "stale relay file removed");
         assert!(fresh.exists(), "recent relay file kept");
         assert!(made.exists());
+    }
+
+    /// Two commands (of two Teumis, or of two sub-agents) that print the same
+    /// long text in the same second each keep all of it.
+    #[test]
+    fn the_same_output_twice_in_a_second_is_kept_twice() {
+        let base = tempdir().unwrap();
+        let dir = base.path().join("relay");
+        let text = "same line\n".repeat(3000);
+        let files: std::collections::HashSet<_> = (0..20)
+            .map(|_| relay_to_dir(&dir, &text).expect("every copy is kept"))
+            .collect();
+        assert_eq!(files.len(), 20, "a file each");
+        for file in files {
+            assert_eq!(std::fs::read_to_string(file).unwrap(), text);
+        }
     }
 
     #[tokio::test]
