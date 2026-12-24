@@ -1,70 +1,88 @@
 name: Release
 
-# Two ways in: pushing a v* tag, or starting the workflow by hand on main with
-# the version to publish. A manual run creates the tag itself (on the commit it
-# runs on) when it creates the release.
+# Started by hand, on main, with the version to publish. Nothing is tagged or
+# published before the last job, so a run that fails costs nothing: fix it and
+# start again with the same version. docs/RELEASING.md has the steps.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       version:
-        description: "Tag to publish, e.g. v0.1.13. Must equal the workspace version in Cargo.toml."
+        description: "Tag to publish, e.g. v0.1.14. Must equal the workspace version in Cargo.toml."
         required: true
         type: string
       confirm:
-        description: "Type the word release to confirm."
-        required: true
+        description: "Type the word release to confirm. Not needed for a practice run."
+        required: false
         type: string
+      practice:
+        description: "Practice run: build and check everything, on any branch. Signs, tags and publishes nothing."
+        type: boolean
+        default: false
+      mac_tests_by_hand:
+        description: "The macOS tests of this commit got no machine at GitHub and passed on a Mac."
+        type: boolean
+        default: false
       sign_only:
         description: "Build nothing: check, sign and publish the archives already on the release (docs/RELEASING.md)."
         type: boolean
         default: false
 
 env:
-  # The tag this run publishes: the manual input, or the pushed tag.
-  RELEASE_TAG: ${{ inputs.version || github.ref_name }}
+  RELEASE_TAG: ${{ inputs.version }}
 
-# Default: read-only. Only the jobs that upload release assets get write.
+# Default: read-only. Only the job that publishes gets write.
 permissions:
   contents: read
 
+# One release at a time; a practice run holds up nobody.
+concurrency:
+  group: release-${{ inputs.practice && github.run_id || 'publish' }}
+  cancel-in-progress: false
+
 jobs:
-  # Publish gate: the offline suite (mock provider is the acceptance
-  # harness) must pass before any binary is built or published.
-  test:
-    name: offline tests (release gate)
+  request:
+    name: version and signing key
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      # The tag must be a plain version, must equal the workspace version (so
-      # `teumi --version` matches the release), and a manual run must be on
-      # main with the confirmation word.
-      - name: Check the release tag
+      # The tag must be a plain version and equal the workspace version (so
+      # `teumi --version` matches the release). A release is on main, with the
+      # confirmation word.
+      - name: Check the version
         env:
-          EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           CONFIRM: ${{ inputs.confirm }}
+          PRACTICE: ${{ inputs.practice }}
+          SIGN_ONLY: ${{ inputs.sign_only }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if ! printf '%s' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "::error::tag must look like v1.2.3, got $RELEASE_TAG"; exit 1
+            echo "::error::version must look like v1.2.3, got $RELEASE_TAG"; exit 1
           fi
           WANT="v$(grep -m1 -E '^version = "' Cargo.toml | cut -d'"' -f2)"
           if [ "$RELEASE_TAG" != "$WANT" ]; then
-            echo "::error::tag $RELEASE_TAG does not match the workspace version $WANT"; exit 1
+            echo "::error::$RELEASE_TAG does not match the workspace version $WANT"; exit 1
           fi
-          if [ "$EVENT" = "workflow_dispatch" ]; then
-            if [ "$CONFIRM" != "release" ]; then
-              echo "::error::confirm must be exactly the word release"; exit 1
+          if [ "$PRACTICE" = true ]; then
+            if [ "$SIGN_ONLY" = true ]; then
+              echo "::error::a practice run signs nothing: pick one of the two"; exit 1
             fi
-            if [ "$REF" != "refs/heads/main" ]; then
-              echo "::error::a manual release runs on main, not $REF"; exit 1
-            fi
+            exit 0
+          fi
+          if [ "$CONFIRM" != "release" ]; then
+            echo "::error::confirm must be exactly the word release"; exit 1
+          fi
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::a release runs on main, not $REF"; exit 1
+          fi
+          if [ "$SIGN_ONLY" != true ] && gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" > /dev/null 2>&1; then
+            echo "::error::$RELEASE_TAG was tagged before: take the next version"; exit 1
           fi
       # Before anything is built: the secret is there and is the key that
       # installed copies and install.sh know (docs/RELEASING.md).
       - name: Check the signing key
+        if: ${{ !inputs.practice }}
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
@@ -78,157 +96,113 @@ jobs:
           if ! cut -d' ' -f1,2 packaging/release-key.pub | grep -qxF "$PUBLIC"; then
             echo "::error::RELEASE_SIGNING_KEY is not a key of packaging/release-key.pub"; exit 1
           fi
-      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
-        with:
-          toolchain: 1.99.1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: release-gate
-      - name: Tests (offline — the mock provider is the acceptance harness)
-        run: cargo test --workspace
 
+  # Publish gate: every CI job passed on this commit. No test runs twice.
+  tests:
+    name: CI passed on this commit
+    needs: request
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Wait for CI and read its result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAC_TESTS_BY_HAND: ${{ inputs.mac_tests_by_hand }}
+        run: scripts/release-gate.sh "$GITHUB_SHA"
+
+  # Both platforms are built on Linux, while CI may still be running.
   build:
     name: build ${{ matrix.target }}
-    needs: test
+    needs: request
     if: ${{ !inputs.sign_only }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # install.sh and `teumi upgrade` expect teumi-<arch>-<os>.tar.gz
-          # archives containing `teumi` and `teumi-app-tui`. For the rename
-          # transition the same release also carries modron-<arch>-<os>.tar.gz
-          # (`modron` and `modron-app-tui`, copies of the new binaries), which
-          # is what an already-installed `modron upgrade` downloads. Keep names
-          # in sync with install.sh and crates/teumi-cli/src/upgrade.rs.
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive_os: unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            archive_os: apple-darwin
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    permissions:
-      contents: write
+        target: [x86_64-unknown-linux-gnu, aarch64-apple-darwin]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
         with:
           toolchain: 1.99.1
           targets: ${{ matrix.target }}
+      # The terminal app is its own workspace (app/).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.target }}
-      - name: Build release binary
-        env:
-          TARGET: ${{ matrix.target }}
-        run: cargo build --release --locked --target "$TARGET" -p teumi-cli
-      # The terminal app is its own workspace (app/). Same pinned toolchain,
-      # separate cache. A failure here fails the job before any archive.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: app
-          key: release-app-${{ matrix.target }}
-      - name: Build terminal app (teumi-app-tui)
-        run: cargo build --release --locked --manifest-path app/Cargo.toml --bin teumi-app-tui
-      - name: Package (teumi-<arch>-<os>.tar.gz, and the transition modron-<arch>-<os>.tar.gz)
+          workspaces: |
+            .
+            app
+      - name: Build
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          mkdir -p stage stage-legacy
-          cp "target/$TARGET/release/teumi" stage/teumi
-          cp app/target/release/teumi-app-tui stage/teumi-app-tui
-          ARCHIVE="teumi-$TARGET.tar.gz"
-          tar -czf "$ARCHIVE" -C stage teumi teumi-app-tui
-          shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
-          cat "$ARCHIVE.sha256"
-          # Transition archive for old installs: their `modron upgrade`
-          # extracts `modron` and `modron-app-tui` from modron-<target>.tar.gz
-          # and swaps both in. The files are the new binaries under the old
-          # names (the binary does not care what it is called).
-          cp stage/teumi stage-legacy/modron
-          cp stage/teumi-app-tui stage-legacy/modron-app-tui
-          LEGACY_ARCHIVE="modron-$TARGET.tar.gz"
-          tar -czf "$LEGACY_ARCHIVE" -C stage-legacy modron modron-app-tui
-          shasum -a 256 "$LEGACY_ARCHIVE" > "$LEGACY_ARCHIVE.sha256"
-          cat "$LEGACY_ARCHIVE.sha256"
-          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
-          echo "LEGACY_ARCHIVE=$LEGACY_ARCHIVE" >> "$GITHUB_ENV"
-      - name: Create release and upload archive + per-archive sha256
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+          if [ "$TARGET" = aarch64-apple-darwin ]; then
+            scripts/mac-on-linux/build.sh
+          else
+            cargo build --release --locked --target "$TARGET" -p teumi-cli
+            cargo build --release --locked --target "$TARGET" --manifest-path app/Cargo.toml --bin teumi-app-tui
+          fi
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          scripts/package-release.sh "$TARGET" "target/$TARGET/release/teumi" \
+            "app/target/$TARGET/release/teumi-app-tui" dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          # On a manual run the tag does not exist yet: the release creates it
-          # on this run's commit.
-          tag_name: ${{ env.RELEASE_TAG }}
-          target_commitish: ${{ github.sha }}
-          files: |
-            ${{ env.ARCHIVE }}
-            ${{ env.ARCHIVE }}.sha256
-            ${{ env.LEGACY_ARCHIVE }}
-            ${{ env.LEGACY_ARCHIVE }}.sha256
-          generate_release_notes: true
-          # `teumi upgrade` and install.sh take the latest release, so it
-          # stays the one before until this one is complete and signed: the
-          # last job says so.
-          make_latest: "false"
+          name: archives-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
 
-  # Combined checksum manifest over the finished release's archives,
-  # uploaded both as a workflow artifact and onto the release itself.
-  checksums:
-    name: SHA256SUMS manifest
-    needs: [test, build]
-    if: ${{ !cancelled() && needs.test.result == 'success' && (needs.build.result == 'success' || inputs.sign_only) }}
+  # Signs, tags and publishes, in this order and only here. Run it again when
+  # it fails: it starts over from the same archives.
+  publish:
+    name: sign, tag and publish
+    needs: [tests, build]
+    if: ${{ !cancelled() && !inputs.practice && needs.tests.result == 'success' && (needs.build.result == 'success' || inputs.sign_only) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - name: Download release archives
-        run: |
-          mkdir -p assets
-          gh release download "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern 'teumi-*.tar.gz' \
-            --pattern 'modron-*.tar.gz' \
-            --dir assets
-          # Every platform, or nobody gets it.
-          for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
-            for name in teumi modron; do
-              if [ ! -s "assets/$name-$target.tar.gz" ]; then
-                echo "::error::$name-$target.tar.gz is not on the release"; exit 1
-              fi
-            done
-          done
-      - name: Generate SHA256SUMS
-        run: |
-          cd assets
-          # Both archive families: SHA256SUMS covers teumi-* and the transition modron-*.
-          shasum -a 256 teumi-*.tar.gz modron-*.tar.gz > SHA256SUMS
-          cat SHA256SUMS
-      - name: Sign SHA256SUMS
+      - name: Take this run's archives
+        if: ${{ !inputs.sign_only }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: archives-*
+          merge-multiple: true
+          path: assets
+      - name: Take the archives on the release
+        if: ${{ inputs.sign_only }}
+        run: gh release download "$RELEASE_TAG" --pattern '*.tar.gz' --pattern '*.tar.gz.sha256' --dir assets
+      - name: Write and sign SHA256SUMS
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
+          cd assets
+          # Every platform, or nobody gets it.
+          for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+            for name in teumi modron; do
+              shasum -a 256 -c "$name-$target.tar.gz.sha256"
+            done
+          done
+          shasum -a 256 teumi-*.tar.gz modron-*.tar.gz | tee SHA256SUMS
           umask 077
           printf '%s\n' "$RELEASE_SIGNING_KEY" > "$RUNNER_TEMP/key"
-          ssh-keygen -Y sign -f "$RUNNER_TEMP/key" -n teumi-release assets/SHA256SUMS
+          ssh-keygen -Y sign -f "$RUNNER_TEMP/key" -n teumi-release SHA256SUMS
           rm -f "$RUNNER_TEMP/key"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: SHA256SUMS
-          path: assets/SHA256SUMS*
-      # The signature first: SHA256SUMS makes the release installable.
-      - name: Attach SHA256SUMS and its signature to the release
-        run: gh release upload "$RELEASE_TAG" assets/SHA256SUMS.sig assets/SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
       - name: Publish it as the latest release, with its notes
-        run: |
-          NOTES="docs/releases/$RELEASE_TAG.md"
-          if [ -f "$NOTES" ]; then
-            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --latest --notes-file "$NOTES"
-          else
-            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --latest
-          fi
+        env:
+          SIGN_ONLY: ${{ inputs.sign_only }}
+        run: scripts/publish-release.sh "$RELEASE_TAG" "$GITHUB_SHA" assets
