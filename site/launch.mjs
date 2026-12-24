@@ -18,7 +18,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..'), args = process
 const odd = args.filter((a) => !['--go', '--with-labels'].includes(a));
 if (odd.length) { console.error(`launch: I don't know ${odd.join(' ')}`); process.exit(2); }
 // The release the pages describe. Raise it when the docs move on to a newer one.
-const NEEDS = '0.1.15';
+const NEEDS = '0.1.16';
 
 // The one version that gets to see the Cloudflare token.
 const WRANGLER = 'wrangler@4.177.0';
