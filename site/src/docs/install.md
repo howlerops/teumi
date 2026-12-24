@@ -31,7 +31,7 @@ cargo install --locked --git https://github.com/howlerops/teumi teumi-cli
 
 This gives you `teumi` without the terminal app. One-off jobs and `teumi chat` work. For the full app, use the script or Homebrew.
 
-> hydra: On Linux the terminal app needs glibc 2.43 or newer. On an older system it won't start. `teumi chat` and one-off jobs make do with glibc 2.39. `ldd --version` shows yours.
+> hydra: On Linux Teumi needs glibc 2.28 or newer (Debian 10, RHEL 8, Ubuntu 20.04). On an older system it won't start. `ldd --version` shows yours.
 
 ## Check that it works
 

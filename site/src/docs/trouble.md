@@ -13,7 +13,7 @@ teumi doctor
 
 - **"unknown argument --no-pair":** your app is older than that flag. Run `teumi upgrade`, or use `enabled = false` under `[pair]` in your [settings](@packs#a-leader-and-a-helper).
 - **It names a line in config.toml:** there is a mistake in your settings file. Fix the line it names.
-- **On Linux, it complains about GLIBC:** the terminal app needs glibc 2.43 or newer. `teumi chat` makes do with 2.39.
+- **On Linux, it complains about GLIBC:** Teumi needs glibc 2.28 or newer. Up to v0.1.13 the terminal app needed 2.43: run `teumi upgrade`.
 - **`teumi: command not found`:** add `~/.local/bin` to your `PATH`, then open a new terminal.
 
 ## It stopped in the middle

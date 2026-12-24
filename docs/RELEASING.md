@@ -34,6 +34,13 @@ publishes nothing. Its archives are on the run's page for two weeks.
 - **A build or the last job failed.** Run the failed jobs of that run again: the
   finished archives are kept, and the last job starts over from them.
 
+## The Linux build
+
+`scripts/linux-build.sh` links the Linux programs with zig too, against glibc
+2.28, so that they start on Debian 10, RHEL 8, Ubuntu 20.04 and anything newer.
+It fails when a program asks for more. A practice run also starts the packaged
+programs on Debian 10.
+
 ## The macOS build
 
 The macOS programs are built on Linux by `scripts/mac-on-linux/build.sh`, with
@@ -44,7 +51,7 @@ symbol: _Name`: add that name to the library's `.tbd` file, or a file for a new
 library. `check.py` then compares every page of the programs with their ad-hoc
 signature, without which Apple silicon does not start them.
 
-`scripts/mac-on-linux/start.sh <version> <folder>` starts the finished programs
+`scripts/start-release.sh <version> <folder>` starts the finished programs
 on an Apple silicon Mac without installing them. No release does this, because
 GitHub rarely has such a Mac free. Do it by hand after a change to the build:
 `gh run download <run> --repo howlerops/teumi --name

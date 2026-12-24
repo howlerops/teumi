@@ -1,7 +1,8 @@
 #!/bin/bash
-# Starts a macOS build that was made on Linux, on an Apple silicon Mac:
+# Starts the packaged programs of a release or a practice run, on a machine they
+# are meant for:
 #
-#   scripts/mac-on-linux/start.sh <version, e.g. 0.1.14> <folder with the four aarch64-apple-darwin files>
+#   scripts/start-release.sh <version, e.g. 0.1.14> <folder with the archives>
 #
 # Works in a temporary folder with an empty home. It installs nothing, needs no
 # sign-in or key, and does not touch an installed Teumi or ~/.teumi.
@@ -9,7 +10,12 @@ set -euo pipefail
 
 [ $# = 2 ] || { echo "usage: $0 <version> <folder>" >&2; exit 2; }
 VERSION=$1 DIR="$(cd "$2" && pwd)"
-[ "$(uname -sm)" = "Darwin arm64" ] || { echo "needs an Apple silicon Mac" >&2; exit 1; }
+case "$(uname -sm)" in
+    "Darwin arm64") TARGET=aarch64-apple-darwin ;;
+    "Linux x86_64") TARGET=x86_64-unknown-linux-gnu ;;
+    *) echo "no release is built for $(uname -sm)" >&2; exit 1 ;;
+esac
+sha() { if command -v sha256sum > /dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir "$WORK/home" "$WORK/new" "$WORK/old" "$WORK/project"
@@ -17,13 +23,13 @@ clean() { env -i HOME="$WORK/home" TMPDIR="$WORK" PATH="$PATH" LANG=en_US.UTF-8 
 fail() { echo "FAILED: $1" >&2; exit 1; }
 
 echo "== the files"
-(cd "$DIR" && shasum -a 256 -c {teumi,modron}-aarch64-apple-darwin.tar.gz.sha256)
-tar -xzf "$DIR/teumi-aarch64-apple-darwin.tar.gz" -C "$WORK/new"
-tar -xzf "$DIR/modron-aarch64-apple-darwin.tar.gz" -C "$WORK/old"
+(cd "$DIR" && sha -c "teumi-$TARGET.tar.gz.sha256" "modron-$TARGET.tar.gz.sha256")
+tar -xzf "$DIR/teumi-$TARGET.tar.gz" -C "$WORK/new"
+tar -xzf "$DIR/modron-$TARGET.tar.gz" -C "$WORK/old"
 TEUMI="$WORK/new/teumi" APP="$WORK/new/teumi-app-tui"
 cmp "$TEUMI" "$WORK/old/modron"
 cmp "$APP" "$WORK/old/modron-app-tui"
-codesign --verify --strict --verbose=2 "$TEUMI" "$APP"
+[ "$TARGET" != aarch64-apple-darwin ] || codesign --verify --strict --verbose=2 "$TEUMI" "$APP"
 
 echo "== the programs"
 cd "$WORK/project"
