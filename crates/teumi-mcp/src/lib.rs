@@ -127,14 +127,19 @@ const LAST_WORDS_BYTES: usize = 4 * 1024;
 /// Most of it that is shown, in characters.
 const LAST_WORDS_CHARS: usize = 240;
 
+/// How long a server that did not start may take to end its error output.
+const LAST_WORDS_WAIT: Duration = Duration::from_secs(1);
+
 /// The end of what a server writes to its error output. It is read for as long
-/// as the server runs, or that would stop at a full pipe.
-fn last_words(stderr: Option<tokio::process::ChildStderr>) -> Arc<std::sync::Mutex<Vec<u8>>> {
+/// as the server runs, or that would stop at a full pipe; the task ends with
+/// the output.
+fn last_words(
+    stderr: Option<tokio::process::ChildStderr>,
+) -> (Arc<std::sync::Mutex<Vec<u8>>>, tokio::task::JoinHandle<()>) {
     let said = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (Some(mut stderr), kept) = (stderr, Arc::clone(&said)) else {
-        return said;
-    };
-    tokio::spawn(async move {
+    let kept = Arc::clone(&said);
+    let reading = tokio::spawn(async move {
+        let Some(mut stderr) = stderr else { return };
         use tokio::io::AsyncReadExt;
         let mut buf = vec![0u8; LAST_WORDS_BYTES];
         while let Ok(n @ 1..) = stderr.read(&mut buf).await {
@@ -144,7 +149,7 @@ fn last_words(stderr: Option<tokio::process::ChildStderr>) -> Arc<std::sync::Mut
             kept.drain(..over);
         }
     });
-    said
+    (said, reading)
 }
 
 /// The line of a server's error output that most likely says why it did not
@@ -422,7 +427,7 @@ impl McpServerHandle {
             .stdout
             .take()
             .ok_or_else(|| anyhow::anyhow!("MCP server `{server_name}` has no stdout"))?;
-        let said = last_words(child.stderr.take());
+        let (said, reading) = last_words(child.stderr.take());
         let secrets: Vec<String> = env.iter().map(|(_, value)| value.clone()).collect();
         let handle = Self {
             transport: Transport::Stdio(StdioLink {
@@ -440,8 +445,9 @@ impl McpServerHandle {
         let Err(error) = connected else {
             return connected;
         };
-        // It is stopped by now; what it said last is mostly the reason.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // It is stopped by now; what it said last is mostly the reason. A
+        // program it started may keep the output open: that is not waited for.
+        let _ = tokio::time::timeout(LAST_WORDS_WAIT, reading).await;
         let mut secrets: Vec<&str> = env.iter().map(|(_, value)| value.as_str()).collect();
         // An argument may be a key too; a package or a path is none.
         secrets.extend(args.iter().filter(|a| !a.contains('/')).map(String::as_str));
@@ -896,6 +902,15 @@ mod tests {
         );
         assert_eq!(reason_in(b"starting\nbye\n", &[]), "bye");
         assert_eq!(reason_in(b"", &[]), "");
+    }
+
+    #[tokio::test]
+    async fn a_reason_that_comes_a_little_late_is_waited_for() {
+        let script = "(sleep 0.3; echo 'Error: no database' >&2) > /dev/null & exit 1";
+        let args = ["-c".to_string(), script.to_string()];
+        let error = McpServerHandle::spawn("late", "sh", &args, &[]).await;
+        let error = error.err().unwrap().to_string();
+        assert!(error.contains("It says: Error: no database"), "{error}");
     }
 
     #[tokio::test]
