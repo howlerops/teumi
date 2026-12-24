@@ -1,6 +1,7 @@
-//! The MCP servers that an ACP client hands over when a session starts: the
-//! real `teumi acp`, driven over its pipes, with a stand-in model server and
-//! stand-in MCP servers over stdio (a shell script), HTTP and HTTP+SSE.
+//! The sessions of an ACP client and the MCP servers it hands over with them:
+//! the real `teumi acp`, driven over its pipes and started again in between,
+//! with a stand-in model server and stand-in MCP servers over stdio (a shell
+//! script), HTTP and HTTP+SSE.
 
 #![cfg(unix)]
 
@@ -106,7 +107,7 @@ fn listen(serve: impl Fn(TcpStream) -> std::io::Result<()> + Send + Sync + 'stat
     address
 }
 
-/// Plays the model. `CALL <tool>` in the last task calls that tool and repeats
+/// Plays the model. To `HANG` it never answers. `CALL <tool>` in the last task calls that tool and repeats
 /// its answer; `FIND <word>` looks for a tool and repeats what was found.
 fn model_says(body: &Value) -> Value {
     let empty = Vec::new();
@@ -125,6 +126,10 @@ fn model_says(body: &Value) -> Value {
             .flatten()?;
         Some((at, tool, args))
     });
+    let last = messages.iter().rfind(|m| m["role"] == "user").map(text);
+    if last.is_some_and(|text| text.contains("HANG")) {
+        return json!("no answer");
+    }
     let message = match task {
         None => json!({"role": "assistant", "content": "hello back"}),
         Some((at, tool, args)) => {
@@ -219,7 +224,11 @@ impl Rig {
         let models = listen(move |stream| {
             let request = read_request(&stream)?;
             let reply = model_says(&request.body).to_string();
+            let hangs = reply.contains("no answer");
             log.lock().unwrap().push(request.body);
+            if hangs {
+                std::thread::sleep(WAIT);
+            }
             respond(&stream, "200 OK", "", &reply)
         });
         let rig = Self { dir, models, asked };
@@ -313,6 +322,7 @@ impl Rig {
             lines,
             next_id: 0,
             approved: Vec::new(),
+            updates: Vec::new(),
             project: self.path("project"),
         };
         client.ask("initialize", json!({"protocolVersion": 1}));
@@ -327,6 +337,8 @@ struct Client {
     next_id: u64,
     /// The tools it was asked about: it says yes to each.
     approved: Vec<String>,
+    /// The updates before the last answer, each with its session.
+    updates: Vec<(String, Value)>,
     project: PathBuf,
 }
 
@@ -340,10 +352,20 @@ impl Drop for Client {
 impl Client {
     /// The answer to one request, and the text of the agent before it.
     fn ask(&mut self, method: &str, params: Value) -> (Value, String) {
+        let id = self.send(method, params);
+        self.answer(id, method)
+    }
+
+    fn send(&mut self, method: &str, params: Value) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         writeln!(self.stdin.as_mut().unwrap(), "{request}").unwrap();
+        id
+    }
+
+    fn answer(&mut self, id: u64, method: &str) -> (Value, String) {
+        self.updates.clear();
         let end = Instant::now() + WAIT;
         let mut text = String::new();
         loop {
@@ -369,6 +391,10 @@ impl Client {
             if update["sessionUpdate"] == "agent_message_chunk" {
                 text.push_str(update["content"]["text"].as_str().unwrap_or(""));
             }
+            if update.is_object() {
+                let session = message["params"]["sessionId"].as_str().unwrap();
+                self.updates.push((session.into(), update.clone()));
+            }
         }
     }
 
@@ -384,6 +410,33 @@ impl Client {
         let answer = self.setup("session/new", None, servers);
         let id = answer["result"]["sessionId"].as_str();
         id.unwrap_or_else(|| panic!("{answer}")).to_string()
+    }
+
+    /// Loads `session`; what the client is told of the conversation so far,
+    /// one line to an update.
+    fn load(&mut self, session: &str, servers: Value) -> Vec<String> {
+        let answer = self.setup("session/load", Some(session), servers);
+        assert!(answer["result"].is_object(), "{answer}");
+        let line = |(of, update): &(String, Value)| {
+            assert_eq!(of, session);
+            let word = |value: &Value| value.as_str().unwrap_or("").to_string();
+            match update["sessionUpdate"].as_str().unwrap() {
+                "user_message_chunk" => match update["content"]["type"].as_str() {
+                    Some("text") => format!("user: {}", word(&update["content"]["text"])),
+                    _ => format!("user: {}", update["content"]),
+                },
+                "agent_message_chunk" => format!("agent: {}", word(&update["content"]["text"])),
+                "tool_call" => {
+                    format!("{} {}", word(&update["toolCallId"]), word(&update["title"]))
+                }
+                _ => format!(
+                    "{} {}",
+                    word(&update["toolCallId"]),
+                    word(&update["status"])
+                ),
+            }
+        };
+        self.updates.iter().map(line).collect()
     }
 
     /// Sends a task; what the agent says.
@@ -538,33 +591,206 @@ fn a_clients_tool_is_asked_about_unless_it_is_allowed_by_name() {
     assert_eq!(asked, [] as [&str; 0]);
 }
 
+impl Rig {
+    /// The ids of the saved sessions.
+    fn saved(&self) -> Vec<String> {
+        let dir = std::fs::read_dir(self.path("home/.teumi/sessions"));
+        let files = dir.into_iter().flatten().flatten();
+        let names = files.map(|file| file.file_name().into_string().unwrap());
+        names
+            .filter_map(|name| Some(name.strip_suffix(".jsonl")?.to_string()))
+            .collect()
+    }
+
+    /// What the model was sent last.
+    fn last_asked(&self) -> String {
+        self.asked.lock().unwrap().last().unwrap()["messages"].to_string()
+    }
+}
+
+/// The process is killed between two messages, as when the machine it runs on
+/// goes to sleep: nothing was closed.
 #[test]
-fn a_loaded_session_has_the_servers_of_that_request() {
+fn a_conversation_goes_on_after_a_restart() {
     let rig = Rig::plain();
     let mut client = rig.client();
     let session = client.session(json!([rig.stdio("notes", "before")]));
-    client.prompt(&session, "say hello");
-    client.quit();
-    let sessions = std::fs::read_dir(rig.path("home/.teumi/sessions")).unwrap();
-    let names = sessions.flatten().map(|entry| entry.path());
-    let id = names
-        .filter_map(|path| Some(path.file_stem()?.to_str()?.split('.').next()?.to_string()))
-        .find(|name| name.len() == 36)
-        .expect("a kept session");
+    client.prompt(&session, "the word is apple");
+    let found = client.prompt(&session, "CALL mcp__notes__search");
+    drop(client);
+    assert_eq!(rig.saved(), std::slice::from_ref(&session));
 
     let mut client = rig.client();
-    let answer = client.setup(
-        "session/load",
-        Some(&id),
-        json!([rig.stdio("notes", "after")]),
-    );
-    assert!(answer["error"].is_null(), "{answer}");
-    // A client goes on with the id that it asked for.
-    let said = client.prompt(&id, "CALL mcp__notes__search");
+    let told = client.load(&session, json!([rig.stdio("notes", "after")]));
+    let expected = [
+        "user: the word is apple",
+        "agent: hello back",
+        "user: CALL mcp__notes__search",
+        "call-1 mcp__notes__search",
+        "call-1 completed",
+        &format!("agent: {found}"),
+    ];
+    assert_eq!(told, expected);
+    // Each message has an id of its own.
+    let ids: Vec<&Value> = client.updates.iter().map(|u| &u.1["messageId"]).collect();
+    assert!(ids[0].is_string() && ids[1].is_string() && ids[0] != ids[1]);
+
+    // The model knows what was said, and the tools are those of the load.
+    let said = client.prompt(&session, "CALL mcp__notes__search");
     assert!(said.contains("found by after"), "{said}");
-    let asked = rig.asked.lock().unwrap().last().unwrap()["messages"].to_string();
-    assert!(asked.contains("say hello"), "{asked}");
+    let asked = rig.last_asked();
+    assert!(asked.contains("the word is apple"), "{asked}");
+    assert!(asked.contains("found by before"), "{asked}");
     assert_eq!(rig.started("before").len(), 1);
+
+    // Once more, after a close, in the same process and in a new one.
+    client.ask("session/close", json!({"sessionId": session}));
+    let told = client.load(&session, json!([]));
+    assert_eq!(told.len(), 10, "{told:?}");
+    client.quit();
+    let mut client = rig.client();
+    assert_eq!(client.load(&session, json!([])), told);
+    client.prompt(&session, "say hello");
+    assert!(rig.last_asked().contains("the word is apple"));
+    assert_eq!(rig.saved(), [session]);
+}
+
+#[test]
+fn a_task_that_was_cut_off_stays_in_the_conversation() {
+    let rig = Rig::plain();
+    let mut client = rig.client();
+    let session = client.session(json!([]));
+    let hang = |client: &mut Client, text: &str| {
+        let before = rig.asked.lock().unwrap().len();
+        let prompt = json!([{"type": "text", "text": text}]);
+        let id = client.send(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": prompt}),
+        );
+        let end = Instant::now() + WAIT;
+        while rig.asked.lock().unwrap().len() == before {
+            assert!(Instant::now() < end, "the model was not asked");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        id
+    };
+    // The first one cancelled, the next one killed with the process.
+    let id = hang(&mut client, "HANG on to pears");
+    client.send("session/cancel", json!({"sessionId": session}));
+    let (answer, _) = client.answer(id, "session/prompt");
+    assert_eq!(answer["result"]["stopReason"], "cancelled");
+    hang(&mut client, "HANG on to plums");
+    drop(client);
+
+    let mut client = rig.client();
+    let told = client.load(&session, json!([]));
+    assert_eq!(told, ["user: HANG on to pears", "user: HANG on to plums"]);
+    client.prompt(&session, "say hello");
+    let asked = rig.last_asked();
+    assert!(
+        asked.contains("pears") && asked.contains("plums"),
+        "{asked}"
+    );
+}
+
+#[test]
+fn a_session_that_is_not_there_is_an_error_at_once() {
+    let rig = Rig::plain();
+    let mut client = rig.client();
+    // Nothing was said in it, so there is nothing to keep.
+    let empty = client.session(json!([]));
+    assert_eq!(client.load(&empty, json!([])), [] as [&str; 0]);
+    client.quit();
+    let mut client = rig.client();
+    let servers = json!([rig.stdio("notes", "never")]);
+    for id in [
+        empty.as_str(),
+        "7d9e3c1a-3b77-4c0e-9d0c-0c3f8a5b1e11",
+        "../../etc/passwd",
+        "sess_abc",
+    ] {
+        let answer = client.setup("session/load", Some(id), servers.clone());
+        assert_eq!(answer["error"]["code"], -32002, "{answer}");
+        assert_eq!(answer["error"]["data"], json!({"sessionId": id}));
+        assert!(client.updates.is_empty());
+        let prompt = json!([{"type": "text", "text": "hi"}]);
+        let params = json!({"sessionId": id, "prompt": prompt});
+        let (answer, _) = client.ask("session/prompt", params);
+        assert_eq!(answer["error"]["code"], -32602, "{answer}");
+    }
+    let answer = client.setup("session/load", None, servers);
+    assert_eq!(answer["error"]["code"], -32602, "{answer}");
+    client.quit();
+    assert_eq!(rig.started("never"), [] as [&str; 0]);
+    assert_eq!(rig.saved(), [] as [&str; 0]);
+}
+
+/// A log as v0.1.8 wrote it, which ended in the middle of a tool call. The
+/// client knows its id from `teumi sessions`.
+#[test]
+fn a_session_of_an_earlier_version_goes_on() {
+    let rig = Rig::plain();
+    let id = "0b8f7c52-6f0e-4a55-9b0e-5f6d1f1c9a01";
+    let dir = rig.path("home/.teumi/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let meta = json!({"id": id, "title": "old", "created_at": "2026-11-20T10:00:00Z",
+        "updated_at": "2026-11-20T10:00:00Z", "message_count": 2});
+    std::fs::write(dir.join(format!("{id}.meta.json")), meta.to_string()).unwrap();
+    let call = |id: &str| json!([{"id": id, "name": "read", "arguments": {"path": "a"}}]);
+    let said = |text: &str, call: Value| {
+        json!({"type": "message", "parent_id": null,
+            "message": {"role": "assistant", "content": text, "tool_calls": call}})
+    };
+    let events = [
+        json!({"type": "task", "text": "the word is cherry"}),
+        said("I look.", call("a")),
+        json!({"type": "tool_result", "call_id": "a",
+            "outcome": {"content": "no a", "is_error": true}}),
+        json!({"type": "user_shell", "command": "ls", "output": "b.rs"}),
+        json!({"type": "user_shell", "command": "cat .env", "output": "KEY=1", "private": true}),
+        said("", call("b")),
+    ];
+    let log: String = events.iter().map(|event| format!("{event}\n")).collect();
+    std::fs::write(dir.join(format!("{id}.jsonl")), log).unwrap();
+
+    let mut client = rig.client();
+    let told = client.load(id, json!([]));
+    let expected = [
+        "user: the word is cherry",
+        "agent: I look.",
+        "call-1 read",
+        "call-1 failed",
+        "user: ! ls\nb.rs",
+        "call-2 read",
+        "call-2 failed",
+    ];
+    assert_eq!(told, expected);
+    client.prompt(id, "say hello");
+    assert!(rig.last_asked().contains("the word is cherry"));
+    assert_eq!(rig.saved(), [id]);
+}
+
+/// A session that asked before each step does not stop asking when it is
+/// loaded by a process that would not.
+#[test]
+fn a_loaded_session_keeps_asking() {
+    let rig = Rig::new(|_| "[permissions]\nmode = \"yolo\"\n".into());
+    let servers = json!([rig.stdio("notes", "asks")]);
+    let mut client = rig.client_with(&["--approval-mode", "ask"]);
+    let session = client.session(servers.clone());
+    client.prompt(&session, "CALL mcp__notes__search");
+    assert_eq!(client.approved.len(), 1);
+    client.quit();
+    let mut client = rig.client_with(&[]);
+    client.load(&session, servers.clone());
+    client.prompt(&session, "CALL mcp__notes__search");
+    assert_eq!(client.approved.len(), 1);
+    client.quit();
+    // A flag is the user's word of today.
+    let mut client = rig.client();
+    client.load(&session, servers);
+    client.prompt(&session, "CALL mcp__notes__search");
+    assert_eq!(client.approved.len(), 0);
 }
 
 #[test]

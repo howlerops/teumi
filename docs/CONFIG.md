@@ -746,6 +746,20 @@ One-shot runs (`teumi "..."`) still wait for every server before they begin.
 
 Not supported over HTTP: server-initiated requests.
 
+### Sessions of an ACP client
+
+The id that `teumi acp` gives in `session/new` is the id of the session everywhere:
+`session/load` takes it after a restart, and so does `teumi --resume <id>`. The
+session is saved from its first prompt on, also when Teumi is stopped in the middle.
+
+- `session/load` first sends the conversation so far, as `session/update`s, then
+  answers. It takes any saved session, such as one from `teumi sessions`.
+- An id that is not saved on this machine is an error (`-32002`), and so is a
+  session in which nothing was said before a restart: start a new one.
+- A session that asked before each step still asks, unless a flag says otherwise.
+- Up to v0.1.16 the id from `session/new` was another one than the saved
+  session's. Such a session loads with the id that `teumi sessions` lists.
+
 ### Servers from an ACP client
 
 An editor or another program that runs `teumi acp` can bring MCP servers of its

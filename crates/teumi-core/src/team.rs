@@ -458,7 +458,7 @@ impl Engine {
         self.run_team_in(None, task, opts).await
     }
 
-    /// Team mode in `session` (a resumed session) or a fresh one.
+    /// Team mode in `session` (made when it is not there yet) or a fresh one.
     pub(crate) async fn run_team_in(
         &self,
         session: Option<SessionId>,
@@ -528,13 +528,14 @@ impl Engine {
             ));
         }
         let session_id = match session {
-            Some(id) => id,
-            None => {
+            Some(id) if self.has_events(id).await => id,
+            named => {
                 let title: String = goal.chars().take(60).collect();
-                self.store
-                    .create_session(&format!("team: {title}"))
-                    .await?
-                    .id
+                let title = format!("team: {title}");
+                match named {
+                    Some(id) => self.store.create_session_as(id, &title).await?.id,
+                    None => self.store.create_session(&title).await?.id,
+                }
             }
         };
         self.store

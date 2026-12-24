@@ -140,6 +140,14 @@ impl SessionStore for BroadcastingStore {
         self.inner.create_session(title).await
     }
 
+    async fn create_session_as(
+        &self,
+        id: SessionId,
+        title: &str,
+    ) -> teumi_core::Result<SessionMeta> {
+        self.inner.create_session_as(id, title).await
+    }
+
     async fn append(&self, id: SessionId, event: &SessionEvent) -> teumi_core::Result<()> {
         let lock = self.write_lock(id).await;
         let _guard = lock.lock().await;
@@ -284,6 +292,14 @@ impl SessionStore for PinnedCreateStore {
             }
             None => self.inner.create_session(title).await,
         }
+    }
+
+    async fn create_session_as(
+        &self,
+        id: SessionId,
+        title: &str,
+    ) -> teumi_core::Result<SessionMeta> {
+        self.inner.create_session_as(id, title).await
     }
 
     async fn append(&self, id: SessionId, event: &SessionEvent) -> teumi_core::Result<()> {

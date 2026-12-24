@@ -460,6 +460,24 @@ impl Inner {
         Ok(meta)
     }
 
+    /// Never over a transcript with anything in it, readable or not.
+    fn create_session_as_sync(
+        &self,
+        title: &str,
+        id: SessionId,
+        now: teumi_types::Timestamp,
+    ) -> Result<SessionMeta> {
+        match std::fs::metadata(self.jsonl_path(id)) {
+            Ok(file) if file.len() > 0 => {
+                Err(Error::Session(format!("session {id} is there already")))
+            }
+            Ok(_) => self
+                .read_meta(id)
+                .or_else(|_| self.create_session_sync(title, id, now)),
+            Err(_) => self.create_session_sync(title, id, now),
+        }
+    }
+
     fn load_sync(&self, id: SessionId) -> Result<Vec<SessionEvent>> {
         // Same per-session lock the append holds: a concurrent append's
         // write could otherwise be observed mid-line (cycle-2 audit M4).
@@ -734,6 +752,13 @@ impl SessionStore for JsonlSessionStore {
             .await
     }
 
+    async fn create_session_as(&self, id: SessionId, title: &str) -> Result<SessionMeta> {
+        let now = teumi_types::Timestamp::now();
+        let title = title.to_string();
+        self.block(move |inner| inner.create_session_as_sync(&title, id, now))
+            .await
+    }
+
     async fn append(&self, id: SessionId, event: &SessionEvent) -> Result<()> {
         // Serialize on the async side; the blocking pool only touches disk.
         let line = serde_json::to_string(event)
@@ -958,6 +983,24 @@ mod tests {
         for (got, want) in loaded.iter().zip(expected.iter()) {
             assert_eq!(event_json(got), event_json(want), "event mismatch");
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_named_beforehand_is_made_once_and_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path());
+        let id = Uuid::new_v4();
+        assert_eq!(store.create_session_as(id, "first").await.unwrap().id, id);
+        // Still empty: it is the same one.
+        let again = store.create_session_as(id, "second").await.unwrap();
+        assert_eq!(again.title, "first");
+        store.append(id, &user_event("kept")).await.unwrap();
+        assert!(store.create_session_as(id, "third").await.is_err());
+        // A log that nothing can be read of is not an empty one.
+        let torn = Uuid::new_v4();
+        std::fs::write(store.transcript_path(torn), "{torn").unwrap();
+        assert!(store.create_session_as(torn, "new").await.is_err());
+        assert_eq!(store.load(id).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

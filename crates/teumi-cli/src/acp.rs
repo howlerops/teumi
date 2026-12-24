@@ -4,14 +4,15 @@
 //!
 //! Implemented surface (the subset an editor needs for a working agent):
 //! - `initialize` → protocol version + capabilities
-//! - `session/new` → creates an agent session bound to a working directory
-//! - `session/load` → binds an ACP session to an existing Teumi session
+//! - `session/new` → creates an agent session bound to a working directory. Its
+//!   id is that of the Teumi session, which is saved from the first prompt on
+//! - `session/load` → tells the client the conversation of a Teumi session and
+//!   goes on with it, also one of an earlier process. One that is not saved
+//!   here is an error (-32002)
 //! - `mcpServers` of both → MCP servers (stdio, HTTP, SSE) for that session
 //!   alone, next to those of the config ([`acp_servers`])
 //! - `session/close` → stops the session's prompt and its MCP servers
-//! - `session/prompt` → runs the engine (first prompt: `run_task`;
-//!   subsequent: `run_task_resuming` — ACP sessions map to Teumi sessions).
-//!   An unknown `sessionId` is a JSON-RPC error (-32602).
+//! - `session/prompt` → runs the engine in the session. An unknown `sessionId` is a JSON-RPC error (-32602).
 //! - `session/cancel` (notification) → aborts the running prompt; the
 //!   prompt answers `{stopReason: "cancelled"}`
 //! - `session/update` notifications: `agent_message_chunk` (streamed text),
@@ -26,13 +27,14 @@
 //! Deliberately not yet: fs proxies (Teumi tools run locally in the session
 //! cwd), MCP-over-ACP passthrough.
 
+use crate::mcp_lineup::McpStart;
 use crate::{acp_servers, begin_mcp_servers, build_agent_with, config, AgentSinks, Cli};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex, MutexGuard};
-use teumi_core::{StreamDelta, ToolActivity};
+use teumi_core::{Attachment, Role, SessionEvent, SessionId, StreamDelta, ToolActivity, ToolCall};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -194,14 +196,14 @@ pub fn route_initialize(params: &Value) -> Value {
     initialize_result()
 }
 
-/// `session/load`: the editor passes a Teumi session id (from a previous
-/// run's footer or `teumi sessions`). The session goes on under that id, whose
-/// first prompt resumes the Teumi session.
+/// The answer to `session/new` and `session/load`. A load does not need the id
+/// that the client sent; clients of before read it.
 pub fn load_session_result(session_id: &str) -> Value {
     json!({"sessionId": session_id})
 }
 
-/// Validate a session/load request: returns the Teumi session id to bind.
+/// Validate a session/load request: returns the id to load, which is that of a
+/// Teumi session (from `session/new`, a run's footer or `teumi sessions`).
 pub fn session_load_id(params: &Value) -> Option<String> {
     params
         .get("sessionId")
@@ -232,15 +234,12 @@ pub fn session_cwd(params: &Value, launch_dir: &std::path::Path) -> std::path::P
 /// write, skills) then runs in the editor's project, not the launch dir.
 /// Providers, tool registry, store, and background-subagent registry are
 /// Arc-shared across sessions. A session whose client brings MCP servers has a
-/// registry of its own, with the same tools and those servers. An error says
-/// which server cannot be read.
+/// registry of its own, with the same tools and those servers, which start now.
 fn session_engine(
     base: &teumi_core::Engine,
-    params: &Value,
-    launch_dir: &std::path::Path,
-) -> Result<teumi_core::Engine, String> {
-    let cwd = session_cwd(params, launch_dir);
-    let servers = acp_servers::of(params, &cwd)?;
+    cwd: PathBuf,
+    servers: Vec<McpStart>,
+) -> teumi_core::Engine {
     let mut engine = base.clone();
     if !servers.is_empty() {
         let mut tools = teumi_core::ToolRegistry::clone(&base.tools);
@@ -248,7 +247,7 @@ fn session_engine(
         engine.tools = Arc::new(tools);
     }
     engine.config.working_dir = cwd;
-    Ok(engine)
+    engine
 }
 
 /// Extract the text of a session/prompt request (concatenated text blocks).
@@ -389,6 +388,87 @@ pub fn update_to_line(
     }
 }
 
+/// One message of a conversation that is told again. `n` tells it apart from
+/// the one next to it.
+fn told_again(session_id: &str, kind: &str, n: usize, content: Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {"sessionUpdate": kind, "messageId": n.to_string(), "content": content}
+        }
+    })
+    .to_string()
+}
+
+/// The conversation of a session as `session/update` lines, which a client
+/// gets before the answer to `session/load`: what was asked, said and called.
+/// What a rewind left is out, and so is what the user ran for themselves only
+/// (`!!`). A call that never ended has failed.
+pub fn replay_lines(events: &[SessionEvent], session_id: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut tools = ToolCallIds::default();
+    let mut open: Vec<ToolCall> = Vec::new();
+    let done = |call: &ToolCall, is_error| {
+        AcUpdate::Tool(ToolActivity::Done {
+            name: call.name.clone(),
+            is_error,
+            bytes: 0,
+            call_id: Some(call.id.clone()),
+        })
+    };
+    let text = |text: &str| json!({"type": "text", "text": text});
+    for (n, event) in teumi_types::branch::live_events(events).iter().enumerate() {
+        let user = |content| told_again(session_id, "user_message_chunk", n, content);
+        match event {
+            SessionEvent::Task {
+                text: task,
+                attachments,
+            } => {
+                lines.push(user(text(task)));
+                lines.extend(attachments.iter().map(|attachment| match attachment {
+                    Attachment::Image { media_type, data } => {
+                        user(json!({"type": "image", "mimeType": media_type, "data": data}))
+                    }
+                    Attachment::Document { name, .. } => user(text(&format!("[{name}]"))),
+                }));
+            }
+            SessionEvent::UserShell {
+                command,
+                output,
+                private: false,
+                ..
+            } => lines.push(user(text(&format!("! {command}\n{output}")))),
+            SessionEvent::Message { message, .. } if message.role == Role::Assistant => {
+                if !message.content.is_empty() {
+                    let said = text(&message.content);
+                    lines.push(told_again(session_id, "agent_message_chunk", n, said));
+                }
+                for call in &message.tool_calls {
+                    let start = AcUpdate::Tool(ToolActivity::Start {
+                        name: call.name.clone(),
+                        call_id: Some(call.id.clone()),
+                    });
+                    lines.extend(update_to_line(&start, session_id, &mut tools));
+                    open.push(call.clone());
+                }
+            }
+            SessionEvent::ToolResult { call_id, outcome } => {
+                if let Some(at) = open.iter().position(|call| call.id == *call_id) {
+                    let end = done(&open.remove(at), outcome.is_error);
+                    lines.extend(update_to_line(&end, session_id, &mut tools));
+                }
+            }
+            _ => {}
+        }
+    }
+    for call in &open {
+        lines.extend(update_to_line(&done(call, true), session_id, &mut tools));
+    }
+    lines
+}
+
 /// The prompt run currently executing, as the engine-side sinks see it.
 #[derive(Clone)]
 struct ActiveRun {
@@ -510,10 +590,11 @@ impl AcpHub {
     }
 }
 
-/// An ACP session: the Teumi resume id plus a per-session Engine clone whose
+/// An ACP session: the Teumi session plus a per-session Engine clone whose
 /// working_dir follows the editor-supplied cwd.
 struct AcSession {
-    resume: Option<teumi_core::SessionId>,
+    /// The Teumi session, which is saved from its first prompt on.
+    id: SessionId,
     engine: teumi_core::Engine,
 }
 
@@ -526,8 +607,8 @@ struct Running {
     tools: ToolCallIds,
 }
 
-/// A finished run: (run id, ACP session id, engine outcome).
-type Done = (u64, String, teumi_core::Result<teumi_core::RunSummary>);
+/// A finished run: (run id, engine outcome).
+type Done = (u64, teumi_core::Result<teumi_core::RunSummary>);
 
 /// The loop's state. Owns the single stdout queue and all session bookkeeping.
 struct Server {
@@ -538,6 +619,8 @@ struct Server {
     sessions: HashMap<String, AcSession>,
     running: Option<Running>,
     done: mpsc::UnboundedSender<Done>,
+    /// The approval mode is a flag of this run: it goes before a saved one.
+    mode_flagged: bool,
 }
 
 impl Server {
@@ -549,25 +632,83 @@ impl Server {
         self.reply(json_error(id, code, message));
     }
 
-    /// Starts the session `acp` and answers the request `id`.
-    fn start_session(
-        &mut self,
-        id: Option<Value>,
-        acp: String,
-        resume: Option<teumi_core::SessionId>,
-        params: &Value,
-    ) {
-        match session_engine(&self.base, params, &self.launch_dir) {
-            Ok(engine) => {
-                self.reply(json_response(id, load_session_result(&acp)));
-                self.sessions.insert(acp, AcSession { resume, engine });
-            }
-            Err(why) => self.reply_err(id, -32602, &why),
+    /// The folder of the request and its MCP servers, or what is wrong.
+    fn setup(&self, params: &Value) -> Result<(PathBuf, Vec<McpStart>), String> {
+        let cwd = session_cwd(params, &self.launch_dir);
+        let servers = acp_servers::of(params, &cwd)?;
+        Ok((cwd, servers))
+    }
+
+    fn new_session(&mut self, id: Option<Value>, params: &Value) {
+        let (cwd, servers) = match self.setup(params) {
+            Ok(setup) => setup,
+            Err(why) => return self.reply_err(id, -32602, &why),
+        };
+        let session = SessionId::new_v4();
+        let engine = session_engine(&self.base, cwd, servers);
+        let acp = session.to_string();
+        self.reply(json_response(id, load_session_result(&acp)));
+        let entry = AcSession {
+            id: session,
+            engine,
+        };
+        self.sessions.insert(acp, entry);
+    }
+
+    /// Goes on with a session of this process or a saved one. The client is
+    /// told the conversation first, as the protocol wants it.
+    async fn load_session(&mut self, id: Option<Value>, params: &Value) {
+        let Some(acp) = session_load_id(params) else {
+            return self.reply_err(id, -32602, "missing sessionId");
+        };
+        let (cwd, servers) = match self.setup(params) {
+            Ok(setup) => setup,
+            Err(why) => return self.reply_err(id, -32602, &why),
+        };
+        if self.running.as_ref().is_some_and(|r| r.session_id == acp) {
+            return self.reply_err(id, -32000, "a prompt is running in this session");
         }
+        let missing = |why: &str| {
+            json!({
+                "jsonrpc": "2.0", "id": id.clone().unwrap_or(Value::Null),
+                "error": {
+                    "code": -32002,
+                    "message": format!("no saved session {acp}: {why}"),
+                    "data": {"sessionId": acp}
+                }
+            })
+            .to_string()
+        };
+        let Ok(session) = acp.parse::<SessionId>() else {
+            return self.reply(missing("that is no session id of Teumi"));
+        };
+        let events = match self.base.store.load(session).await {
+            Ok(events) if !events.is_empty() => events,
+            // Started here, and nothing was said in it yet.
+            _ if self.sessions.contains_key(&acp) => Vec::new(),
+            Ok(_) => return self.reply(missing("nothing was said in it")),
+            Err(error) => return self.reply(missing(&error.to_string())),
+        };
+        for line in replay_lines(&events, &acp) {
+            self.reply(line);
+        }
+        self.reply(json_response(id, load_session_result(&acp)));
+        let mut engine = session_engine(&self.base, cwd, servers);
+        // It asks as it did before, unless this run was told otherwise.
+        let saved = self.base.store.saved_approval_mode(session);
+        if let Some(saved) = saved.filter(|_| !self.mode_flagged) {
+            let approvals = &mut engine.config.approvals;
+            approvals.mode = approvals.mode.stricter(saved);
+        }
+        let entry = AcSession {
+            id: session,
+            engine,
+        };
+        self.sessions.insert(acp, entry);
     }
 
     /// Route one inbound JSON-RPC message.
-    fn on_message(&mut self, message: Value) {
+    async fn on_message(&mut self, message: Value) {
         let id = message.get("id").cloned();
         let Some(method) = message
             .get("method")
@@ -585,29 +726,8 @@ impl Server {
         let params = message["params"].clone();
         match method.as_str() {
             "initialize" => self.reply(json_response(id, route_initialize(&params))),
-            "session/load" => match session_load_id(&params) {
-                None => self.reply_err(id, -32602, "missing sessionId"),
-                Some(teumi_id) => match teumi_id.parse::<teumi_core::SessionId>() {
-                    Ok(parsed) => {
-                        // One of this process has an id of its own: the Teumi
-                        // session behind it, if it was prompted yet.
-                        let resume = match self.sessions.get(&teumi_id) {
-                            Some(known) => known.resume,
-                            None => Some(parsed),
-                        };
-                        self.start_session(id, teumi_id, resume, &params);
-                    }
-                    Err(_) => self.reply_err(
-                        id,
-                        -32602,
-                        "invalid sessionId (expected a Teumi session uuid)",
-                    ),
-                },
-            },
-            "session/new" => {
-                let acp = uuid::Uuid::new_v4().to_string();
-                self.start_session(id, acp, None, &params);
-            }
+            "session/load" => self.load_session(id, &params).await,
+            "session/new" => self.new_session(id, &params),
             "session/close" => {
                 let session_id = params.get("sessionId").and_then(Value::as_str);
                 let session_id = session_id.unwrap_or_default();
@@ -644,8 +764,7 @@ impl Server {
         let Some(session) = self.sessions.get(&session_id) else {
             return self.reply_err(id, -32602, &format!("unknown sessionId: {session_id}"));
         };
-        let resume = session.resume;
-        let engine = session.engine.clone();
+        let (session, engine) = (session.id, session.engine.clone());
         let Some(task) = prompt_text(params) else {
             return self.reply_err(id, -32602, "empty prompt");
         };
@@ -655,13 +774,9 @@ impl Server {
         let run = self.hub.next_run_id();
         self.hub.begin_run(run, &session_id);
         let done = self.done.clone();
-        let sid = session_id.clone();
         let handle = tokio::spawn(async move {
-            let outcome = match resume {
-                Some(teumi_id) => engine.run_task_resuming(teumi_id, &task).await,
-                None => engine.run_task(&task).await,
-            };
-            let _ = done.send((run, sid, outcome));
+            let outcome = engine.run_task_in(session, &task).await;
+            let _ = done.send((run, outcome));
         });
         self.running = Some(Running {
             run,
@@ -693,7 +808,7 @@ impl Server {
     }
 
     fn on_done(&mut self, done: Done, events: &mut mpsc::UnboundedReceiver<RunEvent>) {
-        let (run, session_id, outcome) = done;
+        let (run, outcome) = done;
         // A cancelled run was already answered; its late completion is ignored.
         if self.running.as_ref().map(|r| r.run) != Some(run) {
             return;
@@ -707,13 +822,6 @@ impl Server {
             return;
         };
         self.hub.end_run();
-        if let Ok(summary) = &outcome {
-            if let Some(entry) = self.sessions.get_mut(&session_id) {
-                if entry.resume.is_none() {
-                    entry.resume = Some(summary.session_id);
-                }
-            }
-        }
         match outcome {
             Ok(_) => self.reply(json_response(
                 Some(running.request_id),
@@ -751,9 +859,10 @@ impl Server {
 }
 
 /// Run the ACP server over `input`/`output` (Phase 5d X1). Production passes
-/// stdin/stdout; tests pass in-memory pipes. ACP sessions map onto Teumi
-/// sessions lazily: `session/new` returns an opaque id; the first
-/// `session/prompt` creates the Teumi session, later prompts resume it.
+/// stdin/stdout; tests pass in-memory pipes. An ACP session is the Teumi session
+/// of the same id: `session/new` hands the id out, the first `session/prompt`
+/// saves the session under it (one that nothing was said in is not listed),
+/// and later prompts go on with it, in this process or another.
 ///
 /// Approvals: mutating tools in Ask mode raise `session/request_permission`
 /// against the editor (allow/deny once) — the safety gate survives the
@@ -765,6 +874,7 @@ pub(crate) async fn serve<R, W>(
     launch_dir: PathBuf,
     hub: Arc<AcpHub>,
     mut events: mpsc::UnboundedReceiver<RunEvent>,
+    mode_flagged: bool,
 ) -> anyhow::Result<()>
 where
     R: AsyncBufRead + Unpin,
@@ -794,6 +904,7 @@ where
         sessions: HashMap::new(),
         running: None,
         done: done_tx,
+        mode_flagged,
     };
     let mut lines = input.lines();
 
@@ -802,7 +913,7 @@ where
             line = lines.next_line() => {
                 let Some(line) = line? else { break };
                 if let Some(message) = parse_message(&line) {
-                    server.on_message(message);
+                    server.on_message(message).await;
                 }
             }
             Some(event) = events.recv() => server.on_event(event),
@@ -844,6 +955,7 @@ pub(crate) async fn run_acp(cli: &Cli, cfg: &config::Config) -> anyhow::Result<(
         cli.working_dir.clone(),
         hub,
         events,
+        cli.approval_flag().is_some(),
     )
     .await
 }
@@ -1235,6 +1347,7 @@ mod tests {
             launch_dir.to_path_buf(),
             hub,
             events,
+            true,
         ));
         Harness {
             to_server,

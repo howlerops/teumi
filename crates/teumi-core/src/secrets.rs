@@ -323,6 +323,12 @@ impl SessionStore for CleanStore {
             .await
     }
 
+    async fn create_session_as(&self, id: SessionId, title: &str) -> Result<SessionMeta> {
+        let clean = self.secrets.clean_text(title);
+        let title = clean.as_deref().unwrap_or(title);
+        self.inner.create_session_as(id, title).await
+    }
+
     async fn append(&self, id: SessionId, event: &SessionEvent) -> Result<()> {
         let clean = self.secrets.clean_event(event);
         self.inner.append(id, clean.as_ref().unwrap_or(event)).await

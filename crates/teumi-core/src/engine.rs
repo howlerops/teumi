@@ -1395,6 +1395,31 @@ impl Engine {
         task: &str,
         attachments: Vec<crate::Attachment>,
     ) -> Result<RunSummary> {
+        self.start_task(None, task, attachments).await
+    }
+
+    /// Run a task in the session `id`, which a client has the id of from the
+    /// start: it goes on when there is a conversation, and begins with this
+    /// task when there is none.
+    pub async fn run_task_in(&self, id: SessionId, task: &str) -> Result<RunSummary> {
+        match self.has_events(id).await {
+            true => self.run_task_resuming(id, task).await,
+            false => self.start_task(Some(id), task, Vec::new()).await,
+        }
+    }
+
+    /// Whether anything was said in the session `id`.
+    pub(crate) async fn has_events(&self, id: SessionId) -> bool {
+        self.store.event_count(id).await.is_ok_and(|n| n > 0)
+    }
+
+    /// A task in a new session: `id`, or one with an id of its own.
+    async fn start_task(
+        &self,
+        id: Option<SessionId>,
+        task: &str,
+        attachments: Vec<crate::Attachment>,
+    ) -> Result<RunSummary> {
         if task.trim().is_empty() {
             return Err(Error::Config(
                 "empty task".into(),
@@ -1407,13 +1432,17 @@ impl Engine {
             let (opts, goal) = team.map_err(|message| {
                 Error::Config(message, "usage: /team [N] <task>, N from 1 to 5".into())
             })?;
-            return self.run_team_in(None, &goal, opts).await;
+            return self.run_team_in(id, &goal, opts).await;
         }
         // A `/<name>` task naming a project command or a skill is expanded
         // here, so every client that submits the line gets it (V1).
         let expanded = self.expand_command(task).await;
         let task = expanded.as_deref().unwrap_or(task);
-        let meta = self.store.create_session(&session_title(task)).await?;
+        let title = session_title(task);
+        let meta = match id {
+            Some(id) => self.store.create_session_as(id, &title).await?,
+            None => self.store.create_session(&title).await?,
+        };
         self.store
             .append(
                 meta.id,
