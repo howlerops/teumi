@@ -653,7 +653,7 @@ All additive.
   `state` (`new`, `on`, `partly`, `changed`, `fixed`, `no`), `main` and
   `sign_in?` (the name of an MCP server that waits for the user's sign-in). The
   id `all` is every `main` row that is new, and `login:<name>` signs in to that
-  server in the browser. `Note`s on the way say how far it is. Effect: the `/sync` list, `text`
+  server in the browser; `login:` alone signs in to every server that waits. `Note`s on the way say how far it is. Effect: the `/sync` list, `text`
   above it, and the slash popup's `command_rows`.
 - A `Task` event for `/name args` holds the typed line, then
   `<skill name="...">` and the instructions, then `</skill>` as its last line.
@@ -835,7 +835,9 @@ All additive. `session_id` is absent before the first message of a client.
 - `Mcp { action: reconnect | login | logout | browser, name }` acts on the MCP
   servers; `name` is the server's, and for `browser` what the user typed
   (`on`, `chrome`, `playwright`, `off`, or empty to ask). `login` opens the
-  browser on the server's machine and waits for it. `Note`s tell how it goes; the
+  browser on the server's machine and waits for it; with an empty name it does so for
+  every server that waits for a sign-in, and answers with which work and why others
+  do not. `Note`s tell how it goes; the
   answer is a `Note` or an `Error`. Refused on every tunnel and share link, like
   `Reload`.
 - `Feedback { session_id?, text }` prepares feedback about Teumi and posts

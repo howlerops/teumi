@@ -569,8 +569,10 @@ enum McpAction {
         /// The resource URI to read.
         uri: String,
     },
-    /// Sign in to a configured server with a `url`, in the browser.
-    Login { name: String },
+    /// Sign in to a server with a `url` in the browser. Without a name: to
+    /// every server that waits for a sign-in, one after another; the list at
+    /// the end says which work, and why the others do not.
+    Login { name: Option<String> },
     /// Forget that sign-in.
     Logout { name: String },
     /// Trust a project MCP server (`.mcp.json` or `.cursor/mcp.json`) for the
@@ -1350,7 +1352,10 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     }
 
     if let Some(Command::Sync { all }) = cli.command {
-        return sync::run(&working_dir, all);
+        sync::run(&working_dir, all)?;
+        // Brought in is not yet running: say so here, not in the next task.
+        mcp_admin::print_stand(&working_dir, &[], !all).await;
+        return Ok(());
     }
 
     // `teumi mcp add <preset>` — writes a preset server entry to config.toml.
@@ -1366,10 +1371,14 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
 
     match &cli.command {
         Some(Command::Mcp {
-            action: McpAction::Login { name },
+            action: McpAction::Login { name: None },
+        }) => return mcp_admin::run_login_all(&cli.working_dir).await,
+        Some(Command::Mcp {
+            action: McpAction::Login { name: Some(name) },
         }) => {
             let say: teumi_server::Say = Arc::new(|text| println!("{text}"));
-            println!("{}", mcp_admin::login(&cli.working_dir, name, say).await?);
+            let (_, text) = mcp_admin::login(&cli.working_dir, name, say).await?;
+            println!("{text}");
             return Ok(());
         }
         Some(Command::Mcp {
@@ -3161,6 +3170,10 @@ impl McpStart {
         let mut tools = Vec::new();
         let others = set.upgrade().map_or(0, |set| set.tools().len());
         row.state = self.state(connected, others, &mut tools);
+        if let teumi_core::McpState::Ready { tokens, .. } = &row.state {
+            tracing::info!(server = %self.name, tools = tools.len(), schema_tokens = tokens,
+                "mcp server ready");
+        }
         row.signed_in = self.server.url.as_deref().is_some_and(|url| {
             mcp_sign_ins().is_some_and(|store| store.load(&self.name, url).is_some())
         });
@@ -3218,8 +3231,6 @@ impl McpStart {
                 ),
             };
         }
-        tracing::info!(server = %self.name, tools = tools.len(), schema_tokens = total,
-            "mcp server ready");
         let names = tools.iter().map(|t| t.name.clone()).collect();
         joined.extend(tools.into_iter().map(|info| {
             let tool = teumi_mcp::McpTool::new(Arc::clone(&handle), &self.name, info);

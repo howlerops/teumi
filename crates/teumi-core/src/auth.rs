@@ -1675,6 +1675,44 @@ pub mod oauth {
         await_callback(v4, v6, expected_state, CALLBACK_TIMEOUT).await
     }
 
+    /// The address the browser comes back to, held from the moment that it is
+    /// named to the server: no other sign-in on this machine gets it.
+    pub struct Callback {
+        pub port: u16,
+        v4: tokio::net::TcpListener,
+        v6: Option<tokio::net::TcpListener>,
+    }
+
+    impl Callback {
+        /// On `port`, or on the first free one of the callback range.
+        pub async fn hold(port: Option<u16>) -> anyhow::Result<Self> {
+            let ports = match port {
+                Some(port) => port..=port,
+                None => CALLBACK_PORT..=CALLBACK_PORT + 39,
+            };
+            for port in ports {
+                if let Ok((v4, v6)) = bind_callback_listeners(port).await {
+                    return Ok(Self { port, v4, v6 });
+                }
+            }
+            Err(anyhow!("no free port for the browser to come back to"))
+        }
+
+        /// The code that the browser brings back for `state`, after `open_url`
+        /// was opened in it.
+        pub async fn wait(
+            self,
+            state: &str,
+            open_url: Option<&str>,
+            limit: std::time::Duration,
+        ) -> anyhow::Result<String> {
+            if let Some(url) = open_url {
+                super::open_browser(url);
+            }
+            await_callback(self.v4, self.v6, state, limit).await
+        }
+    }
+
     /// How long the browser has to complete sign-in before the listener
     /// gives up. Stray or invalid requests never end the wait early.
     pub const CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);

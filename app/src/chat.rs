@@ -2276,7 +2276,7 @@ pub fn note_expired(text: &str, since: Instant, now: Instant) -> bool {
     if text.starts_with(teumi_view::LOOP_DONE) || text.starts_with(teumi_view::LOOP_ENDED) {
         return false;
     }
-    let ttl = if text.contains("https://") || text.contains("/mcp login ") {
+    let ttl = if text.contains("https://") || text.contains("/mcp login") {
         LINK_NOTE_TTL
     } else {
         // A long note takes longer to read.

@@ -149,19 +149,6 @@ impl Lineup {
         self.start.iter().find(|server| server.name == name)
     }
 
-    /// The servers brought in with an address and neither a key nor a sign-in.
-    pub fn without_sign_in(&self) -> Vec<String> {
-        let store = TokenStore::default_store().ok();
-        let open = |start: &&McpStart| {
-            let headers = start.server.headers.iter().flatten();
-            let url = start.server.url.as_deref();
-            let load = |url| store.as_ref()?.load(&start.name, url);
-            start.from_project && headers.count() == 0 && url.is_some_and(|url| load(url).is_none())
-        };
-        let names = self.start.iter().filter(open);
-        names.map(|start| start.name.clone()).collect()
-    }
-
     /// What to say when there is no `name` that starts.
     pub fn missing(&self, name: &str) -> String {
         let out = self.out.iter().find(|server| server.name == name);

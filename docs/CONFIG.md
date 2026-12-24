@@ -603,8 +603,10 @@ that name another agent's tools (`TodoWrite`, `mcp__plugin_x_jira__search`) get 
 note with Teumi's names for them.
 
 A sign-in in the browser is the one thing that does not come over: the other
-agent keeps it to itself. `/sync` says which server waits for yours and has a row
-that starts it, the app names such servers once when it starts, and `/reload`
+agent keeps it to itself, and two programs that renew one sign-in can sign each
+other out. `/sync` says which server waits for yours and has a row that starts it,
+and with several one row for all of them, one after another; `teumi mcp login` does
+the same. `teumi sync` ends with how each server stands. The app names such servers once when it starts, and `/reload`
 names every server that is left out, with the reason and the next step. The model
 is told the same, so it says so instead of looking for another way.
 
@@ -614,7 +616,10 @@ that share a name, `/sync` lets you pick the one to use.
 
 What only the other tool can run is left out, with the reason in its row:
 WebSocket servers, servers that get their key from a program, extensions of pi,
-hooks. So is a server whose `${NAME}` is not set where Teumi was started.
+hooks. So is a server whose `${NAME}` is not set where Teumi was started. A variable
+from `env` in Claude Code's settings and a Cursor `envFile` count as set. An app of
+your own that a server is signed in to with (`oauth.clientId`) comes along, but not
+one that belongs to the other tool.
 
 Your own commands are markdown files too, `~/.teumi/commands/<name>.md`, for
 every repository. `$ARGUMENTS` is what you type after the command, and `$1` to
@@ -648,7 +653,10 @@ and kept off the prompt until found with `tool_search`.
 | `env` | table | `{}` | Extra environment variables for the child process. |
 | `url` | string | required for HTTP | Streamable HTTP endpoint, for example `https://host/mcp`. Replies may be JSON or SSE. |
 | `headers` | table of strings | `{}` | Request headers for an HTTP server. Values may contain `${NAME}`, expanded at connect time. An unset or empty variable is an error. The error names the server, never a value. |
-| `oauth_client_id` | string | registered by itself | The client id `teumi mcp login` uses, for a server that does not register clients. Its redirect address is `http://127.0.0.1:<port>/callback`. |
+| `oauth_client_id` | string | registered by itself | The id of an app of your own at the server's maker, for a server that lets in only apps registered there beforehand. |
+| `oauth_client_secret` | string | none | That app's secret, if it has one, as `${NAME}`. |
+| `oauth_redirect` | string | `http://127.0.0.1:54545/callback` with an app of your own | The redirect address that app is registered with, for one that has another: `http://localhost:<port>/callback` or `http://127.0.0.1:<port>/callback`. Teumi uses exactly this one, and says so when another program holds the port. |
+| `oauth_scope` | string | all the server offers | The scopes to ask for, with spaces between them. |
 | `type` | string | none | `"sse"` for a server that only has the HTTP+SSE transport from before Streamable HTTP. |
 | `max_schema_tokens` | integer | none | The server is refused if the schemas of its tools exceed this many estimated tokens. Without it, a server above 20000 is refused only when the MCP servers would have more than 100 tools together: the model reads a schema when it looks the tool up, but providers limit the number of tools. |
 
@@ -663,10 +671,45 @@ headers = { Authorization = "Bearer ${TEUMI_MCP_TOKEN}" }
 `TEUMI_MCP_TOKEN` is an example name chosen by you. The binary does not read it.
 
 A server that answers 401 and has no `Authorization` header here wants a sign-in:
-`/mcp login <name>` in the app or `teumi mcp login <name>` opens the browser
-(OAuth 2.1 with PKCE). The tokens go to `~/.teumi/auth/mcp/<name>.json`, readable
+`/mcp login` in the app or `teumi mcp login` opens the browser (OAuth 2.1 with
+PKCE) for each server that waits, one after another. One that does not work does
+not stop the others: say no in the browser, or let two and a half minutes go by,
+and the next one follows. The end is a list of the servers that work, and of the
+others with the reason. `login <name>` signs in to one. The tokens go to `~/.teumi/auth/mcp/<name>.json`, readable
 by you only, are renewed by themselves, and are sent only to the `url` they were
 given for. `logout` removes them from this machine.
+
+#### A server that lets in only registered apps, such as Slack
+
+Teumi registers itself where a server allows that. Slack does not: it lets in a
+Slack app of your own workspace, which you make once. (Claude Code and Cursor have
+apps of their own there. Teumi does not sign in with theirs: Slack and your admin
+would take it for them.) From
+[Slack's guide](https://docs.slack.dev/ai/slack-mcp-server/connect-to-harnesses):
+
+1. At <https://api.slack.com/apps>, create an app in your workspace, or open one
+   you have. It has to be an internal app or one from Slack's Marketplace.
+2. Under **Agents**, turn on **Slack Model Context Protocol (MCP) Server**.
+3. Under **OAuth & Permissions**, add the redirect URL
+   `http://127.0.0.1:54545/callback`, and the user token scopes for what the agent
+   may do ([the list by tool](https://docs.slack.dev/ai/slack-mcp-server/)).
+4. Under **Basic Information**, copy the client id and the client secret. Put the
+   secret into `~/.config/teumi/env`, which Teumi reads at each start and only you
+   can read, as `export SLACK_CLIENT_SECRET=...`, and the rest into config.toml:
+
+   ```toml
+   [mcp.servers.slack]
+   url = "https://mcp.slack.com/mcp"
+   oauth_client_id = "<client id>"
+   oauth_client_secret = "${SLACK_CLIENT_SECRET}"
+   ```
+
+5. Start Teumi again and run `/mcp login slack`. A workspace that approves its
+   apps asks an admin first.
+
+When Slack's page says that the redirect address does not match, the one in the app
+is not the one Teumi uses: make them the same, or set `oauth_redirect`. When it
+refuses a scope, name the app's own in `oauth_scope`.
 
 The servers start at the same time. One that does not start, wants a sign-in or
 costs too many tokens is left out with a note, and `/mcp` says why, with the last

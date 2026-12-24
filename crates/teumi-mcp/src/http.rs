@@ -26,7 +26,7 @@
 use crate::oauth::{Bearer, TokenStore};
 use crate::MAX_LINE_BYTES;
 use anyhow::anyhow;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -221,11 +221,14 @@ impl HttpLink {
                 .send()
                 .await
                 .map_err(|e| transport_error(method, e))?;
-            let Some(bearer) = self
-                .bearer
-                .as_ref()
-                .filter(|_| response.status() == StatusCode::UNAUTHORIZED)
-            else {
+            let no = response.status() == StatusCode::UNAUTHORIZED;
+            if no && self.bearer.is_none() && self.headers.contains_key(AUTHORIZATION) {
+                return Err(anyhow!(
+                    "the server refused the Authorization header it is set up with (HTTP 401 for \
+                     `{method}`): the key in it is wrong or no longer valid"
+                ));
+            }
+            let Some(bearer) = self.bearer.as_ref().filter(|_| no) else {
                 return Ok(response);
             };
             // A token can end early: renew it once.

@@ -2268,6 +2268,8 @@ struct HubInner {
     provider_setup: Mutex<Option<teumi_protocol::ProviderSetupWire>>,
     /// The user was told which MCP servers do not run.
     mcp_trouble_told: std::sync::atomic::AtomicBool,
+    /// Why the last sign-in to an MCP server came to nothing, by its name.
+    mcp_not_signed_in: Mutex<std::collections::BTreeMap<String, String>>,
     /// Rebuilds the engine from the saved credentials (set by `teumi serve`).
     reloader: OnceLock<ProviderReloader>,
     /// The sessions this server holds, when it shares its sessions directory
@@ -2322,6 +2324,7 @@ impl SessionHub {
                 run_starter: OnceLock::new(),
                 provider_setup: Mutex::new(None),
                 mcp_trouble_told: Default::default(),
+                mcp_not_signed_in: Default::default(),
                 reloader: OnceLock::new(),
                 leases: Mutex::new(None),
                 wake_owner: Mutex::new(std::collections::HashSet::new()),
@@ -2353,13 +2356,21 @@ impl SessionHub {
         let _ = self.inner.workspace_reloader.set(reloader);
     }
 
-    /// Install what `/mcp login` and `/browser` do (first one wins).
     /// Whether nobody was told yet which MCP servers do not run; now they are.
     pub(crate) fn first_mcp_trouble(&self) -> bool {
         let told = &self.inner.mcp_trouble_told;
         !told.swap(true, std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Why the last sign-in to an MCP server came to nothing, by its name.
+    pub(crate) fn mcp_not_signed_in(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, String>> {
+        let failed = &self.inner.mcp_not_signed_in;
+        failed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Install what `/mcp login` and `/browser` do (first one wins).
     pub fn set_mcp_control(&self, control: crate::mcp::McpControl) {
         let _ = self.inner.mcp_control.set(control);
     }
