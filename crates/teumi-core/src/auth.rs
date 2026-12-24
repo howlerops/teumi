@@ -724,7 +724,7 @@ pub mod discovery {
     /// tempdir). Sign-ins Teumi already stores itself are skipped — a
     /// stored sign-in is "signed in", not "importable".
     pub fn find_existing_signins_in(home: &Path) -> Vec<DetectedSignin> {
-        find_existing_signins_with(home, claude_code_keychain)
+        find_existing_signins_with(home, || claude_code_keychain(KEYCHAIN_WAIT))
     }
 
     /// Scan under $HOME — the production entry point.
@@ -885,27 +885,62 @@ pub mod discovery {
     /// Claude Code stores its OAuth blob in the login keychain on macOS
     /// (service "Claude Code-credentials"). Reading the user's own item
     /// needs no prompt; a denied/locked keychain is a plain None.
-    #[cfg(target_os = "macos")]
-    fn claude_code_keychain() -> Option<String> {
-        let mut security = std::process::Command::new("security");
-        security.args([
-            "find-generic-password",
-            "-s",
-            "Claude Code-credentials",
-            "-w",
-        ]);
-        output_within(security, KEYCHAIN_WAIT)
+    fn claude_code_keychain(limit: std::time::Duration) -> Option<String> {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        match in_keychain("security", limit) {
+            Kept::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// What another program keeps for itself.
+    pub enum Kept {
+        Text(String),
+        /// It is there, and this program was not let in.
+        Shut,
+        Nothing,
+    }
+
+    /// Claude Code's item, by the system's program `security`.
+    fn in_keychain(security: &str, limit: std::time::Duration) -> Kept {
+        let find = |more: &[&str], limit| {
+            let mut command = std::process::Command::new(security);
+            command.args(["find-generic-password", "-s", "Claude Code-credentials"]);
+            command.args(more);
+            output_within(command, limit)
+        };
+        // Whether there is one is told without asking the user.
+        match find(&["-w"], limit) {
+            Some(text) => Kept::Text(text),
+            None if find(&[], KEYCHAIN_WAIT).is_some() => Kept::Shut,
+            None => Kept::Nothing,
+        }
     }
 
     /// How long the keychain may take. A locked one asks the user first, and
     /// a server that starts looks here before it answers its window.
-    #[cfg(any(target_os = "macos", test))]
     const KEYCHAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+    /// How long it may take where nobody waits for it: long enough for the
+    /// user to answer the Keychain.
+    const KEYCHAIN_ANSWER: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// What Claude Code saved, its sign-ins to MCP servers among it: its
+    /// file, else its item in a Mac's Keychain, where macOS may ask the user.
+    /// It stays as it is. Never to be logged or shown.
+    pub fn claude_code_saved(home: &Path) -> Kept {
+        match read_file(&home.join(".claude").join(".credentials.json")) {
+            Some(text) => Kept::Text(text),
+            None if cfg!(target_os = "macos") => in_keychain("security", KEYCHAIN_ANSWER),
+            None => Kept::Nothing,
+        }
+    }
 
     /// What `command` prints, trimmed. `None` when it fails, prints nothing
     /// or is not done after `limit`; it is stopped then.
-    #[cfg(any(target_os = "macos", test))]
-    fn output_within(
+    pub fn output_within(
         mut command: std::process::Command,
         limit: std::time::Duration,
     ) -> Option<String> {
@@ -936,10 +971,6 @@ pub mod discovery {
         let text = String::from_utf8_lossy(&bytes).trim().to_string();
         (!text.is_empty()).then_some(text)
     }
-    #[cfg(not(target_os = "macos"))]
-    fn claude_code_keychain() -> Option<String> {
-        None
-    }
 
     #[cfg(test)]
     mod tests {
@@ -958,6 +989,29 @@ pub mod discovery {
             let limit = std::time::Duration::from_millis(100);
             assert_eq!(run(sh("exec sleep 20"), limit), None);
             assert!(started.elapsed().as_secs() < 10);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_keychain_that_does_not_let_teumi_in_is_told_from_an_empty_one() {
+            use super::Kept;
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = std::env::temp_dir().join(format!("teumi-keychain-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let said = |name: &str, script: &str| {
+                let file = dir.join(name);
+                std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+                let mode = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(&file, mode).unwrap();
+                super::in_keychain(file.to_str().unwrap(), super::KEYCHAIN_WAIT)
+            };
+            // The arguments: find-generic-password -s <service> [-w].
+            let open = said("open", "[ \"$4\" = -w ] && echo saved || echo item");
+            assert!(matches!(open, Kept::Text(text) if text == "saved"));
+            let shut = said("shut", "[ \"$4\" = -w ] && exit 128 || echo item");
+            assert!(matches!(shut, Kept::Shut));
+            assert!(matches!(said("none", "exit 44"), Kept::Nothing));
+            std::fs::remove_dir_all(dir).unwrap();
         }
 
         #[tokio::test]

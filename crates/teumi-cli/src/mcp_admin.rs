@@ -61,7 +61,7 @@ pub fn control(working_dir: PathBuf) -> McpControl {
 }
 
 /// Whether it has a key of its own, and a sign-in would not count.
-fn has_key(server: &McpServerConfig) -> bool {
+pub(crate) fn has_key(server: &McpServerConfig) -> bool {
     let mut headers = server.headers.iter().flatten();
     headers.any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
 }
@@ -128,12 +128,14 @@ async fn check(servers: Vec<McpStart>) -> Vec<McpServerStatus> {
     let mut asked = tokio::task::JoinSet::new();
     for (at, start) in servers.into_iter().enumerate() {
         asked.spawn(async move {
+            let loan = start.loan().await;
             let connect = crate::connect_mcp_server(&start.name, &start.server);
             let connected = tokio::time::timeout(CHECK, connect).await;
             let late = || format!("it did not answer within {} seconds", CHECK.as_secs());
             let connected = connected.unwrap_or_else(|_| Err(anyhow!(late())));
             let mut row = start.row();
             row.state = start.state(connected, 0, &mut Vec::new());
+            start.tell_sign_in(&mut row, &loan);
             (at, row)
         });
     }
@@ -211,13 +213,17 @@ pub async fn print_stand(dir: &Path, tried: &[(String, Option<String>)], remote:
     let width = width.unwrap_or(0);
     for row in &rows {
         let tried = tried.iter().find(|(name, _)| *name == row.name);
+        let note = |open: &str, close: &str| match row.note.is_empty() {
+            true => String::new(),
+            false => format!("{open}{}{close}", row.note),
+        };
         let words = match (&row.state, tried.and_then(|(_, why)| why.as_ref())) {
             (McpState::Ready { tools, .. }, _) => match tools.len() {
-                1 => "works, 1 tool".into(),
-                n => format!("works, {n} tools"),
+                1 => format!("works, 1 tool{}", note(", with ", "")),
+                n => format!("works, {n} tools{}", note(", with ", "")),
             },
             (McpState::SignIn, Some(why)) => format!("no sign-in: {why}"),
-            (McpState::SignIn, None) => "wants a sign-in".into(),
+            (McpState::SignIn, None) => format!("wants a sign-in{}", note(" (", ")")),
             (McpState::Failed { reason }, _) => format!("does not start: {reason}"),
             _ => continue,
         };

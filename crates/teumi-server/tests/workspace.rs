@@ -213,6 +213,7 @@ async fn reload_hands_new_agents_and_tools_to_open_sessions() {
                 remote: false,
                 from_project: false,
                 signed_in: false,
+                note: String::new(),
                 state,
             };
             let ready = McpState::Ready {

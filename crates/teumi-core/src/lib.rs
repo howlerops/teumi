@@ -1661,6 +1661,9 @@ pub struct McpServerStatus {
     pub from_project: bool,
     /// The user signed in to it in the browser.
     pub signed_in: bool,
+    /// Another agent's sign-in that it uses (`Claude Code's sign-in`), or why
+    /// there is one that it does not. Empty with neither.
+    pub note: String,
     pub state: McpState,
 }
 

@@ -60,6 +60,7 @@ teumi sync --all   # bring in everything new
 
 - Skills, commands and agents become links, so a change over there counts here too. Your own ones with the same name stay.
 - MCP servers stay in the other tool's file, with their keys. If one is later started in another way, it waits for a new yes from you.
+- `teumi sync --sign-ins on` lets Teumi use the MCP sign-ins that Claude Code and oh my pi saved. It only reads them, so neither gets signed out.
 - Taking something out removes only the link.
 
 What only the other tool can run is left out, and its row says why. Claude Code plugins aren't part of "everything new", so pick those one by one.

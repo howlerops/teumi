@@ -111,6 +111,7 @@ fn join(
         name: server.name,
         from_project: true,
         signed_in: false,
+        note: String::new(),
         state: McpState::Same { name },
     };
     second.into_iter().map(status).collect()

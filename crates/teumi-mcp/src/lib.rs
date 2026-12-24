@@ -18,6 +18,7 @@
 //! at connect time (`McpToolInfo::schema_tokens`) so opt-in servers pay their
 //! way visibly — no silent prompt fattening.
 
+pub mod borrowed;
 mod http;
 pub mod oauth;
 mod sse;

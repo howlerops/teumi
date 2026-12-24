@@ -9,11 +9,13 @@
 //! together with the server's url: a config entry that points somewhere else
 //! later never gets them.
 
+use crate::borrowed::{Lenders, Loan};
 use anyhow::{anyhow, bail, Context};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use teumi_core::auth::oauth as shared;
 
@@ -53,11 +55,16 @@ impl std::fmt::Debug for Tokens {
 #[derive(Clone, Debug)]
 pub struct TokenStore {
     dir: PathBuf,
+    /// The sign-ins of other agents, when the user lets Teumi use them.
+    lenders: Option<Arc<Lenders>>,
 }
 
 impl TokenStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            lenders: None,
+        }
     }
 
     /// Beside Teumi's own sign-ins.
@@ -65,6 +72,24 @@ impl TokenStore {
         let file = shared::auth_file()?;
         let dir = file.parent().unwrap_or(Path::new("."));
         Ok(Self::new(dir.join("mcp")))
+    }
+
+    /// With what the user's other agents saved, for a server that has no
+    /// sign-in of its own here.
+    pub fn with_lenders(self, lenders: Arc<Lenders>) -> Self {
+        Self {
+            lenders: Some(lenders),
+            ..self
+        }
+    }
+
+    /// What another agent has for `server`, when Teumi has no sign-in to it.
+    /// It may take a while: see [`Lenders::find`].
+    pub fn loan(&self, server: &str, url: &str, refused: Option<&str>) -> Loan {
+        match &self.lenders {
+            Some(lenders) if self.load(server, url).is_none() => lenders.find(url, refused),
+            _ => Loan::None,
+        }
     }
 
     fn path(&self, server: &str) -> PathBuf {
@@ -104,7 +129,7 @@ impl TokenStore {
     }
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
@@ -576,7 +601,9 @@ impl Bearer {
     /// server just turned down.
     pub(crate) async fn token(&self, refused: Option<&str>) -> Option<String> {
         // Read every time: another window may have renewed it.
-        let tokens = self.store.load(&self.server, &self.url)?;
+        let Some(tokens) = self.store.load(&self.server, &self.url) else {
+            return self.borrowed(refused).await;
+        };
         let ends = |at: u64| at <= now() + RENEW_EARLY_SECS;
         let stale = refused.is_some_and(|token| token == tokens.access_token);
         if !stale && !tokens.expires_at.is_some_and(ends) {
@@ -588,6 +615,17 @@ impl Bearer {
                 tracing::warn!(server = %self.server, %error, "the MCP sign-in was not renewed");
                 (!stale).then_some(tokens.access_token)
             }
+        }
+    }
+
+    /// The token of another agent's sign-in, which is not renewed here.
+    async fn borrowed(&self, refused: Option<&str>) -> Option<String> {
+        self.store.lenders.as_ref()?;
+        let (this, refused) = (self.clone(), refused.map(str::to_string));
+        let find = move || this.store.loan(&this.server, &this.url, refused.as_deref());
+        match tokio::task::spawn_blocking(find).await.ok()? {
+            Loan::Token { token, .. } => Some(token),
+            _ => None,
         }
     }
 

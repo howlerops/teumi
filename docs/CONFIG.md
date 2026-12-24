@@ -602,13 +602,29 @@ files are read, and what comes over runs in Teumi. Skills, commands and agents
 that name another agent's tools (`TodoWrite`, `mcp__plugin_x_jira__search`) get a
 note with Teumi's names for them.
 
-A sign-in in the browser is the one thing that does not come over: the other
-agent keeps it to itself, and two programs that renew one sign-in can sign each
-other out. `/sync` says which server waits for yours and has a row that starts it,
+A sign-in in the browser does not come over by itself: the other agent keeps it,
+and two programs that renew one sign-in can sign each other out. `/sync` says which server waits for yours and has a row that starts it,
 and with several one row for all of them, one after another; `teumi mcp login` does
 the same. `teumi sync` ends with how each server stands. The app names such servers once when it starts, and `/reload`
 names every server that is left out, with the reason and the next step. The model
 is told the same, so it says so instead of looking for another way.
+
+With `teumi sync --sign-ins on`, or its row in `/sync`, Teumi uses the sign-ins to
+MCP servers that Claude Code and oh my pi saved (`[mcp] reuse_sign_ins = true`),
+for a server that has none of its own here:
+
+- They are only read, while they hold, and only for the address they were given
+  for. Teumi never renews one, so neither program gets signed out, and never
+  copies one to its own files. When one has run out, it works again once the other
+  program has renewed it, or `/mcp login <name>` gives Teumi one of its own.
+- `/sync`, `/mcp` and the list at the end of `teumi sync` say which server works
+  with whose sign-in, and why a saved one does not do.
+- On a Mac, Claude Code keeps them in the Keychain, and macOS may ask you whether
+  Teumi may look. oh my pi has a database, which the system's `sqlite3` reads;
+  without that program, or when the database is encrypted, its sign-ins stay out.
+- Slack is left out, and so is any server where the sign-in belongs to an app of
+  the other program's maker: an admin who let that program in did not let in Teumi.
+- `teumi sync --sign-ins off` ends it.
 
 A server that two agents have under two names (`atlassian` and `jira`, one
 address) runs once, with one sign-in, and answers to both names. Of two servers
@@ -639,6 +655,12 @@ model, mode and any rules it was given; a run in progress ends with what it
 started with. If the config does not parse, nothing changes. A server that
 takes longer than ten seconds joins when it is ready. Rules files, `AGENTS.md`, skills and project commands need no reload:
 they are read at every task.
+
+## `[mcp]`
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `reuse_sign_ins` | bool | `false` | Use the sign-ins to MCP servers that Claude Code and oh my pi saved, where Teumi has none of its own. They are only read, never renewed or copied. `/sync` and `teumi sync --sign-ins on` or `off` set it. |
 
 ## `[mcp.servers.<name>]`
 

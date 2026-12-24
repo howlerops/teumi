@@ -119,12 +119,18 @@ fn stands(row: &mut SyncRow, servers: &[McpServerStatus], failed: &BTreeMap<Stri
     }
     let server = servers.iter().find(|server| server.name == name);
     let what = match server.map(|server| &server.state) {
-        Some(McpState::Ready { .. }) => return,
+        Some(McpState::Ready { .. }) => match server.map(|server| server.note.as_str()) {
+            None | Some("") => return,
+            Some(note) => format!("works with {note}"),
+        },
         Some(McpState::SignIn) => {
             row.sign_in = name.to_string();
             match failed.get(name) {
                 Some(why) => format!("needs your sign-in; the last one did not work: {why}"),
-                None => "needs your sign-in".to_string(),
+                None => match server.map(|server| server.note.as_str()) {
+                    None | Some("") => "needs your sign-in".to_string(),
+                    Some(note) => format!("needs your sign-in: {note}"),
+                },
             }
         }
         Some(McpState::Starting) => "starting".into(),
