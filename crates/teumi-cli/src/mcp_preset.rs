@@ -91,16 +91,17 @@ pub fn with_preset(
         return Ok((text, Written::Added));
     }
 
-    let mut table = table;
-    let servers = table
-        .get_mut("mcp")
-        .and_then(Value::as_table_mut)
-        .and_then(|m| m.get_mut("servers"))
-        .and_then(Value::as_table_mut)
-        .ok_or_else(|| "`mcp.servers` is not a table in config.toml".to_string())?;
-    servers.insert(preset.name.to_string(), Value::Table(preset_table(preset)));
-    let text =
-        toml::to_string_pretty(&table).map_err(|e| format!("cannot serialize config.toml: {e}"))?;
+    let text = teumi_server::config_file::edit_text(existing, |table| {
+        let servers = table
+            .get_mut("mcp")
+            .and_then(Value::as_table_mut)
+            .and_then(|m| m.get_mut("servers"))
+            .and_then(Value::as_table_mut)
+            .ok_or_else(|| anyhow!("`mcp.servers` is not a table in config.toml"))?;
+        servers.insert(preset.name.to_string(), Value::Table(preset_table(preset)));
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
     verify(&text, preset)?;
     Ok((text, Written::Replaced))
 }

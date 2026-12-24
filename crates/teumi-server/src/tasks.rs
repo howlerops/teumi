@@ -359,6 +359,7 @@ pub async fn create_task(
             meta.id,
             &teumi_core::SessionEvent::Task {
                 text: title.to_string(),
+                attachments: Vec::new(),
             },
         )
         .await?;
@@ -491,7 +492,7 @@ pub fn persist_router_toml(
     strong_fallback: Option<&str>,
 ) -> Result<()> {
     let _ = (cheap_fallback, strong_fallback); // fallback keys land with the tier-fallback config surface
-    edit_config_toml(&config_toml_path()?, |table| {
+    crate::config_file::edit_file(&config_toml_path()?, |table| {
         let router = table
             .entry("router")
             .or_insert_with(|| toml::Value::Table(Default::default()));
@@ -515,7 +516,7 @@ pub fn persist_default_model_toml(model: &str, provider: &str) -> Result<()> {
 
 /// [`persist_default_model_toml`] for an explicit file.
 pub fn persist_default_model_at(path: &Path, model: &str, provider: &str) -> Result<()> {
-    edit_config_toml(path, |table| {
+    crate::config_file::edit_file(path, |table| {
         table.insert(
             "default_model".into(),
             toml::Value::String(model.to_string()),
@@ -560,7 +561,7 @@ pub fn persist_hidden_skills(names: &[String]) -> Result<()> {
 
 /// [`persist_hidden_skills`] for an explicit file.
 pub fn persist_hidden_skills_at(path: &Path, names: &[String]) -> Result<()> {
-    edit_config_toml(path, |table| {
+    crate::config_file::edit_file(path, |table| {
         let skills = table
             .entry("skills")
             .or_insert_with(|| toml::Value::Table(Default::default()));
@@ -577,48 +578,6 @@ pub fn persist_hidden_skills_at(path: &Path, names: &[String]) -> Result<()> {
 fn config_toml_path() -> Result<PathBuf> {
     teumi_core::brand::config_file(dirs::home_dir().as_deref())
         .ok_or_else(|| anyhow!("cannot resolve the config directory"))
-}
-
-/// Read-modify-write one config.toml. Every key `edit` does not touch is
-/// kept. The result is written to a sibling temp file and renamed over the
-/// original, so a crash never leaves a half-written config. A file that
-/// exists but does not parse is an error: it is never overwritten.
-pub fn edit_config_toml(
-    path: &Path,
-    edit: impl FnOnce(&mut toml::value::Table) -> Result<()>,
-) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let existing = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(err) => return Err(err.into()),
-    };
-    let mut value: toml::Value = if existing.trim().is_empty() {
-        toml::Value::Table(Default::default())
-    } else {
-        toml::from_str(&existing).with_context(|| {
-            format!(
-                "{} is not valid TOML; fix or move it before saving defaults",
-                path.display()
-            )
-        })?
-    };
-    let table = value
-        .as_table_mut()
-        .ok_or_else(|| anyhow!("{} is not a TOML table", path.display()))?;
-    edit(table)?;
-    let rendered = toml::to_string_pretty(&value)?;
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| anyhow!("config path has no file name"))?
-        .to_string_lossy()
-        .into_owned();
-    let tmp = path.with_file_name(format!("{file_name}.tmp"));
-    std::fs::write(&tmp, rendered)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
 }
 
 #[cfg(test)]
