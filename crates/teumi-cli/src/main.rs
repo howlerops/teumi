@@ -3162,6 +3162,10 @@ impl McpStart {
         let mut tools = Vec::new();
         let others = set.upgrade().map_or(0, |set| set.tools().len());
         row.state = self.state(connected, others, &mut tools);
+        if let teumi_core::McpState::Ready { tokens, .. } = &row.state {
+            tracing::info!(server = %self.name, tools = tools.len(), schema_tokens = tokens,
+                "mcp server ready");
+        }
         row.signed_in = self.server.url.as_deref().is_some_and(|url| {
             mcp_sign_ins().is_some_and(|store| store.load(&self.name, url).is_some())
         });
@@ -3219,8 +3223,6 @@ impl McpStart {
                 ),
             };
         }
-        tracing::info!(server = %self.name, tools = tools.len(), schema_tokens = total,
-            "mcp server ready");
         let names = tools.iter().map(|t| t.name.clone()).collect();
         joined.extend(tools.into_iter().map(|info| {
             let tool = teumi_mcp::McpTool::new(Arc::clone(&handle), &self.name, info);

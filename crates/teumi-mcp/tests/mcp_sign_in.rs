@@ -311,6 +311,6 @@ async fn an_app_of_the_users_own_gets_in_where_none_is_registered() {
     let limit = std::time::Duration::from_millis(50);
     let error = sign_in.finish_within(&store, false, limit).await;
     let error = error.unwrap_err().to_string();
-    assert!(error.contains("did not come back"), "{error}");
+    assert!(error.contains("timed out"), "{error}");
     std::fs::remove_dir_all(dir).unwrap();
 }

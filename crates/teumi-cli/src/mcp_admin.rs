@@ -168,6 +168,14 @@ pub async fn login_all(dir: &Path, say: Say) -> anyhow::Result<Vec<(String, Opti
             ));
         };
         let failed = sign_in(start, Some(ONE_OF_SEVERAL), tell).await.err();
+        if failed.is_some() {
+            say(format!(
+                "{} of {}: no sign-in to {}, the end says why",
+                i + 1,
+                servers.len(),
+                start.name
+            ));
+        }
         done.push((start.name.clone(), failed.map(|e| format!("{e:#}"))));
     }
     Ok(done)

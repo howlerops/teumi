@@ -333,7 +333,7 @@ pub struct SignIn {
     /// the app has to allow. Its page says no when it does not, and nobody
     /// tells Teumi.
     pub comes_back_to: Option<String>,
-    port: u16,
+    callback: shared::Callback,
     state: String,
     verifier: String,
     redirect: String,
@@ -353,21 +353,22 @@ impl SignIn {
                 make_an_app(server)
             );
         }
-        let (port, redirect) = match (&app.redirect, &app.id) {
-            (Some(redirect), _) => (redirect_port(redirect)?, redirect.clone()),
-            // An app is registered with one address: another port is refused.
-            (None, Some(_)) => (shared::CALLBACK_PORT, usual_redirect()),
-            (None, None) => {
-                let port = shared::probe_callback_port();
-                (port, format!("http://127.0.0.1:{port}/callback"))
-            }
-        };
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
-            bail!(
-                "the browser has to come back to {redirect}, and another program uses port \
-                 {port}: close that one and try again"
-            );
-        }
+        // An app is registered with one address: another port is refused.
+        let redirect = app.redirect.clone();
+        let redirect = redirect.or_else(|| app.id.is_some().then(usual_redirect));
+        let port = redirect.as_deref().map(redirect_port).transpose()?;
+        let callback =
+            shared::Callback::hold(port)
+                .await
+                .map_err(|error| match (&redirect, port) {
+                    (Some(redirect), Some(port)) => anyhow!(
+                    "the browser has to come back to {redirect}, and another program uses port \
+                     {port}: close that one and try again"
+                ),
+                    _ => error,
+                })?;
+        let redirect =
+            redirect.unwrap_or_else(|| format!("http://127.0.0.1:{}/callback", callback.port));
         let (client_id, client_secret) = match (&app.id, &endpoints.register) {
             (Some(id), _) => {
                 let secret = app.secret.as_deref().map(|secret| {
@@ -406,7 +407,7 @@ impl SignIn {
             url: url.to_string(),
             open: open.into(),
             comes_back_to: app.id.is_some().then(|| redirect.clone()),
-            port,
+            callback,
             state,
             verifier,
             redirect,
@@ -431,10 +432,7 @@ impl SignIn {
         limit: Duration,
     ) -> anyhow::Result<()> {
         let open = open_browser.then_some(self.open.as_str());
-        let back = shared::wait_for_callback(self.port, &self.state, open);
-        let code = tokio::time::timeout(limit, back)
-            .await
-            .map_err(|_| anyhow!("the browser did not come back within {}", spoken(limit)))??;
+        let code = self.callback.wait(&self.state, open, limit).await?;
         let mut form = vec![
             ("grant_type", "authorization_code"),
             ("code", &code),
@@ -459,13 +457,6 @@ impl SignIn {
             expires_at: None,
         };
         store.save(&self.server, &with_answer(tokens, &answer)?)
-    }
-}
-
-fn spoken(time: Duration) -> String {
-    match time.as_secs() {
-        secs if secs >= 120 => format!("{} minutes", secs / 60),
-        secs => format!("{secs} seconds"),
     }
 }
 

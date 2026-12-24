@@ -428,10 +428,20 @@ impl McpServerHandle {
         secrets.extend(args.iter().filter(|a| !a.contains('/')).map(String::as_str));
         let said = said.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let said = reason_in(&said, &secrets);
-        Err(match said.is_empty() {
-            true => error,
-            false => anyhow::anyhow!("{error}. It says: {said}{}", withheld(&said, env)),
-        })
+        if said.is_empty() {
+            return Err(error);
+        }
+        // That a pipe broke says nothing next to its own words.
+        let text = error.to_string();
+        let ended = text.contains("Broken pipe") || text.contains("closed its stdout");
+        let what = match ended {
+            true => format!("MCP server `{server_name}` ended at its start"),
+            false => text,
+        };
+        Err(anyhow::anyhow!(
+            "{what}. It says: {said}{}",
+            withheld(&said, env)
+        ))
     }
 
     /// Connect to a Streamable HTTP MCP endpoint, run the initialize
