@@ -902,6 +902,7 @@ mod tests {
         vec![
             SessionEvent::Task {
                 text: "add a feature".into(),
+                attachments: Vec::new(),
             },
             SessionEvent::Message {
                 parent_id: None,
@@ -1281,7 +1282,13 @@ mod tests {
         let ghost = Uuid::new_v4();
 
         let err = store
-            .append(ghost, &SessionEvent::Task { text: "x".into() })
+            .append(
+                ghost,
+                &SessionEvent::Task {
+                    text: "x".into(),
+                    attachments: Vec::new(),
+                },
+            )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("unknown session"), "{err}");
@@ -1302,7 +1309,7 @@ mod tests {
         // Guard the wire format: serde tag "type" with snake_case variants.
         let task = json!({"type": "task", "text": "x"});
         let parsed: SessionEvent = serde_json::from_value(task).unwrap();
-        assert!(matches!(parsed, SessionEvent::Task { text } if text == "x"));
+        assert!(matches!(parsed, SessionEvent::Task { text, .. } if text == "x"));
     }
     #[tokio::test]
     async fn delete_removes_session_files() {
@@ -1310,7 +1317,13 @@ mod tests {
         let store = JsonlSessionStore::new(dir.path());
         let meta = store.create_session("doomed").await.unwrap();
         store
-            .append(meta.id, &SessionEvent::Task { text: "t".into() })
+            .append(
+                meta.id,
+                &SessionEvent::Task {
+                    text: "t".into(),
+                    attachments: Vec::new(),
+                },
+            )
             .await
             .unwrap();
         assert!(dir.path().join(format!("{}.jsonl", meta.id)).exists());
@@ -1351,7 +1364,13 @@ mod tests {
         let store = JsonlSessionStore::new(&root);
         let meta = store.create_session("private").await.unwrap();
         store
-            .append(meta.id, &SessionEvent::Task { text: "t".into() })
+            .append(
+                meta.id,
+                &SessionEvent::Task {
+                    text: "t".into(),
+                    attachments: Vec::new(),
+                },
+            )
             .await
             .unwrap();
 
@@ -1385,7 +1404,13 @@ mod tests {
         // A fresh instance (a new process, in effect) opens the session again.
         let reopened = JsonlSessionStore::new(&root);
         reopened
-            .append(meta.id, &SessionEvent::Task { text: "t".into() })
+            .append(
+                meta.id,
+                &SessionEvent::Task {
+                    text: "t".into(),
+                    attachments: Vec::new(),
+                },
+            )
             .await
             .unwrap();
 
@@ -1401,7 +1426,13 @@ mod tests {
         let store = JsonlSessionStore::new(&root);
         let meta = store.create_session("crashed").await.unwrap();
         store
-            .append(meta.id, &SessionEvent::Task { text: "t".into() })
+            .append(
+                meta.id,
+                &SessionEvent::Task {
+                    text: "t".into(),
+                    attachments: Vec::new(),
+                },
+            )
             .await
             .unwrap();
         // A writer that died between write and rename leaves its temp behind.
@@ -1477,7 +1508,10 @@ mod fork_lineage_tests {
     use teumi_core::{ForkOrigin, Message};
 
     fn task(text: &str) -> SessionEvent {
-        SessionEvent::Task { text: text.into() }
+        SessionEvent::Task {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
     }
 
     fn answer(text: &str) -> SessionEvent {
@@ -1506,7 +1540,7 @@ mod fork_lineage_tests {
         events
             .iter()
             .map(|e| match e {
-                SessionEvent::Task { text } => format!("task:{text}"),
+                SessionEvent::Task { text, .. } => format!("task:{text}"),
                 SessionEvent::Message { message, .. } => format!("msg:{}", message.content),
                 _ => "other".to_string(),
             })
@@ -1598,7 +1632,10 @@ mod fork_lineage_tests {
         JsonlSessionStore::new(dir.path())
             .save_approval_mode(id, ApprovalMode::Ask)
             .unwrap();
-        let task = SessionEvent::Task { text: "t".into() };
+        let task = SessionEvent::Task {
+            text: "t".into(),
+            attachments: Vec::new(),
+        };
         store.append(id, &task).await.unwrap();
         assert_eq!(store.saved_approval_mode(id), Some(ApprovalMode::Ask));
         let fork = store.fork_at(id, None).await.unwrap();
@@ -1634,7 +1671,10 @@ mod fork_lineage_tests {
         JsonlSessionStore::new(dir.path())
             .save_model_pick(id, Some(pick.clone()))
             .unwrap();
-        let task = SessionEvent::Task { text: "t".into() };
+        let task = SessionEvent::Task {
+            text: "t".into(),
+            attachments: Vec::new(),
+        };
         store.append(id, &task).await.unwrap();
         assert_eq!(store.saved_model_pick(id), Some(pick.clone()));
         let fork = store.fork_at(id, None).await.unwrap();

@@ -67,7 +67,7 @@ impl Week {
         self.spend.add(events);
         for event in events {
             match event {
-                SessionEvent::Task { text } => self.message(text),
+                SessionEvent::Task { text, .. } => self.message(text),
                 SessionEvent::Compaction { .. } => self.compactions += 1,
                 _ => {}
             }
@@ -357,6 +357,7 @@ mod tests {
             let id = format!("c{i}");
             events.push(SessionEvent::Task {
                 text: "Run the  release checks".into(),
+                attachments: Vec::new(),
             });
             events.push(SessionEvent::Message {
                 parent_id: None,
@@ -388,6 +389,7 @@ mod tests {
         store.append(agent, &events[0]).await.unwrap();
         let told = SessionEvent::Task {
             text: "[background command finished] Go on.".into(),
+            attachments: Vec::new(),
         };
         store.append(id, &told).await.unwrap();
 

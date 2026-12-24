@@ -1259,7 +1259,7 @@ async fn a_cloud_run_starts_with_its_task() {
     teumi_server::serve::wait_until_idle(&server.state, limit).await;
     let events = store.load(session).await.unwrap();
     assert!(
-        matches!(&events[0], teumi_core::SessionEvent::Task { text } if text == "check the build"),
+        matches!(&events[0], teumi_core::SessionEvent::Task { text, .. } if text == "check the build"),
         "{events:?}"
     );
     let all = store.list().await.unwrap();

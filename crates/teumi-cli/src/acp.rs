@@ -23,7 +23,7 @@
 //! Deliberately not yet: fs proxies (Teumi tools run locally in the session
 //! cwd), MCP-over-ACP passthrough.
 
-use crate::{build_agent_with, config, spawn_mcp_servers, AgentSinks, Cli};
+use crate::{begin_mcp_servers, build_agent_with, config, AgentSinks, Cli};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -781,7 +781,9 @@ where
 /// `teumi acp`: the agent is built from the same CLI config as every other
 /// front end, with the editor as the approver.
 pub(crate) async fn run_acp(cli: &Cli, cfg: &config::Config) -> anyhow::Result<()> {
-    let mcp = spawn_mcp_servers(cfg, &cli.working_dir).await;
+    // In the background, as in the app: an editor gives up on an agent that
+    // does not answer while a server is slow or hung.
+    let mcp = begin_mcp_servers(cfg, &cli.working_dir);
     let (hub, events) = AcpHub::new();
     let mut agent = build_agent_with(
         cli,

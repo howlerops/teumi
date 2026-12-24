@@ -2557,7 +2557,7 @@ impl AgentLog {
         }
         self.events.extend(events);
         for event in &mut self.events {
-            if let SessionEvent::Task { text } = event {
+            if let SessionEvent::Task { text, .. } = event {
                 *text = teumi_types::agent_task(text).to_string();
             }
         }
@@ -3642,7 +3642,7 @@ impl FoldState {
         // A persisted task echo settles its pending steer (the server
         // injects a steer as a `Task` event, same text): the pending echo
         // gives way to the committed row below, in transcript order.
-        if let SessionEvent::Task { text } = &event {
+        if let SessionEvent::Task { text, .. } = &event {
             let typed = teumi_types::typed_task(text);
             if let Some(index) = vm
                 .pending_steers
@@ -4532,6 +4532,7 @@ mod tests {
         let events = vec![
             SessionEvent::Task {
                 text: "read a.rs".into(),
+                attachments: Vec::new(),
             },
             assistant_with_calls("looking at the file", "call-1"),
             SessionEvent::ToolResult {
@@ -4575,6 +4576,7 @@ mod tests {
         let events = vec![
             SessionEvent::Task {
                 text: "edit a.rs".into(),
+                attachments: Vec::new(),
             },
             assistant_with_calls("making the change", "call-1"),
             SessionEvent::ToolResult {
@@ -4689,7 +4691,13 @@ mod tests {
             let line = ViewModelSnapshot::from_vm(vm).status_line;
             line.split(" · ").next().unwrap_or_default().to_string()
         };
-        fold.fold_event(&mut vm, SessionEvent::Task { text: "go".into() });
+        fold.fold_event(
+            &mut vm,
+            SessionEvent::Task {
+                text: "go".into(),
+                attachments: Vec::new(),
+            },
+        );
         assert_eq!(model_of(&vm), "configured", "no turn has picked yet");
         fold.fold_event(&mut vm, selected("cheap-model"));
         assert_eq!(model_of(&vm), "cheap-model");
@@ -4713,6 +4721,7 @@ mod tests {
             &mut vm,
             SessionEvent::Task {
                 text: "next".into(),
+                attachments: Vec::new(),
             },
         );
         assert_eq!(model_of(&vm), "configured", "a new run starts unpicked");
@@ -4789,7 +4798,10 @@ mod tests {
         let mut message = Message::assistant("editing");
         message.tool_calls = vec![edit_call];
         let events = vec![
-            SessionEvent::Task { text: "go".into() },
+            SessionEvent::Task {
+                text: "go".into(),
+                attachments: Vec::new(),
+            },
             SessionEvent::Message {
                 parent_id: None,
                 message,
@@ -4800,6 +4812,7 @@ mod tests {
             },
             SessionEvent::Task {
                 text: "next".into(),
+                attachments: Vec::new(),
             },
         ];
         let want: Vec<String> = ["- let a = 1;", "+ let a = 2;", "+ let b = 3;"]
@@ -5198,6 +5211,7 @@ mod tests {
             &mut vm,
             SessionEvent::Task {
                 text: "also check B".into(),
+                attachments: Vec::new(),
             },
         );
         assert_eq!(vm.pending_steers, vec!["and C".to_string()]);
@@ -5211,6 +5225,7 @@ mod tests {
             &mut vm,
             SessionEvent::Task {
                 text: "something else".into(),
+                attachments: Vec::new(),
             },
         );
         assert_eq!(vm.pending_steers, vec!["and C".to_string()]);

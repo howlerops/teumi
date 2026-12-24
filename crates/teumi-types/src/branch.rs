@@ -168,7 +168,10 @@ mod tests {
     use super::*;
 
     fn task(text: &str) -> SessionEvent {
-        SessionEvent::Task { text: text.into() }
+        SessionEvent::Task {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
     }
 
     fn back(at: u64) -> SessionEvent {
@@ -183,7 +186,7 @@ mod tests {
         events
             .iter()
             .filter_map(|e| match e {
-                SessionEvent::Task { text } => Some(text.as_str()),
+                SessionEvent::Task { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect()

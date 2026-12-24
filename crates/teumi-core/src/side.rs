@@ -155,6 +155,7 @@ impl Engine {
             _ => choice,
         };
         let (provider, model) = self.resolve_provider(&choice)?;
+        crate::engine::limit_images(&mut messages, &model, false);
         let response = provider
             .turn(Arc::new(TurnRequest {
                 model: model.clone(),

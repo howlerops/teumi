@@ -94,7 +94,7 @@ pub fn rewind_points(events: &[SessionEvent], working_dir: &Path) -> Vec<RewindP
     let mut points = Vec::new();
     let mut turn = 0;
     for (i, event) in events.iter().enumerate() {
-        let SessionEvent::Task { text } = event else {
+        let SessionEvent::Task { text, .. } = event else {
             continue;
         };
         if live.as_ref().is_some_and(|on| !on[i]) {
@@ -118,7 +118,7 @@ pub fn rewind_points(events: &[SessionEvent], working_dir: &Path) -> Vec<RewindP
             .events
             .iter()
             .filter_map(|&i| match &events[i] {
-                SessionEvent::Task { text } if is_typed(text) => {
+                SessionEvent::Task { text, .. } if is_typed(text) => {
                     Some(teumi_types::typed_task(text))
                 }
                 _ => None,
@@ -217,7 +217,7 @@ pub async fn rewind_to(
     let changed: Vec<String> = restores.iter().map(|r| r.path.clone()).collect();
     let mut out = Rewind {
         prompt: match &events[index] {
-            SessionEvent::Task { text } if scope.conversation => {
+            SessionEvent::Task { text, .. } if scope.conversation => {
                 Some(teumi_types::typed_task(text).to_string())
             }
             _ => None,
@@ -419,7 +419,7 @@ fn model_note(
         }
         (false, _) => {
             let place = match event {
-                SessionEvent::Task { text } => {
+                SessionEvent::Task { text, .. } => {
                     let line = teumi_types::typed_task(text).lines().next().unwrap_or("");
                     let short: String = line.chars().take(80).collect();
                     format!("before the message \"{short}\"")
@@ -613,7 +613,13 @@ mod tests {
         let store = InMemoryStore::default();
         let meta = store.create_session("t").await.unwrap();
         store
-            .append(meta.id, &SessionEvent::Task { text: "t".into() })
+            .append(
+                meta.id,
+                &SessionEvent::Task {
+                    text: "t".into(),
+                    attachments: Vec::new(),
+                },
+            )
             .await
             .unwrap();
         store
@@ -668,7 +674,13 @@ mod tests {
         let store = InMemoryStore::default();
         let meta = store.create_session("t").await.unwrap();
         store
-            .append(meta.id, &SessionEvent::Task { text: "t".into() })
+            .append(
+                meta.id,
+                &SessionEvent::Task {
+                    text: "t".into(),
+                    attachments: Vec::new(),
+                },
+            )
             .await
             .unwrap();
         // event 1 = the ToolResult that mutated the file
@@ -720,7 +732,13 @@ mod tests {
         let store = InMemoryStore::default();
         let meta = store.create_session("t").await.unwrap();
         store
-            .append(meta.id, &SessionEvent::Task { text: "t".into() })
+            .append(
+                meta.id,
+                &SessionEvent::Task {
+                    text: "t".into(),
+                    attachments: Vec::new(),
+                },
+            )
             .await
             .unwrap();
         // checkpoint at index 1 (before the tool result), tool result at 1,
@@ -798,7 +816,10 @@ mod rewind_to_tests {
         }
 
         async fn say(&self, text: &str) {
-            let event = SessionEvent::Task { text: text.into() };
+            let event = SessionEvent::Task {
+                text: text.into(),
+                attachments: Vec::new(),
+            };
             self.store.append(self.id, &event).await.unwrap();
         }
 
@@ -841,7 +862,7 @@ mod rewind_to_tests {
             teumi_types::branch::live_events(&events)
                 .iter()
                 .filter_map(|e| match e {
-                    SessionEvent::Task { text } => Some(text.clone()),
+                    SessionEvent::Task { text, .. } => Some(text.clone()),
                     _ => None,
                 })
                 .collect()
@@ -986,7 +1007,10 @@ mod fork_cut_tests {
     use crate::Message;
 
     fn task(text: &str) -> SessionEvent {
-        SessionEvent::Task { text: text.into() }
+        SessionEvent::Task {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
     }
 
     fn reply(text: &str) -> SessionEvent {

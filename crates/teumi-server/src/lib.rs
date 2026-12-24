@@ -26,6 +26,7 @@
 
 pub mod automations;
 pub mod cloud;
+pub mod config_file;
 pub mod dispatch;
 mod github;
 pub mod hub;

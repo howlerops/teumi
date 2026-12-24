@@ -38,7 +38,10 @@ mod tests {
     use teumi_types::Timestamp;
 
     fn task(text: &str) -> SessionEvent {
-        SessionEvent::Task { text: text.into() }
+        SessionEvent::Task {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
     }
 
     fn handed_off() -> SessionEvent {

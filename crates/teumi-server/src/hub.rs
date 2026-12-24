@@ -2707,8 +2707,8 @@ impl SessionHub {
                 .map(|handle| handle.approve_gate(ask.call, ask.agent))
                 .unwrap_or(false)
         }));
-        if let Some(dir) = working_dir {
-            config.working_dir = dir;
+        if let Some(tree) = working_dir {
+            config.working_dir = teumi_core::worktree::folder_in(&tree, &config.working_dir);
         }
         // Each session has its own switch (the template's is shared by
         // clone), and a mode saved with the session applies when stricter.

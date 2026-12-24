@@ -30,6 +30,7 @@ async fn export_writes_markdown_and_vacuum_keeps_a_pinned_session() {
     let gone = store.create_session("scratch").await.unwrap().id;
     let task = SessionEvent::Task {
         text: "plan it".into(),
+        attachments: Vec::new(),
     };
     let answer = SessionEvent::Message {
         parent_id: None,

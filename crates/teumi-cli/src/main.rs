@@ -5855,7 +5855,10 @@ mod tests {
         use teumi_core::{Message, ToolOutcome};
         let summary = "TASK: t\nDECISIONS: none\nEDITS: none\nOPEN ITEMS: none";
         let events = vec![
-            SessionEvent::Task { text: "t".into() },
+            SessionEvent::Task {
+                text: "t".into(),
+                attachments: Vec::new(),
+            },
             SessionEvent::Message {
                 parent_id: None,
                 message: Message::user("hello"),
@@ -5877,7 +5880,10 @@ mod tests {
         print_compaction_lines(&events, events.len(), 6);
         // A summary larger than the summarized text clamps at 0, never negative.
         let tiny = vec![
-            SessionEvent::Task { text: "t".into() },
+            SessionEvent::Task {
+                text: "t".into(),
+                attachments: Vec::new(),
+            },
             SessionEvent::Compaction {
                 summary: "x".repeat(4096),
                 summarized_events: 1,

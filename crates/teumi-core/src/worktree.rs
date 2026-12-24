@@ -27,6 +27,23 @@ pub fn path_for(main: &Path, id: &str) -> PathBuf {
     brand::project_path(main, Path::new("worktrees").join(id))
 }
 
+/// Where in the worktree at `tree` the work of a session in `dir` goes on. A
+/// worktree holds the whole repository: a session in its folder `app` means
+/// `app/src` when it says `src`. The top of the tree, when `dir` is the top
+/// itself, the folder is not in the commit, or `tree` is no worktree.
+pub fn folder_in(tree: &Path, dir: &Path) -> PathBuf {
+    let inside = || {
+        if !tree.join(".git").is_file() {
+            return None;
+        }
+        let root = dir.ancestors().find(|dir| dir.join(".git").exists())?;
+        let folder = dir.strip_prefix(root).ok()?;
+        let there = tree.join(folder);
+        (!folder.as_os_str().is_empty() && there.is_dir()).then_some(there)
+    };
+    inside().unwrap_or_else(|| tree.to_path_buf())
+}
+
 /// The directories that can hold worktrees of `main`: `.teumi/worktrees`
 /// (where new ones go) and the pre-rename `.modron/worktrees`.
 pub fn worktree_roots(main: &Path) -> [PathBuf; 2] {
@@ -943,5 +960,25 @@ mod team_tests {
         assert!(!branches(root).contains("team/aaaa1111"));
         assert!(team_dir(root, "bbbb2222").exists(), "disarmed guard keeps");
         assert!(branches(root).contains("team/bbbb2222"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_worktree_is_worked_in_where_the_session_stands() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, tree) = (dir.path().join("repo"), dir.path().join("tree"));
+        for folder in ["repo/.git", "repo/app/new", "tree/app"] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+        }
+        assert_eq!(folder_in(&tree, &repo.join("app")), tree, "no worktree");
+        std::fs::write(tree.join(".git"), "gitdir: x").unwrap();
+        assert_eq!(folder_in(&tree, &repo.join("app")), tree.join("app"));
+        assert_eq!(folder_in(&tree, &repo), tree);
+        assert_eq!(folder_in(&tree, &repo.join("app/new")), tree, "not in it");
+        assert_eq!(folder_in(&tree, dir.path()), tree, "no repository");
     }
 }
