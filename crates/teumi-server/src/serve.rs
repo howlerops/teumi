@@ -224,6 +224,9 @@ pub async fn wait_until_idle(state: &ServerState, limit: Option<Duration>) {
 /// as the app gives it before a kill.
 const APP_EXIT_GRACE: Duration = Duration::from_secs(2);
 
+/// How long background sub-agents get to write what they spent.
+const CHILD_EXIT_GRACE: Duration = Duration::from_millis(500);
+
 /// End the process after `grace` if it has not ended by itself: a tool stuck
 /// in a system call (a dead network mount) would keep a server alive that no
 /// window belongs to.
@@ -511,6 +514,7 @@ pub async fn run_serve(engine: Engine, options: &ServeOptions) -> anyhow::Result
     tokio::time::sleep(Duration::from_millis(50)).await;
     server.shutdown();
     server.state.hub.interrupt_all();
+    teumi_tools::settle_background_delegates(CHILD_EXIT_GRACE).await;
     server.state.hub.release_sessions();
     if let Some(path) = &server.unix_path {
         let _ = std::fs::remove_file(path);

@@ -1398,12 +1398,32 @@ pub struct TierFallbacks {
 #[derive(Clone, Debug)]
 pub struct BackgroundDelegate {
     pub label: String,
+    /// The session whose run started it. The map is shared by every session
+    /// of a server, and only this one pays.
+    pub lead: Option<SessionId>,
     pub status: BackgroundStatus,
-    /// What the child spent, until a parent run has charged it. Set when the
-    /// child settles (done, failed or killed); `delegate_status` takes it
-    /// when it reports the entry and returns it as the call's usage, so the
-    /// spend reaches the run's accounting exactly once.
+    /// What the child spent, set when it settles (done, failed or killed).
+    /// Its lead's log holds the same usage from then on; this copy is for the
+    /// totals and the USD cap of the lead's run, which takes it once, whether
+    /// or not anyone asks for the child's result.
     pub uncharged: Option<subagent::ChildSpend>,
+}
+
+/// In front of a document's name, the path under which `read` finds a document
+/// that came with a message of the session.
+pub const ATTACHMENT_PATH: &str = "attachment:";
+
+/// The text of the newest document called `name` in a session's log.
+pub fn document_in<'a>(events: &'a [SessionEvent], name: &str) -> Option<&'a str> {
+    events.iter().rev().find_map(|event| {
+        let SessionEvent::Task { attachments, .. } = event else {
+            return None;
+        };
+        attachments.iter().rev().find_map(|a| match a {
+            Attachment::Document { name: n, text } if n == name => Some(text.as_str()),
+            _ => None,
+        })
+    })
 }
 
 #[derive(Clone, Debug, Default)]

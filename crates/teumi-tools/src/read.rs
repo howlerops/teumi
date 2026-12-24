@@ -30,6 +30,14 @@ fn cap_line(line: &str) -> std::borrow::Cow<'_, str> {
     format!("{} … [line truncated at 64 KiB]", &line[..end]).into()
 }
 
+/// The text of a document the user attached to a message of this session, by
+/// name. After a compaction the conversation holds only its name.
+async fn attached_document(name: &str, ctx: &ToolCtx) -> Option<String> {
+    let (engine, session) = (ctx.engine.as_ref()?, ctx.session_id?);
+    let events = engine.store.load(session).await.ok()?;
+    teumi_core::document_in(&events, name).map(str::to_string)
+}
+
 /// Reads a UTF-8 text file and returns `cat -n`-style numbered lines
 /// (`     1\t<line>`). Output is routed through [`crate::reduce::reduce_output`]
 /// at 48KB.
@@ -77,6 +85,12 @@ impl Tool for ReadTool {
             .unwrap_or(MAX_LINES)
             .clamp(1, MAX_LINES);
         let line_hashes = opt_bool(&args, "line_hashes").unwrap_or(false);
+
+        if let Some(name) = raw_path.strip_prefix(teumi_core::ATTACHMENT_PATH) {
+            if let Some(text) = attached_document(name, ctx).await {
+                return Ok(numbered(&text, offset, limit, line_hashes, false));
+            }
+        }
 
         // Only regular files are opened (devices and FIFOs would hang or grow
         // without bound). Reads are capped at MAX_INPUT_BYTES in total; one
@@ -132,50 +146,62 @@ impl Tool for ReadTool {
             }
         };
 
-        // Lines are split like `str::lines` (LF or CRLF). Each line is capped
-        // at MAX_LINE_BYTES; a longer line is cut and marked, not an error.
-        let mut out = String::new();
-        let mut shown = 0usize;
-        let mut idx = 0usize;
-        for line in text.lines() {
-            idx += 1;
-            if idx < offset {
-                continue;
-            }
-            if shown >= limit {
-                break;
-            }
-            if line_hashes {
-                // Hash the full line; the display cap does not change the anchor.
-                out.push_str(&format!("{}:{}|{}\n", idx, line_hash(line), cap_line(line)));
-            } else {
-                out.push_str(&format!("{:>6}\t{}\n", idx, cap_line(line)));
-            }
-            shown += 1;
-        }
-        let input_note = if truncated {
-            format!(" (only the first {} MiB were read)", MAX_INPUT_BYTES >> 20)
-        } else {
-            String::new()
-        };
+        Ok(numbered(text, offset, limit, line_hashes, truncated))
+    }
+}
 
-        if shown == 0 {
-            let total = idx;
-            return Ok(ToolOutcome::ok(reduce_output(
+/// The lines of `text` that were asked for, numbered. `truncated` says that
+/// the file goes on after `text`.
+fn numbered(
+    text: &str,
+    offset: usize,
+    limit: usize,
+    line_hashes: bool,
+    truncated: bool,
+) -> ToolOutcome {
+    // Lines are split like `str::lines` (LF or CRLF). Each line is capped
+    // at MAX_LINE_BYTES; a longer line is cut and marked, not an error.
+    let mut out = String::new();
+    let mut shown = 0usize;
+    let mut idx = 0usize;
+    for line in text.lines() {
+        idx += 1;
+        if idx < offset {
+            continue;
+        }
+        if shown >= limit {
+            break;
+        }
+        if line_hashes {
+            // Hash the full line; the display cap does not change the anchor.
+            out.push_str(&format!("{}:{}|{}\n", idx, line_hash(line), cap_line(line)));
+        } else {
+            out.push_str(&format!("{:>6}\t{}\n", idx, cap_line(line)));
+        }
+        shown += 1;
+    }
+    let input_note = if truncated {
+        format!(" (only the first {} MiB were read)", MAX_INPUT_BYTES >> 20)
+    } else {
+        String::new()
+    };
+
+    if shown == 0 {
+        let total = idx;
+        return ToolOutcome::ok(reduce_output(
                 format!(
                     "no lines in range: file has {total} line(s){input_note}, requested offset {offset}"
                 ),
                 MAX_BYTES,
-            )));
-        }
-        if truncated {
-            out.push_str(&format!(
-                "… [input truncated: only the first {} MiB were read]\n",
-                MAX_INPUT_BYTES >> 20
             ));
-        }
-        Ok(ToolOutcome::ok(reduce_output(out, MAX_BYTES)))
     }
+    if truncated {
+        out.push_str(&format!(
+            "… [input truncated: only the first {} MiB were read]\n",
+            MAX_INPUT_BYTES >> 20
+        ));
+    }
+    ToolOutcome::ok(reduce_output(out, MAX_BYTES))
 }
 
 #[cfg(test)]
@@ -202,6 +228,40 @@ mod tests {
         assert!(out.content.contains("     1\talpha"), "{out:?}");
         assert!(out.content.contains("     2\tbeta"), "{out:?}");
         assert!(out.content.contains("     3\tgamma"), "{out:?}");
+    }
+
+    /// A summary names the documents of the messages it stands for; their
+    /// text comes from the session's log. A later one of the same name wins.
+    #[tokio::test]
+    async fn an_attached_document_is_read_by_name() {
+        use teumi_core::{Attachment, SessionEvent};
+        let engine = teumi_core::Engine {
+            selector: std::sync::Arc::new(teumi_core::testing::StaticSelector::new("m", "mock")),
+            providers: Default::default(),
+            tools: std::sync::Arc::new(teumi_core::ToolRegistry::new()),
+            store: std::sync::Arc::new(teumi_core::testing::InMemoryStore::new()),
+            config: teumi_core::EngineConfig::default(),
+        };
+        let session = engine.store.create_session("s").await.unwrap().id;
+        for text in ["old", "one\ntwo\nthree"] {
+            let event = SessionEvent::Task {
+                text: "look".into(),
+                attachments: vec![Attachment::Document {
+                    name: "spec.pdf".into(),
+                    text: text.into(),
+                }],
+            };
+            engine.store.append(session, &event).await.unwrap();
+        }
+        let dir = tempdir().unwrap();
+        let mut ctx = ToolCtx::new(dir.path());
+        ctx.engine = Some(std::sync::Arc::new(engine));
+        ctx.session_id = Some(session);
+        let read = |args| ReadTool.execute(args, &ctx);
+        let args = json!({"path": "attachment:spec.pdf", "offset": 2, "limit": 1});
+        assert_eq!(read(args).await.unwrap().content, "     2\ttwo");
+        let other = read(json!({"path": "attachment:none"})).await.unwrap();
+        assert!(other.is_error, "{other:?}");
     }
 
     #[tokio::test]
