@@ -586,7 +586,7 @@ fn a_clients_tool_is_asked_about_unless_it_is_allowed_by_name() {
     };
     let asked = ask(&[]);
     assert_eq!(asked.len(), 1, "{asked:?}");
-    assert!(asked[0].contains("mcp__notes__search"), "{asked:?}");
+    assert!(asked[0].contains("notes search"), "{asked:?}");
     let asked = ask(&["--allow", "mcp__notes__search"]);
     assert_eq!(asked, [] as [&str; 0]);
 }
@@ -626,7 +626,7 @@ fn a_conversation_goes_on_after_a_restart() {
         "user: the word is apple",
         "agent: hello back",
         "user: CALL mcp__notes__search",
-        "call-1 mcp__notes__search",
+        "call-1 notes search {\"query\":\"shared\"}",
         "call-1 completed",
         &format!("agent: {found}"),
     ];
@@ -758,10 +758,10 @@ fn a_session_of_an_earlier_version_goes_on() {
     let expected = [
         "user: the word is cherry",
         "agent: I look.",
-        "call-1 read",
+        "call-1 Read a",
         "call-1 failed",
         "user: ! ls\nb.rs",
-        "call-2 read",
+        "call-2 Read a",
         "call-2 failed",
     ];
     assert_eq!(told, expected);

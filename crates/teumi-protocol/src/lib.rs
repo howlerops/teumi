@@ -1994,7 +1994,7 @@ pub enum WireToolActivity {
 impl From<&ToolActivity> for WireToolActivity {
     fn from(a: &ToolActivity) -> Self {
         match a {
-            ToolActivity::Start { name, call_id } => Self::Start {
+            ToolActivity::Start { name, call_id, .. } => Self::Start {
                 name: name.clone(),
                 call_id: call_id.clone(),
             },
@@ -2078,7 +2078,11 @@ impl From<&ToolActivity> for WireToolActivity {
 impl From<WireToolActivity> for ToolActivity {
     fn from(w: WireToolActivity) -> Self {
         match w {
-            WireToolActivity::Start { name, call_id } => Self::Start { name, call_id },
+            WireToolActivity::Start { name, call_id } => Self::Start {
+                name,
+                call_id,
+                arguments: None,
+            },
             WireToolActivity::Done {
                 name,
                 is_error,
@@ -3225,10 +3229,12 @@ mod tests {
             ToolActivity::Start {
                 name: "read".into(),
                 call_id: None,
+                arguments: None,
             },
             ToolActivity::Start {
                 name: "read".into(),
                 call_id: Some("call_1".into()),
+                arguments: None,
             },
             ToolActivity::Done {
                 name: "bash".into(),

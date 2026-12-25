@@ -2,7 +2,7 @@
 //! src/a.rs`), a finished group as one line (`5 steps in 1.3s: 2 commands,
 //! 2 files read, 1 changed`) and the files it changed with their counts.
 
-use crate::{tool_duration, ToolEvent};
+use crate::{approval_summary, tool_duration, ToolEvent};
 use serde::{Deserialize, Serialize};
 
 /// A file a call changed, and by how many lines.
@@ -58,6 +58,55 @@ fn verbs(name: &str) -> Option<(&'static str, &'static str)> {
         "remember" => ("Remembering", "Remembered"),
         _ => return None,
     })
+}
+
+/// The most of a call [`step_title`] shows. A longer one ends with how many
+/// characters are left out.
+const STEP_TITLE_MAX: usize = 200;
+
+/// A call in one line, before and after it runs: the command itself, `Read
+/// src/a.rs`, `Search for foo in src`. For a client that draws its own steps
+/// and questions (ACP). A tool Teumi has no words for shows its name and
+/// every argument, since the line may be all that a question shows.
+pub fn step_title(name: &str, args: &serde_json::Value) -> String {
+    let verb = match name {
+        "bash" => "",
+        "read" | "read_minified" => "Read",
+        "grep" => "Search for",
+        "glob" => "Look for",
+        "explore" => "Explore",
+        "edit" | "edit_lines" | "replace" => "Change",
+        "write" => "Write",
+        "webfetch" => "Open",
+        "web_search" => "Search the web for",
+        "memory_search" => "Look in memory for",
+        "delegate" => "Hand over",
+        "skill" => "Load the skill",
+        "plan" => return "Update the plan".into(),
+        _ => {
+            let name = name.strip_prefix("mcp__").unwrap_or(name);
+            let name = name.replace("__", " ");
+            let none = args.is_null() || args.as_object().is_some_and(|a| a.is_empty());
+            return match none {
+                true => name,
+                false => format!("{name} {}", approval_summary("", args, STEP_TITLE_MAX)),
+            };
+        }
+    };
+    let what = match name {
+        "bash" | "write" | "edit" | "edit_lines" | "replace" => {
+            let mut args = args.clone();
+            // The other line breaks of a command would read as `?`.
+            if let Some(serde_json::Value::String(command)) = args.get_mut("command") {
+                *command = command.trim().replace('\n', " \u{21b5} ");
+            }
+            approval_summary(name, &args, STEP_TITLE_MAX)
+        }
+        _ => teumi_types::tool_title(name, args)
+            .map(|title| crate::sanitize_display(&title))
+            .unwrap_or_default(),
+    };
+    format!("{verb} {what}").trim().to_string()
 }
 
 /// Whether the call went wrong: an error, or a command's nonzero exit.
@@ -289,6 +338,47 @@ mod tests {
         run.done = false;
         assert_eq!(step_words(&run), ("Running".into(), "npm test".into()));
         assert_eq!(step_words(&event("mcp__github__list", "")).0, "github list");
+    }
+
+    #[test]
+    fn a_title_says_what_a_call_does_whether_it_ran_or_not() {
+        for (name, args, want) in [
+            (
+                "bash",
+                json!({"command": "cargo test -p a"}),
+                "cargo test -p a",
+            ),
+            (
+                "bash",
+                json!({"command": "cd a\nmake\n"}),
+                "cd a \u{21b5} make",
+            ),
+            ("read", json!({"path": "src/a.rs"}), "Read src/a.rs"),
+            (
+                "write",
+                json!({"path": "a.md", "content": "x"}),
+                "Write a.md",
+            ),
+            (
+                "grep",
+                json!({"pattern": "foo", "path": "src"}),
+                "Search for foo in src",
+            ),
+            ("plan", json!({"items": []}), "Update the plan"),
+            ("verify", json!({}), "verify"),
+            (
+                "mcp__notes__add",
+                json!({"text": "hi", "to": "all"}),
+                "notes add {\"text\":\"hi\",\"to\":\"all\"}",
+            ),
+        ] {
+            assert_eq!(step_title(name, &args), want);
+        }
+        // What does not fit is counted, and nothing can reorder the line.
+        let long = step_title("bash", &json!({"command": "a".repeat(250)}));
+        assert!(long.ends_with("a [+50 chars]"), "{long}");
+        let turned = step_title("bash", &json!({"command": "ls \u{202e}x"}));
+        assert_eq!(turned, "ls ?x");
     }
 
     #[test]

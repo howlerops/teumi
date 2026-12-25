@@ -34,6 +34,7 @@ pub mod hooks;
 pub mod instructions;
 pub mod jobs;
 pub mod judge;
+pub mod known_keys;
 pub(crate) mod lockfile;
 pub mod mcp_set;
 pub mod memory;

@@ -160,6 +160,7 @@ async fn live_state_projects_buffers_tracker_and_usage() {
     handle.on_tool_activity(ToolActivity::Start {
         name: "bash".into(),
         call_id: None,
+        arguments: None,
     });
     handle.on_tool_activity(ToolActivity::Done {
         name: "bash".into(),

@@ -674,7 +674,7 @@ impl ActivityTracker {
     /// swarm-row updates).
     pub fn on_tool(&mut self, activity: &ToolActivity) {
         match activity {
-            ToolActivity::Start { name, call_id } => {
+            ToolActivity::Start { name, call_id, .. } => {
                 self.turn_tools.push(ToolEvent {
                     name: name.clone(),
                     call_id: call_id.clone(),
@@ -1662,10 +1662,12 @@ mod tests {
         let mut t = ActivityTracker::new();
         t.on_tool(&ToolActivity::Start {
             call_id: None,
+            arguments: None,
             name: "read".into(),
         });
         t.on_tool(&ToolActivity::Start {
             call_id: None,
+            arguments: None,
             name: "bash".into(),
         });
         t.on_tool(&done("read", 2150, false));
@@ -1693,6 +1695,7 @@ mod tests {
         for _ in 0..9 {
             t.on_tool(&ToolActivity::Start {
                 call_id: None,
+                arguments: None,
                 name: "glob".into(),
             });
             t.on_tool(&done("glob", 1, false));
@@ -1700,6 +1703,7 @@ mod tests {
         for _ in 0..8 {
             t.on_tool(&ToolActivity::Start {
                 call_id: None,
+                arguments: None,
                 name: "read".into(),
             });
             t.on_tool(&done("read", 1, false));
