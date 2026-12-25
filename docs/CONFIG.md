@@ -765,11 +765,19 @@ session is saved from its first prompt on, also when Teumi is stopped in the mid
 - Each step is told as it is: the command, or the file or search it is about
   (`title`, `kind`, `locations`), and its arguments (`rawInput`). A question
   (`session/request_permission`) has the id, title and arguments of the step it
-  is about, and one for a sub-agent's call gets a step for it.
-- The client may keep all that, so keys do not go along: `[hidden key]` stands for
-  a value that has the shape of a known kind of key, or that follows a name such
-  as `API_TOKEN=`, `--password` or `Bearer`. The command itself runs with it. A
-  key of another shape, with no such name before it, is not recognized.
+  is about, and one for a sub-agent's call gets a step for it. One about an edit
+  shows the change that it would make.
+- A step ends with what came of it, in the one update that says `completed` or
+  `failed`: what it printed (the middle of a long text is left out) and, as a
+  `diff`, the lines it changed in each file, also when a command changed them.
+  What was read is not sent. A command's changes are seen for files that it names
+  and, in a git repository, for the rest of the tree; a file over 512 KB, or
+  what a sub-agent did, is not shown.
+- The client may keep all that, so keys do not go along, in a result or a change
+  either: `[hidden key]` stands for a value that has the shape of a known kind of
+  key, or that follows a name such as `API_TOKEN=`, `--password` or `Bearer`. The
+  command itself runs with it. A key of another shape, with no such name before
+  it, is not recognized.
 
 ### Servers from an ACP client
 

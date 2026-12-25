@@ -687,6 +687,7 @@ impl ActivityTracker {
                 is_error,
                 bytes,
                 call_id,
+                output: _,
             } => {
                 if let Some(event) = self
                     .turn_tools
@@ -1654,6 +1655,7 @@ mod tests {
             name: name.to_string(),
             is_error,
             bytes: bytes as usize,
+            output: None,
         }
     }
 

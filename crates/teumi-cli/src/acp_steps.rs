@@ -72,6 +72,13 @@ impl Steps {
         }
     }
 
+    /// `text` without a key.
+    pub fn clean(&self, text: &str) -> String {
+        let clean = self.secrets.clean_text(text);
+        let known = known_keys::hide_in_text(clean.as_deref().unwrap_or(text));
+        known.or(clean).unwrap_or_else(|| text.to_string())
+    }
+
     /// The step for a call of `name`. Without arguments (an older peer) the
     /// name is all there is.
     pub fn step(&self, name: &str, args: Option<&Value>) -> Step {

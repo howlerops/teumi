@@ -1006,6 +1006,9 @@ pub type DeltaSink = dyn Fn(StreamDelta) + Send + Sync;
 /// Sink for [`ToolActivity`] (see `EngineConfig::on_tool_event`).
 pub type ToolActivitySink = dyn Fn(ToolActivity) + Send + Sync;
 
+/// Sink for `SessionEvent::Checkpoint`s (see `EngineConfig::on_checkpoint`).
+pub type CheckpointSink = dyn Fn(&SessionEvent) + Send + Sync;
+
 /// How the engine gates mutating tools ([`ApprovalMode`]) plus the
 /// non-interactivity flag (set by the CLI so hooks/logic can tell a TTY run
 /// from a scripted one; v1: informational).
@@ -1301,6 +1304,12 @@ pub struct EngineConfig {
     /// Tool-activity sink (Phase-1d T0, additive): fired around every tool
     /// execution. `None` = silent.
     pub on_tool_event: Option<Arc<ToolActivitySink>>,
+    /// Told of each checkpoint once it is saved: a file that a tool is about
+    /// to change, or that a command has just changed, with what it held
+    /// before. Between the `Start` and the `Done` of the tool, so a client
+    /// can show what a step changed. Not told of a sub-agent's. `None` =
+    /// silent.
+    pub on_checkpoint: Option<Arc<CheckpointSink>>,
     /// Async decision model (Phase-3b M0, additive): consulted per the
     /// JudgeMode when set. `None` = sync routing only.
     pub async_router: Option<(Arc<dyn AsyncRouter>, JudgeMode)>,
@@ -1547,6 +1556,7 @@ impl Default for EngineConfig {
             approver: None,
             on_delta: None,
             on_tool_event: None,
+            on_checkpoint: None,
             async_router: None,
             personas: Default::default(),
             role_prompt: String::new(),
@@ -1602,6 +1612,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("approver", &self.approver.is_some())
             .field("on_delta", &self.on_delta.is_some())
             .field("on_tool_event", &self.on_tool_event.is_some())
+            .field("on_checkpoint", &self.on_checkpoint.is_some())
             .field("async_router", &self.async_router.is_some())
             .field("personas", &self.personas.keys().collect::<Vec<_>>())
             .field("effort", &self.effort)

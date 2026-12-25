@@ -17,7 +17,8 @@
 //!   prompt answers `{stopReason: "cancelled"}`
 //! - `session/update` notifications: `agent_message_chunk` (streamed text),
 //!   `tool_call` (start: what runs, see [`crate::acp_steps`]) and `tool_call_update`
-//!   (completion, same `call-<n>` id as the start)
+//!   (completion, same `call-<n>` id as the start: what it printed and what it
+//!   changed, see [`crate::acp_changes`])
 //! - `session/request_permission`: about the step it names, with that step's
 //!   id and what is to run. A sub-agent's own call gets a step for it
 //! - prompt result: `{stopReason: "end_turn" | "max_tokens" | "refusal" | …}`
@@ -29,6 +30,7 @@
 //! Deliberately not yet: fs proxies (Teumi tools run locally in the session
 //! cwd), MCP-over-ACP passthrough.
 
+use crate::acp_changes::{self, change_ahead, change_then, held_before, Changes, FileChange};
 use crate::acp_steps::{Step, Steps};
 use crate::mcp_lineup::McpStart;
 use crate::{acp_servers, begin_mcp_servers, build_agent_with, config, AgentSinks, Cli};
@@ -46,6 +48,12 @@ use tokio::sync::mpsc;
 pub enum AcUpdate {
     Delta(StreamDelta),
     Tool(ToolActivity),
+    /// The end of a tool call (`done` is a `ToolActivity::Done`) that changed
+    /// files.
+    Ended {
+        done: ToolActivity,
+        changes: Vec<FileChange>,
+    },
 }
 
 /// One item the engine side hands to the run loop, tagged with the prompt
@@ -122,18 +130,22 @@ pub fn tool_call_notification(
 }
 
 /// Build a `session/update` that changes an existing tool call (its status,
-/// and optionally its title). `tool_call_id` is the id the start used.
+/// and optionally its title and what came of it). `tool_call_id` is the id the start used.
 pub fn tool_call_update_notification(
     session_id: &str,
     tool_call_id: &str,
     title: Option<&str>,
     status: &str,
+    content: Option<Value>,
 ) -> Value {
     let mut update = json!({
         "sessionUpdate": "tool_call_update",
         "toolCallId": tool_call_id,
         "status": status
     });
+    if let Some(content) = content {
+        update["content"] = content;
+    }
     if let Some(title) = title {
         update["title"] = json!(title);
     }
@@ -146,17 +158,21 @@ pub fn tool_call_update_notification(
 
 /// Build a `session/request_permission` agent→client request for one tool
 /// call (Phase: ACP permission requests). `step` is the call it is about, as
-/// its `tool_call` told of it. Options follow the ACP vocabulary; the client
+/// its `tool_call` told of it, and `change` what it would do to its file. Options follow the ACP vocabulary; the client
 /// answers with `{outcome: {outcome: "selected", optionId}}` or
 /// `{outcome: {outcome: "cancelled"}}`.
 pub fn permission_request(
     session_id: &str,
     tool_call_id: &str,
     step: &Step,
+    change: Option<Value>,
     request_id: u64,
 ) -> Value {
     let mut call = json!({"toolCallId": tool_call_id});
     step.put_into(&mut call);
+    if let Some(change) = change {
+        call["content"] = json!([change]);
+    }
     json!({
         "jsonrpc": "2.0",
         "id": request_id,
@@ -329,8 +345,11 @@ impl ToolCallIds {
     ) -> Vec<String> {
         let step = self.steps.step(&call.name, Some(&call.arguments));
         let Some(agent) = agent else {
+            let change = change_ahead(&call.name, &call.arguments, &self.steps.cwd)
+                .and_then(|change| change.told(&self.steps));
             let id = self.running(call).unwrap_or_else(|| self.fresh());
-            return vec![permission_request(session_id, &id, &step, request_id).to_string()];
+            let ask = permission_request(session_id, &id, &step, change, request_id);
+            return vec![ask.to_string()];
         };
         let (id, step) = (self.fresh(), step.by(agent));
         self.asked.push(Asked {
@@ -345,7 +364,8 @@ impl ToolCallIds {
         });
         vec![
             tool_call_notification(session_id, &id, &step, "in_progress").to_string(),
-            permission_request(session_id, &id, &step, request_id).to_string(),
+            // The file may be one of a copy that it works in.
+            permission_request(session_id, &id, &step, None, request_id).to_string(),
         ]
     }
 
@@ -358,7 +378,7 @@ impl ToolCallIds {
             return None;
         }
         let id = self.asked.remove(at).id;
-        Some(tool_call_update_notification(session_id, &id, None, "failed").to_string())
+        Some(tool_call_update_notification(session_id, &id, None, "failed", None).to_string())
     }
 
     /// Ends the steps of the calls that `update` shows to be over: their
@@ -393,7 +413,7 @@ impl ToolCallIds {
         self.asked = open;
         ended
             .iter()
-            .map(|a| tool_call_update_notification(session_id, &a.id, None, "completed"))
+            .map(|a| tool_call_update_notification(session_id, &a.id, None, "completed", None))
             .map(|line| line.to_string())
             .collect()
     }
@@ -456,18 +476,10 @@ pub fn update_to_line(
             let step = tools.steps.step(name, arguments.as_ref());
             Some(tool_call_notification(session_id, &id, &step, "in_progress").to_string())
         }
-        AcUpdate::Tool(ToolActivity::Done {
-            name,
-            is_error,
-            call_id,
-            ..
-        }) => {
-            let id = tools.finish(name, call_id.as_deref());
-            Some(
-                tool_call_update_notification(session_id, &id, None, status_for(*is_error))
-                    .to_string(),
-            )
+        AcUpdate::Tool(done @ ToolActivity::Done { .. }) => {
+            ended_line(done, &[], session_id, tools)
         }
+        AcUpdate::Ended { done, changes } => ended_line(done, changes, session_id, tools),
         // Sub-agent state changes and background completions have no ACP
         // counterpart yet; the row itself is updated by Progress/Finished.
         AcUpdate::Tool(ToolActivity::SubagentState { .. })
@@ -494,7 +506,7 @@ pub fn update_to_line(
                 None => format!("turn {turns} · {tokens} tok"),
             };
             Some(
-                tool_call_update_notification(session_id, id, Some(&note), "in_progress")
+                tool_call_update_notification(session_id, id, Some(&note), "in_progress", None)
                     .to_string(),
             )
         }
@@ -510,10 +522,34 @@ pub fn update_to_line(
                 id,
                 Some(&format!("{turns} turns · {tokens} tok")),
                 status_for(*is_error),
+                None,
             )
             .to_string(),
         ),
     }
+}
+
+/// The line for the end of a tool call, with what came of it.
+fn ended_line(
+    done: &ToolActivity,
+    changes: &[FileChange],
+    session_id: &str,
+    tools: &mut ToolCallIds,
+) -> Option<String> {
+    let ToolActivity::Done {
+        name,
+        is_error,
+        call_id,
+        output,
+        ..
+    } = done
+    else {
+        return None;
+    };
+    let id = tools.finish(name, call_id.as_deref());
+    let content = acp_changes::content(&tools.steps, name, *is_error, output.as_deref(), changes);
+    let status = status_for(*is_error);
+    Some(tool_call_update_notification(session_id, &id, None, status, content).to_string())
 }
 
 /// One message of a conversation that is told again. `n` tells it apart from
@@ -538,13 +574,19 @@ pub fn replay_lines(events: &[SessionEvent], session_id: &str, steps: Steps) -> 
     let mut lines = Vec::new();
     let mut tools = ToolCallIds::telling(steps);
     let mut open: Vec<ToolCall> = Vec::new();
-    let done = |call: &ToolCall, is_error| {
-        AcUpdate::Tool(ToolActivity::Done {
+    // What the files held before the calls of this turn, in the order in which
+    // those ran.
+    let mut before: Vec<(&str, Option<String>)> = Vec::new();
+    let cwd = tools.steps.cwd.clone();
+    let done = |call: &ToolCall, is_error, output, change: Option<FileChange>| AcUpdate::Ended {
+        done: ToolActivity::Done {
             name: call.name.clone(),
             is_error,
             bytes: 0,
             call_id: Some(call.id.clone()),
-        })
+            output,
+        },
+        changes: change.into_iter().collect(),
     };
     let text = |text: &str| json!({"type": "text", "text": text});
     for (n, event) in teumi_types::branch::live_events(events).iter().enumerate() {
@@ -569,6 +611,7 @@ pub fn replay_lines(events: &[SessionEvent], session_id: &str, steps: Steps) -> 
                 ..
             } => lines.push(user(text(&format!("! {command}\n{output}")))),
             SessionEvent::Message { message, .. } if message.role == Role::Assistant => {
+                before.clear();
                 if !message.content.is_empty() {
                     let said = text(&message.content);
                     lines.push(told_again(session_id, "agent_message_chunk", n, said));
@@ -585,15 +628,23 @@ pub fn replay_lines(events: &[SessionEvent], session_id: &str, steps: Steps) -> 
             }
             SessionEvent::ToolResult { call_id, outcome } => {
                 if let Some(at) = open.iter().position(|call| call.id == *call_id) {
-                    let end = done(&open.remove(at), outcome.is_error);
+                    let call = open.remove(at);
+                    let change = match outcome.is_error {
+                        true => None,
+                        false => change_then(&call.name, &call.arguments, &cwd, &mut before),
+                    };
+                    let output = Some(outcome.content.clone());
+                    let end = done(&call, outcome.is_error, output, change);
                     lines.extend(update_to_line(&end, session_id, &mut tools));
                 }
             }
+            SessionEvent::Checkpoint { .. } => before.extend(held_before(event)),
             _ => {}
         }
     }
     for call in &open {
-        lines.extend(update_to_line(&done(call, true), session_id, &mut tools));
+        let end = done(call, true, None, None);
+        lines.extend(update_to_line(&end, session_id, &mut tools));
     }
     lines
 }
@@ -603,7 +654,9 @@ pub fn replay_lines(events: &[SessionEvent], session_id: &str, steps: Steps) -> 
 /// permission requests.
 pub(crate) struct AcpHub {
     events: mpsc::UnboundedSender<RunEvent>,
-    active: Mutex<Option<u64>>,
+    /// The run that goes on, and its folder.
+    active: Mutex<Option<(u64, PathBuf)>>,
+    changes: Changes,
     run_ids: AtomicU64,
     permission_ids: AtomicU64,
     pending_permissions: Mutex<HashMap<u64, std_mpsc::Sender<bool>>>,
@@ -620,6 +673,7 @@ impl AcpHub {
         let hub = Self {
             events,
             active: Mutex::new(None),
+            changes: Changes::default(),
             run_ids: AtomicU64::new(1),
             permission_ids: AtomicU64::new(1),
             pending_permissions: Mutex::new(HashMap::new()),
@@ -633,6 +687,7 @@ impl AcpHub {
         let approver_hub = Arc::clone(self);
         let delta_hub = Arc::clone(self);
         let tool_hub = Arc::clone(self);
+        let file_hub = Arc::clone(self);
         AgentSinks {
             approver: Some(Arc::new(move |ask: &teumi_core::ApprovalAsk<'_>| {
                 approver_hub.request_permission(ask.call, ask.agent)
@@ -641,7 +696,10 @@ impl AcpHub {
                 delta_hub.emit(AcUpdate::Delta(d));
             })),
             on_tool_event: Some(Arc::new(move |t: ToolActivity| {
-                tool_hub.emit(AcUpdate::Tool(t));
+                tool_hub.tool(t);
+            })),
+            on_checkpoint: Some(Arc::new(move |event: &SessionEvent| {
+                file_hub.changes.checkpoint(event);
             })),
         }
     }
@@ -650,17 +708,37 @@ impl AcpHub {
         self.run_ids.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn begin_run(&self, run: u64) {
-        *locked(&self.active) = Some(run);
+    fn begin_run(&self, run: u64, cwd: PathBuf) {
+        self.changes.clear();
+        *locked(&self.active) = Some((run, cwd));
     }
 
     fn end_run(&self) {
         *locked(&self.active) = None;
     }
 
+    /// The run that goes on, if one does.
+    fn run(&self) -> Option<u64> {
+        locked(&self.active).as_ref().map(|(run, _)| *run)
+    }
+
+    fn tool(&self, activity: ToolActivity) {
+        let cwd = locked(&self.active).as_ref().map(|(_, cwd)| cwd.clone());
+        let changes = match cwd {
+            Some(cwd) => self.changes.follow(&activity, &cwd),
+            None => return,
+        };
+        self.emit(match changes.is_empty() {
+            true => AcUpdate::Tool(activity),
+            false => AcUpdate::Ended {
+                done: activity,
+                changes,
+            },
+        });
+    }
+
     fn emit(&self, update: AcUpdate) {
-        let active = *locked(&self.active);
-        if let Some(run) = active {
+        if let Some(run) = self.run() {
             let _ = self.events.send(RunEvent::Update { run, update });
         }
     }
@@ -668,8 +746,7 @@ impl AcpHub {
     /// Engine approver: queue the permission request in the ordered stream,
     /// then park until the editor answers. The session is the run's own.
     fn request_permission(&self, call: &teumi_core::ToolCall, agent: Option<&str>) -> bool {
-        let active = *locked(&self.active);
-        let Some(run) = active else {
+        let Some(run) = self.run() else {
             return false;
         };
         let request_id = self.permission_ids.fetch_add(1, Ordering::Relaxed);
@@ -892,7 +969,8 @@ impl Server {
         }
         let tools = ToolCallIds::telling(Steps::of(&engine));
         let run = self.hub.next_run_id();
-        self.hub.begin_run(run);
+        let cwd = engine.config.working_dir.clone();
+        self.hub.begin_run(run, cwd);
         let done = self.done.clone();
         let handle = tokio::spawn(async move {
             let outcome = engine.run_task_in(session, &task).await;
@@ -1180,6 +1258,7 @@ mod tests {
             "s1",
             "call-1",
             &Step::plain("echo hi".into(), "execute"),
+            None,
             42,
         );
         assert_eq!(request["id"], 42);
@@ -1254,6 +1333,7 @@ mod tests {
                 is_error: false,
                 bytes,
                 call_id: Some(call_id.into()),
+                output: None,
             })
         };
         let frame = |update: &AcUpdate, tools: &mut ToolCallIds| -> Value {
@@ -1297,6 +1377,7 @@ mod tests {
                     is_error: true,
                     bytes: 1,
                     call_id: None,
+                    output: None,
                 }),
                 "s1",
                 &mut tools,
@@ -1334,6 +1415,7 @@ mod tests {
                     name: "write".into(),
                     is_error: false,
                     bytes: 3,
+                    output: None,
                 }),
                 "s1",
                 &mut tools,
@@ -1431,6 +1513,7 @@ mod tests {
             approver: sinks.approver,
             on_delta: sinks.on_delta,
             on_tool_event: sinks.on_tool_event,
+            on_checkpoint: sinks.on_checkpoint,
             approvals: ApprovalPolicy {
                 mode,
                 non_interactive: mode == ApprovalMode::ApproveAll,
@@ -1705,6 +1788,7 @@ mod tests {
         let mut tools = teumi_core::ToolRegistry::new();
         tools.register(Arc::new(teumi_tools::ReadTool));
         tools.register(Arc::new(teumi_tools::WriteTool));
+        tools.register(Arc::new(teumi_tools::EditTool));
         tools.register(Arc::new(teumi_tools::BashTool));
         tools
     }
@@ -1821,6 +1905,107 @@ mod tests {
         let told = format!("{again:?}");
         assert!(told.contains("mkdir [hidden key]"), "{told}");
         assert!(!told.contains("FAKE"), "{told}");
+    }
+
+    /// Each step ends with what it printed and what it changed, in the one
+    /// message that ends it: a client looks at none after that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_step_ends_with_its_result_and_its_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        let edit = json!({"path": "a.txt", "old_string": "two", "new_string": "2"});
+        let provider = MockProvider::new()
+            .then_response(calls(&[
+                ("c1", "read", json!({"path": "a.txt"})),
+                ("c2", "edit", edit),
+                ("c3", "write", json!({"path": "b.txt", "content": "new\n"})),
+                ("c4", "bash", json!({"command": "echo out; ls missing"})),
+                ("c5", "bash", json!({"command": "echo four >> a.txt"})),
+                ("c6", "write", json!({"path": "no.txt", "content": "x"})),
+            ]))
+            .then_text("done");
+        let mut server = spawn_server_in(provider, file_tools(), dir.path(), ApprovalMode::Ask);
+        let session = server.new_session(dir.path()).await;
+        server.send(prompt(2, &session, "go")).await;
+        let mut asked = 0;
+        let (questions, updates) = {
+            let answers = std::cell::RefCell::new(&mut asked);
+            answer_all(&mut server, 2, |_| {
+                **answers.borrow_mut() += 1;
+                **answers.borrow() != 5
+            })
+            .await
+        };
+        assert_eq!(asked, 5);
+        assert!(!dir.path().join("no.txt").exists());
+
+        let ends = of_kind(&updates, "tool_call_update");
+        let of = |n: usize| {
+            let id = json!(format!("call-{n}"));
+            let mut ends = ends.iter().filter(|end| end["toolCallId"] == id);
+            let end = *ends.next().unwrap();
+            assert!(ends.next().is_none(), "one end: {updates:?}");
+            for field in ["title", "kind", "locations", "rawInput"] {
+                assert!(end.get(field).is_none(), "{field}");
+            }
+            (end["status"].as_str().unwrap(), &end["content"])
+        };
+        let diff = |path: &std::path::Path, old: Option<&str>, new: &str| {
+            let mut diff = json!({"type": "diff", "path": path, "newText": new});
+            if let Some(old) = old {
+                diff["oldText"] = json!(old);
+            }
+            diff
+        };
+        let text =
+            |text: &str| json!({"type": "content", "content": {"type": "text", "text": text}});
+        assert_eq!(of(1), ("completed", &Value::Null));
+        let edited = json!([diff(&file, Some("one\ntwo\nthree\n"), "one\n2\nthree\n")]);
+        assert_eq!(of(2), ("completed", &edited));
+        // The question showed the same change.
+        assert_eq!(questions[0]["content"], edited);
+        let written = json!([diff(&dir.path().join("b.txt"), None, "new\n")]);
+        assert_eq!(of(3), ("completed", &written));
+        assert_eq!(questions[1]["content"], written);
+        let (status, failed) = of(4);
+        let printed = failed[0]["content"]["text"].as_str().unwrap();
+        assert_eq!((status, failed.as_array().unwrap().len()), ("failed", 1));
+        assert!(
+            printed.contains("out\n") && printed.contains("missing"),
+            "{printed}"
+        );
+        assert!(printed.contains("\nexit code: "), "{printed}");
+        let more = diff(&file, Some("one\n2\nthree\n"), "one\n2\nthree\nfour\n");
+        assert_eq!(of(5), ("completed", &json!([more])));
+        let (status, refused) = of(6);
+        assert_eq!((status, &refused[0]["type"]), ("failed", &json!("content")));
+
+        // Told again, it is the same, but for what a command changed: the
+        // log has that as text.
+        server
+            .send(json!({
+                "jsonrpc": "2.0", "id": 3, "method": "session/load",
+                "params": {"sessionId": session, "cwd": dir.path(), "mcpServers": []}
+            }))
+            .await;
+        let (_, again) = server.until_response(3).await;
+        let again: Vec<Value> = again
+            .iter()
+            .map(|m| m["params"]["update"].clone())
+            .filter(|u| u["sessionUpdate"] == "tool_call_update")
+            .collect();
+        assert_eq!(again.len(), 6);
+        for (n, end) in again.iter().enumerate().filter(|(n, _)| *n != 4) {
+            assert_eq!(
+                (end["status"].as_str().unwrap(), &end["content"]),
+                of(n + 1)
+            );
+        }
+        assert_eq!(
+            again[4]["content"][0],
+            text("files changed by this command:\na.txt:4 (+1 -0)\n+ four")
+        );
     }
 
     /// `cat > file <<EOF` is served by the write tool, which asks under an id

@@ -2003,6 +2003,7 @@ impl From<&ToolActivity> for WireToolActivity {
                 is_error,
                 bytes,
                 call_id,
+                output: _,
             } => Self::Done {
                 name: name.clone(),
                 is_error: *is_error,
@@ -2093,6 +2094,7 @@ impl From<WireToolActivity> for ToolActivity {
                 is_error,
                 bytes: bytes as usize,
                 call_id,
+                output: None,
             },
             WireToolActivity::SubagentStarted {
                 id,
@@ -3241,12 +3243,14 @@ mod tests {
                 is_error: true,
                 bytes: 4_000_000_000usize,
                 call_id: None,
+                output: None,
             },
             ToolActivity::Done {
                 name: "bash".into(),
                 is_error: false,
                 bytes: 7,
                 call_id: Some("call_1".into()),
+                output: None,
             },
             ToolActivity::SubagentStarted {
                 id: "a".into(),
@@ -3316,6 +3320,7 @@ mod tests {
                 is_error: false,
                 bytes: 3,
                 call_id: None,
+                output: None,
             }
         );
         // None is never serialized, so old peers see the exact old shape.

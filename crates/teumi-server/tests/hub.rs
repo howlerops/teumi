@@ -167,6 +167,7 @@ async fn live_state_projects_buffers_tracker_and_usage() {
         is_error: false,
         bytes: 120,
         call_id: None,
+        output: None,
     });
     handle.on_persisted(&SessionEvent::Usage {
         model: "mock-model".into(),
