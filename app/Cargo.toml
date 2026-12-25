@@ -1,6 +1,6 @@
 [package]
 name = "teumi-app"
-version = "0.1.18"
+version = "0.1.19"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -24,10 +24,10 @@ nsh-core = "=0.6.0"
 # default features stay off (editor, highlight, term, plot are not needed here).
 nsh-base = { version = "=0.6.0", default-features = false }
 # No JavaScript engine (spikes/nsh-tui/RESULTS.md, Follow-up S2b).
-teumi-mobile-core = { path = "../mobile/rust-core", version = "0.1.18" }
-teumi-view = { path = "../crates/teumi-view", version = "0.1.18" }
-teumi-protocol = { path = "../crates/teumi-protocol", version = "0.1.18" }
-teumi-types = { path = "../crates/teumi-types", version = "0.1.18" }
+teumi-mobile-core = { path = "../mobile/rust-core", version = "0.1.19" }
+teumi-view = { path = "../crates/teumi-view", version = "0.1.19" }
+teumi-protocol = { path = "../crates/teumi-protocol", version = "0.1.19" }
+teumi-types = { path = "../crates/teumi-types", version = "0.1.19" }
 # sync only: the channels between the driver and the view. No runtime here:
 # the core owns its own on native and uses spawn_local on wasm.
 tokio = { version = "1", default-features = false, features = ["sync"] }
