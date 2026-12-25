@@ -124,6 +124,8 @@ restart and a `session/load`.
 - A prompt that no run has, or a result without a text of its `expect`, stops the
   run. Over ACP, `session/prompt` then answers with an error (`-32000`) that says
   which run, turn and call it was, and what came instead.
+- A script has no answer for the summary of a conversation that outgrew the model's
+  window: that stops the run too. Start a new session, or read less in one.
 
 ## What it does not touch
 
