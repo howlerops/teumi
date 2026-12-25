@@ -97,6 +97,15 @@ fn assert_no_terminal(pid: u32) {
     assert_eq!(unsafe { libc::getsid(pid) }, pid, "the server is in the app's session");
 }
 
+/// Makes `file` a shell script. Another program writes it: Linux refuses to
+/// start a file ("Text file busy") that this one has open for writing, and a
+/// program that another test starts just then has it open a moment longer.
+fn script(file: &std::path::Path, body: &str) {
+    let write = r#"printf '%s\n' '#!/bin/sh' "$1" > "$0" && chmod 755 "$0""#;
+    let written = Command::new("sh").args(["-c", write]).arg(file).arg(body).status();
+    assert!(written.expect("sh").success());
+}
+
 /// Needs no server binary: a script that listens on the port stands in.
 #[test]
 fn a_server_the_app_starts_has_no_terminal() {
@@ -106,10 +115,7 @@ fn a_server_the_app_starts_has_no_terminal() {
     // ServerChild waits for the port, not the process, so the test listens.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let listen = listener.local_addr().expect("addr").to_string();
-    fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").expect("script");
-    let mut mode = fs::metadata(&bin).expect("meta").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
-    fs::set_permissions(&bin, mode).expect("chmod");
+    script(&bin, "exec sleep 30");
     let spec = ServerSpec { bin, listen, log: dir.join("log"), ..ServerSpec::default() };
     let server = ServerChild::start(&spec, Duration::from_secs(5)).expect("starts");
     assert_no_terminal(server.pid());
@@ -123,10 +129,7 @@ fn a_server_the_app_starts_is_told_about_pair_mode() {
     let dir = std::env::temp_dir().join(format!("teumi-pair-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("dir");
     let bin = dir.join("fake-serve");
-    fs::write(&bin, "#!/bin/sh\necho \"error: $*\" >&2\nexit 1\n").expect("script");
-    let mut mode = fs::metadata(&bin).expect("meta").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
-    fs::set_permissions(&bin, mode).expect("chmod");
+    script(&bin, "echo \"error: $*\" >&2\nexit 1");
     let told = |pair| {
         let listen = format!("127.0.0.1:{}", free_port());
         let (bin, log) = (bin.clone(), dir.join("log"));
@@ -146,14 +149,10 @@ fn a_server_that_does_not_answer_says_what_it_waited_for() {
     let dir = std::env::temp_dir().join(format!("teumi-hang-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("dir");
     let bin = dir.join("fake-serve");
-    let script = "#!/bin/sh
-echo \"teumi serve $$ is setting up the models\" >&2
+    let body = "echo \"teumi serve $$ is setting up the models\" >&2
 echo 'teumi serve 1 is opening its address' >&2
-exec sleep 30\n";
-    fs::write(&bin, script).expect("script");
-    let mut mode = fs::metadata(&bin).expect("meta").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
-    fs::set_permissions(&bin, mode).expect("chmod");
+exec sleep 30";
+    script(&bin, body);
     let listen = format!("127.0.0.1:{}", free_port());
     let spec = ServerSpec { bin, listen, log: dir.join("log"), ..ServerSpec::default() };
     let error = ServerChild::start(&spec, Duration::from_secs(2)).err().expect("no answer");
@@ -168,12 +167,9 @@ exec sleep 30\n";
 fn a_server_that_stops_at_once_says_why() {
     let dir = std::env::temp_dir().join(format!("teumi-exit-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("dir");
-    let start = |script: &str| {
+    let start = |body: &str| {
         let bin = dir.join("fake-serve");
-        fs::write(&bin, format!("#!/bin/sh\n{script}\n")).expect("script");
-        let mut mode = fs::metadata(&bin).expect("meta").permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
-        fs::set_permissions(&bin, mode).expect("chmod");
+        script(&bin, body);
         let listen = format!("127.0.0.1:{}", free_port());
         let spec = ServerSpec {
             bin,

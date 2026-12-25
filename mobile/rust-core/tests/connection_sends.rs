@@ -46,6 +46,17 @@ async fn next_client_frame(ws: &mut Ws, dur: Duration) -> Option<Frame> {
     }
 }
 
+/// The next frame that is not a keepalive ping. The client pings from the
+/// start, so on a slow machine a ping comes before its first command.
+async fn next_command(ws: &mut Ws) -> Option<Frame> {
+    loop {
+        let frame = next_client_frame(ws, Duration::from_secs(5)).await?;
+        if !matches!(frame.payload, Payload::Ping {}) {
+            return Some(frame);
+        }
+    }
+}
+
 async fn send(ws: &mut Ws, frame: &Frame) {
     let json = serde_json::to_string(frame).expect("encode");
     ws.send(WsMessage::Text(json.into()))
@@ -288,9 +299,7 @@ async fn a_send_on_a_dead_connection_is_an_error_and_says_why() {
     let server = tokio::spawn(async move {
         let mut ws = accept_ws(&listener).await;
         greet(&mut ws).await;
-        let attach = next_client_frame(&mut ws, Duration::from_secs(5))
-            .await
-            .expect("attach");
+        let attach = next_command(&mut ws).await.expect("attach");
         assert!(matches!(attach.payload, Payload::Attach { .. }));
         send(&mut ws, &snapshot(session, vec![], false)).await;
         // The server goes away: the socket closes under the client.
@@ -324,17 +333,13 @@ async fn a_send_after_reconnect_reaches_the_new_socket() {
         // First socket: greet, take the attach, then drop it.
         let mut ws = accept_ws(&listener).await;
         greet(&mut ws).await;
-        let _attach = next_client_frame(&mut ws, Duration::from_secs(5))
-            .await
-            .expect("attach");
+        let _attach = next_command(&mut ws).await.expect("attach");
         send(&mut ws, &snapshot(session, vec![], false)).await;
         drop(ws);
         // Second socket: the reconnect re-attaches, then the compact must arrive.
         let mut ws = accept_ws(&listener).await;
         greet(&mut ws).await;
-        let reattach = next_client_frame(&mut ws, Duration::from_secs(5))
-            .await
-            .expect("reattach");
+        let reattach = next_command(&mut ws).await.expect("reattach");
         assert!(matches!(reattach.payload, Payload::Attach { .. }));
         send(&mut ws, &snapshot(session, vec![], false)).await;
         expect_commands_and_pings(&mut ws, session, "after reconnect").await;
