@@ -14,6 +14,8 @@
 
 pub mod acp;
 mod acp_changes;
+mod acp_plan;
+mod acp_prompt;
 mod acp_servers;
 mod acp_steps;
 pub mod app;

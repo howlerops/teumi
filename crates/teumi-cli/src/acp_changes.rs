@@ -329,7 +329,8 @@ pub fn content(
     }
     let all_told = content.len() == changes.len() && !content.is_empty();
     // What was read is the file, and what was edited is the change.
-    let quiet = matches!(name, "read" | "read_minified")
+    // A plan is told as a plan.
+    let quiet = matches!(name, "read" | "read_minified" | "plan")
         || (matches!(name, "write" | "edit" | "edit_lines" | "replace") && !content.is_empty());
     if let Some(output) = output.filter(|_| is_error || !quiet) {
         let text = printed(steps, name, output, all_told);
