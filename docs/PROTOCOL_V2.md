@@ -626,6 +626,10 @@ tunnel, and refused on a share link.
   the client asks for the list again. `SessionMeta.pinned` (omitted when
   false) reaches clients in `Sessions`: they list pinned rows first, and
   `teumi sessions vacuum` keeps them. The last-update time does not change.
+- `SessionMeta.agent_of` (omitted for any other session, and by older servers)
+  is the session a sub-agent works for. A client that goes on with the last
+  session by itself passes these rows over: after a turn that was cut off, the
+  sub-agent's is the newer one.
 - `ExportSession { session_id }` is answered to the requester by
   `SessionExport { name, markdown }`: a bare file name and the whole log as
   Markdown, without tool output and private (`!!`) commands. Effect: the

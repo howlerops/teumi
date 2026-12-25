@@ -3245,6 +3245,7 @@ mod tests {
             task_state: None,
             working_dir: None,
             pinned: false,
+            agent_of: None,
         };
         let sessions = vec![meta(1, "Router fix"), meta(2, "docs"), meta(3, "router tests")];
         ViewModelSnapshot {
@@ -4126,6 +4127,7 @@ mod list_screen_tests {
             task_state: state.map(String::from),
             working_dir: None,
             pinned: false,
+            agent_of: None,
         }
     }
 
@@ -4837,6 +4839,7 @@ mod persona_task_auth_tests {
                 task_branch: Some(format!("task/{n}")),
                 task_state: Some("idle".into()),
                 pinned: false,
+                agent_of: None,
             })
             .collect();
         s.task_rows = (1..=count)
@@ -5177,6 +5180,7 @@ mod review_tests {
                 task_state: None,
                 working_dir: None,
                 pinned: false,
+                agent_of: None,
             })
             .collect();
         ViewModelSnapshot {

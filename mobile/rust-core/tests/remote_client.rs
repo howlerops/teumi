@@ -983,6 +983,7 @@ async fn config_changed_updates_labels_and_list_sessions_folds() {
                         updated_at: "2026-11-09T01:00:00Z".into(),
                         message_count: 4,
                         pinned: false,
+                        agent_of: None,
                     }],
                 },
             ),

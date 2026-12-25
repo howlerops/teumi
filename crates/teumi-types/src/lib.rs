@@ -346,6 +346,16 @@ pub struct SessionMeta {
     pub agent_of: Option<SessionId>,
 }
 
+/// The newest of `sessions` that somebody talks to: what "the last session"
+/// means wherever no id is given. A sub-agent's session is never it, although
+/// it is the newest one when the turn that started the sub-agent was cut off.
+pub fn newest_own(sessions: impl IntoIterator<Item = SessionMeta>) -> Option<SessionMeta> {
+    sessions
+        .into_iter()
+        .filter(|meta| meta.agent_of.is_none())
+        .max_by_key(|meta| meta.updated_at)
+}
+
 /// Where a forked session came from: the parent session and the number of
 /// user turns (tasks) the fork kept. `turn` 0 is a fork before any turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

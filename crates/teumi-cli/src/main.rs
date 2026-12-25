@@ -1547,7 +1547,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 .list()
                 .await
                 .map_err(|e| anyhow::anyhow!("cannot list sessions: {e}"))?;
-            match sessions.first() {
+            match teumi_types::newest_own(sessions) {
                 Some(meta) => {
                     eprintln!("resuming: {} ({})", meta.id, meta.title);
                     Some(meta.id)
@@ -4599,13 +4599,7 @@ async fn run_chat(cli: &Cli, cfg: &config::Config) -> anyhow::Result<()> {
         Some(id) => Some(id),
         None if cli.resume.is_some() => {
             use teumi_core::SessionStore as _;
-            agent
-                .store
-                .list()
-                .await?
-                .into_iter()
-                .next() // list() sorts by updated_at desc
-                .map(|meta| meta.id)
+            teumi_types::newest_own(agent.store.list().await?).map(|meta| meta.id)
         }
         None => None,
     };
@@ -4928,10 +4922,7 @@ async fn run_rewind(
     let store = JsonlSessionStore::new(sessions_dir);
     let session_id = match session {
         Some(id) => id,
-        None => store
-            .list()
-            .await?
-            .first()
+        None => teumi_types::newest_own(store.list().await?)
             .map(|meta| meta.id)
             .ok_or_else(|| anyhow::anyhow!("no sessions found in {}", sessions_dir.display()))?,
     };
@@ -5134,7 +5125,7 @@ async fn upgrade_rewind_marker(
     Ok(())
 }
 
-/// The most recently updated session, if any (`list` sorts newest first).
+/// The most recently updated session, if any, sub-agents' sessions aside.
 /// A session open in a terminal window (or another run) is passed over.
 async fn latest_session(
     store: &JsonlSessionStore,
@@ -5145,9 +5136,9 @@ async fn latest_session(
         .list()
         .await
         .map_err(|e| anyhow::anyhow!("cannot list sessions: {e}"))?;
-    Ok(sessions
-        .into_iter()
-        .find(|meta| teumi_core::instances::lease_holder(sessions_dir, meta.id).is_none()))
+    Ok(teumi_types::newest_own(sessions.into_iter().filter(
+        |meta| teumi_core::instances::lease_holder(sessions_dir, meta.id).is_none(),
+    )))
 }
 
 /// Claim `id` for this one-shot run. Its transcript has one writer, so a

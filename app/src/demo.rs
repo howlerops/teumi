@@ -26,6 +26,7 @@ fn demo_sessions() -> Vec<SessionMetaWire> {
         task_state: running.then(|| "running".to_string()),
         working_dir: None,
         pinned: false,
+        agent_of: None,
     };
     vec![
         meta(0xd1, "fix the router crate", 6, true),

@@ -1009,6 +1009,7 @@ fn the_tasks_screen_renders_the_core_summary_under_the_row() {
         task_branch: Some("task/fix".into()),
         task_state: Some("idle".into()),
         pinned: false,
+        agent_of: None,
     }];
     snapshot.task_rows = vec![teumi_mobile_core::view::TaskRowView {
         session_id: Uuid::from_u128(1),

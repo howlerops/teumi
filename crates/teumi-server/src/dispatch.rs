@@ -847,6 +847,7 @@ async fn dispatch_frame(
                             task_state,
                             working_dir,
                             pinned: meta.pinned,
+                            agent_of: meta.agent_of,
                             forked_from: meta.forked_from.map(|origin| ForkOriginWire {
                                 session_id: origin.parent,
                                 turn: origin.turn,

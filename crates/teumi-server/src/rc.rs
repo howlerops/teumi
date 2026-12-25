@@ -1312,18 +1312,16 @@ pub fn prepare_project_marker(working_dir: &Path) -> Result<bool> {
 
 /// The session `serve --remote-control` opens its tunnel for: the most
 /// recently updated session that is not a worktree task's (task sessions
-/// run inside their worktree, not the server's). `None` when there is none.
+/// run inside their worktree, not the server's) and not a sub-agent's.
+/// `None` when there is none.
 /// The store records no working directory, so "for this directory" means
 /// "in this server's store", which is one repository per serve.
 pub fn choose_serve_session(
     sessions: &[teumi_core::SessionMeta],
     is_task: impl Fn(&SessionId) -> bool,
 ) -> Option<SessionId> {
-    sessions
-        .iter()
-        .filter(|meta| !is_task(&meta.id))
-        .max_by_key(|meta| meta.updated_at)
-        .map(|meta| meta.id)
+    let served = sessions.iter().filter(|meta| !is_task(&meta.id));
+    teumi_types::newest_own(served.cloned()).map(|meta| meta.id)
 }
 
 /// Write `contents` plus a newline to `path`, readable by the owner only.
@@ -1815,5 +1813,12 @@ mod serve_start_tests {
             Some(SessionId::from_u128(3))
         );
         assert_eq!(choose_serve_session(&[], |_| false), None);
+        // The newest is a sub-agent's: its turn was cut off.
+        let mut sessions = sessions;
+        sessions[2].agent_of = Some(sessions[1].id);
+        assert_eq!(
+            choose_serve_session(&sessions, |_| false),
+            Some(SessionId::from_u128(2))
+        );
     }
 }
