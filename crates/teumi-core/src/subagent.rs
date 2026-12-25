@@ -2030,6 +2030,7 @@ pub(crate) fn child_config(
         },
         approval_hold: parent.approval_hold.clone(),
         ask_for_instructions: parent.ask_for_instructions,
+        guard_instructions: parent.guard_instructions,
         sandbox: parent.sandbox,
         hooks: parent.hooks.clone(),
         // What is left of the parent's cap when the child is spawned, not

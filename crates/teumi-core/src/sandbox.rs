@@ -130,6 +130,7 @@ pub fn shell_command(
         }
     };
     crate::hooks::scrub_tokio_command(&mut cmd);
+    crate::instruction_guard::mark(&mut cmd, workspace);
     // A dropped (timed out, interrupted) future must not leak the child.
     cmd.kill_on_drop(true);
     Ok(SandboxedCommand {

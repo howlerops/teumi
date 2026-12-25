@@ -28,9 +28,11 @@ pub mod credential_overlay;
 pub mod delegation;
 pub mod engine;
 pub mod fsguard;
+pub mod git_head;
 pub mod goal;
 pub mod handoff;
 pub mod hooks;
+pub mod instruction_guard;
 pub mod instructions;
 pub mod jobs;
 pub mod judge;
@@ -1311,6 +1313,10 @@ pub struct EngineConfig {
     /// each time it is asked (`ApprovalAsk::instructions`), so a run may ask.
     /// Off: such a write is refused outside of `/init`. No setting turns it on.
     pub ask_for_instructions: bool,
+    /// What a shell command, or a tool of an MCP server, does to these files is
+    /// put back, and stays so without a person's yes
+    /// ([`instruction_guard`]). Set by `teumi acp`.
+    pub guard_instructions: bool,
     /// Tool-activity sink (Phase-1d T0, additive): fired around every tool
     /// execution. `None` = silent.
     pub on_tool_event: Option<Arc<ToolActivitySink>>,
@@ -1568,6 +1574,7 @@ impl Default for EngineConfig {
             on_tool_event: None,
             on_checkpoint: None,
             ask_for_instructions: false,
+            guard_instructions: false,
             async_router: None,
             personas: Default::default(),
             role_prompt: String::new(),
@@ -1625,6 +1632,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("on_tool_event", &self.on_tool_event.is_some())
             .field("on_checkpoint", &self.on_checkpoint.is_some())
             .field("ask_for_instructions", &self.ask_for_instructions)
+            .field("guard_instructions", &self.guard_instructions)
             .field("async_router", &self.async_router.is_some())
             .field("personas", &self.personas.keys().collect::<Vec<_>>())
             .field("effort", &self.effort)

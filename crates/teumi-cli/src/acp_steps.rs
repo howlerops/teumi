@@ -9,8 +9,11 @@
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use teumi_core::instruction_guard::By;
+use teumi_core::instructions::ProposedWrite;
 use teumi_core::known_keys;
 use teumi_core::secrets::SessionSecrets;
+use teumi_core::ToolCall;
 
 /// The most characters of one text in the arguments. A file's content is
 /// longer now and then; a command is not.
@@ -83,6 +86,26 @@ impl Steps {
         let clean = self.secrets.clean_text(text);
         let known = known_keys::hide_in_text(clean.as_deref().unwrap_or(text));
         known.or(clean).unwrap_or_else(|| text.to_string())
+    }
+
+    /// The step for a change that `call` made to an instruction file without a
+    /// file tool, and that waits for a yes.
+    pub fn instruction_change(&self, write: &ProposedWrite, call: &ToolCall) -> Step {
+        let (does, kind) = match (&write.before, &write.after) {
+            (_, None) => ("Delete", "delete"),
+            (None, _) => ("Write", "edit"),
+            _ => ("Edit", "edit"),
+        };
+        // Of a call that has nothing to do with it, the arguments would mislead.
+        let input = (write.by == Some(By::Command))
+            .then(|| self.step(&call.name, Some(&call.arguments)).input)
+            .flatten();
+        Step {
+            title: self.clean(&format!("{does} {}", write.file)),
+            kind,
+            input,
+            path: Some(write.path.clone()),
+        }
     }
 
     /// The step for a call of `name`. Without arguments (an older peer) the

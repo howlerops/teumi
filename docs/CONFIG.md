@@ -846,8 +846,53 @@ The question is a `session/request_permission` with that key in the `_meta` of i
   person's. A `deny` still refuses without a question.
 - `.git`, `.claude` and `.teumi` stay closed, and so does an instruction file behind
   a link.
-- This binds the file tools. A shell command or a tool of an MCP server is not held
-  back by it: in yolo mode it can write these files without a question, as before.
+- A shell command, or a tool of an MCP server, is held to the same: see below.
+
+#### Changes by shell commands and MCP servers
+
+What a command writes cannot be told from its text, so over ACP Teumi looks at the
+files: at every `AGENTS.md` and `CLAUDE.md` of the project (of the whole git
+repository, when there is one) before and after `bash`, `verify`, `diagnostics`,
+`interact`, `merge_worktree` and every MCP tool. A change is put back as soon as
+the command has ended, and then the question above comes, with the same key, on a
+step of its own. `allow` makes the change again. It holds in every mode: in ask
+mode a yes to the command is no yes to such a change.
+
+- `rawInput` has the arguments of the command (left out where another one, that was
+  still running, may have done it), and `kind` can be `delete`, with an empty
+  `newText`. A link counts as a file that holds the path it leads to, and only one
+  to another such file is asked about.
+- Without the client's promise, the change stays taken back and nobody is asked.
+- What was put back is kept in `~/.teumi/held/` for 30 days, and the model is told
+  where. A person who saves such a file while a command runs finds their text there:
+  nobody can tell whose write it was. What changes while no command of the agent's
+  runs is taken as it is.
+- A command that goes on in the background, or that leaves a process behind, is
+  watched until that ends, and a change is put back within about a second (longer
+  in a very large project). The question comes with the next command.
+- Git goes through without a question between commits that were in the repository
+  before the first command, such as a `git checkout` of an old branch. What a pull, a
+  fetch or a commit of the agent's brings is asked about, and so are `git checkout --
+  FILE` and `git stash`. After a no, git lists the file as modified.
+- A repository that is cloned into the project brings its files as they are
+  committed there, and a folder that is deleted takes its files along.
+
+Not covered:
+
+- A command that writes, commits and pushes at once: the file is put back, and the
+  model is told that the commit has the change, but the push has happened.
+- A process that hides where it came from (with a new session and an empty
+  environment; on a Mac, in a process group of its own), one that something else
+  starts later (cron, a container), and an MCP server that writes when none of its
+  tools is called.
+- The same names in `node_modules`, `target`, `vendor`, Python environments and
+  `.teumi`, outside of the project, and below the first 50,000 folders.
+- Other files that steer an agent: `.claude`, `.teumi` and `.cursor` stay closed to
+  the file tools only.
+
+The terminal app and `teumi serve` do not do this: there the file tools refuse these
+files outside of `/init`, and a shell command is held back by the approval mode
+alone.
 
 ### Servers from an ACP client
 
