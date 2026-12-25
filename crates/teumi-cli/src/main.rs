@@ -14,6 +14,7 @@
 
 pub mod acp;
 mod acp_servers;
+mod acp_steps;
 pub mod app;
 pub mod daemon;
 mod handoff;

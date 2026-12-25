@@ -3805,6 +3805,7 @@ impl Engine {
             sink(ToolActivity::Start {
                 name: call.name.clone(),
                 call_id: call_id.clone(),
+                arguments: Some(call.arguments.clone()),
             });
         }
         let (mut executed, ran) = self.execute_tool(session_id, call, ctx, user_typed).await;

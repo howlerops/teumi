@@ -3710,6 +3710,7 @@ mod tests {
         let start = || ToolActivity::Start {
             name: "read".into(),
             call_id: Some("c2".into()),
+            arguments: None,
         };
         let text = || StreamDelta::Text("late".into());
         hub.start_run(id, parked_run(id)).unwrap();

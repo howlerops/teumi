@@ -789,9 +789,13 @@ pub enum ToolActivity {
     /// A tool call is about to execute. `call_id` is the model's tool-call
     /// id (`ToolCall.id`), `None` when the peer or provider supplied none;
     /// consumers pair a `Done` with its `Start` by `call_id` when present.
+    /// `arguments` is what the model asked for, as it wrote it: it can hold a
+    /// key, so it stays in this process (the wire has no field for it) and
+    /// whoever shows it cleans it first. `None` from a peer.
     Start {
         name: String,
         call_id: Option<String>,
+        arguments: Option<serde_json::Value>,
     },
     /// The tool finished; `bytes` is the (already reduced) result size.
     /// `call_id` mirrors the matching `Start` (see above).

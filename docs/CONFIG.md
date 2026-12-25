@@ -762,6 +762,14 @@ session is saved from its first prompt on, also when Teumi is stopped in the mid
 - A session that asked before each step still asks, unless a flag says otherwise.
 - Up to v0.1.16 the id from `session/new` was another one than the saved
   session's. Such a session loads with the id that `teumi sessions` lists.
+- Each step is told as it is: the command, or the file or search it is about
+  (`title`, `kind`, `locations`), and its arguments (`rawInput`). A question
+  (`session/request_permission`) has the id, title and arguments of the step it
+  is about, and one for a sub-agent's call gets a step for it.
+- The client may keep all that, so keys do not go along: `[hidden key]` stands for
+  a value that has the shape of a known kind of key, or that follows a name such
+  as `API_TOKEN=`, `--password` or `Bearer`. The command itself runs with it. A
+  key of another shape, with no such name before it, is not recognized.
 
 ### Servers from an ACP client
 

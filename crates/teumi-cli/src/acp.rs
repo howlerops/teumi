@@ -16,8 +16,10 @@
 //! - `session/cancel` (notification) → aborts the running prompt; the
 //!   prompt answers `{stopReason: "cancelled"}`
 //! - `session/update` notifications: `agent_message_chunk` (streamed text),
-//!   `tool_call` (start) and `tool_call_update` (completion, same
-//!   `call-<n>` id as the start)
+//!   `tool_call` (start: what runs, see [`crate::acp_steps`]) and `tool_call_update`
+//!   (completion, same `call-<n>` id as the start)
+//! - `session/request_permission`: about the step it names, with that step's
+//!   id and what is to run. A sub-agent's own call gets a step for it
 //! - prompt result: `{stopReason: "end_turn" | "max_tokens" | "refusal" | …}`
 //!
 //! Ordering: every outbound line (updates and permission requests alike)
@@ -27,6 +29,7 @@
 //! Deliberately not yet: fs proxies (Teumi tools run locally in the session
 //! cwd), MCP-over-ACP passthrough.
 
+use crate::acp_steps::{Step, Steps};
 use crate::mcp_lineup::McpStart;
 use crate::{acp_servers, begin_mcp_servers, build_agent_with, config, AgentSinks, Cli};
 use serde_json::{json, Value};
@@ -50,8 +53,14 @@ pub enum AcUpdate {
 pub enum RunEvent {
     /// A streamed delta or tool activity.
     Update { run: u64, update: AcUpdate },
-    /// A complete outbound line (a permission request).
-    Line { run: u64, line: String },
+    /// The engine waits for an answer about `call`. `agent` is the
+    /// sub-agent that asks, if it is one.
+    Ask {
+        run: u64,
+        request_id: u64,
+        call: ToolCall,
+        agent: Option<String>,
+    },
 }
 
 /// One JSON-RPC message read from stdin (line-delimited).
@@ -96,22 +105,19 @@ pub fn message_chunk_notification(session_id: &str, text: &str) -> Value {
 pub fn tool_call_notification(
     session_id: &str,
     tool_call_id: &str,
-    title: &str,
+    step: &Step,
     status: &str,
 ) -> Value {
+    let mut update = json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": tool_call_id,
+        "status": status
+    });
+    step.put_into(&mut update);
     json!({
         "jsonrpc": "2.0",
         "method": "session/update",
-        "params": {
-            "sessionId": session_id,
-            "update": {
-                "sessionUpdate": "tool_call",
-                "toolCallId": tool_call_id,
-                "title": title,
-                "kind": "read",
-                "status": status
-            }
-        }
+        "params": {"sessionId": session_id, "update": update}
     })
 }
 
@@ -139,22 +145,25 @@ pub fn tool_call_update_notification(
 }
 
 /// Build a `session/request_permission` agent→client request for one tool
-/// call (Phase: ACP permission requests). Options follow the ACP vocabulary;
-/// the client answers with `{outcome: {outcome: "selected", optionId}}` or
+/// call (Phase: ACP permission requests). `step` is the call it is about, as
+/// its `tool_call` told of it. Options follow the ACP vocabulary; the client
+/// answers with `{outcome: {outcome: "selected", optionId}}` or
 /// `{outcome: {outcome: "cancelled"}}`.
 pub fn permission_request(
     session_id: &str,
     tool_call_id: &str,
-    title: &str,
+    step: &Step,
     request_id: u64,
 ) -> Value {
+    let mut call = json!({"toolCallId": tool_call_id});
+    step.put_into(&mut call);
     json!({
         "jsonrpc": "2.0",
         "id": request_id,
         "method": "session/request_permission",
         "params": {
             "sessionId": session_id,
-            "toolCall": {"toolCallId": tool_call_id, "title": title},
+            "toolCall": call,
             // `optionId` is the schema's field name (PermissionOption:
             // optionId, name, kind); the answer echoes it back, and
             // `parse_permission_response` compares it.
@@ -275,12 +284,127 @@ pub struct ToolCallIds {
     counter: u64,
     open: HashMap<String, VecDeque<String>>,
     by_call_id: HashMap<String, String>,
+    /// How each call is told.
+    steps: Steps,
+    /// The calls of sub-agents that were asked about and have not ended. They
+    /// have a step only because of the question.
+    asked: Vec<Asked>,
+}
+
+/// A sub-agent's call with a step of its own (see [`ToolCallIds::asked`]).
+struct Asked {
+    id: String,
+    request_id: u64,
+    agent: String,
+    /// The tool and what it acts on, as the sub-agent's progress names them.
+    doing: (String, Option<String>),
+    allowed: bool,
 }
 
 impl ToolCallIds {
-    fn start(&mut self, name: &str, call_id: Option<&str>) -> String {
+    fn telling(steps: Steps) -> Self {
+        Self {
+            steps,
+            ..Self::default()
+        }
+    }
+
+    /// The id of the running step that `call` belongs to. A command that is
+    /// served by a file tool instead asks as that tool, under the command's
+    /// call id with the tool's name behind it.
+    fn running(&self, call: &ToolCall) -> Option<String> {
+        let by_id = |id: &str| self.by_call_id.get(id).cloned();
+        by_id(&call.id)
+            .or_else(|| by_id(call.id.strip_suffix(&format!("-{}", call.name))?))
+            .or_else(|| self.open.get(&call.name)?.back().cloned())
+    }
+
+    /// The lines for a question about `call`.
+    fn ask(
+        &mut self,
+        session_id: &str,
+        request_id: u64,
+        call: &ToolCall,
+        agent: Option<&str>,
+    ) -> Vec<String> {
+        let step = self.steps.step(&call.name, Some(&call.arguments));
+        let Some(agent) = agent else {
+            let id = self.running(call).unwrap_or_else(|| self.fresh());
+            return vec![permission_request(session_id, &id, &step, request_id).to_string()];
+        };
+        let (id, step) = (self.fresh(), step.by(agent));
+        self.asked.push(Asked {
+            id: id.clone(),
+            request_id,
+            agent: agent.to_string(),
+            doing: (
+                call.name.clone(),
+                teumi_types::tool_title(&call.name, &call.arguments),
+            ),
+            allowed: false,
+        });
+        vec![
+            tool_call_notification(session_id, &id, &step, "in_progress").to_string(),
+            permission_request(session_id, &id, &step, request_id).to_string(),
+        ]
+    }
+
+    /// A question was answered. A no ends the step of a sub-agent's call; the
+    /// main run says itself how its own ends.
+    fn answered(&mut self, session_id: &str, request_id: u64, allow: bool) -> Option<String> {
+        let at = self.asked.iter().position(|a| a.request_id == request_id)?;
+        if allow {
+            self.asked[at].allowed = true;
+            return None;
+        }
+        let id = self.asked.remove(at).id;
+        Some(tool_call_update_notification(session_id, &id, None, "failed").to_string())
+    }
+
+    /// Ends the steps of the calls that `update` shows to be over: their
+    /// sub-agent does something else now, or has ended itself. How such a call
+    /// went is not told, only that it is over.
+    fn moved_on(&mut self, session_id: &str, update: &AcUpdate) -> Vec<String> {
+        let AcUpdate::Tool(activity) = update else {
+            return Vec::new();
+        };
+        let (label, doing) = match activity {
+            ToolActivity::SubagentProgress {
+                label,
+                last_tool,
+                last_title,
+                ..
+            } => (label, Some((last_tool.as_deref(), last_title))),
+            ToolActivity::SubagentFinished { label, .. } => (label, None),
+            _ => return Vec::new(),
+        };
+        self.end_asked(session_id, |asked| {
+            let still = doing.is_some_and(|(tool, title)| {
+                tool == Some(asked.doing.0.as_str()) && *title == asked.doing.1
+            });
+            asked.agent == *label && !still
+        })
+    }
+
+    fn end_asked(&mut self, session_id: &str, over: impl Fn(&Asked) -> bool) -> Vec<String> {
+        let (ended, open) = std::mem::take(&mut self.asked)
+            .into_iter()
+            .partition(|asked: &Asked| asked.allowed && over(asked));
+        self.asked = open;
+        ended
+            .iter()
+            .map(|a| tool_call_update_notification(session_id, &a.id, None, "completed"))
+            .map(|line| line.to_string())
+            .collect()
+    }
+
+    fn fresh(&mut self) -> String {
         self.counter += 1;
-        let id = format!("call-{}", self.counter);
+        format!("call-{}", self.counter)
+    }
+
+    fn start(&mut self, name: &str, call_id: Option<&str>) -> String {
+        let id = self.fresh();
         match call_id {
             Some(call_id) => {
                 self.by_call_id.insert(call_id.to_string(), id.clone());
@@ -299,13 +423,7 @@ impl ToolCallIds {
             Some(call_id) => self.by_call_id.remove(call_id),
             None => self.open.get_mut(name).and_then(VecDeque::pop_front),
         };
-        match started {
-            Some(id) => id,
-            None => {
-                self.counter += 1;
-                format!("call-{}", self.counter)
-            }
-        }
+        started.unwrap_or_else(|| self.fresh())
     }
 }
 
@@ -329,9 +447,14 @@ pub fn update_to_line(
             Some(message_chunk_notification(session_id, t).to_string())
         }
         AcUpdate::Delta(_) => None,
-        AcUpdate::Tool(ToolActivity::Start { name, call_id }) => {
+        AcUpdate::Tool(ToolActivity::Start {
+            name,
+            call_id,
+            arguments,
+        }) => {
             let id = tools.start(name, call_id.as_deref());
-            Some(tool_call_notification(session_id, &id, name, "in_progress").to_string())
+            let step = tools.steps.step(name, arguments.as_ref());
+            Some(tool_call_notification(session_id, &id, &step, "in_progress").to_string())
         }
         AcUpdate::Tool(ToolActivity::Done {
             name,
@@ -351,8 +474,13 @@ pub fn update_to_line(
         | AcUpdate::Tool(ToolActivity::BackgroundFinished { .. })
         | AcUpdate::Tool(ToolActivity::Job { .. }) => None,
         AcUpdate::Tool(ToolActivity::SubagentStarted { id, label, .. }) => Some(
-            tool_call_notification(session_id, id, &format!("subagent: {label}"), "in_progress")
-                .to_string(),
+            tool_call_notification(
+                session_id,
+                id,
+                &Step::plain(format!("subagent: {label}"), "think"),
+                "in_progress",
+            )
+            .to_string(),
         ),
         AcUpdate::Tool(ToolActivity::SubagentProgress {
             id,
@@ -406,9 +534,9 @@ fn told_again(session_id: &str, kind: &str, n: usize, content: Value) -> String 
 /// gets before the answer to `session/load`: what was asked, said and called.
 /// What a rewind left is out, and so is what the user ran for themselves only
 /// (`!!`). A call that never ended has failed.
-pub fn replay_lines(events: &[SessionEvent], session_id: &str) -> Vec<String> {
+pub fn replay_lines(events: &[SessionEvent], session_id: &str, steps: Steps) -> Vec<String> {
     let mut lines = Vec::new();
-    let mut tools = ToolCallIds::default();
+    let mut tools = ToolCallIds::telling(steps);
     let mut open: Vec<ToolCall> = Vec::new();
     let done = |call: &ToolCall, is_error| {
         AcUpdate::Tool(ToolActivity::Done {
@@ -449,6 +577,7 @@ pub fn replay_lines(events: &[SessionEvent], session_id: &str) -> Vec<String> {
                     let start = AcUpdate::Tool(ToolActivity::Start {
                         name: call.name.clone(),
                         call_id: Some(call.id.clone()),
+                        arguments: Some(call.arguments.clone()),
                     });
                     lines.extend(update_to_line(&start, session_id, &mut tools));
                     open.push(call.clone());
@@ -469,19 +598,12 @@ pub fn replay_lines(events: &[SessionEvent], session_id: &str) -> Vec<String> {
     lines
 }
 
-/// The prompt run currently executing, as the engine-side sinks see it.
-#[derive(Clone)]
-struct ActiveRun {
-    id: u64,
-    session_id: String,
-}
-
 /// Shared state between the run loop and the engine sinks: which prompt run
-/// is active (and its ACP session), the ordered event queue, and the open
+/// is active, the ordered event queue, and the open
 /// permission requests.
 pub(crate) struct AcpHub {
     events: mpsc::UnboundedSender<RunEvent>,
-    active: Mutex<Option<ActiveRun>>,
+    active: Mutex<Option<u64>>,
     run_ids: AtomicU64,
     permission_ids: AtomicU64,
     pending_permissions: Mutex<HashMap<u64, std_mpsc::Sender<bool>>>,
@@ -528,11 +650,8 @@ impl AcpHub {
         self.run_ids.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn begin_run(&self, run: u64, session_id: &str) {
-        *locked(&self.active) = Some(ActiveRun {
-            id: run,
-            session_id: session_id.to_string(),
-        });
+    fn begin_run(&self, run: u64) {
+        *locked(&self.active) = Some(run);
     }
 
     fn end_run(&self) {
@@ -540,38 +659,28 @@ impl AcpHub {
     }
 
     fn emit(&self, update: AcUpdate) {
-        let active = locked(&self.active).clone();
+        let active = *locked(&self.active);
         if let Some(run) = active {
-            let _ = self.events.send(RunEvent::Update {
-                run: run.id,
-                update,
-            });
+            let _ = self.events.send(RunEvent::Update { run, update });
         }
     }
 
     /// Engine approver: queue the permission request in the ordered stream,
     /// then park until the editor answers. The session is the run's own.
     fn request_permission(&self, call: &teumi_core::ToolCall, agent: Option<&str>) -> bool {
-        let active = locked(&self.active).clone();
+        let active = *locked(&self.active);
         let Some(run) = active else {
             return false;
         };
         let request_id = self.permission_ids.fetch_add(1, Ordering::Relaxed);
         let (respond, receive) = std_mpsc::channel();
         locked(&self.pending_permissions).insert(request_id, respond);
-        let line = permission_request(
-            &run.session_id,
-            &format!("call-{request_id}"),
-            &format!(
-                "{}{} {}",
-                agent.map(|a| format!("[{a}] ")).unwrap_or_default(),
-                call.name,
-                short_call_summary(call)
-            ),
+        let _ = self.events.send(RunEvent::Ask {
+            run,
             request_id,
-        )
-        .to_string();
-        let _ = self.events.send(RunEvent::Line { run: run.id, line });
+            call: call.clone(),
+            agent: agent.map(str::to_string),
+        });
         // Park the engine task until the editor answers (or the run is
         // cancelled, which denies it).
         tokio::task::block_in_place(|| receive.recv().unwrap_or(false))
@@ -626,6 +735,10 @@ struct Server {
 impl Server {
     fn reply(&self, line: String) {
         let _ = self.write.send(line);
+    }
+
+    fn send_all(&self, lines: Vec<String>) {
+        lines.into_iter().for_each(|line| self.reply(line));
     }
 
     fn reply_err(&self, id: Option<Value>, code: i64, message: &str) {
@@ -689,11 +802,11 @@ impl Server {
             Ok(_) => return self.reply(missing("nothing was said in it")),
             Err(error) => return self.reply(missing(&error.to_string())),
         };
-        for line in replay_lines(&events, &acp) {
+        let mut engine = session_engine(&self.base, cwd, servers);
+        for line in replay_lines(&events, &acp, Steps::of(&engine)) {
             self.reply(line);
         }
         self.reply(json_response(id, load_session_result(&acp)));
-        let mut engine = session_engine(&self.base, cwd, servers);
         // It asks as it did before, unless this run was told otherwise.
         let saved = self.base.store.saved_approval_mode(session);
         if let Some(saved) = saved.filter(|_| !self.mode_flagged) {
@@ -718,8 +831,14 @@ impl Server {
             // A response to one of our requests: permission decisions route
             // by id.
             if let Some(request_id) = id.as_ref().and_then(Value::as_u64) {
-                self.hub
-                    .answer_permission(request_id, parse_permission_response(&message));
+                let allow = parse_permission_response(&message);
+                if let Some(running) = self.running.as_mut() {
+                    let (session, tools) = (&running.session_id, &mut running.tools);
+                    if let Some(line) = tools.answered(session, request_id, allow) {
+                        let _ = self.write.send(line);
+                    }
+                }
+                self.hub.answer_permission(request_id, allow);
             }
             return;
         };
@@ -771,8 +890,9 @@ impl Server {
         if self.running.is_some() {
             return self.reply_err(id, -32000, "a prompt is already running");
         }
+        let tools = ToolCallIds::telling(Steps::of(&engine));
         let run = self.hub.next_run_id();
-        self.hub.begin_run(run, &session_id);
+        self.hub.begin_run(run);
         let done = self.done.clone();
         let handle = tokio::spawn(async move {
             let outcome = engine.run_task_in(session, &task).await;
@@ -783,7 +903,7 @@ impl Server {
             session_id,
             request_id: id.unwrap_or(Value::Null),
             task: handle,
-            tools: ToolCallIds::default(),
+            tools,
         });
     }
 
@@ -795,13 +915,20 @@ impl Server {
         };
         match event {
             RunEvent::Update { run, update } if run == running.run => {
-                if let Some(line) = update_to_line(&update, &running.session_id, &mut running.tools)
-                {
-                    let _ = self.write.send(line);
-                }
+                let (session, tools) = (&running.session_id, &mut running.tools);
+                let mut lines = tools.moved_on(session, &update);
+                lines.extend(update_to_line(&update, session, tools));
+                self.send_all(lines);
             }
-            RunEvent::Line { run, line } if run == running.run => {
-                let _ = self.write.send(line);
+            RunEvent::Ask {
+                run,
+                request_id,
+                call,
+                agent,
+            } if run == running.run => {
+                let (session, tools) = (&running.session_id, &mut running.tools);
+                let lines = tools.ask(session, request_id, &call, agent.as_deref());
+                self.send_all(lines);
             }
             _ => {}
         }
@@ -818,9 +945,10 @@ impl Server {
         while let Ok(event) = events.try_recv() {
             self.on_event(event);
         }
-        let Some(running) = self.running.take() else {
+        let Some(mut running) = self.running.take() else {
             return;
         };
+        self.send_all(running.tools.end_asked(&running.session_id, |_| true));
         self.hub.end_run();
         match outcome {
             Ok(_) => self.reply(json_response(
@@ -960,15 +1088,6 @@ pub(crate) async fn run_acp(cli: &Cli, cfg: &config::Config) -> anyhow::Result<(
     .await
 }
 
-fn short_call_summary(call: &teumi_core::ToolCall) -> String {
-    let args = call.arguments.to_string();
-    if args.chars().count() > 80 {
-        format!("{}…", args.chars().take(80).collect::<String>())
-    } else {
-        args
-    }
-}
-
 fn json_response(id: Option<Value>, result: Value) -> String {
     json!({"jsonrpc": "2.0", "id": id.unwrap_or(json!(null)), "result": result}).to_string()
 }
@@ -1057,7 +1176,12 @@ mod tests {
 
     #[test]
     fn permission_requests_and_outcomes() {
-        let request = permission_request("s1", "call-1", "bash echo hi", 42);
+        let request = permission_request(
+            "s1",
+            "call-1",
+            &Step::plain("echo hi".into(), "execute"),
+            42,
+        );
         assert_eq!(request["id"], 42);
         assert_eq!(request["method"], "session/request_permission");
         assert_eq!(request["params"]["options"][0]["kind"], "allow_once");
@@ -1099,6 +1223,7 @@ mod tests {
 
         let tool = update_to_line(
             &AcUpdate::Tool(ToolActivity::Start {
+                arguments: None,
                 call_id: None,
                 name: "bash".into(),
             }),
@@ -1118,6 +1243,7 @@ mod tests {
         let mut tools = ToolCallIds::default();
         let start = |call_id: &str| {
             AcUpdate::Tool(ToolActivity::Start {
+                arguments: None,
                 name: "read".into(),
                 call_id: Some(call_id.into()),
             })
@@ -1154,6 +1280,7 @@ mod tests {
         let start: Value = serde_json::from_str(
             &update_to_line(
                 &AcUpdate::Tool(ToolActivity::Start {
+                    arguments: None,
                     name: "bash".into(),
                     call_id: None,
                 }),
@@ -1190,6 +1317,7 @@ mod tests {
         let start: Value = serde_json::from_str(
             &update_to_line(
                 &AcUpdate::Tool(ToolActivity::Start {
+                    arguments: None,
                     call_id: None,
                     name: "write".into(),
                 }),
@@ -1292,19 +1420,20 @@ mod tests {
         }
     }
 
-    /// An engine on `provider` with the hub's sinks and approve-all tools.
+    /// An engine on `provider` with the hub's sinks and the approval `mode`.
     fn test_engine<P: ModelProvider + 'static>(
         provider: P,
         sinks: AgentSinks,
         tools: teumi_core::ToolRegistry,
+        mode: ApprovalMode,
     ) -> teumi_core::Engine {
         let config = teumi_core::EngineConfig {
             approver: sinks.approver,
             on_delta: sinks.on_delta,
             on_tool_event: sinks.on_tool_event,
             approvals: ApprovalPolicy {
-                mode: ApprovalMode::ApproveAll,
-                non_interactive: true,
+                mode,
+                non_interactive: mode == ApprovalMode::ApproveAll,
                 ..ApprovalPolicy::default()
             },
             ..teumi_core::EngineConfig::default()
@@ -1334,9 +1463,18 @@ mod tests {
         tools: teumi_core::ToolRegistry,
         launch_dir: &std::path::Path,
     ) -> Harness {
+        spawn_server_in(provider, tools, launch_dir, ApprovalMode::ApproveAll)
+    }
+
+    fn spawn_server_in<P: ModelProvider + 'static>(
+        provider: P,
+        tools: teumi_core::ToolRegistry,
+        launch_dir: &std::path::Path,
+        mode: ApprovalMode,
+    ) -> Harness {
         use tokio::io::AsyncBufReadExt as _;
         let (hub, events) = AcpHub::new();
-        let engine = test_engine(provider, hub.sinks(), tools);
+        let engine = test_engine(provider, hub.sinks(), tools, mode);
         let (to_server, server_in) = tokio::io::duplex(1 << 16);
         let (server_out, from_server) = tokio::io::duplex(1 << 16);
         // The server task is detached: each test ends by closing its input or cancelling.
@@ -1540,5 +1678,223 @@ mod tests {
         gate.notify_one();
         let (response, _) = server.until_response(3).await;
         assert_eq!(response["result"]["stopReason"], "end_turn");
+    }
+
+    fn calls(calls: &[(&str, &str, Value)]) -> TurnResponse {
+        TurnResponse {
+            text: String::new(),
+            tool_calls: calls
+                .iter()
+                .map(|(id, name, arguments)| ToolCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    arguments: arguments.clone(),
+                })
+                .collect(),
+            usage: Usage {
+                input_tokens: 1,
+                output_tokens: 1,
+                cached_input_tokens: 0,
+            },
+            stop_reason: StopReason::ToolUse,
+            provider_blocks: Vec::new(),
+        }
+    }
+
+    fn file_tools() -> teumi_core::ToolRegistry {
+        let mut tools = teumi_core::ToolRegistry::new();
+        tools.register(Arc::new(teumi_tools::ReadTool));
+        tools.register(Arc::new(teumi_tools::WriteTool));
+        tools.register(Arc::new(teumi_tools::BashTool));
+        tools
+    }
+
+    /// Answers each question with `allow(command)`; the questions and the
+    /// other messages up to the response to request `id`.
+    async fn answer_all(
+        server: &mut Harness,
+        id: u64,
+        allow: impl Fn(&str) -> bool,
+    ) -> (Vec<Value>, Vec<Value>) {
+        let (mut asked, mut updates) = (Vec::new(), Vec::new());
+        loop {
+            let message = server.next().await;
+            if message["method"] == "session/request_permission" {
+                let call = message["params"]["toolCall"].clone();
+                let command = call["rawInput"]["command"].as_str().unwrap_or("");
+                let option = if allow(command) { "allow" } else { "deny" };
+                let outcome = json!({"outcome": {"outcome": "selected", "optionId": option}});
+                server
+                    .send(json!({"jsonrpc": "2.0", "id": message["id"], "result": outcome}))
+                    .await;
+                asked.push(call);
+            } else if message.get("method").is_none() && message["id"] == json!(id) {
+                assert_eq!(message["result"]["stopReason"], "end_turn", "{message}");
+                return (asked, updates);
+            } else {
+                updates.push(message["params"]["update"].clone());
+            }
+        }
+    }
+
+    fn of_kind<'a>(updates: &'a [Value], kind: &str) -> Vec<&'a Value> {
+        let of = |u: &&Value| u["sessionUpdate"] == kind;
+        updates.iter().filter(of).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_of_two_commands_is_asked_about_as_its_own_step() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        // A step that asks nothing comes first: the first question is about
+        // the second step.
+        let provider = MockProvider::new()
+            .then_response(calls(&[
+                ("c1", "read", json!({"path": "a.txt"})),
+                ("c2", "bash", json!({"command": "touch one"})),
+                ("c3", "bash", json!({"command": "touch two"})),
+            ]))
+            .then_text("done");
+        let mut server = spawn_server_in(provider, file_tools(), dir.path(), ApprovalMode::Ask);
+        let session = server.new_session(dir.path()).await;
+        server.send(prompt(2, &session, "go")).await;
+        let (asked, updates) = answer_all(&mut server, 2, |command| command == "touch two").await;
+
+        let starts = of_kind(&updates, "tool_call");
+        let titles: Vec<&Value> = starts.iter().map(|s| &s["title"]).collect();
+        assert_eq!(titles, ["Read a.txt", "touch one", "touch two"]);
+        let kinds: Vec<&Value> = starts.iter().map(|s| &s["kind"]).collect();
+        assert_eq!(kinds, ["read", "execute", "execute"]);
+        assert_eq!(
+            starts[0]["locations"][0]["path"],
+            json!(dir.path().join("a.txt"))
+        );
+
+        // Each question is its step, word for word: a client that shows it
+        // in the place of the step changes nothing.
+        assert_eq!(asked.len(), 2);
+        for (question, step) in asked.iter().zip(&starts[1..]) {
+            for field in ["toolCallId", "title", "kind", "rawInput"] {
+                assert_eq!(question[field], step[field], "{field}");
+            }
+            assert!(question.get("status").is_none());
+        }
+        assert_eq!(asked[0]["rawInput"], json!({"command": "touch one"}));
+
+        // The answer goes to the command it was given for.
+        assert!(!dir.path().join("one").exists());
+        assert!(dir.path().join("two").exists());
+        let ends = of_kind(&updates, "tool_call_update");
+        let end_of = |step: &Value| {
+            let of = |end: &&&Value| end["toolCallId"] == step["toolCallId"];
+            ends.iter().find(of).unwrap()["status"].clone()
+        };
+        assert_eq!(end_of(starts[1]), "failed");
+        assert_eq!(end_of(starts[2]), "completed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_in_a_command_reaches_the_command_and_not_the_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = format!("sk-ant-{}", "FAKE0fake1".repeat(4));
+        let command = format!("mkdir {key}");
+        let provider = MockProvider::new()
+            .then_response(calls(&[("c1", "bash", json!({"command": command}))]))
+            .then_text("done");
+        let mut server = spawn_server_in(provider, file_tools(), dir.path(), ApprovalMode::Ask);
+        let session = server.new_session(dir.path()).await;
+        server.send(prompt(2, &session, "go")).await;
+        let (asked, updates) = answer_all(&mut server, 2, |_| true).await;
+        assert_eq!(asked[0]["title"], "mkdir [hidden key]");
+        let told = format!("{asked:?} {updates:?}");
+        assert!(!told.contains("FAKE"), "{told}");
+        assert!(dir.path().join(&key).is_dir());
+
+        // Nor when the conversation is told again.
+        server
+            .send(json!({
+                "jsonrpc": "2.0", "id": 3, "method": "session/load",
+                "params": {"sessionId": session, "cwd": dir.path(), "mcpServers": []}
+            }))
+            .await;
+        let (_, again) = server.until_response(3).await;
+        let told = format!("{again:?}");
+        assert!(told.contains("mkdir [hidden key]"), "{told}");
+        assert!(!told.contains("FAKE"), "{told}");
+    }
+
+    /// `cat > file <<EOF` is served by the write tool, which asks under an id
+    /// of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_served_by_a_file_tool_asks_in_the_commands_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = "cat > new.txt <<'EOF'\nhello\nEOF";
+        let provider = MockProvider::new()
+            .then_response(calls(&[("c1", "bash", json!({"command": command}))]))
+            .then_text("done");
+        let mut server = spawn_server_in(provider, file_tools(), dir.path(), ApprovalMode::Ask);
+        let session = server.new_session(dir.path()).await;
+        server.send(prompt(2, &session, "go")).await;
+        let (asked, updates) = answer_all(&mut server, 2, |_| true).await;
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0]["title"], "Write new.txt");
+        let starts = of_kind(&updates, "tool_call");
+        assert_eq!(starts.len(), 1, "{updates:?}");
+        assert_eq!(asked[0]["toolCallId"], starts[0]["toolCallId"]);
+        assert!(dir.path().join("new.txt").exists());
+    }
+
+    /// The parent hears of a sub-agent's own calls only by its progress, so
+    /// the question brings a step along and the progress ends it.
+    #[test]
+    fn a_sub_agents_question_has_a_step_that_ends() {
+        let mut tools = ToolCallIds::default();
+        let call = |command: &str| ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: json!({"command": command}),
+        };
+        // The main run has a call of the same id at work.
+        let main = AcUpdate::Tool(ToolActivity::Start {
+            name: "delegate".into(),
+            call_id: Some("c1".into()),
+            arguments: Some(json!({"task": "look"})),
+        });
+        update_to_line(&main, "s1", &mut tools).unwrap();
+        let lines = tools.ask("s1", 1, &call("make a"), Some("explore"));
+        let lines: Vec<Value> = lines
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let step = &lines[0]["params"]["update"];
+        assert_eq!(
+            (&step["toolCallId"], &step["title"]),
+            (&json!("call-2"), &json!("[explore] make a"))
+        );
+        assert_eq!(lines[1]["params"]["toolCall"]["toolCallId"], "call-2");
+
+        let progress = |doing: Option<&str>| {
+            AcUpdate::Tool(ToolActivity::SubagentProgress {
+                id: "s".into(),
+                label: "explore".into(),
+                turns: 1,
+                tokens: 1,
+                last_tool: Some(doing.map_or("thinking", |_| "bash").into()),
+                last_title: doing.map(Into::into),
+                session_id: None,
+            })
+        };
+        // Not before the answer, not while it runs, and then once.
+        assert!(tools.moved_on("s1", &progress(None)).is_empty());
+        assert_eq!(tools.answered("s1", 1, true), None);
+        assert!(tools.moved_on("s1", &progress(Some("make a"))).is_empty());
+        let ended = tools.moved_on("s1", &progress(None));
+        assert_eq!(ended.len(), 1);
+        assert!(ended[0].contains("call-2") && ended[0].contains("completed"));
+        assert!(tools.moved_on("s1", &progress(None)).is_empty());
+
+        tools.ask("s1", 2, &call("make b"), Some("explore"));
+        let refused = tools.answered("s1", 2, false).unwrap();
+        assert!(refused.contains("call-3") && refused.contains("failed"));
     }
 }

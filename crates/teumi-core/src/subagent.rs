@@ -1868,7 +1868,7 @@ fn forward_child_activity(
 ) -> crate::ToolActivity {
     let started = matches!(activity, crate::ToolActivity::Start { .. });
     match activity {
-        crate::ToolActivity::Start { name, call_id }
+        crate::ToolActivity::Start { name, call_id, .. }
         | crate::ToolActivity::Done { name, call_id, .. } => {
             let (turns, tokens) = meter.snapshot();
             let (doing, title) = meter.doing(&name, call_id.as_deref(), started);
@@ -3773,6 +3773,7 @@ mod forward_tests {
         let start = ToolActivity::Start {
             name: "grep".into(),
             call_id: Some("c1".into()),
+            arguments: None,
         };
         match forward_child_activity("a1", "explore · Find callers", &meter, start) {
             ToolActivity::SubagentProgress {
@@ -3802,6 +3803,7 @@ mod forward_tests {
         let start = |name: &str| ToolActivity::Start {
             name: name.into(),
             call_id: None,
+            arguments: None,
         };
         let done = |name: &str| ToolActivity::Done {
             name: name.into(),
@@ -3848,6 +3850,7 @@ mod forward_tests {
         let start = |id: &str| ToolActivity::Start {
             name: "read".into(),
             call_id: Some(id.into()),
+            arguments: None,
         };
         assert_eq!(doing(start("c1")).as_deref(), Some("a.rs"));
         assert_eq!(doing(start("c2")).as_deref(), Some("b.rs"));
