@@ -121,7 +121,7 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "helpers",
         usage: "/helpers",
-        about: "what each sub-agent did and does now, step by step",
+        about: "every sub-agent: what each does now, its time and tokens; pick one for its steps",
         aliases: &["subagents"],
         scope: Scope::Session,
     },

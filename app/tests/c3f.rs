@@ -82,7 +82,7 @@ impl Harness {
     fn screen(&self) -> String {
         let buf = self.term.backend().buffer();
         buf.content
-            .chunks(COLS as usize)
+            .chunks(buf.area.width as usize)
             .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
@@ -252,6 +252,81 @@ fn chat_with(agents: Vec<AgentRowView>) -> Harness {
     h
 }
 
+/// Ctrl+A shows every helper; Enter opens the first.
+fn open_agent(h: &mut Harness) {
+    h.ctrl_key("a");
+    h.wait_for("the overview", |s| s.contains("enter opens it"));
+    h.key("Enter");
+}
+
+#[test]
+fn ctrl_a_shows_what_every_helper_does_and_how_the_others_ended() {
+    let now = teumi_view::now_epoch_ms().expect("a clock");
+    let one = |id: &str, label: &str, state| AgentRowView {
+        id: id.into(),
+        label: format!("explore \u{b7} {label}"),
+        ..agent(state)
+    };
+    let mut h = Harness::new();
+    let mut snapshot = fixture(vec![
+        AgentRowView {
+            last_title: Some("src/router.rs".into()),
+            started_ms: Some(now - 125_000),
+            ..one("a", "Find the callers", AgentState::Running)
+        },
+        AgentRowView {
+            parent_id: Some("a".into()),
+            last_title: Some("npm test".into()),
+            ..one("b", "Run the tests", AgentState::WaitingApproval)
+        },
+        AgentRowView { ms: Some(41_000), ..one("c", "Read the docs", AgentState::Done) },
+    ]);
+    snapshot.past_agents = vec![one("d", "Look for the flag", AgentState::Failed)];
+    h.push(&snapshot);
+    h.wait_for("chat", |s| s.contains(CHAT_MARK));
+    h.ctrl_key("a");
+    let wanted = [
+        "Helpers",
+        "1 working, 1 waiting for your yes, 1 done, 1 didn't finish",
+        "At work",
+        "Find the callers",
+        "Reading src/router.rs",
+        "2m",
+        "\u{21b3} ",
+        "Run the tests",
+        "Waiting for your yes: npm test",
+        "Finished",
+        "Read the docs",
+        "Done",
+        "41s",
+        "Look for the flag",
+        "It didn't finish",
+        "enter opens it   k stops it",
+    ];
+    // One row each on a wide window, what it does under its name on others.
+    for cols in [COLS, 60] {
+        h.term.backend_mut().resize(cols, ROWS);
+        h.wait_for("the last row", |s| s.contains("Look for the flag"));
+        let screen = h.screen();
+        let mut at = 0;
+        for text in wanted {
+            // Its mark says it on a narrow one, and the time is before that.
+            if cols == 60 && ["2m", "Done"].contains(&text) {
+                continue;
+            }
+            let found = screen[at..]
+                .find(text)
+                .unwrap_or_else(|| panic!("missing or out of order: {text:?}\n{screen}"));
+            at += found + text.len();
+        }
+    }
+    h.key("ArrowDown");
+    h.key("k");
+    h.wait_for("the question", |s| s.contains("Run the tests?   y yes"));
+    h.key("y");
+    assert_eq!(h.action(), Some(UiAction::KillAgent("b".into())));
+}
+
 #[test]
 fn typing_a_slash_shows_suggestions_and_esc_hides_them_keeping_the_text() {
     let mut h = chat_with(vec![]);
@@ -349,7 +424,7 @@ fn delete_asks_inline_then_y_sends_the_delete_and_n_cancels() {
 #[test]
 fn the_agent_screen_steers_and_kills_with_confirmation() {
     let mut h = chat_with(vec![agent(AgentState::Running)]);
-    h.ctrl_key("a");
+    open_agent(&mut h);
     h.wait_for("agent screen", |s| {
         s.contains("reviewer") && s.contains("Tell this helper something")
     });
@@ -370,7 +445,7 @@ fn the_agent_screen_steers_and_kills_with_confirmation() {
 #[test]
 fn an_ended_agent_keeps_its_row_and_offers_no_kill() {
     let mut h = chat_with(vec![agent(AgentState::Running)]);
-    h.ctrl_key("a");
+    open_agent(&mut h);
     h.wait_for("agent screen", |s| {
         s.contains("reviewer") && s.contains("Tell this helper something")
     });
@@ -380,6 +455,8 @@ fn an_ended_agent_keeps_its_row_and_offers_no_kill() {
     assert_eq!(h.action(), None);
     assert!(!h.screen().contains("Kill reviewer?"), "{}", h.screen());
     h.key("Escape");
+    h.wait_for("the overview", |s| s.contains("1 stopped"));
+    h.key("Escape");
     h.wait_for("chat", |s| s.contains(CHAT_MARK));
 }
 
@@ -387,7 +464,7 @@ fn an_ended_agent_keeps_its_row_and_offers_no_kill() {
 fn o_opens_an_ended_agents_own_session() {
     let child = Uuid::from_u128(0xc1);
     let mut h = chat_with(vec![agent(AgentState::Running)]);
-    h.ctrl_key("a");
+    open_agent(&mut h);
     h.wait_for("agent screen", |s| {
         s.contains("reviewer") && s.contains("Tell this helper something")
     });

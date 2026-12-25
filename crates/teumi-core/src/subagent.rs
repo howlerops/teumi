@@ -49,8 +49,18 @@ struct MeterState {
     check_in_asked: bool,
     /// ... and the child answered it: it checked in.
     checked_in: bool,
-    /// The tools running right now, oldest first.
-    open_tools: Vec<String>,
+    /// The tools running right now, oldest first: the call's id, when it has
+    /// one, the tool and what it acts on.
+    open_tools: Vec<OpenTool>,
+    /// What each call of the child's latest message acts on, by call id.
+    titles: std::collections::HashMap<String, String>,
+}
+
+/// A tool call of a child that has no result yet.
+struct OpenTool {
+    call_id: Option<String>,
+    name: String,
+    title: Option<String>,
 }
 
 /// What a child's row says between its tools, while it waits for the model.
@@ -63,18 +73,29 @@ impl ChildMeter {
     }
 
     /// Notes that a tool of the child started or ended; what the child is
-    /// doing now: the newest tool still running, or waiting for the model.
-    fn doing(&self, tool: &str, started: bool) -> String {
+    /// doing now: the newest tool still running and what it acts on, or
+    /// waiting for the model.
+    fn doing(&self, tool: &str, call_id: Option<&str>, started: bool) -> (String, Option<String>) {
         let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if started {
-            s.open_tools.push(tool.to_string());
-        } else if let Some(at) = s.open_tools.iter().position(|open| open == tool) {
-            s.open_tools.remove(at);
+            let title = call_id.and_then(|id| s.titles.get(id)).cloned();
+            s.open_tools.push(OpenTool {
+                call_id: call_id.map(str::to_string),
+                name: tool.to_string(),
+                title,
+            });
+        } else {
+            // Two calls of one tool run at once: the id says which ended.
+            let ended = |open: &OpenTool| open.name == tool && open.call_id.as_deref() == call_id;
+            let at = s.open_tools.iter().position(ended);
+            if let Some(at) = at.or_else(|| s.open_tools.iter().position(|o| o.name == tool)) {
+                s.open_tools.remove(at);
+            }
         }
-        s.open_tools
-            .last()
-            .cloned()
-            .unwrap_or_else(|| THINKING.to_string())
+        match s.open_tools.last() {
+            Some(open) => (open.name.clone(), open.title.clone()),
+            None => (THINKING.to_string(), None),
+        }
     }
 
     /// The child's own session id, once its run created one.
@@ -209,7 +230,15 @@ impl MeteredStore {
                             .content
                             .starts_with(crate::engine::LIMIT_CHECK_IN_ASK);
                     }
-                    crate::Role::Assistant if s.check_in_asked => s.checked_in = true,
+                    crate::Role::Assistant => {
+                        s.checked_in |= s.check_in_asked;
+                        // The calls start once their message is logged.
+                        let title = |call: &crate::ToolCall| {
+                            let title = teumi_types::tool_title(&call.name, &call.arguments)?;
+                            Some((call.id.clone(), title))
+                        };
+                        s.titles = message.tool_calls.iter().filter_map(title).collect();
+                    }
                     _ => {}
                 },
                 SessionEvent::TurnTrace {
@@ -232,11 +261,11 @@ impl MeteredStore {
         if let Some(owner) = self.owner {
             self.inner.set_agent_of(meta.id, owner).await?;
         }
-        self.meter
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .session = Some(meta.id);
+        // The first one is the child's own. The sessions of its children come
+        // through here too, since they use this store.
+        let mut s = self.meter.state.lock().unwrap_or_else(|p| p.into_inner());
+        s.session.get_or_insert(meta.id);
+        drop(s);
         Ok(meta)
     }
 }
@@ -764,11 +793,16 @@ pub fn failed_spend(error: &Error) -> Option<ChildSpend> {
 }
 
 /// Run one explore subagent (read-only, cheap tier, no persona).
-pub async fn explore(parent: &Engine, task: &str, budget_tokens: u64) -> Result<ExploreReport> {
+pub async fn explore(
+    owner: ChildOwner,
+    parent: &Engine,
+    task: &str,
+    budget_tokens: u64,
+) -> Result<ExploreReport> {
     // `explore` opts out of the `subagent` role (H7c): it stays on the router.
     let label = child_label("explore", None, task);
     delegate_owned_inner(
-        ChildOwner::default(),
+        owner,
         Some(&label),
         parent,
         task,
@@ -786,6 +820,7 @@ pub async fn explore(parent: &Engine, task: &str, budget_tokens: u64) -> Result<
 /// and a token budget. It does not take the `subagent` model role: the
 /// reviewer model is the persona's, or the parent's routing.
 pub async fn review_child(
+    owner: ChildOwner,
     parent: &Engine,
     prompt: &str,
     persona: &crate::PersonaSpec,
@@ -797,7 +832,7 @@ pub async fn review_child(
         .map(|t| t.to_string())
         .collect();
     delegate_owned_inner(
-        ChildOwner::default().review_only(),
+        owner.review_only(),
         Some(&label),
         parent,
         prompt,
@@ -1057,6 +1092,8 @@ enum Ended {
 /// engine locks. An entry lives exactly as long as its child run.
 struct LiveChild {
     session: SessionId,
+    /// Knows the child's own session, under which its children stand.
+    meter: Arc<ChildMeter>,
     label: String,
     workflow: Option<uuid::Uuid>,
     /// Detached (see [`ChildOwner::background`]).
@@ -1085,6 +1122,7 @@ impl ChildGuard {
         id: String,
         label: String,
         session: SessionId,
+        meter: Arc<ChildMeter>,
         owner: &ChildOwner,
         steer: Arc<crate::SteerInbox>,
         kill: tokio::sync::oneshot::Sender<()>,
@@ -1093,6 +1131,7 @@ impl ChildGuard {
             id.clone(),
             LiveChild {
                 session,
+                meter,
                 label,
                 workflow: owner.workflow,
                 background: owner.background,
@@ -1110,20 +1149,45 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Whether `agent` is a live child of `session`, or a child of one: a client
+/// lists them all, so the user can tell and stop them all.
+fn in_family(
+    children: &std::collections::BTreeMap<String, LiveChild>,
+    session: SessionId,
+    agent: &str,
+) -> bool {
+    let mut next = children.get(agent);
+    // A session that somehow stands under itself ends the search too.
+    for _ in 0..=children.len() {
+        let Some(child) = next else {
+            return false;
+        };
+        if child.session == session {
+            return true;
+        }
+        next = children
+            .values()
+            .find(|parent| parent.meter.session_id() == Some(child.session));
+    }
+    false
+}
+
 fn no_live_agent(agent: &str) -> String {
     format!("no live sub-agent `{agent}` in this session")
 }
 
 /// H3d: queue a steer message into a live child's inbox. The child's run
 /// loop drains it at its next safe boundary, so its next model turn carries
-/// it. Errors when `agent` is not a live child of `session`.
+/// it. Errors when `agent` is not a live child of `session`, or of one of its
+/// children.
 pub fn steer_agent(
     session: SessionId,
     agent: &str,
     text: String,
 ) -> std::result::Result<(), String> {
     let children = live_children();
-    match children.get(agent).filter(|child| child.session == session) {
+    let known = in_family(&children, session, agent);
+    match children.get(agent).filter(|_| known) {
         Some(child) => {
             child.steer.push(text);
             Ok(())
@@ -1139,9 +1203,10 @@ pub fn steer_agent(
 /// stop is already under way.
 pub fn kill_agent(session: SessionId, agent: &str) -> std::result::Result<String, String> {
     let mut children = live_children();
+    let known = in_family(&children, session, agent);
     let child = children
         .get_mut(agent)
-        .filter(|child| child.session == session)
+        .filter(|_| known)
         .ok_or_else(|| no_live_agent(agent))?;
     match child.kill.take() {
         Some(kill) => {
@@ -1490,6 +1555,50 @@ struct ChildRow {
     label: String,
     sink: Option<Arc<crate::ToolActivitySink>>,
     meter: Arc<ChildMeter>,
+    end: RowEnd,
+}
+
+/// Ends the row of a child that is cut off: when the user interrupts the run
+/// that started it, the child's future is dropped and nothing after it runs.
+/// Without this its row would say for good that it works.
+struct RowEnd {
+    id: String,
+    label: String,
+    sink: Option<Arc<crate::ToolActivitySink>>,
+    meter: Arc<ChildMeter>,
+    /// Its run began, so a drop is a stop and not a failed start.
+    running: bool,
+}
+
+impl RowEnd {
+    /// The row has its own end: nothing is left to report.
+    fn settled(mut self) {
+        self.sink = None;
+    }
+}
+
+impl Drop for RowEnd {
+    fn drop(&mut self) {
+        let Some(sink) = self.sink.take() else {
+            return;
+        };
+        if self.running {
+            sink(crate::ToolActivity::SubagentState {
+                id: self.id.clone(),
+                label: self.label.clone(),
+                state: crate::AgentState::Killed,
+            });
+        }
+        let (turns, tokens) = self.meter.snapshot();
+        sink(crate::ToolActivity::SubagentFinished {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            tokens,
+            turns,
+            is_error: true,
+            session_id: self.meter.session(),
+        });
+    }
 }
 
 impl ChildRow {
@@ -1520,6 +1629,13 @@ impl ChildRow {
                 .session = Some(earlier);
         }
         Self {
+            end: RowEnd {
+                id: id.to_string(),
+                label: label.to_string(),
+                sink: sink.clone(),
+                meter: Arc::clone(&meter),
+                running: false,
+            },
             id: id.to_string(),
             label: label.to_string(),
             sink,
@@ -1552,10 +1668,21 @@ impl ChildRow {
             label,
             sink,
             meter,
+            mut end,
         } = self;
+        end.running = true;
         let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
         let guard = owner.session.map(|session| {
-            ChildGuard::register(id.clone(), label.clone(), session, owner, steer, kill_tx)
+            let meter = Arc::clone(&meter);
+            ChildGuard::register(
+                id.clone(),
+                label.clone(),
+                session,
+                meter,
+                owner,
+                steer,
+                kill_tx,
+            )
         });
         let ended = tokio::select! {
             result = async {
@@ -1566,6 +1693,7 @@ impl ChildRow {
             } => Ended::Finished(result),
             _ = &mut kill_rx, if guard.is_some() => Ended::Killed,
         };
+        end.settled();
         let run = match ended {
             Ended::Finished(run) => run,
             Ended::Killed => {
@@ -1723,7 +1851,8 @@ fn label_agent(label: &str) -> Option<String> {
 
 /// What the parent sees of one event from a child's run. The child's own
 /// tool starts and finishes become heartbeats on its row (naming the tool
-/// that runs, or [`THINKING`] when none does), so they never show as the
+/// that runs and what it acts on, or [`THINKING`] when none does), so they
+/// never show as the
 /// parent's tools. A subagent the child started
 /// keeps its own events, tagged with this child as its parent.
 fn forward_child_activity(
@@ -1734,15 +1863,17 @@ fn forward_child_activity(
 ) -> crate::ToolActivity {
     let started = matches!(activity, crate::ToolActivity::Start { .. });
     match activity {
-        crate::ToolActivity::Start { name, .. } | crate::ToolActivity::Done { name, .. } => {
+        crate::ToolActivity::Start { name, call_id }
+        | crate::ToolActivity::Done { name, call_id, .. } => {
             let (turns, tokens) = meter.snapshot();
-            let doing = meter.doing(&name, started);
+            let (doing, title) = meter.doing(&name, call_id.as_deref(), started);
             crate::ToolActivity::SubagentProgress {
                 id: id.to_string(),
                 label: label.to_string(),
                 turns,
                 tokens,
                 last_tool: Some(doing),
+                last_title: title,
                 session_id: meter.session(),
             }
         }
@@ -2064,9 +2195,14 @@ mod tests {
             provider_blocks: Vec::new(),
         };
         let parent = parent_engine(MockProvider::new().then_response(answer));
-        let report = explore(&parent, "where is the token counter?", 10_000)
-            .await
-            .unwrap();
+        let report = explore(
+            ChildOwner::default(),
+            &parent,
+            "where is the token counter?",
+            10_000,
+        )
+        .await
+        .unwrap();
         assert!(report.brief.contains("token counter"));
         assert_eq!(report.usage.total(), 940);
     }
@@ -2375,11 +2511,19 @@ mod tests {
                 .then_response(cached_tool_turn()),
         );
         let parent = engine_on(&mock);
-        let report = explore(&parent, "keep reading", 8_000).await.unwrap();
-        assert_eq!(report.limit, None);
-        let review = review_child(&parent, "review it", &one_turn_partner(), 1_000_000)
+        let report = explore(ChildOwner::default(), &parent, "keep reading", 8_000)
             .await
             .unwrap();
+        assert_eq!(report.limit, None);
+        let review = review_child(
+            ChildOwner::default(),
+            &parent,
+            "review it",
+            &one_turn_partner(),
+            1_000_000,
+        )
+        .await
+        .unwrap();
         assert_eq!(review.limit, None);
         assert!(
             !all_texts(&mock)
@@ -2526,7 +2670,9 @@ mod tests {
                 .then_repeat_last()
                 .then_response(tool_call),
         );
-        let report = explore(&parent, "keep reading", 8_000).await.unwrap();
+        let report = explore(ChildOwner::default(), &parent, "keep reading", 8_000)
+            .await
+            .unwrap();
         assert!(
             report.usage.total() <= 8_000 + 6_000,
             "budget respected: {}",
@@ -3381,6 +3527,74 @@ mod h3d_tests {
         assert_eq!(state_events(&events), vec![AgentState::Killed]);
     }
 
+    /// The user interrupts the run: its children's futures are dropped, and
+    /// their rows still come to an end.
+    #[tokio::test]
+    async fn a_child_that_is_cut_off_ends_its_row() {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mock = Arc::new(MockProvider::new().then_response(spending_read_call()));
+        let mut engine = pause_engine(mock, &started, &release);
+        let events = capture(&mut engine);
+        let run = tokio::spawn(async move {
+            let filter = read_filter();
+            let owner = ChildOwner::default();
+            delegate_owned(owner, &engine, "x", None, Some(&filter), 100_000, None).await
+        });
+        started.notified().await;
+        run.abort();
+        assert!(run.await.is_err());
+        assert_eq!(state_events(&events), vec![AgentState::Killed]);
+        let ends: Vec<(u64, bool)> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                ToolActivity::SubagentFinished {
+                    tokens, is_error, ..
+                } => Some((*tokens, *is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, vec![(1_050, true)], "once, with what it spent");
+    }
+
+    /// The overview lists the children of children: they can be told and
+    /// stopped from the session on screen, and from no other.
+    #[test]
+    fn a_child_of_a_child_is_reached_from_the_lead() {
+        let [lead, middle, other] = [(); 3].map(|()| uuid::Uuid::new_v4());
+        let meter = |session| {
+            let meter = Arc::new(ChildMeter::default());
+            meter.state.lock().unwrap().session = Some(session);
+            meter
+        };
+        let register = |id: &str, under, own| {
+            let (kill, stopped) = tokio::sync::oneshot::channel();
+            let owner = ChildOwner::for_session(Some(under));
+            let guard = ChildGuard::register(
+                id.into(),
+                id.into(),
+                under,
+                meter(own),
+                &owner,
+                Arc::new(crate::SteerInbox::new()),
+                kill,
+            );
+            (guard, stopped)
+        };
+        let _parent = register("family-parent", lead, middle);
+        let (_child, mut stopped) = register("family-child", middle, uuid::Uuid::new_v4());
+        assert!(steer_agent(other, "family-child", "x".into()).is_err());
+        assert!(kill_agent(other, "family-child").is_err());
+        steer_agent(lead, "family-child", "x".into()).unwrap();
+        assert_eq!(
+            kill_agent(lead, "family-child").as_deref(),
+            Ok("family-child")
+        );
+        assert!(stopped.try_recv().is_ok());
+    }
+
     /// A gated `write` the child calls; counts the calls that really ran.
     struct GatedWrite {
         runs: Arc<std::sync::atomic::AtomicUsize>,
@@ -3594,6 +3808,77 @@ mod forward_tests {
         assert_eq!(doing(start("read")), "read");
         assert_eq!(doing(done("read")), "glob");
         assert_eq!(doing(done("glob")), "thinking");
+    }
+
+    /// What a tool acts on comes from the child's own message, by call id:
+    /// two calls of one tool at once keep theirs.
+    #[tokio::test]
+    async fn a_heartbeat_names_the_file_or_the_command() {
+        let store = MeteredStore {
+            inner: Arc::new(InMemoryStore::default()),
+            meter: Arc::default(),
+            lead: None,
+            owner: None,
+        };
+        let id = store.create_session("child").await.unwrap().id;
+        let call = |id: &str, name: &str, args| crate::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: args,
+        };
+        let mut message = crate::Message::assistant("");
+        message.tool_calls = vec![
+            call("c1", "read", serde_json::json!({"path": "a.rs"})),
+            call("c2", "read", serde_json::json!({"path": "b.rs"})),
+        ];
+        let said = SessionEvent::Message {
+            message,
+            parent_id: None,
+        };
+        store.append(id, &said).await.unwrap();
+        let doing = |activity| match forward_child_activity("a1", "x", &store.meter, activity) {
+            ToolActivity::SubagentProgress { last_title, .. } => last_title,
+            other => panic!("expected a heartbeat, got {other:?}"),
+        };
+        let start = |id: &str| ToolActivity::Start {
+            name: "read".into(),
+            call_id: Some(id.into()),
+        };
+        assert_eq!(doing(start("c1")).as_deref(), Some("a.rs"));
+        assert_eq!(doing(start("c2")).as_deref(), Some("b.rs"));
+        let done = |id: &str| ToolActivity::Done {
+            name: "read".into(),
+            is_error: false,
+            bytes: 1,
+            call_id: Some(id.into()),
+        };
+        assert_eq!(doing(done("c2")).as_deref(), Some("a.rs"));
+        assert_eq!(doing(done("c1")), None);
+    }
+
+    /// The sessions of a child's children pass through its store. Its own
+    /// stays its own, or its page would show the work of another.
+    #[tokio::test]
+    async fn a_childs_session_stays_its_own_when_it_starts_children() {
+        let child = Arc::new(MeteredStore {
+            inner: Arc::new(InMemoryStore::default()),
+            meter: Arc::default(),
+            lead: None,
+            owner: None,
+        });
+        let own = child.create_session("child").await.unwrap().id;
+        let nested = MeteredStore {
+            inner: child.clone(),
+            meter: Arc::default(),
+            lead: None,
+            owner: Some(own),
+        };
+        let other = nested.create_session("nested").await.unwrap().id;
+        assert_eq!(child.meter.session_id(), Some(own));
+        assert_eq!(nested.meter.session_id(), Some(other));
+        let metas = child.list().await.unwrap();
+        let of = |id| metas.iter().find(|m| m.id == id).unwrap().agent_of;
+        assert_eq!(of(other), Some(own));
     }
 
     /// A subagent the child starts is tagged with the child as its parent;

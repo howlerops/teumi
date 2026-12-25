@@ -65,6 +65,9 @@ pub enum Screen {
     /// One sub-agent. Its id is kept beside the stack ([`Nav::agent_id`]),
     /// so the screen type stays `Copy`.
     Agent,
+    /// Every sub-agent of the chat (`/helpers`, Ctrl+A), at work and over:
+    /// Enter opens the chosen one's page ([`Screen::Agent`]).
+    Helpers,
     /// The owner sign-in (web, portal off the URL): one token input.
     SignIn,
     /// The owner's session list (web, portal mode).
@@ -98,10 +101,12 @@ pub enum NavStep {
     /// Open a screen on top of the stack (Sessions and Models also refresh
     /// their list from the server).
     Open(Screen),
-    /// Open the agent screen for a sub-agent id (Chat only).
+    /// Open the agent screen for a sub-agent id (from Chat or the overview).
     OpenAgent(String),
-    /// The helper to look at first: one that works, else the newest.
+    /// The overview of every helper, on one that works, else the newest.
     OpenHelpers,
+    /// Enter on the overview: the page of the chosen helper.
+    OpenHelper,
     /// The helper before (-1) or after (1) the open one.
     HelperStep(isize),
     /// `/diff [what]`: open the diff screen and ask for that change.
@@ -925,8 +930,8 @@ pub struct NavView {
     pub save_default: Option<UiAction>,
     /// Every sub-agent of the attached session, in the core's order.
     pub agents: Vec<AgentRowView>,
-    /// The sub-agents of earlier turns, then [`NavView::agents`].
-    pub helpers: Vec<AgentRowView>,
+    /// The sub-agents of every turn, in the overview's order.
+    pub helpers: Vec<HelperRow>,
     /// The agent the Agent screen shows (its last seen row).
     pub agent: Option<AgentRowView>,
     /// Whether the open agent still takes a steer or a kill.
@@ -1065,6 +1070,29 @@ pub struct Setup {
     pub reusable: Vec<teumi_protocol::ReusableSigninWire>,
 }
 
+/// One row of the overview of sub-agents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelperRow {
+    pub agent: AgentRowView,
+    /// Levels under the one that started its family.
+    pub depth: usize,
+    /// It stands with the ones at work, its own work or a relative's.
+    pub at_work: bool,
+}
+
+/// The sub-agents of the turns before and of this one, in the order of the
+/// overview.
+fn helper_rows(past: &[AgentRowView], now: &[AgentRowView]) -> Vec<HelperRow> {
+    let before = past.iter().filter(|row| !now.iter().any(|a| a.id == row.id));
+    let all: Vec<&AgentRowView> = before.chain(now).collect();
+    let kin: Vec<_> =
+        all.iter().map(|a| ((a.id.as_str(), a.parent_id.as_deref()), a.running)).collect();
+    teumi_view::agents::overview_order(&kin)
+        .into_iter()
+        .map(|at| HelperRow { agent: all[at.index].clone(), depth: at.depth, at_work: at.at_work })
+        .collect()
+}
+
 /// How often the work of the open sub-agent is read while it runs.
 const HELPER_READ_EVERY: Duration = Duration::from_secs(1);
 
@@ -1110,8 +1138,10 @@ pub struct Nav {
     /// A `/model <text>` that waits for the catalog.
     switch_to: Option<String>,
     agents: Vec<AgentRowView>,
-    /// The sub-agents of earlier turns, oldest first.
-    past_agents: Vec<AgentRowView>,
+    /// The sub-agents of every turn, in the overview's order.
+    helpers: Vec<HelperRow>,
+    /// The one chosen on the overview, which stays so when the rows move.
+    helper_at: Option<String>,
     /// What was last read of the open agent's work.
     helper_read: Option<HelperRead>,
     agent_id: Option<String>,
@@ -1574,7 +1604,8 @@ impl Nav {
         }
         self.catalog = !snapshot.models.is_empty();
         self.agents = snapshot.agents.clone();
-        self.past_agents = snapshot.past_agents.clone();
+        self.helpers = helper_rows(&snapshot.past_agents, &snapshot.agents);
+        self.choose_helper();
         self.automations = snapshot.automations.clone();
         self.last_note = snapshot.last_note.clone();
         self.personas = snapshot.personas.clone();
@@ -1870,15 +1901,31 @@ impl Nav {
         self.settings.get(self.selected).and_then(|row| row.action.clone())
     }
 
-    /// Every sub-agent whose work can be looked at: those of earlier turns,
-    /// then the ones of this turn.
-    fn helpers(&self) -> impl DoubleEndedIterator<Item = &AgentRowView> {
-        let gone = |row: &&AgentRowView| !self.agents.iter().any(|a| a.id == row.id);
-        self.past_agents.iter().filter(gone).chain(&self.agents)
+    fn helper(&self, id: &str) -> Option<AgentRowView> {
+        self.helpers.iter().map(|row| &row.agent).find(|a| a.id == id).cloned()
     }
 
-    fn helper(&self, id: &str) -> Option<AgentRowView> {
-        self.helpers().find(|a| a.id == id).cloned()
+    /// Whether a helper works, in this turn or on its own after one.
+    pub fn helpers_at_work(&self) -> bool {
+        self.helpers.iter().any(|row| row.agent.running)
+    }
+
+    /// The overview's selection follows the helper, not the row.
+    fn choose_helper(&mut self) {
+        if self.top() == Screen::Helpers {
+            let chosen = |row: &HelperRow| Some(&row.agent.id) == self.helper_at.as_ref();
+            self.selected = self.helpers.iter().position(chosen).unwrap_or(self.selected);
+        }
+    }
+
+    /// The helper Enter opens and `k` stops: the one whose page is open, or
+    /// the one chosen on the overview.
+    fn chosen_helper(&self) -> Option<&AgentRowView> {
+        match self.top() {
+            Screen::Agent => self.agent_row.as_ref(),
+            Screen::Helpers => self.helpers.get(self.selected).map(|row| &row.agent),
+            _ => None,
+        }
     }
 
     /// The sub-agent whose page is open.
@@ -1886,17 +1933,15 @@ impl Nav {
         self.agent_id.clone().filter(|_| self.top() == Screen::Agent)
     }
 
-    /// The agent Ctrl+A opens: the first running one, else the first of this
-    /// turn, else the last one of the turns before.
+    /// The agent to look at first: one that works, else the newest.
     pub fn first_agent(&self) -> Option<String> {
-        let first = self.helpers().find(|a| a.running).or(self.agents.first());
-        first.or_else(|| self.helpers().next_back()).map(|a| a.id.clone())
+        let first = self.helpers.iter().find(|row| row.agent.running).or(self.helpers.first());
+        first.map(|row| row.agent.id.clone())
     }
 
-    /// The agent Ctrl+A opens from where the user is: [`Nav::first_agent`]
-    /// on Chat, and on the agent screen the agent after the open one
-    /// (wrapping), so the keys reach every agent the web reaches by tapping
-    /// its row. None when there is no other agent.
+    /// The agent Ctrl+A goes to from where the user is: [`Nav::first_agent`]
+    /// on Chat (the overview opens on it), and on the agent screen the agent
+    /// after the open one (wrapping). None when there is no other agent.
     pub fn next_agent(&self) -> Option<String> {
         if self.top() != Screen::Agent {
             return self.first_agent();
@@ -1905,10 +1950,10 @@ impl Nav {
     }
 
     fn agent_beside(&self, by: isize) -> Option<String> {
-        let all: Vec<&AgentRowView> = self.helpers().collect();
+        let all = &self.helpers;
         let open = self.agent_id.as_ref()?;
-        let at = all.iter().position(|a| &a.id == open)?;
-        let next = all[(at as isize + by).rem_euclid(all.len() as isize) as usize];
+        let at = all.iter().position(|row| &row.agent.id == open)?;
+        let next = &all[(at as isize + by).rem_euclid(all.len() as isize) as usize].agent;
         (&next.id != open).then(|| next.id.clone())
     }
 
@@ -2065,6 +2110,7 @@ impl Nav {
             Screen::Tasks => self.visible_tasks().len(),
             Screen::Diff => self.diff.len(),
             Screen::Picker => self.visible_picker().len(),
+            Screen::Helpers => self.helpers.len(),
             Screen::Cloud => 0,
             Screen::CloudRepos => self.cloud.repos.len(),
         }
@@ -2193,6 +2239,9 @@ impl Nav {
         let actions = self.step(step);
         // The window follows wherever the step left the selection.
         self.first = self.window_first();
+        if self.top() == Screen::Helpers {
+            self.helper_at = self.chosen_helper().map(|a| a.id.clone());
+        }
         actions
     }
 
@@ -2200,7 +2249,9 @@ impl Nav {
     fn step(&mut self, step: NavStep) -> Vec<UiAction> {
         match step {
             NavStep::Open(screen) => {
-                if self.top() == screen || screen == Screen::Chat || screen == Screen::Agent {
+                // These two open on a helper, by steps of their own.
+                let helpers = matches!(screen, Screen::Agent | Screen::Helpers);
+                if self.top() == screen || screen == Screen::Chat || helpers {
                     return Vec::new();
                 }
                 // The Cloud screens need the bridge's accounts (and, for a
@@ -2245,8 +2296,13 @@ impl Nav {
                     _ => {}
                 }
             }
-            NavStep::OpenHelpers => {
-                if let Some(id) = self.first_agent() {
+            NavStep::OpenHelpers if self.top() == Screen::Chat => {
+                self.helper_at = self.first_agent();
+                self.push(Screen::Helpers);
+                self.choose_helper();
+            }
+            NavStep::OpenHelper if self.top() == Screen::Helpers => {
+                if let Some(id) = self.chosen_helper().map(|a| a.id.clone()) {
                     return self.apply(NavStep::OpenAgent(id));
                 }
             }
@@ -2256,7 +2312,7 @@ impl Nav {
                 }
             }
             NavStep::OpenAgent(id) => match self.top() {
-                Screen::Chat => {
+                Screen::Chat | Screen::Helpers => {
                     self.agent_row = self.helper(&id);
                     self.agent_id = Some(id);
                     self.push(Screen::Agent);
@@ -2329,7 +2385,8 @@ impl Nav {
             }
             NavStep::Back => {
                 if self.top() == Screen::Agent {
-                    self.agent_id = None;
+                    // The overview goes on at the one that was open last.
+                    self.helper_at = self.agent_id.take();
                     self.agent_row = None;
                     self.helper_read = None;
                 }
@@ -2350,6 +2407,7 @@ impl Nav {
                 self.filter.clear();
                 self.selected = 0;
                 self.pending = None;
+                self.choose_helper();
             }
             NavStep::ClearFilter if self.filtering() => {
                 self.filter.clear();
@@ -2558,8 +2616,8 @@ impl Nav {
                     });
                 }
             }
-            NavStep::AskKill if self.agent_live() => {
-                if let Some(row) = self.agent_row.clone() {
+            NavStep::AskKill => {
+                if let Some(row) = self.chosen_helper().filter(|row| row.running).cloned() {
                     self.pending = Some(Pending {
                         text: kill_confirm_text(&row.label),
                         actions: vec![UiAction::KillAgent(row.id)],
@@ -2910,7 +2968,7 @@ impl Nav {
             models_total: self.models.len(),
             save_default: self.save_default_action(),
             agents: self.agents.clone(),
-            helpers: self.helpers().cloned().collect(),
+            helpers: self.helpers.clone(),
             agent: if agent_open { self.agent_row.clone() } else { None },
             agent_live: self.agent_live(),
             agent_transcript: self.agent_transcript(),
@@ -5299,6 +5357,8 @@ mod review_tests {
         nav.observe(&live(agent(true, "1 turn")));
         assert_eq!(nav.helper_due(at), None, "its page is not open");
         nav.apply(NavStep::OpenHelpers);
+        assert_eq!(nav.helper_due(at), None, "the overview needs its row only");
+        nav.apply(NavStep::OpenHelper);
         assert_eq!(nav.helper_due(at), Some(session));
         assert_eq!(nav.helper_due(after(400)), None, "a second apart");
         assert_eq!(nav.helper_due(after(1100)), Some(session));
@@ -5312,8 +5372,86 @@ mod review_tests {
         nav.observe(&past);
         assert_eq!(nav.view().helpers.len(), 1);
         nav.apply(NavStep::Back);
-        nav.apply(NavStep::OpenHelpers);
+        assert_eq!(nav.top(), Screen::Helpers, "back to the overview");
+        nav.apply(NavStep::OpenHelper);
         assert_eq!(nav.top(), Screen::Agent);
         assert_eq!(nav.helper_due(after(9100)), Some(session), "opened again, read again");
+    }
+
+    #[test]
+    fn the_overview_lists_every_helper_and_keeps_the_chosen_one() {
+        let agent = |id: &str, parent: Option<&str>, running: bool| AgentRowView {
+            id: id.into(),
+            label: id.into(),
+            running,
+            parent_id: parent.map(Into::into),
+            ..Default::default()
+        };
+        let past = vec![agent("old", None, false), agent("newer", None, false)];
+        let snap = |now| ViewModelSnapshot {
+            past_agents: past.clone(),
+            agents: now,
+            ..Default::default()
+        };
+        let mut nav = Nav::default();
+        nav.observe(&snap(vec![
+            agent("done", None, false),
+            agent("lead", None, true),
+            agent("child", Some("lead"), true),
+        ]));
+        nav.apply(NavStep::OpenHelpers);
+        let rows = |nav: &Nav| -> Vec<(String, usize, bool)> {
+            let rows = nav.view().helpers;
+            rows.into_iter().map(|r| (r.agent.id, r.depth, r.at_work)).collect()
+        };
+        let row = |id: &str, depth, at_work| (id.to_string(), depth, at_work);
+        assert_eq!(
+            rows(&nav),
+            [
+                row("lead", 0, true),
+                row("child", 1, true),
+                row("done", 0, false),
+                row("newer", 0, false),
+                row("old", 0, false),
+            ]
+        );
+        // The second is chosen, and asks before it is stopped.
+        nav.apply(NavStep::Move(1));
+        nav.apply(NavStep::AskKill);
+        assert!(nav.view().confirm.is_some_and(|text| text.contains("child")));
+        assert_eq!(nav.apply(NavStep::Confirm), vec![UiAction::KillAgent("child".into())]);
+        // The rows move as the two end: the choice stays with the helper.
+        nav.observe(&snap(vec![
+            agent("done", None, false),
+            agent("lead", None, false),
+            agent("child", Some("lead"), false),
+            agent("next", None, true),
+        ]));
+        let view = nav.view();
+        assert_eq!(view.helpers[0].agent.id, "next");
+        assert_eq!(view.helpers[view.selected].agent.id, "child");
+        nav.apply(NavStep::AskKill);
+        assert_eq!(nav.view().confirm, None, "one that is over is not stopped");
+        // Its page, then the one after it, and back on that one's row.
+        nav.apply(NavStep::OpenHelper);
+        assert_eq!(nav.view().agent.map(|a| a.id).as_deref(), Some("child"));
+        nav.apply(NavStep::HelperStep(1));
+        nav.apply(NavStep::Back);
+        let view = nav.view();
+        assert_eq!(view.helpers[view.selected].agent.id, "done");
+        nav.apply(NavStep::Back);
+        assert_eq!(nav.top(), Screen::Chat);
+    }
+
+    #[test]
+    fn an_overview_without_helpers_opens_and_does_nothing() {
+        let mut nav = Nav::default();
+        nav.observe(&ViewModelSnapshot::default());
+        nav.apply(NavStep::OpenHelpers);
+        assert_eq!(nav.top(), Screen::Helpers);
+        for step in [NavStep::Move(1), NavStep::AskKill, NavStep::OpenHelper] {
+            assert_eq!(nav.apply(step), Vec::new());
+            assert_eq!(nav.top(), Screen::Helpers);
+        }
     }
 }

@@ -75,7 +75,9 @@ impl Tool for ExploreTool {
             ));
         };
 
-        match teumi_core::subagent::explore(engine, task, budget).await {
+        // Under its session the user can tell it something, and stop it.
+        let owner = teumi_core::subagent::ChildOwner::for_session(ctx.session_id);
+        match teumi_core::subagent::explore(owner, engine, task, budget).await {
             Ok(report) => {
                 let body = reduce_output(
                     format!(

@@ -142,47 +142,7 @@ fn is_zero(n: &u32) -> bool {
 /// How many result lines a [`ToolEvent`] keeps for its preview.
 pub const TOOL_OUTPUT_KEEP: usize = 12;
 
-/// The longest title a tool block shows; longer ones end in `...`.
-pub const TOOL_TITLE_CHARS: usize = 80;
-
-/// What a tool call acted on, read from its arguments: a bash command's
-/// first line, a file path, a search pattern (with its path), an address,
-/// a query or a sub-agent's task. `None` when no such argument is present.
-pub fn tool_title(name: &str, args: &serde_json::Value) -> Option<String> {
-    let field = |key: &str| {
-        args.get(key)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-    };
-    let raw = match name {
-        "grep" | "glob" => field("pattern").map(|pattern| match field("path") {
-            Some(path) => format!("{pattern} in {path}"),
-            None => pattern.to_string(),
-        }),
-        _ => [
-            "command",
-            "path",
-            "file_path",
-            "pattern",
-            "url",
-            "query",
-            "task",
-            "name",
-        ]
-        .into_iter()
-        .find_map(field)
-        .map(str::to_string),
-    }?;
-    let first = raw.lines().next().unwrap_or_default().trim();
-    let more = raw.trim().lines().count() > 1;
-    let cut = first.chars().count() > TOOL_TITLE_CHARS;
-    let mut title: String = first.chars().take(TOOL_TITLE_CHARS).collect();
-    if cut || more {
-        title.push_str("...");
-    }
-    Some(title)
-}
+pub use teumi_types::{tool_title, TOOL_TITLE_CHARS};
 
 /// The line that starts a bash result's changed-files section, written by
 /// the bash tool above its `exit code` line.
@@ -564,12 +524,18 @@ pub struct SwarmRow {
     pub turns: u32,
     pub tokens: u64,
     pub last_tool: Option<String>,
+    /// What that tool acts on ([`tool_title`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_title: Option<String>,
     /// `None` = still running.
     pub done: Option<bool>,
     /// When the row appeared (epoch ms; elapsed-time rendering). Absent on
-    /// rows rebuilt from the wire snapshot (the clock restarts there).
+    /// rows of an older peer's snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_ms: Option<u64>,
+    /// How long it ran, once it is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u64>,
     /// Lifecycle state (PROTOCOL_V2 section 4). Rows from older peers have
     /// none and read as running; see [`SwarmRow::effective_state`].
     #[serde(default)]
@@ -632,6 +598,13 @@ pub fn now_epoch_ms() -> Option<u64> {
 }
 
 impl SwarmRow {
+    /// How long it ran, or has run at `now`; `None` when nobody knows.
+    pub fn ran_ms(&self, now: Option<u64>) -> Option<u64> {
+        let live = self.done.is_none();
+        let so_far = || Some(now?.saturating_sub(self.started_ms?));
+        self.ms.or_else(|| live.then(so_far).flatten())
+    }
+
     /// The state the row shows. A row from an older peer carries no state,
     /// so its `done` flag decides between done and failed.
     pub fn effective_state(&self) -> AgentState {
@@ -664,11 +637,37 @@ impl SwarmRow {
 pub struct ActivityTracker {
     pub turn_tools: Vec<ToolEvent>,
     pub subagents: Vec<SwarmRow>,
+    /// The subagents of the turns before, oldest first. One that works on
+    /// after its turn stays up to date here.
+    pub past: Vec<SwarmRow>,
 }
+
+/// Subagents of ended turns that stay at hand.
+pub const PAST_AGENTS: usize = 100;
 
 impl ActivityTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The row of subagent `id`, of this turn or an earlier one.
+    fn agent_mut(&mut self, id: &str) -> Option<&mut SwarmRow> {
+        let mut rows = self.subagents.iter_mut().chain(&mut self.past);
+        rows.find(|row| row.id == id)
+    }
+
+    /// The turn is over: its subagents join the ones before, so that what
+    /// they did can still be read. The oldest that ended go first when there
+    /// are more than [`PAST_AGENTS`].
+    pub fn keep_agents(&mut self) {
+        let rows = std::mem::take(&mut self.subagents);
+        self.past
+            .retain(|past| !rows.iter().any(|row| row.id == past.id));
+        self.past.extend(rows);
+        while self.past.len() > PAST_AGENTS {
+            let ended = self.past.iter().position(|row| row.done.is_some());
+            self.past.remove(ended.unwrap_or(0));
+        }
     }
 
     /// Apply one tool-activity event (canonical Start/Done grouping and
@@ -729,8 +728,10 @@ impl ActivityTracker {
                     turns: 0,
                     tokens: 0,
                     last_tool: None,
+                    last_title: None,
                     done: None,
                     started_ms: now_epoch_ms(),
+                    ms: None,
                     state: AgentState::Running,
                     agent: agent.clone(),
                     parent_id: parent_id.clone(),
@@ -743,13 +744,15 @@ impl ActivityTracker {
                 turns,
                 tokens,
                 last_tool,
+                last_title,
                 session_id,
                 ..
             } => {
-                if let Some(row) = self.subagents.iter_mut().find(|r| r.id == *id) {
+                if let Some(row) = self.agent_mut(id) {
                     row.turns = row.turns.max(*turns);
                     row.tokens = row.tokens.max(*tokens);
                     row.last_tool = last_tool.clone();
+                    row.last_title = last_title.clone();
                     if session_id.is_some() {
                         row.session_id = session_id.clone();
                     }
@@ -763,12 +766,16 @@ impl ActivityTracker {
                 session_id,
                 ..
             } => {
-                if let Some(row) = self.subagents.iter_mut().find(|r| r.id == *id) {
+                if let Some(row) = self.agent_mut(id) {
                     if session_id.is_some() {
                         row.session_id = session_id.clone();
                     }
                     row.turns = row.turns.max(*turns);
                     row.tokens = row.tokens.max(*tokens);
+                    row.ms = row.ms.or_else(|| {
+                        let start = row.started_ms?;
+                        Some(now_epoch_ms()?.saturating_sub(start))
+                    });
                     row.done = Some(!*is_error);
                     // A kill is sticky: its finish keeps the killed state.
                     if row.state != AgentState::Killed {
@@ -781,7 +788,7 @@ impl ActivityTracker {
                 }
             }
             ToolActivity::SubagentState { id, state, .. } => {
-                if let Some(row) = self.subagents.iter_mut().find(|r| r.id == *id) {
+                if let Some(row) = self.agent_mut(id) {
                     // Only a live row changes state; a settled one keeps its
                     // finish.
                     if row.done.is_none() {
@@ -811,15 +818,15 @@ impl ActivityTracker {
         Some(tool_summary_line(&self.turn_tools))
     }
 
-    /// The committed swarm block (one header + one row per agent), then
-    /// clear. Empty when no agent ran.
+    /// The committed swarm block (one header + one row per agent), once per
+    /// turn: the agents go to [`ActivityTracker::past`]. Empty when none ran.
     pub fn take_swarm_summary(&mut self) -> Vec<String> {
         if self.subagents.is_empty() {
             return Vec::new();
         }
         let mut lines = vec![agents::agent_block_header(&self.subagents)];
         lines.extend(agents::agent_tree(&self.subagents, now_epoch_ms()));
-        self.subagents.clear();
+        self.keep_agents();
         lines
     }
 
@@ -1755,8 +1762,10 @@ mod tests {
             turns: 2,
             tokens: 500,
             last_tool: Some("grep".into()),
+            last_title: Some("limiter".into()),
             session_id: None,
         });
+        assert_eq!(t.subagents[0].last_title.as_deref(), Some("limiter"));
         t.on_tool(&ToolActivity::SubagentFinished {
             id: "a1".into(),
             label: "explore".into(),
@@ -1778,6 +1787,45 @@ mod tests {
             lines[1]
         );
         assert!(t.take_swarm_summary().is_empty(), "cleared after commit");
+        assert_eq!(t.past.len(), 1, "and still at hand");
+        assert!(t.past[0].ms.is_some(), "how long it ran does not grow");
+    }
+
+    #[test]
+    fn a_subagent_that_outlives_its_turn_stays_up_to_date() {
+        let mut t = ActivityTracker::new();
+        let start = |t: &mut ActivityTracker, id: String| {
+            t.on_tool(&ToolActivity::SubagentStarted {
+                id,
+                label: "subtask".into(),
+                agent: None,
+                parent_id: None,
+                task: None,
+            })
+        };
+        start(&mut t, "long".into());
+        for n in 0..PAST_AGENTS + 5 {
+            start(&mut t, n.to_string());
+            t.on_tool(&ToolActivity::SubagentFinished {
+                id: n.to_string(),
+                label: "subtask".into(),
+                tokens: 1,
+                turns: 1,
+                is_error: false,
+                session_id: None,
+            });
+        }
+        t.keep_agents();
+        assert!(t.subagents.is_empty());
+        assert_eq!(t.past.len(), PAST_AGENTS);
+        assert_eq!(t.past[0].id, "long", "one at work is never let go");
+        assert_eq!(t.past[1].id, "6", "the oldest that ended went");
+        t.on_tool(&ToolActivity::SubagentState {
+            id: "long".into(),
+            label: "subtask".into(),
+            state: AgentState::Killed,
+        });
+        assert_eq!(t.past[0].effective_state(), AgentState::Killed);
     }
 
     #[test]

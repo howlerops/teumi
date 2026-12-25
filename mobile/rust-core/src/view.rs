@@ -2927,9 +2927,36 @@ pub struct AgentRowView {
     pub tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_tool: Option<String>,
+    /// What that tool acts on: the command, the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_title: Option<String>,
+    /// The sub-agent that started it; none for one of the main run's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// When it started (epoch ms of this machine), and how long it ran once
+    /// it is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u64>,
 }
 
 impl AgentRowView {
+    /// What it does now, in words, or how it ended.
+    pub fn doing(&self) -> String {
+        let (tool, title) = (self.last_tool.as_deref(), self.last_title.as_deref());
+        let doing = teumi_view::agents::agent_doing(self.state, tool, title);
+        teumi_view::terminal_text(&doing).into_owned()
+    }
+
+    /// How long it has run at `now`, or ran: `41s`. Empty when nobody knows.
+    pub fn time(&self, now: Option<u64>) -> String {
+        let so_far = || Some(now?.saturating_sub(self.started_ms?));
+        let ms = self.ms.or_else(|| self.running.then(so_far).flatten());
+        ms.map(teumi_view::agents::agent_elapsed)
+            .unwrap_or_default()
+    }
+
     /// The view of one folded swarm row.
     pub fn from_row(row: &SwarmRow) -> Self {
         let state = row.effective_state();
@@ -2947,6 +2974,10 @@ impl AgentRowView {
             turns: row.turns,
             tokens: row.tokens,
             last_tool: row.last_tool.clone(),
+            last_title: row.last_title.clone(),
+            parent_id: row.parent_id.clone(),
+            started_ms: row.started_ms,
+            ms: row.ms,
         }
     }
 }
@@ -3730,27 +3761,21 @@ impl FoldState {
     pub fn seed_from_live(&mut self, vm: &mut SessionViewModel, live: &LiveState) {
         self.tracker = ActivityTracker {
             turn_tools: live.turn_tools.clone(),
-            subagents: live
-                .subagents
-                .iter()
-                .map(|row| SwarmRow {
-                    id: row.id.clone(),
-                    label: row.label.clone(),
-                    turns: row.turns,
-                    tokens: row.tokens,
-                    last_tool: row.last_tool.clone(),
-                    done: row.done,
-                    started_ms: None,
-                    state: row.state,
-                    agent: row.agent.clone(),
-                    parent_id: row.parent_id.clone(),
-                    session_id: row.session_id.clone(),
-                    task: row.task.clone(),
-                })
-                .collect(),
+            subagents: live.subagents.iter().map(SwarmRow::from).collect(),
+            past: match &live.past_subagents[..] {
+                // An older server sends none: the ones seen so far stay.
+                [] => {
+                    let again = |id: &str| live.subagents.iter().any(|row| row.id == id);
+                    let mut past = std::mem::take(&mut self.tracker.past);
+                    past.retain(|row| !again(&row.id));
+                    past
+                }
+                past => past.iter().map(SwarmRow::from).collect(),
+            },
         };
         vm.turn_tools = self.tracker.turn_tools.clone();
         vm.subagents = self.tracker.subagents.clone();
+        vm.past_agents = self.tracker.past.clone();
         self.folder.reset();
         self.prefix.clear();
         self.open_group.clear();
@@ -3765,41 +3790,9 @@ impl FoldState {
     /// Fold one live `Tool` frame through the canonical tracker.
     pub fn fold_tool(&mut self, vm: &mut SessionViewModel, activity: &ToolActivity) {
         self.tracker.on_tool(activity);
-        past_agent_activity(&mut vm.past_agents, activity);
         vm.turn_tools = self.tracker.turn_tools.clone();
         vm.subagents = self.tracker.subagents.clone();
-    }
-}
-
-/// Sub-agents of ended turns a client keeps at hand.
-const PAST_AGENTS: usize = 20;
-
-/// The sub-agents of a turn that ends stay within reach, so that their work
-/// can still be read. One without a session of its own has nothing to read.
-fn keep_agents(vm: &mut SessionViewModel, rows: &[SwarmRow]) {
-    for row in rows.iter().filter(|row| row.session_id.is_some()) {
-        vm.past_agents.retain(|past| past.id != row.id);
-        vm.past_agents.push(row.clone());
-    }
-    let extra = vm.past_agents.len().saturating_sub(PAST_AGENTS);
-    vm.past_agents.drain(..extra);
-}
-
-/// One that works on after the turn it started in keeps its row up to date.
-fn past_agent_activity(past: &mut Vec<SwarmRow>, activity: &ToolActivity) {
-    let id = match activity {
-        ToolActivity::SubagentProgress { id, .. }
-        | ToolActivity::SubagentFinished { id, .. }
-        | ToolActivity::SubagentState { id, .. } => id,
-        _ => return,
-    };
-    if past.iter().any(|row| row.id == *id) {
-        let mut tracker = ActivityTracker {
-            subagents: std::mem::take(past),
-            ..ActivityTracker::default()
-        };
-        tracker.on_tool(activity);
-        *past = tracker.subagents;
+        vm.past_agents = self.tracker.past.clone();
     }
 }
 
@@ -3852,7 +3845,7 @@ pub(crate) fn fold_snapshot(
     live: &LiveState,
 ) {
     if vm.session_id != Some(session_id) {
-        vm.past_agents.clear();
+        fold.tracker.past.clear();
         vm.agent_log = None;
     }
     // An answer that a lost link swallowed is asked for again.
@@ -4145,7 +4138,6 @@ pub(crate) fn fold_turn_done(
         }
     }
     vm.streaming_reasoning.clear();
-    keep_agents(vm, &fold.tracker.subagents);
     let lines = fold.tracker.take_swarm_summary();
     if !lines.is_empty() {
         commit(vm, TranscriptEntry::Swarm { lines });
@@ -4156,6 +4148,7 @@ pub(crate) fn fold_turn_done(
     fold.tracker.clear_turn();
     vm.turn_tools.clear();
     vm.subagents.clear();
+    vm.past_agents = fold.tracker.past.clone();
     vm.pending_steers.clear();
     vm.running = false;
     vm.retry = None;
@@ -4190,12 +4183,12 @@ pub(crate) fn fold_turn_unfinished(
     fold.finish_turn_footer(vm);
     vm.streaming_text.clear();
     vm.streaming_reasoning.clear();
-    keep_agents(vm, &fold.tracker.subagents);
     // The tracker is the source `fold_tool` re-syncs from: clear it with
     // the view, or the next turn's first tool event re-adds this turn's rows.
     fold.tracker.clear_turn();
     vm.turn_tools.clear();
     vm.subagents.clear();
+    vm.past_agents = fold.tracker.past.clone();
     vm.pending_steers.clear();
     vm.running = false;
     vm.retry = None;
@@ -5237,6 +5230,66 @@ mod tests {
             },
         );
         assert_eq!(vm.pending_steers, vec!["and C".to_string()]);
+    }
+
+    /// Esc ends the turn, and what its sub-agents did can still be read. A
+    /// client that attaches later gets the same rows.
+    #[test]
+    fn the_subagents_of_a_stopped_turn_stay_at_hand() {
+        let mut fold = FoldState::default();
+        let mut vm = steer_vm(&[]);
+        for (id, parent) in [("a1", None), ("a2", Some("a1"))] {
+            let started = ToolActivity::SubagentStarted {
+                id: id.into(),
+                label: "explore".into(),
+                agent: None,
+                parent_id: parent.map(Into::into),
+                task: None,
+            };
+            fold.fold_tool(&mut vm, &started);
+        }
+        let progress = ToolActivity::SubagentProgress {
+            id: "a1".into(),
+            label: "explore".into(),
+            turns: 1,
+            tokens: 900,
+            last_tool: Some("read".into()),
+            last_title: Some("src/a.rs".into()),
+            session_id: None,
+        };
+        fold.fold_tool(&mut vm, &progress);
+        let view = AgentRowView::from_row(&vm.subagents[0]);
+        assert_eq!(view.doing(), "Reading src/a.rs");
+        assert_eq!(view.time(view.started_ms.map(|at| at + 41_000)), "41s");
+        fold_turn_unfinished(&mut vm, &mut fold, None);
+        assert!(vm.subagents.is_empty());
+        let ids = |vm: &SessionViewModel| -> Vec<String> {
+            vm.past_agents.iter().map(|row| row.id.clone()).collect()
+        };
+        assert_eq!(ids(&vm), ["a1", "a2"]);
+
+        // An older server sends none: attached again, the ones seen stay.
+        let session = Uuid::nil();
+        vm.session_id = Some(session);
+        let old = LiveState::default();
+        fold_snapshot(&mut vm, &mut fold, session, 1, &[], &old);
+        assert_eq!(ids(&vm), ["a1", "a2"]);
+        let row = |id: &str| {
+            teumi_protocol::WireSwarmRow::from(&SwarmRow {
+                id: id.into(),
+                done: Some(true),
+                ..SwarmRow::default()
+            })
+        };
+        let live = LiveState {
+            past_subagents: vec![row("b1"), row("b2")],
+            ..LiveState::default()
+        };
+        fold_snapshot(&mut vm, &mut fold, session, 1, &[], &live);
+        assert_eq!(ids(&vm), ["b1", "b2"], "a newer server knows them all");
+        // Another chat has its own.
+        fold_snapshot(&mut vm, &mut fold, Uuid::from_u128(9), 1, &[], &old);
+        assert!(ids(&vm).is_empty());
     }
 
     #[test]

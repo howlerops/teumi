@@ -3,10 +3,11 @@
 //! the run. Shared copy, so the terminal and the web read the same.
 //!
 //! A line reads `✓ explore · Find callers · 3 turns · 12.4k tok · 41s`;
-//! a running one adds what it is doing (`· now grep`), a nested one is
+//! a running one adds what it is doing (`· now grep limiter`), a nested one is
 //! indented under its parent with `↳`.
 
-use crate::{agent_state_word, SwarmRow};
+use crate::steps::step_words;
+use crate::{agent_state_word, SwarmRow, ToolEvent};
 use teumi_types::AgentState;
 
 /// Deepest nesting the tree indents; deeper rows stay at this depth.
@@ -78,7 +79,7 @@ pub fn live_row_tool(row: &str) -> Option<&str> {
         return rest.split_whitespace().next();
     }
     row.starts_with(state_glyph(AgentState::Running))
-        .then(|| row.rsplit_once(" · now ").map(|(_, tool)| tool))
+        .then(|| row.split_once(" · now ")?.1.split_whitespace().next())
         .flatten()
 }
 
@@ -97,12 +98,13 @@ pub fn agent_line(row: &SwarmRow, now_ms: Option<u64>) -> String {
         if row.turns == 1 { "" } else { "s" }
     ));
     parts.push(format!("{} tok", agent_tokens(row.tokens)));
-    if let (Some(start), Some(now)) = (row.started_ms, now_ms) {
-        parts.push(agent_elapsed(now.saturating_sub(start)));
+    if let Some(ms) = now_ms.and_then(|now| row.ran_ms(Some(now))) {
+        parts.push(agent_elapsed(ms));
     }
     if matches!(state, AgentState::Running | AgentState::WaitingApproval) {
         if let Some(tool) = row.last_tool.as_deref() {
-            parts.push(format!("now {tool}"));
+            let title = row.last_title.as_deref().unwrap_or_default();
+            parts.push(format!("now {tool} {title}").trim_end().to_string());
         }
     }
     parts.join(" · ")
@@ -130,14 +132,22 @@ pub fn agent_tree(rows: &[SwarmRow], now_ms: Option<u64>) -> Vec<String> {
 /// Screens that pair each drawn line with its row (to open or kill it) use
 /// this so a tap on a nested line opens that line's agent.
 pub fn agent_tree_order(rows: &[SwarmRow]) -> Vec<(usize, usize)> {
-    let known = |id: &str| rows.iter().any(|r| r.id == id);
+    let kin: Vec<Kin> = rows
+        .iter()
+        .map(|row| (row.id.as_str(), row.parent_id.as_deref()))
+        .collect();
+    tree_order(&kin)
+}
+
+/// A subagent's id and the id of the one that started it.
+pub type Kin<'a> = (&'a str, Option<&'a str>);
+
+fn tree_order(rows: &[Kin]) -> Vec<(usize, usize)> {
+    let known = |id: &str| rows.iter().any(|(other, _)| *other == id);
     let mut out = Vec::with_capacity(rows.len());
     let mut placed = vec![false; rows.len()];
-    for (index, row) in rows.iter().enumerate() {
-        let top = row
-            .parent_id
-            .as_deref()
-            .is_none_or(|p| !known(p) || p == row.id);
+    for (index, (id, parent)) in rows.iter().enumerate() {
+        let top = parent.is_none_or(|p| !known(p) || p == *id);
         if top {
             place(rows, index, 0, &mut placed, &mut out);
         }
@@ -151,8 +161,117 @@ pub fn agent_tree_order(rows: &[SwarmRow]) -> Vec<(usize, usize)> {
     out
 }
 
+/// One line of the overview of every subagent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placed {
+    /// Its place in the rows it was made from.
+    pub index: usize,
+    /// Levels under the subagent that started its family.
+    pub depth: usize,
+    /// It stands with the ones at work: it works, or one of its family does.
+    pub at_work: bool,
+}
+
+/// The order of the overview of every subagent: the families with one at work
+/// first, as they started, then the ones that are over, the newest first. A
+/// child stands under its parent. `rows` are in start order, each with
+/// whether it works.
+pub fn overview_order(rows: &[(Kin, bool)]) -> Vec<Placed> {
+    let kin: Vec<Kin> = rows.iter().map(|(kin, _)| *kin).collect();
+    let mut families: Vec<Vec<(usize, usize)>> = Vec::new();
+    for (index, depth) in tree_order(&kin) {
+        match families.last_mut().filter(|_| depth > 0) {
+            Some(family) => family.push((index, depth)),
+            None => families.push(vec![(index, depth)]),
+        }
+    }
+    let works = |family: &[(usize, usize)]| family.iter().any(|(index, _)| rows[*index].1);
+    let (work, mut over): (Vec<_>, Vec<_>) = families.into_iter().partition(|f| works(f));
+    over.reverse();
+    let placed = |family: Vec<(usize, usize)>, at_work| {
+        family.into_iter().map(move |(index, depth)| Placed {
+            index,
+            depth: depth.min(MAX_INDENT),
+            at_work,
+        })
+    };
+    let work = work.into_iter().flat_map(|family| placed(family, true));
+    work.chain(over.into_iter().flat_map(|family| placed(family, false)))
+        .collect()
+}
+
+/// What a subagent does now, in words: `Reading src/a.rs`, or how it ended.
+pub fn agent_doing(state: AgentState, tool: Option<&str>, title: Option<&str>) -> String {
+    match state {
+        AgentState::Running => match tool.filter(|tool| *tool != THINKING) {
+            Some(tool) => {
+                let event = ToolEvent {
+                    name: tool.to_string(),
+                    title: title.map(str::to_string),
+                    ..ToolEvent::default()
+                };
+                let (verb, what) = step_words(&event);
+                format!("{verb} {what}").trim_end().to_string()
+            }
+            None => "Thinking".to_string(),
+        },
+        AgentState::WaitingApproval => match title {
+            Some(title) => format!("{AGENT_WAITS}: {title}"),
+            None => AGENT_WAITS.to_string(),
+        },
+        AgentState::Done => "Done".to_string(),
+        AgentState::Failed => "It didn't finish".to_string(),
+        AgentState::Killed => "You stopped it".to_string(),
+    }
+}
+
+/// The overview of every subagent: its title, its two groups, and what it
+/// says when there is none.
+pub const AGENTS_TITLE: &str = "Helpers";
+pub const AGENTS_AT_WORK: &str = "At work";
+pub const AGENTS_OVER: &str = "Finished";
+pub const AGENTS_NONE: &str = "No helpers in this chat yet.";
+pub const AGENTS_NONE_HINT: &str =
+    "Teumi starts one for a part of the work that can go on by itself. \
+     /subtask starts one of yours.";
+
+/// What the core calls the time between a subagent's tools.
+const THINKING: &str = "thinking";
+
+/// A subagent that asked for something says so, and then what it acts on.
+const AGENT_WAITS: &str = "Waiting for your yes";
+
+/// How many subagents are at what: `2 working, 1 waiting for your yes, 3
+/// done`. Empty when there is none.
+pub fn agents_count(states: impl IntoIterator<Item = AgentState>) -> String {
+    let mut counts = [0usize; 5];
+    for state in states {
+        counts[match state {
+            AgentState::Running => 0,
+            AgentState::WaitingApproval => 1,
+            AgentState::Done => 2,
+            AgentState::Failed => 3,
+            AgentState::Killed => 4,
+        }] += 1;
+    }
+    let words = [
+        "working",
+        "waiting for your yes",
+        "done",
+        "didn't finish",
+        "stopped",
+    ];
+    let parts: Vec<String> = counts
+        .iter()
+        .zip(words)
+        .filter(|(n, _)| **n > 0)
+        .map(|(n, word)| format!("{n} {word}"))
+        .collect();
+    parts.join(", ")
+}
+
 fn place(
-    rows: &[SwarmRow],
+    rows: &[Kin],
     index: usize,
     depth: usize,
     placed: &mut [bool],
@@ -163,9 +282,9 @@ fn place(
     }
     placed[index] = true;
     out.push((index, depth));
-    let id = rows[index].id.as_str();
-    for (child, row) in rows.iter().enumerate() {
-        if row.parent_id.as_deref() == Some(id) && child != index {
+    let id = rows[index].0;
+    for (child, (_, parent)) in rows.iter().enumerate() {
+        if *parent == Some(id) && child != index {
             place(rows, child, depth + 1, placed, out);
         }
     }
@@ -283,6 +402,73 @@ mod tests {
         // Screens pair line i with this order's row i.
         let order: Vec<usize> = agent_tree_order(&rows).iter().map(|(i, _)| *i).collect();
         assert_eq!(order, vec![0, 2, 3, 1, 4]);
+    }
+
+    #[test]
+    fn the_overview_has_the_ones_at_work_first_and_families_together() {
+        let rows = [
+            (("a", None), false),
+            (("b", None), false),
+            // b is done, but its child still works.
+            (("c", Some("b")), true),
+            (("d", Some("a")), false),
+            (("e", None), false),
+        ];
+        let placed: Vec<(&str, usize, bool)> = overview_order(&rows)
+            .iter()
+            .map(|at| (rows[at.index].0 .0, at.depth, at.at_work))
+            .collect();
+        assert_eq!(
+            placed,
+            [
+                ("b", 0, true),
+                ("c", 1, true),
+                ("e", 0, false),
+                ("a", 0, false),
+                ("d", 1, false),
+            ]
+        );
+        assert!(overview_order(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_subagent_says_what_it_does_with_the_file_or_command() {
+        let doing = |state, tool, title| agent_doing(state, tool, title);
+        use AgentState::*;
+        for (state, tool, title, words) in [
+            (Running, Some("read"), Some("src/A.rs"), "Reading src/A.rs"),
+            (Running, Some("bash"), None, "Running a command"),
+            (Running, Some("thinking"), None, "Thinking"),
+            (Running, None, None, "Thinking"),
+            (
+                WaitingApproval,
+                Some("bash"),
+                Some("npm test"),
+                "Waiting for your yes: npm test",
+            ),
+            (Done, Some("read"), Some("a"), "Done"),
+            (Failed, None, None, "It didn't finish"),
+            (Killed, None, None, "You stopped it"),
+        ] {
+            assert_eq!(doing(state, tool, title), words);
+        }
+        let states = [Done, Running, Failed, Running, WaitingApproval, Done];
+        assert_eq!(
+            agents_count(states),
+            "2 working, 1 waiting for your yes, 2 done, 1 didn't finish"
+        );
+        assert_eq!(agents_count([]), "");
+    }
+
+    #[test]
+    fn a_live_row_names_what_its_tool_acts_on() {
+        let on = SwarmRow {
+            last_title: Some("fn main in src".into()),
+            ..row("a", "plan", None, AgentState::Running)
+        };
+        let line = agent_line(&on, None);
+        assert!(line.ends_with("now grep fn main in src"), "{line}");
+        assert_eq!(live_row_tool(&line), Some("grep"));
     }
 
     #[test]

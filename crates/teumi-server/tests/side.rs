@@ -256,6 +256,67 @@ async fn a_subtask_asks_on_its_own_and_reports_into_the_conversation() {
     assert!(error_text(&refused.payload).contains("no helper of this session"));
 }
 
+/// The server was started again since: the sub-agents of the chat are read
+/// from their own logs, and only the chat's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reopened_chat_lists_the_subagents_it_had() {
+    let server = spawn_server(vec![], 0).await;
+    let store = server.server.state.store.clone();
+    let session = |title: &'static str| {
+        let store = store.clone();
+        async move { store.create_session(title).await.unwrap().id }
+    };
+    let task = |text: &str| SessionEvent::Task {
+        text: text.into(),
+        attachments: vec![],
+    };
+    let said = |text: &str| SessionEvent::Message {
+        message: teumi_core::Message::assistant(text),
+        parent_id: None,
+    };
+    let chat = session("the chat").await;
+    store.append(chat, &task("start")).await.unwrap();
+    let done = session("explore").await;
+    let cut = session("explore").await;
+    let other = session("explore").await;
+    for (id, lead) in [(done, chat), (cut, done), (other, other)] {
+        store.set_agent_of(id, lead).await.unwrap();
+    }
+    for event in [task("Find the callers\nof f"), said("There are two.")] {
+        store.append(done, &event).await.unwrap();
+    }
+    store.append(cut, &task("Read a.rs")).await.unwrap();
+
+    let mut client = WsClient::connect(server.addr).await;
+    client
+        .send(Payload::Attach {
+            session_id: chat,
+            last_seq: 0,
+        })
+        .await;
+    let snapshot = client
+        .recv_until(|p| matches!(p, Payload::Snapshot { .. }))
+        .await;
+    let Payload::Snapshot { live, .. } = snapshot.payload else {
+        unreachable!()
+    };
+    assert!(live.subagents.is_empty());
+    let rows: Vec<(&str, Option<bool>, Option<String>)> = live
+        .past_subagents
+        .iter()
+        .map(|row| (row.label.as_str(), row.done, row.parent_id.clone()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("Find the callers", Some(true), None),
+            ("Read a.rs", Some(false), Some(done.to_string())),
+        ]
+    );
+    let row = &live.past_subagents[0];
+    assert_eq!(row.session_id, Some(done.to_string()));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pause_holds_the_run_until_it_is_lifted_or_stopped() {
     let (server, mut client, session, model) = started(vec![

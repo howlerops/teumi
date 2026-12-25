@@ -263,7 +263,7 @@ from a folder are kept for the next start in `history.jsonl` beside the app's
 log, for this user only to read.
 
 Side panel (terminal, `src/term/side.rs`): from 110 columns, the plan, the
-steps of the turn, helpers, changed files, how full the context is and what was
+steps of the turn, the helpers at work, changed files, how full the context is and what was
 used. `/panel off`, `/panel on` or the Settings row change it, saved as
 `side_panel` in `app.toml`. A narrower window has the same facts in the
 conversation.

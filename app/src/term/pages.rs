@@ -16,17 +16,23 @@ use teumi_mobile_core::{
     SETTING_PROVIDER_LABEL, SETTING_RULES_LABEL, SETTING_SANDBOX_LABEL,
 };
 
+use teumi_types::AgentState;
+use teumi_view::agents::{
+    agent_tokens, agents_count, AGENTS_AT_WORK, AGENTS_NONE, AGENTS_NONE_HINT, AGENTS_OVER,
+    AGENTS_TITLE,
+};
+
 use super::dock::{answer_rows, answers, typing_box, Question, Typing};
 use super::editor::{self, Editor};
 use super::ink::{Band, Ink, Palette};
 use super::row::{clip_text, gap, row, runs_width, t, width, wrap, wrapped, Row, Run};
-use super::{words, Scene};
+use super::{talk, words, Scene};
 use crate::chat::UiAction;
 use crate::diff::DiffTone;
 use crate::help::HELP_TABS;
 use crate::mascot::Sprite;
 use crate::nav::{
-    NavStep, Screen, SettingRow, COMMON_KEYS, RULES_TITLE, RULE_DRAFT_TITLE, RULE_TITLE,
+    HelperRow, NavStep, Screen, SettingRow, COMMON_KEYS, RULES_TITLE, RULE_DRAFT_TITLE, RULE_TITLE,
     SETTING_PANEL_LABEL,
 };
 
@@ -143,15 +149,7 @@ fn entry_in(on: bool, name: Run, wide: usize, more: Vec<Run>, cols: usize) -> Ro
     let mut runs =
         vec![t("  "), if on { t("\u{276f} ").gold().bold() } else { t("  ") }, name, t(space)];
     runs.extend(more);
-    let band = if on { Band::Pick } else { Band::None };
-    // The band is as wide as the text column, not the window.
-    let flat: Vec<Run> = row(runs)
-        .flat(cols.saturating_sub(2))
-        .into_iter()
-        .enumerate()
-        .map(|(n, run)| if n == 0 { run } else { run.on(band) })
-        .collect();
-    row(flat)
+    picked(row(runs), on, cols)
 }
 
 /// The question before something goes: `Delete the chat x?   y yes   n no`.
@@ -188,6 +186,7 @@ pub fn page(scene: &Scene, cols: usize, palette: &Palette) -> Page {
         Screen::Help => help(scene, cols),
         Screen::Diff => diff(scene, cols),
         Screen::Automations | Screen::Tasks => jobs(scene, cols, palette),
+        Screen::Helpers => helpers(scene, cols),
         _ => Page::default(),
     };
     if let Some(form) = &nav.form {
@@ -239,6 +238,102 @@ pub fn page(scene: &Scene, cols: usize, palette: &Palette) -> Page {
 pub fn foot(keys: &str, cols: usize) -> Row {
     let keys = super::row::keys(keys, cols.saturating_sub(Sprite::Badge.cols() + 2));
     Row { sprite: Some((Sprite::Badge, 0)), ..row([t(keys).muted()]).pad(1) }
+}
+
+/// Every helper of the chat: the ones at work with what each does now, then
+/// the ones that are over. In a narrow window what it does has its own row.
+fn helpers(scene: &Scene, cols: usize) -> Page {
+    let nav = &scene.nav;
+    let all = &nav.helpers;
+    let mut page = Page { keys: "esc goes back".into(), ..Page::default() };
+    if all.is_empty() {
+        page.head = title(AGENTS_TITLE, "", cols);
+        page.list = wrapped(&[t(AGENTS_NONE)], cols, 2);
+        page.list.extend(wrapped(&[t(AGENTS_NONE_HINT).muted()], cols, 2));
+        return page;
+    }
+    let sum = agents_count(all.iter().map(|row| row.agent.state));
+    page.head = title(AGENTS_TITLE, &sum, cols);
+    let live = all.get(nav.selected).is_some_and(|row| row.agent.running);
+    let stop = if live { "k stops it   " } else { "" };
+    page.keys = format!("enter opens it   {stop}\u{2191} \u{2193} choose   esc goes back");
+
+    let now = teumi_view::now_epoch_ms();
+    let room = cols.min(130);
+    let one_row = room >= 84;
+    // `  \u{21b3} ` before a helper that another one started.
+    let lead = |row: &HelperRow| match row.depth {
+        0 => String::new(),
+        n => format!("{}\u{21b3} ", "  ".repeat(n - 1)),
+    };
+    let name = |row: &HelperRow| talk::helper_name(&row.agent);
+    let widest = all.iter().map(|row| width(&lead(row)) + width(&name(row))).max().unwrap_or(0);
+    let names = (widest + 3).clamp(16, room * 2 / 5);
+    for (n, one) in all.iter().enumerate() {
+        if n == 0 || all[n - 1].at_work != one.at_work {
+            if n > 0 {
+                page.list.push(gap());
+            }
+            page.list.push(heading(if one.at_work { AGENTS_AT_WORK } else { AGENTS_OVER }));
+        }
+        let (agent, on) = (&one.agent, n == nav.selected);
+        let lead = lead(one);
+        let mut label = t(name(one));
+        if on {
+            label = label.bold();
+        } else if !agent.running {
+            label = label.muted();
+        }
+        let mut left = vec![
+            t("  "),
+            if on { t("\u{276f} ").gold().bold() } else { t("  ") },
+            t(&lead).ink(Ink::Faint),
+            talk::helper_mark(agent, scene.spinner),
+        ];
+        let tokens = match agent.tokens {
+            0 => String::new(),
+            n if one_row => format!("{} tokens", agent_tokens(n)),
+            n => agent_tokens(n),
+        };
+        let time = t(agent.time(now)).muted();
+        let doing = talk::helper_doing(agent);
+        let rows = if one_row {
+            let text = clip_text(&label.text, names.saturating_sub(width(&lead) + 2));
+            let space = names.saturating_sub(width(&lead) + width(&text));
+            left.extend([label.with(text), t(" ".repeat(space)), doing]);
+            let size = t(format!("{:>9}{tokens:>14}", time.text)).muted();
+            vec![row(left).right([t("  "), size])]
+        } else if agent.state == AgentState::Done {
+            // Its mark says that it is done.
+            left.push(label);
+            vec![row(left).right([time.with(format!("{}{tokens:>8}", time.text))])]
+        } else {
+            left.push(label);
+            let under = [t("  "), t(" ".repeat(4 + width(&lead))), doing];
+            vec![row(left).right([time]), row(under).right([t(tokens).muted()])]
+        };
+        let from = page.list.len();
+        if on {
+            page.at = Some((from, from + rows.len()));
+        }
+        let open = UiAction::Nav(NavStep::OpenAgent(agent.id.clone()));
+        page.list.extend(rows.into_iter().map(|row| picked(row, on, room).hit(open.clone())));
+    }
+    // The question itself stands in the chat.
+    if scene.snap.pending_approval.is_some() || scene.snap.plan_pending.is_some() {
+        page.tail.push(gap());
+        let text = "Something waits for your answer. Esc goes back to it.";
+        page.tail.extend(wrapped(&[t(text).gold()], cols, 2));
+    }
+    page
+}
+
+/// `line` in `cols`, on the ground of the chosen entry when it is `on`: as
+/// wide as the text column, not the window.
+fn picked(line: Row, on: bool, cols: usize) -> Row {
+    let band = if on { Band::Pick } else { Band::None };
+    let runs = line.flat(cols.saturating_sub(2)).into_iter().enumerate();
+    row(runs.map(|(n, run)| if n == 0 { run } else { run.on(band) }).collect::<Vec<_>>())
 }
 
 fn sessions(scene: &Scene, cols: usize, palette: &Palette) -> Page {

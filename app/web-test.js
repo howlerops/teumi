@@ -1899,6 +1899,39 @@ async function testPersonaClear(browser, base) {
   }
 }
 
+// `/helpers` lists every sub-agent: what the ones at work do now, and how the
+// others ended, those of the turns before too. A tap opens one's page.
+async function testAgentOverview(browser, base) {
+  const row = (id, label, more) => ({ id, label, turns: 2, tokens: 12400, done: null, state: 'running', ...more });
+  const ws = await startWsServer({
+    live: {
+      running: true,
+      subagents: [row('a1', 'explore \u00b7 Find the callers', { last_tool: 'read', last_title: 'src/router.rs', ms: 125000 })],
+      past_subagents: [row('a0', 'explore \u00b7 Read the docs', { done: true, state: 'done', ms: 41000 })],
+    },
+  });
+  try {
+    const { page, errors } = await openLive(browser, base, ws);
+    await page.keyboard.type('/helpers');
+    await page.waitForFunction(() => document.activeElement.value === '/helpers', null, { timeout: TIMEOUT });
+    await page.waitForTimeout(300);
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => {
+      const text = document.body.innerText;
+      const want = ['1 working, 1 done', 'At work', 'Find the callers', 'Reading src/router.rs \u00b7 2m', '12.4k tokens', 'Finished', 'Read the docs', 'Done \u00b7 41s'];
+      let at = 0;
+      return want.every((part) => { at = text.indexOf(part, at); return at >= 0; });
+    }, null, { timeout: TIMEOUT });
+    await page.getByText('Find the callers', { exact: false }).last().click();
+    await tapLabel(page, 'kill');
+    await page.waitForFunction(() => document.body.innerText.includes('Find the callers?'), null, { timeout: TIMEOUT });
+    if (errors.length) throw new Error('page errors: ' + errors.join('; '));
+    await page.close();
+  } finally {
+    ws.close();
+  }
+}
+
 // The agent screen: a tap on the sub-agent row opens it; Enter steers; kill asks, then y.
 async function testAgentSteerAndKill(browser, base) {
   const agent = { id: 'agent-review', label: 'reviewer', turns: 2, tokens: 900, last_tool: 'read', done: null, state: 'running' };
@@ -2231,6 +2264,7 @@ if (require.main === module) (async () => {
     ['(s3) credentials: remove on a signed-in row only, asks y / n, then sends auth_remove', () => testCredentialRemove(browser, base)],
     ['(s4) a confirmation is a modal dialog: no key hint, Tab stays inside, Escape cancels, y sends', () => testConfirmDialog(browser, base)],
     ['(o) agent screen: steer sends steer_agent, kill confirms then sends kill_agent', () => testAgentSteerAndKill(browser, base)],
+    ['(o2) /helpers lists every sub-agent with what it does, and a tap opens one', () => testAgentOverview(browser, base)],
     ['(q) shift+enter adds a line and does not submit', () => testShiftEnterNewline(browser, base)],
     ['(r) esc on a pending approval sends deny', () => testEscDeniesApproval(browser, base)],
     ['(w) mouse wheel over the transcript reaches the oldest row', () => testWheelScrollsTranscript(browser, base)],

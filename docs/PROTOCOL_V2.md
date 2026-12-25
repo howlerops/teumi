@@ -153,7 +153,19 @@ UI effect: `PlanProposed` blocks on a decision exactly like an approval
   copy of. Clients ask while the agent's page is open, and each second while
   it works.
 
-UI effect: swarm rows update in place; a row opens the page of the agent's
+- Additive: `SubagentProgress` and `WireSwarmRow` gain `last_title`, what
+  `last_tool` acts on (the file, the command). `WireSwarmRow` gains `ms`, how
+  long the sub-agent has run, or ran: a length, since the clocks of two
+  machines differ. `LiveState` gains `past_subagents`, the rows of the turns
+  before, oldest first, at most 100 that are over; `subagents` then holds the
+  turn that runs. After a restart the server fills it from the logs of the
+  chat's 30 newest sub-agents. An older server sends none of these: a client
+  keeps the past rows it saw itself. A sub-agent whose run is interrupted ends
+  with `SubagentState { killed }` and `SubagentFinished { is_error: true }`.
+  `SteerAgent` and `KillAgent` reach a sub-agent of a sub-agent too.
+
+UI effect: swarm rows update in place, and an overview lists every row, the
+ones at work first; a row opens the page of the agent's
 work, which takes the events as a transcript of its own; `AgentFinished` raises a toast when the agent is not the
 focused view.
 

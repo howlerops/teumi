@@ -553,9 +553,12 @@ foreground, each with at most its own budget. The agents it starts never get
 `/agent` (also `/agents`) lists every agent with its description and, for one
 defined in a file or the config, where it came from.
 
-`/helpers` (Ctrl+A) shows what each subagent did and does now, step by step;
-Left and Right go from one to the next. Type to tell a running one something,
-`k` stops it, and `o` opens a finished one's own session, to go on from there.
+`/helpers` (Ctrl+A) lists every subagent of the chat, the ones at work first:
+what each does now with the file or the command, its time and its tokens. `k`
+stops the chosen one and Enter shows its steps. There, Left and Right go from
+one to the next. Type to tell a running one something, `k` stops it, and `o`
+opens a finished one's own session, to go on from there. The list keeps the 100
+newest that ended; a chat you open again has its 30 newest.
 
 ## Skills and output styles
 

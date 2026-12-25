@@ -728,7 +728,8 @@ fn live_steps_helpers_and_notes_stand_under_the_talk_in_order() {
         "Looking at the router now.",
         "\u{2713} Read src/router.rs",
         "Running cargo test",
-        "reviewer  thinking",
+        "Helpers  1 working",
+        "reviewer  Thinking",
         "Compacted 12 events: older turns",
         "Add something while it works",
     ];

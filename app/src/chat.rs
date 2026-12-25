@@ -1092,12 +1092,15 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
         // In a message being typed Ctrl+A is the start of the line.
         Key::Char('a')
             if chord
-                && matches!(facts.screen, Screen::Chat | Screen::Agent)
+                && matches!(facts.screen, Screen::Chat | Screen::Agent | Screen::Helpers)
                 && (facts.web || draft.is_empty()) =>
         {
-            return match facts.first_agent.clone() {
-                Some(id) => Routed::Nav(NavStep::OpenAgent(id)),
-                None => composer,
+            return match (facts.screen, facts.first_agent.clone()) {
+                (Screen::Helpers, _) => Routed::Nav(NavStep::OpenHelper),
+                (Screen::Agent, Some(id)) => Routed::Nav(NavStep::OpenAgent(id)),
+                // Nothing to see: a browser selects the text.
+                (_, None) => composer,
+                _ => Routed::Nav(NavStep::OpenHelpers),
             };
         }
         _ => {}
@@ -1374,6 +1377,16 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
         // `d` removes the selected rule, allow or deny entry (after y).
         Screen::Settings if matches!(key, Key::Char('d')) && facts.removable => {
             return Routed::Nav(NavStep::AskSettingRemove(facts.selected_index));
+        }
+        Screen::Helpers => {
+            return match key {
+                Key::Escape => Routed::Nav(NavStep::Back),
+                Key::Up => Routed::Nav(NavStep::Move(-1)),
+                Key::Down => Routed::Nav(NavStep::Move(1)),
+                Key::Enter => Routed::Nav(NavStep::OpenHelper),
+                Key::Char('k') => Routed::Nav(NavStep::AskKill),
+                _ => Routed::Ignored,
+            };
         }
         Screen::Agent => {
             return match key {
@@ -2656,7 +2669,7 @@ impl Host {
             }
         }
         let typing = !composer_text().is_empty();
-        let animating = self.running || !typing;
+        let animating = self.running || self.nav.helpers_at_work() || !typing;
         if !animating && !HINT_SHOWN.load(Ordering::SeqCst) {
             return false;
         }
@@ -2863,12 +2876,6 @@ impl Host {
 
     /// The next owner-portal action (web host), if any. Call after
     /// [`Host::try_action`], which moves them here.
-    /// Whether the Tasks screen is on top: the terminal loop keeps waking for
-    /// its refresh timer while it is.
-    pub fn tasks_open(&self) -> bool {
-        self.nav.on_tasks()
-    }
-
     pub fn take_portal(&mut self) -> Option<UiAction> {
         self.portal.pop_front()
     }
@@ -3050,6 +3057,12 @@ impl Host {
     /// Routes a key by name: [`Host::route`] with [`host_key`].
     pub fn take_key(&mut self, key: &str, alt: bool, chord: bool) -> bool {
         self.route(host_key(key), alt, chord)
+    }
+
+    /// Whether the terminal loop keeps waking without an event: a turn or a
+    /// helper works, or the Tasks screen has its refresh timer.
+    pub fn moving(&self) -> bool {
+        self.running || self.nav.on_tasks() || self.nav.helpers_at_work()
     }
 
     /// Whether a turn is running (the host's interrupt goes out only then).
@@ -3277,6 +3290,7 @@ impl Host {
             | Screen::Auth
             | Screen::Automations
             | Screen::Tasks
+            | Screen::Helpers
                 if !self.nav.confirming() && !self.nav.form_open() && !self.nav.auth_keying() =>
             {
                 self.nav_step(NavStep::Move(-steps));
@@ -7391,6 +7405,27 @@ mod review_tests {
             route_key(Key::Char('a'), false, true, facts, ""),
             Routed::Nav(NavStep::OpenAgent("agent-2".into()))
         );
+    }
+
+    #[test]
+    fn ctrl_a_opens_the_overview_and_its_keys_are_its_own() {
+        let _serial = serial();
+        let facts =
+            |screen| KeyFacts { screen, first_agent: Some("a".into()), ..Default::default() };
+        let press = |key, chord, screen| route_key(key, false, chord, facts(screen), "");
+        let nav = |step| Routed::Nav(step);
+        assert_eq!(press(Key::Char('a'), true, Screen::Chat), nav(NavStep::OpenHelpers));
+        for (key, chord, step) in [
+            (Key::Char('a'), true, NavStep::OpenHelper),
+            (Key::Enter, false, NavStep::OpenHelper),
+            (Key::Down, false, NavStep::Move(1)),
+            (Key::Up, false, NavStep::Move(-1)),
+            (Key::Char('k'), false, NavStep::AskKill),
+            (Key::Escape, false, NavStep::Back),
+        ] {
+            assert_eq!(press(key, chord, Screen::Helpers), nav(step));
+        }
+        assert_eq!(press(Key::Char('x'), false, Screen::Helpers), Routed::Ignored);
     }
 
     /// A9d: a plan longer than the block says how many lines it leaves out.

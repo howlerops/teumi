@@ -830,8 +830,7 @@ mod terminal {
                 }
                 // A running turn wakes at the animation period, so the spinner moves
                 // during silent waits; an idle app waits for input (no deadline).
-                let wait = match teumi_app::chat::tick_deadline(host.running() || host.tasks_open())
-                {
+                let wait = match teumi_app::chat::tick_deadline(host.moving()) {
                     Some(tick) => wait.min(tick),
                     None => wait,
                 };
