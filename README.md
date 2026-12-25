@@ -273,6 +273,9 @@ You get the assistant's answer on stdout, then a usage table with the estimated
 cost and cache-hit rate, and a session transcript on disk. Progress (turn starts,
 tool calls, compactions) streams to stderr. Add `--verbose` for debug detail.
 
+To test a program that runs Teumi, the mock can play a script of your own:
+[docs/MOCK_SCRIPT.md](docs/MOCK_SCRIPT.md).
+
 ### Approvals: yolo by default
 
 On your own machine Teumi starts in **yolo** mode: it runs commands and changes files

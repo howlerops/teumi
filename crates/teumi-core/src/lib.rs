@@ -40,6 +40,7 @@ pub mod known_keys;
 pub(crate) mod lockfile;
 pub mod mcp_set;
 pub mod memory;
+pub mod mock_script;
 pub mod other_agents;
 pub mod output_styles;
 pub mod parallel;
@@ -385,6 +386,18 @@ pub struct TurnRequest {
     /// before them, so the next turn can read the conversation from cache.
     /// `0` = every message is part of the conversation.
     pub uncached_tail: usize,
+    /// Where in a run this is: only the scripted test model
+    /// ([`mock_script`]) reads it, and it is never sent. `None` for a request
+    /// beside the turns of a run, such as a summary.
+    pub place: Option<RunPlace>,
+}
+
+/// What the user (or the lead, for a sub-agent) asked for in a run, and how
+/// many turns the model has had since.
+#[derive(Clone, Debug)]
+pub struct RunPlace {
+    pub prompt: std::sync::Arc<str>,
+    pub turns: u32,
 }
 
 #[derive(Clone, Debug)]

@@ -1897,8 +1897,11 @@ fn build_agent_opt(
 
     // Async decision model (Phase-3b M3): [judge] or [kev] — [judge] wins
     // with a warning if both are set.
+    let scripted = teumi_core::mock_script::plays(&provider_id);
     let async_router: Option<(Arc<dyn teumi_core::AsyncRouter>, teumi_core::JudgeMode)> =
-        if let Some(judge) = &cfg.judge {
+        if scripted {
+            None
+        } else if let Some(judge) = &cfg.judge {
             let judge_provider_id = judge
                 .provider
                 .clone()
@@ -2191,6 +2194,8 @@ fn build_agent_opt(
     let requested_provider = provider_id.clone();
     let (provider_id, main_provider) = match build_provider(&provider_id) {
         Ok(provider) => (provider_id, Some(provider)),
+        // A script that cannot be played: a real model must not stand in.
+        Err(err) if provider_id == "mock" => return Err(err),
         Err(err) => match detect_available_provider(&provider_id) {
             Some(alt) => {
                 let note =
@@ -2245,9 +2250,11 @@ fn build_agent_opt(
     // hard error ("no provider registered under `chatgpt`"). The list is
     // every factory-buildable id except "mock": a set GEMINI_API_KEY or
     // GROQ_API_KEY must not leave `/model gemini-2.5-pro` dead on arrival.
+    // A scripted model answers for each of them: a role or an agent with a
+    // model of its own must not reach a real one.
     for extra_id in BUILDABLE_PROVIDER_IDS {
         if !providers.contains_key(extra_id) {
-            if let Ok(built) = build_provider(extra_id) {
+            if let Ok(built) = build_provider(if scripted { "mock" } else { extra_id }) {
                 providers.insert(extra_id.to_string(), built);
             }
         }
@@ -2758,7 +2765,10 @@ pub(crate) fn build_provider_shim(pid: &str) -> anyhow::Result<Arc<dyn ModelProv
         }
     }
     Ok(match pid {
-        "mock" => Arc::new(teumi_core::testing::rich_demo_provider()),
+        "mock" => match teumi_core::mock_script::ScriptedModel::from_env()? {
+            Some(scripted) => Arc::new(scripted),
+            None => Arc::new(teumi_core::testing::rich_demo_provider()),
+        },
         other => Arc::new(RetryingProvider::new(provider_from_env(other).map_err(
             |err| {
                 anyhow::anyhow!(err.to_string()).context(format!("cannot start provider `{other}`"))

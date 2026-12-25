@@ -450,6 +450,7 @@ mod tests {
             effort: None,
             reasoning_summary: false,
             uncached_tail: 0,
+            place: None,
         };
 
         assert_eq!(
@@ -492,6 +493,7 @@ mod tests {
                 effort: None,
                 reasoning_summary: false,
                 uncached_tail: 0,
+                place: None,
             }))
             .await
             .unwrap();

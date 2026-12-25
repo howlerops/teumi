@@ -115,6 +115,7 @@ impl Engine {
                 effort: self.config.effort,
                 reasoning_summary: false,
                 uncached_tail: 0,
+                place: None,
             }))
             .await?;
         Ok((response.text.trim().to_string(), model, response.usage))
@@ -166,6 +167,7 @@ impl Engine {
                 effort: self.config.effort,
                 reasoning_summary: false,
                 uncached_tail,
+                place: None,
             }))
             .await?;
         self.log_side_usage(session_id, label, &model, response.usage)
@@ -210,6 +212,7 @@ impl Engine {
                 effort: None,
                 reasoning_summary: false,
                 uncached_tail: 0,
+                place: None,
             }))
             .await?;
         self.log_side_usage(session_id, "handoff", &model, response.usage)

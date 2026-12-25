@@ -215,6 +215,7 @@ fn run(variant: Variant, with_plan: bool, fan: usize) -> f64 {
                 Variant::NoMessageBreakpoint | Variant::LastBlock => 0,
                 _ => uncached_tail,
             },
+            place: None,
         };
         let mut body = build_body(&req);
         let marked = message_markers(&body);
@@ -352,6 +353,7 @@ fn the_breakpoint_sits_on_the_last_repeated_block() {
         effort: None,
         reasoning_summary: false,
         uncached_tail: 1,
+        place: None,
     };
     let body = build_body(&req);
     // The tool result and the plan share one user message on the wire.
@@ -381,6 +383,7 @@ fn an_all_request_only_tail_has_no_message_breakpoint() {
         effort: None,
         reasoning_summary: false,
         uncached_tail: 1,
+        place: None,
     };
     assert_eq!(
         build_body(&req)

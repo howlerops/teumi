@@ -286,6 +286,11 @@ impl CleanProvider {
             // `provider_blocks` are signed by the provider and only ever
             // repeat to it what it said itself.
         }
+        if let Some(place) = &mut req.place {
+            if let Some(prompt) = self.secrets.clean_text(&place.prompt) {
+                place.prompt = prompt.into();
+            }
+        }
         Arc::new(req)
     }
 }
@@ -484,11 +489,15 @@ mod tests {
             effort: None,
             reasoning_summary: false,
             uncached_tail: 0,
+            place: Some(crate::RunPlace {
+                prompt: format!("use {VALUE}").into(),
+                turns: 0,
+            }),
         };
         provider.turn(Arc::new(req)).await.unwrap();
         let sent = format!("{:?}", mock.requests());
         assert!(!sent.contains("hunter2"), "{sent}");
-        assert_eq!(sent.matches("[secret DEPLOY_TOKEN]").count(), 3);
+        assert_eq!(sent.matches("[secret DEPLOY_TOKEN]").count(), 4);
 
         let inner: Arc<dyn SessionStore> = Arc::new(InMemoryStore::new());
         let store = secrets.guard_store(inner.clone());

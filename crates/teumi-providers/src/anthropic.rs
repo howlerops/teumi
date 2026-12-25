@@ -1912,6 +1912,7 @@ mod tests {
             effort: None,
             reasoning_summary: false,
             uncached_tail: 0,
+            place: None,
         }
     }
 
@@ -1932,6 +1933,7 @@ mod tests {
             effort: None,
             reasoning_summary: false,
             uncached_tail: 0,
+            place: None,
         };
         let body = build_body(&req);
         let content = &body["messages"][0]["content"];
@@ -1960,6 +1962,7 @@ mod tests {
             effort: None,
             reasoning_summary: false,
             uncached_tail: 0,
+            place: None,
         };
         let body = build_body(&req);
         let content = &body["messages"][0]["content"];
@@ -2223,6 +2226,7 @@ mod tests {
             effort: None,
             reasoning_summary: false,
             uncached_tail: 0,
+            place: None,
         };
         let body = build_body(&req);
         assert!(body.get("tools").is_none());
@@ -2256,6 +2260,7 @@ mod tests {
             effort: None,
             reasoning_summary: false,
             uncached_tail: 0,
+            place: None,
         };
         let body = build_body(&req);
         assert!(body.get("system").is_none());
