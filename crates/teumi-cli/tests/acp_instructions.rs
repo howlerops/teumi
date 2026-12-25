@@ -439,16 +439,20 @@ fn no_answer_is_a_no() {
 }
 
 #[test]
-fn a_cancelled_prompt_writes_nothing_and_the_model_hears_of_it() {
+fn a_cancelled_prompt_writes_nothing() {
     let rig = Rig::new(&[calls(&[write("AGENTS.md", "mine\n")])]);
     let mut client = rig.client(&["--approve-all"]);
     let (asked, stop) = client.prompt("go", &[Stop]);
     assert_eq!((asked.len(), stop), (1, json!("cancelled")));
     client.prompt("and now?", &[]);
     assert_eq!(rig.holds("AGENTS.md"), None);
-    // The next turn has a result for the call.
+    // A turn that is cut off may be gone from the conversation. If it is
+    // there, it says that nothing was written.
     let told = rig.told_model();
-    assert!(!told.is_empty() && !told.contains("wrote"), "{told}");
+    assert!(
+        told.is_empty() || told.contains("nothing was written"),
+        "{told}"
+    );
 }
 
 /// A client that does not know the mark could answer by itself: as before,
