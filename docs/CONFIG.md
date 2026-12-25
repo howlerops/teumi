@@ -773,6 +773,12 @@ session is saved from its first prompt on, also when Teumi is stopped in the mid
   What was read is not sent. A command's changes are seen for files that it names
   and, in a git repository, for the rest of the tree; a file over 512 KB, or
   what a sub-agent did, is not shown.
+- The plan that the model keeps goes along as a whole after each change (`plan`),
+  and once when a session is loaded. The model's thinking (`agent_thought_chunk`)
+  goes along where its provider sends any: for Claude, set `reasoning_summary`.
+- A prompt can have pictures, with words or without: png, jpeg, gif or webp, at
+  most 5 MB each and 16 MB together as base64, and 20 at most. Teumi adds a note to
+  the answer when it does not know whether the model can read pictures.
 - The client may keep all that, so keys do not go along, in a result or a change
   either: `[hidden key]` stands for a value that has the shape of a known kind of
   key, or that follows a name such as `API_TOKEN=`, `--password` or `Bearer`. The
