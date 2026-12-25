@@ -7,9 +7,12 @@ use std::sync::Arc;
 use teumi_core::changes::{self, Checkout};
 use teumi_core::review::{self, Focus};
 use teumi_core::subagent::{self, ExploreReport};
-use teumi_core::{Engine, Message, SessionEvent, SessionId, NOTHING_TO_HAND_OVER};
+use teumi_core::{
+    Engine, Message, Role, SessionEvent, SessionId, SessionMeta, NOTHING_TO_HAND_OVER,
+};
 use teumi_protocol::{ConfigPatch, Payload};
 use teumi_types::SideTurn;
+use teumi_view::SwarmRow;
 
 /// Characters of a title or a task quoted in a note.
 const QUOTED_CHARS: usize = 60;
@@ -115,6 +118,87 @@ pub async fn handoff(
 /// Levels of sub-agents under a session (a sub-agent may start its own).
 const AGENT_LEVELS: usize = 4;
 
+/// Sub-agents of a reopened session whose logs are read, the newest.
+const EARLIER_AGENTS: usize = 30;
+
+/// The sub-agents an earlier server process ran for `id`, oldest first. Their
+/// rows are gone with it, but each has a session of its own.
+pub async fn earlier_agents(state: &Arc<ServerState>, id: SessionId) -> Vec<SwarmRow> {
+    let Ok(metas) = state.store.list().await else {
+        return Vec::new();
+    };
+    let mut family = vec![id];
+    let mut found: Vec<&SessionMeta> = Vec::new();
+    for _ in 0..AGENT_LEVELS {
+        let of = |meta: &&SessionMeta| meta.agent_of.is_some_and(|lead| family.contains(&lead));
+        let next: Vec<&SessionMeta> = metas.iter().filter(of).collect();
+        family = next.iter().map(|meta| meta.id).collect();
+        found.extend(next);
+    }
+    found.sort_by_key(|meta| meta.created_at);
+    let skip = found.len().saturating_sub(EARLIER_AGENTS);
+    let mut rows = Vec::new();
+    for meta in found.into_iter().skip(skip) {
+        if let Ok(log) = state.store.load(meta.id).await {
+            rows.push(row_of(meta, id, &log));
+        }
+    }
+    rows
+}
+
+/// Where a sub-agent's own work begins in its log. A `/subtask` starts from a
+/// copy of the conversation: its own begins at what it was told.
+fn own_work(log: &[SessionEvent]) -> usize {
+    let told = |event: &SessionEvent| {
+        matches!(event, SessionEvent::Task { text, .. }
+            if text.starts_with(teumi_types::SUBTASK_TASK_PREFIX))
+    };
+    log.iter().rposition(told).unwrap_or(0)
+}
+
+/// The row of a sub-agent of `lead` that is over, from its log.
+fn row_of(meta: &SessionMeta, lead: SessionId, log: &[SessionEvent]) -> SwarmRow {
+    let named = meta.id.to_string();
+    let mut row = SwarmRow {
+        id: named.clone(),
+        label: meta.title.clone(),
+        session_id: Some(named),
+        parent_id: meta
+            .agent_of
+            .filter(|of| *of != lead)
+            .map(|of| of.to_string()),
+        ..SwarmRow::default()
+    };
+    let (mut tasks, mut answered) = (0, false);
+    for event in &log[own_work(log)..] {
+        match event {
+            SessionEvent::Task { text, .. } => {
+                tasks += 1;
+                answered = false;
+                let asked = teumi_types::agent_task(text).lines().next();
+                row.task = asked.map(quoted).filter(|task| !task.is_empty());
+            }
+            SessionEvent::Usage { usage, .. } => row.tokens += usage.total(),
+            SessionEvent::TurnTrace { turn, .. } => row.turns = row.turns.max(*turn),
+            SessionEvent::Message { message, .. } => {
+                answered = message.role == Role::Assistant && message.tool_calls.is_empty();
+            }
+            _ => {}
+        }
+    }
+    // A `/subtask` has its label for a title; others the first words they got.
+    if let Some(task) = row.task.clone().filter(|_| !row.label.contains(" · ")) {
+        row.label = task;
+    }
+    // One that was cut off has no last answer.
+    row.done = Some(answered);
+    // From its first event to its last answer. That says nothing about one
+    // that was cut off, or that slept until it got a second task.
+    let ran = meta.updated_at.as_millisecond() - meta.created_at.as_millisecond();
+    row.ms = u64::try_from(ran).ok().filter(|_| answered && tasks == 1);
+    row
+}
+
 /// What the sub-agent whose session is `agent` did after the first `after`
 /// events of its log. Only a sub-agent of `id`, or one of theirs, is read.
 pub async fn agent_log(
@@ -143,13 +227,7 @@ pub async fn agent_log(
     if count > after {
         let log = state.store.load(agent).await.map_err(plain)?;
         count = log.len() as u64;
-        // A `/subtask` starts from a copy of the conversation: its own work
-        // begins at what it was told.
-        let told = |event: &SessionEvent| {
-            matches!(event, SessionEvent::Task { text, .. }
-                if text.starts_with(teumi_types::SUBTASK_TASK_PREFIX))
-        };
-        let own = log.iter().rposition(told).unwrap_or(0);
+        let own = own_work(&log);
         let from = usize::try_from(after).unwrap_or(usize::MAX).max(own);
         events = crate::rewind::wire_events(log.get(from..).unwrap_or_default());
         // What a file held before an edit is for a rewind, not for a page.

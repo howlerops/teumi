@@ -34,7 +34,7 @@ use teumi_protocol::{
     Payload, PendingApproval, PlanDecision, RuleWire, WakeWire, WireDelta, WireRunSummary,
     WireSwarmRow, WireToolActivity,
 };
-use teumi_view::ActivityTracker;
+use teumi_view::{ActivityTracker, SwarmRow};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -889,23 +889,8 @@ impl SessionHandle {
             streaming_text: lock(&self.text).clone(),
             streaming_reasoning: lock(&self.reasoning).clone(),
             turn_tools: tracker.turn_tools.clone(),
-            subagents: tracker
-                .subagents
-                .iter()
-                .map(|row| WireSwarmRow {
-                    id: row.id.clone(),
-                    label: row.label.clone(),
-                    turns: row.turns,
-                    tokens: row.tokens,
-                    last_tool: row.last_tool.clone(),
-                    done: row.done,
-                    state: row.state,
-                    agent: row.agent.clone(),
-                    parent_id: row.parent_id.clone(),
-                    session_id: row.session_id.clone(),
-                    task: row.task.clone(),
-                })
-                .collect(),
+            subagents: tracker.subagents.iter().map(WireSwarmRow::from).collect(),
+            past_subagents: tracker.past.iter().map(WireSwarmRow::from).collect(),
             pending_approval: approvals.first().cloned(),
             // The whole queue rides along only when the single field cannot
             // say it all (S6): a client that attaches while two are queued
@@ -997,6 +982,27 @@ impl SessionHandle {
     /// before it takes the seq lock, which the caller holds.)
     fn stopped_locked(&self, _seq: &u64) -> bool {
         self.aborted.load(Ordering::Relaxed)
+    }
+
+    /// The turn is over: its tools are in the log, and its sub-agents join
+    /// the ones of the turns before, as every client does with them.
+    fn end_tracked_turn(&self) {
+        let mut tracker = lock(&self.tracker);
+        tracker.clear_turn();
+        tracker.keep_agents();
+    }
+
+    /// Lists sub-agents that an earlier server process ran, read from their
+    /// logs, before any that ran since.
+    pub fn recall_agents(&self, mut rows: Vec<SwarmRow>) {
+        let mut tracker = lock(&self.tracker);
+        let known = |row: &SwarmRow| {
+            let mut all = tracker.past.iter().chain(&tracker.subagents);
+            all.any(|other| other.session_id == row.session_id)
+        };
+        rows.retain(|row| !known(row));
+        rows.append(&mut tracker.past);
+        tracker.past = rows;
     }
 
     /// Tool-activity sink: feed the session's tracker, publish.
@@ -1301,6 +1307,7 @@ impl SessionHandle {
         let mut seq = lock(&self.seq);
         self.deny_parked_locked(&mut seq);
         if had_run {
+            self.end_tracked_turn();
             self.publish_locked(&mut seq, Payload::TurnAborted {});
         }
         drop(seq);
@@ -1407,7 +1414,7 @@ impl SessionHandle {
         // NEXT turn's stream for every late attacher (cycle-2 audit L1).
         lock(&self.text).clear();
         lock(&self.reasoning).clear();
-        lock(&self.tracker).clear_turn();
+        self.end_tracked_turn();
         *lock(&self.failed) = match &end {
             RunEnd::Turn(Err(error)) | RunEnd::Shell(Err(error)) => Some(error.to_string()),
             _ => None,
@@ -3323,6 +3330,28 @@ mod tests {
         hub.steer(id, "first".into()).unwrap();
         assert!(handle.interrupt());
         assert!(handle.steer.is_empty());
+    }
+
+    /// A client that attaches after an interrupted turn is told of its
+    /// sub-agents as past ones, not as the ones of the next turn.
+    #[tokio::test]
+    async fn the_subagents_of_an_ended_turn_are_past_ones() {
+        let hub = test_hub();
+        let id = SessionId::new_v4();
+        let handle = hub.ensure_session(id, None);
+        hub.start_run(id, parked_run(id)).unwrap();
+        handle.on_tool_activity(ToolActivity::SubagentStarted {
+            id: "a1".into(),
+            label: "explore".into(),
+            agent: None,
+            parent_id: None,
+            task: None,
+        });
+        assert_eq!(handle.live_state().subagents.len(), 1);
+        assert!(handle.interrupt());
+        let live = handle.live_state();
+        assert!(live.subagents.is_empty() && live.turn_tools.is_empty());
+        assert_eq!(live.past_subagents[0].id, "a1");
     }
 
     /// S12: a run that an interrupt ended can still reach `complete`. It

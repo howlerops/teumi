@@ -719,6 +719,48 @@ pub enum AgentState {
     Killed,
 }
 
+/// The longest title a tool block shows; longer ones end in `...`.
+pub const TOOL_TITLE_CHARS: usize = 80;
+
+/// What a tool call acted on, read from its arguments: a bash command's
+/// first line, a file path, a search pattern (with its path), an address,
+/// a query or a sub-agent's task. `None` when no such argument is present.
+pub fn tool_title(name: &str, args: &serde_json::Value) -> Option<String> {
+    let field = |key: &str| {
+        args.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let raw = match name {
+        "grep" | "glob" => field("pattern").map(|pattern| match field("path") {
+            Some(path) => format!("{pattern} in {path}"),
+            None => pattern.to_string(),
+        }),
+        _ => [
+            "command",
+            "path",
+            "file_path",
+            "pattern",
+            "url",
+            "query",
+            "task",
+            "name",
+        ]
+        .into_iter()
+        .find_map(field)
+        .map(str::to_string),
+    }?;
+    let first = raw.lines().next().unwrap_or_default().trim();
+    let more = raw.trim().lines().count() > 1;
+    let cut = first.chars().count() > TOOL_TITLE_CHARS;
+    let mut title: String = first.chars().take(TOOL_TITLE_CHARS).collect();
+    if cut || more {
+        title.push_str("...");
+    }
+    Some(title)
+}
+
 /// Tool-activity notification (Phase-1d T0, additive): fired around every
 /// tool execution so UIs can render `● Bash …` lines live.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -757,6 +799,8 @@ pub enum ToolActivity {
         turns: u32,
         tokens: u64,
         last_tool: Option<String>,
+        /// What `last_tool` acts on ([`tool_title`]): the command, the file.
+        last_title: Option<String>,
         /// The child's own session, once it has one, so a client can open
         /// its transcript.
         session_id: Option<String>,

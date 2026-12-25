@@ -176,6 +176,10 @@ fn your_own_helpers_work_on_after_the_turn() {
         turns: 0,
         tokens: 0,
         last_tool: None,
+        last_title: None,
+        parent_id: None,
+        started_ms: None,
+        ms: None,
     };
     let with = |s, row| ViewModelSnapshot { past_agents: vec![row], ..s };
     let mut w = Window::new();

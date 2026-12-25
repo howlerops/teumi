@@ -638,7 +638,13 @@ pub fn foot(scene: &Scene, e: &Editor, cols: usize) -> Row {
         if s.running_label != "running" && !s.running_label.is_empty() {
             runs = vec![t(words::sentence(&s.running_label)).ink(Ink::Warn).bold()];
         }
-        let queue = if e.is_empty() || narrow { "" } else { "   alt+enter keeps it for after" };
+        let helpers = scene.nav.helpers.iter().any(|row| row.agent.running);
+        let queue = match (e.is_empty(), narrow) {
+            (_, true) => "",
+            (true, _) if helpers => "   ctrl+a shows the helpers",
+            (true, _) => "",
+            (false, _) => "   alt+enter keeps it for after",
+        };
         runs.push(t(format!(", {}   esc stops it{queue}", scene.elapsed)).muted());
         runs
     } else if matches!(scene.question, Some((_, Question::Failed(_)))) && e.is_empty() {

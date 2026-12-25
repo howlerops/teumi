@@ -379,7 +379,7 @@ impl Stage {
             }
             return alone(rows);
         }
-        let mut tail = talk::live(s, &at, scene.spinner);
+        let mut tail = talk::live(s, &scene.nav.helpers, &at, scene.spinner);
         if s.history.is_empty() && tail.is_empty() {
             return alone(talk::welcome(s, &scene.place, &at));
         }

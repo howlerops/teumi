@@ -3231,7 +3231,9 @@ async fn attach(
                     return;
                 }
             }
-            ensure_session_for(state, session_id)
+            let handle = ensure_session_for(state, session_id);
+            handle.recall_agents(crate::side::earlier_agents(state, session_id).await);
+            handle
         }
     };
 

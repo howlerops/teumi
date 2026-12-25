@@ -22,7 +22,7 @@ use teumi_types::{
     AgentState, Attachment, BackgroundJob, Effort, ModelRoles, Phase, PlanItem, RunSummary,
     SandboxPolicy, SessionEvent, SideTurn, StreamDelta, ToolActivity, ToolCall, Usage,
 };
-use teumi_view::ToolEvent;
+use teumi_view::{SwarmRow, ToolEvent};
 use uuid::Uuid;
 
 /// Bumped on incompatible wire changes; the `hello`/`welcome` handshake
@@ -1650,6 +1650,12 @@ pub struct LiveState {
     pub turn_tools: Vec<ToolEvent>,
     /// Live swarm rows.
     pub subagents: Vec<WireSwarmRow>,
+    /// Additive: the sub-agents of the turns before, oldest first. UI effect
+    /// (every client): the overview of sub-agents lists them after the ones
+    /// at work, and what each did can still be read. An older server sends
+    /// none, and has them all in `subagents`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub past_subagents: Vec<WireSwarmRow>,
     /// The approval at the front of the queue, if any. Always filled when
     /// one is waiting, whatever `pending_approvals` holds: older clients
     /// read only this field.
@@ -1944,6 +1950,10 @@ pub enum WireToolActivity {
         tokens: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_tool: Option<String>,
+        /// Additive: what `last_tool` acts on (the command, the file). UI
+        /// effect (every client): stands after the tool on the agent's row.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_title: Option<String>,
         /// Additive: the child's own session id, once it has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
@@ -2013,6 +2023,7 @@ impl From<&ToolActivity> for WireToolActivity {
                 turns,
                 tokens,
                 last_tool,
+                last_title,
                 session_id,
             } => Self::SubagentProgress {
                 id: id.clone(),
@@ -2020,6 +2031,7 @@ impl From<&ToolActivity> for WireToolActivity {
                 turns: *turns,
                 tokens: *tokens,
                 last_tool: last_tool.clone(),
+                last_title: last_title.clone(),
                 session_id: session_id.clone(),
             },
             ToolActivity::SubagentFinished {
@@ -2092,6 +2104,7 @@ impl From<WireToolActivity> for ToolActivity {
                 turns,
                 tokens,
                 last_tool,
+                last_title,
                 session_id,
             } => Self::SubagentProgress {
                 id,
@@ -2099,6 +2112,7 @@ impl From<WireToolActivity> for ToolActivity {
                 turns,
                 tokens,
                 last_tool,
+                last_title,
                 session_id,
             },
             WireToolActivity::SubagentFinished {
@@ -2181,8 +2195,15 @@ pub struct WireSwarmRow {
     pub tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_tool: Option<String>,
+    /// Additive: what `last_tool` acts on (see `SubagentProgress`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_title: Option<String>,
     /// `None` = still running.
     pub done: Option<bool>,
+    /// Additive: how long it has run, or ran, in milliseconds. A length and
+    /// no time of day, since the clocks of two machines differ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u64>,
     /// Lifecycle state (H3d): `running`, `waiting_approval`, `done`,
     /// `failed` or `killed`. Absent from older servers, where it reads as
     /// running (the `done` flag still decides done and failed).
@@ -2200,6 +2221,50 @@ pub struct WireSwarmRow {
     /// Additive: the first line of the child's task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+}
+
+impl From<&SwarmRow> for WireSwarmRow {
+    fn from(row: &SwarmRow) -> Self {
+        Self {
+            id: row.id.clone(),
+            label: row.label.clone(),
+            turns: row.turns,
+            tokens: row.tokens,
+            last_tool: row.last_tool.clone(),
+            last_title: row.last_title.clone(),
+            done: row.done,
+            ms: row.ran_ms(teumi_view::now_epoch_ms()),
+            state: row.state,
+            agent: row.agent.clone(),
+            parent_id: row.parent_id.clone(),
+            session_id: row.session_id.clone(),
+            task: row.task.clone(),
+        }
+    }
+}
+
+impl From<&WireSwarmRow> for SwarmRow {
+    fn from(row: &WireSwarmRow) -> Self {
+        // One at work goes on from the time it has run.
+        let live = row.done.is_none();
+        let start = |ms: u64| Some(teumi_view::now_epoch_ms()?.saturating_sub(ms));
+        Self {
+            id: row.id.clone(),
+            label: row.label.clone(),
+            turns: row.turns,
+            tokens: row.tokens,
+            last_tool: row.last_tool.clone(),
+            last_title: row.last_title.clone(),
+            done: row.done,
+            started_ms: row.ms.filter(|_| live).and_then(start),
+            ms: row.ms.filter(|_| !live),
+            state: row.state,
+            agent: row.agent.clone(),
+            parent_id: row.parent_id.clone(),
+            session_id: row.session_id.clone(),
+            task: row.task.clone(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3184,6 +3249,7 @@ mod tests {
                 turns: 3,
                 tokens: 900,
                 last_tool: Some("grep".into()),
+                last_title: Some("limiter".into()),
                 session_id: None,
             },
             ToolActivity::SubagentFinished {
@@ -3361,6 +3427,8 @@ mod tests {
             turns: 0,
             tokens: 0,
             last_tool: None,
+            last_title: None,
+            ms: None,
             done: None,
             state: AgentState::WaitingApproval,
             agent: None,
@@ -3388,6 +3456,46 @@ mod tests {
         .expect("old row loads");
         assert_eq!(old.state, AgentState::Running);
         assert_eq!(old.done, Some(true));
+        assert_eq!((old.last_title, old.ms), (None, None));
+        let live: LiveState = serde_json::from_value(serde_json::json!({
+            "running": false,
+            "streaming_text": "",
+            "streaming_reasoning": "",
+            "turn_tools": [],
+            "subagents": [],
+            "pending_approval": null
+        }))
+        .expect("the live state of an older server loads");
+        assert!(live.past_subagents.is_empty());
+        let json = serde_json::to_value(LiveState::default()).unwrap();
+        assert!(json.get("past_subagents").is_none(), "absent while empty");
+    }
+
+    /// The clocks of two machines differ, so a row carries how long it ran.
+    #[test]
+    fn a_swarm_row_goes_on_from_the_time_it_has_run() {
+        let now = teumi_view::now_epoch_ms().unwrap();
+        let live = SwarmRow {
+            id: "a1".into(),
+            last_tool: Some("bash".into()),
+            last_title: Some("npm test".into()),
+            started_ms: Some(now - 60_000),
+            ..SwarmRow::default()
+        };
+        let wire = WireSwarmRow::from(&live);
+        assert!((60_000..70_000).contains(&wire.ms.unwrap()));
+        let back = SwarmRow::from(&wire);
+        let ran = back.ran_ms(Some(now)).unwrap();
+        assert!((50_000..70_000).contains(&ran), "{ran}");
+        assert_eq!(back.last_title.as_deref(), Some("npm test"));
+
+        let over = SwarmRow {
+            done: Some(true),
+            ms: Some(41_000),
+            ..SwarmRow::default()
+        };
+        let back = SwarmRow::from(&WireSwarmRow::from(&over));
+        assert_eq!((back.ms, back.started_ms), (Some(41_000), None));
     }
 
     #[test]

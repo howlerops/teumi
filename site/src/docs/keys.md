@@ -34,7 +34,7 @@ art: run2
 | Key | What it does |
 |---|---|
 | Ctrl+T | What the tools did this turn, in full |
-| Ctrl+A | What each sub-agent did and does now, when the box is empty |
+| Ctrl+A | Every sub-agent and what it does now, when the box is empty |
 | Ctrl+O | Sessions |
 | F2 | Settings |
 | F1 | Help |

@@ -27,11 +27,12 @@ use teumi_mobile_core::view::{
 use teumi_mobile_core::{
     FILTER_LABEL, NEW_SESSION_LABEL, SESSIONS_EMPTY_LABEL, SESSIONS_NO_MATCH_LABEL,
 };
+use teumi_view::agents::{AGENTS_AT_WORK, AGENTS_NONE, AGENTS_NONE_HINT, AGENTS_OVER};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::chat::UiAction;
 use crate::help::{shown_tabs, HELP_VISIBLE};
-use crate::nav::{NavStep, NavView, Screen};
+use crate::nav::{HelperRow, NavStep, NavView, Screen};
 use crate::screens::{
     auth_progress, has_control, key_placeholder, key_title, send_key, send_token, AUTH_SLOTS,
     AUTOMATION_SLOTS, CLOUD_ACCOUNT_SLOTS, CLOUD_REPO_SLOTS, CLOUD_RUN_SLOTS, FORM_CANCEL_LABEL,
@@ -671,6 +672,91 @@ pub(crate) fn tasks(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) ->
         ))
         .child(form_card(nav, actions.clone()))
         .child(confirm(nav, actions))
+}
+
+/// Rows of the overview of sub-agents that show at once; the count above them
+/// has all.
+const HELPER_SLOTS: usize = 40;
+
+/// The overview of every sub-agent (`/helpers`, Ctrl+A): the ones at work with
+/// what each does now, then the ones that are over. A tap opens one's page.
+pub(crate) fn helpers(
+    nav: Signal<NavView>,
+    actions: UnboundedSender<UiAction>,
+) -> impl IntoElement {
+    let count = move || {
+        nav.with(|n| teumi_view::agents::agents_count(n.helpers.iter().map(|row| row.agent.state)))
+    };
+    let mut groups = view().flex_col().gap(px(16.0)).child(when(
+        move || nav.with(|n| n.helpers.is_empty()),
+        move || ui::empty_state(AGENTS_NONE, AGENTS_NONE_HINT, None),
+    ));
+    groups =
+        groups.child(when(move || nav.with(|n| !n.helpers.is_empty()), move || ui::caption(count)));
+    for (title, at_work) in [(AGENTS_AT_WORK, true), (AGENTS_OVER, false)] {
+        let actions = actions.clone();
+        groups = groups.child(when(
+            move || nav.with(|n| n.helpers.iter().any(|row| row.at_work == at_work)),
+            move || {
+                let mut rows = view().flex_col();
+                for i in 0..HELPER_SLOTS {
+                    let actions = actions.clone();
+                    rows = rows.child(when(
+                        move || nav.with(|n| helper_in(n, at_work, i).is_some()),
+                        move || helper_row(nav, at_work, i, actions.clone()),
+                    ));
+                }
+                view().flex_col().gap(px(8.0)).child(ui::caption(title)).child(ui::card_list(rows))
+            },
+        ));
+    }
+    groups
+}
+
+/// Row `i` of one of the overview's groups.
+fn helper_in(nav: &NavView, at_work: bool, i: usize) -> Option<&HelperRow> {
+    nav.helpers.iter().filter(|row| row.at_work == at_work).nth(i)
+}
+
+fn helper_row(
+    nav: Signal<NavView>,
+    at_work: bool,
+    i: usize,
+    actions: UnboundedSender<UiAction>,
+) -> impl IntoElement {
+    let name = move || {
+        nav.with(|n| {
+            helper_in(n, at_work, i).map_or_else(String::new, |row| {
+                let lead = if row.depth > 0 { "\u{21b3} " } else { "" };
+                let glyph = teumi_view::agents::state_glyph(row.agent.state);
+                format!("{lead}{glyph} {}", row.agent.label)
+            })
+        })
+    };
+    let doing = move || {
+        nav.with(|n| {
+            helper_in(n, at_work, i).map_or_else(String::new, |row| {
+                let (agent, now) = (&row.agent, teumi_view::now_epoch_ms());
+                let tokens = match agent.tokens {
+                    0 => String::new(),
+                    n => format!("{} tokens", teumi_view::agents::agent_tokens(n)),
+                };
+                let parts = [agent.doing(), agent.time(now), tokens];
+                parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
+            })
+        })
+    };
+    let content = view()
+        .flex_col()
+        .gap(px(2.0))
+        .flex_1()
+        .child(ui::body(name).truncate())
+        .child(ui::caption(doing));
+    ui::row(content, None, move || {
+        if let Some(id) = nav.with(|n| helper_in(n, at_work, i).map(|row| row.agent.id.clone())) {
+            let _ = actions.send(UiAction::Nav(NavStep::OpenAgent(id)));
+        }
+    })
 }
 
 /// The end of the selected background command's output.

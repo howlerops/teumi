@@ -30,7 +30,7 @@ Leader and helper | A strong model leads, and a cheap one does the dull parts.
 Sub-agents | Four come with it. Add your own with one file.
 /workflow | A script of yours that drives many agents.
 /research | An answer from many web sources, checked against each other.
-/helpers | Read what each sub-agent did and does now, step by step. Tell one something, or stop it.
+/helpers | See every sub-agent and what it does now. Open one for its steps, tell it something, or stop it.
 
 == Before it ships | chomp | checks
 /review | A fresh reviewer for your changes, a branch or a pull request.

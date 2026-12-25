@@ -18,6 +18,7 @@ use teumi_mobile_core::{
     FILTER_LABEL, NEW_SESSION_LABEL, SESSIONS_EMPTY_LABEL, SESSIONS_LABEL, SESSIONS_NO_MATCH_LABEL,
     SETTINGS_LABEL,
 };
+use teumi_view::agents::AGENTS_TITLE;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::chat::{self, style_token, token_ink, Model, SecretKey, Style, UiAction, WEB_CONTROLS};
@@ -214,6 +215,16 @@ fn chat_frame(
                     } else {
                         automations_body(nav, actions.clone()).into_element()
                     },
+                )
+            }
+        }))
+        .child(when(move || nav.with(|n| n.screen == Screen::Helpers), {
+            let actions = actions.clone();
+            move || {
+                // The terminal draws its own page (`term/pages.rs`).
+                ui::screen(
+                    scaffold(nav, actions.clone(), AGENTS_TITLE),
+                    ui_screens::helpers(nav, actions.clone()).into_element(),
                 )
             }
         }))

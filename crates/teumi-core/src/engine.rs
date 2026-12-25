@@ -5218,8 +5218,9 @@ impl Engine {
         tracing::info!(model = %label_model, "review turn: independent reviewer (fresh context)");
         // Boxed: the review child runs a whole engine loop (a recursive future).
         let handle = self.spawn_handle(state);
+        let owner = crate::subagent::ChildOwner::for_session(Some(session_id));
         let child = Box::pin(crate::subagent::review_child(
-            &handle, &prompt, &persona, budget,
+            owner, &handle, &prompt, &persona, budget,
         ));
         let report = match child.await {
             Ok(report) if !report.killed => report,
@@ -12007,7 +12008,7 @@ mod model_role_tests {
         crate::subagent::delegate(&engine, "do a thing", None, None, 50_000, None)
             .await
             .unwrap();
-        crate::subagent::explore(&engine, "look around", 50_000)
+        crate::subagent::explore(Default::default(), &engine, "look around", 50_000)
             .await
             .unwrap();
         let requests = mock.requests();

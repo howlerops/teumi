@@ -21,9 +21,9 @@ To turn it off for one run only, start with `teumi --no-pair`. An app that calls
 
 ## Sub-agents
 
-Teumi can give part of a job to a sub-agent with a clean head and its own budget. Four come with it: `general`, `explore`, `plan` and `reviewer`. `/helpers` (or Ctrl+A) shows what each one did and does now, step by step.
+Teumi can give part of a job to a sub-agent with a clean head and its own budget. Four come with it: `general`, `explore`, `plan` and `reviewer`. `/helpers` (or Ctrl+A) lists them all: what each one does now, how long it has worked and what it used. The finished ones stay in the list.
 
-- Left and Right go from one to the next.
+- Up and Down choose one. Enter shows its steps, and there Left and Right go from one to the next.
 - Type to tell a running one something. `k` stops it.
 - `o` opens a finished one as a session of its own, so you can go on from there.
 

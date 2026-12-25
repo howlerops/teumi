@@ -1,6 +1,8 @@
 //! The panel beside the conversation on a wide window: what is happening
 //! now, the plan, what was done, and what changed.
 
+use teumi_types::AgentState;
+use teumi_view::agents::AGENTS_TITLE;
 use teumi_view::steps::{step_failed, step_words, FileChange};
 use teumi_view::{ToolEvent, TranscriptEntry};
 
@@ -13,6 +15,9 @@ use crate::nav::NavStep;
 /// The window needs this many columns for a panel beside the text.
 pub const FROM: usize = 110;
 
+/// Helpers at work that have rows of their own.
+const HELPERS: usize = 4;
+
 /// The panel's columns on a window of `cols`, its rule and gap included.
 pub fn width(cols: usize) -> usize {
     (cols * 32 / 100).clamp(36, 50)
@@ -22,8 +27,13 @@ fn title(text: &str) -> Row {
     row([t(text).muted()])
 }
 
-fn entry(event: &ToolEvent, spinner: &str, elapsed: &str) -> Row {
+/// `running`: the turn still does. A step without a result in one that was
+/// stopped does not go on.
+fn entry(event: &ToolEvent, running: bool, spinner: &str, elapsed: &str) -> Row {
     let (verb, what) = step_words(event);
+    if !event.done && !running {
+        return row([t("\u{25a0} ").muted(), t(format!("{verb} {what}")).muted()]);
+    }
     if !event.done {
         return row([t(format!("{spinner} ")).gold(), t(format!("{verb} ")).bold(), t(what)])
             .right([t(elapsed).ink(Ink::Faint)]);
@@ -44,6 +54,41 @@ fn tail(rows: Vec<Row>, room: usize) -> Vec<Row> {
     let cut = rows.len() - room.max(1) + 1;
     let mut out = vec![row([t(format!("{cut} before these")).ink(Ink::Faint)])];
     out.extend(rows.into_iter().skip(cut));
+    out
+}
+
+/// The helpers at work, each with what it does under its name, and how many
+/// are over: the way to the overview stays when the last one is done.
+fn helpers(scene: &Scene) -> Vec<Row> {
+    let all = scene.nav.helpers.iter().map(|row| &row.agent);
+    let (work, over): (Vec<_>, Vec<_>) = all.partition(|agent| agent.running);
+    let open = UiAction::Nav(NavStep::OpenHelpers);
+    let key = [t("ctrl+a").ink(Ink::Faint)];
+    if work.is_empty() {
+        let count = t(format!("  {} finished", over.len())).muted();
+        return vec![row([t(AGENTS_TITLE).muted(), count]).right(key).hit(open)];
+    }
+    let mut out = vec![title(AGENTS_TITLE).right(key).hit(open.clone())];
+    let now = teumi_view::now_epoch_ms();
+    let shown = if work.len() > HELPERS + 1 { HELPERS } else { work.len() };
+    for agent in &work[..shown] {
+        let step = UiAction::Nav(NavStep::OpenAgent(agent.id.clone()));
+        let name = [talk::helper_mark(agent, scene.spinner), t(talk::helper_name(agent))];
+        let time = [t(agent.time(now)).ink(Ink::Faint)];
+        out.push(row(name).right(time).hit(step.clone()));
+        let doing = talk::helper_doing(agent);
+        let quiet = agent.state == AgentState::Running;
+        let doing = if quiet { doing.muted() } else { doing };
+        out.push(row([t("  "), doing]).hit(step));
+    }
+    let more = work.len() - shown;
+    let rest = match (more, over.len()) {
+        (0, 0) => return out,
+        (0, over) => format!("{over} finished"),
+        (more, 0) => format!("{more} more at work"),
+        (more, over) => format!("{more} more at work, {over} finished"),
+    };
+    out.push(row([t("  "), t(rest).ink(Ink::Faint)]).hit(open));
     out
 }
 
@@ -84,7 +129,7 @@ pub fn rows(scene: &Scene, files: &[FileChange], cols: usize, rows: usize) -> Ve
     let (done, now): (Vec<&ToolEvent>, Vec<&ToolEvent>) = committed
         .chain(s.live_tools.iter().filter(|event| !talk::asked(s, event)))
         .partition(|event| event.done);
-    let show = |event: &&ToolEvent| entry(event, scene.spinner, &scene.elapsed);
+    let show = |event: &&ToolEvent| entry(event, s.running, scene.spinner, &scene.elapsed);
 
     let mut top: Vec<Vec<Row>> = Vec::new();
     let plan = turn.iter().rev().find_map(|row| match &row.entry {
@@ -94,20 +139,9 @@ pub fn rows(scene: &Scene, files: &[FileChange], cols: usize, rows: usize) -> Ve
     if let Some(items) = plan {
         top.push(talk::plan_rows(items, cols));
     }
-    let helpers: Vec<Row> = s
-        .agents
-        .iter()
-        .filter(|agent| agent.running)
-        .map(|agent| {
-            row(talk::helper_runs(agent, scene.spinner))
-                .hit(UiAction::Nav(NavStep::OpenAgent(agent.id.clone())))
-        })
-        .collect();
     let mut bottom: Vec<Vec<Row>> = Vec::new();
-    if !helpers.is_empty() {
-        let mut section = vec![title("Helpers").right([t("ctrl+a").ink(Ink::Faint)])];
-        section.extend(helpers);
-        bottom.push(section);
+    if !scene.nav.helpers.is_empty() {
+        bottom.push(helpers(scene));
     }
     if !files.is_empty() {
         let mut section = vec![title("Changed in this chat").right([t("/diff").ink(Ink::Faint)])];
