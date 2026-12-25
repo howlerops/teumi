@@ -16,6 +16,8 @@
 //! - `session/cancel` (notification) → aborts the running prompt; the
 //!   prompt answers `{stopReason: "cancelled"}`
 //! - `session/update` notifications: `agent_message_chunk` (streamed text),
+//!   `agent_thought_chunk` (the model's thinking, where the provider tells it),
+//!   `plan` (the whole plan after each change, see [`crate::acp_plan`]),
 //!   `tool_call` (start: what runs, see [`crate::acp_steps`]) and `tool_call_update`
 //!   (completion, same `call-<n>` id as the start: what it printed and what it
 //!   changed, see [`crate::acp_changes`])
@@ -31,9 +33,12 @@
 //! cwd), MCP-over-ACP passthrough.
 
 use crate::acp_changes::{self, change_ahead, change_then, held_before, Changes, FileChange};
+use crate::acp_plan::Plan;
 use crate::acp_steps::{Step, Steps};
 use crate::mcp_lineup::McpStart;
-use crate::{acp_servers, begin_mcp_servers, build_agent_with, config, AgentSinks, Cli};
+use crate::{
+    acp_prompt, acp_servers, begin_mcp_servers, build_agent_with, config, AgentSinks, Cli,
+};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -85,7 +90,7 @@ pub fn initialize_result() -> Value {
         "protocolVersion": 1,
         "agentCapabilities": {
             "loadSession": true,
-            "promptCapabilities": {"embeddedContext": false},
+            "promptCapabilities": {"image": true, "embeddedContext": false},
             // stdio is a must and has no field.
             "mcpCapabilities": {"http": true, "sse": true},
             "sessionCapabilities": {"close": {}}
@@ -94,19 +99,23 @@ pub fn initialize_result() -> Value {
     })
 }
 
-/// Build a `session/update` notification for a streamed text chunk.
-pub fn message_chunk_notification(session_id: &str, text: &str) -> Value {
+/// A `session/update` notification.
+fn update_notification(session_id: &str, update: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
         "method": "session/update",
-        "params": {
-            "sessionId": session_id,
-            "update": {
-                "sessionUpdate": "agent_message_chunk",
-                "content": {"type": "text", "text": text}
-            }
-        }
+        "params": {"sessionId": session_id, "update": update}
     })
+}
+
+/// Build a `session/update` notification for a streamed chunk: `kind` is
+/// `agent_message_chunk` or `agent_thought_chunk`.
+pub fn chunk_notification(session_id: &str, kind: &str, text: &str) -> Value {
+    let content = json!({"type": "text", "text": text});
+    update_notification(
+        session_id,
+        json!({"sessionUpdate": kind, "content": content}),
+    )
 }
 
 /// Build a `session/update` that starts a tool call.
@@ -122,11 +131,7 @@ pub fn tool_call_notification(
         "status": status
     });
     step.put_into(&mut update);
-    json!({
-        "jsonrpc": "2.0",
-        "method": "session/update",
-        "params": {"sessionId": session_id, "update": update}
-    })
+    update_notification(session_id, update)
 }
 
 /// Build a `session/update` that changes an existing tool call (its status,
@@ -149,11 +154,7 @@ pub fn tool_call_update_notification(
     if let Some(title) = title {
         update["title"] = json!(title);
     }
-    json!({
-        "jsonrpc": "2.0",
-        "method": "session/update",
-        "params": {"sessionId": session_id, "update": update}
-    })
+    update_notification(session_id, update)
 }
 
 /// Build a `session/request_permission` agent→client request for one tool
@@ -275,21 +276,6 @@ fn session_engine(
     engine
 }
 
-/// Extract the text of a session/prompt request (concatenated text blocks).
-pub fn prompt_text(params: &Value) -> Option<String> {
-    let blocks = params.get("prompt")?.as_array()?;
-    let mut text = String::new();
-    for block in blocks {
-        if block.get("type").and_then(|v| v.as_str()) == Some("text") {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(block.get("text").and_then(|v| v.as_str()).unwrap_or(""));
-        }
-    }
-    Some(text).filter(|t| !t.trim().is_empty())
-}
-
 /// Tool-call id bookkeeping for one prompt run. A tool activity that carries
 /// the model's `call_id` is paired exactly: its completion is the one with the
 /// same `call_id`. Activity without a call id (older peers) is matched to its
@@ -305,6 +291,7 @@ pub struct ToolCallIds {
     /// The calls of sub-agents that were asked about and have not ended. They
     /// have a step only because of the question.
     asked: Vec<Asked>,
+    plan: Plan,
 }
 
 /// A sub-agent's call with a step of its own (see [`ToolCallIds::asked`]).
@@ -318,11 +305,25 @@ struct Asked {
 }
 
 impl ToolCallIds {
-    fn telling(steps: Steps) -> Self {
+    fn telling(steps: Steps, plan: Plan) -> Self {
         Self {
             steps,
+            plan,
             ..Self::default()
         }
+    }
+
+    /// The plan, when `update` has changed it.
+    fn planned(&mut self, session_id: &str, update: &AcUpdate) -> Option<String> {
+        match update {
+            AcUpdate::Tool(activity) if self.plan.follow(activity) => self.plan_line(session_id),
+            _ => None,
+        }
+    }
+
+    fn plan_line(&self, session_id: &str) -> Option<String> {
+        let plan = self.plan.told(&self.steps)?;
+        Some(update_notification(session_id, plan).to_string())
     }
 
     /// The id of the running step that `call` belongs to. A command that is
@@ -464,7 +465,10 @@ pub fn update_to_line(
 ) -> Option<String> {
     match update {
         AcUpdate::Delta(StreamDelta::Text(t)) if !t.is_empty() => {
-            Some(message_chunk_notification(session_id, t).to_string())
+            Some(chunk_notification(session_id, "agent_message_chunk", t).to_string())
+        }
+        AcUpdate::Delta(StreamDelta::Reasoning(t)) if !t.is_empty() => {
+            Some(chunk_notification(session_id, "agent_thought_chunk", t).to_string())
         }
         AcUpdate::Delta(_) => None,
         AcUpdate::Tool(ToolActivity::Start {
@@ -572,7 +576,7 @@ fn told_again(session_id: &str, kind: &str, n: usize, content: Value) -> String 
 /// (`!!`). A call that never ended has failed.
 pub fn replay_lines(events: &[SessionEvent], session_id: &str, steps: Steps) -> Vec<String> {
     let mut lines = Vec::new();
-    let mut tools = ToolCallIds::telling(steps);
+    let mut tools = ToolCallIds::telling(steps, Plan::of(events));
     let mut open: Vec<ToolCall> = Vec::new();
     // What the files held before the calls of this turn, in the order in which
     // those ran.
@@ -646,6 +650,7 @@ pub fn replay_lines(events: &[SessionEvent], session_id: &str, steps: Steps) -> 
         let end = done(call, true, None, None);
         lines.extend(update_to_line(&end, session_id, &mut tools));
     }
+    lines.extend(tools.plan_line(session_id));
     lines
 }
 
@@ -782,6 +787,8 @@ struct AcSession {
     /// The Teumi session, which is saved from its first prompt on.
     id: SessionId,
     engine: teumi_core::Engine,
+    /// The plan between two prompts. A running one has it.
+    plan: Plan,
 }
 
 /// The prompt run the loop is waiting on.
@@ -791,6 +798,8 @@ struct Running {
     request_id: Value,
     task: tokio::task::JoinHandle<()>,
     tools: ToolCallIds,
+    /// How many pictures the prompt brought.
+    pictures: usize,
 }
 
 /// A finished run: (run id, engine outcome).
@@ -841,6 +850,7 @@ impl Server {
         let entry = AcSession {
             id: session,
             engine,
+            plan: Plan::default(),
         };
         self.sessions.insert(acp, entry);
     }
@@ -893,6 +903,7 @@ impl Server {
         let entry = AcSession {
             id: session,
             engine,
+            plan: Plan::of(&events),
         };
         self.sessions.insert(acp, entry);
     }
@@ -957,23 +968,26 @@ impl Server {
         else {
             return self.reply_err(id, -32602, "missing sessionId");
         };
-        let Some(session) = self.sessions.get(&session_id) else {
+        let Some(session) = self.sessions.get_mut(&session_id) else {
             return self.reply_err(id, -32602, &format!("unknown sessionId: {session_id}"));
         };
-        let (session, engine) = (session.id, session.engine.clone());
-        let Some(task) = prompt_text(params) else {
-            return self.reply_err(id, -32602, "empty prompt");
+        let (task, pictures) = match acp_prompt::read(params) {
+            Ok(prompt) => prompt,
+            Err(why) => return self.reply_err(id, -32602, &why),
         };
         if self.running.is_some() {
             return self.reply_err(id, -32000, "a prompt is already running");
         }
-        let tools = ToolCallIds::telling(Steps::of(&engine));
+        let plan = std::mem::take(&mut session.plan);
+        let (session, engine) = (session.id, session.engine.clone());
+        let tools = ToolCallIds::telling(Steps::of(&engine), plan);
+        let count = pictures.len();
         let run = self.hub.next_run_id();
         let cwd = engine.config.working_dir.clone();
         self.hub.begin_run(run, cwd);
         let done = self.done.clone();
         let handle = tokio::spawn(async move {
-            let outcome = engine.run_task_in(session, &task).await;
+            let outcome = engine.run_task_in(session, &task, pictures).await;
             let _ = done.send((run, outcome));
         });
         self.running = Some(Running {
@@ -982,6 +996,7 @@ impl Server {
             request_id: id.unwrap_or(Value::Null),
             task: handle,
             tools,
+            pictures: count,
         });
     }
 
@@ -996,6 +1011,7 @@ impl Server {
                 let (session, tools) = (&running.session_id, &mut running.tools);
                 let mut lines = tools.moved_on(session, &update);
                 lines.extend(update_to_line(&update, session, tools));
+                lines.extend(tools.planned(session, &update));
                 self.send_all(lines);
             }
             RunEvent::Ask {
@@ -1028,11 +1044,20 @@ impl Server {
         };
         self.send_all(running.tools.end_asked(&running.session_id, |_| true));
         self.hub.end_run();
+        self.keep_plan(&mut running);
         match outcome {
-            Ok(_) => self.reply(json_response(
-                Some(running.request_id),
-                json!({"stopReason": stop_reason_to_acp(teumi_core::StopReason::EndTurn)}),
-            )),
+            Ok(summary) => {
+                let unseen = acp_prompt::unseen(running.pictures, &summary.models_used);
+                if let Some(note) = unseen {
+                    let kind = "agent_message_chunk";
+                    let note = chunk_notification(&running.session_id, kind, &note);
+                    self.reply(note.to_string());
+                }
+                self.reply(json_response(
+                    Some(running.request_id),
+                    json!({"stopReason": stop_reason_to_acp(teumi_core::StopReason::EndTurn)}),
+                ))
+            }
             Err(e) => self.reply(json_error(Some(running.request_id), -32000, &e.to_string())),
         }
     }
@@ -1040,11 +1065,19 @@ impl Server {
     /// Stop the running prompt, if any: deny its open permissions (so a parked
     /// approver returns), abort the task, and clear the active run.
     fn stop_running(&mut self) -> Option<Running> {
-        let running = self.running.take()?;
+        let mut running = self.running.take()?;
         self.hub.deny_pending_permissions();
         running.task.abort();
         self.hub.end_run();
+        self.keep_plan(&mut running);
         Some(running)
+    }
+
+    /// The next prompt of the session goes on with the plan of this one.
+    fn keep_plan(&mut self, running: &mut Running) {
+        if let Some(session) = self.sessions.get_mut(&running.session_id) {
+            session.plan = std::mem::take(&mut running.tools.plan).at_rest();
+        }
     }
 
     fn cancel(&mut self, session_id: &str) {
@@ -1226,18 +1259,6 @@ mod tests {
             session_cwd(&json!({}), std::path::Path::new("/launch")),
             std::path::Path::new("/launch")
         );
-    }
-
-    #[test]
-    fn prompt_text_joins_text_blocks_only() {
-        let text = prompt_text(&json!({"prompt": [
-            {"type": "text", "text": "fix the"},
-            {"type": "image", "data": "..."},
-            {"type": "text", "text": "bug"}
-        ]}))
-        .unwrap();
-        assert_eq!(text, "fix the\nbug");
-        assert!(prompt_text(&json!({"prompt": []})).is_none());
     }
 
     #[test]
@@ -2005,6 +2026,137 @@ mod tests {
         assert_eq!(
             again[4]["content"][0],
             text("files changed by this command:\na.txt:4 (+1 -0)\n+ four")
+        );
+    }
+
+    /// Thinks aloud before each turn of its script, and keeps what it was sent.
+    struct Thinking {
+        script: MockProvider,
+        sent: Arc<Mutex<Vec<Arc<TurnRequest>>>>,
+    }
+
+    impl ModelProvider for Thinking {
+        fn id(&self) -> &str {
+            "mock"
+        }
+
+        fn turn<'life0, 'async_trait>(
+            &'life0 self,
+            request: Arc<TurnRequest>,
+        ) -> Pin<Box<dyn Future<Output = teumi_core::Result<TurnResponse>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.script.turn(request)
+        }
+
+        fn turn_streaming<'life0, 'async_trait>(
+            &'life0 self,
+            request: Arc<TurnRequest>,
+            tx: mpsc::UnboundedSender<StreamDelta>,
+        ) -> Pin<Box<dyn Future<Output = teumi_core::Result<TurnResponse>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.sent.lock().unwrap().push(Arc::clone(&request));
+            let _ = tx.send(StreamDelta::Reasoning("Let me look.".into()));
+            self.script.turn_streaming(request, tx)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn thinking_a_plan_and_a_picture_come_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let items = json!([
+            {"text": "Look", "done_criteria": "seen", "status": "active"},
+            {"text": "Say", "done_criteria": "said"},
+        ]);
+        let update = json!({"op": "update", "index": 0, "status": "done"});
+        let script = MockProvider::new()
+            .then_response(calls(&[(
+                "c1",
+                "plan",
+                json!({"op": "set", "items": items}),
+            )]))
+            .then_text("a cat")
+            .then_response(calls(&[("c2", "plan", update)]))
+            .then_text("done");
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let provider = Thinking {
+            script,
+            sent: Arc::clone(&sent),
+        };
+        let mut tools = file_tools();
+        tools.register(Arc::new(teumi_tools::PlanTool));
+        let mut server = spawn_server(provider, tools, dir.path());
+        let session = server.new_session(dir.path()).await;
+        let updates = |messages: Vec<Value>| -> Vec<Value> {
+            let of = |m: &Value| m["params"]["update"].clone();
+            messages.iter().map(of).collect()
+        };
+
+        // A picture and no words.
+        let data = teumi_core::b64::encode(&[0x89, b'P', b'N', b'G', 0]);
+        let picture = json!({"type": "image", "mimeType": "image/png", "data": data});
+        server
+            .send(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+                "params": {"sessionId": session, "prompt": [picture]}
+            }))
+            .await;
+        let (response, first) = server.until_response(2).await;
+        assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+        let first = updates(first);
+        let task = sent.lock().unwrap()[0].messages.last().unwrap().clone();
+        assert_eq!(task.content, "See the attached picture.");
+        assert!(
+            matches!(&task.attachments[..], [Attachment::Image { data: got, .. }] if *got == data)
+        );
+
+        let thoughts = of_kind(&first, "agent_thought_chunk");
+        assert_eq!(thoughts[0]["content"]["text"], "Let me look.");
+        let states = |update: &Value| -> Vec<String> {
+            let entries = update["entries"].as_array().unwrap();
+            let state = |e: &Value| format!("{} {}", e["content"], e["status"]).replace('"', "");
+            entries.iter().map(state).collect()
+        };
+        let plans = of_kind(&first, "plan");
+        assert_eq!(plans.len(), 1);
+        assert_eq!(states(plans[0]), ["Look in_progress", "Say pending"]);
+        // The model of this test is not one that reads pictures.
+        let said: String = of_kind(&first, "agent_message_chunk")
+            .iter()
+            .map(|chunk| chunk["content"]["text"].as_str().unwrap())
+            .collect();
+        assert!(said.starts_with("a cat\n\nNote: "), "{said}");
+        assert!(
+            said.contains("whether mock-model can read pictures"),
+            "{said}"
+        );
+
+        // The next prompt goes on with the plan, and has no picture to speak of.
+        server.send(prompt(3, &session, "go on")).await;
+        let (_, second) = server.until_response(3).await;
+        let second = updates(second);
+        let plans = of_kind(&second, "plan");
+        assert_eq!(states(plans[0]), ["Look completed", "Say pending"]);
+        assert!(!format!("{second:?}").contains("Note: "));
+
+        // So does a client that loads the session.
+        server
+            .send(json!({
+                "jsonrpc": "2.0", "id": 4, "method": "session/load",
+                "params": {"sessionId": session, "cwd": dir.path(), "mcpServers": []}
+            }))
+            .await;
+        let (_, again) = server.until_response(4).await;
+        let again = updates(again);
+        assert_eq!(again[1]["content"]["type"], "image");
+        assert_eq!(
+            states(again.last().unwrap()),
+            ["Look completed", "Say pending"]
         );
     }
 

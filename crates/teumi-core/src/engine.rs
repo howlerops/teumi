@@ -1401,10 +1401,18 @@ impl Engine {
     /// Run a task in the session `id`, which a client has the id of from the
     /// start: it goes on when there is a conversation, and begins with this
     /// task when there is none.
-    pub async fn run_task_in(&self, id: SessionId, task: &str) -> Result<RunSummary> {
+    pub async fn run_task_in(
+        &self,
+        id: SessionId,
+        task: &str,
+        attachments: Vec<crate::Attachment>,
+    ) -> Result<RunSummary> {
         match self.has_events(id).await {
-            true => self.run_task_resuming(id, task).await,
-            false => self.start_task(Some(id), task, Vec::new()).await,
+            true => {
+                self.run_task_resuming_with_attachments(id, task, attachments)
+                    .await
+            }
+            false => self.start_task(Some(id), task, attachments).await,
         }
     }
 
