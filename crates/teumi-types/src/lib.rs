@@ -798,12 +798,16 @@ pub enum ToolActivity {
         arguments: Option<serde_json::Value>,
     },
     /// The tool finished; `bytes` is the (already reduced) result size.
-    /// `call_id` mirrors the matching `Start` (see above).
+    /// `call_id` mirrors the matching `Start` (see above). `output` is the
+    /// result itself, for whoever has to tell of it together with the end:
+    /// the log gets it a little later. Like `arguments` it can hold a key and
+    /// stays in this process.
     Done {
         name: String,
         is_error: bool,
         bytes: usize,
         call_id: Option<String>,
+        output: Option<String>,
     },
     /// A subagent began (Phase 5h): `label` is "agent · what it does".
     /// `agent` names the agent it runs (`general`, `explore`, a file's

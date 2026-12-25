@@ -13,6 +13,7 @@
 //! writes; the answer and usage table go to stdout.
 
 pub mod acp;
+mod acp_changes;
 mod acp_servers;
 mod acp_steps;
 pub mod app;
@@ -1682,6 +1683,7 @@ struct AgentSinks {
     approver: Option<Arc<teumi_core::Approver>>,
     on_delta: Option<Arc<teumi_core::DeltaSink>>,
     on_tool_event: Option<Arc<teumi_core::ToolActivitySink>>,
+    on_checkpoint: Option<Arc<teumi_core::CheckpointSink>>,
 }
 
 impl AgentSinks {
@@ -1698,6 +1700,7 @@ impl AgentSinks {
                 None
             },
             on_tool_event: None,
+            on_checkpoint: None,
         }
     }
 }
@@ -2135,6 +2138,7 @@ fn build_agent_opt(
         review_diff_source: None,
         on_delta: sinks.on_delta,
         on_tool_event: sinks.on_tool_event,
+        on_checkpoint: sinks.on_checkpoint,
         personas: Default::default(),
         role_prompt: String::new(),
         style: None,

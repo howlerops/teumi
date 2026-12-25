@@ -3810,6 +3810,7 @@ mod forward_tests {
             is_error: false,
             bytes: 1,
             call_id: None,
+            output: None,
         };
         assert_eq!(doing(start("glob")), "glob");
         assert_eq!(doing(start("read")), "read");
@@ -3859,6 +3860,7 @@ mod forward_tests {
             is_error: false,
             bytes: 1,
             call_id: Some(id.into()),
+            output: None,
         };
         assert_eq!(doing(done("c2")).as_deref(), Some("a.rs"));
         assert_eq!(doing(done("c1")), None);

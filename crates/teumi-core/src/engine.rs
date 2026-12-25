@@ -3635,13 +3635,22 @@ impl Engine {
             };
             for path in paths.unwrap_or_default() {
                 if let Some(checkpoint) = self.checkpoint_event(session_id, &path).await? {
-                    self.store.append(session_id, &checkpoint).await?;
+                    self.keep_checkpoint(session_id, &checkpoint).await?;
                 }
             }
             return Ok(());
         }
         if let Some(checkpoint) = self.checkpoint_for(session_id, call).await? {
-            self.store.append(session_id, &checkpoint).await?;
+            self.keep_checkpoint(session_id, &checkpoint).await?;
+        }
+        Ok(())
+    }
+
+    /// Append a checkpoint, and show it to whoever follows them.
+    async fn keep_checkpoint(&self, session_id: SessionId, event: &SessionEvent) -> Result<()> {
+        self.store.append(session_id, event).await?;
+        if let Some(sink) = self.config.on_checkpoint.as_ref() {
+            sink(event);
         }
         Ok(())
     }
@@ -3672,17 +3681,13 @@ impl Engine {
         let _guard = CHECKPOINT_LOCK.lock().await;
         let event_index = self.store.event_count(session_id).await? + events.len() as u64;
         for (path, prior_content_b64, uncaptured) in events {
-            self.store
-                .append(
-                    session_id,
-                    &SessionEvent::Checkpoint {
-                        path,
-                        prior_content_b64,
-                        event_index,
-                        uncaptured,
-                    },
-                )
-                .await?;
+            let event = SessionEvent::Checkpoint {
+                path,
+                prior_content_b64,
+                event_index,
+                uncaptured,
+            };
+            self.keep_checkpoint(session_id, &event).await?;
         }
         Ok(())
     }
@@ -3817,6 +3822,7 @@ impl Engine {
                 is_error: executed.is_error,
                 bytes: executed.content.len(),
                 call_id,
+                output: Some(executed.content.clone()),
             });
         }
 
