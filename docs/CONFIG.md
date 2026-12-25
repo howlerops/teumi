@@ -115,8 +115,9 @@ What yolo does not lift: `deny` and `ask` rules, `--deny`, plan phase, the prote
 paths of the file tools, the sandbox, and token and spend limits. The sandbox is off
 unless you turn it on, and the protected paths bind the file tools, not `bash`. Only
 a typed `/init` or `/learn` lets those tools write its own files there, and it asks
-before each write in any mode. No
-file in a repository sets the mode: only your own config, an overlay you name, or a flag.
+before each write in any mode; over ACP any run may
+[ask for `AGENTS.md` and `CLAUDE.md`](#changes-to-agentsmd-and-claudemd-from-an-acp-client).
+No file in a repository sets the mode: only your own config, an overlay you name, or a flag.
 
 Yolo as the default (step 4) is for the person at the machine:
 
@@ -785,6 +786,69 @@ session is saved from its first prompt on, also when Teumi is stopped in the mid
   command itself runs with it. A key of another shape, with no such name before
   it, is not recognized.
 
+### Changes to AGENTS.md and CLAUDE.md from an ACP client
+
+These two files steer the agent, so over ACP a run changes them only with the yes
+of a person to that very change, also in yolo mode and for a plain request. Any
+run may ask, and so may a sub-agent and `/init`.
+
+The client has to promise that it puts each such question before a person, also
+where it answers others by itself. It does so in `initialize`:
+
+```json
+{"protocolVersion": 1, "clientCapabilities": {"_meta": {"com.howlerops.teumi/instructionWrite": true}}}
+```
+
+Without that the files stay write-protected, as in earlier versions, and nobody is
+asked. Teumi has the same key in `agentCapabilities._meta` of its answer when it
+knows such questions.
+
+The question is a `session/request_permission` with that key in the `_meta` of its
+`params`. No other question has it:
+
+```json
+{
+  "jsonrpc": "2.0", "id": 7, "method": "session/request_permission",
+  "params": {
+    "sessionId": "0c4e6f0a-8d0f-4c55-9a51-6f0f6c0f4d11",
+    "_meta": {
+      "com.howlerops.teumi/instructionWrite": {
+        "path": "/work/app/docs/AGENTS.md", "file": "docs/AGENTS.md", "timeoutMs": 600000
+      }
+    },
+    "toolCall": {
+      "toolCallId": "call-3", "title": "Edit docs/AGENTS.md", "kind": "edit",
+      "locations": [{"path": "/work/app/docs/AGENTS.md"}],
+      "rawInput": {"path": "docs/AGENTS.md", "old_string": "one", "new_string": "two"},
+      "content": [{"type": "diff", "path": "/work/app/docs/AGENTS.md", "oldText": "one\n", "newText": "two\n"}]
+    },
+    "options": [
+      {"kind": "allow_once", "optionId": "allow", "name": "Allow"},
+      {"kind": "reject_once", "optionId": "deny", "name": "Deny"}
+    ]
+  }
+}
+```
+
+- `path` is the file that is written, and `file` the same as seen from the folder
+  that the run works in; a sub-agent may work in a copy of the project. More fields
+  may come.
+- `content` is always one `diff`: every line that changes, with up to three around
+  it, and no `oldText` for a new file. A change that cannot be shown like that (over
+  96 KB, or with characters that do not show) is refused without a question.
+- `{"outcome": "selected", "optionId": "allow"}` lets through that change, once.
+  Anything else is a no: nothing is written, and the model is told so.
+- With no answer after `timeoutMs` it is a no as well, and Teumi sends
+  `$/cancel_request` with the `requestId`. `TEUMI_APPROVAL_TIMEOUT_SECS` sets the
+  time (default 600 seconds); with `0` it waits for good and `timeoutMs` is absent.
+  `session/cancel` ends the question too.
+- No approval mode, flag, rule, hook or earlier answer takes the place of the
+  person's. A `deny` still refuses without a question.
+- `.git`, `.claude` and `.teumi` stay closed, and so does an instruction file behind
+  a link.
+- This binds the file tools. A shell command or a tool of an MCP server is not held
+  back by it: in yolo mode it can write these files without a question, as before.
+
 ### Servers from an ACP client
 
 An editor or another program that runs `teumi acp` can bring MCP servers of its
@@ -975,7 +1039,7 @@ here is not read by `teumi`.
 | `TEUMI_MAX_INPUT_TOKENS` | Overrides `max_input_tokens`. |
 | `TEUMI_COMPRESS_OUTPUT` | `0`, `false`, `off` or `no` turns off trimming of command output; any other value turns it on. Overrides `[tools] compress_output`. |
 | `TEUMI_MAX_TOTAL_TOKENS` | Overrides `max_total_tokens`. |
-| `TEUMI_APPROVAL_TIMEOUT_SECS` | `teumi serve` and the terminal app: how long an unanswered approval waits before it is denied, in seconds. Default `600`. `0` waits forever. The tool result then says "approval request timed out (no answer from the user)". |
+| `TEUMI_APPROVAL_TIMEOUT_SECS` | `teumi serve` and the terminal app: how long an unanswered approval waits before it is denied, in seconds. Default `600`. `0` waits forever. In `teumi acp` only for changes to `AGENTS.md` and `CLAUDE.md`. The tool result then says "approval request timed out (no answer from the user)". |
 | `TEUMI_GOAL_MAX_ITERATIONS` | Iteration cap for `--goal` runs. Default `10`. A non-numeric value is ignored. |
 | `RUST_LOG` | Tracing filter. Replaces the default `info`, or `debug` with `--verbose`. |
 | `TEUMI_HANDOFF_ON_EXIT` | `teumi serve`: `1` or `true` turns on `--handoff-on-exit`. |

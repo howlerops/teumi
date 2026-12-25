@@ -23,6 +23,8 @@
 //!   changed, see [`crate::acp_changes`])
 //! - `session/request_permission`: about the step it names, with that step's
 //!   id and what is to run. A sub-agent's own call gets a step for it
+//!   ([`INSTRUCTION_WRITE`] marks one that only a person may answer: it is about a
+//!   change to `AGENTS.md` or `CLAUDE.md`)
 //! - prompt result: `{stopReason: "end_turn" | "max_tokens" | "refusal" | …}`
 //!
 //! Ordering: every outbound line (updates and permission requests alike)
@@ -44,9 +46,20 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex, MutexGuard};
-use teumi_core::{Attachment, Role, SessionEvent, SessionId, StreamDelta, ToolActivity, ToolCall};
+use std::time::Duration;
+use teumi_core::instructions::ProposedWrite;
+use teumi_core::{
+    ApprovalDenial, Attachment, Role, SessionEvent, SessionId, StreamDelta, ToolActivity, ToolCall,
+};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
+
+/// The key in `_meta` for a change to `AGENTS.md` or `CLAUDE.md`, which steer
+/// the agent. In the capabilities of the client, `true` promises that it puts
+/// each such question before a person, also where it answers others by itself;
+/// without it those writes stay refused. In those of the agent it says that
+/// there are such questions, and in a question that this is one.
+pub const INSTRUCTION_WRITE: &str = "com.howlerops.teumi/instructionWrite";
 
 /// Events from the engine/UI layer that become ACP `session/update`
 /// notifications.
@@ -73,7 +86,36 @@ pub enum RunEvent {
         request_id: u64,
         call: ToolCall,
         agent: Option<String>,
+        instructions: Option<Guarded>,
     },
+    /// Nobody answered in time.
+    TimedOut { run: u64, request_id: u64 },
+}
+
+/// A question that only a person may answer: the change it is about, and how
+/// long it waits (`None`: for good).
+pub struct Guarded {
+    write: ProposedWrite,
+    wait: Option<Duration>,
+}
+
+impl Guarded {
+    /// The value of [`INSTRUCTION_WRITE`] in the question.
+    fn told(&self) -> Value {
+        let mut told = json!({"path": self.write.path, "file": self.write.file});
+        if let Some(wait) = self.wait {
+            told["timeoutMs"] = json!(wait.as_millis() as u64);
+        }
+        told
+    }
+
+    fn change(&self) -> FileChange {
+        FileChange {
+            path: self.write.path.clone(),
+            before: self.write.before.clone(),
+            after: Some(self.write.after.clone()),
+        }
+    }
 }
 
 /// One JSON-RPC message read from stdin (line-delimited).
@@ -93,7 +135,8 @@ pub fn initialize_result() -> Value {
             "promptCapabilities": {"image": true, "embeddedContext": false},
             // stdio is a must and has no field.
             "mcpCapabilities": {"http": true, "sse": true},
-            "sessionCapabilities": {"close": {}}
+            "sessionCapabilities": {"close": {}},
+            "_meta": {INSTRUCTION_WRITE: true}
         },
         "authMethods": []
     })
@@ -190,6 +233,12 @@ pub fn permission_request(
             ]
         }
     })
+}
+
+/// Whether the client puts questions about instruction files before a person
+/// (see [`INSTRUCTION_WRITE`]).
+fn shows_instruction_writes(initialize: &Value) -> bool {
+    initialize["clientCapabilities"]["_meta"][INSTRUCTION_WRITE] == true
 }
 
 /// Parse the client's outcome: true = allow.
@@ -336,21 +385,36 @@ impl ToolCallIds {
             .or_else(|| self.open.get(&call.name)?.back().cloned())
     }
 
-    /// The lines for a question about `call`.
+    /// The lines for a question about `call`. `None` when it is about an
+    /// instruction file and the change cannot be shown.
     fn ask(
         &mut self,
         session_id: &str,
         request_id: u64,
         call: &ToolCall,
         agent: Option<&str>,
-    ) -> Vec<String> {
-        let step = self.steps.step(&call.name, Some(&call.arguments));
+        guarded: Option<&Guarded>,
+    ) -> Option<Vec<String>> {
+        let mut step = self.steps.step(&call.name, Some(&call.arguments));
+        let mut change = None;
+        if let Some(guarded) = guarded {
+            change = Some(guarded.change().told(&self.steps)?);
+            step = step.on(&guarded.write.path);
+        }
+        let question = |id: &str, step: &Step, change| {
+            let mut ask = permission_request(session_id, id, step, change, request_id);
+            if let Some(guarded) = guarded {
+                ask["params"]["_meta"] = json!({INSTRUCTION_WRITE: guarded.told()});
+            }
+            ask.to_string()
+        };
         let Some(agent) = agent else {
-            let change = change_ahead(&call.name, &call.arguments, &self.steps.cwd)
-                .and_then(|change| change.told(&self.steps));
+            let change = change.or_else(|| {
+                let ahead = change_ahead(&call.name, &call.arguments, &self.steps.cwd);
+                ahead?.told(&self.steps)
+            });
             let id = self.running(call).unwrap_or_else(|| self.fresh());
-            let ask = permission_request(session_id, &id, &step, change, request_id);
-            return vec![ask.to_string()];
+            return Some(vec![question(&id, &step, change)]);
         };
         let (id, step) = (self.fresh(), step.by(agent));
         self.asked.push(Asked {
@@ -363,11 +427,12 @@ impl ToolCallIds {
             ),
             allowed: false,
         });
-        vec![
+        Some(vec![
             tool_call_notification(session_id, &id, &step, "in_progress").to_string(),
-            // The file may be one of a copy that it works in.
-            permission_request(session_id, &id, &step, None, request_id).to_string(),
-        ]
+            // Its file may be one of a copy that it works in, so an ordinary
+            // question shows no change.
+            question(&id, &step, change),
+        ])
     }
 
     /// A question was answered. A no ends the step of a sub-agent's call; the
@@ -664,8 +729,13 @@ pub(crate) struct AcpHub {
     changes: Changes,
     run_ids: AtomicU64,
     permission_ids: AtomicU64,
-    pending_permissions: Mutex<HashMap<u64, std_mpsc::Sender<bool>>>,
+    pending_permissions: Mutex<HashMap<u64, std_mpsc::Sender<Answer>>>,
+    /// How long a question waits that only a person may answer.
+    person_wait: Option<Duration>,
 }
+
+/// The answer to a permission request.
+type Answer = Result<(), ApprovalDenial>;
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -682,6 +752,7 @@ impl AcpHub {
             run_ids: AtomicU64::new(1),
             permission_ids: AtomicU64::new(1),
             pending_permissions: Mutex::new(HashMap::new()),
+            person_wait: teumi_server::hub::default_approval_timeout(),
         };
         (Arc::new(hub), rx)
     }
@@ -695,7 +766,7 @@ impl AcpHub {
         let file_hub = Arc::clone(self);
         AgentSinks {
             approver: Some(Arc::new(move |ask: &teumi_core::ApprovalAsk<'_>| {
-                approver_hub.request_permission(ask.call, ask.agent)
+                approver_hub.request_permission(ask)
             })),
             on_delta: Some(Arc::new(move |d: StreamDelta| {
                 delta_hub.emit(AcUpdate::Delta(d));
@@ -750,33 +821,57 @@ impl AcpHub {
 
     /// Engine approver: queue the permission request in the ordered stream,
     /// then park until the editor answers. The session is the run's own.
-    fn request_permission(&self, call: &teumi_core::ToolCall, agent: Option<&str>) -> bool {
+    fn request_permission(&self, ask: &teumi_core::ApprovalAsk<'_>) -> bool {
         let Some(run) = self.run() else {
             return false;
         };
         let request_id = self.permission_ids.fetch_add(1, Ordering::Relaxed);
         let (respond, receive) = std_mpsc::channel();
         locked(&self.pending_permissions).insert(request_id, respond);
+        let wait = ask.instructions.and(self.person_wait);
         let _ = self.events.send(RunEvent::Ask {
             run,
             request_id,
-            call: call.clone(),
-            agent: agent.map(str::to_string),
+            call: ask.call.clone(),
+            agent: ask.agent.map(str::to_string),
+            instructions: ask
+                .instructions
+                .cloned()
+                .map(|write| Guarded { write, wait }),
         });
         // Park the engine task until the editor answers (or the run is
         // cancelled, which denies it).
-        tokio::task::block_in_place(|| receive.recv().unwrap_or(false))
+        let answer = tokio::task::block_in_place(|| {
+            if let Some(wait) = wait {
+                match receive.recv_timeout(wait) {
+                    Ok(answer) => return answer,
+                    // An answer that comes at this very moment counts: it took
+                    // the request out first.
+                    Err(_)
+                        if locked(&self.pending_permissions)
+                            .remove(&request_id)
+                            .is_some() =>
+                    {
+                        let _ = self.events.send(RunEvent::TimedOut { run, request_id });
+                        return Err(ApprovalDenial::TimedOut);
+                    }
+                    Err(_) => {}
+                }
+            }
+            receive.recv().unwrap_or(Err(ApprovalDenial::Denied))
+        });
+        answer.map_err(teumi_core::note_approval_denial).is_ok()
     }
 
-    fn answer_permission(&self, request_id: u64, allow: bool) {
+    fn answer_permission(&self, request_id: u64, answer: Answer) {
         if let Some(respond) = locked(&self.pending_permissions).remove(&request_id) {
-            let _ = respond.send(allow);
+            let _ = respond.send(answer);
         }
     }
 
     fn deny_pending_permissions(&self) {
         for (_, respond) in locked(&self.pending_permissions).drain() {
-            let _ = respond.send(false);
+            let _ = respond.send(Err(ApprovalDenial::Denied));
         }
     }
 }
@@ -814,6 +909,8 @@ struct Server {
     sessions: HashMap<String, AcSession>,
     running: Option<Running>,
     done: mpsc::UnboundedSender<Done>,
+    /// The client puts questions about instruction files before a person.
+    shows_instruction_writes: bool,
     /// The approval mode is a flag of this run: it goes before a saved one.
     mode_flagged: bool,
 }
@@ -926,13 +1023,17 @@ impl Server {
                         let _ = self.write.send(line);
                     }
                 }
-                self.hub.answer_permission(request_id, allow);
+                let answer = allow.then_some(()).ok_or(ApprovalDenial::Denied);
+                self.hub.answer_permission(request_id, answer);
             }
             return;
         };
         let params = message["params"].clone();
         match method.as_str() {
-            "initialize" => self.reply(json_response(id, route_initialize(&params))),
+            "initialize" => {
+                self.shows_instruction_writes = shows_instruction_writes(&params);
+                self.reply(json_response(id, route_initialize(&params)));
+            }
             "session/load" => self.load_session(id, &params).await,
             "session/new" => self.new_session(id, &params),
             "session/close" => {
@@ -979,7 +1080,8 @@ impl Server {
             return self.reply_err(id, -32000, "a prompt is already running");
         }
         let plan = std::mem::take(&mut session.plan);
-        let (session, engine) = (session.id, session.engine.clone());
+        let (session, mut engine) = (session.id, session.engine.clone());
+        engine.config.ask_for_instructions = self.shows_instruction_writes;
         let tools = ToolCallIds::telling(Steps::of(&engine), plan);
         let count = pictures.len();
         let run = self.hub.next_run_id();
@@ -1019,10 +1121,26 @@ impl Server {
                 request_id,
                 call,
                 agent,
+                instructions,
             } if run == running.run => {
                 let (session, tools) = (&running.session_id, &mut running.tools);
-                let lines = tools.ask(session, request_id, &call, agent.as_deref());
-                self.send_all(lines);
+                let agent = agent.as_deref();
+                match tools.ask(session, request_id, &call, agent, instructions.as_ref()) {
+                    Some(lines) => self.send_all(lines),
+                    None => {
+                        let answer = Err(ApprovalDenial::NotShown);
+                        self.hub.answer_permission(request_id, answer);
+                    }
+                }
+            }
+            RunEvent::TimedOut { run, request_id } if run == running.run => {
+                let (session, tools) = (&running.session_id, &mut running.tools);
+                let ended = tools.answered(session, request_id, false);
+                let method = "$/cancel_request";
+                let params = json!({"requestId": request_id});
+                let over = json!({"jsonrpc": "2.0", "method": method, "params": params});
+                self.reply(over.to_string());
+                self.send_all(ended.into_iter().collect());
             }
             _ => {}
         }
@@ -1143,6 +1261,7 @@ where
         sessions: HashMap::new(),
         running: None,
         done: done_tx,
+        shows_instruction_writes: false,
         mode_flagged,
     };
     let mut lines = input.lines();
@@ -2198,7 +2317,8 @@ mod tests {
             arguments: Some(json!({"task": "look"})),
         });
         update_to_line(&main, "s1", &mut tools).unwrap();
-        let lines = tools.ask("s1", 1, &call("make a"), Some("explore"));
+        let lines = tools.ask("s1", 1, &call("make a"), Some("explore"), None);
+        let lines = lines.unwrap();
         let lines: Vec<Value> = lines
             .iter()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -2230,7 +2350,7 @@ mod tests {
         assert!(ended[0].contains("call-2") && ended[0].contains("completed"));
         assert!(tools.moved_on("s1", &progress(None)).is_empty());
 
-        tools.ask("s1", 2, &call("make b"), Some("explore"));
+        tools.ask("s1", 2, &call("make b"), Some("explore"), None);
         let refused = tools.answered("s1", 2, false).unwrap();
         assert!(refused.contains("call-3") && refused.contains("failed"));
     }

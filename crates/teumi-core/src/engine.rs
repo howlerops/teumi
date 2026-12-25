@@ -2740,6 +2740,9 @@ impl Engine {
         // A rule verdict decides first: `ask` prompts even for an ungated
         // tool, `allow` never prompts. With no verdict, the gate rules apply.
         let prompts = |call: &ToolCall| {
+            if self.instruction_target(call).is_some() {
+                return true;
+            }
             match self
                 .config
                 .approvals
@@ -3897,6 +3900,60 @@ impl Engine {
         own.then(|| crate::instructions::InstructionWrites::open(session, writes, dir))?
     }
 
+    /// The `AGENTS.md` or `CLAUDE.md` that the call would write, where the user
+    /// can be asked about it.
+    fn instruction_target(&self, call: &ToolCall) -> Option<std::path::PathBuf> {
+        let dir = &self.config.working_dir;
+        (self.config.ask_for_instructions && self.config.approver.is_some())
+            .then(|| crate::instructions::target(dir, &call.name, &call.arguments))?
+    }
+
+    /// Ask about a write to an instruction file. The tool runs first without
+    /// leave to write, so that a call that would fail asks nobody and the user
+    /// sees the very change. `Err` is the result of a call that writes nothing.
+    async fn ask_about_instructions(
+        &self,
+        tool: &Arc<dyn crate::Tool>,
+        call: &ToolCall,
+        ctx: &ToolCtx,
+        write: &crate::instructions::OneWrite,
+        waited: &mut std::time::Duration,
+    ) -> std::result::Result<(), ToolOutcome> {
+        let tried = fsguard::execute_tool(tool, &call.name, call.arguments.clone(), ctx).await;
+        let Some(proposed) = write.proposed() else {
+            return Err(tried.unwrap_or_else(|err| {
+                ToolOutcome::err(format!("tool `{}` failed to run: {err}", call.name))
+            }));
+        };
+        let _ = crate::take_approval_denial();
+        let asked = std::time::Instant::now();
+        let approved = self.config.approver.as_ref().is_some_and(|approver| {
+            approver(&crate::ApprovalAsk {
+                call,
+                agent: None,
+                instructions: Some(&proposed),
+            })
+        });
+        *waited += asked.elapsed();
+        if approved {
+            write.allow(proposed);
+            return Ok(());
+        }
+        let file = &proposed.file;
+        Err(ToolOutcome::err(match crate::take_approval_denial() {
+            Some(crate::ApprovalDenial::NotShown) => format!(
+                "this change to `{file}` cannot be shown to the user, so they were not asked and \
+                 nothing was written. Make a smaller one"
+            ),
+            why => format!(
+                "{}: nothing was written to `{file}`. It steers the agent, so do not change it \
+                 another way, such as from the shell; go on without, or show the text in your \
+                 answer",
+                approver_denial_message(why)
+            ),
+        }))
+    }
+
     /// Whether the user allowed this shell command for good in this project.
     fn is_remembered(&self, name: &str, args: &serde_json::Value) -> bool {
         name == "bash"
@@ -4030,6 +4087,7 @@ impl Engine {
                     approver(&crate::ApprovalAsk {
                         call: &call,
                         agent: None,
+                        instructions: None,
                     })
                 })
             }
@@ -4202,17 +4260,38 @@ impl Engine {
         } else {
             self.admission_for_call(session_id, &call.name, &call.arguments)
         };
+        // Held until the tool has run: it is the permission for this call.
+        let instructions = (!user_typed && !matches!(admission, Admission::Refused(_)))
+            .then(|| self.instruction_target(call))
+            .flatten()
+            .map(|path| {
+                let dir = &self.config.working_dir;
+                crate::instructions::OneWrite::begin(session_id, dir, path)
+            });
         match admission {
+            Admission::Refused(message) => return (ToolOutcome::err(message), false),
+            // In place of the ordinary question, and where there is none.
+            _ if instructions.is_some() => {
+                let write = instructions.as_ref().expect("just checked");
+                let asking =
+                    self.ask_about_instructions(&tool, call, ctx, write, &mut approval_wait);
+                if let Err(outcome) = asking.await {
+                    return (outcome, false);
+                }
+            }
             Admission::Run => {}
             Admission::Ask => {
                 // Ask mode with an interactive approver (Phase-1c I2): a
                 // denial falls through to the block.
                 let _ = crate::take_approval_denial();
                 let asked = std::time::Instant::now();
-                let approved =
-                    self.config.approver.as_ref().is_some_and(|approver| {
-                        approver(&crate::ApprovalAsk { call, agent: None })
-                    });
+                let approved = self.config.approver.as_ref().is_some_and(|approver| {
+                    approver(&crate::ApprovalAsk {
+                        call,
+                        agent: None,
+                        instructions: None,
+                    })
+                });
                 approval_wait += asked.elapsed();
                 if !approved {
                     return (
@@ -4221,7 +4300,6 @@ impl Engine {
                     );
                 }
             }
-            Admission::Refused(message) => return (ToolOutcome::err(message), false),
         }
 
         // Pre-mutation checkpoint (D8, A3): taken only now, after the gates

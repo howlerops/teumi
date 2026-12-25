@@ -156,7 +156,17 @@ pub(crate) fn check_write_path(ctx: &ToolCtx, raw: &str) -> std::result::Result<
     if is_protected_path(&tool_path.path, &canonical_wd)
         && teumi_core::instructions::may_write(ctx.session_id, raw).as_ref()
             != Some(&tool_path.path)
+        && !teumi_core::instructions::is_asked_about(ctx.session_id, &tool_path.path)
     {
+        let asks = |e: &std::sync::Arc<teumi_core::Engine>| e.config.ask_for_instructions;
+        let steers = |name: &std::ffi::OsStr| name == "AGENTS.md" || name == "CLAUDE.md";
+        if ctx.engine.as_ref().is_some_and(asks) && Path::new(raw).file_name().is_some_and(steers) {
+            return Err(format!(
+                "`{raw}` is write-protected (it steers the agent). The user is asked about a \
+                 change to such a file, but only for `write`, `edit` and `edit_lines`, and only \
+                 in the workspace, outside of hidden folders and not through a link"
+            ));
+        }
         return Err(format!(
             "`{raw}` is write-protected (it steers the agent). Only a run the user starts with \
              `/init` (AGENTS.md) or `/learn` (.teumi/skills) may write it; otherwise the user \
@@ -164,6 +174,22 @@ pub(crate) fn check_write_path(ctx: &ToolCtx, raw: &str) -> std::result::Result<
         ));
     }
     Ok(tool_path.path)
+}
+
+/// The gate of `write`, `edit` and `edit_lines` right before they write
+/// `after` over `before`, with nothing done yet: a file that steers the agent
+/// takes only what the user said yes to ([`teumi_core::instructions`]).
+pub(crate) fn check_change(
+    ctx: &ToolCtx,
+    path: &Path,
+    before: Option<&str>,
+    after: &str,
+) -> std::result::Result<(), String> {
+    use teumi_core::instructions::{is_asked_about, may_write_now};
+    if !is_asked_about(ctx.session_id, path) || before == Some(after) {
+        return Ok(());
+    }
+    may_write_now(ctx.session_id, path, before, after)
 }
 
 /// Extracts an optional non-negative integer argument. Accepts integral

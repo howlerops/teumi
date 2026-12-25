@@ -6,7 +6,7 @@
 //! refuses the whole edit and leaves the file untouched.
 
 use crate::common::{
-    arg_str, check_write_path, opt_usize, read_gate_message, resolve_path, tool_err,
+    arg_str, check_change, check_write_path, opt_usize, read_gate_message, resolve_path, tool_err,
 };
 use crate::reduce::reduce_output;
 use crate::validate::validate_args;
@@ -251,6 +251,9 @@ impl Tool for EditLinesTool {
             updated.truncate(updated.len() - eol.len());
         }
 
+        if let Err(message) = check_change(ctx, &path, Some(&content), &updated) {
+            return Ok(tool_err(NAME, message, MAX_BYTES));
+        }
         if let Err(e) = crate::common::write_atomic(&path, updated.as_bytes()).await {
             return Ok(tool_err(
                 NAME,

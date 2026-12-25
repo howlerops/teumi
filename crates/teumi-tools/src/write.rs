@@ -1,7 +1,7 @@
 //! `write` tool (LEDGER T1) — create or overwrite text files.
 
 use crate::common::{
-    arg_str, check_write_path, opt_bool, read_gate_message, resolve_path, tool_err,
+    arg_str, check_change, check_write_path, opt_bool, read_gate_message, resolve_path, tool_err,
 };
 use crate::reduce::reduce_output;
 use crate::validate::validate_args;
@@ -91,6 +91,18 @@ impl Tool for WriteTool {
                 ),
                 MAX_BYTES,
             ));
+        }
+        if teumi_core::instructions::is_asked_about(ctx.session_id, &path) {
+            let change = match tokio::fs::read_to_string(&path).await {
+                Ok(before) => check_change(ctx, &path, Some(&before), content),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    check_change(ctx, &path, None, content)
+                }
+                Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+            };
+            if let Err(message) = change {
+                return Ok(tool_err(NAME, message, MAX_BYTES));
+            }
         }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {

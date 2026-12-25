@@ -64,7 +64,7 @@ pub const DEFAULT_APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::f
 
 /// The approval wait for a new session: `TEUMI_APPROVAL_TIMEOUT_SECS`
 /// (seconds; `0` = wait forever) or [`DEFAULT_APPROVAL_TIMEOUT`].
-fn default_approval_timeout() -> Option<std::time::Duration> {
+pub fn default_approval_timeout() -> Option<std::time::Duration> {
     match teumi_core::brand::env_var("TEUMI_APPROVAL_TIMEOUT_SECS")
         .and_then(|v| v.trim().parse::<u64>().ok())
     {
