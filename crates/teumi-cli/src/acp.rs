@@ -113,7 +113,7 @@ impl Guarded {
         FileChange {
             path: self.write.path.clone(),
             before: self.write.before.clone(),
-            after: Some(self.write.after.clone()),
+            after: self.write.after.clone(),
         }
     }
 }
@@ -351,6 +351,9 @@ struct Asked {
     /// The tool and what it acts on, as the sub-agent's progress names them.
     doing: (String, Option<String>),
     allowed: bool,
+    /// What the question was about, when that is all there is to the step: a
+    /// yes ends it.
+    change: Option<Value>,
 }
 
 impl ToolCallIds {
@@ -408,6 +411,30 @@ impl ToolCallIds {
             }
             ask.to_string()
         };
+        let by_command = guarded.is_some_and(|guarded| guarded.write.by.is_some());
+        if by_command {
+            // The command has run, and its step says what it printed: the change
+            // that waits for a yes gets one of its own.
+            let write = &guarded?.write;
+            let step = self.steps.instruction_change(write, call);
+            let step = match agent {
+                Some(agent) => step.by(agent),
+                None => step,
+            };
+            let id = self.fresh();
+            self.asked.push(Asked {
+                id: id.clone(),
+                request_id,
+                agent: String::new(),
+                doing: Default::default(),
+                allowed: false,
+                change: change.clone(),
+            });
+            return Some(vec![
+                tool_call_notification(session_id, &id, &step, "in_progress").to_string(),
+                question(&id, &step, change),
+            ]);
+        }
         let Some(agent) = agent else {
             let change = change.or_else(|| {
                 let ahead = change_ahead(&call.name, &call.arguments, &self.steps.cwd);
@@ -426,6 +453,7 @@ impl ToolCallIds {
                 teumi_types::tool_title(&call.name, &call.arguments),
             ),
             allowed: false,
+            change: None,
         });
         Some(vec![
             tool_call_notification(session_id, &id, &step, "in_progress").to_string(),
@@ -439,6 +467,12 @@ impl ToolCallIds {
     /// main run says itself how its own ends.
     fn answered(&mut self, session_id: &str, request_id: u64, allow: bool) -> Option<String> {
         let at = self.asked.iter().position(|a| a.request_id == request_id)?;
+        if let (true, Some(change)) = (allow, self.asked[at].change.take()) {
+            let id = self.asked.remove(at).id;
+            let made = Some(json!([change]));
+            let ended = tool_call_update_notification(session_id, &id, None, "completed", made);
+            return Some(ended.to_string());
+        }
         if allow {
             self.asked[at].allowed = true;
             return None;
@@ -1082,6 +1116,7 @@ impl Server {
         let plan = std::mem::take(&mut session.plan);
         let (session, mut engine) = (session.id, session.engine.clone());
         engine.config.ask_for_instructions = self.shows_instruction_writes;
+        engine.config.guard_instructions = true;
         let tools = ToolCallIds::telling(Steps::of(&engine), plan);
         let count = pictures.len();
         let run = self.hub.next_run_id();

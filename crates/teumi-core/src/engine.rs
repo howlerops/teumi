@@ -12,10 +12,13 @@ use crate::compact;
 use crate::context;
 use crate::fsguard;
 use crate::hooks;
+use crate::instruction_guard::{By, Change, Guard, Seen, Watch};
+use crate::instructions::ProposedWrite;
 use crate::other_agents;
 use crate::parallel::{self, CallClass};
 use crate::permissions::{RuleEffect, RuleSet, Verdict};
 use crate::review;
+use crate::rewind::{Before, PriorFile};
 use crate::speculative;
 use crate::{
     estimate_tokens, judge, ActionKind, ApprovalMode, CompactOutcome, ContextGauge, Engine, Error,
@@ -584,11 +587,7 @@ static CHECKPOINT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 type PriorEvent = (String, Option<String>, bool);
 
 /// The checkpoints for `files`, without those outside `working_dir`.
-fn prior_events(
-    working_dir: &std::path::Path,
-    files: Vec<crate::rewind::PriorFile>,
-) -> Result<Vec<PriorEvent>> {
-    use crate::rewind::Before;
+fn prior_events(working_dir: &std::path::Path, files: Vec<PriorFile>) -> Result<Vec<PriorEvent>> {
     let base = std::fs::canonicalize(working_dir)
         .map_err(|e| Error::Session(format!("the project folder is not readable: {e}")))?;
     let mut events = Vec::new();
@@ -3675,7 +3674,7 @@ impl Engine {
     pub async fn record_prior_files(
         &self,
         session_id: SessionId,
-        files: Vec<crate::rewind::PriorFile>,
+        files: Vec<PriorFile>,
     ) -> Result<()> {
         if files.is_empty() {
             return Ok(());
@@ -3952,6 +3951,167 @@ impl Engine {
                 approver_denial_message(why)
             ),
         }))
+    }
+
+    /// For a tool that runs programs, which write what they like: the watch
+    /// over the instruction files while it does. `Err` is the result of a call
+    /// that does not run, because nobody could tell what it does to them.
+    async fn watch_instructions(
+        &self,
+        call: &ToolCall,
+        user_typed: bool,
+    ) -> std::result::Result<Option<Watch>, ToolOutcome> {
+        const RUN_PROGRAMS: [&str; 5] = [
+            "bash",
+            "verify",
+            "diagnostics",
+            "interact",
+            "merge_worktree",
+        ];
+        let name = call.name.as_str();
+        let runs = RUN_PROGRAMS.contains(&name) || name.starts_with("mcp__");
+        if user_typed || !runs || !self.config.guard_instructions {
+            return Ok(None);
+        }
+        let home = self.config.skills.home();
+        let Some(guard) = Guard::of(&self.config.working_dir, home) else {
+            return Ok(None);
+        };
+        guard.begin().await.map(Some).map_err(|why| {
+            ToolOutcome::err(format!(
+                "`{name}` did not run: AGENTS.md and CLAUDE.md are guarded here, and the project \
+                 cannot be looked at ({why})"
+            ))
+        })
+    }
+
+    /// What the call did to instruction files was put back. The user is asked
+    /// about each change, and a yes makes it again. What the model is told.
+    async fn settle_instructions(
+        &self,
+        session_id: SessionId,
+        call: &ToolCall,
+        watch: Watch,
+        waited: &mut std::time::Duration,
+    ) -> Option<String> {
+        /// So many questions for one call; what is above is put back only.
+        const MAX_ASKED: usize = 12;
+        let guard = Arc::clone(watch.guard());
+        let held = watch.end().await;
+        let dir = &self.config.working_dir;
+        let mut notes = Vec::new();
+        if let Some(why) = held.blind {
+            notes.push(format!(
+                "AGENTS.md and CLAUDE.md are guarded here, and nobody can tell whether this \
+                 changed one: {why}. Tell the user."
+            ));
+        }
+        for (path, why) in held.stuck {
+            notes.push(format!(
+                "`{}` steers the agent and was changed without the user's yes, and it could not be \
+                 put back: {why}. Tell the user.",
+                path.strip_prefix(dir).unwrap_or(&path).display()
+            ));
+        }
+        let mut asked = 0;
+        let mut nobody_there = false;
+        for change in held.changes {
+            let path = &change.path;
+            let short = path.strip_prefix(dir).unwrap_or(path).display().to_string();
+            let who = match change.by {
+                By::Command => "This call",
+                By::LeftBehind => "A command that was left running, or this call,",
+                By::CutOff => "A command that was stopped with its run",
+            };
+            let approver = self.config.approver.as_ref();
+            let approver = approver.filter(|_| self.config.ask_for_instructions);
+            let refused = match (ProposedWrite::of(&change, &guard, dir), approver) {
+                _ if change.by == By::CutOff => "the user was not asked".to_string(),
+                (_, None) => "only the user writes it here".to_string(),
+                (Err(why), _) => format!("the user cannot be asked: {why}"),
+                // The next question would wait as long, for the same nobody.
+                _ if nobody_there => "nobody answered".to_string(),
+                _ if asked == MAX_ASKED => "too many such files at once to ask about".to_string(),
+                (Ok(proposed), Some(approver)) => {
+                    asked += 1;
+                    let _ = crate::take_approval_denial();
+                    let since = std::time::Instant::now();
+                    let approved = approver(&crate::ApprovalAsk {
+                        call,
+                        agent: None,
+                        instructions: Some(&proposed),
+                    });
+                    *waited += since.elapsed();
+                    if approved {
+                        notes.push(
+                            self.approved_instructions(session_id, &guard, change, &short)
+                                .await,
+                        );
+                        continue;
+                    }
+                    match crate::take_approval_denial() {
+                        Some(crate::ApprovalDenial::NotShown) => {
+                            "the change is too long to show to the user".to_string()
+                        }
+                        why => {
+                            nobody_there = why == Some(crate::ApprovalDenial::TimedOut);
+                            approver_denial_message(why)
+                        }
+                    }
+                }
+            };
+            let mut note = format!(
+                "`{short}` steers the agent. {who} changed it, and that was taken back ({refused}): \
+                 it holds what it did before. Do not change it another way; go on without, or show \
+                 the text in your answer."
+            );
+            if let Some(kept) = &change.kept {
+                note.push_str(&format!(" A copy of the change: {}.", kept.display()));
+            }
+            if let Some(commit) = guard.commit_with(&change).await {
+                note.push_str(&format!(
+                    " The commit that is checked out ({commit}) has the change, so git lists the \
+                     file as modified. Leave it out of your commits, and if that commit is your \
+                     own, take the change out of it before it is pushed."
+                ));
+            }
+            notes.push(note);
+        }
+        (!notes.is_empty()).then(|| notes.join("\n"))
+    }
+
+    /// The user said yes to `change`. What the model is told.
+    async fn approved_instructions(
+        &self,
+        session_id: SessionId,
+        guard: &Arc<Guard>,
+        change: Change,
+        short: &str,
+    ) -> String {
+        let before = match &change.before {
+            Seen::Nothing => Before::Absent,
+            Seen::File(bytes) => Before::Content(bytes.clone()),
+            _ => Before::Unknown,
+        };
+        let prior = PriorFile {
+            path: change.path.clone(),
+            before,
+        };
+        match guard.apply(change).await {
+            Ok(()) => {
+                if let Err(e) = self.record_prior_files(session_id, vec![prior]).await {
+                    tracing::warn!(error = %e, "cannot record files for /rewind");
+                }
+                format!(
+                    "`{short}` steers the agent, so the user was asked about its change: they \
+                         said yes, and it is made."
+                )
+            }
+            Err(why) => format!(
+                "`{short}`: the user said yes to its change, but {why}, so it was not made. Read \
+                 the file again."
+            ),
+        }
     }
 
     /// Whether the user allowed this shell command for good in this project.
@@ -4322,11 +4482,21 @@ impl Engine {
                 return (ToolOutcome::err(format!("bash: {stalled}")), false);
             }
         }
+        let watch = match self.watch_instructions(call, user_typed).await {
+            Ok(watch) => watch,
+            Err(refused) => return (refused, false),
+        };
         let run = fsguard::execute_tool(&tool, &call.name, call.arguments.clone(), ctx);
         let mut outcome = match run.await {
             Ok(outcome) => outcome,
             Err(err) => ToolOutcome::err(format!("tool `{}` failed to run: {err}", call.name)),
         };
+        if let Some(watch) = watch {
+            let settled = self.settle_instructions(session_id, call, watch, &mut approval_wait);
+            if let Some(note) = settled.await {
+                outcome.content = format!("{note}\n{}", outcome.content);
+            }
+        }
         if let Some(line) = hint {
             outcome.content = format!("{line}\n{}", outcome.content);
         }
@@ -4685,10 +4855,26 @@ impl Engine {
             engine: Some(Arc::new(self.clone())),
             session_id: None,
         };
-        let outcome = verify_tool
-            .execute(serde_json::json!({}), &ctx)
-            .await
-            .unwrap_or_else(|err| ToolOutcome::err(err.to_string()));
+        let call = ToolCall {
+            id: "finish-gate-verify".into(),
+            name: "verify".into(),
+            arguments: serde_json::json!({}),
+        };
+        let outcome = match self.watch_instructions(&call, false).await {
+            Err(refused) => refused,
+            Ok(watch) => {
+                let run = verify_tool.execute(call.arguments.clone(), &ctx).await;
+                let mut outcome = run.unwrap_or_else(|err| ToolOutcome::err(err.to_string()));
+                if let Some(watch) = watch {
+                    let mut waited = std::time::Duration::ZERO;
+                    let settled = self.settle_instructions(session_id, &call, watch, &mut waited);
+                    if let Some(note) = settled.await {
+                        outcome.content = format!("{note}\n{}", outcome.content);
+                    }
+                }
+                outcome
+            }
+        };
         tracing::info!(
             round = state.verify_rounds,
             passed = !outcome.is_error,

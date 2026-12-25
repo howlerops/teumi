@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use teumi_core::fsguard;
 use teumi_core::hooks::scrub_tokio_command;
+use teumi_core::instruction_guard;
 use teumi_core::{Result, Tool, ToolCtx, ToolOutcome, ToolSpec};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -133,6 +134,7 @@ impl Tool for BashTool {
                 plain
                     .args(shell_args(command))
                     .current_dir(&ctx.working_dir);
+                instruction_guard::mark(&mut plain, &ctx.working_dir);
                 &mut plain
             }
         };
@@ -174,6 +176,9 @@ impl Tool for BashTool {
         // Armed until the child is reaped normally. If this future is dropped
         // mid-command (user interrupt), the guard kills the group on the way out.
         let mut group = GroupGuard::armed(&child);
+        if guards(ctx) {
+            instruction_guard::follow(&ctx.working_dir, child.id());
+        }
         let stdout = child
             .stdout
             .take()
@@ -371,6 +376,14 @@ async fn changes_of(
     ctx: &ToolCtx,
     snapshot: Option<crate::file_changes::Snapshot>,
 ) -> (Option<String>, Vec<PathBuf>) {
+    if guards(ctx) {
+        // What nobody said yes to is no change of the command's.
+        let dir = ctx.working_dir.clone();
+        let _ = fsguard::run_within(&ctx.working_dir, LOOK_LIMIT, move || {
+            instruction_guard::put_back_now(&dir);
+        })
+        .await;
+    }
     let Some(snapshot) = snapshot else {
         return (None, Vec::new());
     };
@@ -380,6 +393,13 @@ async fn changes_of(
     let written = changes.files.iter().map(|f| f.path.clone()).collect();
     crate::common::record_prior_files(ctx, changes.files).await;
     (changes.section, written)
+}
+
+/// Whether changes to `AGENTS.md` and `CLAUDE.md` wait for a person's yes.
+fn guards(ctx: &ToolCtx) -> bool {
+    ctx.engine
+        .as_ref()
+        .is_some_and(|engine| engine.config.guard_instructions)
 }
 
 /// The session (and its client) a background command of this call belongs to.

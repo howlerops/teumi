@@ -107,12 +107,20 @@ impl Tool for InteractTool {
             let mut tmux = tokio::process::Command::new("tmux");
             teumi_core::hooks::scrub_tokio_command(&mut tmux);
             scrub_tokio_command(&mut tmux);
+            teumi_core::instruction_guard::mark(&mut tmux, &ctx.working_dir);
             tmux.args(&cmd)
                 .current_dir(&ctx.working_dir)
                 .stdin(Stdio::null())
                 .kill_on_drop(true)
                 .output()
         };
+        if ctx
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.config.guard_instructions)
+        {
+            teumi_core::instruction_guard::follow_terminal(&ctx.working_dir, session);
+        }
         let outcome = match action {
             "start" => {
                 let Some(command) = args.get("command").and_then(|v| v.as_str()) else {

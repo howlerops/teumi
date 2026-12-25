@@ -12,7 +12,8 @@
 //! to write `AGENTS.md` and `CLAUDE.md`. Then the person's yes to the very
 //! change is the guard ([`OneWrite`]): the file tool runs once without leave,
 //! which does all of its checks and hands over what it would write, the user
-//! is asked about that, and a yes lets through those bytes, once.
+//! is asked about that, and a yes lets through those bytes, once. A shell
+//! command is another matter: see [`crate::instruction_guard`].
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -20,6 +21,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
 
+use crate::instruction_guard::{By, Change, Guard, Seen};
 use crate::SessionId;
 
 /// What a run may write.
@@ -160,7 +162,49 @@ pub struct ProposedWrite {
     pub file: String,
     /// What it holds now. `None`: there is no such file.
     pub before: Option<String>,
-    pub after: String,
+    /// `None`: it would be deleted.
+    pub after: Option<String>,
+    /// Who made the change, when it was no file tool. It is put back already,
+    /// and a yes makes it again ([`crate::instruction_guard`]).
+    pub by: Option<By>,
+}
+
+impl ProposedWrite {
+    /// `change` as the user can be asked about it. `Err`: why they cannot.
+    pub(crate) fn of(change: &Change, guard: &Guard, dir: &Path) -> Result<Self, String> {
+        let text = |seen: &Seen| match seen {
+            Seen::Nothing => Ok(None),
+            Seen::File(bytes) => match String::from_utf8(bytes.clone()) {
+                Ok(text) => Ok(Some(text)),
+                Err(_) => Err("it is no text".to_string()),
+            },
+            // As git shows it: the path that it leads to.
+            Seen::Link(to) => Ok(Some(to.display().to_string())),
+            Seen::Odd => Err("it is no file, or a very long one".to_string()),
+        };
+        if let Seen::Link(to) = &change.after {
+            if !guard.leads_to_another(&change.path, to) {
+                return Err("it became a link to a file that is not guarded".to_string());
+            }
+        }
+        let (before, after) = (text(&change.before)?, text(&change.after)?);
+        let old = before.as_deref().unwrap_or("");
+        if let Some(odd) = hidden_character(old, after.as_deref().unwrap_or("")) {
+            return Err(format!(
+                "the change has the character U+{:04X}, which does not show",
+                odd as u32
+            ));
+        }
+        let inside = dir.canonicalize().ok();
+        let file = inside.and_then(|dir| Some(change.path.strip_prefix(dir).ok()?.to_path_buf()));
+        Ok(Self {
+            path: change.path.clone(),
+            file: file.as_ref().unwrap_or(&change.path).display().to_string(),
+            before,
+            after,
+            by: Some(change.by),
+        })
+    }
 }
 
 enum Stage {
@@ -234,6 +278,8 @@ impl OneWrite {
 
     /// The user said yes to `write`.
     pub(crate) fn allow(&self, write: ProposedWrite) {
+        let after = write.after.clone().unwrap_or_default();
+        crate::instruction_guard::approve(&write.path, Seen::File(after.into()));
         if let Some(call) = calls().1.get_mut(&self.session) {
             if call.id == self.id {
                 call.stage = Stage::Allowed(write);
@@ -284,11 +330,14 @@ pub fn may_write_now(
                 path: path.to_path_buf(),
                 file: call.file.clone(),
                 before: before.map(str::to_string),
-                after: after.to_string(),
+                after: Some(after.to_string()),
+                by: None,
             });
             Err(format!("`{}` waits for the user's answer", call.file))
         }
-        Stage::Allowed(write) if write.before.as_deref() == before && write.after == after => {
+        Stage::Allowed(write)
+            if write.before.as_deref() == before && write.after.as_deref() == Some(after) =>
+        {
             Ok(())
         }
         Stage::Allowed(_) => Err(format!(
