@@ -186,6 +186,10 @@ impl SessionStore for BroadcastingStore {
         self.inner.set_agent_of(id, lead).await
     }
 
+    async fn take_over(&self, id: SessionId) -> teumi_core::Result<()> {
+        self.inner.take_over(id).await
+    }
+
     async fn list(&self) -> teumi_core::Result<Vec<SessionMeta>> {
         self.inner.list().await
     }
@@ -321,6 +325,10 @@ impl SessionStore for PinnedCreateStore {
 
     async fn set_agent_of(&self, id: SessionId, lead: SessionId) -> teumi_core::Result<()> {
         self.inner.set_agent_of(id, lead).await
+    }
+
+    async fn take_over(&self, id: SessionId) -> teumi_core::Result<()> {
+        self.inner.take_over(id).await
     }
 
     async fn list(&self) -> teumi_core::Result<Vec<SessionMeta>> {

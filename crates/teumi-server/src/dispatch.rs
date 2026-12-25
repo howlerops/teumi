@@ -838,6 +838,7 @@ async fn dispatch_frame(
                                 .or_else(|| Some(state.working_dir.display().to_string())),
                         };
                         SessionMetaWire {
+                            subagent: !meta.is_chat(),
                             id: meta.id,
                             title: meta.title,
                             created_at: meta.created_at.to_rfc3339(),

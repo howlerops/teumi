@@ -436,6 +436,7 @@ impl Inner {
             model_pick: None,
             pinned: false,
             agent_of: None,
+            taken_over: false,
         };
         // Drop any cached handle first: File::create truncates, and a stale
         // cached offset would silently append after the truncation point.
@@ -682,6 +683,7 @@ impl JsonlSessionStore {
             model_pick: None,
             pinned: false,
             agent_of: None,
+            taken_over: false,
         });
         if let Some(title) = title {
             meta.title = title.to_string();
@@ -892,6 +894,17 @@ impl SessionStore for JsonlSessionStore {
         self.block(move |inner| inner.change_meta(id, |meta| meta.agent_of = Some(lead)))
             .await?;
         Ok(())
+    }
+
+    async fn take_over(&self, id: SessionId) -> Result<()> {
+        self.block(move |inner| {
+            // Nearly every session: nothing to write.
+            if !inner.read_meta(id)?.is_chat() {
+                inner.change_meta(id, |meta| meta.taken_over = true)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn delete(&self, id: SessionId) -> Result<bool> {

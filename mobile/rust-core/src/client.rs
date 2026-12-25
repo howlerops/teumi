@@ -3085,6 +3085,7 @@ mod tests {
             task_state: None,
             working_dir: None,
             pinned: false,
+            subagent: false,
         };
         let listed = Frame {
             id: Some(3),

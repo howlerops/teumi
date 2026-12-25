@@ -5698,6 +5698,7 @@ mod copy_tests {
             working_dir: None,
             forked_from: None,
             pinned: false,
+            subagent: false,
         }
     }
 
@@ -6388,6 +6389,7 @@ mod app4_shared_copy_tests {
             task_state: None,
             working_dir: None,
             pinned: false,
+            subagent: false,
         }
     }
 

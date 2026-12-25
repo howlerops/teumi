@@ -291,7 +291,8 @@ pub fn spawn(options: LiveOptions) -> std::io::Result<Live> {
 /// Picks the session a connection resumes: the most recently updated row
 /// (`updated_at` is RFC 3339 from the server, so text order is time order),
 /// among the rows in `cwd` for [`Resume::Latest`], without the `held` ones
-/// (open in another window). `None` for `New`.
+/// (open in another window) and the sub-agents' (one is newer than its chat
+/// when its turn was cut off). `None` for `New`.
 pub fn pick_session(
     rows: &[SessionMetaWire],
     resume: Resume,
@@ -304,7 +305,7 @@ pub fn pick_session(
         Resume::Continue => None,
     };
     rows.iter()
-        .filter(|row| !held.contains(&row.id))
+        .filter(|row| !row.subagent && !held.contains(&row.id))
         .filter(|row| folder.is_none_or(|dir| row.working_dir.as_deref() == Some(dir)))
         .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
         .map(|row| row.id)
@@ -1267,6 +1268,7 @@ mod tests {
             task_state: None,
             working_dir: dir.map(String::from),
             pinned: false,
+            subagent: false,
         }
     }
 
@@ -1300,6 +1302,19 @@ mod tests {
         // Open in another window: the next newest one.
         let held = [Uuid::from_u128(2)];
         assert_eq!(pick_session(&rows, Resume::Continue, None, &held), Some(Uuid::from_u128(1)));
+    }
+
+    #[test]
+    fn a_subagent_is_never_the_chat_to_go_on_with() {
+        let mut rows = [
+            row(1, "2026-11-15T09:00:00+00:00", Some("/work/a")),
+            row(2, "2026-11-15T09:00:07+00:00", Some("/work/a")),
+        ];
+        rows[1].subagent = true;
+        for resume in [Resume::Continue, Resume::Latest] {
+            assert_eq!(pick_session(&rows, resume, Some("/work/a"), &[]), Some(Uuid::from_u128(1)));
+        }
+        assert_eq!(pick_session(&rows[1..], Resume::Continue, None, &[]), None);
     }
 
     #[test]

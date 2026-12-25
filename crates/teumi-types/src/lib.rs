@@ -344,6 +344,27 @@ pub struct SessionMeta {
     /// in that session's log, so totals over all sessions leave it out here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_of: Option<SessionId>,
+    /// Somebody opened that sub-agent's session and went on in it (additive):
+    /// it is a chat of theirs too from then on. See [`SessionMeta::is_chat`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken_over: bool,
+}
+
+impl SessionMeta {
+    /// Whether somebody talks to it, and not only the agent that started it.
+    pub fn is_chat(&self) -> bool {
+        self.agent_of.is_none() || self.taken_over
+    }
+}
+
+/// The newest of `sessions` that is a chat: what "the last session" means
+/// wherever no id is given. A sub-agent's session is not one, although it is
+/// the newest there is when the turn that started the sub-agent was cut off.
+pub fn newest_chat(sessions: impl IntoIterator<Item = SessionMeta>) -> Option<SessionMeta> {
+    sessions
+        .into_iter()
+        .filter(SessionMeta::is_chat)
+        .max_by_key(|meta| meta.updated_at)
 }
 
 /// Where a forked session came from: the parent session and the number of

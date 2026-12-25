@@ -478,6 +478,10 @@ pub trait SessionStore: Send + Sync {
     /// Record that `id` is the session of a sub-agent of `lead`. Required, for
     /// the same reason.
     async fn set_agent_of(&self, id: SessionId, lead: SessionId) -> Result<()>;
+    /// A run by hand begins in `id`: when it is a sub-agent's session, it is a
+    /// chat of the user's from now on (`SessionMeta::taken_over`). Required,
+    /// for the same reason; the store of a sub-agent itself does nothing.
+    async fn take_over(&self, id: SessionId) -> Result<()>;
     /// Append many events under ONE meta write (fork of a large session:
     /// per-event appends meant O(n) tiny meta rewrites - cycle-2 audit
     /// H5). Default: loop [`Self::append`].

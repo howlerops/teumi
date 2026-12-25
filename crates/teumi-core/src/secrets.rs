@@ -378,6 +378,10 @@ impl SessionStore for CleanStore {
         self.inner.set_agent_of(id, lead).await
     }
 
+    async fn take_over(&self, id: SessionId) -> Result<()> {
+        self.inner.take_over(id).await
+    }
+
     async fn event_count(&self, id: SessionId) -> Result<u64> {
         self.inner.event_count(id).await
     }

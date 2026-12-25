@@ -204,3 +204,43 @@ async fn a_delegate_of_a_later_message_works_in_its_own_session() {
     let all = server.server.state.store.list().await.unwrap();
     assert_eq!(all.len(), 2, "{said:?}");
 }
+
+/// Esc while a sub-agent works leaves the sub-agent's session newer than the
+/// chat's. The list says so, and no client goes on with it by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_turn_leaves_a_subagent_that_the_list_names_as_one() {
+    let mut call = bash_call("c1");
+    call.tool_calls[0].name = "delegate".into();
+    call.tool_calls[0].arguments = serde_json::json!({"task": "look around"});
+    let (_server, mut client, session) = idle(vec![call, bash_call("c2")]).await;
+    client
+        .send(Payload::Submit {
+            session_id: Some(session),
+            task: "have it looked at".into(),
+            attachments: vec![],
+        })
+        .await;
+    // The sub-agent asks before its command; the user stops the turn.
+    client
+        .recv_until(|p| matches!(p, Payload::ApprovalRequested { .. }))
+        .await;
+    client
+        .send(Payload::Interrupt {
+            session_id: session,
+        })
+        .await;
+    client
+        .recv_until(|p| matches!(p, Payload::TurnAborted { .. }))
+        .await;
+    client.send(Payload::ListSessions {}).await;
+    let listed = client
+        .recv_until(|p| matches!(p, Payload::Sessions { .. }))
+        .await;
+    let Payload::Sessions { sessions } = listed.payload else {
+        unreachable!()
+    };
+    let rows: Vec<_> = sessions.iter().map(|row| (row.id, row.subagent)).collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows[0].1, "the newest: {rows:?}");
+    assert_eq!(rows[1], (session, false));
+}
