@@ -231,7 +231,7 @@ pub async fn export(
     let store = JsonlSessionStore::new(store_root);
     let id = match session {
         Some(id) => id,
-        None => teumi_types::newest_own(store.list().await?)
+        None => teumi_types::newest_chat(store.list().await?)
             .map(|meta| meta.id)
             .context("no sessions to export")?,
     };

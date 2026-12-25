@@ -305,7 +305,7 @@ pub fn pick_session(
         Resume::Continue => None,
     };
     rows.iter()
-        .filter(|row| row.agent_of.is_none() && !held.contains(&row.id))
+        .filter(|row| !row.subagent && !held.contains(&row.id))
         .filter(|row| folder.is_none_or(|dir| row.working_dir.as_deref() == Some(dir)))
         .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
         .map(|row| row.id)
@@ -1268,7 +1268,7 @@ mod tests {
             task_state: None,
             working_dir: dir.map(String::from),
             pinned: false,
-            agent_of: None,
+            subagent: false,
         }
     }
 
@@ -1310,7 +1310,7 @@ mod tests {
             row(1, "2026-11-15T09:00:00+00:00", Some("/work/a")),
             row(2, "2026-11-15T09:00:07+00:00", Some("/work/a")),
         ];
-        rows[1].agent_of = Some(rows[0].id);
+        rows[1].subagent = true;
         for resume in [Resume::Continue, Resume::Latest] {
             assert_eq!(pick_session(&rows, resume, Some("/work/a"), &[]), Some(Uuid::from_u128(1)));
         }

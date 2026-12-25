@@ -72,4 +72,10 @@ async fn the_last_session_is_the_users_own_not_a_subagents() {
     let text = teumi(&["handoff", "export", "--no-push"]);
     assert!(text.contains(&chat.to_string()), "{text}");
     assert!(!text.contains(&nested.to_string()), "{text}");
+
+    // Somebody goes on in the sub-agent's session: now it is a chat.
+    let by_id = format!("--resume={agent}");
+    teumi(&["demo", &by_id, "--provider", "mock"]);
+    let text = teumi(&["demo", "--resume", "--provider", "mock"]);
+    assert!(text.contains(&format!("resuming: {agent} ")), "{text}");
 }

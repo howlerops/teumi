@@ -1565,6 +1565,9 @@ impl Engine {
         // H3c: the run is live until this guard drops, on every exit path.
         let _run = crate::run_scope().begin(session_id);
         let _jobs = crate::jobs::RunJobs::new(session_id, self.config.jobs_outlive_run);
+        if let Err(error) = self.store.take_over(session_id).await {
+            tracing::warn!(session = %session_id, %error, "a sub-agent's session stays one");
+        }
         // Read first: what joins in between counts as new at the next turn.
         let mut mcp_revision = self.tools.mcp().revision();
         let mut tool_specs = self.tools.specs_prompt();

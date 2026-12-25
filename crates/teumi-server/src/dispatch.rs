@@ -838,6 +838,7 @@ async fn dispatch_frame(
                                 .or_else(|| Some(state.working_dir.display().to_string())),
                         };
                         SessionMetaWire {
+                            subagent: !meta.is_chat(),
                             id: meta.id,
                             title: meta.title,
                             created_at: meta.created_at.to_rfc3339(),
@@ -847,7 +848,6 @@ async fn dispatch_frame(
                             task_state,
                             working_dir,
                             pinned: meta.pinned,
-                            agent_of: meta.agent_of,
                             forked_from: meta.forked_from.map(|origin| ForkOriginWire {
                                 session_id: origin.parent,
                                 turn: origin.turn,

@@ -1547,7 +1547,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 .list()
                 .await
                 .map_err(|e| anyhow::anyhow!("cannot list sessions: {e}"))?;
-            match teumi_types::newest_own(sessions) {
+            match teumi_types::newest_chat(sessions) {
                 Some(meta) => {
                     eprintln!("resuming: {} ({})", meta.id, meta.title);
                     Some(meta.id)
@@ -4599,7 +4599,7 @@ async fn run_chat(cli: &Cli, cfg: &config::Config) -> anyhow::Result<()> {
         Some(id) => Some(id),
         None if cli.resume.is_some() => {
             use teumi_core::SessionStore as _;
-            teumi_types::newest_own(agent.store.list().await?).map(|meta| meta.id)
+            teumi_types::newest_chat(agent.store.list().await?).map(|meta| meta.id)
         }
         None => None,
     };
@@ -4922,7 +4922,7 @@ async fn run_rewind(
     let store = JsonlSessionStore::new(sessions_dir);
     let session_id = match session {
         Some(id) => id,
-        None => teumi_types::newest_own(store.list().await?)
+        None => teumi_types::newest_chat(store.list().await?)
             .map(|meta| meta.id)
             .ok_or_else(|| anyhow::anyhow!("no sessions found in {}", sessions_dir.display()))?,
     };
@@ -5136,7 +5136,7 @@ async fn latest_session(
         .list()
         .await
         .map_err(|e| anyhow::anyhow!("cannot list sessions: {e}"))?;
-    Ok(teumi_types::newest_own(sessions.into_iter().filter(
+    Ok(teumi_types::newest_chat(sessions.into_iter().filter(
         |meta| teumi_core::instances::lease_holder(sessions_dir, meta.id).is_none(),
     )))
 }

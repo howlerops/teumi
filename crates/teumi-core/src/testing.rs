@@ -264,6 +264,7 @@ impl SessionStore for InMemoryStore {
             model_pick: None,
             pinned: false,
             agent_of: None,
+            taken_over: false,
         };
         sessions.insert(
             meta.id,
@@ -318,6 +319,13 @@ impl SessionStore for InMemoryStore {
     async fn set_agent_of(&self, id: SessionId, lead: SessionId) -> Result<()> {
         if let Some(record) = lock(&self.sessions).get_mut(&id) {
             record.meta.agent_of = Some(lead);
+        }
+        Ok(())
+    }
+
+    async fn take_over(&self, id: SessionId) -> Result<()> {
+        if let Some(record) = lock(&self.sessions).get_mut(&id) {
+            record.meta.taken_over = record.meta.agent_of.is_some();
         }
         Ok(())
     }

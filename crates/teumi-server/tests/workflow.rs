@@ -206,7 +206,7 @@ async fn a_delegate_of_a_later_message_works_in_its_own_session() {
 }
 
 /// Esc while a sub-agent works leaves the sub-agent's session newer than the
-/// chat's. The list says whose it is, so no client goes on with it.
+/// chat's. The list says so, and no client goes on with it by itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cut_off_turn_leaves_a_subagent_that_the_list_names_as_one() {
     let mut call = bash_call("c1");
@@ -239,8 +239,8 @@ async fn a_cut_off_turn_leaves_a_subagent_that_the_list_names_as_one() {
     let Payload::Sessions { sessions } = listed.payload else {
         unreachable!()
     };
-    let rows: Vec<_> = sessions.iter().map(|row| (row.id, row.agent_of)).collect();
+    let rows: Vec<_> = sessions.iter().map(|row| (row.id, row.subagent)).collect();
     assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[0].1, Some(session), "the newest: {rows:?}");
-    assert_eq!(rows[1], (session, None));
+    assert!(rows[0].1, "the newest: {rows:?}");
+    assert_eq!(rows[1], (session, false));
 }

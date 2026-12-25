@@ -303,6 +303,11 @@ impl SessionStore for MeteredStore {
         self.inner.set_agent_of(id, lead).await
     }
 
+    /// The runs in here are the sub-agent's.
+    async fn take_over(&self, _id: SessionId) -> Result<()> {
+        Ok(())
+    }
+
     async fn append_batch(&self, id: SessionId, events: &[SessionEvent]) -> Result<()> {
         self.inner.append_batch(id, events).await?;
         self.mirror_checkpoints(id, events).await;

@@ -6757,7 +6757,7 @@ mod wheel_tests {
             task_state: None,
             working_dir: None,
             pinned: false,
-            agent_of: None,
+            subagent: false,
         });
         let mut snapshot = ViewModelSnapshot { sessions: sessions.collect(), ..Default::default() };
         snapshot.session_rows = snapshot.sessions.iter().map(|s| s.title.clone()).collect();

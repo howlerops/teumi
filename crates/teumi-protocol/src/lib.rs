@@ -1262,10 +1262,11 @@ pub struct SessionMetaWire {
     /// The user pinned the session (additive): clients list it first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
-    /// A sub-agent's session, and whose (additive; absent on older servers).
-    /// A client that goes on with the last session passes it over.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_of: Option<Uuid>,
+    /// A sub-agent's session that nobody went on in by hand (additive; never
+    /// set by older servers). A client that goes on with the last session
+    /// passes it over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subagent: bool,
 }
 
 /// One configured persona on the wire (a `personas` row). The server sends
@@ -2327,7 +2328,7 @@ mod tests {
                 turn: 2,
             }),
             pinned: false,
-            agent_of: None,
+            subagent: false,
         };
         let back: SessionMetaWire =
             serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();

@@ -1321,7 +1321,7 @@ pub fn choose_serve_session(
     is_task: impl Fn(&SessionId) -> bool,
 ) -> Option<SessionId> {
     let served = sessions.iter().filter(|meta| !is_task(&meta.id));
-    teumi_types::newest_own(served.cloned()).map(|meta| meta.id)
+    teumi_types::newest_chat(served.cloned()).map(|meta| meta.id)
 }
 
 /// Write `contents` plus a newline to `path`, readable by the owner only.
