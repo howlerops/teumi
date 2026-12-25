@@ -253,8 +253,37 @@ enum Transport {
 }
 
 /// A spawned stdio server process.
+/// A server's process. It is killed when this drops, and waited for: left to
+/// the runtime alone, one that ends while nothing else goes on can stay in the
+/// process list as a dead entry until something does.
+struct Process(Option<Child>);
+
+impl std::ops::Deref for Process {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        self.0.as_ref().expect("taken only by drop")
+    }
+}
+
+impl std::ops::DerefMut for Process {
+    fn deref_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("taken only by drop")
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // Without a runtime, `kill_on_drop` does what can be done.
+        let runtime = tokio::runtime::Handle::try_current();
+        if let (Some(mut child), Ok(runtime)) = (self.0.take(), runtime) {
+            let _ = child.start_kill();
+            runtime.spawn(async move { child.wait().await });
+        }
+    }
+}
+
 struct StdioLink {
-    child: Child,
+    child: Process,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
@@ -464,7 +493,7 @@ impl McpServerHandle {
         let secrets: Vec<String> = env.iter().map(|(_, value)| value.clone()).collect();
         let handle = Self {
             transport: Transport::Stdio(StdioLink {
-                child,
+                child: Process(Some(child)),
                 stdin,
                 stdout: BufReader::new(stdout),
                 next_id: 0,
@@ -996,5 +1025,35 @@ mod tests {
         );
         assert!(error.contains("name it in the server's env"), "{error}");
         assert!(!error.contains("hidden-value"), "{error}");
+    }
+
+    /// Dropped while nothing else goes on: no dead entry stays. Left to the
+    /// runtime alone, one stayed now and then.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dropped_server_leaves_no_dead_process() {
+        for _ in 0..100 {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap();
+            let (tell, told) = std::sync::mpsc::channel();
+            runtime.spawn(async move {
+                let mut command = tokio::process::Command::new("cat");
+                command.stdin(Stdio::piped()).kill_on_drop(true);
+                let child = command.spawn().unwrap();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let pid = child.id().unwrap();
+                drop(Process(Some(child)));
+                tell.send(pid).unwrap();
+            });
+            let entry = format!("/proc/{}", told.recv().unwrap());
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while std::path::Path::new(&entry).exists() {
+                assert!(std::time::Instant::now() < end, "{entry} stays");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 }
