@@ -926,6 +926,7 @@ mod tests {
             effort: None,
             reasoning_summary: false,
             uncached_tail: 0,
+            place: None,
         }
     }
 

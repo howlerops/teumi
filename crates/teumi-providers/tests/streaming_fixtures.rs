@@ -75,6 +75,7 @@ fn simple_request(model: &str) -> TurnRequest {
         effort: None,
         reasoning_summary: false,
         uncached_tail: 0,
+        place: None,
     }
 }
 

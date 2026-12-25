@@ -1137,6 +1137,8 @@ struct RunLoopState {
     /// Conversation so far: rebuilt by compaction, extended by every
     /// assistant message and tool result.
     transcript: Vec<Message>,
+    /// What the run was asked for: the last message it began with.
+    prompt: Arc<str>,
     /// Cumulative reported-usage budget for the whole run.
     governor: BudgetGovernor,
     turns: u32,
@@ -1319,11 +1321,20 @@ impl Drop for KeepWarm {
 }
 
 impl RunLoopState {
+    fn place(&self) -> crate::RunPlace {
+        crate::RunPlace {
+            prompt: Arc::clone(&self.prompt),
+            turns: self.turns,
+        }
+    }
+
     fn new(transcript: Vec<Message>, max_total_tokens: u64) -> Self {
+        let prompt = transcript.last().map_or("", |task| task.content.as_str());
         let own_images = transcript
             .last()
             .is_some_and(|task| task.attachments.iter().any(is_image));
         Self {
+            prompt: prompt.into(),
             transcript,
             governor: BudgetGovernor::new(max_total_tokens),
             turns: 0,
@@ -2012,6 +2023,7 @@ impl Engine {
             effort: self.config.effort,
             reasoning_summary: self.config.reasoning_summary,
             uncached_tail,
+            place: Some(state.place()),
         });
         let response = match provider.turn(request).await {
             Ok(response) => response,
@@ -2441,6 +2453,7 @@ impl Engine {
                 effort: self.config.effort,
                 reasoning_summary: self.config.reasoning_summary,
                 uncached_tail,
+                place: Some(state.place()),
             });
             state.warm_request = Some((Arc::clone(&provider), Arc::clone(&request)));
             tracing::info!(
@@ -5250,6 +5263,7 @@ impl Engine {
             effort: None,
             reasoning_summary: false,
             uncached_tail: 0,
+            place: None,
         });
         match turn_unobserved(&provider, request).await {
             Ok(response) => Some((response.text, response.usage, model)),
@@ -5356,6 +5370,7 @@ impl Engine {
             effort: None,
             reasoning_summary: false,
             uncached_tail: 0,
+            place: None,
         });
         tracing::info!(provider = provider.id(), model = %model, "review turn: independent reviewer");
         let turn_started = std::time::Instant::now();
@@ -5814,6 +5829,7 @@ impl Engine {
             effort: self.config.effort,
             reasoning_summary: self.config.reasoning_summary,
             uncached_tail,
+            place: Some(state.place()),
         });
         tracing::info!(
             provider = provider.id(),
@@ -6036,6 +6052,7 @@ impl Engine {
             effort: None,
             reasoning_summary: false,
             uncached_tail: 0,
+            place: None,
         });
         tracing::info!(
             provider = provider.id(),

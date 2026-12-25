@@ -470,6 +470,7 @@ mod tests {
                     effort: None,
                     reasoning_summary: false,
                     uncached_tail: 0,
+                    place: None,
                 }),
                 tx,
             )
@@ -596,6 +597,7 @@ mod tests {
                     effort: None,
                     reasoning_summary: false,
                     uncached_tail: 0,
+                    place: None,
                 }),
                 tx,
             )
@@ -662,6 +664,7 @@ mod tests {
             effort: None,
             reasoning_summary: false,
             uncached_tail: 0,
+            place: None,
         })
     }
 
@@ -1025,6 +1028,7 @@ mod tests {
                 effort: None,
                 reasoning_summary: false,
                 uncached_tail: 0,
+                place: None,
             }))
             .await
             .unwrap();

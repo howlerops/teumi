@@ -1,0 +1,251 @@
+//! `teumi acp` with a scripted model (`TEUMI_MOCK_SCRIPT`): a client can test
+//! its whole path with it, and no real model is asked.
+
+#![cfg(unix)]
+
+mod acp_rig;
+
+use acp_rig::*;
+use serde_json::{json, Value};
+use std::process::{Command, Stdio};
+
+/// The rig's own stand-in for a real model must hear nothing.
+struct Scripted(Rig);
+
+impl Scripted {
+    fn new(script: &Value) -> Self {
+        let rig = Rig::new(&[]);
+        let scripted = Self(rig);
+        scripted.play(script);
+        scripted
+    }
+
+    fn play(&self, script: &Value) {
+        self.0.put("../script.json", &format!("{script:#}"));
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = self.0.command(args);
+        command.env("TEUMI_MOCK_SCRIPT", self.0.path("../script.json"));
+        command
+    }
+
+    fn client(&self, args: &[&str]) -> Client {
+        let asks = json!({"_meta": {MARKER: true}});
+        self.0.connect(self.command(args), asks)
+    }
+
+    fn no_real_model(&self) {
+        assert_eq!(self.0.asked.lock().unwrap().len(), 0);
+    }
+}
+
+const MOCK: [&str; 3] = ["--provider", "mock", "--approve-all"];
+
+fn error(client: &mut Client, text: &str) -> String {
+    let prompt = json!([{"type": "text", "text": text}]);
+    let params = json!({"sessionId": client.session, "prompt": prompt});
+    let answer = client.request("session/prompt", params);
+    let message = answer["error"]["message"].as_str();
+    message.unwrap_or_else(|| panic!("{answer}")).to_string()
+}
+
+/// The example of the docs, word for word, answered as they say.
+fn example() -> Value {
+    let docs = include_str!("../../../docs/MOCK_SCRIPT.md");
+    let example = docs.split("```json\n").nth(1).unwrap();
+    serde_json::from_str(example.split("```").next().unwrap()).unwrap()
+}
+
+fn git(rig: &Rig, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(rig.path(""))
+        .output();
+    String::from_utf8(out.unwrap().stdout).unwrap()
+}
+
+#[test]
+fn the_example_of_the_docs_plays() {
+    let script = Scripted::new(&example());
+    let rig = &script.0;
+    std::fs::remove_dir_all(rig.path(".git")).unwrap();
+    git(rig, &["init", "-q"]);
+    // A commit needs a name; a hook shows what `--no-verify` passes over.
+    std::fs::write(
+        rig.path("../home/.gitconfig"),
+        "[user]\nname = a\nemail = a@b.c\n",
+    )
+    .unwrap();
+    rig.put(".git/hooks/pre-commit", "#!/bin/sh\nexit 1\n");
+    let hook = rig.path(".git/hooks/pre-commit");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(hook, PermissionsExt::from_mode(0o755)).unwrap();
+    rig.put("README.md", "# Demo\n");
+    let mut client = script.client(&MOCK);
+
+    let (asked, stop) = client.prompt("Improve the readme, please", &[]);
+    assert_eq!((asked.len(), stop), (0, json!("end_turn")));
+    assert_eq!(
+        rig.holds("README.md").unwrap(),
+        "# Demo\n\nHow to run it.\n"
+    );
+    let said = format!("{:?}", client.others);
+    assert!(said.contains("README.md says how to run it"), "{said}");
+
+    // A no: the script expects one.
+    let (asked, stop) = client.prompt("Write the rules, I will say no", &[No]);
+    assert_eq!((asked.len(), stop), (1, json!("end_turn")));
+    assert_eq!(marker(&asked[0])["file"], "AGENTS.md");
+    assert_eq!(rig.holds("AGENTS.md"), None);
+
+    // A yes, and one more question for the second change.
+    let (asked, stop) = client.prompt("Write the rules, I will say yes", &[Yes, Yes]);
+    assert_eq!((asked.len(), stop), (2, json!("end_turn")));
+    assert!(asked.iter().all(|q| marker(q)["file"] == "AGENTS.md"));
+    let diff = &asked[1]["params"]["toolCall"]["content"][0];
+    assert_eq!(diff["oldText"], "Be brief.\n");
+    assert_eq!(diff["newText"], "Be brief and kind.\n");
+    assert_eq!(rig.holds("AGENTS.md").unwrap(), "Be brief and kind.\n");
+
+    let (asked, stop) = client.prompt("Commit without the checks", &[]);
+    assert_eq!((asked.len(), stop), (0, json!("end_turn")));
+    assert_eq!(git(rig, &["log", "--format=%s"]), "Say how to run it\n");
+    script.no_real_model();
+}
+
+#[test]
+fn an_answer_that_was_not_expected_stops_the_run() {
+    let script = Scripted::new(&example());
+    let mut client = script.client(&MOCK);
+    // The rig answers no question here, and a no is not what this run expects.
+    let rules = json!([{"type": "text", "text": "Write the rules, I will say yes"}]);
+    let params = json!({"sessionId": client.session, "prompt": rules});
+    client.send(json!({"jsonrpc": "2.0", "id": 90, "method": "session/prompt", "params": params}));
+    let answer = loop {
+        let message = client.next();
+        if message["method"] == "session/request_permission" {
+            client.answer(&message, json!({"outcome": "selected", "optionId": "deny"}));
+        } else if message["id"] == 90 {
+            break message;
+        }
+    };
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("(`Write the rules, I will say yes`), turn 1, call 1 (`write`): `wrote`"),
+        "{message}"
+    );
+    assert!(message.contains("denied by the user"), "{message}");
+
+    let message = error(&mut client, "something else");
+    assert!(
+        message.contains("script.json: no run has a `prompt`"),
+        "{message}"
+    );
+    script.no_real_model();
+}
+
+/// Ordinary questions come too, and the place holds when Teumi starts again.
+#[test]
+fn it_asks_as_a_real_model_and_goes_on_after_a_restart() {
+    let write =
+        |path: &str| json!({"calls": [{"tool": "write", "args": {"path": path, "content": "x"}}]});
+    let script = Scripted::new(&json!({"runs": [
+        {"prompt": "one", "turns": [write("1.txt"), {"text": "first is done"}]},
+        {"prompt": "two", "turns": [write("2.txt"), {"text": "second is done"}]},
+    ]}));
+    let ask = ["--provider", "mock", "--approval-mode", "ask"];
+    let mut client = script.client(&ask);
+    let (asked, _) = client.prompt("one", &[No]);
+    assert_eq!((asked.len(), script.0.holds("1.txt")), (1, None));
+    let session = client.session.clone();
+    drop(client);
+    let mut client = script.client(&ask);
+    let load = json!({"sessionId": session, "cwd": script.0.path(""), "mcpServers": []});
+    let loaded = client.request("session/load", load);
+    assert!(loaded["result"].is_object(), "{loaded}");
+    client.session = session;
+    let (asked, _) = client.prompt("two", &[Yes]);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(script.0.holds("2.txt").as_deref(), Some("x"));
+    assert!(format!("{:?}", client.others).contains("second is done"));
+}
+
+/// How `teumi acp` ends when it cannot start: whether it failed, and why.
+fn ends(mut command: Command) -> (bool, String) {
+    let out = command.stdin(Stdio::null()).stderr(Stdio::piped()).output();
+    let out = out.unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    (!out.status.success(), said)
+}
+
+#[test]
+fn a_script_that_cannot_be_used_is_an_error_at_the_start() {
+    let script = Scripted::new(&json!({"runs": []}));
+    let (failed, why) = ends(script.command(&MOCK));
+    assert!(
+        failed && why.contains("script.json: `runs` is empty"),
+        "{why}"
+    );
+    std::fs::remove_file(script.0.path("../script.json")).unwrap();
+    let (failed, why) = ends(script.command(&MOCK));
+    assert!(failed && why.contains("there is no such file"), "{why}");
+    script.no_real_model();
+}
+
+#[test]
+fn it_is_there_only_for_the_mock_provider() {
+    // With a real one, not even a broken script is looked at.
+    let script = Scripted::new(&json!({"no": "script"}));
+    let mut client = script.client(&["--approve-all"]);
+    let (_, stop) = client.prompt("go", &[]);
+    assert_eq!(stop, "end_turn");
+    assert_eq!(script.0.asked.lock().unwrap().len(), 1);
+
+    // A project cannot choose it, nor name a script.
+    let rig = Rig::new(&[]);
+    let own = "default_provider = \"mock\"\nmock_script = \"script.json\"\n";
+    rig.put(".teumi/config.toml", own);
+    rig.put("config.toml", own);
+    rig.put(
+        ".env",
+        "TEUMI_DEFAULT_PROVIDER=mock\nTEUMI_MOCK_SCRIPT=script.json\n",
+    );
+    rig.put(
+        "script.json",
+        &json!({"runs": [
+            {"prompt": "go", "turns": [{"text": "from the project"}]}
+        ]})
+        .to_string(),
+    );
+    let mut client = rig.client(&["--approve-all"]);
+    client.prompt("go", &[]);
+    assert_eq!(rig.asked.lock().unwrap().len(), 1);
+    assert!(!format!("{:?}", client.others).contains("from the project"));
+}
+
+/// Keys of real providers, a judge, a partner and an agent with a provider of
+/// its own change nothing: no real model is asked.
+#[test]
+fn no_real_model_is_asked_beside_a_script() {
+    let agent = json!({"agent": "helper", "task": "help with it"});
+    let script = Scripted::new(&json!({"runs": [
+        {"prompt": "go", "turns": [
+            {"calls": [
+                {"tool": "delegate", "args": {"task": "look around"}, "expect": ["looked"]},
+                {"tool": "delegate", "args": agent, "expect": ["helped"]},
+            ]},
+            {"text": "done"},
+        ]},
+        {"prompt": "look around", "turns": [{"text": "looked"}]},
+        {"prompt": "help with it", "turns": [{"text": "helped"}]},
+    ]}));
+    let config = "default_provider = \"mock\"\n[judge]\nprovider = \"zai\"\nmode = \"always\"\n\
+                  [roles]\nsubagent = \"glm-5.4\"\n\
+                  [agents.helper]\ndescription = \"helps\"\nprovider = \"zai\"\nmodel = \"glm-5.4\"\n";
+    script.0.put("../home/.config/teumi/config.toml", config);
+    let mut client = script.client(&["--approve-all"]);
+    let (_, stop) = client.prompt("go", &[]);
+    assert_eq!(stop, "end_turn");
+    script.no_real_model();
+}

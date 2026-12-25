@@ -148,6 +148,15 @@ impl Rig {
     }
 
     pub fn start(&self, args: &[&str], capabilities: Value, timeout: Option<&str>) -> Client {
+        let mut command = self.command(args);
+        if let Some(seconds) = timeout {
+            command.env("TEUMI_APPROVAL_TIMEOUT_SECS", seconds);
+        }
+        self.connect(command, capabilities)
+    }
+
+    /// `teumi acp`, not started yet.
+    pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_teumi"));
         // Nothing of the machine's own: no real key can be read or used.
         command.env_clear();
@@ -156,10 +165,7 @@ impl Rig {
                 command.env(name, value);
             }
         }
-        if let Some(seconds) = timeout {
-            command.env("TEUMI_APPROVAL_TIMEOUT_SECS", seconds);
-        }
-        let mut child = command
+        command
             .current_dir(self.path(""))
             .env("HOME", self.dir.path().join("home"))
             .env("ZAI_API_KEY", "made-up")
@@ -168,9 +174,12 @@ impl Rig {
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        command
+    }
+
+    pub fn connect(&self, mut command: Command, capabilities: Value) -> Client {
+        let mut child = command.spawn().unwrap();
         let (tell, lines) = std::sync::mpsc::channel();
         let out = BufReader::new(child.stdout.take().unwrap());
         std::thread::spawn(move || {

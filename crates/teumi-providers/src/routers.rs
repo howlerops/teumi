@@ -44,6 +44,7 @@ impl AsyncRouter for LlmJudgeRouter {
             effort: None,
             reasoning_summary: false,
             uncached_tail: 0,
+            place: None,
         };
         let response = match self.provider.turn(std::sync::Arc::new(request)).await {
             Ok(response) => response,

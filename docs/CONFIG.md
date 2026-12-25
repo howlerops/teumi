@@ -1081,6 +1081,7 @@ here is not read by `teumi`.
 | `TEUMI_CONFIG` | Config file or directory. See the top of this page. |
 | `TEUMI_DEFAULT_PROVIDER` | Overrides `default_provider`. |
 | `TEUMI_DEFAULT_MODEL` | Overrides `default_model`. |
+| `TEUMI_MOCK_SCRIPT` | Only with the provider `mock`: the script its model plays in place of the built-in demo, to test a program that runs Teumi. See [MOCK_SCRIPT.md](MOCK_SCRIPT.md). |
 | `TEUMI_MAX_INPUT_TOKENS` | Overrides `max_input_tokens`. |
 | `TEUMI_COMPRESS_OUTPUT` | `0`, `false`, `off` or `no` turns off trimming of command output; any other value turns it on. Overrides `[tools] compress_output`. |
 | `TEUMI_MAX_TOTAL_TOKENS` | Overrides `max_total_tokens`. |
