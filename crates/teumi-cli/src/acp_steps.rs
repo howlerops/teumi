@@ -44,6 +44,12 @@ impl Step {
         self
     }
 
+    /// The step as one on `path`: a sub-agent may work in a copy.
+    pub fn on(mut self, path: &Path) -> Self {
+        self.path = Some(path.to_path_buf());
+        self
+    }
+
     /// Its fields of an ACP `ToolCall` or `ToolCallUpdate`.
     pub fn put_into(&self, call: &mut Value) {
         call["title"] = json!(self.title);

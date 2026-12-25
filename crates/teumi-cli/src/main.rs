@@ -2139,6 +2139,8 @@ fn build_agent_opt(
         on_delta: sinks.on_delta,
         on_tool_event: sinks.on_tool_event,
         on_checkpoint: sinks.on_checkpoint,
+        // Only `teumi acp` turns it on, for a client that promises to ask.
+        ask_for_instructions: false,
         personas: Default::default(),
         role_prompt: String::new(),
         style: None,

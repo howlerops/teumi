@@ -880,6 +880,10 @@ impl ApprovalHold {
 pub struct ApprovalAsk<'a> {
     pub call: &'a ToolCall,
     pub agent: Option<&'a str>,
+    /// Set when the call would change a file that steers the agent
+    /// (`EngineConfig::ask_for_instructions`). Only a person may answer such a
+    /// question, each time, whatever was allowed before.
+    pub instructions: Option<&'a instructions::ProposedWrite>,
 }
 
 /// Why an interactive approver said no. The approver's signature returns a
@@ -892,6 +896,8 @@ pub enum ApprovalDenial {
     Denied,
     /// Nobody answered before the approval deadline.
     TimedOut,
+    /// Nobody was asked: the change cannot be shown.
+    NotShown,
 }
 
 thread_local! {
@@ -1301,6 +1307,10 @@ pub struct EngineConfig {
     /// drives providers through `turn_streaming` and forwards every delta;
     /// `None` uses the plain non-streaming path.
     pub on_delta: Option<Arc<DeltaSink>>,
+    /// The approver puts a write to `AGENTS.md` or `CLAUDE.md` before a person
+    /// each time it is asked (`ApprovalAsk::instructions`), so a run may ask.
+    /// Off: such a write is refused outside of `/init`. No setting turns it on.
+    pub ask_for_instructions: bool,
     /// Tool-activity sink (Phase-1d T0, additive): fired around every tool
     /// execution. `None` = silent.
     pub on_tool_event: Option<Arc<ToolActivitySink>>,
@@ -1557,6 +1567,7 @@ impl Default for EngineConfig {
             on_delta: None,
             on_tool_event: None,
             on_checkpoint: None,
+            ask_for_instructions: false,
             async_router: None,
             personas: Default::default(),
             role_prompt: String::new(),
@@ -1613,6 +1624,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("on_delta", &self.on_delta.is_some())
             .field("on_tool_event", &self.on_tool_event.is_some())
             .field("on_checkpoint", &self.on_checkpoint.is_some())
+            .field("ask_for_instructions", &self.ask_for_instructions)
             .field("async_router", &self.async_router.is_some())
             .field("personas", &self.personas.keys().collect::<Vec<_>>())
             .field("effort", &self.effort)

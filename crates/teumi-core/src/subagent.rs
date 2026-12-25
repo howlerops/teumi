@@ -1940,6 +1940,7 @@ fn user_approver(
         parent(&crate::ApprovalAsk {
             call: ask.call,
             agent: Some(agent.as_str()),
+            instructions: ask.instructions,
         })
     }))
 }
@@ -1968,6 +1969,7 @@ pub(crate) fn child_approver(
         parent(&crate::ApprovalAsk {
             call: ask.call,
             agent: Some(agent.as_str()),
+            instructions: ask.instructions,
         })
     }))
 }
@@ -2027,6 +2029,7 @@ pub(crate) fn child_config(
             rules: parent.approvals.rules.clone(),
         },
         approval_hold: parent.approval_hold.clone(),
+        ask_for_instructions: parent.ask_for_instructions,
         sandbox: parent.sandbox,
         hooks: parent.hooks.clone(),
         // What is left of the parent's cap when the child is spawned, not
@@ -3094,6 +3097,7 @@ mod approval_tests {
         let ask = ApprovalAsk {
             call: &call,
             agent: None,
+            instructions: None,
         };
         // Run 1 spawns the child.
         let run1 = crate::run_scope().begin(session);
@@ -3129,6 +3133,7 @@ mod approval_tests {
         let ask = ApprovalAsk {
             call: &call,
             agent: None,
+            instructions: None,
         };
         let session = uuid::Uuid::new_v4();
         let other = uuid::Uuid::new_v4();
