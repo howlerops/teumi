@@ -1,0 +1,154 @@
+"""Offline tests of bench.py: python3 evals/deepswe/test_bench.py (no Docker, no agent, no network)."""
+import argparse
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TMP = os.path.realpath(tempfile.mkdtemp(prefix="bench-test-"))
+os.environ["TEUMI_BENCH_DIR"] = os.path.join(TMP, "root")
+sys.path.insert(0, HERE)
+import bench  # noqa: E402
+
+# Runs `docker exec ... CONTAINER command` here instead, in the folder TEST_APP stands for /app.
+FAKE_DOCKER = """#!%s
+import os, subprocess, sys
+a = sys.argv[2:]
+cwd = os.environ["TEST_APP"]
+while a[0].startswith("-"):
+    if a[0] == "-w": cwd = a[1].replace("/app", cwd, 1); a = a[2:]
+    elif a[0] == "-e": k, v = a[1].split("=", 1); os.environ[k] = v; a = a[2:]
+    else: a = a[1:]
+os.chdir(cwd)
+if a[1] == "setsid": sys.exit(subprocess.run(a[3:], start_new_session=True).returncode)
+os.execvp(a[1], a[1:])
+"""
+
+
+def row(task, agent, outcome="solved", rnd=1, **kw):
+    r = dict(task=task, agent=agent, round=rnd, outcome=outcome, version="1.0.0", model="claude-opus-5-6", effort="high", seconds=600, asleep=0, files=3, added=10, removed=2,
+             graded=True, new=[5, 5], old=[7, 7], turns=9, tools=12, retries=0, compactions=0, input=1000, cache_write=0, cache_read=9000, output=500, usd=0.02)
+    return dict(r, **kw)
+
+
+class Bench(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(dir=TMP)
+
+    def put(self, name, rows):
+        bench.write(os.path.join(self.dir, name), "".join(json.dumps(r) + "\n" for r in rows))
+
+    def test_tasks_are_complete(self):
+        tasks = bench.load_tasks()
+        self.assertEqual(len(tasks), 24)
+        self.assertEqual(len({t["id"] for t in tasks}), 24)
+        for t in tasks:
+            self.assertIn(t["lang"], bench.SHIMS)
+            self.assertRegex(t["base"], r"^[0-9a-f]{40}$")
+        self.assertEqual(len({t["lang"] for t in tasks[:4]}), 4)
+
+    def test_every_agent_goes_first_equally_often(self):
+        orders = [bench.order(bench.AGENTS, 1, i) for i in range(12)]
+        for place in range(3):
+            for a in bench.AGENTS:
+                self.assertEqual(sum(o[place] == a for o in orders), 4)
+        self.assertNotEqual(bench.order(bench.AGENTS, 1, 0), bench.order(bench.AGENTS, 2, 0))
+
+    def test_reads_claude(self):
+        use = lambda i, n: {"type": "assistant", "message": {"id": i, "content": [{"type": "tool_use"}] * n}}
+        self.put("output.txt", [use("a", 1), use("a", 1), use("b", 0), {"type": "system", "subtype": "api_retry"},
+                                {"type": "result", "is_error": False, "result": "done", "modelUsage": {"claude-opus-5-6": {"inputTokens": 10, "outputTokens": 20, "cacheReadInputTokens": 30, "cacheCreationInputTokens": 40}}}])
+        m = bench.read_claude(self.dir)
+        self.assertEqual((m["turns"], m["tools"], m["retries"], m["input"], m["output"], m["cache_read"], m["cache_write"], m["finished"]), (2, 2, 1, 10, 20, 30, 40, True))
+        self.assertAlmostEqual(m["usd"], (10 * 4 + 40 * 5 + 30 * 0.2 + 20 * 20) / 1e6)
+
+    def test_reads_omp_with_its_helpers(self):
+        msg = {"message": {"role": "assistant", "model": "claude-opus-5-6", "usage": {"input": 5, "output": 2, "cacheRead": 3, "cacheWrite": 1}, "content": [{"type": "toolCall"}]}}
+        self.put("sessions/a.jsonl", [msg, {"message": {"role": "user"}}])
+        self.put("sessions/a/helper.jsonl", [msg])
+        self.put("output.txt", [{"type": "turn_end", "message": {"stopReason": "error", "errorMessage": "429 usage limit", "content": []}}])
+        m = bench.read_omp(self.dir)
+        self.assertEqual((m["turns"], m["tools"], m["input"], m["finished"]), (2, 2, 10, False))
+        self.assertTrue(bench.LIMIT.search(m["error"]))
+
+    def test_reads_teumi_and_counts_helpers_once(self):
+        use = lambda model, i, c: {"type": "usage", "model": model, "usage": {"input_tokens": i, "output_tokens": 1, "cached_input_tokens": c}}
+        self.put("sessions/teumi/1.jsonl", [{"type": "task", "text": bench.PROMPT[:60]}, use("claude-opus-5-6", 100, 80), use("subagent (delegate: claude-haiku-5-5)", 50, 0),
+                                          {"type": "message", "message": {"role": "assistant", "content": "All done.", "tool_calls": [{}, {}]}}, {"type": "turn_trace", "failure_label": "end_turn"}])
+        self.put("sessions/teumi/2.jsonl", [{"type": "task", "text": "help"}, use("claude-haiku-5-5", 50, 0)])
+        m = bench.read_teumi(self.dir)
+        self.assertEqual((m["input"], m["cache_read"], m["turns"], m["tools"], m["answer"], m["finished"]), (70, 80, 2, 2, "All done.", True))
+
+    def test_report_counts_only_tasks_everyone_had(self):
+        opts = argparse.Namespace(name="rep")
+        rows = [row("t1", a) for a in bench.AGENTS] + [row("t2", "omp", "not solved"), row("t2", "teumi", "usage limit")]
+        bench.write(bench.results_file(opts), "".join(json.dumps(r) + "\n" for r in rows))
+        bench.report(opts)
+        text = bench.tail(os.path.join(bench.ROOT, "rep", "summary.md"), 10 ** 5)
+        self.assertIn("| oh-my-pi 1.0.0 | 1 of 1 |", text)
+        self.assertIn("t2 (round 1)", text)
+        self.assertNotIn("usage limit", text)
+
+    def test_box_runs_in_the_container_and_nowhere_else(self):
+        app, bin_ = os.path.join(self.dir, "app"), os.path.join(self.dir, "bin")
+        os.makedirs(os.path.join(app, "sub"))
+        os.makedirs(bin_)
+        bench.write(os.path.join(bin_, "docker"), FAKE_DOCKER % sys.executable)
+        os.chmod(os.path.join(bin_, "docker"), stat.S_IRWXU)
+        old = os.environ["PATH"]
+        os.environ.update(PATH=bin_ + os.pathsep + old, TEST_APP=app)
+        box = bench.Box("c", app, os.path.join(self.dir, "box.jsonl"))
+        try:
+            script = os.path.join(self.dir, "box")
+            bench.write(script, bench.BOX % (sys.executable, box.port, box.token))
+            run = lambda *a, **kw: subprocess.run([sys.executable, script, *a], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, **kw)
+            p = run("sh", "-c", "pwd; echo bad >&2; exit 7", cwd=os.path.join(app, "sub"), stdin=subprocess.DEVNULL)
+            self.assertEqual((p.returncode, p.stdout.decode().strip(), p.stderr.decode().strip()), (7, os.path.join(app, "sub"), "bad"))
+            self.assertEqual(run("cat", input=b"x" * 200000, cwd=app).stdout, b"x" * 200000)
+            self.assertEqual(run("echo a | tr a b", cwd=app, stdin=subprocess.DEVNULL).stdout, b"b\n")
+            env = dict(os.environ, GOFLAGS="-v", GO_TOKEN="no", ANTHROPIC_API_KEY="no")
+            seen = [bench.PASS_ENV.match(k) and not bench.SECRET.search(k) for k in ("GOFLAGS", "GO_TOKEN", "ANTHROPIC_API_KEY", "PATH")]
+            self.assertEqual([bool(x) for x in seen], [True, False, False, False])
+            self.assertEqual(run("sh", "-c", "echo $GOFLAGS", cwd=app, env=env, stdin=subprocess.DEVNULL).stdout, b"-v\n")
+            wrong = os.path.join(self.dir, "wrong")
+            bench.write(wrong, bench.BOX % (sys.executable, box.port, "guess"))
+            self.assertNotEqual(subprocess.run([sys.executable, wrong, "echo", "x"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=app, stdin=subprocess.DEVNULL).returncode, 0)
+            mark = os.path.join(app, "late")
+            slow = subprocess.Popen([sys.executable, script, "sh", "-c", "sleep 4; touch late"], cwd=app, stdin=subprocess.DEVNULL)
+            time.sleep(1)
+            slow.kill()
+            slow.wait()
+            time.sleep(4.5)
+            self.assertFalse(os.path.exists(mark), "a command the agent gave up on must end in the container too")
+        finally:
+            box.close()
+            os.environ["PATH"] = old
+
+    def test_the_mac_fence_reads_right(self):
+        was = bench.MAC
+        bench.MAC = True
+        try:
+            cmd = bench.fence(self.dir, "/Users/a b", ["/Users/a b/.claude"])
+            text = bench.tail(cmd[2], 10 ** 5)
+        finally:
+            bench.MAC = was
+        self.assertEqual(cmd[:2], ["/usr/bin/sandbox-exec", "-f"])
+        rules = text.splitlines()
+        self.assertLess(rules.index("(deny file-write*)"), rules.index('(allow file-write* (subpath "/Users/a b/.claude"))'))
+        self.assertTrue(rules[rules.index("(deny file-write*)") + 1].startswith("(allow"))
+        self.assertIn('(deny file-read* file-write* (subpath "%s"))' % os.path.realpath(bench.SUITE), rules)
+        self.assertEqual(text.count("("), text.count(")"))
+
+    def test_no_secret_word_is_ever_written_down(self):
+        source = bench.tail(os.path.join(HERE, "bench.py"), 10 ** 6)
+        self.assertEqual(re.findall(r"environ(?:\.get\(|\[)[\"'][A-Z_]*(?:KEY|TOKEN)[A-Z_]*", source), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

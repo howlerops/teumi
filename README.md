@@ -808,6 +808,8 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
 **Results and methodology:** [evals/PERFORMANCE.md](evals/PERFORMANCE.md) covers the head-to-head eval against
 oh-my-pi (same model, 42 tasks across JS/TS/Rust/Go, hidden tests, ×3 repeats), the feature ablations, and per-tool
 harness overhead on a 50k-file repo. The runner and task generators are in `evals/cross-harness/`.
+[evals/deepswe](evals/deepswe/README.md) is a kit you run yourself: Teumi, oh-my-pi and Claude Code on the same long
+code changes from DeepSWE, scored by its hidden tests.
 
 `teumi bench` compares models on a fixed task suite. `--list` prints the curated free-tier
 model list. `teumi eval` scores verifier-checked mini-swe tasks (see `evals/mini_swe.toml`).
@@ -888,7 +890,7 @@ cloud/                    Cloudflare bridge (Worker and Durable Objects), and th
 e2e/                      local end-to-end chain: serve, bridge, web app
 spikes/                   measurements behind the client decisions (nsh-tui, nsh-web)
 docs/                     PROTOCOL_V2.md, PORTAL.md, CONFIG.md, SECURITY_PLAN.md, remote-control.md
-evals/                    mini-swe eval suite; cross-harness/ runner; PERFORMANCE.md results
+evals/                    mini-swe eval suite; cross-harness/ runner; deepswe/ kit; PERFORMANCE.md results
 scripts/                  Terminal-Bench adapter (tb), dev helpers
 packaging/                Homebrew formula
 ```
