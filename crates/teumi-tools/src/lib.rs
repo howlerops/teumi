@@ -21,6 +21,7 @@
 mod bash;
 mod board;
 mod common;
+pub use common::is_inside;
 pub mod compress;
 mod delegate;
 mod diagnostics;

@@ -11,6 +11,10 @@
 //!   here is an error (-32002)
 //! - `mcpServers` of both → MCP servers (stdio, HTTP, SSE) for that session
 //!   alone, next to those of the config ([`acp_servers`])
+//! - `session/set_mode` and `session/set_config_option` → the session's mode,
+//!   model and effort from the next step on, also in a prompt that is running
+//!   (see [`crate::acp_settings`]); told as `current_mode_update` and
+//!   `config_option_update`
 //! - `session/close` → stops the session's prompt and its MCP servers
 //! - `session/prompt` → runs the engine in the session. An unknown `sessionId` is a JSON-RPC error (-32602).
 //! - `session/cancel` (notification) → aborts the running prompt; the
@@ -36,6 +40,7 @@
 
 use crate::acp_changes::{self, change_ahead, change_then, held_before, Changes, FileChange};
 use crate::acp_plan::Plan;
+use crate::acp_settings::Settings;
 use crate::acp_steps::{Step, Steps};
 use crate::mcp_lineup::McpStart;
 use crate::{
@@ -273,8 +278,12 @@ pub fn route_initialize(params: &Value) -> Value {
 
 /// The answer to `session/new` and `session/load`. A load does not need the id
 /// that the client sent; clients of before read it.
-pub fn load_session_result(session_id: &str) -> Value {
-    json!({"sessionId": session_id})
+fn session_result(session_id: &str, settings: &Settings, engine: &teumi_core::Engine) -> Value {
+    json!({
+        "sessionId": session_id,
+        "modes": settings.modes(engine),
+        "configOptions": settings.options(engine)
+    })
 }
 
 /// Validate a session/load request: returns the id to load, which is that of a
@@ -918,6 +927,18 @@ struct AcSession {
     engine: teumi_core::Engine,
     /// The plan between two prompts. A running one has it.
     plan: Plan,
+    /// What the client changed. The engine is under it.
+    settings: Settings,
+    /// Its first prompt got somewhere, so it is saved.
+    said: bool,
+}
+
+impl AcSession {
+    fn save_settings(&mut self) {
+        if self.said {
+            self.settings.save(&self.engine, self.id);
+        }
+    }
 }
 
 /// The prompt run the loop is waiting on.
@@ -975,13 +996,18 @@ impl Server {
             Err(why) => return self.reply_err(id, -32602, &why),
         };
         let session = SessionId::new_v4();
-        let engine = session_engine(&self.base, cwd, servers);
+        let mut engine = session_engine(&self.base, cwd, servers);
+        let mut settings = Settings::default();
+        settings.rule(&mut engine);
         let acp = session.to_string();
-        self.reply(json_response(id, load_session_result(&acp)));
+        let result = session_result(&acp, &settings, &engine);
+        self.reply(json_response(id, result));
         let entry = AcSession {
             id: session,
             engine,
             plan: Plan::default(),
+            settings,
+            said: false,
         };
         self.sessions.insert(acp, entry);
     }
@@ -1024,17 +1050,24 @@ impl Server {
         for line in replay_lines(&events, &acp, Steps::of(&engine)) {
             self.reply(line);
         }
-        self.reply(json_response(id, load_session_result(&acp)));
+        // One of this process goes on with what the client changed in it.
+        let before = self.sessions.get(&acp).map(|s| s.settings.clone());
+        let mut settings = before.unwrap_or_default();
+        settings.rule(&mut engine);
         // It asks as it did before, unless this run was told otherwise.
         let saved = self.base.store.saved_approval_mode(session);
         if let Some(saved) = saved.filter(|_| !self.mode_flagged) {
             let approvals = &mut engine.config.approvals;
             approvals.mode = approvals.mode.stricter(saved);
         }
+        let result = session_result(&acp, &settings, &engine);
+        self.reply(json_response(id, result));
         let entry = AcSession {
             id: session,
             engine,
             plan: Plan::of(&events),
+            settings,
+            said: !events.is_empty(),
         };
         self.sessions.insert(acp, entry);
     }
@@ -1070,6 +1103,17 @@ impl Server {
             }
             "session/load" => self.load_session(id, &params).await,
             "session/new" => self.new_session(id, &params),
+            "session/set_mode" => match self.set(&params, "mode", &params["modeId"]) {
+                Ok(_) => self.reply(json_response(id, json!({}))),
+                Err(why) => self.reply_err(id, -32602, &why),
+            },
+            "session/set_config_option" => {
+                let option = params["configId"].as_str().unwrap_or_default();
+                match self.set(&params, option, &params["value"]) {
+                    Ok(all) => self.reply(json_response(id, json!({"configOptions": all}))),
+                    Err(why) => self.reply_err(id, -32602, &why),
+                }
+            }
             "session/close" => {
                 let session_id = params.get("sessionId").and_then(Value::as_str);
                 let session_id = session_id.unwrap_or_default();
@@ -1093,6 +1137,26 @@ impl Server {
                 }
             }
         }
+    }
+
+    /// Changes one setting of a session, for a running prompt as well, and
+    /// tells the client. The answer is all of the session's options.
+    fn set(&mut self, params: &Value, option: &str, value: &Value) -> Result<Value, String> {
+        let session_id = params["sessionId"].as_str().unwrap_or_default();
+        let session = self.sessions.get_mut(session_id);
+        let session = session.ok_or_else(|| format!("unknown sessionId: {session_id}"))?;
+        let (settings, engine) = (&mut session.settings, &session.engine);
+        settings.set_option(engine, option, value)?;
+        let mode = (option == "mode").then(|| settings.mode_id(engine));
+        let options = settings.options(engine);
+        session.save_settings();
+        if let Some(mode) = mode {
+            let update = json!({"sessionUpdate": "current_mode_update", "currentModeId": mode});
+            self.reply(update_notification(session_id, update).to_string());
+        }
+        let update = json!({"sessionUpdate": "config_option_update", "configOptions": options});
+        self.reply(update_notification(session_id, update).to_string());
+        Ok(options)
     }
 
     fn prompt(&mut self, id: Option<Value>, params: &Value) {
@@ -1145,6 +1209,10 @@ impl Server {
         };
         match event {
             RunEvent::Update { run, update } if run == running.run => {
+                if let Some(session) = self.sessions.get_mut(&running.session_id) {
+                    session.said = true;
+                    session.save_settings();
+                }
                 let (session, tools) = (&running.session_id, &mut running.tools);
                 let mut lines = tools.moved_on(session, &update);
                 lines.extend(update_to_line(&update, session, tools));
@@ -1230,6 +1298,8 @@ impl Server {
     fn keep_plan(&mut self, running: &mut Running) {
         if let Some(session) = self.sessions.get_mut(&running.session_id) {
             session.plan = std::mem::take(&mut running.tools.plan).at_rest();
+            session.said = true;
+            session.save_settings();
         }
     }
 
@@ -1367,6 +1437,8 @@ fn json_error(id: Option<Value>, code: i64, message: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod settings;
+
     use super::*;
     use std::future::Future;
     use std::pin::Pin;
@@ -1419,7 +1491,6 @@ mod tests {
     fn load_session_parses_and_advertises() {
         let result = route_initialize(&json!({}));
         assert_eq!(result["agentCapabilities"]["loadSession"], true);
-        assert_eq!(load_session_result("abc"), json!({"sessionId": "abc"}));
         assert_eq!(
             session_load_id(&json!({"sessionId": "abc"})),
             Some("abc".into())
@@ -1730,9 +1801,18 @@ mod tests {
         launch_dir: &std::path::Path,
         mode: ApprovalMode,
     ) -> Harness {
+        let engine = |sinks| test_engine(provider, sinks, tools, mode);
+        spawn_engine(engine, launch_dir, true)
+    }
+
+    fn spawn_engine(
+        engine: impl FnOnce(AgentSinks) -> teumi_core::Engine,
+        launch_dir: &std::path::Path,
+        mode_flagged: bool,
+    ) -> Harness {
         use tokio::io::AsyncBufReadExt as _;
         let (hub, events) = AcpHub::new();
-        let engine = test_engine(provider, hub.sinks(), tools, mode);
+        let engine = engine(hub.sinks());
         let (to_server, server_in) = tokio::io::duplex(1 << 16);
         let (server_out, from_server) = tokio::io::duplex(1 << 16);
         // The server task is detached: each test ends by closing its input or cancelling.
@@ -1743,7 +1823,7 @@ mod tests {
             launch_dir.to_path_buf(),
             hub,
             events,
-            true,
+            mode_flagged,
         ));
         Harness {
             to_server,

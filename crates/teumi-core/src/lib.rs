@@ -887,6 +887,82 @@ impl ApprovalHold {
     }
 }
 
+/// What the owner of an engine changes in a session whose run may be going on:
+/// the run and its sub-agents see it from their next step on. What was not
+/// changed is as the config says. `teumi acp` gives each session its own; for
+/// every other engine nothing is ever set here.
+#[derive(Clone, Debug, Default)]
+pub struct LiveSettings(Arc<std::sync::Mutex<Changed>>);
+
+#[derive(Clone, Debug, Default)]
+struct Changed {
+    mode: Option<(ApprovalMode, Phase)>,
+    effort: Option<Option<Effort>>,
+    model: Option<PinnedSelector>,
+}
+
+impl LiveSettings {
+    fn changed(&self) -> std::sync::MutexGuard<'_, Changed> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_mode(&self, mode: ApprovalMode, phase: Phase) {
+        self.changed().mode = Some((mode, phase));
+    }
+
+    /// `None` is the provider's own default.
+    pub fn set_effort(&self, effort: Option<Effort>) {
+        self.changed().effort = Some(effort);
+    }
+
+    /// The model every turn takes from now on; `None` goes back to the
+    /// engine's own choice.
+    pub fn set_model(&self, model: Option<PinnedSelector>) {
+        self.changed().model = model;
+    }
+
+    pub fn mode(&self) -> Option<(ApprovalMode, Phase)> {
+        self.changed().mode
+    }
+
+    pub fn effort(&self) -> Option<Option<Effort>> {
+        self.changed().effort
+    }
+
+    pub fn model(&self) -> Option<PinnedSelector> {
+        self.changed().model.clone()
+    }
+}
+
+/// The engine's own selector until a model is set in [`LiveSettings`].
+pub struct LiveSelector {
+    pub base: Arc<dyn ModelSelector>,
+    pub live: LiveSettings,
+}
+
+impl ModelSelector for LiveSelector {
+    fn select(&self, req: &SelectRequest) -> ModelChoice {
+        match self.live.model() {
+            Some(picked) => picked.select(req),
+            None => self.base.select(req),
+        }
+    }
+
+    fn pinned(&self) -> bool {
+        match self.live.model() {
+            Some(picked) => picked.pinned(),
+            None => self.base.pinned(),
+        }
+    }
+
+    fn fixed(&self) -> Option<(String, String)> {
+        match self.live.model() {
+            Some(picked) => picked.fixed(),
+            None => self.base.fixed(),
+        }
+    }
+}
+
 /// One approval question: the pending call plus WHO is asking. `agent` is
 /// `None` for the top-level run and `Some(label)` for a delegated child (the
 /// same label the swarm rows use, e.g. `delegate` or `persona`). Clients show
@@ -1196,6 +1272,9 @@ pub struct EngineConfig {
     /// While this switch is on, yolo asks (see [`ApprovalHold`]). Shared
     /// with running turns and with sub-agents. Off by default.
     pub approval_hold: ApprovalHold,
+    /// What was changed while the session goes on (see [`LiveSettings`]).
+    /// Shared with running turns and with sub-agents. Empty by default.
+    pub live: LiveSettings,
     /// USD spend cap for the run (Phase-1b A3, additive). Cost is computed
     /// per turn from provider-reported usage via [`Self::price_lookup`].
     /// `None` (default) = unlimited.
@@ -1529,13 +1608,30 @@ impl EngineConfig {
 }
 
 impl EngineConfig {
-    /// The approval mode in force now: the configured one, except that yolo
-    /// is Ask while [`Self::approval_hold`] is on.
-    pub fn approval_mode(&self) -> ApprovalMode {
-        match self.approvals.mode {
-            ApprovalMode::ApproveAll if self.approval_hold.is_on() => ApprovalMode::Ask,
-            mode => mode,
+    /// The approval mode and the phase in force now, as one was set with the
+    /// other: those of [`Self::live`], else the configured ones, except that
+    /// yolo is Ask while [`Self::approval_hold`] is on.
+    pub fn mode_and_phase(&self) -> (ApprovalMode, Phase) {
+        let live = self.live.mode();
+        match live.unwrap_or((self.approvals.mode, self.phase)) {
+            (ApprovalMode::ApproveAll, phase) if self.approval_hold.is_on() => {
+                (ApprovalMode::Ask, phase)
+            }
+            both => both,
         }
+    }
+
+    pub fn approval_mode(&self) -> ApprovalMode {
+        self.mode_and_phase().0
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.mode_and_phase().1
+    }
+
+    /// The reasoning effort in force now.
+    pub fn effort(&self) -> Option<Effort> {
+        self.live.effort().unwrap_or(self.effort)
     }
 }
 
@@ -1554,6 +1650,7 @@ impl Default for EngineConfig {
             memory_root: None,
             approvals: ApprovalPolicy::default(),
             approval_hold: ApprovalHold::default(),
+            live: LiveSettings::default(),
             max_cost_usd: None,
             price_lookup: None,
             provider_lookup: None,

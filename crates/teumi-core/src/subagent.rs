@@ -2029,6 +2029,7 @@ pub(crate) fn child_config(
             rules: parent.approvals.rules.clone(),
         },
         approval_hold: parent.approval_hold.clone(),
+        live: parent.live.clone(),
         ask_for_instructions: parent.ask_for_instructions,
         guard_instructions: parent.guard_instructions,
         sandbox: parent.sandbox,
@@ -2714,6 +2715,30 @@ mod tests {
         assert_eq!(child.effort, Some(crate::Effort::Low));
         parent.effort = None;
         assert_eq!(child_config(&parent, None, None, 1_000, None).effort, None);
+    }
+
+    /// What is changed while a run goes on reaches its sub-agents too, and
+    /// with nothing changed the config is all there is.
+    #[test]
+    fn child_follows_what_is_changed_in_the_session() {
+        use crate::{ApprovalMode, Effort, Phase};
+        let mut parent = strict_parent_config();
+        parent.approvals.mode = ApprovalMode::ApproveAll;
+        parent.effort = Some(Effort::Low);
+        let child = child_config(&parent, None, None, 1_000, None);
+        let now = |config: &EngineConfig| (config.approval_mode(), config.phase(), config.effort());
+        let built = (ApprovalMode::ApproveAll, Phase::Build, Some(Effort::Low));
+        assert_eq!((now(&parent), now(&child)), (built, built));
+
+        parent.live.set_mode(ApprovalMode::Ask, Phase::Plan);
+        parent.live.set_effort(None);
+        let changed = (ApprovalMode::Ask, Phase::Plan, None);
+        assert_eq!((now(&parent), now(&child)), (changed, changed));
+
+        // The hold still turns a yolo into questions.
+        parent.live.set_mode(ApprovalMode::ApproveAll, Phase::Build);
+        parent.approval_hold.set(true);
+        assert_eq!(child.approval_mode(), ApprovalMode::Ask);
     }
 
     /// H7b: a sub-agent inherits the parent's reasoning-summary opt-in.
