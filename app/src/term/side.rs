@@ -29,21 +29,27 @@ fn title(text: &str) -> Row {
 
 /// `running`: the turn still does. A step without a result in one that was
 /// stopped does not go on.
-fn entry(event: &ToolEvent, running: bool, spinner: &str, elapsed: &str) -> Row {
+fn entry(event: &ToolEvent, running: bool, spinner: &str) -> Row {
     let (verb, what) = step_words(event);
     if !event.done && !running {
         return row([t("\u{25a0} ").muted(), t(format!("{verb} {what}")).muted()]);
     }
     if !event.done {
         return row([t(format!("{spinner} ")).gold(), t(format!("{verb} ")).bold(), t(what)])
-            .right([t(elapsed).ink(Ink::Faint)]);
+            .right([talk::step_end(event)]);
     }
     let mark = if step_failed(event) {
         t("\u{2717} ").ink(Ink::Bad)
     } else {
         t("\u{2713} ").ink(Ink::Good)
     };
-    row([mark, t(format!("{verb} {what}"))])
+    let row = row([mark, t(format!("{verb} {what}"))]);
+    // How it went wrong, and how much a change is; the rest is on ctrl+t.
+    if step_failed(event) || !event.files.is_empty() {
+        row.right([talk::step_end(event)])
+    } else {
+        row
+    }
 }
 
 /// The tail of `rows`, with a count of what was cut.
@@ -129,7 +135,7 @@ pub fn rows(scene: &Scene, files: &[FileChange], cols: usize, rows: usize) -> Ve
     let (done, now): (Vec<&ToolEvent>, Vec<&ToolEvent>) = committed
         .chain(s.live_tools.iter().filter(|event| !talk::asked(s, event)))
         .partition(|event| event.done);
-    let show = |event: &&ToolEvent| entry(event, s.running, scene.spinner, &scene.elapsed);
+    let show = |event: &&ToolEvent| entry(event, s.running, scene.spinner);
 
     let mut top: Vec<Vec<Row>> = Vec::new();
     let plan = turn.iter().rev().find_map(|row| match &row.entry {
@@ -183,4 +189,35 @@ pub fn rows(scene: &Scene, files: &[FileChange], cols: usize, rows: usize) -> Ve
     }
     out.extend(totals);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_says_how_it_failed_and_how_much_it_changed() {
+        let event = |name: &str| ToolEvent {
+            name: name.into(),
+            title: Some("a.js".into()),
+            done: true,
+            ..ToolEvent::default()
+        };
+        let text = |event: &ToolEvent| {
+            let row = entry(event, false, "*");
+            (row.left.iter().map(|run| run.text.as_str()).collect::<String>(), row.right)
+        };
+        let failed = ToolEvent { exit: Some(2), ..event("bash") };
+        let (left, right) = text(&failed);
+        assert_eq!((left.as_str(), right[0].text.as_str()), ("\u{2717} Ran a.js", "exit 2"));
+        let change = FileChange { path: "a.js".into(), added: 2, removed: 1 };
+        let (left, right) = text(&ToolEvent { files: vec![change], ..event("edit") });
+        assert_eq!(
+            (left.as_str(), right[0].text.as_str()),
+            ("\u{2713} Changed a.js", "+2 \u{2212}1")
+        );
+        let (left, _) = text(&ToolEvent { is_error: true, ..event("edit") });
+        assert_eq!(left, "\u{2717} Couldn't change a.js");
+        assert!(text(&event("read")).1.is_empty());
+    }
 }

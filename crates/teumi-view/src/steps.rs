@@ -1,6 +1,6 @@
 //! What a turn did, in plain words: one step per tool call (`Read
-//! src/a.rs`), a finished group as one line (`5 steps in 1.3s: 2 commands,
-//! 2 files read, 1 changed`) and the files it changed with their counts.
+//! src/a.rs`), a finished group as one line (`5 steps, 1 failed: 2
+//! commands, 2 files read`) and the files it changed with their counts.
 
 use crate::{approval_summary, tool_duration, ToolEvent};
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,27 @@ fn verbs(name: &str) -> Option<(&'static str, &'static str)> {
         "remember" => ("Remembering", "Remembered"),
         _ => return None,
     })
+}
+
+/// The verb of a call that reported an error, where that means nothing was
+/// done. A command that failed did run.
+fn tried(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "read" | "read_minified" => "read",
+        "edit" | "edit_lines" | "replace" => "change",
+        "write" => "write",
+        "webfetch" => "open",
+        _ => return None,
+    })
+}
+
+/// Whether the user said no to the call, which is no failure of it.
+fn refused(event: &ToolEvent) -> bool {
+    event.is_error
+        && event
+            .output
+            .iter()
+            .any(|line| line.contains("denied by the user"))
 }
 
 /// The most of a call [`step_title`] shows. A longer one ends with how many
@@ -131,8 +152,14 @@ pub fn step_words(event: &ToolEvent) -> (String, String) {
     } else {
         what
     };
-    let verb = if event.done { over } else { now };
-    (verb.to_string(), what)
+    // Words that say it was done would be wrong for a call that did nothing.
+    let verb = match (event.done, event.is_error, tried(&event.name)) {
+        (false, ..) => now.to_string(),
+        (true, true, Some(verb)) if refused(event) => format!("Didn't {verb}"),
+        (true, true, Some(verb)) => format!("Couldn't {verb}"),
+        _ => over.to_string(),
+    };
+    (verb, what)
 }
 
 /// What came of a finished step, in two or three words: `4 matches`, `9
@@ -145,7 +172,11 @@ pub fn step_result(event: &ToolEvent) -> String {
         return format!("exit {code}");
     }
     if event.is_error {
-        return "didn't work".into();
+        // Its words say it already (`Couldn't change src/a.rs`).
+        return match tried(&event.name) {
+            Some(_) => String::new(),
+            None => "didn't work".into(),
+        };
     }
     let count = |n: u32, one: &str, many: &str| match n {
         1 => format!("1 {one}"),
@@ -170,21 +201,15 @@ pub fn step_result(event: &ToolEvent) -> String {
     }
 }
 
-/// A group of steps as one line: `5 steps in 1.3s: 2 commands, 2 files
-/// read, 1 changed`. What failed is counted last.
-pub fn steps_line(events: &[&ToolEvent]) -> String {
+/// A group of steps as one line in three parts: `5 steps`, `, 1 failed` (or
+/// nothing) and `: 2 commands, 2 files read`. What failed stands before the
+/// rest, so a narrow window doesn't cut it off.
+pub fn steps_line(events: &[&ToolEvent]) -> [String; 3] {
     let mut counts: std::collections::BTreeMap<Kind, usize> = Default::default();
-    // Your no is not a failure of the step.
-    let refused = |event: &ToolEvent| {
-        event.is_error
-            && event
-                .output
-                .iter()
-                .any(|line| line.contains("denied by the user"))
-    };
     for event in events.iter().filter(|event| !refused(event)) {
-        // A change that failed changed nothing.
-        if kind(&event.name) != Kind::Changed || !step_failed(event) {
+        // A file that wasn't read or changed is none of those.
+        let nothing = event.is_error && tried(&event.name).is_some();
+        if !nothing {
             *counts.entry(kind(&event.name)).or_default() += 1;
         }
     }
@@ -210,9 +235,6 @@ pub fn steps_line(events: &[&ToolEvent]) -> String {
         .collect();
     let no = events.iter().filter(|event| refused(event)).count();
     let failed = events.iter().filter(|event| step_failed(event)).count() - no;
-    if failed > 0 {
-        parts.push(format!("{failed} failed"));
-    }
     match no {
         0 => {}
         1 if events.len() == 1 => parts.push("you said no".into()),
@@ -222,13 +244,15 @@ pub fn steps_line(events: &[&ToolEvent]) -> String {
         1 => "1 step".to_string(),
         n => format!("{n} steps"),
     };
-    let ms: u64 = events.iter().filter_map(|event| event.ms).sum();
-    let time = if ms >= 100 {
-        format!(" in {}", tool_duration(ms))
-    } else {
-        String::new()
+    let failed = match failed {
+        0 => String::new(),
+        n => format!(", {n} failed"),
     };
-    format!("{steps}{time}: {}", parts.join(", "))
+    let rest = match parts.is_empty() {
+        true => String::new(),
+        false => format!(": {}", parts.join(", ")),
+    };
+    [steps, failed, rest]
 }
 
 /// The files `events` changed, each once, in the order they came.
@@ -250,8 +274,8 @@ pub fn files_changed<'a>(events: impl IntoIterator<Item = &'a ToolEvent>) -> Vec
     out
 }
 
-/// The lines that differ between two texts once their common start and end
-/// are taken off.
+/// How many lines a change adds and removes. A line that only moved past
+/// others counts once on each side; lines that stay are not counted.
 fn lines_changed(old: &str, new: &str) -> (u32, u32) {
     let (old, new): (Vec<_>, Vec<_>) = (old.lines().collect(), new.lines().collect());
     let start = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
@@ -261,10 +285,26 @@ fn lines_changed(old: &str, new: &str) -> (u32, u32) {
         .zip(new[start..].iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
-    (
-        (new.len() - start - end) as u32,
-        (old.len() - start - end) as u32,
-    )
+    let (old, new) = (&old[start..old.len() - end], &new[start..new.len() - end]);
+    // The longest run of lines both have, in order. A huge change is not
+    // worth the time: there all lines between its ends count.
+    let mut kept = 0;
+    if old.len().saturating_mul(new.len()) <= 250_000 {
+        let mut row = vec![0usize; new.len() + 1];
+        for a in old {
+            let mut before = 0;
+            for (n, b) in new.iter().enumerate() {
+                let here = if a == b {
+                    before + 1
+                } else {
+                    row[n].max(row[n + 1])
+                };
+                before = std::mem::replace(&mut row[n + 1], here);
+            }
+        }
+        kept = row[new.len()];
+    }
+    ((new.len() - kept) as u32, (old.len() - kept) as u32)
 }
 
 /// What an `edit`, `edit_lines` or `write` call changes, from its arguments.
@@ -407,13 +447,48 @@ mod tests {
         for (event, ms) in events.iter_mut().zip([600, 700, 0, 0, 0]) {
             event.ms = Some(ms);
         }
-        let line = |events: &[ToolEvent]| steps_line(&events.iter().collect::<Vec<_>>());
+        let line = |events: &[ToolEvent]| steps_line(&events.iter().collect::<Vec<_>>()).concat();
+        // No time: that of the steps alone reads as the turn's.
         assert_eq!(
             line(&events),
-            "5 steps in 1.3s: 2 commands, 2 files read, 1 changed"
+            "5 steps: 2 commands, 2 files read, 1 changed"
         );
         events[0].exit = Some(1);
-        assert_eq!(line(&events[..1]), "1 step in 600ms: 1 command, 1 failed");
+        assert_eq!(line(&events[..1]), "1 step, 1 failed: 1 command");
+        // What was not read or changed is only counted as failed.
+        events[2].is_error = true;
+        events[4].is_error = true;
+        assert_eq!(line(&events), "5 steps, 3 failed: 2 commands, 1 file read");
+        assert_eq!(line(&events[4..]), "1 step, 1 failed");
+    }
+
+    #[test]
+    fn a_call_that_did_nothing_does_not_say_it_did() {
+        let mut edit = event("edit", "a.js");
+        edit.is_error = true;
+        assert_eq!(step_words(&edit).0, "Couldn't change");
+        edit.output = vec!["denied by the user".into()];
+        assert_eq!(step_words(&edit).0, "Didn't change");
+        // A command that failed did run.
+        let mut run = event("bash", "npm test");
+        run.is_error = true;
+        assert_eq!(step_words(&run).0, "Ran");
+    }
+
+    #[test]
+    fn lines_that_stay_are_not_counted_as_changed() {
+        // Two lines move past one that stays.
+        assert_eq!(lines_changed("a\nb\nc", "c\nb\na"), (2, 2));
+        assert_eq!(
+            lines_changed("push\ncheck\nfilter", "filter\ncheck\npush"),
+            (2, 2)
+        );
+        assert_eq!(lines_changed("a\nb\nc", "a\nc"), (0, 1));
+        assert_eq!(lines_changed("", "a\nb"), (2, 0));
+        assert_eq!(lines_changed("same", "same"), (0, 0));
+        // Too much to compare line by line.
+        let (old, new) = ("a\n".repeat(900), "b\n".repeat(901));
+        assert_eq!(lines_changed(&old, &new), (901, 900));
     }
 
     #[test]

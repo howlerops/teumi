@@ -124,12 +124,29 @@ fn step(at: &At, event: &ToolEvent, spinner: &str) -> Row {
     } else {
         (t("\u{2713} ").ink(Ink::Good), t(verb).muted(), t(what).muted())
     };
-    let mut result = t(step_result(event)).muted();
-    if step_failed(event) {
-        result = result.ink(Ink::Bad);
-    }
+    let result = step_end(event);
     let space = what.with(" ");
     sides(at, vec![mark, verb, space, what], vec![result])
+}
+
+/// What stands at the right of a step: what came of it, or for one that runs
+/// how long it has.
+pub fn step_end(event: &ToolEvent) -> Run {
+    if !event.done {
+        let ms = match (teumi_view::now_epoch_ms(), event.started_ms) {
+            (Some(now), Some(from)) => now.saturating_sub(from),
+            _ => 0,
+        };
+        // A quick step has no time to show.
+        let time = (ms >= 1000).then(|| std::time::Duration::from_millis(ms));
+        return t(time.map(crate::chat::elapsed_label).unwrap_or_default()).ink(Ink::Faint);
+    }
+    let result = t(step_result(event)).muted();
+    if step_failed(event) {
+        result.ink(Ink::Bad)
+    } else {
+        result
+    }
 }
 
 /// A finished group of steps as one line.
@@ -143,7 +160,8 @@ fn folded(at: &At, events: &[&ToolEvent], newest: bool) -> Row {
     } else {
         vec![t("ctrl+t shows them").ink(Ink::Faint)]
     };
-    sides(at, vec![mark, t(steps_line(events)).muted()], hint)
+    let [steps, failed, rest] = steps_line(events);
+    sides(at, vec![mark, t(steps).muted(), t(failed).ink(Ink::Bad), t(rest).muted()], hint)
         .hit(UiAction::Tools(crate::chat::ToolsStep::Toggle))
 }
 
@@ -771,6 +789,32 @@ mod tests {
         }
         assert!(out[4].ends_with("ctrl+t shows them"));
         assert!(out[8].ends_with("/diff opens it"));
+    }
+
+    #[test]
+    fn what_failed_is_red_and_stays_on_a_narrow_line() {
+        let mut events: Vec<ToolEvent> =
+            (0..3).map(|n| event("bash", &format!("test {n}"), None)).collect();
+        events.extend([event("read", "a.js", None), event("edit", "a.js", Some("a.js"))]);
+        events[0].exit = Some(1);
+        let rows = [
+            TranscriptEntry::Task { text: "fix it".into() },
+            TranscriptEntry::ToolSummary { line: String::new(), events },
+        ]
+        .map(rendered);
+        let out = history(&rows, &at(40, false));
+        let line = out.iter().find(|row| row.text().contains("5 steps")).expect("the line");
+        assert!(line.text().starts_with("  \u{2022} 5 steps, 1 failed: 3"), "{}", line.text());
+        let failed = line.left.iter().find(|run| run.text.contains("failed")).expect("a run");
+        assert_eq!(failed.ink, Ink::Bad);
+    }
+
+    #[test]
+    fn a_step_shows_its_own_time_and_not_the_turns() {
+        let mut run = ToolEvent { done: false, ..event("bash", "npm test", None) };
+        assert_eq!(step_end(&run).text, "");
+        run.started_ms = teumi_view::now_epoch_ms().map(|now| now - 42_000);
+        assert!(step_end(&run).text.starts_with("42s"), "{}", step_end(&run).text);
     }
 
     #[test]
