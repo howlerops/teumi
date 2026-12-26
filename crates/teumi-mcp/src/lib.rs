@@ -982,7 +982,10 @@ mod tests {
     #[tokio::test]
     async fn the_end_of_a_server_is_seen_though_its_output_stays_open() {
         let start = std::time::Instant::now();
-        let args = ["-c".to_string(), "sleep 30 & exit 3".to_string()];
+        // It takes the first message: one that ends before that breaks the
+        // pipe, which says less.
+        let script = "read -r line; sleep 30 & exit 3";
+        let args = ["-c".to_string(), script.to_string()];
         let error = McpServerHandle::spawn("ends", "sh", &args, &[]).await;
         let error = error.err().unwrap().to_string();
         assert!(error.contains("server ended (exit status: 3)"), "{error}");
