@@ -1198,6 +1198,11 @@ impl SteerInbox {
         self.lock().drain(..).collect()
     }
 
+    /// How many messages wait.
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
     /// True when no message is waiting.
     pub fn is_empty(&self) -> bool {
         self.lock().is_empty()

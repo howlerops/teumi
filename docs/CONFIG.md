@@ -827,6 +827,34 @@ model and the next step go by it. Teumi tells each change as a
   mode that asks more than the config does is still there (`default`, or `dontAsk`):
   the client sets the rest again.
 
+#### A word for a running prompt, and a question beside it
+
+ACP has no method for either, so these are Teumi's own. Its answer to `initialize`
+has `com.howlerops.teumi/steer` and `com.howlerops.teumi/sideQuestion` in
+`agentCapabilities._meta` when it knows them.
+
+```json
+{"jsonrpc": "2.0", "id": 6, "method": "_com.howlerops.teumi/steer", "params": {"sessionId": "...", "prompt": [{"type": "text", "text": "Make it blue"}]}}
+{"jsonrpc": "2.0", "id": 7, "method": "_com.howlerops.teumi/sideQuestion", "params": {"sessionId": "...", "question": "Why a new file?"}}
+```
+
+A word stops nothing: the model has it with its next request, after the steps that
+are under way, and it is saved in the conversation. The answer comes once it is
+clear what became of it:
+
+| `outcome` | What it means |
+| --- | --- |
+| `delivered` | The run took it up. One that comes after the run's last request is taken up as well: the same prompt goes on with it as with a new one, limits included, and is answered after that |
+| `idle` | No prompt was running, and nothing was done with it: send it as a prompt |
+| `dropped` | The prompt failed or was cancelled before that: send it again if it still counts |
+
+- Several words are taken up in the order in which they came.
+- A word has no pictures and is no `/team` (`-32602`): send those as a prompt.
+- A side question is answered (`{"answer": "..."}`) from the conversation as it
+  stands, without tools, and leaves it alone. `earlier` may have what was asked on
+  the side before, as `[{"question": "...", "answer": "..."}]`. It costs one request
+  to the model.
+
 ### Changes to AGENTS.md and CLAUDE.md from an ACP client
 
 These two files steer the agent, so over ACP a run changes them only with the yes
