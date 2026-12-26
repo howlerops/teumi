@@ -1355,6 +1355,7 @@ impl ReplayFolder {
             // A per-call trace prices and times the call just counted; the
             // run's terminal record closes the turn's footer.
             SessionEvent::TurnTrace {
+                turn,
                 latency_ms,
                 cost_usd,
                 verifier: None,
@@ -1367,9 +1368,12 @@ impl ReplayFolder {
                         call.cost_usd = *cost_usd;
                     }
                 }
-                Some(_) => {
+                Some(label) => {
                     self.flush_tools();
                     self.flush_turn();
+                    if let Some(text) = limit_note(label, *turn) {
+                        self.entries.push(TranscriptEntry::Note { text });
+                    }
                 }
             },
             SessionEvent::TurnTrace { .. } | SessionEvent::Checkpoint { .. } => {}
@@ -1463,6 +1467,20 @@ pub fn dropped_note(calls: usize) -> String {
     format!(
         "the agent no longer reads the output of {calls} old tool call{s}; it is still shown here"
     )
+}
+
+/// The transcript row of a run that stopped at one of its own limits, which
+/// otherwise looks like one that is done. A stop at the spend cap says so in
+/// the answer.
+pub fn limit_note(stop_label: &str, turns: u32) -> Option<String> {
+    let limit = match stop_label {
+        "max_turns" => format!("after {turns} turns, the most one message gets"),
+        "budget_exhausted" => "at the most tokens one message gets".to_string(),
+        _ => return None,
+    };
+    Some(format!(
+        "Stopped {limit}. The work may not be done: write \"go on\" and it continues."
+    ))
 }
 
 /// The transcript row of a rewind: where the conversation goes on from is
@@ -2326,6 +2344,38 @@ mod turn_meta_tests {
             text: text.into(),
             attachments: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_run_that_stopped_at_a_limit_says_so_and_a_finished_one_does_not() {
+        let ended = |label: &str| {
+            let mut last = stop();
+            if let SessionEvent::TurnTrace {
+                turn,
+                failure_label,
+                ..
+            } = &mut last
+            {
+                (*turn, *failure_label) = (40, Some(label.into()));
+            }
+            replay_idle(&[task("do it"), last])
+                .into_iter()
+                .find_map(|entry| match entry {
+                    TranscriptEntry::Note { text } => Some(text),
+                    _ => None,
+                })
+        };
+        assert_eq!(
+            ended("max_turns").as_deref(),
+            Some(
+                "Stopped after 40 turns, the most one message gets. The work may not be done: \
+                 write \"go on\" and it continues."
+            )
+        );
+        assert!(ended("budget_exhausted").is_some_and(|note| note.contains("tokens")));
+        assert_eq!(ended("end_turn"), None);
+        // This one is part of the answer already.
+        assert_eq!(ended("spend_cap"), None);
     }
 
     #[test]
