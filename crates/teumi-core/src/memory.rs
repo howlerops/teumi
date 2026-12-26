@@ -27,7 +27,8 @@
 //! and created with `create_new`, so concurrent writers never share one. Every
 //! read-modify-write cycle on a store's index, stats or breadcrumbs runs under
 //! an advisory lock file (`.memory.lock` in the store root; a lock older than
-//! 30 s is stale, and after 5 s of waiting the cycle proceeds unlocked). A
+//! 30 s is stale). A cycle that cannot have the lock writes nothing and says so:
+//! without it, it could undo what another one has just written. A
 //! `stats.json` that fails to parse is moved aside to
 //! `stats.json.corrupt-<unix seconds>` before the defaults take over. Directories are created lazily by [`MemoryStore::append`]
 //! — read paths on a fresh workspace return empty without side effects.
@@ -63,10 +64,14 @@ const MAX_SLUG_PREFIX: usize = 48;
 const LOCK_FILE: &str = ".memory.lock";
 /// A lock file older than this is left by a dead process and is removed.
 const LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
-/// How long a cycle waits for the lock before proceeding without it.
+/// How long a cycle waits while one and the same holder keeps the lock. A cycle
+/// takes milliseconds, so that one is dead or stuck.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
-/// Poll interval while waiting for the lock.
-const LOCK_POLL: Duration = Duration::from_millis(25);
+/// How long it waits while others keep taking turns with the lock.
+const LOCK_WAIT_IN_TURN: Duration = Duration::from_secs(30);
+/// Poll interval while waiting for the lock. Short: whoever writes all the time
+/// frees the lock for a moment only, and a waiter has to hit that.
+const LOCK_POLL: Duration = Duration::from_millis(5);
 
 /// Process-wide sequence for unique temp-file names.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -137,6 +142,7 @@ impl MemoryStore {
         let entries_dir = self.root.join("entries");
         fs::create_dir_all(&entries_dir)
             .map_err(|err| io_err(&err, format!("cannot create {}", entries_dir.display())))?;
+        let _lock = self.lock()?;
 
         let now = teumi_types::Timestamp::now();
         let date = now.format("%Y-%m-%d").to_string();
@@ -165,7 +171,6 @@ impl MemoryStore {
         write_atomic(&path, &file_body)?;
 
         let index_line = format!("- [{date} {}](entries/{file_name})", display_title(title));
-        let _lock = self.lock();
         // An index that exists but cannot be read must fail the write:
         // rewriting it from "" would drop every earlier entry. The entry
         // file just written goes too, so nothing is left unindexed.
@@ -242,7 +247,7 @@ impl MemoryStore {
         }
         let mut kept: Vec<&str> = Vec::new();
         let mut removed_targets: Vec<String> = Vec::new();
-        let _lock = self.lock();
+        let _lock = self.lock()?;
         let index = self.read_index_strict()?;
         for line in index.lines() {
             match parse_index_line(line) {
@@ -365,7 +370,7 @@ impl MemoryStore {
             tags: tags.to_vec(),
             created: now.to_rfc3339(),
         };
-        let _lock = self.lock();
+        let _lock = self.lock()?;
         let mut lines: Vec<String> = self
             .breadcrumbs()
             .into_iter()
@@ -426,7 +431,8 @@ impl MemoryStore {
     /// `stats.json` is preserved (see [`MemoryStore::load_stats`]) and reads
     /// as empty.
     pub fn stats(&self) -> std::collections::BTreeMap<String, FactStat> {
-        let _lock = self.lock();
+        // Reading does without the lock when it has to: a write is a rename.
+        let _lock = self.lock().ok();
         self.load_stats()
     }
 
@@ -465,7 +471,7 @@ impl MemoryStore {
     }
 
     /// Acquire the cross-process lock for this store (see [`acquire_lock`]).
-    fn lock(&self) -> StoreLock {
+    fn lock(&self) -> Result<StoreLock> {
         acquire_lock(&self.root)
     }
 
@@ -484,7 +490,9 @@ impl MemoryStore {
         if !self.root.exists() {
             return;
         }
-        let _lock = self.lock();
+        let Ok(_lock) = self.lock() else {
+            return;
+        };
         let mut stats = self.load_stats();
         let stat = stats.entry(id.to_string()).or_default();
         stat.uses += 1;
@@ -498,7 +506,9 @@ impl MemoryStore {
         if !self.root.exists() || ids.is_empty() {
             return;
         }
-        let _lock = self.lock();
+        let Ok(_lock) = self.lock() else {
+            return;
+        };
         let mut stats = self.load_stats();
         for id in ids {
             let stat = stats.entry(id.clone()).or_default();
@@ -571,7 +581,7 @@ impl MemoryStore {
     pub fn curate(&self, policy: CuratePolicy) -> Result<CurateReport> {
         let now = teumi_types::Timestamp::now();
         let mut report = CurateReport::default();
-        let _lock = self.lock();
+        let _lock = self.lock()?;
         let facts = self.facts_oldest_first();
         report.facts_total = facts.len();
         if !facts.is_empty() {
@@ -831,36 +841,44 @@ fn write_atomic(path: &Path, contents: &str) -> Result<()> {
 
 /// Held advisory lock on a store root; dropping it releases the lock file
 /// (only while it is still this holder's, see [`crate::lockfile`]). `held`
-/// is `None` when the lock could not be taken (proceeding unlocked).
+/// is `None` when there can be no lock file, and so nothing to write either.
 struct StoreLock {
     #[allow(dead_code)] // held for its Drop
     held: Option<crate::lockfile::LockFile>,
 }
 
 /// Take the store lock by creating `<root>/.memory.lock` exclusively. Polls
-/// every [`LOCK_POLL`] for up to [`LOCK_WAIT`]; a lock file older than
-/// [`LOCK_STALE_AFTER`] is taken over as stale. When the lock cannot be had
-/// (busy for the whole wait, or the root does not exist) the caller proceeds
-/// without it rather than failing.
-fn acquire_lock(root: &Path) -> StoreLock {
+/// every [`LOCK_POLL`], for up to [`LOCK_WAIT`] while one holder keeps it and
+/// up to [`LOCK_WAIT_IN_TURN`] while it goes from one to the next; a lock file
+/// older than [`LOCK_STALE_AFTER`] is taken over as stale. `Err` when the lock
+/// cannot be had: a caller that wrote all the same could undo what another one
+/// writes at that moment, and neither would hear of it.
+fn acquire_lock(root: &Path) -> Result<StoreLock> {
     use crate::lockfile::TryLock;
     let path = root.join(LOCK_FILE);
-    let deadline = Instant::now() + LOCK_WAIT;
+    let started = Instant::now();
+    let (mut holder, mut since) = (None, started);
     loop {
         match crate::lockfile::try_acquire(&path, LOCK_STALE_AFTER) {
-            TryLock::Held(lock) => return StoreLock { held: Some(lock) },
+            TryLock::Held(lock) => return Ok(StoreLock { held: Some(lock) }),
             TryLock::Busy => {
-                if Instant::now() >= deadline {
-                    tracing::warn!(
-                        lock = %path.display(),
-                        "memory lock busy; proceeding without it"
-                    );
-                    return StoreLock { held: None };
+                // Free again by now, or somebody else's: it moves on.
+                let now = fs::read_to_string(&path).ok();
+                if now.is_none() || now != holder {
+                    (holder, since) = (now, Instant::now());
+                }
+                if since.elapsed() >= LOCK_WAIT || started.elapsed() >= LOCK_WAIT_IN_TURN {
+                    tracing::warn!(lock = %path.display(), "memory lock busy; nothing written");
+                    return Err(Error::Session(
+                        "another Teumi is writing to the memory, so nothing was changed; try \
+                         again in half a minute"
+                            .into(),
+                    ));
                 }
                 std::thread::sleep(LOCK_POLL);
             }
             // Root missing or unwritable: nothing to race on, so no lock.
-            TryLock::Unavailable => return StoreLock { held: None },
+            TryLock::Unavailable => return Ok(StoreLock { held: None }),
         }
     }
 }
@@ -1394,6 +1412,61 @@ body second
         assert_eq!(stat.uses, 200, "lost hit updates");
         assert_eq!(a.breadcrumbs().len(), 200, "lost breadcrumb appends");
         assert!(!a.root().join(".stats.json.tmp").exists());
+    }
+
+    /// A writer that cannot have its turn says so and changes nothing. It used
+    /// to write without the lock after 5 seconds, and one of two notes was lost.
+    #[test]
+    fn a_store_that_stays_busy_refuses_the_note_and_says_so() {
+        let root = tempdir().unwrap();
+        let work = tempdir().unwrap();
+        let store = store_for(root.path(), work.path());
+        store.append("first", "one").unwrap();
+        store.append_breadcrumb("a trace", &[]).unwrap();
+        let entries = || fs::read_dir(store.root.join("entries")).unwrap().count();
+        let index = store.read_index();
+
+        let held = acquire_lock(store.root()).unwrap();
+        std::thread::scope(|s| {
+            let refused = [
+                s.spawn(|| store.append("second", "two").map(drop)),
+                s.spawn(|| store.append_breadcrumb("another", &[]).map(drop)),
+                s.spawn(|| store.forget("first").map(drop)),
+                s.spawn(|| store.curate(CuratePolicy::default()).map(drop)),
+            ];
+            s.spawn(|| store.record_hit("first"));
+            for refused in refused {
+                let err = refused.join().unwrap().unwrap_err().to_string();
+                assert!(err.contains("nothing was changed"), "{err}");
+            }
+        });
+        assert_eq!(store.read_index(), index);
+        assert_eq!(entries(), 1, "no entry file without a line in the index");
+        assert_eq!(store.breadcrumbs().len(), 1);
+        assert!(!store.root.join("stats.json").exists());
+
+        drop(held);
+        store.append("second", "two").unwrap();
+        assert_eq!(entries(), 2);
+        assert!(store.read_index().contains("first") && store.read_index().contains("second"));
+    }
+
+    /// While the lock goes from one to the next, a waiter's turn comes.
+    #[test]
+    fn a_lock_that_moves_on_is_waited_for() {
+        let root = tempdir().unwrap();
+        let other = || drop(acquire_lock(root.path()).unwrap());
+        let until = Instant::now() + LOCK_WAIT + Duration::from_secs(1);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while Instant::now() < until {
+                    let held = acquire_lock(root.path()).unwrap();
+                    std::thread::sleep(Duration::from_millis(20));
+                    drop(held);
+                }
+            });
+            s.spawn(|| (0..20).for_each(|_| other()));
+        });
     }
 
     #[test]
