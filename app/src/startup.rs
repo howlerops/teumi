@@ -37,7 +37,7 @@ const KILL_GRACE: Duration = Duration::from_secs(2);
 pub const USAGE: &str =
     "usage: teumi-app-tui [--demo | --url <ws url> | --socket <path>] [--token <t>]
                  [--session <uuid> | --new | --continue] [--provider <p>] [--model <m>]
-                 [--pair | --no-pair] [--keep-server] [--insecure-lan]
+                 [--pair | --no-pair] [--no-mcp] [--keep-server] [--insecure-lan]
                  [--approval-mode <ask|yolo|deny>] [--effort <low|medium|high|xhigh|max>] [--goal <text>]
                  [--agent <name>] [--sandbox <off|seatbelt|bwrap>]
                  [--allow <tool>]... [--deny <tool>]...
@@ -55,6 +55,8 @@ pub const USAGE: &str =
   --provider, --model, --pair, --no-pair, --working-dir and --sessions-dir
             go to a server the app starts; the last two are refused with
             --url and --socket
+  --no-mcp  starts none of your MCP servers; refused with a server that runs
+            already
   --insecure-lan allows plain ws:// to a non-loopback host (trusted LAN only)
   env: TEUMI_URL (server url), TEUMI_BIN (the teumi binary),
        TEUMI_DEVICE_TOKEN (device token, when --token is not given)
@@ -75,6 +77,8 @@ pub struct Args {
     pub model: Option<String>,
     /// `--pair` or `--no-pair`: pair mode on or off, whatever the settings say.
     pub pair: Option<bool>,
+    /// `--no-mcp`: the server is started without MCP servers.
+    pub no_mcp: bool,
     pub keep_server: bool,
     pub insecure_lan: bool,
     pub approval_mode: Option<ApprovalModeWire>,
@@ -135,6 +139,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String
                 }
                 out.pair = Some(pair);
             }
+            "--no-mcp" => out.no_mcp = true,
             "--keep-server" => out.keep_server = true,
             "--insecure-lan" => out.insecure_lan = true,
             "--yolo" | "--approve-all" => out.approval_mode = Some(ApprovalModeWire::ApproveAll),
@@ -393,13 +398,15 @@ fn own_plan(
     // A one-shot run holds a session but answers nowhere (no address): the
     // attach on this window's own server then says where it is open.
     if let Some(holder) = env.holder.as_ref().filter(|h| !h.address.is_empty()) {
-        return Plan::Connect { url: holder.address.clone(), source: Source::Running };
+        return no_mcp_refusal(args, &holder.address)
+            .unwrap_or(Plan::Connect { url: holder.address.clone(), source: Source::Running });
     }
     let answers = probe_unix(&env.socket);
     // A flag for the server asks for one started with it.
     let server_flags = args.provider.is_some()
         || args.model.is_some()
         || args.pair.is_some()
+        || args.no_mcp
         || args.sessions_dir.is_some();
     let usable = env.running.as_ref().is_some_and(|r| !r.for_app && r.serves(&env.folder));
     if answers && usable && !server_flags {
@@ -453,9 +460,23 @@ pub fn own_socket(data_dir: &Path, pid: u32) -> PathBuf {
     std::env::temp_dir().join(format!("teumi-{}", Uuid::new_v4().simple())).join("app.sock")
 }
 
+/// `--no-mcp` with a server that runs already: it has its MCP servers, so
+/// going on would do what the flag is there to prevent.
+fn no_mcp_refusal(args: &Args, url: &str) -> Option<Plan> {
+    args.no_mcp.then(|| Plan::Fail {
+        reason: format!(
+            "--no-mcp applies only when teumi-app starts the server, and {url} is already \
+             running with its own MCP servers; close it, or leave out --no-mcp"
+        ),
+    })
+}
+
 /// A connect plan, or the reason it is refused: a flag that needs a started
 /// server, or a plain `ws://` address off the loopback without `--insecure-lan`.
 fn connect_plan(args: &Args, url: String, source: Source) -> Plan {
+    if let Some(refusal) = no_mcp_refusal(args, &url) {
+        return refusal;
+    }
     if args.working_dir.is_some() || args.sessions_dir.is_some() {
         return Plan::Fail {
             reason: format!(
@@ -633,6 +654,8 @@ pub struct ServerSpec {
     pub model: Option<String>,
     /// `--pair` or `--no-pair` of the server.
     pub pair: Option<bool>,
+    /// `--no-mcp` of the server.
+    pub no_mcp: bool,
     /// `--approval-mode` of the server, so every session it starts has it.
     pub approval_mode: Option<ApprovalModeWire>,
     pub log: PathBuf,
@@ -755,6 +778,9 @@ impl ServerChild {
         }
         if let Some(pair) = spec.pair {
             cmd.arg(if pair { "--pair" } else { "--no-pair" });
+        }
+        if spec.no_mcp {
+            cmd.arg("--no-mcp");
         }
         if let Some(mode) = spec.approval_mode {
             cmd.args(["--approval-mode", mode.label()]);
@@ -1060,6 +1086,8 @@ mod tests {
         assert_eq!(decide(&model, &env, |_| true, |_| true, bin), own());
         let alone = Args { pair: Some(false), ..args() };
         assert_eq!(decide(&alone, &env, |_| true, |_| true, bin), own());
+        let bare = Args { no_mcp: true, ..args() };
+        assert_eq!(decide(&bare, &env, |_| true, |_| true, bin), own());
     }
 
     #[test]
@@ -1203,6 +1231,21 @@ mod tests {
     }
 
     #[test]
+    fn no_mcp_never_joins_a_server_that_runs_already() {
+        let refused = |plan: Plan| match plan {
+            Plan::Fail { reason } => assert!(reason.contains("--no-mcp"), "{reason}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        let bare = Args { no_mcp: true, ..args() };
+        let named = Args { url: Some("ws://127.0.0.1:1".into()), ..bare.clone() };
+        refused(decide(&named, &env(None), no_probe, no_socket, no_bin));
+        let running = env(Some("ws://127.0.0.1:7126"));
+        refused(decide(&bare, &running, |_| true, no_socket, no_bin));
+        let held = Env { holder: Some(server("/work/b", true)), ..env(None) };
+        refused(decide(&bare, &held, no_probe, no_socket, no_bin));
+    }
+
+    #[test]
     fn working_dir_reaches_a_server_the_app_starts() {
         let a = Args { working_dir: Some("/w".into()), ..args() };
         let plan = decide(
@@ -1339,6 +1382,7 @@ mod tests {
             (vec!["--insecure-lan"], Box::new(|a: &Args| a.insecure_lan)),
             (vec!["--pair"], Box::new(|a: &Args| a.pair == Some(true))),
             (vec!["--no-pair"], Box::new(|a: &Args| a.pair == Some(false))),
+            (vec!["--no-mcp"], Box::new(|a: &Args| a.no_mcp)),
         ];
         for (flags, check) in cases {
             let parsed = parse_args(flags.iter().map(|s| s.to_string())).expect("parse");

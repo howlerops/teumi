@@ -42,8 +42,13 @@ its checkout, the temporary folders and its own settings and sessions, and nowhe
 answers, `~/.ssh`, `~/.aws`, `~/.kube`, `~/.gnupg`, `~/.docker` or `~/.config/gh`, and it can't use Docker. `check` tests
 the fence and nothing starts if it doesn't hold. An agent still has the network, and can read your other files.
 
-Claude Code and oh-my-pi start without your MCP servers. Teumi has no switch for that, so the servers in its config start
-as they always do. Your own instruction files, skills and hooks stay on in all three, as in daily use.
+None of the three starts your MCP servers, so no run can reach a service of yours through one. Claude Code and oh-my-pi
+have a switch for that, and so has a Teumi newer than 0.1.20 (`--no-mcp`). For 0.1.20 the kit lays a config file of its own
+over yours for that run, which makes every server one that Teumi can't start. Your config and sign-ins are not changed. The
+model is then told that these servers are not available, which costs a few tokens. `check` names the servers it leaves out,
+and nothing starts if one would stay on.
+
+Your own instruction files, skills and hooks stay on in all three, as in daily use.
 
 ## What it uses
 
@@ -78,6 +83,7 @@ The folders beside it hold full logs: look before you share those.
 ## The real app
 
 `bench.py watch teumi` (or `omp`, `claude`) opens the agent's real app on a task and records the screen as an asciinema file.
+With MCP servers of your own, `watch teumi` needs a Teumi newer than 0.1.20: the app of 0.1.20 can't leave them out.
 `standin.py` plays the same scripted answers to all three without a model, which is how `rehearse` works; it also has scenes for
 comparing what each app shows (a failing test, several files, a long build, a question, an error, helpers, a long answer).
 

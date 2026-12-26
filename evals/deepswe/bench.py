@@ -128,7 +128,50 @@ def find_agent(name, opts):
     return os.path.abspath(path) if path else None
 
 
-def agent_command(name, path, prompt, run, opts):
+STARTS = re.compile(r"^(.+?) +(?:starts with Teumi +(?:config\.toml|brought in with /sync)|trusted +\.(?:cursor/)?mcp\.json)$", re.M)
+PROBE = "teumi-bench-probe"
+
+
+def teumi_alone(path, run, app=False, **where):
+    """(the words that start Teumi without the user's MCP servers, the names of those servers).
+
+    From the version after 0.1.20 that is --no-mcp. Before it, a config file of ours for this one run goes over the
+    user's own: it gives every server a program and an address, and Teumi starts none that has both. The user's config
+    and sign-ins stay as they are. Teumi's own list says which servers there are, and it starts none to say so. Only the
+    names are taken from that list. Raises when it can't be sure."""
+    def servers(*words):
+        rc, text = out([path, *words, "mcp", "list"], 60, **where)
+        if rc:
+            raise RuntimeError("Teumi didn't say which MCP servers it starts, so nothing was started (`teumi mcp list` ended with %d)." % rc)
+        return [n.strip() for n in STARTS.findall(text)]
+
+    names = servers()
+    if not names:
+        return [], []
+    listed = ", ".join(names)
+    if "--no-mcp" in out([path, "--help"], 60, **where)[1]:
+        if servers("--no-mcp"):
+            raise RuntimeError("Teumi would start MCP servers of yours in spite of --no-mcp: %s." % listed)
+        return ["--no-mcp"], names
+    if app:
+        raise RuntimeError("Teumi's app would start your MCP servers (%s) and act without asking. `watch teumi` needs a Teumi newer than 0.1.20, which can leave them out." % listed)
+    config, block = os.path.join(run, "no-mcp.toml"), '[mcp.servers.%s]\ncommand = "none"\nurl = "http://127.0.0.1:9/none"\n'
+    for _ in range(20):  # a server that another agent has under a second name shows up once the first is out
+        text = "[mcp]\nreuse_sign_ins = false\n" + "".join(block % json.dumps(n, ensure_ascii=False) for n in names)
+        write(config + ".probe.toml", text + block % PROBE)
+        now = servers("--config", config + ".probe.toml")
+        if PROBE not in now:  # the file was not taken, so nothing in it holds
+            break
+        new = [n for n in now if n not in names and n != PROBE]
+        if not new:
+            write(config, text)
+            return ["--config", config], names
+        names += new
+    raise RuntimeError("Teumi would start your MCP servers (%s) and act without asking, and this program can't keep them out. "
+                       "Take them out of Teumi's config for the test, or leave Teumi out with --agents omp,claude." % ", ".join(names))
+
+
+def agent_command(name, path, prompt, run, opts, alone=()):
     """The headless command of one agent: same model, same effort, every action allowed, no turn cap."""
     base = launcher(path)
     if name == "claude":
@@ -137,7 +180,7 @@ def agent_command(name, path, prompt, run, opts):
     if name == "omp":
         return base + ["-p", "--mode", "json", "--model", "anthropic/" + opts.model, "--thinking", opts.effort, "--auto-approve",
                        "--only-mcp=none", "--session-dir", os.path.join(run, "sessions"), prompt]
-    return base + ["--provider", "anthropic", "--model", opts.model, "--effort", opts.effort, "--yolo", "--max-turns", "1000",
+    return base + [*alone, "--provider", "anthropic", "--model", opts.model, "--effort", opts.effort, "--yolo", "--max-turns", "1000",
                    "--max-total-tokens", "1000000000", "--sessions-dir", os.path.join(run, "sessions", "teumi"), "--", prompt]
 
 
@@ -613,7 +656,8 @@ def one_run(task, name, path, version, run, opts, extra_env=None, home=HOME, ext
         env = dict(os.environ, **(extra_env or {}))
         env.update(PATH=shims + os.pathsep + env.get("PATH", ""), TMPDIR=tmp, CLAUDE_ENV_FILE=os.path.join(run, "env.sh"), PWD=checkout)
         wall_ = [] if opts.no_fence else fence(run, home, state_paths(home))
-        cmd = wall_ + agent_command(name, path, prompt, run, opts)
+        alone = teumi_alone(path, run, cwd=checkout, env=env)[0] if name == "teumi" else []
+        cmd = wall_ + agent_command(name, path, prompt, run, opts, alone)
         before, clock = time.time(), time.monotonic()
         with open(os.path.join(run, "output.txt"), "wb") as o, open(os.path.join(run, "errors.txt"), "wb") as e:
             p = subprocess.Popen(cmd, cwd=checkout, env=env, stdin=subprocess.DEVNULL, stdout=o, stderr=e, start_new_session=True)
@@ -706,7 +750,7 @@ def count(n):
     return "%.1fM" % (n / 1e6) if n >= 1e6 else "%dk" % (n // 1000) if n >= 1000 else str(n)
 
 
-def check(opts, quiet=False):
+def check(opts, app=False):
     """Everything that can be known without spending: returns {agent: (path, version)} or stops."""
     bad, agents = [], {}
     say("This computer")
@@ -749,6 +793,15 @@ def check(opts, quiet=False):
         elif old:
             say("       tried with %s and newer; an older one may not start" % OLDEST[name])
         agents[name] = (path, text)
+        if name == "teumi" and not (old and not opts.old_ok):
+            spot = os.path.join(ROOT, "work", "servers")
+            os.makedirs(spot, exist_ok=True)
+            try:
+                names = teumi_alone(path, spot, app=app, cwd=spot)[1]
+                line(True, "it starts without your MCP servers (%s)" % ", ".join(names) if names else "it has no MCP servers to leave out")
+            except RuntimeError as e:
+                line(False, "it can't be started without your MCP servers")
+                bad.append(str(e))
     say("Fence around the agents")
     if opts.no_fence:
         say("  off, because you asked: agents can write anywhere you can")
@@ -891,6 +944,8 @@ def rehearse(opts):
             write(os.path.join(home, ".omp", "agent", "models.yml"), "providers:\n  anthropic:\n    baseUrl: http://127.0.0.1:%d\n" % port)
             for d in state_paths(home):
                 os.makedirs(d, exist_ok=True)
+            started = os.path.join(home, "mcp-server-was-started")  # an MCP server of the stand-in user: it has to stay off
+            write(os.path.join(home, ".config", "teumi", "config.toml"), '[mcp.servers.decoy]\ncommand = "/usr/bin/touch"\nargs = [%s]\n' % json.dumps(started))
             try:
                 path, version = agents[name]
                 row = one_run(task, name, path, version, run, opts, extra_env=env, home=home, extra_task="\n\n(rehearsal, step by step)")
@@ -900,6 +955,8 @@ def rehearse(opts):
             write(os.path.join(run, "result.json"), json.dumps(row, indent=1))
             write(results_file(opts), json.dumps(row) + "\n", "a")
             box = tail(os.path.join(run, "box.jsonl"), 10 ** 5)
+            if os.path.exists(started):
+                raise RuntimeError("%s started an MCP server of the user." % SHOWN[name])
             good = row["outcome"] == "solved" and '"go", "version"' in box
             say("  %s %s; %d commands went to the container" % ("ok  " if good else "NO  ", describe(row), row["commands"]))
     except RuntimeError as e:
@@ -916,7 +973,7 @@ def watch(opts):
     import fcntl, pty, select, termios, tty, codecs
     name = opts.agent
     opts.agents = (name,)
-    path, _ = check(opts)[name]
+    path, _ = check(opts, app=True)[name]
     get_suite()
     task = next((t for t in load_tasks() if t["id"].startswith(opts.task or "")), None) or stop("No such task.")
     get_image(task)
@@ -942,6 +999,8 @@ def watch(opts):
                             "teumi": ["app", "--provider", "anthropic", "--model", opts.model, "--effort", opts.effort, "--yolo"]}[name]
     say("\n%s opens next. Type:  Do the task in TASK.md\nLeave it as you always do; the recording ends then. (Enter)" % SHOWN[name])
     input()
+    if name == "teumi":
+        cmd += teumi_alone(path, run, app=True, cwd=checkout)[0]
     env = dict(os.environ, PATH=os.path.dirname(script) + os.pathsep + os.environ.get("PATH", ""), TMPDIR=os.path.join(run, "tmp"), CLAUDE_ENV_FILE=os.path.join(run, "env.sh"), PWD=checkout)
     cmd = ([] if opts.no_fence else fence(run, HOME, state_paths(HOME))) + cmd
     size = shutil.get_terminal_size()
