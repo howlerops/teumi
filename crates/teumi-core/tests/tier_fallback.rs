@@ -202,6 +202,59 @@ async fn non_auth_failure_does_not_fall_back() {
     assert!(err.to_string().contains("500"), "{err}");
 }
 
+/// Nobody who picked a model in the session wants an answer of another one.
+#[tokio::test]
+async fn a_model_picked_in_the_session_does_not_fall_back() {
+    let primary = Arc::new(AuthFail {
+        id: "primary",
+        calls: AtomicU32::new(0),
+    });
+    let engine = engine(
+        primary,
+        Some(scripted_mock("should never run")),
+        Some(strong_fallbacks()),
+    );
+    let reason = teumi_core::PINNED_BY_MODEL_REASON;
+    let picked = teumi_core::PinnedSelector::new("m-strong", "primary", reason);
+    engine.config.live.set_model(Some(picked));
+    let err = engine.run_task("hello").await.unwrap_err();
+    assert!(err.to_string().contains("401"), "{err}");
+}
+
+/// Picks the refused model while the run goes on with its stand-in.
+struct PickTool(teumi_core::LiveSettings);
+
+#[async_trait]
+impl Tool for PickTool {
+    fn spec(&self) -> ToolSpec {
+        EchoTool.spec()
+    }
+
+    async fn execute(&self, _args: serde_json::Value, _ctx: &ToolCtx) -> Result<ToolOutcome> {
+        let reason = teumi_core::PINNED_BY_MODEL_REASON;
+        let picked = teumi_core::PinnedSelector::new("m-strong", "primary", reason);
+        self.0.set_model(Some(picked));
+        Ok(ToolOutcome::ok("picked"))
+    }
+}
+
+#[tokio::test]
+async fn a_model_picked_after_a_fallback_is_asked_itself() {
+    let stand_in = MockProvider::new()
+        .then_tool_call("c1", "echo_tool", json!({}))
+        .then_text("should never run");
+    let primary = Arc::new(AuthFail {
+        id: "primary",
+        calls: AtomicU32::new(0),
+    });
+    let mut engine = engine(primary, Some(Arc::new(stand_in)), Some(strong_fallbacks()));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(PickTool(engine.config.live.clone())));
+    engine.tools = Arc::new(tools);
+    let err = engine.run_task("hello").await.unwrap_err();
+    assert!(err.to_string().contains("401"), "{err}");
+}
+
 #[tokio::test]
 async fn unconfigured_fallbacks_surface_the_auth_error() {
     let engine = engine(

@@ -101,6 +101,14 @@ pub(crate) fn resolve_tool_path(working_dir: &Path, raw: &str) -> std::io::Resul
     })
 }
 
+/// Whether `raw`, as a tool of a run in `working_dir` takes it, is in that
+/// folder, with links followed.
+pub fn is_inside(working_dir: &Path, raw: &str) -> bool {
+    let folder = std::fs::canonicalize(working_dir);
+    let path = resolve_tool_path(working_dir, raw);
+    matches!((folder, path), (Ok(folder), Ok(path)) if path.path.starts_with(&folder))
+}
+
 /// True when a resolved path is write-protected: its file name is an
 /// instruction source (`AGENTS.md`, `CLAUDE.md`), or a path component below
 /// the working dir is `.teumi`, `.claude` or `.git`. ASCII case-insensitive.

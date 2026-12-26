@@ -17,6 +17,7 @@ mod acp_changes;
 mod acp_plan;
 mod acp_prompt;
 mod acp_servers;
+mod acp_settings;
 mod acp_steps;
 pub mod app;
 pub mod daemon;
@@ -2037,6 +2038,7 @@ fn build_agent_opt(
             approvals
         },
         approval_hold: Default::default(),
+        live: Default::default(),
         max_cost_usd: cli.max_cost,
         jobs_outlive_run: false,
         steer: None,

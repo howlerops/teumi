@@ -791,6 +791,42 @@ session is saved from its first prompt on, also when Teumi is stopped in the mid
   command itself runs with it. A key of another shape, with no such name before
   it, is not recognized.
 
+#### Mode, model and effort
+
+The answers to `session/new` and `session/load` say what a session runs with, in
+`modes` and `configOptions`. The client changes it with `session/set_mode` or
+`session/set_config_option`, also while a prompt runs: the next request to the
+model and the next step go by it. Teumi tells each change as a
+`config_option_update`, and one of the mode as a `current_mode_update` as well.
+
+```json
+{"jsonrpc": "2.0", "id": 4, "method": "session/set_mode", "params": {"sessionId": "...", "modeId": "plan"}}
+{"jsonrpc": "2.0", "id": 5, "method": "session/set_config_option", "params": {"sessionId": "...", "configId": "effort", "value": "high"}}
+```
+
+| Mode | What it does |
+| --- | --- |
+| `default` | Asks before it changes a file or runs a command |
+| `acceptEdits` | As `default`, but writing or editing one file in the session's folder does not ask |
+| `plan` | Only reads and plans: what would ask is refused |
+| `dontAsk` | Refuses what would ask, and goes on (`--approval-mode deny`) |
+| `bypassPermissions` | Asks nothing (`--approval-mode yolo`) |
+
+- A `deny` counts in every mode. An `ask` rule and the question about `AGENTS.md`
+  and `CLAUDE.md` stay too, except where the mode refuses such a step outright.
+- The option `mode` has the same values as `modes`. `model` has the models of the
+  providers that are set up, and `auto` where Teumi chooses turn by turn. `effort` is
+  `low`, `medium`, `high`, `xhigh`, `max` or `default`, which leaves it to the
+  provider.
+- A model that was picked answers every turn. When its key is refused that is an
+  error, and no other model steps in.
+- A question that is open when the mode changes still waits for its answer.
+- Sub-agents that run go by the change too, except that one with a model of its own
+  keeps it.
+- `session/load` in the same process goes on with all three. After a restart only a
+  mode that asks more than the config does is still there (`default`, or `dontAsk`):
+  the client sets the rest again.
+
 ### Changes to AGENTS.md and CLAUDE.md from an ACP client
 
 These two files steer the agent, so over ACP a run changes them only with the yes

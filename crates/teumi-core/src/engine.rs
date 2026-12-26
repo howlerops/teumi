@@ -2020,7 +2020,7 @@ impl Engine {
             // reply is dropped below instead of prevented.
             tools: tool_specs.to_vec(),
             max_tokens: self.output_cap(&model),
-            effort: self.config.effort,
+            effort: self.config.effort(),
             reasoning_summary: self.config.reasoning_summary,
             uncached_tail,
             place: Some(state.place()),
@@ -2131,7 +2131,7 @@ impl Engine {
         let mut messages = state.transcript.clone();
         limit_images(&mut messages, model, state.own_images);
         let mut transient = 0;
-        let plan = plan_tail_message(self.config.phase, state.current_plan.as_deref());
+        let plan = plan_tail_message(self.config.phase(), state.current_plan.as_deref());
         let plan = plan.map(|message| message.content);
         let lines: Vec<String> = plan.into_iter().chain(self.starting_servers()).collect();
         if !lines.is_empty() {
@@ -2410,6 +2410,8 @@ impl Engine {
         // override so a fresh primary failure can still be retried on
         // a candidate.
         let mut fallback: Option<ModelChoice> = match &state.run_tier_override {
+            // A model somebody picked is asked itself, also when it was refused before.
+            _ if self.config.live.model().is_some() => None,
             Some((primary, fb)) if *primary == route.choice.model => Some(fb.clone()),
             _ => None,
         };
@@ -2450,7 +2452,7 @@ impl Engine {
                 messages,
                 tools: tool_specs.to_vec(),
                 max_tokens: self.output_cap(&model),
-                effort: self.config.effort,
+                effort: self.config.effort(),
                 reasoning_summary: self.config.reasoning_summary,
                 uncached_tail,
                 place: Some(state.place()),
@@ -2910,7 +2912,7 @@ impl Engine {
         // After a short streak of them the plan result says so, a bounded
         // number of times per run. Not in the plan phase, where writing the
         // plan is the work.
-        if self.config.phase != Phase::Plan
+        if self.config.phase() != Phase::Plan
             && !tool_calls.is_empty()
             && tool_calls.iter().all(|call| call.name == "plan")
         {
@@ -3319,6 +3321,11 @@ impl Engine {
         if !Self::is_auth_failure(error) {
             return None;
         }
+        // A refused key of a model somebody picked is an error to show, never a
+        // reason to answer with another one.
+        if self.config.live.model().is_some() {
+            return None;
+        }
         let fallbacks = self.config.tier_fallbacks.as_ref()?;
         let tier_list = if fallbacks
             .cheap
@@ -3510,7 +3517,7 @@ impl Engine {
 
     /// The `plan` role, live only while the run phase is `plan`.
     fn plan_role(&self) -> Option<&str> {
-        if self.config.phase == Phase::Plan {
+        if self.config.phase() == Phase::Plan {
             self.config.roles.plan.as_deref()
         } else {
             None
@@ -4166,6 +4173,9 @@ impl Engine {
         verdict: Option<Verdict>,
         remembered: &dyn Fn() -> bool,
     ) -> Admission {
+        // Read once: a mode that is changed meanwhile must not decide one half
+        // of a call and the next mode the other.
+        let (mode, phase) = self.config.mode_and_phase();
         // `edit_lines` is the same capability as `edit`: an allow or deny
         // entry for `edit` covers both, so an existing `--deny edit` is
         // not bypassed by the anchored variant.
@@ -4180,7 +4190,7 @@ impl Engine {
         // Plan phase (H2a): read-only by construction. Checked before the
         // permission rules and the ApproveAll fast path, so no allow rule
         // or mode can lift it. Ungated tools fall through and still run.
-        if self.config.phase == Phase::Plan && is_gated(name) {
+        if phase == Phase::Plan && is_gated(name) {
             return Admission::Refused(PLAN_PHASE_REFUSAL.to_string());
         }
         // Permission rules come after the deny list and before the mode
@@ -4196,8 +4206,7 @@ impl Engine {
                 // Deny mode stays the ceiling: an ask rule never lets a
                 // gated tool reach the approver there (falls through to
                 // the mode's refusal).
-                RuleEffect::Ask
-                    if self.config.approval_mode() == ApprovalMode::Deny && is_gated(name) => {}
+                RuleEffect::Ask if mode == ApprovalMode::Deny && is_gated(name) => {}
                 RuleEffect::Ask => {
                     // Forced to the approver even when ungated, allow-listed
                     // or ApproveAll. Without an approver it cannot be asked.
@@ -4209,23 +4218,20 @@ impl Engine {
                         verdict.rule
                     ));
                 }
-                RuleEffect::Allow if self.config.approval_mode() != ApprovalMode::Deny => {
+                RuleEffect::Allow if mode != ApprovalMode::Deny => {
                     return Admission::Run;
                 }
                 RuleEffect::Allow => {}
             }
         }
         let explicitly_allowed = listed(&self.config.approvals.allow);
-        if !is_gated(name)
-            || explicitly_allowed
-            || self.config.approval_mode() == ApprovalMode::ApproveAll
-        {
+        if !is_gated(name) || explicitly_allowed || mode == ApprovalMode::ApproveAll {
             return Admission::Run;
         }
-        if self.config.approval_mode() == ApprovalMode::Ask && remembered() {
+        if mode == ApprovalMode::Ask && remembered() {
             return Admission::Run;
         }
-        if self.config.approval_mode() == ApprovalMode::Ask && self.config.approver.is_some() {
+        if mode == ApprovalMode::Ask && self.config.approver.is_some() {
             // `delegate` starts no prompt of its own (H3b): the child's
             // gated calls are what the approver sees, each tagged with the
             // child's label. Deny entries, deny rules and ask rules have
@@ -4235,7 +4241,6 @@ impl Engine {
             }
             return Admission::Ask;
         }
-        let mode = self.config.approval_mode();
         tracing::warn!(
             tool = %name,
             mode = ?mode,
@@ -4760,7 +4765,7 @@ impl Engine {
     ) -> Result<bool> {
         // Plan phase (H2a) is read-only and ends with a recorded plan, not a
         // verified change: no verify, self-check or escalation runs.
-        if self.config.phase == Phase::Plan {
+        if self.config.phase() == Phase::Plan {
             return Ok(false);
         }
         if !state.mutated_this_run {
@@ -4942,7 +4947,7 @@ impl Engine {
     async fn corners_round(&self, session_id: SessionId, state: &mut RunLoopState) -> Result<bool> {
         if !self.config.catch_corners
             || state.corners_sent
-            || self.config.phase != Phase::Build
+            || self.config.phase() != Phase::Build
             || !state.ran_file_mutation
             || !self.has_room_for_a_check(state)
         {
@@ -5060,7 +5065,7 @@ impl Engine {
         // first: a run that changed nothing pays no git call.
         if mode == crate::SpecChecks::Off
             || state.spec_check_sent
-            || self.config.phase != Phase::Build
+            || self.config.phase() != Phase::Build
             || (!state.ran_file_mutation && state.delegated_files.is_empty())
         {
             return Ok(false);
@@ -5289,7 +5294,7 @@ impl Engine {
         let changed_files = state.ran_file_mutation
             || (self.config.review_independent && state.delegated_work)
             || (scope.is_some() && !state.delegated_files.is_empty());
-        if self.config.phase != Phase::Build || !changed_files {
+        if self.config.phase() != Phase::Build || !changed_files {
             return Ok(None);
         }
         // The finish gate gave up with verification still failing: the
@@ -5826,7 +5831,7 @@ impl Engine {
             // cannot service must not be provoked.
             tools: Vec::new(),
             max_tokens: self.output_cap(&model),
-            effort: self.config.effort,
+            effort: self.config.effort(),
             reasoning_summary: self.config.reasoning_summary,
             uncached_tail,
             place: Some(state.place()),
