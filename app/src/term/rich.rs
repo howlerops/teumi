@@ -13,6 +13,9 @@ use crate::md::{render_width, LineKind, MdLine, SpanKind};
 /// Long lines are harder to follow: text stops here on a wide window.
 pub const TEXT_MAX: usize = 96;
 
+/// The rule between a table's columns.
+const RULE: &str = " \u{2502} ";
+
 /// `text` as rows of at most `cols` columns. `folder` is where the session's
 /// files are, for links to them.
 pub fn rows(text: &str, cols: usize, folder: Option<&Path>) -> Vec<Row> {
@@ -22,15 +25,16 @@ pub fn rows(text: &str, cols: usize, folder: Option<&Path>) -> Vec<Row> {
     let mut out: Vec<Row> = Vec::with_capacity(lines.len());
     let mut code: Vec<&MdLine> = Vec::new();
     let mut headed = false;
-    for line in &lines {
+    for (n, line) in lines.iter().enumerate() {
         if line.kind == LineKind::Code {
             code.push(line);
             continue;
         }
         out.extend(code_rows(&std::mem::take(&mut code), cols));
-        // A heading stands right on what it is about, and nothing opens on
-        // an empty row.
-        if line.text().is_empty() && (headed || out.is_empty()) {
+        // A heading stands right on what it is about, but not on a table: its
+        // first row is bold too. Nothing opens on an empty row.
+        let table = || lines.get(n + 1).is_some_and(|next| next.text().contains(RULE));
+        if line.text().is_empty() && ((headed && !table()) || out.is_empty()) {
             continue;
         }
         let bold = |span: &crate::md::Span| span.kind == SpanKind::Bold;
@@ -55,7 +59,6 @@ fn line_row(line: &MdLine, folder: Option<&Path>) -> Row {
         .iter()
         .flat_map(|span| {
             // The rules between a table's columns are no part of its words.
-            const RULE: &str = " \u{2502} ";
             if span.kind == SpanKind::Plain && !heading && span.text.contains(RULE) {
                 let cells =
                     span.text.split(RULE).flat_map(|cell| [t(RULE).ink(Ink::Faint), t(cell)]);
@@ -446,6 +449,14 @@ mod tests {
         let word = |text: &str| out[2].left.iter().find(|r| r.text.contains(text)).map(|r| r.ink);
         assert_eq!(word("let"), Some(Ink::Violet));
         assert_eq!(word("// one"), Some(Ink::Muted));
+    }
+
+    #[test]
+    fn a_heading_stands_on_its_text_but_not_on_a_table() {
+        let out = rows("## One\n\nwords\n\n## Two\n\n| a | b |\n|---|---|\n| 1 | 2 |", 40, None);
+        let text: Vec<String> = out.iter().map(|r| r.text().trim().to_string()).collect();
+        assert_eq!(text[..5], ["One", "words", "", "Two", ""]);
+        assert!(text[5].starts_with("a") && text[5].contains('\u{2502}'), "{text:?}");
     }
 
     #[test]

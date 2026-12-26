@@ -53,6 +53,8 @@ pub struct Scene {
     pub failed: Option<String>,
     /// How long the last turn ran, when the user stopped it.
     pub stopped: Option<String>,
+    /// How long it ran, when it took a while.
+    pub took: Option<String>,
     pub spinner: &'static str,
     pub elapsed: String,
     /// Images that go with the next message.
@@ -409,7 +411,8 @@ fn panel_shown(scene: &Scene, cols: usize) -> bool {
         && !(s.history.is_empty() && s.live_tools.is_empty())
 }
 
-/// How a turn ended that did not finish: the error, or that you stopped it.
+/// How a turn ended: how long a longer one took, the error, or that you
+/// stopped it.
 fn ending(scene: &Scene, cols: usize) -> Vec<Row> {
     let s = &scene.snap;
     if s.running {
@@ -420,8 +423,12 @@ fn ending(scene: &Scene, cols: usize) -> Vec<Row> {
         out.extend(dock::failure_rows(scene, failure, cols));
         return out;
     }
-    if s.turn_finished != Some(false) || s.history.is_empty() {
+    if s.history.is_empty() {
         return Vec::new();
+    }
+    if s.turn_finished != Some(false) {
+        let done = |took: &String| row([t(format!("Done in {took}")).ink(Ink::Faint)]).pad(2);
+        return scene.took.iter().flat_map(|took| [gap(), done(took)]).collect();
     }
     let text = match &scene.stopped {
         Some(after) => format!("\u{25a0} You stopped this after {after}"),

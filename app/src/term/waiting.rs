@@ -195,6 +195,13 @@ mod tests {
     use super::*;
     use crate::picture::{set_large, two_colours};
 
+    /// The size of the previews is one for the whole program, so the tests
+    /// that change or rely on it take turns.
+    fn size() -> impl Drop {
+        static SIZE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        SIZE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn staged(name: &str, picture: bool) -> Staged {
         let png = [b"\x89PNG\r\n\x1a\n".as_slice(), b"x"].concat();
         let picture = picture.then(|| two_colours(800, 400));
@@ -211,6 +218,7 @@ mod tests {
 
     #[test]
     fn a_picture_stands_beside_what_it_is() {
+        let _turn = size();
         let e = Editor::default();
         let one = [staged("shot.png", true)];
         let seen = pictures(&one, &e, 100, 20);
@@ -230,6 +238,7 @@ mod tests {
 
     #[test]
     fn several_pictures_stand_side_by_side_the_newest_when_not_all_fit() {
+        let _turn = size();
         let e = Editor::default();
         let four: Vec<_> = (1..5).map(|n| staged(&format!("{n}.png"), true)).collect();
         let seen = pictures(&four, &e, 60, 20);
@@ -243,6 +252,7 @@ mod tests {
 
     #[test]
     fn a_long_paste_shows_how_it_starts_and_opens() {
+        let _turn = size();
         let mut e = Editor::default();
         assert!(rows(&[], &e, 80, 20).is_empty());
         let text: Vec<String> = (1..41).map(|n| format!("line {n}")).collect();

@@ -1184,7 +1184,7 @@ fn finished_steps_fold_into_one_line() {
     snapshot.history.push(row(TranscriptEntry::ToolSummary { line: String::new(), events }));
     snapshot.tool_detail = vec!["\u{2717} bash cargo test -p router".into()];
     h.push(&snapshot);
-    h.wait_for("the line", |s| s.contains("2 steps in 9.6s: 1 command, 1 file read, 1 failed"));
+    h.wait_for("the line", |s| s.contains("2 steps, 1 failed: 1 command, 1 file read"));
     assert!(!h.screen().contains("test case 1"), "{}", h.screen());
     let modifiers = Modifiers { ctrl: true, ..Modifiers::default() };
     h.send(Input::Key { key: "t".into(), modifiers, release: false });

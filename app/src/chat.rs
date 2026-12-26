@@ -2435,6 +2435,8 @@ struct Terminal {
     /// The turn the user stopped, by the messages before its end, and how
     /// long it ran.
     stopped: Option<(usize, String)>,
+    /// The same for the last turn that ended by itself, when it took a while.
+    took: Option<(usize, String)>,
     /// The folder of the session, as text and as a path.
     place: (Option<String>, String),
     /// The folder the app was started for.
@@ -3560,6 +3562,12 @@ impl Host {
         (*asked == asked_count(s)).then(|| after.clone())
     }
 
+    /// How long the last turn ran, when it took a while and is over.
+    fn took(&self, s: &ViewModelSnapshot) -> Option<String> {
+        let (asked, after) = self.term.took.as_ref()?;
+        (!s.running && *asked == asked_count(s)).then(|| after.clone())
+    }
+
     fn draw(&mut self, view: &NavView) {
         let (seq, text) = &view.completion;
         if *seq != self.term.applied {
@@ -3577,14 +3585,19 @@ impl Host {
         let items = suggest::for_draft(&draft_text());
         let tick = ANIM_TICK.load(Ordering::SeqCst) as usize;
         let place = self.term.place();
+        let now = Instant::now();
+        if let Some(after) = run_took(now).filter(|_| !shown.running) {
+            self.term.took = Some((asked_count(&shown), after));
+        }
         crate::term::show(Scene {
             rev: self.term.rev,
             question: self.term.question.clone(),
             choice: self.term.choice,
             failed: self.term.failed.clone(),
             stopped: self.stopped(&shown),
+            took: self.took(&shown),
             spinner: TURN[tick % TURN.len()],
-            elapsed: run_elapsed(shown.running, Instant::now()),
+            elapsed: run_elapsed(shown.running, now),
             staged: staged(),
             notice: notice(),
             menu: view.screen == Screen::Chat && !view.slash_hidden && !items.names.is_empty(),
@@ -4017,6 +4030,15 @@ fn run_elapsed(running: bool, now: Instant) -> String {
         return String::new();
     }
     elapsed_label(now.since(*started.get_or_insert(now)))
+}
+
+/// How long the turn ran that has just ended, before [`run_elapsed`] stops
+/// its clock. Nothing for a short one: who waited for it knows.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_took(now: Instant) -> Option<String> {
+    let started = (*RUN_STARTED.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let took = now.since(started);
+    (took >= std::time::Duration::from_secs(10)).then(|| elapsed_label(took))
 }
 
 /// The live rows on screen (position and text) and when each was first drawn.
