@@ -18,6 +18,7 @@ mod acp_plan;
 mod acp_prompt;
 mod acp_servers;
 mod acp_settings;
+mod acp_steer;
 mod acp_steps;
 pub mod app;
 pub mod daemon;

@@ -8,7 +8,11 @@ use teumi_core::{Effort, Engine};
 
 /// An engine whose requests the test reads, on two providers: its own model and
 /// those of the catalog that Anthropic serves.
-fn engine_of(provider: &Arc<MockProvider>, sinks: AgentSinks, mode: ApprovalMode) -> Engine {
+pub(super) fn engine_of(
+    provider: &Arc<MockProvider>,
+    sinks: AgentSinks,
+    mode: ApprovalMode,
+) -> Engine {
     let mut engine = test_engine(MockProvider::new(), sinks, file_tools(), mode);
     for id in ["mock", "anthropic"] {
         let provider = Arc::clone(provider) as Arc<dyn ModelProvider>;
@@ -31,10 +35,15 @@ fn bash(id: &str, command: &str) -> TurnResponse {
 }
 
 /// A command that ends when the test puts the file `go` there.
-const WAITS: &str = "until [ -e go ]; do sleep 0.02; done";
+pub(super) const WAITS: &str = "until [ -e go ]; do sleep 0.02; done";
 
 impl Harness {
-    async fn ask(&mut self, id: u64, method: &str, params: Value) -> (Value, Vec<Value>) {
+    pub(super) async fn ask(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> (Value, Vec<Value>) {
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
             .await;
         self.until_response(id).await
@@ -54,7 +63,7 @@ impl Harness {
     }
 
     /// Reads on until a step starts.
-    async fn step(&mut self) {
+    pub(super) async fn step(&mut self) {
         while update_kind(&self.next().await) != Some("tool_call") {}
     }
 

@@ -15,6 +15,8 @@
 //!   model and effort from the next step on, also in a prompt that is running
 //!   (see [`crate::acp_settings`]); told as `current_mode_update` and
 //!   `config_option_update`
+//! - two methods of Teumi's own, for a client that knows them: a word for the
+//!   prompt that is running, and a question beside it (see [`crate::acp_steer`])
 //! - `session/close` → stops the session's prompt and its MCP servers
 //! - `session/prompt` → runs the engine in the session. An unknown `sessionId` is a JSON-RPC error (-32602).
 //! - `session/cancel` (notification) → aborts the running prompt; the
@@ -41,6 +43,7 @@
 use crate::acp_changes::{self, change_ahead, change_then, held_before, Changes, FileChange};
 use crate::acp_plan::Plan;
 use crate::acp_settings::Settings;
+use crate::acp_steer::{self, Words, DELIVERED, DROPPED, IDLE, SIDE_QUESTION, STEER};
 use crate::acp_steps::{Step, Steps};
 use crate::mcp_lineup::McpStart;
 use crate::{
@@ -57,7 +60,7 @@ use teumi_core::{
     ApprovalDenial, Attachment, Role, SessionEvent, SessionId, StreamDelta, ToolActivity, ToolCall,
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// The key in `_meta` for a change to `AGENTS.md` or `CLAUDE.md`, which steer
 /// the agent. In the capabilities of the client, `true` promises that it puts
@@ -141,7 +144,7 @@ pub fn initialize_result() -> Value {
             // stdio is a must and has no field.
             "mcpCapabilities": {"http": true, "sse": true},
             "sessionCapabilities": {"close": {}},
-            "_meta": {INSTRUCTION_WRITE: true}
+            "_meta": {INSTRUCTION_WRITE: true, STEER: true, SIDE_QUESTION: true}
         },
         "authMethods": []
     })
@@ -931,6 +934,8 @@ struct AcSession {
     settings: Settings,
     /// Its first prompt got somewhere, so it is saved.
     said: bool,
+    /// Gone with the session, which ends what goes on beside it.
+    open: watch::Sender<()>,
 }
 
 impl AcSession {
@@ -950,6 +955,7 @@ struct Running {
     tools: ToolCallIds,
     /// How many pictures the prompt brought.
     pictures: usize,
+    words: Words,
 }
 
 /// A finished run: (run id, engine outcome).
@@ -970,7 +976,14 @@ struct Server {
     mode_flagged: bool,
 }
 
+/// How often a word that waits is looked after.
+const TAKEN_CHECK: Duration = Duration::from_millis(100);
+
 impl Server {
+    fn words_wait(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| r.words.waiting())
+    }
+
     fn reply(&self, line: String) {
         let _ = self.write.send(line);
     }
@@ -1008,6 +1021,7 @@ impl Server {
             plan: Plan::default(),
             settings,
             said: false,
+            open: watch::Sender::new(()),
         };
         self.sessions.insert(acp, entry);
     }
@@ -1068,6 +1082,7 @@ impl Server {
             plan: Plan::of(&events),
             settings,
             said: !events.is_empty(),
+            open: watch::Sender::new(()),
         };
         self.sessions.insert(acp, entry);
     }
@@ -1131,6 +1146,10 @@ impl Server {
                     self.cancel(session_id);
                 }
             }
+            other if other.strip_prefix('_') == Some(STEER) => self.steer(id, &params),
+            other if other.strip_prefix('_') == Some(SIDE_QUESTION) => {
+                self.side_question(id, &params);
+            }
             _ => {
                 if id.is_some() {
                     self.reply_err(id, -32601, "method not found");
@@ -1178,19 +1197,11 @@ impl Server {
             return self.reply_err(id, -32000, "a prompt is already running");
         }
         let plan = std::mem::take(&mut session.plan);
-        let (session, mut engine) = (session.id, session.engine.clone());
-        engine.config.ask_for_instructions = self.shows_instruction_writes;
-        engine.config.guard_instructions = true;
-        let tools = ToolCallIds::telling(Steps::of(&engine), plan);
+        let tools = ToolCallIds::telling(Steps::of(&session.engine), plan);
+        let words = Words::default();
         let count = pictures.len();
-        let run = self.hub.next_run_id();
-        let cwd = engine.config.working_dir.clone();
-        self.hub.begin_run(run, cwd);
-        let done = self.done.clone();
-        let handle = tokio::spawn(async move {
-            let outcome = engine.run_task_in(session, &task, pictures).await;
-            let _ = done.send((run, outcome));
-        });
+        let (id_of_session, engine) = (session.id, session.engine.clone());
+        let (run, handle) = self.start(id_of_session, engine, &words, task, pictures);
         self.running = Some(Running {
             run,
             session_id,
@@ -1198,12 +1209,110 @@ impl Server {
             task: handle,
             tools,
             pictures: count,
+            words,
+        });
+    }
+
+    /// Starts a run of the engine. The caller keeps what it returns in
+    /// [`Self::running`].
+    fn start(
+        &self,
+        session: SessionId,
+        mut engine: teumi_core::Engine,
+        words: &Words,
+        task: String,
+        pictures: Vec<Attachment>,
+    ) -> (u64, tokio::task::JoinHandle<()>) {
+        engine.config.ask_for_instructions = self.shows_instruction_writes;
+        engine.config.guard_instructions = true;
+        words.reach(&mut engine);
+        let run = self.hub.next_run_id();
+        self.hub.begin_run(run, engine.config.working_dir.clone());
+        let done = self.done.clone();
+        let handle = tokio::spawn(async move {
+            let outcome = engine.run_task_in(session, &task, pictures).await;
+            let _ = done.send((run, outcome));
+        });
+        (run, handle)
+    }
+
+    /// A word for the prompt that is running. Its answer comes with
+    /// [`Self::tell_taken`], or when the prompt ends.
+    fn steer(&mut self, id: Option<Value>, params: &Value) {
+        let session_id = params["sessionId"].as_str().unwrap_or_default();
+        if !self.sessions.contains_key(session_id) {
+            return self.reply_err(id, -32602, &format!("unknown sessionId: {session_id}"));
+        }
+        let word = match acp_steer::word(params) {
+            Ok(word) => word,
+            Err(why) => return self.reply_err(id, -32602, &why),
+        };
+        match self.running.as_mut() {
+            Some(running) if running.session_id == session_id => running.words.add(id, word),
+            _ => self.became(vec![id], IDLE),
+        }
+    }
+
+    /// Answers the requests of words that `outcome` became of.
+    fn became(&self, requests: Vec<Option<Value>>, outcome: &str) {
+        for request in requests.into_iter().flatten() {
+            let outcome = acp_steer::outcome(outcome);
+            self.reply(json_response(Some(request), outcome));
+        }
+    }
+
+    fn tell_taken(&mut self) {
+        if let Some(running) = self.running.as_mut() {
+            let taken = running.words.taken();
+            self.became(taken, DELIVERED);
+        }
+    }
+
+    /// Answers a question from the conversation as it stands, which it leaves
+    /// alone. A prompt that is running goes on meanwhile.
+    fn side_question(&self, id: Option<Value>, params: &Value) {
+        if id.is_none() {
+            return;
+        }
+        let session_id = params["sessionId"].as_str().unwrap_or_default();
+        let Some(session) = self.sessions.get(session_id) else {
+            return self.reply_err(id, -32602, &format!("unknown sessionId: {session_id}"));
+        };
+        if !session.said {
+            return self.reply_err(id, -32000, "nothing was said in this session yet");
+        }
+        let (question, earlier) = match acp_steer::question(params) {
+            Ok(question) => question,
+            Err(why) => return self.reply_err(id, -32602, &why),
+        };
+        let mut open = session.open.subscribe();
+        let (session, engine) = (session.id, session.engine.clone());
+        // Neither the end of the server nor of the session waits for it.
+        let write = self.write.downgrade();
+        tokio::spawn(async move {
+            let answer = tokio::select! {
+                answer = engine.side_question(session, &earlier, &question) => answer,
+                _ = open.changed() => Err(teumi_core::Error::Session("it was closed".into())),
+            };
+            let line = match answer {
+                Ok(answer) => json_response(id, json!({"answer": answer})),
+                Err(error) => json_error(id, -32000, &error.to_string()),
+            };
+            if let Some(write) = write.upgrade() {
+                let _ = write.send(line);
+            }
         });
     }
 
     /// Write one engine event for the running prompt. Events from any other
     /// run (a cancelled or finished one) are dropped.
     fn on_event(&mut self, event: RunEvent) {
+        if let (RunEvent::Update { run, .. }, Some(running)) = (&event, self.running.as_mut()) {
+            if *run == running.run {
+                running.words.started();
+            }
+        }
+        self.tell_taken();
         let Some(running) = self.running.as_mut() else {
             return;
         };
@@ -1264,22 +1373,43 @@ impl Server {
             return;
         };
         self.send_all(running.tools.end_asked(&running.session_id, |_| true));
+        if outcome.is_ok() {
+            running.words.started();
+        }
+        self.became(running.words.taken(), DELIVERED);
         self.hub.end_run();
+        if let Ok(summary) = &outcome {
+            let pictures = std::mem::take(&mut running.pictures);
+            if let Some(note) = acp_prompt::unseen(pictures, &summary.models_used) {
+                let kind = "agent_message_chunk";
+                let note = chunk_notification(&running.session_id, kind, &note);
+                self.reply(note.to_string());
+            }
+            // A word that came after the run last looked: the prompt goes on
+            // with it.
+            let session = self.sessions.get(&running.session_id);
+            let session = session.map(|s| (s.id, s.engine.clone()));
+            if let Some((id, engine)) = session {
+                if let Some(word) = running.words.missed() {
+                    let (run, task) = self.start(id, engine, &running.words, word, Vec::new());
+                    (running.run, running.task) = (run, task);
+                    self.running = Some(running);
+                    return;
+                }
+            }
+        }
+        // The run before went well: that is the answer, and the word goes back.
+        let unstarted = running.words.unstarted();
+        self.became(running.words.drop_rest(), DROPPED);
         self.keep_plan(&mut running);
         match outcome {
-            Ok(summary) => {
-                let unseen = acp_prompt::unseen(running.pictures, &summary.models_used);
-                if let Some(note) = unseen {
-                    let kind = "agent_message_chunk";
-                    let note = chunk_notification(&running.session_id, kind, &note);
-                    self.reply(note.to_string());
-                }
-                self.reply(json_response(
-                    Some(running.request_id),
-                    json!({"stopReason": stop_reason_to_acp(teumi_core::StopReason::EndTurn)}),
-                ))
+            Err(e) if !unstarted => {
+                self.reply(json_error(Some(running.request_id), -32000, &e.to_string()));
             }
-            Err(e) => self.reply(json_error(Some(running.request_id), -32000, &e.to_string())),
+            _ => self.reply(json_response(
+                Some(running.request_id),
+                json!({"stopReason": stop_reason_to_acp(teumi_core::StopReason::EndTurn)}),
+            )),
         }
     }
 
@@ -1290,6 +1420,9 @@ impl Server {
         self.hub.deny_pending_permissions();
         running.task.abort();
         self.hub.end_run();
+        // One that was taken up just now may not be saved yet: better told
+        // twice than lost.
+        self.became(running.words.drop_rest(), DROPPED);
         self.keep_plan(&mut running);
         Some(running)
     }
@@ -1381,6 +1514,8 @@ where
             }
             Some(event) = events.recv() => server.on_event(event),
             Some(done) = done_rx.recv() => server.on_done(done, &mut events),
+            // The run says nothing of its own when it takes up a word.
+            _ = tokio::time::sleep(TAKEN_CHECK), if server.words_wait() => server.tell_taken(),
         }
     }
 
@@ -1438,6 +1573,7 @@ fn json_error(id: Option<Value>, code: i64, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     mod settings;
+    mod steer;
 
     use super::*;
     use std::future::Future;
