@@ -530,6 +530,7 @@ mod terminal {
                     provider: args.provider.clone(),
                     model: args.model.clone(),
                     pair: args.pair,
+                    no_mcp: args.no_mcp,
                     approval_mode: args.approval_mode,
                     log: log.clone(),
                     dir: None,

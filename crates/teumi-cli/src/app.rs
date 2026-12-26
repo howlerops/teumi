@@ -233,6 +233,10 @@ pub(crate) fn request_from_cli(cli: &crate::Cli, rust_log: Option<&OsStr>) -> Ap
         },
     }
     let remote = cli.connect.is_some();
+    // Also with --connect: the app then refuses, as that server has its own.
+    if cli.no_mcp {
+        args.push("--no-mcp".into());
+    }
 
     let working_dir = cli.working_dir.as_os_str();
     let working_dir_typed = cli.working_dir_typed;
@@ -590,6 +594,17 @@ mod tests {
             );
         }
         assert_eq!(request.notes.len(), 1, "{:?}", request.notes);
+    }
+
+    #[test]
+    fn no_mcp_reaches_the_app_also_with_a_named_server() {
+        for args in [
+            &["teumi", "--no-mcp"][..],
+            &["teumi", "--no-mcp", "--connect", "unix:/s"],
+        ] {
+            let w = words(&mapped(args, None));
+            assert!(w.iter().any(|word| word == "--no-mcp"), "{w:?}");
+        }
     }
 
     #[test]

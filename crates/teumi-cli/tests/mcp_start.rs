@@ -87,11 +87,30 @@ impl Rig {
 
     /// Starts the server of window `n`, as the app does, in folder `folder`.
     fn window(&self, n: usize, folder: &str) -> Window {
+        self.window_with(n, folder, &[])
+    }
+
+    fn window_with(&self, n: usize, folder: &str, flags: &[&str]) -> Window {
         let folder = self.path(folder);
         std::fs::create_dir_all(&folder).unwrap();
         // A name no longer than needed: a Mac takes 103 bytes with the folder.
         let socket = self.path(&format!("{n}.s"));
         let log = self.path(&format!("{n}.log"));
+        let child = self
+            .teumi()
+            .current_dir(folder)
+            .args(["serve", "--for-app", "--listen", "disabled", "--socket"])
+            .arg(&socket)
+            .args(flags)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        Window { child, socket, log }
+    }
+
+    fn teumi(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_teumi"));
         // Nothing of the machine's own: no real key can be read or used.
         command.env_clear();
@@ -100,19 +119,12 @@ impl Rig {
                 command.env(name, value);
             }
         }
-        let child = command
-            .current_dir(folder)
+        command
+            .current_dir(self.dir.path())
             .env("HOME", self.path("home"))
             .env("ZAI_API_KEY", "made-up")
-            .env("ZAI_BASE_URL", &self.models)
-            .args(["serve", "--for-app", "--listen", "disabled", "--socket"])
-            .arg(&socket)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap();
-        Window { child, socket, log }
+            .env("ZAI_BASE_URL", &self.models);
+        command
     }
 
     fn asked(&self) -> Vec<Value> {
@@ -299,6 +311,35 @@ fn a_task_sent_before_a_server_is_ready_gets_its_tools_while_it_runs() {
     let last = asked.last().unwrap()["messages"].to_string();
     assert!(last.contains("still starting: hung."), "{last}");
     assert!(!last.contains("still starting: hung, slow. "), "{last}");
+}
+
+/// `--no-mcp`: nothing of the user's starts, in a one-shot run and in the app,
+/// also not when the servers are started afresh, and the model hears of none.
+#[test]
+fn no_mcp_starts_no_server_at_all() {
+    let rig = Rig::new(&["single"]);
+    let one_shot = |flags: &[&str]| {
+        let run = rig.teumi().args(flags).arg("say hello").output().unwrap();
+        let said = String::from_utf8_lossy(&run.stdout).into_owned();
+        assert!(said.contains("hello back"), "{run:?}");
+    };
+    one_shot(&["--no-mcp"]);
+    let window = rig.window_with(0, "a", &["--no-mcp"]);
+    let client = window.connect();
+    window.ask(&client, "say hello", "hello back");
+    client.reload().unwrap();
+    client.send_message("again").unwrap();
+    window.until("third request", || (rig.asked().len() > 2).then_some(()));
+    let asked = rig.asked();
+    let told = format!("{asked:?}");
+    assert!(
+        !told.contains("## MCP servers") && !told.contains("mcp__single"),
+        "{told}"
+    );
+    assert!(!rig.path("single").exists(), "the server was started");
+    // The same config without the flag does start it.
+    one_shot(&[]);
+    assert!(rig.path("single").exists());
 }
 
 /// An editor gives up on an agent that does not answer its first message.

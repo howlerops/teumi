@@ -145,6 +145,44 @@ class Bench(unittest.TestCase):
         self.assertIn('(deny file-read* file-write* (subpath "%s"))' % os.path.realpath(bench.SUITE), rules)
         self.assertEqual(text.count("("), text.count(")"))
 
+    def fake_teumi(self, body):
+        path = os.path.join(self.dir, "teumi")
+        bench.write(path, "#!%s\nimport sys\na = sys.argv[1:]\nhelp_ = '--help' in a\n%s" % (sys.executable, body))
+        os.chmod(path, stat.S_IRWXU)
+        return path
+
+    # Teumi 0.1.20 with two servers of its own and one from another agent, which shows a second name once the first is out.
+    OLD = """
+conf = open(a[1]).read() if a[0] == "--config" and TAKEN else ""
+rows = [("prod db", "config.toml"), ("web", "config.toml"), ("tracker", "brought in with /sync")]
+if '"tracker"' in conf: rows = rows[:2] + [("tracker", "config.toml"), ("tickets", "brought in with /sync")]
+if '"tickets"' in conf: rows[3] = ("tickets", "config.toml")
+if "teumi-bench-probe" in conf: rows.append(("teumi-bench-probe", "config.toml"))
+print("--no-pair" if help_ else "".join("%-20s %-28s %s\\n" % (n, "starts with Teumi", f) for n, f in rows) + "local                untrusted (not started)      .mcp.json\\nold                  not started: it needs X")
+"""
+
+    def test_teumi_starts_without_the_users_servers(self):
+        path = self.fake_teumi("TAKEN = True" + self.OLD)
+        words, names = bench.teumi_alone(path, self.dir)
+        self.assertEqual((words, names), (["--config", os.path.join(self.dir, "no-mcp.toml")], ["prod db", "web", "tracker", "tickets"]))
+        text = bench.tail(words[1], 10 ** 5)
+        self.assertEqual((text.count("command = "), text.count("url = "), bench.PROBE in text), (4, 4, False))
+        cmd = bench.agent_command("teumi", path, "do it", self.dir, argparse.Namespace(model="m", effort="high"), words)
+        self.assertLess(cmd.index("--config"), cmd.index("--yolo"))
+        with self.assertRaisesRegex(RuntimeError, "prod db, web, tracker"):
+            bench.teumi_alone(path, self.dir, app=True)
+
+    def test_teumi_does_not_start_when_the_servers_would(self):
+        with self.assertRaisesRegex(RuntimeError, "prod db, web, tracker"):  # it ignores our file
+            bench.teumi_alone(self.fake_teumi("TAKEN = False" + self.OLD), self.dir)
+        with self.assertRaisesRegex(RuntimeError, "nothing was started"):  # it can't say what it would start
+            bench.teumi_alone(self.fake_teumi("sys.exit(1)"), self.dir)
+
+    def test_a_newer_teumi_has_a_switch(self):
+        body = "print('  --no-mcp' if help_ else '' if a[0] == '--no-mcp' else 'web                  starts with Teumi            config.toml')"
+        self.assertEqual(bench.teumi_alone(self.fake_teumi(body), self.dir, app=True), (["--no-mcp"], ["web"]))
+        self.assertEqual(bench.teumi_alone(self.fake_teumi("print('no project MCP servers')"), self.dir), ([], []))
+
     def test_no_secret_word_is_ever_written_down(self):
         source = bench.tail(os.path.join(HERE, "bench.py"), 10 ** 6)
         self.assertEqual(re.findall(r"environ(?:\.get\(|\[)[\"'][A-Z_]*(?:KEY|TOKEN)[A-Z_]*", source), [])

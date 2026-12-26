@@ -4,6 +4,7 @@
 //! another does not.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use teumi_core::{other_agents, McpServerStatus, McpState};
 use teumi_mcp::oauth::TokenStore;
@@ -22,10 +23,21 @@ pub struct McpStart {
     pub by_client: bool,
 }
 
+#[derive(Default)]
 pub struct Lineup {
     pub start: Vec<McpStart>,
     /// The ones that do not start, and a second name of one that does.
     pub out: Vec<McpServerStatus>,
+}
+
+/// Set by `--no-mcp`, for as long as this process runs: a `/reload` or a
+/// `/mcp reconnect` brings none back.
+static OFF: AtomicBool = AtomicBool::new(false);
+
+/// `--no-mcp`: from here on there are no servers. Those that an ACP client
+/// names for its session are not the user's and still start.
+pub fn turn_off() {
+    OFF.store(true, Ordering::Relaxed);
 }
 
 /// Teumi's own `[mcp.servers]` first, then project servers the user trusted
@@ -33,6 +45,9 @@ pub struct Lineup {
 /// coding agents. On a name clash the first one stays. `working_dir` is the
 /// effective one (`--working-dir`), never the process cwd.
 pub fn of(cfg: &config::Config, working_dir: &Path) -> Lineup {
+    if OFF.load(Ordering::Relaxed) {
+        return Lineup::default();
+    }
     let place = sync::Place::of(working_dir).ok();
     if let Some(place) = &place {
         sync::follow_plugins(place);

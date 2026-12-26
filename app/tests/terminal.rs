@@ -123,22 +123,23 @@ fn a_server_the_app_starts_has_no_terminal() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// `teumi --no-pair` and `teumi --pair` are flags of the server.
+/// `teumi --no-pair`, `teumi --pair` and `teumi --no-mcp` are flags of the server.
 #[test]
-fn a_server_the_app_starts_is_told_about_pair_mode() {
+fn a_server_the_app_starts_is_told_about_pair_mode_and_mcp() {
     let dir = std::env::temp_dir().join(format!("teumi-pair-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("dir");
     let bin = dir.join("fake-serve");
     script(&bin, "echo \"error: $*\" >&2\nexit 1");
-    let told = |pair| {
+    let told = |pair, no_mcp| {
         let listen = format!("127.0.0.1:{}", free_port());
         let (bin, log) = (bin.clone(), dir.join("log"));
-        let spec = ServerSpec { bin, listen, pair, log, ..ServerSpec::default() };
+        let spec = ServerSpec { bin, listen, pair, no_mcp, log, ..ServerSpec::default() };
         ServerChild::start(&spec, Duration::from_secs(5)).err().expect("it stopped").to_string()
     };
-    assert!(told(Some(false)).contains(" --no-pair"));
-    assert!(told(Some(true)).contains(" --pair"));
-    assert!(!told(None).contains("pair"), "the settings decide");
+    assert!(told(Some(false), false).contains(" --no-pair"));
+    assert!(told(None, true).contains(" --no-mcp"));
+    assert!(told(Some(true), false).contains(" --pair"));
+    assert!(!told(None, false).contains("pair"), "the settings decide");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -204,6 +205,7 @@ fn spec(bin: PathBuf, listen: &str) -> ServerSpec {
         provider: Some("mock".into()),
         model: None,
         pair: None,
+        no_mcp: false,
         approval_mode: None,
         log: PathBuf::from(HOME).join("serve.log"),
         dir: Some(REPO.into()),

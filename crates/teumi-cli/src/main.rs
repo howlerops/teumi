@@ -697,6 +697,10 @@ struct Cli {
     /// `[pair] enabled = false` in config.toml.
     #[arg(long, global = true)]
     no_pair: bool,
+    /// Start none of your MCP servers for this run: not those of config.toml,
+    /// of the project or from /sync.
+    #[arg(long, global = true)]
+    no_mcp: bool,
     /// Working directory the tools run in.
     #[arg(long, default_value = ".", global = true)]
     working_dir: PathBuf,
@@ -888,6 +892,9 @@ async fn async_main() {
             std::process::exit(2);
         }
         config::set_cli_overlay(overlay.clone());
+    }
+    if cli.no_mcp {
+        mcp_lineup::turn_off();
     }
     init_tracing(cli.verbose, tui_session(&cli));
     let verbose = cli.verbose;

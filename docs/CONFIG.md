@@ -748,6 +748,11 @@ for a tool that one of them may bring, it waits up to 15 seconds. A server that
 has not answered after a minute is left out. `teumi acp` does not wait either.
 One-shot runs (`teumi "..."`) still wait for every server before they begin.
 
+`--no-mcp` starts none for one run, one-shot, `serve`, `acp` or the app: not those
+of `config.toml`, of the project or from `/sync`. The model is not told of them, and
+`/reload` brings none back. An app that would join a server that runs already
+refuses the flag, as that one has its own. What an ACP client brings still starts.
+
 Not supported over HTTP: server-initiated requests.
 
 ### Sessions of an ACP client
