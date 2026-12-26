@@ -39,7 +39,7 @@ SUITE_COMMIT = "0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea"
 AGENTS = ("teumi", "omp", "claude")
 SHOWN = {"teumi": "Teumi", "omp": "oh-my-pi", "claude": "Claude Code"}
 # The oldest version the kit was tried with. An older one gets a warning; an older Teumi stops the run.
-OLDEST = {"teumi": "0.1.19", "omp": "19.8.2", "claude": "2.1.358"}
+OLDEST = {"teumi": "0.1.20", "omp": "19.8.2", "claude": "2.1.358"}
 MAC = platform.system() == "Darwin"
 GB = 1024 ** 3
 # USD per million tokens (input, cache write, cache read, output): list prices, read Dec 25, 2026.

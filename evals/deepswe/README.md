@@ -18,7 +18,7 @@ python3 evals/deepswe/bench.py run        # twelve tasks with each; --tasks 24 -
 
 - git, Python 3.9 or newer (the one that comes with macOS is fine) and Docker. On a Mac with OrbStack: open it first.
 - 25 GB of free disk. A project's image is about 1 GB to download; it is removed when its last run is done.
-- Teumi 0.1.19 or newer (an older one is refused: `teumi upgrade`), oh-my-pi 19.8.2 or newer, Claude Code 2.1.358 or newer.
+- Teumi 0.1.20 or newer (an older one is refused: `teumi upgrade`), oh-my-pi 19.8.2 or newer, Claude Code 2.1.358 or newer.
 - For a run that spends: each agent signed in, and room in your plan or on your key. See "What it uses".
 
 ## What it does
