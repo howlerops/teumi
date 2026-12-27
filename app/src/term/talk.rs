@@ -7,10 +7,12 @@ use std::sync::Arc;
 use ratatui::style::Modifier;
 use teumi_mobile_core::view::{route_warning, AgentLogView, AgentRowView};
 use teumi_mobile_core::{RenderedRow, ViewModelSnapshot};
-use teumi_types::AgentState;
+use teumi_types::{AgentState, ChangedFile};
 use teumi_view::agents::{agents_count, AGENTS_TITLE};
+use teumi_view::diff::{diff_row_text, DiffKind, DiffRow};
 use teumi_view::steps::{
-    files_changed, step_failed, step_result, step_words, steps_line, FileChange,
+    closing_diff, closing_more, files_of, same_file, step_failed, step_result, step_words,
+    steps_line, FileChange, CHANGED_INDENT, CHANGED_LEAD, CLOSING_FILES,
 };
 use teumi_view::{ToolEvent, TranscriptEntry};
 
@@ -28,8 +30,6 @@ pub const LEAD: usize = 2;
 const PROMPT_ROWS: usize = 10;
 /// Steps on screen while a turn works; the ones before are counted.
 const LIVE_STEPS: usize = 6;
-/// Files named at the end of a turn.
-const FILES: usize = 6;
 /// Helpers at work that have a row in the conversation.
 const LIVE_HELPERS: usize = 5;
 /// Characters of a helper's name in the line of helpers.
@@ -183,7 +183,7 @@ fn folded(at: &At, events: &[&ToolEvent], newest: bool) -> Row {
 /// `src/a.js  +3 −3`.
 pub fn change_runs(change: &FileChange, folder: Option<&Path>) -> Vec<Run> {
     let mut out = vec![rich::file_run(&change.path, folder)];
-    if change.added > 0 || change.removed == 0 {
+    if change.added > 0 {
         out.push(t(format!("  +{}", change.added)).ink(Ink::Good));
     }
     if change.removed > 0 {
@@ -192,30 +192,47 @@ pub fn change_runs(change: &FileChange, folder: Option<&Path>) -> Vec<Run> {
     out
 }
 
-fn changed(at: &At, files: &[FileChange], newest: bool) -> Vec<Row> {
-    let mut out: Vec<Row> = files
-        .iter()
-        .take(FILES)
-        .enumerate()
-        .map(|(n, change)| {
-            let mut left = vec![t(if n == 0 { "Changed  " } else { "         " }).muted()];
-            left.extend(change_runs(change, at.folder));
-            let hint = match n {
-                0 if newest && at.cols < 72 => vec![t("/diff").ink(Ink::Faint)],
-                0 if newest => vec![t("/diff opens it").ink(Ink::Faint)],
-                _ => Vec::new(),
-            };
-            sides(at, left, hint).hit(UiAction::Nav(NavStep::OpenDiff(String::new())))
-        })
-        .collect();
-    if files.len() > FILES {
-        out.push(sides(
-            at,
-            vec![t(format!("         and {} more", files.len() - FILES)).muted()],
-            Vec::new(),
-        ));
+fn changed(at: &At, files: &[FileChange], lines: &[ChangedFile], newest: bool) -> Vec<Row> {
+    let mut out: Vec<Row> = Vec::new();
+    let shown = files.len().min(CLOSING_FILES);
+    for (n, change) in files[..shown].iter().enumerate() {
+        let mut left = vec![t(if n == 0 { CHANGED_LEAD } else { CHANGED_INDENT }).muted()];
+        left.extend(change_runs(change, at.folder));
+        let hint = match n {
+            0 if newest && at.cols < 72 => vec![t("/diff").ink(Ink::Faint)],
+            0 if newest => vec![t("/diff opens it").ink(Ink::Faint)],
+            _ => Vec::new(),
+        };
+        let open = UiAction::Nav(NavStep::OpenDiff(String::new()));
+        out.push(sides(at, left, hint).hit(open));
+        let Some(file) = lines.iter().find(|file| same_file(&file.path, &change.path)) else {
+            continue;
+        };
+        let (rows, hidden) = closing_diff(file, shown);
+        out.extend(rows.iter().map(|line| sides(at, diff_line(line), Vec::new())));
+        if hidden > 0 {
+            let more = t(format!("      {}", closing_more(hidden))).ink(Ink::Faint);
+            out.push(sides(at, vec![more], Vec::new()));
+        }
+    }
+    if files.len() > shown {
+        let more = t(format!("{CHANGED_INDENT}and {} more", files.len() - shown)).muted();
+        out.push(sides(at, vec![more], Vec::new()));
     }
     out
+}
+
+/// A line of a diff: its number, quiet, then its sign and words.
+fn diff_line(line: &DiffRow) -> Vec<Run> {
+    let whole = teumi_view::terminal_text(&diff_row_text(line)).into_owned();
+    let cut = whole.char_indices().nth(5).map_or(whole.len(), |(at, _)| at);
+    let (number, words) = whole.split_at(cut);
+    let words = match line.kind {
+        DiffKind::Added => t(words).ink(Ink::Good),
+        DiffKind::Removed => t(words).ink(Ink::Bad),
+        _ => t(words).muted(),
+    };
+    vec![t(number).ink(Ink::Faint), words]
 }
 
 /// A plan as rows: what is done is quiet, what is on is gold.
@@ -242,7 +259,7 @@ pub fn plan_rows(items: &[teumi_types::PlanItem], cols: usize) -> Vec<Row> {
 /// Whether the entry has no row of its own.
 fn silent(entry: &TranscriptEntry) -> bool {
     match entry {
-        TranscriptEntry::Usage { .. } => true,
+        TranscriptEntry::Usage { .. } | TranscriptEntry::Changes { .. } => true,
         TranscriptEntry::Model { model, reason } => route_warning(model, reason).is_none(),
         TranscriptEntry::ToolSummary { events, .. } => events.is_empty(),
         _ => false,
@@ -400,25 +417,23 @@ fn turn(
                     .collect();
                 block(pad(rows).collect(), out);
             }
-            TranscriptEntry::Usage { .. } => {}
+            TranscriptEntry::Usage { .. } | TranscriptEntry::Changes { .. } => {}
         }
     }
-    let files = turn_files(entries);
+    let files = files_of(entries.iter().copied());
     if !files.is_empty() && !live {
-        block(changed(at, &files, last), out);
+        // What a turn says of itself; a chat from before has the names alone.
+        let own = entries.iter().rev().find_map(|entry| match entry {
+            TranscriptEntry::Changes { files } => Some(files.as_slice()),
+            _ => None,
+        });
+        block(changed(at, &files, own.unwrap_or_default(), last), out);
     }
-}
-
-fn turn_files(entries: &[&TranscriptEntry]) -> Vec<FileChange> {
-    files_changed(entries.iter().flat_map(|entry| match entry {
-        TranscriptEntry::ToolSummary { events, .. } => events.as_slice(),
-        _ => &[],
-    }))
 }
 
 /// Every file the chat changed.
 pub fn all_files(rows: &[RenderedRow]) -> Vec<FileChange> {
-    turn_files(&rows.iter().map(|row| &row.entry).collect::<Vec<_>>())
+    files_of(rows.iter().map(|row| &row.entry))
 }
 
 fn review(verdict: teumi_types::ReviewVerdict, findings: &[String], cols: usize) -> Vec<Row> {

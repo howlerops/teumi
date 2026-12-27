@@ -1143,6 +1143,8 @@ struct RunLoopState {
     governor: BudgetGovernor,
     turns: u32,
     tool_calls_executed: u32,
+    /// The log's length when the run began.
+    log_start: Option<u64>,
     /// Provider-reported ground-truth usage totals for the run summary.
     total: Usage,
     models_used: Vec<String>,
@@ -1339,6 +1341,7 @@ impl RunLoopState {
             governor: BudgetGovernor::new(max_total_tokens),
             turns: 0,
             tool_calls_executed: 0,
+            log_start: None,
             total: Usage::default(),
             models_used: Vec::new(),
             answer: String::new(),
@@ -1595,6 +1598,7 @@ impl Engine {
         // instability (cache busts), visible in TurnTrace records.
         let mut prompt_hash = prompt_wire_hash(&system, &tool_specs);
         let mut state = RunLoopState::new(transcript, self.config.max_total_tokens);
+        state.log_start = self.store.event_count(session_id).await.ok();
         crate::rules::start(session_id);
         if self.config.weighted_budget {
             state.governor = BudgetGovernor::new_weighted(self.config.max_total_tokens);
@@ -3090,6 +3094,8 @@ impl Engine {
             }
         }
 
+        self.tell_changes(session_id, state).await;
+
         // Terminal trace record: the run's stop label lands in the log
         // (replay/audit material — the minimal-trace-record contract).
         let _ = self
@@ -3119,6 +3125,40 @@ impl Engine {
             usage: std::mem::take(&mut state.total),
             models_used: std::mem::take(&mut state.models_used),
         })
+    }
+
+    /// Appends what the run changed on disk. For people alone: a failure
+    /// costs the run nothing.
+    async fn tell_changes(&self, session_id: SessionId, state: &RunLoopState) {
+        let Some(start) = state.log_start else { return };
+        if state.tool_calls_executed == 0 || self.config.subagent_depth > 0 {
+            return;
+        }
+        let Ok(mut events) = self.store.load(session_id).await else {
+            return;
+        };
+        let start = usize::try_from(start)
+            .unwrap_or(usize::MAX)
+            .min(events.len());
+        events.drain(..start);
+        events.retain(|event| matches!(event, SessionEvent::Checkpoint { .. }));
+        if events.is_empty() {
+            return;
+        }
+        let (dir, secrets) = (self.config.working_dir.clone(), self.config.secrets.clone());
+        let look = fsguard::run_within(&self.config.working_dir, fsguard::CHECK_LIMIT, move || {
+            crate::turn_changes::of_run(&events, &dir, &secrets)
+        });
+        match look.await {
+            Ok(files) if !files.is_empty() => {
+                let event = SessionEvent::Changes { files };
+                if let Err(error) = self.store.append(session_id, &event).await {
+                    tracing::warn!(session = %session_id, %error, "the turn's changes are not kept");
+                }
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(session = %session_id, %error, "no diff of the turn"),
+        }
     }
 
     /// Output-token cap for a turn on `model`: the config override when
@@ -6445,8 +6485,9 @@ fn events_to_messages<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
             // the current plan as a transient tail on every turn (H2a), so
             // raw plan writes stay out of the transcript.
             SessionEvent::Plan { .. } => {}
-            // A team stage note is for the transcript only (never a message).
-            SessionEvent::Progress { .. } => {}
+            // A team stage note is for the transcript only (never a message),
+            // and so is what a run changed.
+            SessionEvent::Progress { .. } | SessionEvent::Changes { .. } => {}
             // Already applied to the results (`context_use::without_dropped`).
             SessionEvent::OutputDropped { .. } => {}
             SessionEvent::Rewound { note, .. } => {

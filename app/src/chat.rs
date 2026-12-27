@@ -35,6 +35,7 @@ use teumi_mobile_core::{
     ViewModelSnapshot,
 };
 use teumi_protocol::Decision;
+use teumi_view::diff::DiffKind;
 use teumi_view::{TranscriptEntry, COMPOSER_PLACEHOLDER, QUEUE_LABEL, STOP_LABEL};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
@@ -2016,6 +2017,7 @@ pub fn style_of(entry: &TranscriptEntry) -> Style {
         }
         TranscriptEntry::Model { .. }
         | TranscriptEntry::Note { .. }
+        | TranscriptEntry::Changes { .. }
         | TranscriptEntry::Usage { .. }
         | TranscriptEntry::Compaction { .. } => Style::Meta,
         // The harness talking to the model (self-check, verification
@@ -2046,9 +2048,22 @@ pub fn transcript_lines(history: &[RenderedRow]) -> Vec<Line> {
         .flat_map(|row| {
             let style = style_of(&row.entry);
             let shell = matches!(row.entry, TranscriptEntry::Shell { .. });
+            let changes = match &row.entry {
+                TranscriptEntry::Changes { files } => teumi_view::steps::closing_lines(files),
+                _ => Vec::new(),
+            };
             row.lines.iter().enumerate().map(move |(index, text)| {
                 // Shell rows: the header line (`$ command`, with the shared
                 // private mark) is bold, the output lines are dim.
+                if let Some((kind, _)) = changes.get(index) {
+                    let style = match kind {
+                        DiffKind::Added => Style::Added,
+                        DiffKind::Removed => Style::Removed,
+                        DiffKind::File => Style::Plain,
+                        _ => Style::Dim,
+                    };
+                    return Line::new(style, shown(text));
+                }
                 let style = match (shell, index) {
                     (true, 0) => Style::Bold,
                     (true, _) => Style::Dim,

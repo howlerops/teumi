@@ -2241,6 +2241,10 @@ pub fn entry_lines(entry: &TranscriptEntry) -> Vec<String> {
         } => vec![format!("compacted {summarized_events} events: {summary}")],
         TranscriptEntry::GenerativeUi { ui } => teumi_view::render_ascii(ui),
         TranscriptEntry::Plan { items } => teumi_view::plan_lines(items),
+        TranscriptEntry::Changes { files } => teumi_view::steps::closing_lines(files)
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect(),
         // Reviewer verdict: the shared one-line summary, then the shared
         // finding rows (same words as every client).
         TranscriptEntry::Review {

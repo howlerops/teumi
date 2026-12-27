@@ -225,6 +225,7 @@ fn render_events<'a>(
             | SessionEvent::HandedOff { .. }
             // A team stage note is display-only, never summarizer input.
             | SessionEvent::Progress { .. }
+            | SessionEvent::Changes { .. }
             | SessionEvent::OutputDropped { .. }
             | SessionEvent::Usage { .. } => {}
         }
