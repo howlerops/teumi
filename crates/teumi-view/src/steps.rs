@@ -2,8 +2,10 @@
 //! src/a.rs`), a finished group as one line (`5 steps, 1 failed: 2
 //! commands, 2 files read`) and the files it changed with their counts.
 
-use crate::{approval_summary, tool_duration, ToolEvent};
+use crate::diff::{diff_row_text, diff_rows, DiffKind, DiffRow};
+use crate::{approval_summary, tool_duration, ToolEvent, TranscriptEntry};
 use serde::{Deserialize, Serialize};
+use teumi_types::ChangedFile;
 
 /// A file a call changed, and by how many lines.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,6 +276,140 @@ pub fn files_changed<'a>(events: impl IntoIterator<Item = &'a ToolEvent>) -> Vec
     out
 }
 
+/// The files a conversation (or a part of it) changed, each once, in the
+/// order they came: by a turn's own account ([`TranscriptEntry::Changes`])
+/// where there is one, else step by step.
+pub fn files_of<'a>(entries: impl IntoIterator<Item = &'a TranscriptEntry>) -> Vec<FileChange> {
+    let mut out: Vec<FileChange> = Vec::new();
+    let mut turn: Vec<FileChange> = Vec::new();
+    for entry in entries {
+        match entry {
+            TranscriptEntry::ToolSummary { events, .. } => add(&mut turn, files_changed(events)),
+            TranscriptEntry::Changes { files } => {
+                for file in files {
+                    let known = turn.iter().position(|c| same_file(&c.path, &file.path));
+                    match known {
+                        Some(at) if file.same => {
+                            turn.remove(at);
+                        }
+                        // Not known by its text: the steps know more.
+                        Some(_) if file.added + file.removed == 0 => {}
+                        Some(at) => {
+                            turn[at].added = file.added;
+                            turn[at].removed = file.removed;
+                        }
+                        None if file.same => {}
+                        None => turn.push(FileChange {
+                            path: file.path.clone(),
+                            added: file.added,
+                            removed: file.removed,
+                        }),
+                    }
+                }
+                add(&mut out, std::mem::take(&mut turn));
+            }
+            _ => {}
+        }
+    }
+    add(&mut out, turn);
+    out
+}
+
+fn add(files: &mut Vec<FileChange>, more: Vec<FileChange>) {
+    for change in more {
+        match files.iter_mut().find(|f| same_file(&f.path, &change.path)) {
+            Some(have) => {
+                have.added += change.added;
+                have.removed += change.removed;
+            }
+            None => files.push(change),
+        }
+    }
+}
+
+/// Whether two names stand for one file: a tool call may have the whole path
+/// where the turn's account has the one from the session's folder on.
+pub fn same_file(a: &str, b: &str) -> bool {
+    let plain = |path: &str| {
+        let path = path.replace('\\', "/");
+        path.strip_prefix("./").map(str::to_string).unwrap_or(path)
+    };
+    let (a, b) = (plain(a), plain(b));
+    let whole = |long: &str, short: &str| {
+        let rest = long.strip_suffix(short);
+        rest.is_some_and(|rest| {
+            rest.ends_with('/') && (rest.starts_with('/') || rest.contains(':'))
+        })
+    };
+    a == b || whole(&a, &b) || whole(&b, &a)
+}
+
+/// Files named at the end of a turn, and what stands before the first and the
+/// others.
+pub const CLOSING_FILES: usize = 6;
+pub const CHANGED_LEAD: &str = "Changed  ";
+pub const CHANGED_INDENT: &str = "         ";
+/// Diff rows that all files of a turn get at its end, and the least one gets.
+pub const CLOSING_ROWS: usize = 16;
+const CLOSING_LEAST: usize = 3;
+
+/// What `file` changed, for the end of its turn: at most its share of
+/// [`CLOSING_ROWS`] when `files` have lines to show, and how many rows more
+/// there are.
+pub fn closing_diff(file: &ChangedFile, files: usize) -> (Vec<DiffRow>, usize) {
+    let whole = format!("diff --git a/x b/x\n{}", file.diff);
+    let mut rows = diff_rows(&whole);
+    // The file has a row of its own, and the line numbers say where.
+    rows.retain(|row| !matches!(row.kind, DiffKind::File | DiffKind::Hunk));
+    let share = (CLOSING_ROWS / files.max(1)).max(CLOSING_LEAST);
+    // One row more is no reason to cut. Lines that stay go first.
+    if rows.len() > share + 1 {
+        rows.retain(|row| row.kind != DiffKind::Context);
+    }
+    if rows.len() > share + 1 {
+        rows.truncate(share);
+    }
+    let shown = |kind| rows.iter().filter(|row| row.kind == kind).count();
+    let changed = (file.added + file.removed) as usize;
+    let hidden = changed.saturating_sub(shown(DiffKind::Added) + shown(DiffKind::Removed));
+    (rows, hidden)
+}
+
+/// The end of a turn as lines of text: each file it changed with its counts,
+/// and under it what changed.
+pub fn closing_lines(files: &[ChangedFile]) -> Vec<(DiffKind, String)> {
+    let files: Vec<&ChangedFile> = files.iter().filter(|file| !file.same).collect();
+    let shown = files.len().min(CLOSING_FILES);
+    let mut out = Vec::new();
+    for (n, file) in files[..shown].iter().enumerate() {
+        let lead = if n == 0 { CHANGED_LEAD } else { CHANGED_INDENT };
+        let mut counts = String::new();
+        if file.added > 0 {
+            counts.push_str(&format!("  +{}", file.added));
+        }
+        if file.removed > 0 {
+            counts.push_str(&format!("  \u{2212}{}", file.removed));
+        }
+        out.push((DiffKind::File, format!("{lead}{}{counts}", file.path)));
+        let (rows, hidden) = closing_diff(file, shown);
+        out.extend(rows.iter().map(|row| (row.kind, diff_row_text(row))));
+        if hidden > 0 {
+            out.push((DiffKind::Info, format!("      {}", closing_more(hidden))));
+        }
+    }
+    if files.len() > shown {
+        let more = format!("{CHANGED_INDENT}and {} more", files.len() - shown);
+        out.push((DiffKind::Info, more));
+    }
+    out
+}
+
+/// The row under a file whose lines were not all shown.
+pub fn closing_more(hidden: usize) -> String {
+    let lines = if hidden == 1 { "line" } else { "lines" };
+    format!("\u{2026} {hidden} more changed {lines}")
+}
+
 /// How many lines a change adds and removes. A line that only moved past
 /// others counts once on each side; lines that stay are not counted.
 fn lines_changed(old: &str, new: &str) -> (u32, u32) {
@@ -369,6 +505,92 @@ mod tests {
             done: true,
             ..ToolEvent::default()
         }
+    }
+
+    fn changed(path: &str, added: u32, removed: u32, diff: &str) -> ChangedFile {
+        ChangedFile {
+            path: path.into(),
+            added,
+            removed,
+            diff: diff.into(),
+            same: false,
+        }
+    }
+
+    #[test]
+    fn a_turns_own_account_wins_over_its_steps() {
+        let step = |path: &str, added, removed| ToolEvent {
+            files: vec![FileChange {
+                path: path.into(),
+                added,
+                removed,
+            }],
+            ..event("edit", path)
+        };
+        let steps = |events| TranscriptEntry::ToolSummary {
+            line: String::new(),
+            events,
+        };
+        let entries = [
+            steps(vec![step("/w/src/a.rs", 2, 0), step("b.rs", 1, 1)]),
+            steps(vec![step("./src/a.rs", 1, 2), step("img.png", 5, 0)]),
+            TranscriptEntry::Changes {
+                files: vec![
+                    changed("src/a.rs", 1, 0, ""),
+                    ChangedFile {
+                        same: true,
+                        ..changed("b.rs", 0, 0, "")
+                    },
+                    changed("img.png", 0, 0, ""),
+                    changed("c.rs", 4, 0, ""),
+                ],
+            },
+            // The next turn, from before there was such an account.
+            steps(vec![step("src/a.rs", 1, 1)]),
+        ];
+        let told: Vec<_> = files_of(&entries[..3])
+            .into_iter()
+            .map(|f| (f.path, f.added, f.removed))
+            .collect();
+        let want = |name: &str, added, removed| (name.to_string(), added, removed);
+        assert_eq!(files_of(&entries)[0].added, 2, "both turns");
+        assert_eq!(
+            told,
+            [
+                want("/w/src/a.rs", 1, 0),
+                want("img.png", 5, 0),
+                want("c.rs", 4, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_turn_ends_with_the_lines_it_changed_and_counts_the_rest() {
+        let long: String = (1..=30).map(|n| format!("+line {n}\n")).collect();
+        let files = [
+            changed("a.rs", 1, 1, "@@ -4,2 +4,2 @@\n keep\n-old\n+new\n"),
+            changed("long.rs", 30, 0, &format!("@@ -0,0 +1,30 @@\n{long}")),
+            ChangedFile {
+                same: true,
+                ..changed("same.rs", 0, 0, "")
+            },
+        ];
+        let lines: Vec<String> = closing_lines(&files).into_iter().map(|(_, l)| l).collect();
+        assert_eq!(lines[0], "Changed  a.rs  +1  \u{2212}1");
+        assert_eq!(lines[1..4], ["    4  keep", "    5 -old", "    5 +new"]);
+        assert_eq!(lines[4], "         long.rs  +30");
+        assert_eq!(lines[5], "    1 +line 1");
+        assert_eq!(lines.len(), 5 + CLOSING_ROWS / 2 + 1);
+        assert_eq!(
+            lines.last().unwrap(),
+            "      \u{2026} 22 more changed lines"
+        );
+        // With little room, what stayed goes before what changed.
+        let (rows, hidden) = closing_diff(&files[0], 16);
+        assert_eq!((rows.len(), hidden), (3, 0));
+        let around = "@@ -1,5 +1,5 @@\n a\n b\n-c\n+C\n d\n e\n";
+        let (rows, hidden) = closing_diff(&changed("b.rs", 1, 1, around), 16);
+        assert_eq!((rows.len(), hidden), (2, 0));
     }
 
     #[test]

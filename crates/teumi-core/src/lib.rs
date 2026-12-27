@@ -37,6 +37,7 @@ pub mod instructions;
 pub mod jobs;
 pub mod judge;
 pub mod known_keys;
+pub mod line_diff;
 pub mod live_output;
 pub(crate) mod lockfile;
 pub mod mcp_set;
@@ -62,6 +63,7 @@ pub(crate) mod speculative;
 pub mod subagent;
 pub mod team;
 pub mod testing;
+mod turn_changes;
 pub mod workflow;
 pub mod worktree;
 

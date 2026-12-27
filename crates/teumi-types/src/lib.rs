@@ -556,6 +556,33 @@ pub enum SessionEvent {
     OutputDropped {
         call_ids: Vec<String>,
     },
+    /// What a finished run changed on disk, taken together (additive): each
+    /// file it touched as the run found it against what it holds at the end.
+    /// Appended once, right before the run's last `TurnTrace`; none for a run
+    /// that touched no file, was stopped or failed, nor for a sub-agent's.
+    /// The model never gets it. Clients show the files with their lines at
+    /// the end of the turn; logs without it name the files alone, as before.
+    Changes {
+        files: Vec<ChangedFile>,
+    },
+}
+
+/// A file of [`SessionEvent::Changes`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedFile {
+    /// From the session's folder on, with `/`.
+    pub path: String,
+    #[serde(default)]
+    pub added: u32,
+    #[serde(default)]
+    pub removed: u32,
+    /// The hunks of a unified diff, with one line around each change; the end
+    /// may be missing. Empty when the file is no text, too large or not kept.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub diff: String,
+    /// The run left it as it found it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub same: bool,
 }
 
 /// The reviewer's verdict for one review round.

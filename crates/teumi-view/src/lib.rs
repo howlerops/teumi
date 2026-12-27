@@ -1053,6 +1053,11 @@ pub enum TranscriptEntry {
         summary: String,
         findings: Vec<String>,
     },
+    /// What the turn above changed on disk, taken together
+    /// ([`steps::closing_diff`]).
+    Changes {
+        files: Vec<teumi_types::ChangedFile>,
+    },
     /// A one-line note that is not a model turn: the session was handed to
     /// another host ([`handoff_note`]).
     Note { text: String },
@@ -1408,6 +1413,12 @@ impl ReplayFolder {
                     }
                 }
             },
+            SessionEvent::Changes { files } => {
+                self.flush_tools();
+                self.entries.push(TranscriptEntry::Changes {
+                    files: files.clone(),
+                });
+            }
             SessionEvent::TurnTrace { .. } | SessionEvent::Checkpoint { .. } => {}
         }
     }
@@ -2068,6 +2079,7 @@ mod tests {
                 TranscriptEntry::GenerativeUi { .. } => "gen_ui",
                 TranscriptEntry::Plan { .. } => "plan",
                 TranscriptEntry::Review { .. } => "review",
+                TranscriptEntry::Changes { .. } => "changes",
                 TranscriptEntry::Note { .. } => "note",
             })
             .collect();

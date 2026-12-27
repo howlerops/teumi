@@ -890,3 +890,29 @@ details show all). They go when the call's `Done` arrives or the turn ends.
 `LiveState.turn_tools[].output` holds them for a client that attaches while the
 command runs. Nothing of it appears once the call is done, when `output` is
 the start of the result, as before.
+
+## 22. What a turn changed (additive)
+
+`SessionEvent::Changes { files }`, an ordinary line of the log and an ordinary
+live `Event` frame, right before the terminal `TurnTrace` of a run that touched
+a file:
+
+```
+{"Changes":{"files":[{"path":"src/a.rs","added":1,"removed":1,
+ "diff":"@@ -11,3 +11,3 @@\n fn go() {\n-    old();\n+    new();\n }\n"}]}}
+```
+
+Each file is compared as the run found it (its first `Checkpoint` of the run)
+with what it holds at the end, so a step that a later one took back is not
+shown; `same` says that nothing is left of its changes. `diff` holds the hunks
+of a unified diff with one line around each change: at most 40 rows of a file
+and 200 in all, so it can end early, while `added` and `removed` count
+everything. It is empty for a file that is no text or over 256 KB. The
+session's secrets are hidden. A run that failed or was stopped, and one of a
+sub-agent, has none.
+
+Effect: after the turn, its changed files with their first lines (about 16 rows
+in all, `teumi_view::steps::closing_diff`), in place of the step-by-step
+counts. No provider request, compaction input or turn cut sees it. Old logs
+have none and show the files alone. An older binary skips the line, and an
+older client cannot decode the frame, as with every additive event.

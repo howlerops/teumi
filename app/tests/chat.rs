@@ -1221,6 +1221,50 @@ fn finished_steps_fold_into_one_line() {
     h.wait_for("all of it", |s| s.contains("What it did") && s.contains("cargo test -p router"));
 }
 
+/// A finished turn ends with the files it changed and their lines.
+#[test]
+fn a_finished_turn_ends_with_its_diff() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    let step = teumi_view::ToolEvent {
+        name: "edit".into(),
+        title: Some("src/router.rs".into()),
+        done: true,
+        files: vec![teumi_view::steps::FileChange {
+            path: "src/router.rs".into(),
+            added: 7,
+            removed: 7,
+        }],
+        ..Default::default()
+    };
+    let files = vec![teumi_types::ChangedFile {
+        path: "src/router.rs".into(),
+        added: 1,
+        removed: 1,
+        diff: "@@ -11,3 +11,3 @@\n fn go() {\n-    old();\n+    new();\n }\n".into(),
+        same: false,
+    }];
+    let summary = |events| row(TranscriptEntry::ToolSummary { line: String::new(), events });
+    snapshot.history.push(summary(vec![step]));
+    snapshot.history.push(row(TranscriptEntry::Assistant { text: "It is fixed.".into() }));
+    snapshot.history.push(row(TranscriptEntry::Changes { files }));
+    h.push(&snapshot);
+    h.wait_for("the answer", |s| s.contains("It is fixed."));
+    assert!(!h.screen().contains("new();"), "not while it runs\n{}", h.screen());
+    snapshot.running = false;
+    snapshot.running_label = "idle".into();
+    h.push(&snapshot);
+    h.wait_for("the diff", |s| s.contains("new();"));
+    let screen = h.screen();
+    let mut at = screen.find("It is fixed.").unwrap();
+    for text in
+        ["Changed  src/router.rs  +1  \u{2212}1", "11  fn go()", "12 -    old();", "12 +    new();"]
+    {
+        let found = screen[at..].find(text).unwrap_or_else(|| panic!("{text:?}\n{screen}"));
+        at += found;
+    }
+}
+
 #[test]
 fn the_plan_of_a_running_turn_stays_at_the_end_of_the_talk() {
     let mut h = Harness::new();
