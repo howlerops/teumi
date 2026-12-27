@@ -129,6 +129,21 @@ fn step(at: &At, event: &ToolEvent, spinner: &str) -> Row {
     sides(at, vec![mark, verb, space, what], vec![result])
 }
 
+/// The rows that each running command gets for what it printed last.
+fn output_rows(live: &[&ToolEvent]) -> usize {
+    let prints = live.iter().filter(|event| !teumi_view::live_output(event, 1).is_empty());
+    (teumi_view::LIVE_OUTPUT_LINES / prints.count().max(1)).max(1)
+}
+
+/// A step of the turn in progress, and under a command that still runs the
+/// last `most` lines it printed.
+fn running(at: &At, event: &ToolEvent, most: usize, spinner: &str) -> Vec<Row> {
+    let mut out = vec![step(at, event, spinner)];
+    let lines = teumi_view::live_output(event, most).iter();
+    out.extend(lines.map(|line| sides(at, vec![t("  "), t(line).muted()], Vec::new())));
+    out
+}
+
 /// What stands at the right of a step: what came of it, or for one that runs
 /// how long it has.
 pub fn step_end(event: &ToolEvent) -> Run {
@@ -479,9 +494,16 @@ pub fn live(s: &ViewModelSnapshot, helpers: &[HelperRow], at: &At, spinner: &str
         if hidden > 0 {
             steps.push(folded(at, &live[..hidden], false));
         }
-        steps.extend(live[hidden..].iter().map(|event| step(at, event, spinner)));
+        let most = output_rows(&live);
+        steps.extend(live[hidden..].iter().flat_map(|event| running(at, event, most, spinner)));
         blocks.push(steps);
         blocks.push(helpers_at_work(helpers, at, spinner));
+    } else {
+        // The panel has the steps; what a command prints is too wide for it.
+        let live: Vec<&ToolEvent> = s.live_tools.iter().filter(|e| !asked(s, e)).collect();
+        let most = output_rows(&live);
+        let prints = live.iter().filter(|event| !teumi_view::live_output(event, 1).is_empty());
+        blocks.push(prints.flat_map(|event| running(at, event, most, spinner)).collect());
     }
     if s.show_reasoning && !s.streaming_reasoning.trim().is_empty() {
         let text = teumi_view::terminal_text(&s.streaming_reasoning);

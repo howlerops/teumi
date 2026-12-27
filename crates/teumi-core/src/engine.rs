@@ -3843,7 +3843,8 @@ impl Engine {
                 arguments: Some(call.arguments.clone()),
             });
         }
-        let (mut executed, ran) = self.execute_tool(session_id, call, ctx, user_typed).await;
+        let work = self.execute_tool(session_id, call, ctx, user_typed);
+        let (mut executed, ran) = crate::live_output::within(&call.id, work).await;
         // Hook time is harness time too (it already ran or will run below).
         add_wall(&mut executed, hook_time);
         if let Some(sink) = self.config.on_tool_event.as_ref() {

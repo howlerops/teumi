@@ -1819,6 +1819,7 @@ pub async fn subtask(
     child.config.on_tool_event = row.progress_sink();
     // Its words are its own; only the brief comes back.
     child.config.on_delta = None;
+    child.config.on_output = None;
     child.config.steer = Some(Arc::clone(&steer));
     child.config.jobs_outlive_run = false;
     child.config.intercom = None;

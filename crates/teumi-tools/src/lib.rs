@@ -35,6 +35,7 @@ mod grep;
 mod interact;
 #[cfg(test)]
 mod intercom_tests;
+mod live_tail;
 mod lsp;
 mod memory_search;
 mod minify;

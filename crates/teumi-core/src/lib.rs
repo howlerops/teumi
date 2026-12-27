@@ -37,6 +37,7 @@ pub mod instructions;
 pub mod jobs;
 pub mod judge;
 pub mod known_keys;
+pub mod live_output;
 pub(crate) mod lockfile;
 pub mod mcp_set;
 pub mod memory;
@@ -1424,6 +1425,9 @@ pub struct EngineConfig {
     /// Tool-activity sink (Phase-1d T0, additive): fired around every tool
     /// execution. `None` = silent.
     pub on_tool_event: Option<Arc<ToolActivitySink>>,
+    /// Told what a running command printed last ([`live_output`]). Not told of
+    /// a sub-agent's. `None` = silent.
+    pub on_output: Option<Arc<live_output::OutputSink>>,
     /// Told of each checkpoint once it is saved: a file that a tool is about
     /// to change, or that a command has just changed, with what it held
     /// before. Between the `Start` and the `Done` of the tool, so a client
@@ -1694,6 +1698,7 @@ impl Default for EngineConfig {
             approver: None,
             on_delta: None,
             on_tool_event: None,
+            on_output: None,
             on_checkpoint: None,
             ask_for_instructions: false,
             guard_instructions: false,
@@ -1752,6 +1757,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("approver", &self.approver.is_some())
             .field("on_delta", &self.on_delta.is_some())
             .field("on_tool_event", &self.on_tool_event.is_some())
+            .field("on_output", &self.on_output.is_some())
             .field("on_checkpoint", &self.on_checkpoint.is_some())
             .field("ask_for_instructions", &self.ask_for_instructions)
             .field("guard_instructions", &self.guard_instructions)
