@@ -1058,6 +1058,22 @@ impl SessionHandle {
         );
     }
 
+    /// What the running command `call_id` printed last: kept for whoever
+    /// attaches while it runs, and published.
+    pub fn on_tool_output(&self, call_id: &str, text: &str) {
+        let mut seq = lock(&self.seq);
+        if self.stopped_locked(&seq) || !lock(&self.tracker).on_output(call_id, text) {
+            return;
+        }
+        self.publish_locked(
+            &mut seq,
+            Payload::ToolOutput {
+                call_id: call_id.to_string(),
+                text: text.to_string(),
+            },
+        );
+    }
+
     /// The session approver (Ask mode). Sticky allow-rest short-circuits;
     /// otherwise register the request, broadcast it to every attached
     /// client, and park the engine task on a sync channel until a client
@@ -2740,6 +2756,12 @@ impl SessionHub {
                 } else {
                     handle.on_tool_activity(activity);
                 }
+            }
+        }));
+        let output_hub = self.clone();
+        config.on_output = Some(Arc::new(move |call_id: &str, text: &str| {
+            if let Some(handle) = output_hub.handle(&id) {
+                handle.on_tool_output(call_id, text);
             }
         }));
         let approval_hub = self.clone();

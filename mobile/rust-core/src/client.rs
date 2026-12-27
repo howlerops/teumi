@@ -2382,6 +2382,7 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
             let core: ToolActivity = activity.into();
             fold.fold_tool(vm, &core);
         }
+        Payload::ToolOutput { call_id, text } => fold.fold_output(vm, &call_id, &text),
         Payload::ApprovalRequested {
             request_id,
             call,
@@ -3972,6 +3973,50 @@ mod tests {
         );
         vm.running = false;
         assert_eq!(shown(&vm), "new");
+    }
+
+    #[test]
+    fn what_a_running_command_prints_stands_under_its_row_until_it_is_done() {
+        use teumi_protocol::WireToolActivity;
+        let id = || Some("c1".to_string());
+        let tool = |activity| Frame::event(None, 0, Payload::Tool { activity });
+        let start = || {
+            let (name, call_id) = ("bash".into(), id());
+            tool(WireToolActivity::Start { name, call_id })
+        };
+        let output = |call_id: &str, text: &str| {
+            let (call_id, text) = (call_id.into(), text.into());
+            Frame::event(None, 0, Payload::ToolOutput { call_id, text })
+        };
+        let seven = "1\n2\n3\n4\n5\n6\n\t7";
+        let live = folded_all(vec![
+            start(),
+            output("c1", "0"),
+            output("c1", seven),
+            output("other", "not a call of this turn"),
+        ]);
+        let rows: Vec<&str> = live.tool_lines[1..].iter().map(|l| l.trim()).collect();
+        assert_eq!(rows, ["3", "4", "5", "6", "7"], "{:?}", live.tool_lines);
+        assert_eq!(
+            live.tool_detail.len(),
+            8,
+            "all of it: {:?}",
+            live.tool_detail
+        );
+        let done = tool(WireToolActivity::Done {
+            name: "bash".into(),
+            is_error: false,
+            bytes: 9,
+            call_id: id(),
+        });
+        let after = folded_all(vec![
+            start(),
+            output("c1", seven),
+            done,
+            output("c1", "late"),
+        ]);
+        assert_eq!(after.tool_lines.len(), 1, "{:?}", after.tool_lines);
+        assert!(after.live_tools[0].output.is_empty());
     }
 
     #[test]

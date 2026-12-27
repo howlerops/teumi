@@ -868,3 +868,25 @@ All additive. `session_id` is absent before the first message of a client.
   `gh` the server opens the browser on the issue form, filled in.
 
 On a tunnel all of these are Owner-only and refused on a share link.
+
+## 21. What a running command prints (additive)
+
+Server frame `ToolOutput { call_id, text }`, while a `bash` call (or a `!`
+command) runs:
+
+```
+{"type":"tool_output","call_id":"toolu_1","text":"compiling 212 of 480\ncompiling 230 of 480"}
+```
+
+`text` is the last 12 lines the command printed so far, stdout and stderr in
+the order they came, without terminal escapes, without blank lines and with
+the session's secrets hidden. It is sent at most every 400 ms and only when it
+changed, so a command that is done sooner sends none. A command of a sub-agent
+sends none. It is not saved, and the model never gets it: the call's result
+says it all.
+
+Effect: SET the lines under that running step (the last five of them; the tool
+details show all). They go when the call's `Done` arrives or the turn ends.
+`LiveState.turn_tools[].output` holds them for a client that attaches while the
+command runs. Nothing of it appears once the call is done, when `output` is
+the start of the result, as before.

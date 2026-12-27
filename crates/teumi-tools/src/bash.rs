@@ -3,6 +3,7 @@
 use crate::common::{arg_str, internal_tool_error, opt_bool, opt_u64, tool_err};
 use crate::compress;
 use crate::file_changes::LOOK_LIMIT;
+use crate::live_tail::LiveTail;
 use crate::reduce::reduce_output;
 use crate::validate::validate_args;
 use async_trait::async_trait;
@@ -188,9 +189,11 @@ impl Tool for BashTool {
             .take()
             .ok_or_else(|| internal_tool_error(NAME, "stderr was not captured"))?;
 
+        // Shown while it runs, unless it goes to the background at once.
+        let live = LiveTail::of(ctx).filter(|_| !background);
         // Readers run concurrently with `wait` so full pipes never deadlock.
-        let out_reader = spawn_capture(stdout);
-        let err_reader = spawn_capture(stderr);
+        let out_reader = spawn_capture(stdout, live.clone());
+        let err_reader = spawn_capture(stderr, live.clone());
 
         if let Some(owner) = owner.as_ref().filter(|_| background) {
             let pid = child.id();
@@ -211,8 +214,17 @@ impl Tool for BashTool {
             );
         }
 
+        let ended = async {
+            match &live {
+                Some(live) => tokio::select! {
+                    status = child.wait() => status,
+                    never = live.tell() => match never {},
+                },
+                None => child.wait().await,
+            }
+        };
         // Bind first: the timeout future borrows `child`; the match must not.
-        let waited = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await;
+        let waited = tokio::time::timeout(Duration::from_millis(timeout_ms), ended).await;
         match waited {
             Ok(Ok(status)) => {
                 group.disarm();
@@ -896,25 +908,32 @@ fn lock(shared: &SharedCapture) -> MutexGuard<'_, Captured> {
 }
 
 /// Starts draining `reader` in the background into a capped buffer.
-fn spawn_capture<R>(reader: R) -> (SharedCapture, JoinHandle<()>)
+fn spawn_capture<R>(reader: R, live: Option<Arc<LiveTail>>) -> (SharedCapture, JoinHandle<()>)
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
     let shared = SharedCapture::default();
-    let task = tokio::spawn(drain_capped(reader, Arc::clone(&shared)));
+    let task = tokio::spawn(drain_capped(reader, Arc::clone(&shared), live));
     (shared, task)
 }
 
 /// Reads to EOF. Past `MAX_CAPTURE_BYTES` the bytes are discarded but the pipe
 /// is still drained, so the child keeps running to its real exit status
 /// instead of dying of SIGPIPE when we stop reading.
-async fn drain_capped<R: AsyncRead + Unpin>(mut reader: R, shared: SharedCapture) {
+async fn drain_capped<R: AsyncRead + Unpin>(
+    mut reader: R,
+    shared: SharedCapture,
+    live: Option<Arc<LiveTail>>,
+) {
     let mut chunk = [0u8; 16384];
     loop {
         let n = match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
+        if let Some(live) = &live {
+            live.push(&chunk[..n]);
+        }
         let mut cap = lock(&shared);
         if let Some(log) = &cap.log {
             log.lock()

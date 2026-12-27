@@ -524,6 +524,12 @@ pub enum Payload {
     /// UI effect: SET the command rows of the tasks screen and the running
     /// count on the status surface. Snapshot's `LiveState.jobs` seeds them.
     JobsChanged { jobs: Vec<BackgroundJob> },
+    /// The last lines that the running command `call_id` printed so far,
+    /// without terminal escapes (PROTOCOL_V2 section 21); sent every so often
+    /// while they change, never for a sub-agent's command. UI effect: SET the
+    /// lines under that running step; they go once its `Done` arrives, or the
+    /// turn ends. Snapshot's `LiveState.turn_tools` seeds them.
+    ToolOutput { call_id: String, text: String },
     /// Answer to `export_session`: a suggested file name (a bare name, no
     /// folder) and the whole session as Markdown. Private (`!!`) commands and
     /// tool output are left out. UI effect: the client saves it as a file.

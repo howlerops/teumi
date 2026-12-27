@@ -2155,6 +2155,7 @@ fn build_agent_opt(
         review_diff_source: None,
         on_delta: sinks.on_delta,
         on_tool_event: sinks.on_tool_event,
+        on_output: None,
         on_checkpoint: sinks.on_checkpoint,
         // Only `teumi acp` turns it on, for a client that promises to ask.
         ask_for_instructions: false,

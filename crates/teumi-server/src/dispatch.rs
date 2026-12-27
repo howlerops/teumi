@@ -464,6 +464,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Event { .. }
         | Payload::Delta { .. }
         | Payload::Tool { .. }
+        | Payload::ToolOutput { .. }
         | Payload::ApprovalRequested { .. }
         | Payload::ApprovalResolved { .. }
         | Payload::Steered { .. }
@@ -3404,6 +3405,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::GetJobOutput { .. } => "get_job_output",
         Payload::JobsChanged { .. } => "jobs_changed",
         Payload::JobOutput { .. } => "job_output",
+        Payload::ToolOutput { .. } => "tool_output",
         Payload::Steered { .. } => "steered",
         Payload::Enqueue { .. } => "enqueue",
         Payload::Dequeue { .. } => "dequeue",

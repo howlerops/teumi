@@ -38,7 +38,7 @@ pub fn reduce_output(content: impl Into<String>, max_bytes: usize) -> String {
 /// Removes ANSI escape sequences. Regex-free state machine covering the
 /// sequences that show up in command output: CSI (`ESC [ … final`), OSC
 /// (`ESC ] … BEL` or `ESC ] … ESC \`), and two-byte escapes (`ESC M` etc.).
-fn strip_ansi(s: &str) -> String {
+pub(crate) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {

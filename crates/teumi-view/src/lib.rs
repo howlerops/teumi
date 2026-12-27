@@ -110,7 +110,8 @@ pub struct ToolEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// The first [`TOOL_OUTPUT_KEEP`] lines of the result (a bash result
-    /// without its closing `exit code` line).
+    /// without its closing `exit code` line). While the call runs: the last
+    /// lines it printed so far ([`ActivityTracker::on_output`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub output: Vec<String>,
     /// How many lines the whole result had (same rule as `output`).
@@ -141,6 +142,20 @@ fn is_zero(n: &u32) -> bool {
 
 /// How many result lines a [`ToolEvent`] keeps for its preview.
 pub const TOOL_OUTPUT_KEEP: usize = 12;
+
+/// How many of the last lines a running command printed stand under it.
+pub const LIVE_OUTPUT_LINES: usize = 5;
+
+/// The lines that stand under a call: none once it is done, when they are the
+/// result's and fold under its title.
+pub fn live_output(event: &ToolEvent, most: usize) -> &[String] {
+    let from = event.output.len().saturating_sub(most);
+    if event.done {
+        &[]
+    } else {
+        &event.output[from..]
+    }
+}
 
 pub use teumi_types::{tool_title, TOOL_TITLE_CHARS};
 
@@ -696,6 +711,9 @@ impl ActivityTracker {
                     .find(|e| e.name.as_str() == name.as_str() && !e.done)
                 {
                     event.done = true;
+                    // What it printed on the way; the result is in the log.
+                    event.output.clear();
+                    event.output_lines = 0;
                     event.is_error = *is_error;
                     event.bytes = Some(*bytes as u64);
                     event.ms = event
@@ -803,6 +821,20 @@ impl ActivityTracker {
             // Background settlement is a push (AgentFinished), not a row change.
             ToolActivity::BackgroundFinished { .. } | ToolActivity::Job { .. } => {}
         }
+    }
+
+    /// What the running call `call_id` printed last, its last
+    /// [`TOOL_OUTPUT_KEEP`] lines. False when no such call runs.
+    pub fn on_output(&mut self, call_id: &str, text: &str) -> bool {
+        let mut live = self.turn_tools.iter_mut().rev();
+        let Some(event) = live.find(|e| !e.done && e.call_id.as_deref() == Some(call_id)) else {
+            return false;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let last = &lines[lines.len().saturating_sub(TOOL_OUTPUT_KEEP)..];
+        event.output = last.iter().map(|l| terminal_text(l).into_owned()).collect();
+        event.output_lines = event.output.len() as u32;
+        true
     }
 
     /// The live strip payload: latest event summary + in-flight count.

@@ -3386,7 +3386,12 @@ impl ViewModelSnapshot {
             tool_lines: vm
                 .turn_tools
                 .iter()
-                .map(|event| teumi_view::tool_block_title(&titled(event, &vm.tool_calls)))
+                .flat_map(|event| {
+                    let title = teumi_view::tool_block_title(&titled(event, &vm.tool_calls));
+                    let output = teumi_view::live_output(event, teumi_view::LIVE_OUTPUT_LINES);
+                    let output = output.iter().map(|l| format!("{TOOL_PREVIEW_INDENT}{l}"));
+                    std::iter::once(title).chain(output)
+                })
                 .collect(),
             live_tools: {
                 let mut events: Vec<ToolEvent> = vm
@@ -3793,6 +3798,13 @@ impl FoldState {
         vm.turn_tools = self.tracker.turn_tools.clone();
         vm.subagents = self.tracker.subagents.clone();
         vm.past_agents = self.tracker.past.clone();
+    }
+
+    /// Fold what a running command printed last.
+    pub fn fold_output(&mut self, vm: &mut SessionViewModel, call_id: &str, text: &str) {
+        if self.tracker.on_output(call_id, text) {
+            vm.turn_tools = self.tracker.turn_tools.clone();
+        }
     }
 }
 

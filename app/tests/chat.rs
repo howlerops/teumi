@@ -746,6 +746,36 @@ fn live_steps_helpers_and_notes_stand_under_the_talk_in_order() {
     h.wait_for("no steps", |s| !s.contains("cargo test") && !s.contains("reviewer"));
 }
 
+/// What a running command printed last stands under it, with the panel too.
+#[test]
+fn a_running_command_shows_what_it_prints() {
+    let mut h = Harness::new();
+    h.term.backend_mut().resize(100, ROWS);
+    let mut snapshot = fixture();
+    live_activity(&mut snapshot);
+    let lines = (1..=9).map(|n| format!("test {n} passed")).collect();
+    snapshot.live_tools[1].output = lines;
+    snapshot.live_tools[0].output = vec!["a line of the file".into()];
+    h.push(&snapshot);
+    h.wait_for("its last lines", |s| s.contains("test 9 passed"));
+    let screen = h.screen();
+    let at = |needle: &str| screen.find(needle).unwrap_or_else(|| panic!("{needle}\n{screen}"));
+    assert!(at("Running cargo test") < at("test 5 passed"));
+    assert!(at("test 5 passed") < at("test 9 passed"));
+    assert!(!screen.contains("test 4 passed"), "only the last five\n{screen}");
+    assert!(!screen.contains("a line of the file"), "a finished step has none\n{screen}");
+
+    h.term.backend_mut().resize(COLS, ROWS);
+    h.push(&snapshot);
+    h.wait_for("the panel", |s| s.contains("Steps in this turn"));
+    let screen = h.screen();
+    assert!(screen.contains("test 9 passed"), "{screen}");
+    assert_eq!(screen.matches("Running cargo test").count(), 2, "{screen}");
+    snapshot.live_tools[1].done = true;
+    h.push(&snapshot);
+    h.wait_for("gone once done", |s| !s.contains("test 9 passed"));
+}
+
 /// A wide one has them in the side panel, unless it is turned off.
 #[test]
 fn a_wide_window_has_a_side_panel_that_can_be_turned_off() {
