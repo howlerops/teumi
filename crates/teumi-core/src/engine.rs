@@ -11003,6 +11003,26 @@ mod review_pass_tests {
         );
     }
 
+    /// Long work ends when the model is done, not after 40 turns or 2 million
+    /// tokens as it once did.
+    #[tokio::test]
+    async fn a_long_run_goes_on_until_the_model_is_done() {
+        let step = || TurnResponse {
+            usage: Usage {
+                input_tokens: 100_000,
+                output_tokens: 1_000,
+                ..Usage::default()
+            },
+            ..write_call()
+        };
+        let mut script: Vec<TurnResponse> = std::iter::repeat_with(step).take(120).collect();
+        script.push(reply("all done"));
+        let h = harness(script, None, None);
+        let summary = h.engine.run_task("a long job").await.unwrap();
+        assert_eq!(summary.answer, "all done");
+        assert_eq!(h.mock.requests().len(), 121);
+    }
+
     #[tokio::test]
     async fn the_spec_check_respects_the_turn_cap() {
         let i = spec_independent(

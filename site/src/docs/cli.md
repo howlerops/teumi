@@ -26,7 +26,7 @@ If a job starts with a word that is also a command, put `--` in front: `teumi --
 | `--resume` | Go on with the last session. `--resume=<id>` picks one | off |
 | `--agent <name>` | Run as one of your own agents | none |
 | `--max-cost <dollars>` | Stop at this estimated cost | no limit |
-| `--max-turns <n>` | Stop after this many steps | 40 |
+| `--max-turns <n>` | Stop after this many steps | no limit (40 up to v0.1.20) |
 | `--working-dir <folder>` | Work in this folder | here |
 | `--config <file>` | Lay this settings file on top of yours | none |
 

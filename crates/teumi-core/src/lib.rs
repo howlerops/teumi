@@ -1245,6 +1245,11 @@ pub struct DelegationPolicy {
     pub agent: String,
 }
 
+/// [`EngineConfig::max_turns`] of a run that goes on until the model is done.
+pub const NO_TURN_LIMIT: u32 = u32::MAX;
+/// [`EngineConfig::max_total_tokens`] of a run without a token budget.
+pub const NO_TOKEN_LIMIT: u64 = u64::MAX;
+
 /// Injected reviewer diff source (see [`EngineConfig::review_diff_source`]).
 pub type ReviewDiffSource = dyn Fn() -> Option<String> + Send + Sync;
 
@@ -1257,10 +1262,12 @@ pub struct EngineConfig {
     /// The model or the provider came from a flag of this very start: it wins
     /// over the model a session picked before.
     pub model_flagged: bool,
+    /// Model turns for one message; [`NO_TURN_LIMIT`] unless the user sets one.
     pub max_turns: u32,
     /// Per-turn assembled-context cap (pre-flight estimate).
     pub max_input_tokens: u64,
-    /// Cumulative token budget for a whole task run.
+    /// Cumulative token budget for a whole task run; [`NO_TOKEN_LIMIT`]
+    /// unless the user sets one.
     pub max_total_tokens: u64,
     /// Autocompaction policy (defaults to enabled at 80% of the input cap).
     pub compaction: CompactionPolicy,
@@ -1648,9 +1655,9 @@ impl Default for EngineConfig {
             default_model: "claude-sonnet-5-6".to_string(),
             default_provider: "anthropic".to_string(),
             model_flagged: false,
-            max_turns: 40,
+            max_turns: NO_TURN_LIMIT,
             max_input_tokens: 180_000,
-            max_total_tokens: 2_000_000,
+            max_total_tokens: NO_TOKEN_LIMIT,
             compaction: CompactionPolicy::default(),
             memory_root: None,
             approvals: ApprovalPolicy::default(),

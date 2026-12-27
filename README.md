@@ -419,9 +419,9 @@ described in [docs/CONFIG.md](docs/CONFIG.md).
 | `--max-cost <usd>` | USD spend cap for the run, enforced per turn from catalog prices | unlimited |
 | `--resume[=<uuid>]` | continue a session. Bare `--resume` picks the most recent one | none |
 | `--connect <target>` | drive a running `teumi serve` instead of an in-process engine: `unix`, `unix:<path>` or `ws://host:port` | in-process |
-| `--max-turns` | max model turns for the run | 40 |
+| `--max-turns` | max model turns for the run | no limit |
 | `--max-input-tokens` | per-turn assembled-context cap | 180000 |
-| `--max-total-tokens` | cumulative token cap for the run | 2000000 |
+| `--max-total-tokens` | cumulative token cap for the run | no limit |
 | `--compact-threshold <0..1>` | autocompaction trigger fraction | 0.8 |
 | `--no-compact` | disable autocompaction for this run | compaction on |
 | `--working-dir` | directory the tools run in | `.` |
@@ -632,7 +632,7 @@ override four of its keys, and empty values count as unset. A minimal example:
 default_provider = "openai-compat"   # or TEUMI_DEFAULT_PROVIDER
 default_model = "gpt-6.2-sol"        # or TEUMI_DEFAULT_MODEL
 max_input_tokens = 180_000           # or TEUMI_MAX_INPUT_TOKENS
-max_total_tokens = 2_000_000         # or TEUMI_MAX_TOTAL_TOKENS
+# max_total_tokens = 5_000_000       # stop a message there; or TEUMI_MAX_TOTAL_TOKENS
 effort = "medium"                    # low | medium | high | xhigh | max
 
 [verify]

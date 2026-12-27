@@ -685,9 +685,11 @@ struct Cli {
     #[arg(long, global = true)]
     max_input_tokens: Option<u64>,
     /// Cumulative token cap for the whole run (provider-reported usage).
+    /// Without it there is none.
     #[arg(long, global = true)]
     max_total_tokens: Option<u64>,
-    /// Maximum agent turns (model calls) for this run.
+    /// Maximum agent turns (model calls) for this run. Without it there is
+    /// none: the run goes on until the model is done.
     #[arg(long, global = true)]
     max_turns: Option<u32>,
     /// Pair mode: a strong lead model hands broad or long work to a cheap
@@ -4188,6 +4190,10 @@ struct BenchComparisonRow {
     cache_pct: Option<f64>,
 }
 
+/// What one task of `teumi bench` gets unless flags or the config say more.
+const BENCH_MAX_TURNS: u32 = 40;
+const BENCH_MAX_TOTAL_TOKENS: u64 = 2_000_000;
+
 /// `teumi bench` (Phase 5f): run the suite across a model list, print the
 /// per-model comparison, and persist every task record to
 /// `~/.teumi/bench/<timestamp>.jsonl` — the accumulating baseline file
@@ -4294,6 +4300,12 @@ async fn run_bench(
     for model in &models {
         let mut model_cli = cli.clone();
         model_cli.model = Some(model.clone());
+        // Nobody watches a benchmark, and its rows compare with older ones.
+        model_cli.max_turns = cli.max_turns.or(Some(BENCH_MAX_TURNS));
+        model_cli.max_total_tokens = cli
+            .max_total_tokens
+            .or(cfg.max_total_tokens)
+            .or(Some(BENCH_MAX_TOTAL_TOKENS));
         let started = std::time::Instant::now();
         let mut completed = 0usize;
         let mut tokens = 0u64;
