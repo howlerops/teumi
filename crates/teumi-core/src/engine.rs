@@ -6348,11 +6348,7 @@ impl Engine {
         // The bitmap (when gated in below) rides on that message only — the
         // persisted `Compaction` event stays text-shaped, so old logs and
         // non-vision resumes are unaffected.
-        let mut compact_message = compact_state_message(&summary);
-        compact_message.attachments = summarized_images(&events[..older.len()]);
-        compact_message
-            .content
-            .push_str(&summarized_documents(&events[..older.len()]));
+        let mut compact_message = compact_state(&summary, &events[..older.len()]);
         if let Some(bitmap) = self.compaction_bitmap(&older_text, next_model) {
             compact_message.attachments.push(bitmap);
         }
@@ -6578,11 +6574,7 @@ fn context_parts(
         Some((idx, summary, summarized_events)) => {
             let before = &events[..idx];
             let boundary = compact::compaction_boundary(before, summarized_events, tail_messages);
-            let mut state = compact_state_message(summary);
-            state.attachments = summarized_images(&before[..boundary]);
-            state
-                .content
-                .push_str(&summarized_documents(&before[..boundary]));
+            let state = compact_state(summary, &before[..boundary]);
             (Some(state), &before[boundary..], &events[idx + 1..])
         }
     }
@@ -6603,6 +6595,16 @@ fn compact_state_message(summary: &str) -> Message {
 }
 
 pub(crate) const COMPACTED_LABEL: &str = "Conversation compacted; summary of earlier work:";
+
+/// [`compact_state_message`] with what a summary does not hold of the events
+/// it stands for: the user's own words, pictures, and the names of documents.
+fn compact_state(summary: &str, older: &[SessionEvent]) -> Message {
+    let mut message = compact_state_message(summary);
+    message.attachments = summarized_images(older);
+    message.content.push_str(&compact::user_words(older));
+    message.content.push_str(&summarized_documents(older));
+    message
+}
 
 /// Whether the event carries transcript content (counts toward the tail).
 pub(crate) fn is_transcript_item(event: &SessionEvent) -> bool {
@@ -12440,9 +12442,13 @@ OPEN ITEMS: write the fix.";
         let messages = &requests[5].messages;
         assert_eq!(
             messages[0].content,
-            format!("Conversation compacted; summary of earlier work:\n{SUMMARY}"),
+            format!(
+                "Conversation compacted; summary of earlier work:\n{SUMMARY}{}",
+                crate::compact::user_words(&events[..1])
+            ),
             "resume starts from the compact state"
         );
+        assert!(messages[0].content.contains(TASK), "and the task's words");
         assert!(
             !messages
                 .iter()
@@ -12452,6 +12458,31 @@ OPEN ITEMS: write the fix.";
         let last = messages.last().unwrap();
         assert_eq!(last.role, Role::User);
         assert_eq!(last.content, "keep going");
+    }
+
+    /// Compacted again and again, a session keeps what the user wrote.
+    #[tokio::test]
+    async fn the_users_words_outlive_every_compaction() {
+        let mut script = long_run_script();
+        script.push(text_reply(SUMMARY));
+        script.extend(long_run_script());
+        script.push(text_reply("TASK: something else. OPEN ITEMS: none"));
+        script.push(text_reply("resumed answer"));
+        let provider = Arc::new(MockProvider::with_script(script));
+        let store = Arc::new(InMemoryStore::new());
+        let engine = engine(Arc::clone(&provider), Arc::clone(&store));
+        let id = engine.run_task(TASK).await.unwrap().session_id;
+        for turn in ["leave the tokens out", "go on"] {
+            let done = engine.compact_session(id, None).await.unwrap();
+            assert!(done.compacted, "{done:?}");
+            engine.run_task_resuming(id, turn).await.unwrap();
+        }
+        let requests = provider.requests();
+        let state = &requests.last().unwrap().messages[0].content;
+        assert!(state.contains("TASK: something else"), "{state}");
+        let words = format!("<user_messages>\n{TASK}\n---\nleave the tokens out\n</");
+        assert!(state.contains(&words), "{state}");
+        assert_eq!(state.matches(TASK).count(), 1);
     }
 
     #[tokio::test]

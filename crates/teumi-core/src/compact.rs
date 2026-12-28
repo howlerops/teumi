@@ -19,7 +19,7 @@ pub fn summarizer_prompt() -> &'static str {
 You compress a coding-agent transcript into a compact state for later turns.
 Input: a rendered transcript. Output: EXACTLY these four sections, nothing else:
 
-TASK: the user's goal, one line
+TASK: the user's goal, one line (their own messages are kept beside this)
 DECISIONS: key choices and constraints, one line each
 EDITS: files changed / actions taken, one line each
 OPEN ITEMS: unfinished work and next steps, one line each
@@ -342,6 +342,70 @@ fn is_transcript_item(event: &SessionEvent) -> bool {
     )
 }
 
+/// Bytes of the user's own messages kept word for word beside a summary.
+const USER_WORDS_MAX_BYTES: usize = 24_000;
+/// No part of a message shorter than this is kept: it says too little.
+const USER_WORDS_MIN_BYTES: usize = 400;
+
+/// What the user wrote in the summarized events, word for word ("" without
+/// any). A summary has one line for the task, and the details of a long one
+/// are what the work is checked against at the end. The log has every
+/// message, so nothing is lost however often a session is compacted. The
+/// newest come first when not all fit: they say what counts now.
+pub fn user_words(older: &[SessionEvent]) -> String {
+    let mut room = USER_WORDS_MAX_BYTES;
+    let mut kept: Vec<String> = Vec::new();
+    let mut left_out = 0;
+    for event in older.iter().rev() {
+        let SessionEvent::Task { text, .. } = event else {
+            continue;
+        };
+        let text = text.trim();
+        // The harness wakes a session with a task of its own.
+        if text.is_empty() || text.starts_with(teumi_types::JOB_NOTICE_PREFIX) {
+            continue;
+        }
+        if left_out > 0 || (text.len() > room && room < USER_WORDS_MIN_BYTES) {
+            left_out += 1;
+            continue;
+        }
+        let part = middle_cut(text, room);
+        room = room.saturating_sub(part.len());
+        kept.push(part);
+    }
+    if kept.is_empty() {
+        return String::new();
+    }
+    kept.reverse();
+    let earlier = if left_out > 0 {
+        format!(" ({left_out} earlier ones are left out)")
+    } else {
+        String::new()
+    };
+    format!(
+        "\n\nThe user's messages so far, word for word, oldest first{earlier}. The work is held \
+         to these, not to the summary:\n<user_messages>\n{}\n</user_messages>",
+        kept.join("\n---\n")
+    )
+}
+
+/// `text` within about `max` bytes, its middle left out.
+fn middle_cut(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let head = slice_char_boundary(text, max / 2);
+    let mut start = text.len() - max / 2;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!(
+        "{head}\n[... {} bytes of this message left out ...]\n{}",
+        start - head.len(),
+        &text[start..]
+    )
+}
+
 /// Marker appended by [`cap_summary`] when truncation occurs.
 const TRUNCATION_MARKER: &str = "…[truncated]";
 
@@ -406,6 +470,48 @@ mod tests {
             text: text.into(),
             attachments: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_users_messages_are_kept_word_for_word() {
+        let spec = "Add `--strict`.\n- exit 2 on a bad flag\n- keep the order".to_string();
+        let wake = format!("{} finished] Continue.", teumi_types::JOB_NOTICE_PREFIX);
+        let events = [
+            task_event(&spec),
+            user_event("harness text"),
+            assistant_call_event("c1"),
+            tool_result_event("c1"),
+            task_event(&wake),
+            task_event("make that exit 3"),
+        ];
+        let words = user_words(&events);
+        assert!(
+            words.contains(&format!(">\n{spec}\n---\nmake that exit 3\n<")),
+            "{words}"
+        );
+        assert!(!words.contains("harness text") && !words.contains("Continue"));
+        assert_eq!(user_words(&events[1..4]), "");
+    }
+
+    #[test]
+    fn long_messages_are_cut_and_the_newest_are_kept() {
+        let long = format!("start {} end", "é".repeat(USER_WORDS_MAX_BYTES));
+        let words = user_words(&[task_event(&long), task_event("newest")]);
+        assert!(words.len() < USER_WORDS_MAX_BYTES + 500, "{}", words.len());
+        for part in [
+            "start ",
+            "bytes of this message left out",
+            " end\n---\nnewest",
+        ] {
+            assert!(words.contains(part), "{part}");
+        }
+        let many: Vec<_> = (0..400)
+            .map(|n| task_event(&format!("message {n} {}", "x".repeat(100))))
+            .collect();
+        let words = user_words(&many);
+        assert!(words.contains("message 399 ") && !words.contains("message 0 "));
+        assert!(words.contains("earlier ones are left out"), "{words}");
+        assert!(words.len() < USER_WORDS_MAX_BYTES + 1_500);
     }
 
     fn user_event(text: &str) -> SessionEvent {
