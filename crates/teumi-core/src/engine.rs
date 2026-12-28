@@ -1274,12 +1274,20 @@ struct RunLoopState {
     /// The replays of `warm_request`, from the moment it was sent until the
     /// next one goes out (see [`KeepWarm`]).
     warm: Option<KeepWarm>,
+    /// When `warm_request` or a replay of it was last sent.
+    cache_used: Arc<std::sync::Mutex<std::time::Instant>>,
 }
 
 /// How the ask of a delegated child's limit status turn begins
 /// ([`EngineConfig::limit_check_in`]). The ask followed by an assistant reply
 /// in the child's log means the child checked in with its lead.
 pub const LIMIT_CHECK_IN_ASK: &str = "[limit check-in] ";
+
+/// How long a compaction counts on a prompt cache that nothing keeps warm
+/// (the shortest a provider keeps one is five minutes), and what it adds to
+/// the pace of the replays when something does.
+const CACHE_LASTS: std::time::Duration = std::time::Duration::from_secs(4 * 60);
+const CACHE_SLACK: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Who serves the prompt cache a keep-warm replay refreshes.
 const KEEP_WARM_PROVIDER: &str = "anthropic";
@@ -1303,11 +1311,12 @@ struct KeepWarm {
 
 impl KeepWarm {
     /// Start replaying `request` every `every` on `provider`, from the
-    /// first `every` on.
+    /// first `every` on. `used` is told of each replay.
     fn start(
         provider: Arc<dyn ModelProvider>,
         request: &TurnRequest,
         every: std::time::Duration,
+        used: Arc<std::sync::Mutex<std::time::Instant>>,
     ) -> Self {
         let replay = Arc::new(TurnRequest {
             max_tokens: 1,
@@ -1318,8 +1327,12 @@ impl KeepWarm {
         let task = tokio::spawn(async move {
             for _ in 0..KEEP_WARM_MAX_REPLAYS {
                 tokio::time::sleep(every).await;
+                let sent = std::time::Instant::now();
                 match provider.turn(Arc::clone(&replay)).await {
                     Ok(response) => {
+                        if let Ok(mut used) = used.lock() {
+                            *used = sent;
+                        }
                         tracing::info!(
                             model = %replay.model,
                             cached = response.usage.cached_input_tokens,
@@ -1420,6 +1433,7 @@ impl RunLoopState {
             current_plan: None,
             warm_request: None,
             warm: None,
+            cache_used: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
         }
     }
 }
@@ -2518,6 +2532,7 @@ impl Engine {
             });
             self.charge_keep_warm(session_id, state).await?;
             state.warm_request = Some((Arc::clone(&provider), Arc::clone(&request)));
+            state.cache_used = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
             state.warm = self.start_keep_warm(state);
             tracing::info!(
                 turn = state.turns + 1,
@@ -2667,8 +2682,32 @@ impl Engine {
     fn start_keep_warm(&self, state: &RunLoopState) -> Option<KeepWarm> {
         let every = self.config.keep_warm.filter(|d| !d.is_zero())?;
         let (provider, request) = state.warm_request.as_ref()?;
-        (provider.id() == KEEP_WARM_PROVIDER)
-            .then(|| KeepWarm::start(Arc::clone(provider), request, every))
+        (provider.id() == KEEP_WARM_PROVIDER).then(|| {
+            let used = Arc::clone(&state.cache_used);
+            KeepWarm::start(Arc::clone(provider), request, every, used)
+        })
+    }
+
+    /// The request the next turn would make, for a compaction to put its ask
+    /// after: everything before the ask is then read from the prompt cache.
+    /// `None` when that is not to be expected: no turn yet, a provider that
+    /// reported no cached token so far, or a cache that has run out by now.
+    fn live_turn(&self, state: &RunLoopState) -> Option<(Arc<dyn ModelProvider>, TurnRequest)> {
+        let (provider, last) = state.warm_request.as_ref()?;
+        let lasts = self.config.keep_warm.unwrap_or(CACHE_LASTS) + CACHE_SLACK;
+        if state.total.cached_input_tokens == 0
+            || state.long_prompt_refused
+            || state.cache_used.lock().ok()?.elapsed() > lasts
+        {
+            return None;
+        }
+        let mut messages = state.transcript.clone();
+        limit_images(&mut messages, &last.model, state.own_images);
+        let request = TurnRequest {
+            messages,
+            ..TurnRequest::clone(last)
+        };
+        Some((Arc::clone(provider), request))
     }
 
     /// Stop the keep-warm and charge its replays to the run, at the
@@ -6141,14 +6180,19 @@ impl Engine {
     /// `Ok(None)` means there was nothing older than the tail to summarize —
     /// no provider call, no events, no interval reset. The caller feeds the
     /// returned usage into the budget governor and run totals.
+    ///
+    /// With `live` ([`Self::live_turn`]) and the summary going to the model
+    /// of the run, the ask follows the conversation itself, which the
+    /// provider then reads from its cache; the rendered text is the fallback.
     async fn run_compaction(
         &self,
         session_id: SessionId,
         task: &str,
         next_model: &str,
+        live: Option<(Arc<dyn ModelProvider>, TurnRequest)>,
     ) -> Result<Option<CompactionOutcome>> {
         let events = self.rewound_events(session_id).await?;
-        self.compact_events(session_id, task, &events, next_model, None)
+        self.compact_events(session_id, task, &events, next_model, None, live)
             .await
     }
 
@@ -6161,7 +6205,11 @@ impl Engine {
         next_model: &str,
         state: &mut RunLoopState,
     ) -> Result<bool> {
-        let Some(outcome) = self.run_compaction(session_id, task, next_model).await? else {
+        let live = self.live_turn(state);
+        let Some(outcome) = self
+            .run_compaction(session_id, task, next_model, live)
+            .await?
+        else {
             return Ok(false);
         };
         state.governor.feed_turn(outcome.usage);
@@ -6200,6 +6248,7 @@ impl Engine {
         events: &[SessionEvent],
         next_model: &str,
         focus: Option<&str>,
+        live: Option<(Arc<dyn ModelProvider>, TurnRequest)>,
     ) -> Result<Option<CompactionOutcome>> {
         let (older, _) = compact::split_older_tail(events, self.config.compaction.tail_messages);
         let summarized_count = older
@@ -6226,25 +6275,43 @@ impl Engine {
         let choice = self.with_role(choice, self.config.roles.summary.as_deref(), "summary");
         let (provider, model) = self.resolve_provider(&choice)?;
 
-        let request = std::sync::Arc::new(TurnRequest {
-            model: model.clone(),
-            system: compact::summarizer_prompt_for(focus),
-            messages: vec![Message::user(older_text.as_str())],
-            tools: Vec::new(),
-            max_tokens: self.answer_room(&model, COMPACTION_ANSWER_TOKENS),
-            // Summarizer stays on the provider default (H7a).
-            effort: None,
-            reasoning_summary: false,
-            uncached_tail: 0,
-            place: None,
+        let max_tokens = self.answer_room(&model, COMPACTION_ANSWER_TOKENS);
+        let live = live.filter(|(live_provider, request)| {
+            request.model == model && live_provider.id() == provider.id()
         });
-        tracing::info!(
-            provider = provider.id(),
-            model = %model,
-            summarized_events,
-            "compaction turn: summarizing older transcript"
-        );
-        let response = turn_unobserved(&provider, request).await?;
+        let cached = match live {
+            Some((provider, request)) => {
+                self.summary_after_the_turn(session_id, provider, request, max_tokens)
+                    .await?
+            }
+            None => (None, Usage::default()),
+        };
+        let (response, usage) = match cached {
+            (Some(response), usage) => (response, usage),
+            (None, mut usage) => {
+                let request = std::sync::Arc::new(TurnRequest {
+                    model: model.clone(),
+                    system: compact::summarizer_prompt_for(focus),
+                    messages: vec![Message::user(older_text.as_str())],
+                    tools: Vec::new(),
+                    max_tokens,
+                    // Summarizer stays on the provider default (H7a).
+                    effort: None,
+                    reasoning_summary: false,
+                    uncached_tail: 0,
+                    place: None,
+                });
+                tracing::info!(
+                    provider = provider.id(),
+                    model = %model,
+                    summarized_events,
+                    "compaction turn: summarizing older transcript"
+                );
+                let response = turn_unobserved(&provider, request).await?;
+                add_usage(&mut usage, &response.usage);
+                (response, usage)
+            }
+        };
 
         // Cap the summary before it is persisted (char boundary + marker).
         // An empty one would leave the model with nothing of its earlier
@@ -6271,7 +6338,7 @@ impl Engine {
                 session_id,
                 &SessionEvent::Usage {
                     model: model.clone(),
-                    usage: response.usage,
+                    usage,
                 },
             )
             .await?;
@@ -6305,9 +6372,44 @@ impl Engine {
 
         Ok(Some(CompactionOutcome {
             transcript,
-            usage: response.usage,
+            usage,
             model,
         }))
+    }
+
+    /// The summary, asked for as one more message after the run's own
+    /// request: same system prompt, tools, messages and settings, so the
+    /// provider reads all of it from its prompt cache. `None` when no summary
+    /// came of it (an error, a tool call, another shape); the caller then
+    /// asks the plain way. The usage counts either way.
+    async fn summary_after_the_turn(
+        &self,
+        session_id: SessionId,
+        provider: Arc<dyn ModelProvider>,
+        mut request: TurnRequest,
+        max_tokens: u32,
+    ) -> Result<(Option<TurnResponse>, Usage)> {
+        request.messages.push(Message::user(compact::summary_ask()));
+        request.uncached_tail = 1;
+        request.max_tokens = max_tokens;
+        request.place = None;
+        match turn_unobserved(&provider, Arc::new(request)).await {
+            Ok(response) => {
+                let usage = response.usage;
+                tracing::info!(
+                    session = %session_id,
+                    input = usage.input_tokens,
+                    cached = usage.cached_input_tokens,
+                    "compaction turn: asked after the conversation"
+                );
+                let summary = response.tool_calls.is_empty() && compact::has_shape(&response.text);
+                Ok((summary.then_some(response), usage))
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "compaction after the conversation failed; rendering it instead");
+                Ok((None, Usage::default()))
+            }
+        }
     }
 
     /// The compact-state bitmap attachment, or `None` when it does not
@@ -6361,7 +6463,7 @@ impl Engine {
         // is the session's model when no run has selected another.
         let next_model = self.config.default_model.clone();
         match self
-            .compact_events(session_id, "", &events, &next_model, focus)
+            .compact_events(session_id, "", &events, &next_model, focus, None)
             .await?
         {
             None => Ok(CompactOutcome {
@@ -7859,6 +7961,118 @@ mod tests {
         async fn execute(&self, _args: serde_json::Value, _ctx: &ToolCtx) -> Result<ToolOutcome> {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             Ok(ToolOutcome::ok("slow done"))
+        }
+    }
+
+    /// One write, a compaction before the next turn, then the answer. The
+    /// first turn reports `cached` tokens read from the cache; `replies` are
+    /// what the compaction gets. Hands back the requests and the summary run.
+    async fn run_with_compaction(
+        cached: u64,
+        replies: Vec<TurnResponse>,
+        config: impl FnOnce(&mut EngineConfig),
+    ) -> (Vec<Arc<TurnRequest>>, RunSummary, Vec<SessionEvent>) {
+        let mut first = call("write");
+        first.usage = Usage {
+            input_tokens: 1_000,
+            output_tokens: 10,
+            cached_input_tokens: cached,
+        };
+        let mut script = vec![first];
+        script.extend(replies);
+        script.push(text("done"));
+        let mut wanted = approve_all_config();
+        wanted.self_check_on_finish = false;
+        wanted.effort = Some(crate::Effort::High);
+        wanted.compaction.threshold_frac = 0.000_001;
+        wanted.compaction.min_interval_turns = 1;
+        wanted.compaction.tail_messages = 1;
+        config(&mut wanted);
+        let (engine, _verify, mock) = finish_engine(script, wanted, false);
+        let summary = engine.run_task("do it").await.unwrap();
+        let events = engine.store.load(summary.session_id).await.unwrap();
+        (mock.requests(), summary, events)
+    }
+
+    const COMPACT_STATE: &str = "TASK: do it\nDECISIONS: none\nEDITS: a\nOPEN ITEMS: none";
+
+    fn summaries(events: &[SessionEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::Compaction { summary, .. } => Some(summary.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The compaction repeats the run's own request to the letter and only
+    /// adds its ask, so the provider can read the rest from its cache.
+    #[tokio::test]
+    async fn a_compaction_asks_after_the_conversation_it_has_in_the_cache() {
+        let (requests, summary, events) =
+            run_with_compaction(900, vec![text(COMPACT_STATE)], |_| {}).await;
+        assert_eq!(summary.answer, "done");
+        assert_eq!(requests.len(), 3);
+        let (turn, compaction) = (&requests[0], &requests[1]);
+        assert_eq!(compaction.system, turn.system);
+        assert_eq!(compaction.model, turn.model);
+        assert_eq!(compaction.effort, turn.effort);
+        assert_eq!(compaction.reasoning_summary, turn.reasoning_summary);
+        assert_eq!(
+            serde_json::to_value(&compaction.tools).unwrap(),
+            serde_json::to_value(&turn.tools).unwrap()
+        );
+        let wire = |messages: &[Message]| serde_json::to_value(messages).unwrap();
+        let said = turn.messages.len();
+        assert_eq!(wire(&compaction.messages[..said]), wire(&turn.messages));
+        assert_eq!(compaction.uncached_tail, 1);
+        assert_eq!(
+            compaction.messages.last().unwrap().content,
+            compact::summary_ask()
+        );
+        assert_eq!(summaries(&events), [COMPACT_STATE]);
+        // The ask itself never becomes part of the conversation.
+        let next = wire(&requests[2].messages).to_string();
+        assert!(next.contains("OPEN ITEMS: none") && !next.contains("is getting long"));
+    }
+
+    /// Without a cached prefix to read, or with a model of its own for
+    /// summaries, the transcript is rendered for a small request as before.
+    #[tokio::test]
+    async fn a_compaction_without_a_cache_to_read_renders_the_transcript() {
+        let plain = |requests: &[Arc<TurnRequest>]| {
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[1].system, compact::summarizer_prompt());
+            assert!(requests[1].tools.is_empty());
+        };
+        let reply = || vec![text(COMPACT_STATE)];
+        plain(&run_with_compaction(0, reply(), |_| {}).await.0);
+        let (requests, ..) = run_with_compaction(900, reply(), |config| {
+            config.roles.summary = Some("small".into());
+        })
+        .await;
+        plain(&requests);
+        assert_eq!(requests[1].model, "small");
+    }
+
+    /// A model that goes on with the work is asked the plain way, and both
+    /// calls are paid for in one compaction.
+    #[tokio::test]
+    async fn a_compaction_that_got_no_summary_is_asked_the_plain_way() {
+        for wrong in [call("write"), text("I'll run the tests next.")] {
+            let mut wrong = wrong;
+            wrong.usage.output_tokens = 7;
+            let mut right = text(COMPACT_STATE);
+            right.usage.output_tokens = 5;
+            let (requests, summary, events) =
+                run_with_compaction(900, vec![wrong, right], |_| {}).await;
+            assert_eq!(summary.answer, "done");
+            assert_eq!(summary.tool_calls, 1, "the reply's own call never ran");
+            assert_eq!(requests.len(), 4);
+            assert_eq!(requests[2].system, compact::summarizer_prompt());
+            assert_eq!(summaries(&events), [COMPACT_STATE]);
+            assert_eq!(summary.usage.output_tokens, 10 + 7 + 5);
         }
     }
 

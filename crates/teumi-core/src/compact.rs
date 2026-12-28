@@ -30,6 +30,25 @@ and what was learned about the code, so that nothing has to be looked up \
 again. Never invent facts not present in the transcript."
 }
 
+/// [`summarizer_prompt`] as a last message of the conversation it is about,
+/// where the model still has its own instructions and tools.
+pub fn summary_ask() -> String {
+    let shape = summarizer_prompt().replace(
+        "Input: a rendered transcript.",
+        "Input: the conversation above.",
+    );
+    format!(
+        "[harness] The conversation is getting long. Your reply to this message replaces \
+         everything above it except the last few messages. Do not go on with the work and call \
+         no tool: write the compact state and nothing else.\n\n{shape}"
+    )
+}
+
+/// Whether a reply is a compact state, not the work going on.
+pub fn has_shape(text: &str) -> bool {
+    text.contains("TASK") && text.contains("OPEN ITEMS")
+}
+
 /// The most characters of a `/compact <focus>` the summarizer is given.
 const FOCUS_MAX_CHARS: usize = 500;
 
@@ -521,6 +540,18 @@ mod tests {
             tokens < 512,
             "summarizer prompt too expensive: {tokens} tokens"
         );
+    }
+
+    #[test]
+    fn the_ask_after_a_conversation_keeps_the_shape_rules() {
+        let ask = summary_ask();
+        assert!(ask.contains("Input: the conversation above."), "{ask}");
+        assert!(!ask.contains("rendered transcript"), "{ask}");
+        assert!(ask.contains("OPEN ITEMS: unfinished work"), "{ask}");
+        assert!(has_shape(
+            "TASK: x\nDECISIONS: y\nEDITS: z\nOPEN ITEMS: none"
+        ));
+        assert!(!has_shape("I'll run the tests next."));
     }
 
     #[test]
