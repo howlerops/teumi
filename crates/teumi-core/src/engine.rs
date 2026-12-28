@@ -545,13 +545,22 @@ fn approval_block_hint(mode: ApprovalMode) -> String {
 const SPEC_CHECK_MIN_TURNS: u32 = 3;
 
 /// The injected spec-check instruction (kept short: it is sent once).
-fn spec_check_message(dir: &std::path::Path, files: &[(String, String, bool)]) -> String {
+fn spec_check_message(
+    dir: &std::path::Path,
+    files: &[(String, String, bool)],
+    suite_passed: bool,
+) -> String {
+    let suite = if suite_passed {
+        "A suite passed since the last edit: do not run it again."
+    } else {
+        "Run no suite again that passed since the last edit."
+    };
     let mut text = format!(
         "Spec check: list at most 8 concrete rules the spec or doc comment states that the \
          visible tests do not exercise (ordering, ties, error positions and types, limits, \
          round-trips, edge inputs). Assert each in a throwaway script written with bash into \
          {} (outside the repo; never in test dirs), run it, and fix the code for any \
-         failure. Run no suite again that passed since the last edit. Reply with ONE line: \
+         failure. {suite} Reply with ONE line: \
          `spec checks: N rules, all pass`, or what you fixed.",
         dir.display()
     );
@@ -5107,8 +5116,12 @@ impl Engine {
         state.corners_open = true;
         // The message asks for the same look at the task.
         state.self_check_sent = true;
-        self.say_to_run(session_id, state, crate::corners::message(&found))
-            .await?;
+        self.say_to_run(
+            session_id,
+            state,
+            crate::corners::message(&found, state.passing_check_since_mutation),
+        )
+        .await?;
         Ok(true)
     }
 
@@ -5252,7 +5265,11 @@ impl Engine {
                 (f.path, f.why, delegated)
             })
             .collect();
-        let feedback = Message::user(spec_check_message(&dir, &files));
+        let feedback = Message::user(spec_check_message(
+            &dir,
+            &files,
+            state.passing_check_since_mutation,
+        ));
         self.store
             .append(
                 session_id,
@@ -11084,7 +11101,7 @@ mod review_pass_tests {
 
     #[tokio::test]
     async fn the_spec_check_instruction_is_short() {
-        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &[]);
+        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &[], false);
         let words = text.split_whitespace().count();
         assert!(words < 90, "{words} words");
     }
@@ -11100,7 +11117,7 @@ mod review_pass_tests {
                 )
             })
             .collect();
-        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &files);
+        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &files, false);
         assert_eq!(text.matches("module_number_").count(), SPEC_CHECK_MAX_FILES);
         assert!(text.split_whitespace().count() < 160, "{text}");
     }
@@ -11150,7 +11167,7 @@ mod review_pass_tests {
             ),
             ("src/dates.ts".to_string(), "rules: must".to_string(), false),
         ];
-        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &files);
+        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &files, false);
         let pq = text
             .find("src/pqueue.ts (partner's edit; rules: order, fifo)")
             .expect("partner file listed");
