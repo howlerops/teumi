@@ -2366,8 +2366,8 @@ impl Engine {
         choice = self.with_role(choice, self.plan_role(), "plan");
         let effective_cap = self.input_cap(&choice, state.long_prompt_refused);
 
-        // Autocompaction (PLAN.md §4.10): before any turn after the
-        // first, under context pressure and past the min-interval,
+        // Autocompaction (PLAN.md §4.10): before a turn, under context
+        // pressure and past the min-interval,
         // summarize the older transcript. Runs before the pre-flight
         // budget check so a compaction can rescue an over-cap context.
         // The current selection is the model taking the NEXT turn —
@@ -4860,10 +4860,10 @@ impl Engine {
         })
     }
 
-    /// Whether the autocompaction trigger fires before this turn (X1): never
-    /// on the first turn, only when the policy is enabled, under context
-    /// pressure (estimate > `threshold_frac × max_input_tokens`), and past
-    /// the min-interval since the last compaction.
+    /// Whether the autocompaction trigger fires before this turn (X1): only
+    /// when the policy is enabled, under context pressure (estimate >
+    /// `threshold_frac × max_input_tokens`), and past the min-interval since
+    /// the last compaction. The first turn compacts only over the cap itself.
     /// Compaction trigger against an effective cap (Phase 5i): the selected
     /// model's window, not the global config cap.
     fn should_compact_with_cap(
@@ -4874,10 +4874,13 @@ impl Engine {
         effective_cap: u64,
     ) -> bool {
         let policy = &self.config.compaction;
+        // Over the cap itself the turn could not be sent at all (a session
+        // that grew on a roomier model, then a switch or a resume).
         policy.enabled
-            && turns > 0
-            && turns_since_compaction >= policy.min_interval_turns
-            && (context_tokens as f64) > policy.threshold_frac * (effective_cap as f64)
+            && (context_tokens > effective_cap
+                || (turns > 0
+                    && turns_since_compaction >= policy.min_interval_turns
+                    && (context_tokens as f64) > policy.threshold_frac * (effective_cap as f64)))
     }
 
     /// Pre-flight estimate of the tokens the next provider call will see:
@@ -9723,6 +9726,17 @@ mod tests {
             engine.input_cap(&choice("x", Some(1_000_000)), false),
             180_000
         );
+    }
+
+    /// A session that is over the cap before its first turn (it grew on a
+    /// roomier model) is compacted then; one that only nears it is not.
+    #[test]
+    fn the_first_turn_compacts_only_over_the_cap() {
+        let engine = engine_over(Vec::new(), approve_all_config(), Vec::new());
+        assert!(engine.should_compact_with_cap(0, 0, 180_001, 180_000));
+        assert!(!engine.should_compact_with_cap(0, 0, 170_000, 180_000));
+        assert!(engine.should_compact_with_cap(9, 9, 170_000, 180_000));
+        assert!(!engine.should_compact_with_cap(9, 1, 170_000, 180_000));
     }
 
     /// Refuses every prompt of more than `room` messages as too long, and
