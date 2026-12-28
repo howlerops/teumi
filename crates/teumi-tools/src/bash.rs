@@ -204,8 +204,15 @@ impl Tool for BashTool {
         let err_reader = spawn_capture(stderr, live.clone());
 
         if let Some(owner) = owner.as_ref().filter(|_| background) {
+            let ran = Duration::ZERO;
             return Ok(
-                match owner.adopt(command, child, group, (out_reader, err_reader), prepared) {
+                match owner.adopt(
+                    command,
+                    ran,
+                    (child, group),
+                    (out_reader, err_reader),
+                    prepared,
+                ) {
                     Ok(job) => job_outcome(
                         format!(
                             "started in the background as {}{}. Its output goes to {} (read it \
@@ -368,7 +375,13 @@ impl Tool for BashTool {
                     with_truncation_marker(reduce_output(text, body_budget(truncated)), truncated);
                 let running = clean_output(ctx, now_running(child_pid).await);
                 let ran = child_started.elapsed();
-                match owner.adopt(command, child, group, (out_reader, err_reader), prepared) {
+                match owner.adopt(
+                    command,
+                    ran,
+                    (child, group),
+                    (out_reader, err_reader),
+                    prepared,
+                ) {
                     Ok(job) => {
                         if matches!(why, Some(Still::Stuck(_))) {
                             teumi_core::jobs::tell_stuck(owner.session, &job.id);
@@ -498,8 +511,8 @@ impl JobOwner {
     fn adopt(
         &self,
         command: &str,
-        mut child: tokio::process::Child,
-        mut group: GroupGuard,
+        ran: Duration,
+        (mut child, mut group): (tokio::process::Child, GroupGuard),
         readers: (Reader, Reader),
         sandbox: Option<teumi_core::sandbox::SandboxedCommand>,
     ) -> std::result::Result<Adopted, String> {
@@ -513,6 +526,7 @@ impl JobOwner {
             command,
             log.clone(),
             child.id(),
+            ran,
             stop,
             self.sink.clone(),
         );

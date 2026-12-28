@@ -3910,6 +3910,7 @@ mod tests {
             "make all",
             "/nonexistent.log".into(),
             None,
+            Duration::ZERO,
             stop,
             sink,
         );

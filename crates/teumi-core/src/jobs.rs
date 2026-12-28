@@ -96,13 +96,15 @@ fn running_in(session: &SessionJobs) -> usize {
         .count()
 }
 
-/// List a running command under `session`; returns its id. `stop` ends the
-/// process when it fires (or when its sender is dropped).
+/// List a running command under `session`; returns its id. `ran` is how long
+/// it had been running before it came here. `stop` ends the process when it
+/// fires (or when its sender is dropped).
 pub fn register(
     session: SessionId,
     command: &str,
     log: PathBuf,
     pid: Option<u32>,
+    ran: std::time::Duration,
     stop: oneshot::Sender<()>,
     sink: Option<Arc<ToolActivitySink>>,
 ) -> String {
@@ -113,7 +115,7 @@ pub fn register(
         let job = BackgroundJob {
             id: format!("bg{}", mine.next),
             command: command.to_string(),
-            started_unix: now_unix(),
+            started_unix: now_unix().saturating_sub(ran.as_secs()),
             ended_unix: None,
             log: log.display().to_string(),
             state: JobState::Running,
@@ -397,7 +399,15 @@ mod tests {
     ) -> (String, oneshot::Receiver<()>) {
         let (tx, rx) = oneshot::channel();
         (
-            register(session, command, log.to_path_buf(), None, tx, None),
+            register(
+                session,
+                command,
+                log.to_path_buf(),
+                None,
+                std::time::Duration::ZERO,
+                tx,
+                None,
+            ),
             rx,
         )
     }
@@ -429,6 +439,22 @@ mod tests {
         assert!(!has_notices(session), "taken once");
         assert_eq!(running(session), vec![]);
         assert_eq!(list(session).len(), 1, "a settled command stays listed");
+        forget(session);
+    }
+
+    #[test]
+    fn the_time_counts_from_the_start_of_the_command() {
+        let session = uuid::Uuid::new_v4();
+        let ran = std::time::Duration::from_secs(120);
+        let (tx, _rx) = oneshot::channel();
+        let id = register(session, "make", "/none.log".into(), None, ran, tx, None);
+        settle(session, &id, JobState::Exited { code: Some(0) });
+        let text = &take_notices(session)[0].text;
+        // The clock may tick over in between.
+        assert!(
+            text.contains("after 120s") || text.contains("after 121s"),
+            "{text}"
+        );
         forget(session);
     }
 
