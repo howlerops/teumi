@@ -588,7 +588,7 @@ new binaries) so that an installed `modron upgrade` keeps working;
 ## 13. Background shell commands (additive)
 
 A `bash` call with `background: true`, one that outlives its `timeout_ms`, or one
-that goes silent (a minute without output or CPU use, five without output) runs
+that goes silent (three minutes without output or CPU use, five if busy) runs
 on beside the agent. The session's list is one value, always sent whole:
 
 ```

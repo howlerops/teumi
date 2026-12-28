@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use teumi_core::{jobs, JobState, SessionId, ToolCtx, ToolOutcome};
 
-use crate::bash::{clean_output, now_running};
+use crate::bash::{clean_output, now_running, IDLE_ADVICE};
 use crate::proc_watch::{self, Still};
 
 /// How often the commands are looked at.
@@ -35,8 +35,8 @@ pub fn waits_for(command: &str, ctx: &ToolCtx) -> Option<Vec<String>> {
     ids.iter().all(is_job).then_some(ids)
 }
 
-/// Waits until all of `ids` have ended, one of them looks stuck, or the time
-/// is up. How they ended is not said here: each has a notice of its own (see
+/// Waits until all of `ids` have ended, one of them has been silent and idle
+/// for too long, or the time is up. How they ended is not said here: each has a notice of its own (see
 /// [`teumi_core::jobs`]), which comes next or has come.
 pub async fn wait(ctx: &ToolCtx, ids: &[String], limit: Duration) -> ToolOutcome {
     let Some(session) = ctx.session_id else {
@@ -52,16 +52,15 @@ pub async fn wait(ctx: &ToolCtx, ids: &[String], limit: Duration) -> ToolOutcome
             tokio::time::sleep(EVERY).await;
         }
     };
-    let stuck = futures::future::select_all(ids.iter().map(|id| Box::pin(stuck(session, id))));
+    let idle = futures::future::select_all(ids.iter().map(|id| Box::pin(idle(session, id))));
     let content = tokio::select! {
         biased;
         () = ended => format!("ended: {}. The message about each has its result.", ids.join(", ")),
-        ((id, idle), _, _) = stuck => {
+        ((id, idle), _, _) = idle => {
             let running = now_running(jobs::pid(session, &id)).await;
             format!(
-                "{id} still runs, but it printed nothing and used no CPU for {} s, so it may hang \
-                 (or wait for the network). Stop it, or run `wait {id}` again to go on waiting.\
-                 {running}",
+                "{id} still runs, but was silent for the last {} s, with no CPU used for it on \
+                 this computer.{IDLE_ADVICE} `wait {id}` goes on waiting.{running}",
                 idle.as_secs()
             )
         }
@@ -93,8 +92,8 @@ fn left(session: SessionId, ids: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Ends when `id` looks stuck and the agent has not heard so before.
-async fn stuck(session: SessionId, id: &str) -> (String, Duration) {
+/// Ends when `id` has been silent and idle for too long.
+async fn idle(session: SessionId, id: &str) -> (String, Duration) {
     let log = jobs::list(session)
         .into_iter()
         .find(|job| job.id == id)
@@ -104,11 +103,8 @@ async fn stuck(session: SessionId, id: &str) -> (String, Duration) {
     };
     let printed = || std::fs::metadata(&log).map_or(0, |meta| meta.len());
     loop {
-        if let Still::Stuck(idle) = proc_watch::still(pid, printed).await {
-            if jobs::tell_stuck(session, id) {
-                return (id.to_string(), idle);
-            }
-            return std::future::pending().await;
+        if let Still::Idle(idle) = proc_watch::still(pid, printed).await {
+            return (id.to_string(), idle);
         }
     }
 }

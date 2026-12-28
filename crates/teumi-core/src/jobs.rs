@@ -45,8 +45,6 @@ struct Entry {
     /// Taken by the first stop; sending ends the process.
     stop: Option<oneshot::Sender<()>>,
     sink: Option<Arc<ToolActivitySink>>,
-    /// The agent has been told that it looks stuck.
-    told_stuck: bool,
 }
 
 /// One settled command, as the agent hears of it.
@@ -125,7 +123,6 @@ pub fn register(
             pid,
             stop: Some(stop),
             sink: sink.clone(),
-            told_stuck: false,
         });
         job
     };
@@ -180,15 +177,6 @@ pub fn pid(session: SessionId, id: &str) -> Option<u32> {
     let all = jobs();
     let entry = all.get(&session)?.entries.iter().find(|e| e.job.id == id)?;
     entry.pid.filter(|_| entry.job.state == JobState::Running)
-}
-
-/// Whether the agent has yet to hear that the command looks stuck. From now
-/// on it has.
-pub fn tell_stuck(session: SessionId, id: &str) -> bool {
-    jobs()
-        .get_mut(&session)
-        .and_then(|s| s.entries.iter_mut().find(|e| e.job.id == id))
-        .is_some_and(|entry| !std::mem::replace(&mut entry.told_stuck, true))
 }
 
 /// `session`'s commands that still run.

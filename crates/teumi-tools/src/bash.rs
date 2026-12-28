@@ -37,7 +37,7 @@ pub const MAX_BYTES: usize = 10 * 1024;
 /// `background: true` starts the command beside the agent (see
 /// [`teumi_core::jobs`]) and returns at once. A foreground command that
 /// outlives its timeout moves there instead of dying, with the output so far
-/// in the result, and so does one that looks stuck (see
+/// in the result, and so does one that is silent for minutes (see
 /// [`crate::proc_watch`]). Only without a session (or with the session's
 /// background slots full) does a timeout kill the command.
 pub struct BashTool;
@@ -53,8 +53,8 @@ impl Tool for BashTool {
                  files: cat/head/tail/sed -n). Output of common commands (git, cargo, test \
                  runners, installers, docker, make) is trimmed to what matters, with a pointer to \
                  the full text; raw: true skips the trimming. A command still running after \
-                 timeout_ms (default 120000, max 600000) moves to the background, and so does a \
-                 silent one that looks stuck. background: true starts it there at once (servers, \
+                 timeout_ms (default 120000, max 600000) moves to the background, and so does \
+                 one that is silent for minutes. background: true starts it there at once (servers, \
                  watchers, long builds): you get its log file to read any time and a message \
                  when it ends, so go on with other work and never poll or sleep for it. With \
                  nothing else to do, the command `wait bg1` waits for it. Background commands \
@@ -387,14 +387,8 @@ impl Tool for BashTool {
                     prepared,
                 ) {
                     Ok(job) => {
-                        if matches!(why, Some(Still::Stuck(_))) {
-                            teumi_core::jobs::tell_stuck(owner.session, &job.id);
-                        }
                         let advice = match why {
-                            Some(Still::Stuck(_)) => {
-                                " If a test hangs, stop it and run that test alone with a time \
-                                 limit."
-                            }
+                            Some(Still::Idle(_)) => IDLE_ADVICE,
                             _ => "",
                         };
                         let mut outcome = job_outcome(
@@ -560,16 +554,20 @@ impl JobOwner {
     }
 }
 
+/// What to make of [`Still::Idle`], without a guess at which it is.
+pub(crate) const IDLE_ADVICE: &str = " Such silence is normal when the work goes on elsewhere (a \
+     container, another machine, a daemon), and then it is no reason to stop it. If it takes \
+     longer than it should, look at what runs there (`ps`) before you decide.";
+
 /// Why a command that still runs is no longer waited for.
 fn why_given_back(why: Option<Still>, timeout_ms: u64) -> String {
     match why {
         None => format!("still running after {timeout_ms} ms"),
-        Some(Still::Stuck(idle)) => format!(
-            "still running, but it printed nothing and used no CPU for {} s, so it may hang (or \
-             wait for the network)",
+        Some(Still::Idle(idle)) => format!(
+            "still running, but silent for {} s, with no CPU used for it on this computer",
             idle.as_secs()
         ),
-        Some(Still::Silent(silent)) => format!(
+        Some(Still::Busy(silent)) => format!(
             "still running and at work, but silent for {} s",
             silent.as_secs()
         ),

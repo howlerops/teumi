@@ -3,9 +3,13 @@
 //!
 //! A command that ends in `| tail` prints nothing until it is done, so
 //! silence alone does not tell a slow test run from one that hangs. CPU time
-//! does, for the common kind of hang (a deadlock, a watch mode, a server that
-//! never answers). The processes are read from the system itself: `ps` is a
-//! setuid program on macOS, which a sandbox refuses to start.
+//! says more: a command that uses some is at work. One that uses none may
+//! hang (a deadlock, a watch mode), or its work goes on where this computer
+//! does not see it: `docker exec`, `ssh`, the client of a build daemon. The
+//! two look the same from here, so such a command comes back sooner than a
+//! busy one, but nobody is told that it hangs. The processes are read from
+//! the system itself: `ps` is a setuid program on macOS, which a sandbox
+//! refuses to start.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -13,8 +17,8 @@ use std::time::{Duration, Instant};
 /// When a silent command is given back.
 #[derive(Clone, Copy)]
 struct Limits {
-    /// Nothing printed and no CPU used for this long: it looks stuck.
-    stuck: Duration,
+    /// Nothing printed and no CPU used on this computer for this long.
+    idle: Duration,
     /// Nothing printed for this long, however busy it is.
     silent: Duration,
     /// How often it is looked at.
@@ -22,14 +26,14 @@ struct Limits {
 }
 
 const LIMITS: Limits = Limits {
-    stuck: Duration::from_secs(60),
+    idle: Duration::from_secs(180),
     silent: Duration::from_secs(300),
     every: Duration::from_secs(5),
 };
 /// The same in this crate's tests, which wait for them.
 #[cfg(test)]
 const TEST_LIMITS: Limits = Limits {
-    stuck: Duration::from_millis(1500),
+    idle: Duration::from_millis(1500),
     silent: Duration::from_secs(4),
     every: Duration::from_millis(250),
 };
@@ -57,10 +61,11 @@ struct Proc {
 /// Why a command is given back before its time is up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Still {
-    /// Silent, and none of its processes used the CPU.
-    Stuck(Duration),
+    /// Silent, and none of its processes here used the CPU: it hangs, or its
+    /// work goes on elsewhere.
+    Idle(Duration),
     /// Silent, but at work.
-    Silent(Duration),
+    Busy(Duration),
 }
 
 /// How long a command has been silent and idle, told by looks at it.
@@ -119,18 +124,18 @@ impl Watch {
         }
         let silent = now.duration_since(self.silent_since);
         let idle = now.duration_since(self.idle_since).min(silent);
-        if idle >= self.limits.stuck {
-            Some(Still::Stuck(idle))
+        if idle >= self.limits.idle {
+            Some(Still::Idle(idle))
         } else if silent >= self.limits.silent {
-            Some(Still::Silent(silent))
+            Some(Still::Busy(silent))
         } else {
             None
         }
     }
 }
 
-/// Ends once the command led by `pid` looks stuck, or has been silent for too
-/// long; never while it prints. `printed` counts the bytes of its output.
+/// Ends once the command led by `pid` has been silent for too long; never
+/// while it prints. `printed` counts the bytes of its output.
 pub async fn still(pid: u32, printed: impl Fn() -> u64) -> Still {
     #[cfg(not(test))]
     let limits = LIMITS;
@@ -398,21 +403,21 @@ mod tests {
     }
 
     #[test]
-    fn silent_and_idle_is_stuck_after_a_minute() {
+    fn silent_and_idle_has_three_minutes() {
         // It works for 20 s, then hangs; an event loop's timer still ticks.
         let got = run(600, |sec| {
             (0, Some(vec![proc(7, sec.min(20) * 900 + sec * 2, "go")]))
         });
-        let (sec, Still::Stuck(idle)) = got.unwrap() else {
+        let (sec, Still::Idle(idle)) = got.unwrap() else {
             panic!("{got:?}");
         };
-        assert_eq!((sec, idle), (80, LIMITS.stuck));
+        assert_eq!((sec, idle), (200, LIMITS.idle));
     }
 
     #[test]
     fn a_silent_command_at_work_has_five_minutes() {
         let got = run(600, |sec| (0, Some(vec![proc(7, sec * 900, "cargo")])));
-        assert_eq!(got, Some((300, Still::Silent(LIMITS.silent))));
+        assert_eq!(got, Some((300, Still::Busy(LIMITS.silent))));
         // Many short processes, none of which is seen twice.
         let got = run(600, |sec| (0, Some(vec![proc(sec as u32, 0, "compile")])));
         assert_eq!(got.unwrap().0, 300);
@@ -422,9 +427,9 @@ mod tests {
     fn output_and_a_wait_on_purpose_are_left_alone() {
         assert_eq!(run(900, |s| (s, Some(vec![proc(7, 0, "server")]))), None);
         assert_eq!(run(900, |_| (0, Some(vec![proc(7, 0, "sleep")]))), None);
-        // Output once a minute and a half: silent and idle in between.
-        let got = run(900, |s| (s / 90, Some(vec![proc(7, 0, "poll")])));
-        assert!(matches!(got, Some((65, Still::Stuck(_)))), "{got:?}");
+        // A word every minute and a half is enough.
+        let got = run(900, |s| (s / 90, Some(vec![proc(7, 0, "client")])));
+        assert_eq!(got, None);
     }
 
     #[test]
