@@ -1000,7 +1000,7 @@ mod tests {
             n=0
             while read -r line; do
               case "$line" in *'"id"'*) n=$((n + 1)) ;; *) continue ;; esac
-              [ $n -lt 3 ] || sleep 4
+              [ $n -lt 4 ] || sleep 4
               echo "{\"jsonrpc\":\"2.0\",\"id\":$n,\"result\":{\"tools\":[{\"name\":\"t\"}],\"content\":[]}}"
             done"#;
         let script = format!("exec 3<&0; ({server}) <&3 & exit 0");
@@ -1009,8 +1009,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tools.len(), 1);
-        let called = handle.lock().await.call_tool("t", json!({})).await;
-        assert!(!called.unwrap().is_error);
+        let mut handle = handle.lock().await;
+        // It is known from an answer to something asked after the launcher's
+        // end, which on a busy computer comes later than the first answers.
+        let Transport::Stdio(link) = &mut handle.transport else {
+            unreachable!("a command was started");
+        };
+        link.child.wait().await.unwrap();
+        for _ in 0..2 {
+            let called = handle.call_tool("t", json!({})).await;
+            assert!(!called.unwrap().is_error);
+        }
     }
 
     #[tokio::test]
