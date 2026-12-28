@@ -862,9 +862,10 @@ impl SessionHandle {
         // The context cap and compaction knobs, read under one engine lock
         // that is dropped before the tracker lock (as above).
         let (max_input_tokens, auto_compact, compact_threshold, style) = {
-            let config = &self.engine_cell().config;
+            let engine = self.engine_cell();
+            let config = &engine.config;
             (
-                config.max_input_tokens,
+                engine.context_window(0),
                 config.compaction.enabled,
                 config.compaction.threshold_frac,
                 config.style.as_ref().map(|s| s.name.clone()),
@@ -2003,6 +2004,7 @@ impl SessionHandle {
                 );
             }
             config.max_input_tokens = limit;
+            config.input_cap_lookup = None;
         }
         if let Some(on) = patch.auto_compact {
             config.compaction.enabled = on;

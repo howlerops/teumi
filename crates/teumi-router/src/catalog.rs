@@ -34,6 +34,11 @@ pub struct ModelInfo {
     /// included. `None` keeps the engine's default cap.
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
+    /// How much of the window a conversation may fill before it is
+    /// compacted, unless the user set `max_input_tokens`. `None` keeps the
+    /// engine's own cap.
+    #[serde(default)]
+    pub input_cap: Option<u64>,
     /// Whether automatic choices (tiers, a provider's default, the pair
     /// partner) may land on it. A model picked by name always works.
     #[serde(default = "yes")]
@@ -265,6 +270,7 @@ mod tests {
             output_per_m: 15.0,
             tier: Tier::Strong,
             max_output_tokens: None,
+            input_cap: None,
             auto: true,
             until: None,
             priced: true,

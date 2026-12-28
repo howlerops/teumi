@@ -1174,6 +1174,11 @@ pub fn usage_cost_usd(price: (f64, f64), usage: &Usage) -> f64 {
 /// See [`EngineConfig::output_limit_lookup`].
 pub type OutputLimitLookup = dyn Fn(&str) -> Option<u32> + Send + Sync;
 
+/// Input-cap hook: given a model name, how many tokens a conversation may
+/// fill with it. `None` from the lookup, or no lookup, keeps
+/// [`EngineConfig::max_input_tokens`]. See [`EngineConfig::input_cap_lookup`].
+pub type InputCapLookup = dyn Fn(&str) -> Option<u64> + Send + Sync;
+
 /// Model-to-provider lookup for the configured model roles (`roles`,
 /// `review_model`, `escalate_on_check_failure`): given a model id, return the
 /// provider id that serves it. The CLI wires the router catalog, so teumi-core
@@ -1270,6 +1275,9 @@ pub struct EngineConfig {
     pub max_turns: u32,
     /// Per-turn assembled-context cap (pre-flight estimate).
     pub max_input_tokens: u64,
+    /// A cap per model, in place of [`Self::max_input_tokens`]. The embedder
+    /// leaves it out when the user set a cap: theirs holds for every model.
+    pub input_cap_lookup: Option<Arc<InputCapLookup>>,
     /// Cumulative token budget for a whole task run; [`NO_TOKEN_LIMIT`]
     /// unless the user sets one.
     pub max_total_tokens: u64,
@@ -1665,6 +1673,7 @@ impl Default for EngineConfig {
             model_flagged: false,
             max_turns: NO_TURN_LIMIT,
             max_input_tokens: 180_000,
+            input_cap_lookup: None,
             max_total_tokens: NO_TOKEN_LIMIT,
             compaction: CompactionPolicy::default(),
             memory_root: None,
@@ -1740,6 +1749,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("default_provider", &self.default_provider)
             .field("max_turns", &self.max_turns)
             .field("max_input_tokens", &self.max_input_tokens)
+            .field("input_cap_lookup", &self.input_cap_lookup.is_some())
             .field("max_total_tokens", &self.max_total_tokens)
             .field("compaction", &self.compaction)
             .field("memory_root", &self.memory_root)

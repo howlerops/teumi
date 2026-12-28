@@ -1156,6 +1156,8 @@ struct RunLoopState {
     transcript: Vec<Message>,
     /// What the run was asked for: the last message it began with.
     prompt: Arc<str>,
+    /// The provider refused a prompt of this run as too long.
+    long_prompt_refused: bool,
     /// Cumulative reported-usage budget for the whole run.
     governor: BudgetGovernor,
     turns: u32,
@@ -1381,6 +1383,7 @@ impl RunLoopState {
             output_cap_rounds: 0,
             self_check_sent: false,
             self_check_turn_pending: false,
+            long_prompt_refused: false,
             self_check_reply_open: false,
             corners_sent: false,
             corners_open: false,
@@ -1672,8 +1675,7 @@ impl Engine {
 
             // Route FIRST (Phase 5i): the selected model's context window
             // (from ModelChoice) is the compaction trigger — a 128k-window
-            // free model must compact at 0.8×128k even when the global cap
-            // is 180k.
+            // free model must compact at 0.8×128k even when the cap is higher.
             let route = self
                 .route_turn(session_id, task, &system, &tool_specs, &mut state)
                 .await?;
@@ -2362,10 +2364,7 @@ impl Engine {
                 .map(|cap| (cap - state.spend_usd).max(0.0)),
         });
         choice = self.with_role(choice, self.plan_role(), "plan");
-        let effective_cap = choice
-            .context_window
-            .unwrap_or(self.config.max_input_tokens)
-            .min(self.config.max_input_tokens);
+        let effective_cap = self.input_cap(&choice, state.long_prompt_refused);
 
         // Autocompaction (PLAN.md §4.10): before any turn after the
         // first, under context pressure and past the min-interval,
@@ -2379,29 +2378,22 @@ impl Engine {
             state.turns_since_compaction,
             context_tokens,
             effective_cap,
-        ) {
-            if let Some(outcome) = self.run_compaction(session_id, task, &choice.model).await? {
-                state.governor.feed_turn(outcome.usage);
-                state.spend_usd += self.turn_cost_usd(&outcome.model, &outcome.usage);
-                add_usage(&mut state.total, &outcome.usage);
-                if !state.models_used.contains(&outcome.model) {
-                    state.models_used.push(outcome.model);
-                }
-                state.transcript = outcome.transcript;
-                state.turns_since_compaction = 0;
-                context_tokens = estimate_context_tokens(system, tool_specs, &state.transcript);
-                // The context changed materially: re-route once.
-                choice = self.selector.select(&SelectRequest {
-                    task: task.to_string(),
-                    action,
-                    context_tokens,
-                    budget_remaining_usd: self
-                        .config
-                        .max_cost_usd
-                        .map(|cap| (cap - state.spend_usd).max(0.0)),
-                });
-                choice = self.with_role(choice, self.plan_role(), "plan");
-            }
+        ) && self
+            .compact_run(session_id, task, &choice.model, state)
+            .await?
+        {
+            context_tokens = estimate_context_tokens(system, tool_specs, &state.transcript);
+            // The context changed materially: re-route once.
+            choice = self.selector.select(&SelectRequest {
+                task: task.to_string(),
+                action,
+                context_tokens,
+                budget_remaining_usd: self
+                    .config
+                    .max_cost_usd
+                    .map(|cap| (cap - state.spend_usd).max(0.0)),
+            });
+            choice = self.with_role(choice, self.plan_role(), "plan");
         }
 
         // Pre-flight budget check on the assembled context, against the
@@ -2585,6 +2577,21 @@ impl Engine {
                             "self-check turn failed; keeping the pre-check answer"
                         );
                         break;
+                    }
+                    // A prompt the provider finds too long (an account may
+                    // allow less than the model's window): shorten the
+                    // history and ask again, ONCE a run, in place of ending
+                    // it. Nothing was streamed yet.
+                    if !state.long_prompt_refused
+                        && self.config.compaction.enabled
+                        && Self::is_prompt_too_long(&e)
+                    {
+                        state.long_prompt_refused = true;
+                        tracing::warn!(error = %e, "prompt refused as too long; compacting");
+                        let task = Arc::clone(&state.prompt);
+                        if self.compact_run(session_id, &task, &model, state).await? {
+                            continue;
+                        }
                     }
                     // Auth-class failure on a tier's primary: retry ONCE
                     // on the tier's fallback candidate (a dead token on
@@ -3413,6 +3420,27 @@ impl Engine {
             }
             _ => false,
         }
+    }
+
+    /// The provider refused the request because the prompt is too long. By
+    /// the wording, like [`Self::is_auth_failure`]: every provider words it
+    /// its own way.
+    fn is_prompt_too_long(error: &Error) -> bool {
+        let Error::Provider { message, .. } = error else {
+            return false;
+        };
+        let m = message.to_ascii_lowercase();
+        [
+            "prompt is too long",
+            "input is too long",
+            "long context",
+            "maximum context length",
+            "context_length_exceeded",
+            "exceeds the context window",
+            "exceeds the maximum number of tokens",
+        ]
+        .iter()
+        .any(|needle| m.contains(needle))
     }
 
     /// The first same-tier fallback candidate on a different, registered
@@ -6103,6 +6131,29 @@ impl Engine {
             .await
     }
 
+    /// Compact the running conversation and charge the call to the run.
+    /// `false` when there was nothing to shorten.
+    async fn compact_run(
+        &self,
+        session_id: SessionId,
+        task: &str,
+        next_model: &str,
+        state: &mut RunLoopState,
+    ) -> Result<bool> {
+        let Some(outcome) = self.run_compaction(session_id, task, next_model).await? else {
+            return Ok(false);
+        };
+        state.governor.feed_turn(outcome.usage);
+        state.spend_usd += self.turn_cost_usd(&outcome.model, &outcome.usage);
+        add_usage(&mut state.total, &outcome.usage);
+        if !state.models_used.contains(&outcome.model) {
+            state.models_used.push(outcome.model);
+        }
+        state.transcript = outcome.transcript;
+        state.turns_since_compaction = 0;
+        Ok(true)
+    }
+
     /// The session's event log as a resume sees it: the rewind view applied,
     /// so a rewound range is never summarized back into context.
     pub(crate) async fn rewound_events(&self, session_id: SessionId) -> Result<Vec<SessionEvent>> {
@@ -6335,17 +6386,29 @@ impl Engine {
 
     /// The window the context meter measures against (see
     /// [`Self::context_gauge`]).
-    pub(crate) fn context_window(&self, used: u64) -> u64 {
+    pub fn context_window(&self, used: u64) -> u64 {
         let choice = self.selector.select(&SelectRequest {
             task: String::new(),
             action: ActionKind::Chat,
             context_tokens: used,
             budget_remaining_usd: None,
         });
-        choice
-            .context_window
-            .unwrap_or(self.config.max_input_tokens)
-            .min(self.config.max_input_tokens)
+        self.input_cap(&choice, false)
+    }
+
+    /// The most tokens a conversation may hold with the chosen model: the
+    /// model's own cap when there is one, else `max_input_tokens`, and never
+    /// more than its window. `refused`: the provider turned a prompt of this
+    /// run down as too long, so the model's own cap no longer counts.
+    fn input_cap(&self, choice: &ModelChoice, refused: bool) -> u64 {
+        let cap = self
+            .config
+            .input_cap_lookup
+            .as_ref()
+            .filter(|_| !refused)
+            .and_then(|lookup| lookup(&choice.model))
+            .unwrap_or(self.config.max_input_tokens);
+        choice.context_window.unwrap_or(cap).min(cap)
     }
 }
 
@@ -9626,6 +9689,99 @@ mod tests {
     }
 
     // ---- review 2026-11-23 fixes ----
+
+    /// A model with a cap of its own fills it, one without keeps the general
+    /// cap, a window is never exceeded, and a refused prompt ends the
+    /// model's own cap.
+    #[test]
+    fn a_models_own_input_cap_replaces_the_general_one() {
+        let engine = engine_over(
+            Vec::new(),
+            EngineConfig {
+                input_cap_lookup: Some(Arc::new(|model: &str| (model == "m").then_some(500_000))),
+                ..approve_all_config()
+            },
+            Vec::new(),
+        );
+        let choice = |model: &str, window: Option<u64>| crate::ModelChoice {
+            model: model.into(),
+            provider: "mock".into(),
+            reason: String::new(),
+            context_window: window,
+            confident: true,
+        };
+        assert_eq!(
+            engine.input_cap(&choice("m", Some(1_000_000)), false),
+            500_000
+        );
+        assert_eq!(
+            engine.input_cap(&choice("m", Some(200_000)), false),
+            200_000
+        );
+        assert_eq!(engine.input_cap(&choice("m", None), true), 180_000);
+        assert_eq!(
+            engine.input_cap(&choice("x", Some(1_000_000)), false),
+            180_000
+        );
+    }
+
+    /// Refuses every prompt of more than `room` messages as too long, and
+    /// answers the others from the script.
+    struct TightProvider {
+        room: usize,
+        inner: Arc<crate::testing::MockProvider>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for TightProvider {
+        fn id(&self) -> &str {
+            "mock"
+        }
+        async fn turn(&self, req: Arc<TurnRequest>) -> Result<TurnResponse> {
+            if req.messages.len() > self.room {
+                return Err(Error::Provider {
+                    provider: "mock".into(),
+                    message: "400 Bad Request: prompt is too long: 9 tokens > 8 maximum".into(),
+                });
+            }
+            self.inner.turn(req).await
+        }
+    }
+
+    /// A prompt refused as too long is compacted and asked again.
+    #[tokio::test]
+    async fn a_prompt_refused_as_too_long_is_compacted_and_asked_again() {
+        let run = |room: usize| async move {
+            let script = vec![
+                call("write"),
+                call("write"),
+                text("summary of the work"),
+                text("done"),
+            ];
+            let (mut engine, _verify, mock) = finish_engine(script, approve_all_config(), false);
+            engine.config.compaction.tail_messages = 1;
+            let tight = TightProvider { room, inner: mock };
+            engine
+                .providers
+                .insert("mock".into(), Arc::new(tight) as Arc<dyn ModelProvider>);
+            let summary = engine.run_task("do it").await;
+            let store = Arc::clone(&engine.store);
+            let sessions = store.list().await.unwrap();
+            let events = store.load(sessions[0].id).await.unwrap();
+            let compactions = events
+                .iter()
+                .filter(|e| matches!(e, SessionEvent::Compaction { .. }))
+                .count();
+            (summary, compactions)
+        };
+        let (summary, compactions) = run(4).await;
+        assert_eq!(summary.unwrap().answer, "done");
+        assert_eq!(compactions, 1);
+        // Nothing to shorten: the provider's own words end the run.
+        let (summary, compactions) = run(0).await;
+        assert!(summary.unwrap_err().to_string().contains("too long"));
+        assert_eq!(compactions, 0);
+    }
 
     /// B5: the output cap of a turn request is the config override, else the
     /// model's own limit from the lookup, else 8192.

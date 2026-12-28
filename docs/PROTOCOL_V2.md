@@ -233,7 +233,9 @@ is never rendered in the transcript.
   `ConfigPatch.auto_compact: Option<bool>` and
   `ConfigPatch.compact_threshold: Option<f64>` (strictly between 0 and 1)
   turn autocompaction on or off and move its trigger. `LiveState` reports all
-  three as `max_input_tokens`, `auto_compact` and `compact_threshold`. UI
+  three as `max_input_tokens` (what holds for the current model: its own cap
+  or window when that is what applies), `auto_compact` and
+  `compact_threshold`. UI
   effect: the status line says `auto-compact off` while it is off, and
   `/context` names the limit, the trigger and the tokens left before it.
 

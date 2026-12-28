@@ -13,6 +13,10 @@
 #   max_output_tokens    the provider's limit per response, thinking
 #                        included. Left out where asking for all of it would
 #                        be refused (a free tier counts it against the minute).
+#   input_cap            how full a conversation may get, when the user set no
+#                        `max_input_tokens`. Only where a long prompt costs the
+#                        same per token and cached input costs at most a tenth;
+#                        left out, the engine's 180k holds.
 #   auto = false         listed and usable, but never picked by itself: older
 #                        versions, previews, gated models, and models whose
 #                        size or price differs from what automatic routing
@@ -37,6 +41,7 @@
 name = "claude-opus-5-6"
 provider = "anthropic"
 context_window = 1_000_000
+input_cap = 500_000
 input_per_m = 4.00
 output_per_m = 20.00
 tier = "strong"
@@ -46,6 +51,7 @@ max_output_tokens = 128_000
 name = "claude-sonnet-5-6"
 provider = "anthropic"
 context_window = 1_000_000
+input_cap = 500_000
 input_per_m = 2.00
 output_per_m = 10.00
 tier = "strong"
@@ -64,6 +70,7 @@ max_output_tokens = 128_000
 name = "claude-fable-5-2"
 provider = "anthropic"
 context_window = 1_000_000
+input_cap = 500_000
 input_per_m = 8.00
 output_per_m = 40.00
 tier = "strong"
@@ -73,6 +80,7 @@ max_output_tokens = 128_000
 name = "claude-opus-5-5"
 provider = "anthropic"
 context_window = 1_000_000
+input_cap = 500_000
 input_per_m = 4.00
 output_per_m = 20.00
 tier = "strong"
@@ -83,6 +91,7 @@ auto = false
 name = "claude-sonnet-5-5"
 provider = "anthropic"
 context_window = 1_000_000
+input_cap = 500_000
 input_per_m = 2.00
 output_per_m = 10.00
 tier = "strong"
