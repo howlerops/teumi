@@ -912,6 +912,16 @@ def play(opts, tasks, rounds):
     report(opts)
 
 
+def named(tasks, starts):
+    """The tasks whose names start so, in that order. Of two with the same start it is the first: `koota` is number 2, not 18."""
+    picked = []
+    for start in (s.strip() for s in starts.split(",") if s.strip()):
+        hit = next((t for t in tasks if t["id"].startswith(start)), None) or stop('No task\'s name starts with "%s". See `bench.py list`.' % start)
+        if hit not in picked:
+            picked.append(hit)
+    return picked or stop("Name at least one task after --only.")
+
+
 def again(opts, tasks):
     """Set finished runs aside, so the next `run` does those again and nothing else. Spends nothing and deletes nothing."""
     if not opts.agent or not opts.task:
@@ -1139,6 +1149,7 @@ def main():
     ap.add_argument("agent", nargs="?", choices=AGENTS, help="for watch and again: which agent")
     ap.add_argument("task", nargs="?", help="for watch and again: the start of a task's name (again takes several, with commas)")
     ap.add_argument("--tasks", type=int, default=12, help="how many tasks (default 12, at most 24)")
+    ap.add_argument("--only", help="these tasks and no others: the starts of their names, with commas (instead of --tasks)")
     ap.add_argument("--rounds", type=int, default=1, help="times each task is run with each agent (default 1)")
     ap.add_argument("--agents", default=",".join(AGENTS), help="which agents, with commas")
     ap.add_argument("--model", default="claude-opus-5-6")
@@ -1157,6 +1168,9 @@ def main():
         stop("Name at least one of: " + ", ".join(AGENTS))
     os.makedirs(ROOT, exist_ok=True)
     tasks = load_tasks()
+    if opts.only:
+        tasks = named(tasks, opts.only)
+        opts.tasks = len(tasks)
     try:
         if opts.command == "check":
             check(opts)

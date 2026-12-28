@@ -38,6 +38,14 @@ def row(task, agent, outcome="solved", rnd=1, **kw):
 
 
 class Bench(unittest.TestCase):
+    def test_tasks_are_picked_by_the_start_of_their_names(self):
+        tasks = [dict(id=i) for i in ("scc-bounded", "koota-query", "vitest-duration", "koota-second")]
+        got = [t["id"] for t in bench.named(tasks, "vitest, koota,koota-q")]
+        self.assertEqual(got, ["vitest-duration", "koota-query"])
+        for wrong in ("nope", " , "):
+            with self.assertRaises(SystemExit):
+                bench.named(tasks, wrong)
+
     def setUp(self):
         self.dir = tempfile.mkdtemp(dir=TMP)
 

@@ -7,7 +7,7 @@ agent as it is installed and signed in, and never reads, sets, copies or prints 
 ```sh
 python3 evals/deepswe/bench.py rehearse   # free: the whole path with a stand-in model, about 5 minutes after the download
 python3 evals/deepswe/bench.py trial      # one real task with each of the three
-python3 evals/deepswe/bench.py run        # twelve tasks with each; --tasks 24 --rounds 3 for more
+python3 evals/deepswe/bench.py run        # twelve tasks with each; --tasks 24 --rounds 3 for more, --only scc,vitest for some
 ```
 
 `Ctrl-C` stops it, and the same command goes on from the last finished run. `report` prints the results so far,
