@@ -1252,7 +1252,7 @@ struct RunLoopState {
     own_images: bool,
     job_marks: std::collections::HashMap<String, u32>,
     /// The "your background commands stop with this run" note was sent.
-    warned_unfinished_jobs: bool,
+    warned_unfinished_jobs: Vec<String>,
     /// Facts for the cheap claim checks on the final answer (H4b): bash
     /// commands that ran and the outcome of the last verify run.
     run_facts: review::RunFacts,
@@ -1426,7 +1426,7 @@ impl RunLoopState {
             plan_nudges: 0,
             own_images,
             job_marks: Default::default(),
-            warned_unfinished_jobs: false,
+            warned_unfinished_jobs: Vec::new(),
             review_feedback_rounds: 0,
             stop_label: "end_turn",
             tool_timings: Vec::new(),
@@ -2296,21 +2296,23 @@ impl Engine {
         Ok(())
     }
 
-    /// Once per run: a run that ends takes its background commands with it
+    /// Once per command: a run that ends takes its background commands with it
     /// (see `jobs_outlive_run`), so say so while the model can still wait.
     async fn warn_unfinished_jobs(
         &self,
         session_id: SessionId,
         state: &mut RunLoopState,
     ) -> Result<bool> {
-        if self.config.jobs_outlive_run || state.warned_unfinished_jobs {
+        if self.config.jobs_outlive_run {
             return Ok(false);
         }
-        let running = crate::jobs::running(session_id);
+        let mut running = crate::jobs::running(session_id);
+        running.retain(|job| !state.warned_unfinished_jobs.contains(&job.id));
         if running.is_empty() || state.turns >= self.config.max_turns {
             return Ok(false);
         }
-        state.warned_unfinished_jobs = true;
+        let ids = running.iter().map(|job| job.id.clone());
+        state.warned_unfinished_jobs.extend(ids);
         self.push_harness_message(session_id, crate::jobs::unfinished_text(&running), state)
             .await?;
         Ok(true)
