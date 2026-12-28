@@ -264,7 +264,7 @@ def read_omp(run):
 
 
 def read_teumi(run):
-    """The log of 0.1.20 and older counts cached tokens but not cache writes, so the cost reads a little low there."""
+    """Its log counts cached tokens but not cache writes, so its cost reads a little low."""
     m = blank()
     folder = os.path.join(run, "sessions", "teumi")
     for f in sorted(os.listdir(folder)) if os.path.isdir(folder) else ():
@@ -276,9 +276,9 @@ def read_teumi(run):
             t = e.get("type")
             if t == "usage" and "subagent" not in str(e.get("model")):  # each helper has a file of its own
                 u = e.get("usage") or {}
-                hit, new = int(u.get("cached_input_tokens") or 0), int(u.get("cache_write_input_tokens") or 0)
-                add(m, e.get("model"), {"input": int(u.get("input_tokens") or 0) - hit - new, "cache_write": new, "cache_read": hit, "output": u.get("output_tokens")})
-                m["turns"] += 1
+                hit = int(u.get("cached_input_tokens") or 0)
+                add(m, e.get("model"), {"input": int(u.get("input_tokens") or 0) - hit, "cache_read": hit, "output": u.get("output_tokens")})
+                m["turns"] += int(u.get("output_tokens") or 0) > 1  # one token: it only kept the cache alive
             elif t == "message":
                 msg = e.get("message") or {}
                 m["tools"] += len(msg.get("tool_calls") or [])
@@ -952,18 +952,18 @@ def report(opts):
     even = [k for k in keys if all((*k, a) in by for a in agents)]  # only tasks that every agent has had
     md = ["# DeepSWE: %s" % ", ".join(SHOWN[a] for a in agents), "",
           "%s at %s effort. %d runs so far. The table counts the %d where every agent had the same task." % (rows[0]["model"], rows[0]["effort"], len(rows), len(even) * len(agents)), "",
-          "| | Solved | Old tests broken | Minutes | Turns | Tool calls | Tokens | Output | Cache writes | From cache | Compactions | At list price | Retries |", "|" + "---|" * 13]
+          "| | Solved | Old tests broken | Minutes | Turns | Tool calls | Tokens | Output | Cache writes | New input | From cache | Compactions | At list price | Retries |", "|" + "---|" * 14]
     for a in agents:
         mine = [by[(*k, a)] for k in even]
         if not mine:
             continue
         total, each = sum(tokens(r) for r in mine), lambda k: sum(r[k] for r in mine) // len(mine)
-        md.append("| %s %s | %d of %d | %d | %d | %d | %d | %s | %s | %s | %d%% | %d | $%.2f | %d |" % (
+        md.append("| %s %s | %d of %d | %d | %d | %d | %d | %s | %s | %s | %s | %d%% | %d | $%.2f | %d |" % (
             SHOWN[a], mine[-1]["version"], sum(r["outcome"] == "solved" for r in mine), len(mine), sum(1 for r in mine if r.get("graded") and r["old"][0] != r["old"][1]),
             mid([r["seconds"] // 60 for r in mine]), mid([r["turns"] for r in mine]), mid([r["tools"] for r in mine]), count(total // len(mine)),
-            count(each("output")), count(each("cache_write")) if each("cache_write") else "not logged",
+            count(each("output")), count(each("cache_write")) if each("cache_write") else "not logged", count(each("cache_write") + each("input")),
             round(100 * sum(r["cache_read"] for r in mine) / max(sum(r["cache_read"] + r["input"] + r["cache_write"] for r in mine), 1)), sum(r["compactions"] for r in mine), sum(r["usd"] for r in mine) / len(mine), sum(r["retries"] for r in mine)))
-    md += ["", "Minutes, turns and tool calls are the middle run; tokens, output, cache writes and price are the average of a run; the rest are totals. The price is what the tokens would cost on an API key, not what a plan is charged. Teumi 0.1.20 and older don't log cache writes (they count as plain input), so that price reads a little low.", "", "| Task | " + " | ".join(SHOWN[a] for a in agents) + " |", "|---" * (len(agents) + 1) + "|"]
+    md += ["", "Minutes, turns and tool calls are the middle run; tokens, output, cache writes, new input and price are the average of a run; the rest are totals. New input is all that didn't come from the cache, written to it or not. The price is what the tokens would cost on an API key, not what a plan is charged. Teumi doesn't log cache writes (they count as plain input), so its price reads a little low.", "", "| Task | " + " | ".join(SHOWN[a] for a in agents) + " |", "|---" * (len(agents) + 1) + "|"]
     for k in keys:
         cells = []
         for a in agents:

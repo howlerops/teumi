@@ -77,7 +77,8 @@ reports a usage limit, the kit stops, throws that run away and waits for you to 
 - Cost, tokens, turns and time show a difference much sooner than the number solved.
 - Read the diffs too: `~/teumi-bench/results/<run>/change.diff`, beside the agent's full log and the hidden tests' output.
 - Output tokens are most of what an agent waits for, so they explain its minutes better than the total does. Cache writes and
-  compactions explain a low share from the cache. Teumi 0.1.20 and older don't log cache writes.
+  compactions explain a low share from the cache. Teumi doesn't log
+  cache writes, so compare "New input" for that.
 - "Look at these" under the tables lists runs that ended within 3 minutes with no new test passed. That is more often a fault around
   the agent, such as a hook that blocks its tools, than a wrong change. They still count as not solved until you use `again`.
 - `look at it` in the task table: the agent's own tests may clash with the hidden ones, which marks a right change wrong.

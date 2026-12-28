@@ -80,18 +80,13 @@ class Bench(unittest.TestCase):
         self.assertTrue(bench.LIMIT.search(m["error"]))
 
     def test_reads_teumi_and_counts_helpers_once(self):
-        use = lambda model, i, c: {"type": "usage", "model": model, "usage": {"input_tokens": i, "output_tokens": 1, "cached_input_tokens": c}}
+        use = lambda model, i, c, o=2: {"type": "usage", "model": model, "usage": {"input_tokens": i, "output_tokens": o, "cached_input_tokens": c}}
         self.put("sessions/teumi/1.jsonl", [{"type": "task", "text": bench.PROMPT[:60]}, use("claude-opus-5-6", 100, 80), use("subagent (delegate: claude-haiku-5-5)", 50, 0),
                                           {"type": "message", "message": {"role": "assistant", "content": "All done.", "tool_calls": [{}, {}]}}, {"type": "turn_trace", "failure_label": "end_turn"}])
-        self.put("sessions/teumi/2.jsonl", [{"type": "task", "text": "help"}, use("claude-haiku-5-5", 50, 0), {"type": "tool_result", "outcome": {"is_error": True}}])
+        self.put("sessions/teumi/2.jsonl", [{"type": "task", "text": "help"}, use("claude-haiku-5-5", 50, 0), use("claude-haiku-5-5", 900, 900, 1), {"type": "tool_result", "outcome": {"is_error": True}}])
         m = bench.read_teumi(self.dir)
         self.assertEqual((m["cache_write"], m["failed"]), (0, 1))
-        self.assertEqual((m["input"], m["cache_read"], m["turns"], m["tools"], m["answer"], m["finished"]), (70, 80, 2, 2, "All done.", True))
-
-    def test_a_newer_teumi_logs_its_cache_writes(self):
-        self.put("sessions/teumi/1.jsonl", [{"type": "usage", "model": "claude-opus-5-6", "usage": {"input_tokens": 100, "output_tokens": 1, "cached_input_tokens": 70, "cache_write_input_tokens": 20}}])
-        m = bench.read_teumi(self.dir)
-        self.assertEqual((m["input"], m["cache_write"], m["cache_read"]), (10, 20, 70))
+        self.assertEqual((m["input"], m["cache_read"], m["turns"], m["tools"], m["answer"], m["finished"]), (70, 980, 2, 2, "All done.", True))
 
     def test_report_counts_only_tasks_everyone_had(self):
         opts = argparse.Namespace(name="rep")
@@ -99,7 +94,7 @@ class Bench(unittest.TestCase):
         bench.write(bench.results_file(opts), "".join(json.dumps(r) + "\n" for r in rows))
         bench.report(opts)
         text = bench.tail(os.path.join(bench.ROOT, "rep", "summary.md"), 10 ** 5)
-        self.assertIn("| oh-my-pi 1.0.0 | 1 of 1 | 0 | 10 | 9 | 12 | 10k | 500 | not logged | 90% | 0 | $0.02 | 0 |", text)
+        self.assertIn("| oh-my-pi 1.0.0 | 1 of 1 | 0 | 10 | 9 | 12 | 10k | 500 | not logged | 1k | 90% | 0 | $0.02 | 0 |", text)
         self.assertIn("t2 (round 1)", text)
         self.assertNotIn("usage limit", text)
 

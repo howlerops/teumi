@@ -242,7 +242,8 @@ async fn compaction_fires_once_shrinks_context_and_completes() {
         compaction_request.tools.is_empty(),
         "summarizer call carries no tools"
     );
-    assert_eq!(compaction_request.max_tokens, 512);
+    // Its thinking counts against the limit too, so there is room for it.
+    assert_eq!(compaction_request.max_tokens, 8192, "the model's own cap");
     assert_eq!(compaction_request.messages.len(), 1);
     let older_text = &compaction_request.messages[0].content;
     let long = long_text();
@@ -489,7 +490,7 @@ fn phase0_session_events_still_load_and_compaction_roundtrips() {
             threshold_frac: 0.8,
             min_interval_turns: 4,
             tail_messages: 6,
-            summary_max_bytes: 2048,
+            summary_max_bytes: 8192,
             bitmap_compaction: true,
         }
     );

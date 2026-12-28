@@ -24,9 +24,10 @@ DECISIONS: key choices and constraints, one line each
 EDITS: files changed / actions taken, one line each
 OPEN ITEMS: unfinished work and next steps, one line each
 
-Rules: at most 400 tokens total. Telegraphic style; no prose, no markdown, no \
-restated tool output. Keep exact file paths and identifiers. Never invent \
-facts not present in the transcript."
+Rules: at most 1500 tokens total. Telegraphic style; no prose, no markdown, no \
+restated tool output. Keep exact file paths, identifiers, commands that work \
+and what was learned about the code, so that nothing has to be looked up \
+again. Never invent facts not present in the transcript."
 }
 
 /// The most characters of a `/compact <focus>` the summarizer is given.
@@ -344,6 +345,19 @@ pub fn cap_summary(s: &str, max_bytes: usize) -> String {
     out
 }
 
+/// What stands in for a summary that came back empty: the task, and the end
+/// of the text that was to be summarized.
+pub fn stand_in_summary(task: &str, older_text: &str, max_bytes: usize) -> String {
+    let head = cap_summary(&format!("TASK: {task}"), max_bytes / 4);
+    let label = "\nNo summary could be written. The end of the earlier work, as it was:\n";
+    let room = max_bytes.saturating_sub(head.len() + label.len());
+    let mut start = older_text.len().saturating_sub(room);
+    while !older_text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{head}{label}{}", &older_text[start..])
+}
+
 /// Slice `s` to at most `max` bytes without splitting a UTF-8 code point.
 fn slice_char_boundary(s: &str, max: usize) -> &str {
     if s.len() <= max {
@@ -647,6 +661,15 @@ mod tests {
             },
         ];
         assert_eq!(older_transcript_text(&events, 0), "");
+    }
+
+    #[test]
+    fn a_stand_in_summary_keeps_the_task_and_the_end() {
+        let older = format!("{}END", "é".repeat(5_000));
+        let text = stand_in_summary("fix the limiter", &older, 1_000);
+        assert!(text.len() <= 1_000, "{}", text.len());
+        assert!(text.starts_with("TASK: fix the limiter\n"), "{text}");
+        assert!(text.ends_with("éEND"), "{text}");
     }
 
     #[test]

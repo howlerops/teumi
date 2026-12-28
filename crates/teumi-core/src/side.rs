@@ -18,7 +18,7 @@ pub const NOTHING_TO_HAND_OVER: &str = "nothing to hand over yet";
 /// Room for the answer to a side question.
 const SIDE_MAX_OUTPUT_TOKENS: u32 = 2_000;
 /// Room for the summary a fresh session starts from.
-const HANDOFF_MAX_OUTPUT_TOKENS: u32 = 1_500;
+const HANDOFF_MAX_OUTPUT_TOKENS: u32 = 3_000;
 /// The earlier turns of the side conversation that are sent along.
 const SIDE_TURNS_KEPT: usize = 12;
 
@@ -96,7 +96,7 @@ impl Engine {
         &self,
         system: &str,
         input: &str,
-        max_tokens: u32,
+        answer_tokens: u32,
     ) -> Result<(String, String, Usage)> {
         let choice = self.selector.select(&SelectRequest {
             task: String::new(),
@@ -111,7 +111,7 @@ impl Engine {
                 system: system.into(),
                 messages: vec![Message::user(input)],
                 tools: Vec::new(),
-                max_tokens,
+                max_tokens: self.answer_room(&model, answer_tokens),
                 effort: self.config.effort(),
                 reasoning_summary: false,
                 uncached_tail: 0,
@@ -163,7 +163,7 @@ impl Engine {
                 system,
                 messages,
                 tools,
-                max_tokens: SIDE_MAX_OUTPUT_TOKENS,
+                max_tokens: self.answer_room(&model, SIDE_MAX_OUTPUT_TOKENS),
                 effort: self.config.effort(),
                 reasoning_summary: false,
                 uncached_tail,
@@ -208,7 +208,7 @@ impl Engine {
                 system: compact::summarizer_prompt_for(focus),
                 messages: vec![Message::user(text)],
                 tools: Vec::new(),
-                max_tokens: HANDOFF_MAX_OUTPUT_TOKENS,
+                max_tokens: self.answer_room(&model, HANDOFF_MAX_OUTPUT_TOKENS),
                 effort: None,
                 reasoning_summary: false,
                 uncached_tail: 0,
