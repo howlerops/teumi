@@ -6,6 +6,7 @@
     python3 evals/deepswe/bench.py trial       one real task with each of the three
     python3 evals/deepswe/bench.py run         twelve tasks with each (more: --tasks 24 --rounds 3)
     python3 evals/deepswe/bench.py report      the results so far, and summary.md to pass on
+    python3 evals/deepswe/bench.py again claude bandit,kombu   do those runs again at the next `run`
     python3 evals/deepswe/bench.py watch omp   the real app of one agent on a task, recorded
     python3 evals/deepswe/bench.py clean       remove the images and checkouts it made
 
@@ -215,6 +216,9 @@ def read_claude(run):
             msg = e.get("message") or {}
             ids.add(msg.get("id"))
             m["tools"] += sum(1 for b in msg.get("content") or [] if b.get("type") == "tool_use")
+        elif e.get("type") == "user":
+            content = (e.get("message") or {}).get("content")
+            m["failed"] += sum(1 for b in content if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("is_error")) if isinstance(content, list) else 0
         elif e.get("type") == "system" and e.get("subtype") == "api_retry":
             m["retries"] += 1
         elif e.get("type") == "system" and e.get("subtype") == "compact_boundary":
@@ -245,6 +249,7 @@ def read_omp(run):
         for f in files:
             for e in lines(os.path.join(folder, f)) if f.endswith(".jsonl") else ():
                 msg = e.get("message") or {}
+                m["failed"] += msg.get("role") == "toolResult" and bool(msg.get("isError"))
                 if msg.get("role") != "assistant":
                     continue
                 u = msg.get("usage") or {}
@@ -259,7 +264,7 @@ def read_omp(run):
 
 
 def read_teumi(run):
-    """Its log counts cached tokens but not cache writes, so its cost reads a little low."""
+    """The log of 0.1.20 and older counts cached tokens but not cache writes, so the cost reads a little low there."""
     m = blank()
     folder = os.path.join(run, "sessions", "teumi")
     for f in sorted(os.listdir(folder)) if os.path.isdir(folder) else ():
@@ -271,14 +276,16 @@ def read_teumi(run):
             t = e.get("type")
             if t == "usage" and "subagent" not in str(e.get("model")):  # each helper has a file of its own
                 u = e.get("usage") or {}
-                hit = int(u.get("cached_input_tokens") or 0)
-                add(m, e.get("model"), {"input": int(u.get("input_tokens") or 0) - hit, "cache_read": hit, "output": u.get("output_tokens")})
+                hit, new = int(u.get("cached_input_tokens") or 0), int(u.get("cache_write_input_tokens") or 0)
+                add(m, e.get("model"), {"input": int(u.get("input_tokens") or 0) - hit - new, "cache_write": new, "cache_read": hit, "output": u.get("output_tokens")})
                 m["turns"] += 1
             elif t == "message":
                 msg = e.get("message") or {}
                 m["tools"] += len(msg.get("tool_calls") or [])
                 if main and msg.get("role") == "assistant" and msg.get("content"):
                     m["answer"] = str(msg["content"])
+            elif t == "tool_result":
+                m["failed"] += bool((e.get("outcome") or {}).get("is_error"))
             elif t and "compact" in t:
                 m["compactions"] += 1
             if main and t == "turn_trace" and e.get("failure_label"):
@@ -295,7 +302,7 @@ READERS = {"claude": read_claude, "omp": read_omp, "teumi": read_teumi}
 
 
 def blank():
-    return {"turns": 0, "tools": 0, "retries": 0, "compactions": 0, "input": 0, "cache_write": 0, "cache_read": 0, "output": 0, "usd": 0.0, "answer": "", "error": "", "finished": False}
+    return {"turns": 0, "tools": 0, "failed": 0, "retries": 0, "compactions": 0, "input": 0, "cache_write": 0, "cache_read": 0, "output": 0, "usd": 0.0, "answer": "", "error": "", "finished": False}
 
 
 def tail(path, n):
@@ -313,6 +320,16 @@ import json, os, select, socket, stat, struct, sys
 name = os.path.basename(sys.argv[0])
 argv = sys.argv[1:] if name == "box" else [name] + sys.argv[1:]
 if not argv: sys.exit("usage: box COMMAND [ARGUMENTS]")
+def yours(path):
+    p = os.path.realpath(path)
+    return (p + "/").startswith(%r) and not (p + "/").startswith(%r)
+script = next((a for a in argv[1:] if not a.startswith("-")), "")
+if name != "box" and (any(k in os.environ for k in %r) or yours(os.getcwd()) or (os.path.isabs(script) and os.path.exists(script) and yours(script))):
+    # A hook or a script of the user, not a command for the project: it gets this computer's own program.
+    here = os.path.realpath(os.path.dirname(os.path.abspath(sys.argv[0])))
+    os.environ["PATH"] = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep) if os.path.realpath(d or ".") != here)
+    try: os.execvp(name, argv)
+    except OSError: sys.exit("%%s is not installed on this computer" %% name)
 data = b""
 try:
     mode = os.fstat(0).st_mode
@@ -331,6 +348,12 @@ while True:
     try: out.buffer.write(f.read(n)); out.flush()
     except BrokenPipeError: os._exit(141)
 '''
+# What an agent sets for a hook and not for the commands of its model: Claude Code, its plugins, Teumi.
+HOOK_ENV = ("CLAUDE_PROJECT_DIR", "CLAUDE_PLUGIN_ROOT", "TEUMI_TOOL_NAME", "TEUMI_EVENT")
+
+
+def box_script(run, port, token, python=None, home=HOME):
+    return BOX % (os.path.realpath(python or sys.executable), os.path.realpath(home) + "/", os.path.realpath(run) + "/", HOOK_ENV, port, token)
 
 
 class Box:
@@ -629,6 +652,19 @@ def progress(name, run):
     return size
 
 
+# Folders an agent or its plugins keep notes in. New files there are not part of the change.
+STATE = re.compile(rb"[ /\"](?:\.omc|\.claude|\.omp|\.pi|\.teumi|\.modron)/")
+
+
+def without_state(patch):
+    parts = re.split(rb"(?m)^(?=diff --git )", patch)
+    return b"".join(x for x in parts if not (STATE.search(x.split(b"\n", 1)[0]) and re.match(rb"[^\n]*\nnew file mode ", x)))
+
+
+def patch_size(patch):
+    return {"files": len(re.findall(rb"^diff --git ", patch, re.M)), "added": len(re.findall(rb"^\+(?!\+\+)", patch, re.M)), "removed": len(re.findall(rb"^-(?!--)", patch, re.M))}
+
+
 def one_run(task, name, path, version, run, opts, extra_env=None, home=HOME, extra_task=""):
     """Run one agent on one task in a throwaway checkout, then grade what it left behind."""
     shutil.rmtree(run, ignore_errors=True)
@@ -645,7 +681,7 @@ def one_run(task, name, path, version, run, opts, extra_env=None, home=HOME, ext
         out(["docker", "exec", label, "git", "config", "--global", "--add", "safe.directory", "*"])
         box = Box(label, checkout, os.path.join(run, "box.jsonl"))
         script = os.path.join(shims, "box")
-        write(script, BOX % (os.path.realpath(sys.executable), box.port, box.token))
+        write(script, box_script(run, box.port, box.token, home=home))
         os.chmod(script, 0o755)
         kinds = SHIMS.get(task["lang"], SHIMS["typescript"])
         for k in kinds:
@@ -655,6 +691,8 @@ def one_run(task, name, path, version, run, opts, extra_env=None, home=HOME, ext
         write(os.path.join(run, "env.sh"), 'export PATH="%s:$PATH"\n' % shims)
         env = dict(os.environ, **(extra_env or {}))
         env.update(PATH=shims + os.pathsep + env.get("PATH", ""), TMPDIR=tmp, CLAUDE_ENV_FILE=os.path.join(run, "env.sh"), PWD=checkout)
+        for k in HOOK_ENV:
+            env.pop(k, None)  # left over when the kit itself was started by an agent
         wall_ = [] if opts.no_fence else fence(run, home, state_paths(home))
         alone = teumi_alone(path, run, cwd=checkout, env=env)[0] if name == "teumi" else []
         cmd = wall_ + agent_command(name, path, prompt, run, opts, alone)
@@ -686,12 +724,12 @@ def one_run(task, name, path, version, run, opts, extra_env=None, home=HOME, ext
     git = ["git", "-C", checkout]
     committed = out(git + ["status", "--porcelain"])[1].strip() == "" and out(git + ["rev-parse", "HEAD"])[1].strip() != task["base"]
     must(git + ["add", "-A"], "git add")
-    patch = subprocess.run(git + ["diff", "--cached", "--binary", "--no-color", "--no-ext-diff", task["base"]], stdout=subprocess.PIPE).stdout
+    patch = without_state(subprocess.run(git + ["diff", "--cached", "--binary", "--no-color", "--no-ext-diff", task["base"]], stdout=subprocess.PIPE).stdout)
     with open(os.path.join(run, "change.diff"), "wb") as fh:
         fh.write(patch)
     m = READERS[name](run)
     row = {"task": task["id"], "agent": name, "version": version, "model": opts.model, "effort": opts.effort, "seconds": round(seconds), "asleep": round(max(asleep, 0)), "exit": code,
-           "committed": committed, "files": len(re.findall(rb"^diff --git ", patch, re.M)), "added": len(re.findall(rb"^\+(?!\+\+)", patch, re.M)), "removed": len(re.findall(rb"^-(?!--)", patch, re.M)),
+           "committed": committed, **patch_size(patch),
            "commands": commands, "at": int(before), **{k: v for k, v in m.items() if k not in ("answer", "error")}}
     row["usd"] = round(row["usd"], 4)
     write(os.path.join(run, "answer.md"), m["answer"] + "\n")
@@ -721,7 +759,7 @@ def one_run(task, name, path, version, run, opts, extra_env=None, home=HOME, ext
 
 
 # ---- commands ----------------------------------------------------------------------------------------
-AGAIN = ("usage limit", "sign-in", "not graded")  # says nothing about the agent, so it runs again
+AGAIN = ("usage limit", "sign-in", "not graded", "set aside")  # says nothing about the agent, so it runs again
 
 
 def results_file(opts):
@@ -735,11 +773,23 @@ def results(opts):
     return rows
 
 
+def folder_of(opts, r):
+    return os.path.join(ROOT, opts.name, "r%d-%s-%s" % (r["round"], r["task"], r["agent"]))
+
+
+def ended_at_once(r):
+    """It said it was done within 3 minutes and not one new test passes: more likely a fault around the agent than a wrong change."""
+    return r["outcome"] == "not solved" and r["seconds"] <= 180 and bool(r.get("graded")) and not r["new"][0]
+
+
 def describe(r):
     if r["outcome"] in ("usage limit", "sign-in"):
         return "stopped by a " + ("usage limit" if r["outcome"] == "usage limit" else "sign-in problem") + ", which doesn't count"
     tests = " (%s of %s new tests, %s of %s old ones)" % (*r["new"], *r["old"]) if r.get("graded") else ""
-    return "%s%s, %d min, %d turns, %s tokens" % (r["outcome"], tests, r["seconds"] // 60, r["turns"], count(tokens(r)))
+    text = "%s%s, %d min, %d turns, %s tokens" % (r["outcome"], tests, r["seconds"] // 60, r["turns"], count(tokens(r)))
+    if ended_at_once(r):
+        text += ". It ended almost at once%s, so look at answer.md in its folder before you count it" % ("; %d of its %d tool calls failed" % (r["failed"], r["tools"]) if r.get("failed") else "")
+    return text
 
 
 def tokens(r):
@@ -842,7 +892,7 @@ def play(opts, tasks, rounds):
                 say("  its own reference answer doesn't pass on this computer, so this task is left out")
                 continue
             path, version = agents[name]
-            run = os.path.join(ROOT, opts.name, "r%d-%s-%s" % (rnd, task["id"], name))
+            run = folder_of(opts, {"round": rnd, "task": task["id"], "agent": name})
             row = dict(one_run(task, name, path, version, run, opts), round=rnd)
         except WrongDisk:
             say("  this disk can't hold the project as it is, so this task is left out")
@@ -862,10 +912,39 @@ def play(opts, tasks, rounds):
     report(opts)
 
 
+def again(opts, tasks):
+    """Set finished runs aside, so the next `run` does those again and nothing else. Spends nothing and deletes nothing."""
+    if not opts.agent or not opts.task:
+        stop("Name an agent and its tasks: bench.py again claude bandit,kombu")
+    done, picked = results(opts), []
+    for start in opts.task.split(","):
+        rows = [r for r in done.values() if r["agent"] == opts.agent and r["task"].startswith(start.strip()) and r["outcome"] != "set aside"] if start.strip() else []
+        if not rows:
+            stop("%s has no finished run of a task that starts with \"%s\" in %s, so nothing was changed." % (SHOWN[opts.agent], start.strip(), results_file(opts)))
+        picked += [r for r in rows if r not in picked]
+    for r in picked:
+        run, n = folder_of(opts, r), 1
+        while os.path.exists("%s-aside-%d" % (run, n)):
+            n += 1
+        if os.path.isdir(run):
+            os.rename(run, "%s-aside-%d" % (run, n))
+        write(results_file(opts), json.dumps(dict(r, outcome="set aside", was=r["outcome"])) + "\n", "a")
+        say("Set aside: %s on %s (was: %s)" % (SHOWN[r["agent"]], r["task"], r["outcome"]))
+    done = results(opts)
+    plan = [(rnd, t["id"], a) for rnd in range(1, max(1, opts.rounds) + 1) for t in tasks[:opts.tasks] for a in opts.agents]
+    left = sum(done.get(k, {}).get("outcome", AGAIN[0]) in AGAIN for k in plan)
+    say("Nothing was started. `run` with the same options now does %d of %d runs; the other results stay." % (left, len(plan)))
+
+
 def report(opts):
     rows = [r for r in results(opts).values() if r["outcome"] not in AGAIN]
     if not rows:
         return say("No results yet.")
+    for r in rows:  # counted again, so results from before a fix of the count read right too
+        path = os.path.join(folder_of(opts, r), "change.diff")
+        if os.path.exists(path):
+            with open(path, "rb") as fh:
+                r.update(patch_size(without_state(fh.read())))
     mid = lambda v: sorted(v)[len(v) // 2] if v else 0
     agents = [a for a in AGENTS if any(r["agent"] == a for r in rows)]
     keys = sorted({(r["round"], r["task"]) for r in rows})
@@ -873,23 +952,29 @@ def report(opts):
     even = [k for k in keys if all((*k, a) in by for a in agents)]  # only tasks that every agent has had
     md = ["# DeepSWE: %s" % ", ".join(SHOWN[a] for a in agents), "",
           "%s at %s effort. %d runs so far. The table counts the %d where every agent had the same task." % (rows[0]["model"], rows[0]["effort"], len(rows), len(even) * len(agents)), "",
-          "| | Solved | Old tests broken | Minutes | Turns | Tool calls | Tokens | From cache | At list price | Retries |", "|---|---|---|---|---|---|---|---|---|---|"]
+          "| | Solved | Old tests broken | Minutes | Turns | Tool calls | Tokens | Output | Cache writes | From cache | Compactions | At list price | Retries |", "|" + "---|" * 13]
     for a in agents:
         mine = [by[(*k, a)] for k in even]
         if not mine:
             continue
-        total = sum(tokens(r) for r in mine)
-        md.append("| %s %s | %d of %d | %d | %d | %d | %d | %s | %d%% | $%.2f | %d |" % (
+        total, each = sum(tokens(r) for r in mine), lambda k: sum(r[k] for r in mine) // len(mine)
+        md.append("| %s %s | %d of %d | %d | %d | %d | %d | %s | %s | %s | %d%% | %d | $%.2f | %d |" % (
             SHOWN[a], mine[-1]["version"], sum(r["outcome"] == "solved" for r in mine), len(mine), sum(1 for r in mine if r.get("graded") and r["old"][0] != r["old"][1]),
             mid([r["seconds"] // 60 for r in mine]), mid([r["turns"] for r in mine]), mid([r["tools"] for r in mine]), count(total // len(mine)),
-            round(100 * sum(r["cache_read"] for r in mine) / max(sum(r["cache_read"] + r["input"] + r["cache_write"] for r in mine), 1)), sum(r["usd"] for r in mine) / len(mine), sum(r["retries"] for r in mine)))
-    md += ["", "Minutes, turns and tool calls are the middle run; tokens and price are the average of a run. The price is what the tokens would cost on an API key, not what a plan is charged. Teumi's log leaves out cache writes, so its price reads a little low.", "", "| Task | " + " | ".join(SHOWN[a] for a in agents) + " |", "|---" * (len(agents) + 1) + "|"]
+            count(each("output")), count(each("cache_write")) if each("cache_write") else "not logged",
+            round(100 * sum(r["cache_read"] for r in mine) / max(sum(r["cache_read"] + r["input"] + r["cache_write"] for r in mine), 1)), sum(r["compactions"] for r in mine), sum(r["usd"] for r in mine) / len(mine), sum(r["retries"] for r in mine)))
+    md += ["", "Minutes, turns and tool calls are the middle run; tokens, output, cache writes and price are the average of a run; the rest are totals. The price is what the tokens would cost on an API key, not what a plan is charged. Teumi 0.1.20 and older don't log cache writes (they count as plain input), so that price reads a little low.", "", "| Task | " + " | ".join(SHOWN[a] for a in agents) + " |", "|---" * (len(agents) + 1) + "|"]
     for k in keys:
         cells = []
         for a in agents:
             r = by.get((*k, a))
             cells.append("" if not r else "%s, %d of %d new, %d files +%d -%d, %d min%s" % (r["outcome"], r.get("new", [0, 0])[0] or 0, r.get("new", [0, 0])[1] or 0, r["files"], r["added"], r["removed"], r["seconds"] // 60, ", look at it: its own tests may clash with the hidden ones" if r.get("doubled_tests") else ""))
         md.append("| %s (round %d) | %s |" % (k[1], k[0], " | ".join(cells)))
+    odd = [r for r in rows if ended_at_once(r)]
+    if odd:
+        md += ["", "Look at these before you count them as misses. The agent ended within 3 minutes and no new test passes, which is more often a fault around it (a hook that blocks its tools, a missing program) than a wrong change. Its last words are in `answer.md` in the run's folder.", ""]
+        md += ["- %s on %s (round %d): %d min, %d turns%s" % (SHOWN[r["agent"]], r["task"], r["round"], r["seconds"] // 60, r["turns"], ", %d of %d tool calls failed" % (r["failed"], r["tools"]) if r.get("failed") else "") for r in sorted(odd, key=lambda r: (r["agent"], r["round"], r["task"]))]
+        md += ["", "`bench.py again AGENT TASK,TASK` sets such runs aside, and `run` then does them again."]
     n = len(even)
     md += ["", "With %d tasks each, a difference of %d solved or fewer can be luck." % (n, max(1, round(1.4 * (n ** 0.5))))] if n else []
     path = os.path.join(ROOT, opts.name, "summary.md")
@@ -987,7 +1072,7 @@ def watch(opts):
     docker_run(task, ["-d", "--name", label, "-v", checkout + ":/app", "-w", "/app"], ["sleep", "infinity"], 300)
     box = Box(label, checkout, os.path.join(run, "box.jsonl"))
     script = os.path.join(run, "bin", "box")
-    write(script, BOX % (os.path.realpath(sys.executable), box.port, box.token))
+    write(script, box_script(run, box.port, box.token))
     os.chmod(script, 0o755)
     kinds = SHIMS.get(task["lang"], SHIMS["typescript"])
     for k in kinds:
@@ -1002,6 +1087,8 @@ def watch(opts):
     if name == "teumi":
         cmd += teumi_alone(path, run, app=True, cwd=checkout)[0]
     env = dict(os.environ, PATH=os.path.dirname(script) + os.pathsep + os.environ.get("PATH", ""), TMPDIR=os.path.join(run, "tmp"), CLAUDE_ENV_FILE=os.path.join(run, "env.sh"), PWD=checkout)
+    for k in HOOK_ENV:
+        env.pop(k, None)
     cmd = ([] if opts.no_fence else fence(run, HOME, state_paths(HOME))) + cmd
     size = shutil.get_terminal_size()
     cast = os.path.join(run, "terminal.cast")
@@ -1048,9 +1135,9 @@ def clean(opts):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["check", "rehearse", "trial", "run", "report", "watch", "clean", "list"])
-    ap.add_argument("agent", nargs="?", choices=AGENTS, help="for watch: which agent")
-    ap.add_argument("task", nargs="?", help="for watch: the start of a task's name")
+    ap.add_argument("command", choices=["check", "rehearse", "trial", "run", "report", "again", "watch", "clean", "list"])
+    ap.add_argument("agent", nargs="?", choices=AGENTS, help="for watch and again: which agent")
+    ap.add_argument("task", nargs="?", help="for watch and again: the start of a task's name (again takes several, with commas)")
     ap.add_argument("--tasks", type=int, default=12, help="how many tasks (default 12, at most 24)")
     ap.add_argument("--rounds", type=int, default=1, help="times each task is run with each agent (default 1)")
     ap.add_argument("--agents", default=",".join(AGENTS), help="which agents, with commas")
@@ -1081,6 +1168,8 @@ def main():
             play(opts, tasks[:max(1, min(opts.tasks, len(tasks)))], max(1, opts.rounds))
         elif opts.command == "report":
             report(opts)
+        elif opts.command == "again":
+            again(opts, tasks)
         elif opts.command == "watch":
             watch(opts) if opts.agent else stop("Name an agent: bench.py watch teumi")
         elif opts.command == "clean":

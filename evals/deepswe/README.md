@@ -11,6 +11,7 @@ python3 evals/deepswe/bench.py run        # twelve tasks with each; --tasks 24 -
 ```
 
 `Ctrl-C` stops it, and the same command goes on from the last finished run. `report` prints the results so far,
+`again claude bandit,kombu` sets finished runs aside so that the next `run` does only those again,
 `check` only looks at what is installed, `list` shows the tasks, `clean` removes the images. Everything is in
 `~/teumi-bench` (`TEUMI_BENCH_DIR` moves it).
 
@@ -34,6 +35,10 @@ Before a task is used, its reference answer has to pass on your computer and an 
 
 The toolchain is in the project's Linux container, not on your computer. `go`, `cargo`, `npm`, `pytest` and the like are
 small programs in front of `PATH` that run the command in that container; `box COMMAND` runs anything else there.
+A hook of yours, or a script in your home folder, still gets your computer's own `python3` or `node`.
+
+New files in `.omc`, `.claude`, `.omp`, `.pi`, `.teumi` or `.modron` are notes of an agent or its plugins. They are left out of the
+change, its size and the tests.
 
 ## What the agents may do
 
@@ -48,7 +53,8 @@ over yours for that run, which makes every server one that Teumi can't start. Yo
 model is then told that these servers are not available, which costs a few tokens. `check` names the servers it leaves out,
 and nothing starts if one would stay on.
 
-Your own instruction files, skills and hooks stay on in all three, as in daily use.
+Your own instruction files, skills, plugins and hooks stay on in all three, as in daily use. So the scores say how the agents do
+on your computer, set up your way, and not how they compare fresh from the box.
 
 ## What it uses
 
@@ -70,6 +76,10 @@ reports a usage limit, the kit stops, throws that run away and waits for you to 
 - The table counts only tasks that every agent has had. With 12 tasks, a gap of 5 or fewer can be luck; with 72 task rounds, 12.
 - Cost, tokens, turns and time show a difference much sooner than the number solved.
 - Read the diffs too: `~/teumi-bench/results/<run>/change.diff`, beside the agent's full log and the hidden tests' output.
+- Output tokens are most of what an agent waits for, so they explain its minutes better than the total does. Cache writes and
+  compactions explain a low share from the cache. Teumi 0.1.20 and older don't log cache writes.
+- "Look at these" under the tables lists runs that ended within 3 minutes with no new test passed. That is more often a fault around
+  the agent, such as a hook that blocks its tools, than a wrong change. They still count as not solved until you use `again`.
 - `look at it` in the task table: the agent's own tests may clash with the hidden ones, which marks a right change wrong.
   Epoch AI found this in DeepSWE. The 23 tasks it named are left out here, but it stopped looking at 23.
 - The images are for Intel. On Apple silicon the tests run emulated and slower; the agents themselves don't. That is the same

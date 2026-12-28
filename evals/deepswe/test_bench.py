@@ -63,9 +63,11 @@ class Bench(unittest.TestCase):
     def test_reads_claude(self):
         use = lambda i, n: {"type": "assistant", "message": {"id": i, "content": [{"type": "tool_use"}] * n}}
         self.put("output.txt", [use("a", 1), use("a", 1), use("b", 0), {"type": "system", "subtype": "api_retry"},
+                                {"type": "user", "message": {"content": [{"type": "tool_result", "is_error": True}, {"type": "tool_result"}]}}, {"type": "user", "message": {"content": "text"}},
                                 {"type": "result", "is_error": False, "result": "done", "modelUsage": {"claude-opus-5-6": {"inputTokens": 10, "outputTokens": 20, "cacheReadInputTokens": 30, "cacheCreationInputTokens": 40}}}])
         m = bench.read_claude(self.dir)
         self.assertEqual((m["turns"], m["tools"], m["retries"], m["input"], m["output"], m["cache_read"], m["cache_write"], m["finished"]), (2, 2, 1, 10, 20, 30, 40, True))
+        self.assertEqual(m["failed"], 1)
         self.assertAlmostEqual(m["usd"], (10 * 4 + 40 * 5 + 30 * 0.2 + 20 * 20) / 1e6)
 
     def test_reads_omp_with_its_helpers(self):
@@ -81,9 +83,15 @@ class Bench(unittest.TestCase):
         use = lambda model, i, c: {"type": "usage", "model": model, "usage": {"input_tokens": i, "output_tokens": 1, "cached_input_tokens": c}}
         self.put("sessions/teumi/1.jsonl", [{"type": "task", "text": bench.PROMPT[:60]}, use("claude-opus-5-6", 100, 80), use("subagent (delegate: claude-haiku-5-5)", 50, 0),
                                           {"type": "message", "message": {"role": "assistant", "content": "All done.", "tool_calls": [{}, {}]}}, {"type": "turn_trace", "failure_label": "end_turn"}])
-        self.put("sessions/teumi/2.jsonl", [{"type": "task", "text": "help"}, use("claude-haiku-5-5", 50, 0)])
+        self.put("sessions/teumi/2.jsonl", [{"type": "task", "text": "help"}, use("claude-haiku-5-5", 50, 0), {"type": "tool_result", "outcome": {"is_error": True}}])
         m = bench.read_teumi(self.dir)
+        self.assertEqual((m["cache_write"], m["failed"]), (0, 1))
         self.assertEqual((m["input"], m["cache_read"], m["turns"], m["tools"], m["answer"], m["finished"]), (70, 80, 2, 2, "All done.", True))
+
+    def test_a_newer_teumi_logs_its_cache_writes(self):
+        self.put("sessions/teumi/1.jsonl", [{"type": "usage", "model": "claude-opus-5-6", "usage": {"input_tokens": 100, "output_tokens": 1, "cached_input_tokens": 70, "cache_write_input_tokens": 20}}])
+        m = bench.read_teumi(self.dir)
+        self.assertEqual((m["input"], m["cache_write"], m["cache_read"]), (10, 20, 70))
 
     def test_report_counts_only_tasks_everyone_had(self):
         opts = argparse.Namespace(name="rep")
@@ -91,7 +99,7 @@ class Bench(unittest.TestCase):
         bench.write(bench.results_file(opts), "".join(json.dumps(r) + "\n" for r in rows))
         bench.report(opts)
         text = bench.tail(os.path.join(bench.ROOT, "rep", "summary.md"), 10 ** 5)
-        self.assertIn("| oh-my-pi 1.0.0 | 1 of 1 |", text)
+        self.assertIn("| oh-my-pi 1.0.0 | 1 of 1 | 0 | 10 | 9 | 12 | 10k | 500 | not logged | 90% | 0 | $0.02 | 0 |", text)
         self.assertIn("t2 (round 1)", text)
         self.assertNotIn("usage limit", text)
 
@@ -106,7 +114,7 @@ class Bench(unittest.TestCase):
         box = bench.Box("c", app, os.path.join(self.dir, "box.jsonl"))
         try:
             script = os.path.join(self.dir, "box")
-            bench.write(script, bench.BOX % (sys.executable, box.port, box.token))
+            bench.write(script, bench.box_script(self.dir, box.port, box.token))
             run = lambda *a, **kw: subprocess.run([sys.executable, script, *a], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, **kw)
             p = run("sh", "-c", "pwd; echo bad >&2; exit 7", cwd=os.path.join(app, "sub"), stdin=subprocess.DEVNULL)
             self.assertEqual((p.returncode, p.stdout.decode().strip(), p.stderr.decode().strip()), (7, os.path.join(app, "sub"), "bad"))
@@ -117,7 +125,7 @@ class Bench(unittest.TestCase):
             self.assertEqual([bool(x) for x in seen], [True, False, False, False])
             self.assertEqual(run("sh", "-c", "echo $GOFLAGS", cwd=app, env=env, stdin=subprocess.DEVNULL).stdout, b"-v\n")
             wrong = os.path.join(self.dir, "wrong")
-            bench.write(wrong, bench.BOX % (sys.executable, box.port, "guess"))
+            bench.write(wrong, bench.box_script(self.dir, box.port, "guess"))
             self.assertNotEqual(subprocess.run([sys.executable, wrong, "echo", "x"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=app, stdin=subprocess.DEVNULL).returncode, 0)
             mark = os.path.join(app, "late")
             slow = subprocess.Popen([sys.executable, script, "sh", "-c", "sleep 4; touch late"], cwd=app, stdin=subprocess.DEVNULL)
@@ -129,6 +137,71 @@ class Bench(unittest.TestCase):
         finally:
             box.close()
             os.environ["PATH"] = old
+
+    def test_a_hook_gets_this_computers_own_program(self):
+        """A plugin's `python3 ~/.claude/plugins/x/hook.py` went to the container, wasn't there, and blocked every tool."""
+        home = os.path.join(self.dir, "home")
+        run, own, plugin = os.path.join(home, "teumi-bench", "r1"), os.path.join(self.dir, "own"), os.path.join(home, ".claude", "plugins", "p")
+        app, bin_ = os.path.join(run, "app"), os.path.join(run, "bin")
+        for d in (app, bin_, own, plugin):
+            os.makedirs(d)
+        for path, text in ((os.path.join(own, "docker"), FAKE_DOCKER % sys.executable), (os.path.join(own, "node"), "#!/bin/sh\necho own \"$@\"\n")):
+            bench.write(path, text)
+            os.chmod(path, stat.S_IRWXU)
+        for path in (os.path.join(plugin, "hook.js"), os.path.join(app, "x.js")):
+            bench.write(path, "")
+        old = os.environ["PATH"]
+        os.environ.update(PATH=own + os.pathsep + old, TEST_APP=app)
+        box = bench.Box("c", app, os.path.join(run, "box.jsonl"))
+        try:
+            bench.write(os.path.join(bin_, "box"), bench.box_script(run, box.port, box.token, home=home))
+            os.chmod(os.path.join(bin_, "box"), stat.S_IRWXU)
+            os.symlink("box", os.path.join(bin_, "node"))
+
+            def went(words, cwd=app, **env):
+                """Whether `node` ran in the container, and what it said."""
+                before = box.count
+                p = subprocess.run(words, shell=isinstance(words, str), cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=30,
+                                   env=dict(os.environ, PATH=bin_ + os.pathsep + os.environ["PATH"], **env))
+                return box.count > before, p.stdout.decode().strip()
+
+            hook = os.path.join(plugin, "hook.js")
+            for words, kw in ((["node", hook], {}), (["node", "--no-warnings", hook, "a"], {}), ("node hook.js", {"cwd": plugin}),
+                              ("node -e 1", {"CLAUDE_PROJECT_DIR": app}), ("node x.js", {"TEUMI_TOOL_NAME": "bash"})):
+                self.assertEqual(went(words, **kw)[0], False, words)
+                self.assertTrue(went(words, **kw)[1].startswith("own"), words)
+            for words in ("node x.js", "node -e 1", ["node", os.path.join(app, "x.js")], ["node", "/usr/lib/x.js"]):
+                self.assertTrue(went(words)[0], words)
+        finally:
+            box.close()
+            os.environ["PATH"] = old
+
+    def test_an_agents_notes_are_not_part_of_the_change(self):
+        new = lambda p: "diff --git a/%s b/%s\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1 @@\n+diff --git a line of the file\n" % (p, p, p)
+        mine = "diff --git a/.claude/settings.json b/.claude/settings.json\nindex 1..2 100644\n--- a/.claude/settings.json\n+++ b/.claude/settings.json\n@@ -1 +1 @@\n-a\n+b\n"
+        patch = "".join((new("src/a.py"), new(".omc/state/x.json"), mine, new("pkg/.omc/log"), new("docs/omc/x"))).encode()
+        kept = bench.without_state(patch)
+        self.assertEqual(kept.decode(), new("src/a.py") + mine + new("docs/omc/x"))
+        self.assertEqual(bench.patch_size(kept), {"files": 3, "added": 3, "removed": 1})
+        self.assertEqual(bench.without_state(b""), b"")
+
+    def test_again_sets_only_the_named_runs_aside(self):
+        opts = argparse.Namespace(name="again", agent="claude", task="ban,kom", tasks=3, rounds=1, agents=bench.AGENTS)
+        tasks = [{"id": t} for t in ("bandit-x", "kombu-y", "scc-z")]
+        early = dict(outcome="not solved", seconds=50, new=[0, 9], tools=6, failed=6)
+        rows = [row(t["id"], a, **(dict(early) if a == "claude" and t["id"] != "scc-z" else {})) for t in tasks for a in bench.AGENTS]
+        bench.write(bench.results_file(opts), "".join(json.dumps(r) + "\n" for r in rows))
+        folder = os.path.join(bench.ROOT, "again", "r1-bandit-x-claude")
+        bench.write(os.path.join(folder, "answer.md"), "blocked")
+        summary = lambda: bench.report(opts) or bench.tail(os.path.join(bench.ROOT, "again", "summary.md"), 10 ** 5)
+        self.assertIn("- Claude Code on bandit-x (round 1): 0 min, 9 turns, 6 of 6 tool calls failed", summary())
+        with self.assertRaises(SystemExit):
+            bench.again(argparse.Namespace(**dict(vars(opts), task="ban,nothing")), tasks)
+        self.assertEqual(len(list(bench.lines(bench.results_file(opts)))), 9)
+        bench.again(opts, tasks)
+        self.assertEqual(sorted(k[1:] for k, r in bench.results(opts).items() if r["outcome"] in bench.AGAIN), [("bandit-x", "claude"), ("kombu-y", "claude")])
+        self.assertEqual((os.path.exists(folder), os.path.exists(folder + "-aside-1/answer.md")), (False, True))
+        self.assertNotIn("Look at these", summary())
 
     def test_the_mac_fence_reads_right(self):
         was = bench.MAC
