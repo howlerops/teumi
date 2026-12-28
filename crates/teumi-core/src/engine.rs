@@ -551,7 +551,8 @@ fn spec_check_message(dir: &std::path::Path, files: &[(String, String, bool)]) -
          visible tests do not exercise (ordering, ties, error positions and types, limits, \
          round-trips, edge inputs). Assert each in a throwaway script written with bash into \
          {} (outside the repo; never in test dirs), run it, and fix the code for any \
-         failure. Reply with ONE line: `spec checks: N rules, all pass`, or what you fixed.",
+         failure. Run no suite again that passed since the last edit. Reply with ONE line: \
+         `spec checks: N rules, all pass`, or what you fixed.",
         dir.display()
     );
     // A checklist of the files whose doc comments state rules, delegated

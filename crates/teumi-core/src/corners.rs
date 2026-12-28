@@ -251,8 +251,8 @@ pub(crate) fn message(found: &[Corner]) -> String {
     text.push_str(
         "Do properly what the task asked for there. What is right as it is stays: the task asked \
          for it, or there is a good reason. Then check the rest of the original task the same \
-         way, and reply with what you changed and, for what stayed, one sentence that tells the \
-         user why. No recap.",
+         way, without running a suite again that passed since the last edit, and reply with what \
+         you changed and, for what stayed, one sentence that tells the user why. No recap.",
     );
     text
 }
