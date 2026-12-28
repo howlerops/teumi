@@ -2172,7 +2172,7 @@ fn build_agent_opt(
             .unwrap_or_default(),
         secrets: Default::default(),
         pause: Default::default(),
-        keep_warm: None,
+        keep_warm: keep_warm_every(cfg),
         // The session's own budget counts raw tokens and never checks in;
         // its delegated children get both (see `subagent::child_config`).
         weighted_budget: false,
@@ -2418,8 +2418,8 @@ fn build_agent_opt(
                     min_units,
                     agent: teumi_router::pair::PARTNER_AGENT.to_string(),
                 });
-        if pair.keep_warm {
-            engine_config.keep_warm = Some(PAIR_KEEP_WARM_EVERY);
+        if !pair.keep_warm {
+            engine_config.keep_warm = None;
         }
         eprintln!(
             "note: pair mode — lead: {} ({}), partner: {} ({}). Off: --no-pair or [pair] enabled = false",
@@ -3352,11 +3352,17 @@ type SelectorWithFallbacks = (
     Option<Arc<teumi_core::TierFallbacks>>,
 );
 
-/// Pair mode, resolved: `(model, provider)` for the lead and the partner.
-/// How often pair mode replays an Anthropic lead's last request while the
-/// partner works: inside the prompt cache's 5-minute lifetime.
-const PAIR_KEEP_WARM_EVERY: std::time::Duration = std::time::Duration::from_secs(240);
+/// How long after a request the engine sends it again to keep its prompt
+/// cache: a little inside the cache's lifetime. `None` when `[cache]
+/// keep_warm` is off.
+fn keep_warm_every(cfg: &config::Config) -> Option<std::time::Duration> {
+    let cache = cfg.cache.as_ref();
+    let on = cache.and_then(|c| c.keep_warm).unwrap_or(true);
+    let hour = cache.and_then(|c| c.ttl.as_deref()).map(str::trim) == Some("1h");
+    on.then(|| std::time::Duration::from_secs(if hour { 55 * 60 } else { 4 * 60 }))
+}
 
+/// Pair mode, resolved: `(model, provider)` for the lead and the partner.
 #[derive(Debug, Clone, PartialEq)]
 struct PairPlan {
     lead: (String, String),
@@ -5719,6 +5725,27 @@ mod tests {
             ("claude-haiku-5-5".into(), "anthropic".into())
         );
         assert_eq!(plan.partner_max_turns, 80);
+    }
+
+    #[test]
+    fn the_cache_is_kept_warm_a_little_inside_its_lifetime() {
+        let every = |keep_warm: Option<bool>, ttl: Option<&str>| {
+            keep_warm_every(&config::Config {
+                cache: Some(config::CacheConfig {
+                    ttl: ttl.map(String::from),
+                    keep_warm,
+                }),
+                ..Default::default()
+            })
+            .map(|d| d.as_secs())
+        };
+        assert_eq!(
+            keep_warm_every(&config::Config::default()).map(|d| d.as_secs()),
+            Some(240)
+        );
+        assert_eq!(every(None, Some("5m")), Some(240));
+        assert_eq!(every(Some(true), Some("1h")), Some(3300));
+        assert_eq!(every(Some(false), None), None);
     }
 
     #[test]

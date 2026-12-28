@@ -1095,10 +1095,13 @@ against the evidence in this conversation. Your next message REPLACES the \
 run's final answer — correct any mismatch you find and state plainly \
 anything you cannot confirm.";
 
-/// Output-token ask for the compaction (summarizer) call — small by design
-/// (PLAN.md §4.10): a compact state is a few hundred tokens at most, and the
-/// summary is byte-capped again before it is persisted.
-const COMPACTION_MAX_OUTPUT_TOKENS: u32 = 512;
+/// Room for the compact state itself (PLAN.md §4.10): the prompt asks for
+/// 1500 tokens at most, and the summary is byte-capped again before it is
+/// persisted. [`Engine::answer_room`] adds the room to think.
+const COMPACTION_ANSWER_TOKENS: u32 = 3_000;
+
+/// Room to think beside a short answer.
+const THINKING_ROOM_TOKENS: u32 = 16_000;
 
 /// Characters of the task used as the session title.
 const TITLE_MAX_CHARS: usize = 60;
@@ -1242,6 +1245,9 @@ struct RunLoopState {
     /// The provider and request of the latest model turn: what the cache
     /// keep-warm replays while that turn's tools run.
     warm_request: Option<(Arc<dyn ModelProvider>, Arc<TurnRequest>)>,
+    /// The replays of `warm_request`, from the moment it was sent until the
+    /// next one goes out (see [`KeepWarm`]).
+    warm: Option<KeepWarm>,
 }
 
 /// How the ask of a delegated child's limit status turn begins
@@ -1252,9 +1258,17 @@ pub const LIMIT_CHECK_IN_ASK: &str = "[limit check-in] ";
 /// Who serves the prompt cache a keep-warm replay refreshes.
 const KEEP_WARM_PROVIDER: &str = "anthropic";
 
-/// Replays of a turn's request while its tools run (see
-/// [`EngineConfig::keep_warm`]). Dropping it stops the replays, so an
-/// early return or a cancelled run never leaves one behind.
+/// How often one request is replayed at most. A replay reads the prefix for
+/// a tenth to a twentieth of the input price and a lost cache writes it
+/// again for 1.25 times that price, so past a dozen (48 minutes) waiting
+/// on, for a user who is away say, would cost more than the loss.
+const KEEP_WARM_MAX_REPLAYS: usize = 12;
+
+/// Replays of a turn's request from the moment it is sent until the next
+/// one (see [`EngineConfig::keep_warm`]). The provider counts a cache
+/// entry's lifetime from the START of the last request that used it, so a
+/// long answer eats it up just as a long tool does. Dropping it stops the
+/// replays, so an early return or a cancelled run never leaves one behind.
 struct KeepWarm {
     task: tokio::task::JoinHandle<()>,
     spent: Arc<std::sync::Mutex<Vec<Usage>>>,
@@ -1276,7 +1290,7 @@ impl KeepWarm {
         let spent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = Arc::clone(&spent);
         let task = tokio::spawn(async move {
-            loop {
+            for _ in 0..KEEP_WARM_MAX_REPLAYS {
                 tokio::time::sleep(every).await;
                 match provider.turn(Arc::clone(&replay)).await {
                     Ok(response) => {
@@ -1378,6 +1392,7 @@ impl RunLoopState {
             tool_timings: Vec::new(),
             current_plan: None,
             warm_request: None,
+            warm: None,
         }
     }
 }
@@ -1899,9 +1914,7 @@ impl Engine {
             }
 
             // Dispatch the tool calls (gate arming, hook pipeline, result
-            // bookkeeping — see [`Self::dispatch_turn_tools`]). A long
-            // hand-off keeps this turn's prompt cache warm meanwhile.
-            let warm = self.start_keep_warm(&state);
+            // bookkeeping — see [`Self::dispatch_turn_tools`]).
             self.dispatch_turn_tools(
                 session_id,
                 &turn.response.tool_calls,
@@ -1910,9 +1923,6 @@ impl Engine {
                 &mut state,
             )
             .await?;
-            if let Some(warm) = warm {
-                self.charge_keep_warm(session_id, warm, &mut state).await?;
-            }
             self.run_turn_end_hook(
                 session_id,
                 state.turns,
@@ -1942,6 +1952,7 @@ impl Engine {
             }
         }
 
+        self.charge_keep_warm(session_id, &mut state).await?;
         if state.spec_check_sent {
             // The throwaway spec-check script lives outside the workspace;
             // remove it with the run.
@@ -2461,7 +2472,9 @@ impl Engine {
                 uncached_tail,
                 place: Some(state.place()),
             });
+            self.charge_keep_warm(session_id, state).await?;
             state.warm_request = Some((Arc::clone(&provider), Arc::clone(&request)));
+            state.warm = self.start_keep_warm(state);
             tracing::info!(
                 turn = state.turns + 1,
                 provider = provider.id(),
@@ -2590,8 +2603,8 @@ impl Engine {
     /// (concurrently when all read-only), and bookkeep each result —
     /// delegated spend, `ToolResult` events, transcript tool messages,
     /// memory hits, verify evidence.
-    /// Start the cache keep-warm for the tools about to run, when it is on
-    /// and the turn's provider keeps a prompt cache.
+    /// Start the cache keep-warm for the request about to be sent, when it
+    /// is on and the turn's provider keeps a prompt cache.
     fn start_keep_warm(&self, state: &RunLoopState) -> Option<KeepWarm> {
         let every = self.config.keep_warm.filter(|d| !d.is_zero())?;
         let (provider, request) = state.warm_request.as_ref()?;
@@ -2604,9 +2617,11 @@ impl Engine {
     async fn charge_keep_warm(
         &self,
         session_id: SessionId,
-        warm: KeepWarm,
         state: &mut RunLoopState,
     ) -> Result<()> {
+        let Some(warm) = state.warm.take() else {
+            return Ok(());
+        };
         let (model, spent) = warm.stop();
         for usage in spent {
             state.governor.feed_turn(usage);
@@ -3178,6 +3193,15 @@ impl Engine {
                     .filter(|cap| *cap > 0)
             })
             .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+    }
+
+    /// `max_tokens` for a request beside the turns that wants a short answer
+    /// of `answer` tokens. A model that always thinks counts its thinking
+    /// against the same limit, and with no room for it the answer comes back
+    /// empty or cut off, without an error. The prompt is what keeps the
+    /// answer short.
+    pub(crate) fn answer_room(&self, model: &str, answer: u32) -> u32 {
+        (answer + THINKING_ROOM_TOKENS).min(self.output_cap(model))
     }
 
     /// Cost of one turn in USD from provider-reported usage and the injected
@@ -6093,7 +6117,7 @@ impl Engine {
             system: compact::summarizer_prompt_for(focus),
             messages: vec![Message::user(older_text.as_str())],
             tools: Vec::new(),
-            max_tokens: COMPACTION_MAX_OUTPUT_TOKENS,
+            max_tokens: self.answer_room(&model, COMPACTION_ANSWER_TOKENS),
             // Summarizer stays on the provider default (H7a).
             effort: None,
             reasoning_summary: false,
@@ -6109,8 +6133,15 @@ impl Engine {
         let response = turn_unobserved(&provider, request).await?;
 
         // Cap the summary before it is persisted (char boundary + marker).
-        let summary =
-            compact::cap_summary(&response.text, self.config.compaction.summary_max_bytes);
+        // An empty one would leave the model with nothing of its earlier
+        // work, so the end of that work stands in for it.
+        let max_bytes = self.config.compaction.summary_max_bytes;
+        let summary = if response.text.trim().is_empty() {
+            tracing::warn!(session = %session_id, "the compaction came back empty; keeping the end of the older transcript");
+            compact::stand_in_summary(task, &older_text, max_bytes)
+        } else {
+            compact::cap_summary(&response.text, max_bytes)
+        };
 
         self.store
             .append(
@@ -7709,6 +7740,8 @@ mod tests {
     /// request is a keep-warm replay and reads the cache.
     struct CachingProvider {
         id: &'static str,
+        /// How long the first answer takes.
+        thinks: std::time::Duration,
         calls: std::sync::Mutex<Vec<u32>>,
     }
     #[async_trait]
@@ -7717,9 +7750,11 @@ mod tests {
             self.id
         }
         async fn turn(&self, req: Arc<TurnRequest>) -> Result<TurnResponse> {
-            let mut calls = self.calls.lock().unwrap();
-            calls.push(req.max_tokens);
-            let main_turns = calls.iter().filter(|m| **m > 1).count();
+            let main_turns = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(req.max_tokens);
+                calls.iter().filter(|m| **m > 1).count()
+            };
             if req.max_tokens == 1 {
                 return Ok(TurnResponse {
                     text: String::new(),
@@ -7734,6 +7769,7 @@ mod tests {
                 });
             }
             Ok(if main_turns == 1 {
+                tokio::time::sleep(self.thinks).await;
                 call("slow")
             } else {
                 TurnResponse {
@@ -7747,12 +7783,18 @@ mod tests {
         }
     }
 
-    async fn run_with_keep_warm(id: &'static str) -> (Vec<u32>, Vec<SessionEvent>) {
+    /// The tool of the run takes 150 ms.
+    async fn run_with_keep_warm(
+        id: &'static str,
+        every_ms: u64,
+        thinks_ms: u64,
+    ) -> (Vec<u32>, Vec<SessionEvent>) {
         use crate::SessionStore;
         use std::collections::HashMap;
         let store = Arc::new(crate::testing::InMemoryStore::default());
         let provider = Arc::new(CachingProvider {
             id,
+            thinks: std::time::Duration::from_millis(thinks_ms),
             calls: Default::default(),
         });
         let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
@@ -7765,7 +7807,7 @@ mod tests {
             tools: Arc::new(tools),
             store: store.clone(),
             config: EngineConfig {
-                keep_warm: Some(std::time::Duration::from_millis(40)),
+                keep_warm: Some(std::time::Duration::from_millis(every_ms)),
                 approvals: crate::ApprovalPolicy {
                     mode: ApprovalMode::ApproveAll,
                     ..crate::ApprovalPolicy::default()
@@ -7781,7 +7823,7 @@ mod tests {
 
     #[tokio::test]
     async fn keep_warm_replays_the_lead_request_while_a_tool_runs() {
-        let (calls, events) = run_with_keep_warm("anthropic").await;
+        let (calls, events) = run_with_keep_warm("anthropic", 40, 0).await;
         let replays = calls.iter().filter(|m| **m == 1).count();
         assert!(replays >= 1, "replays every 40ms for 150ms: {calls:?}");
         assert_eq!(
@@ -7800,8 +7842,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keep_warm_counts_from_the_request_and_covers_a_long_answer() {
+        // The cache lives from the start of the request: 150 ms of answer
+        // and 150 ms of tool are over an interval of 220 ms, though neither
+        // is by itself.
+        let (calls, events) = run_with_keep_warm("anthropic", 220, 150).await;
+        assert_eq!(calls.iter().filter(|m| **m == 1).count(), 1, "{calls:?}");
+        // Also when the answer alone takes that long.
+        let (calls, _) = run_with_keep_warm("anthropic", 100, 250).await;
+        assert!(calls[1] == 1, "during the answer: {calls:?}");
+        let charged = events
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::Usage { usage, .. } if usage.cached_input_tokens == 1_000))
+            .count();
+        assert_eq!(charged, 1);
+    }
+
+    #[tokio::test]
+    async fn keep_warm_gives_up_when_waiting_costs_more_than_the_cache() {
+        let (calls, _) = run_with_keep_warm("anthropic", 5, 0).await;
+        let replays = calls.iter().filter(|m| **m == 1).count();
+        assert!(replays <= KEEP_WARM_MAX_REPLAYS, "{replays}");
+    }
+
+    #[tokio::test]
     async fn keep_warm_skips_providers_without_a_prompt_cache() {
-        let (calls, _) = run_with_keep_warm("openai-compat").await;
+        let (calls, _) = run_with_keep_warm("openai-compat", 40, 100).await;
         assert!(calls.iter().all(|m| *m > 1), "{calls:?}");
     }
 

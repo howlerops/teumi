@@ -175,10 +175,16 @@ fn env_file_for(
     config_dir: Option<String>,
     home: Option<std::ffi::OsString>,
 ) -> std::io::Result<std::path::PathBuf> {
-    // Same convention as `teumi-cli::config::config_path`: the variable
-    // names the config DIRECTORY. An empty value means unset.
-    if let Some(dir) = config_dir.filter(|dir| !dir.is_empty()) {
-        return Ok(std::path::PathBuf::from(dir).join("env"));
+    // The variable names the config DIRECTORY; an empty value means unset.
+    // It may also name a TOML file, which `teumi-cli::config` lays over the
+    // usual config: the saved keys are then where they always are, not in
+    // `my.toml/env`.
+    let dir = config_dir
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|path| !(path.extension().is_some_and(|e| e == "toml") || path.is_file()));
+    if let Some(dir) = dir {
+        return Ok(dir.join("env"));
     }
     // No HOME (a bare service environment) must not fall back to the
     // current directory: keys would land in whatever folder the process
@@ -1294,6 +1300,16 @@ mod tests {
         let path = env_file_for(None, Some(home.path().into())).unwrap();
         assert!(path.starts_with(home.path()), "{}", path.display());
         assert_eq!(path.file_name().unwrap(), "env");
+        // A TOML file is an overlay, not a directory: the saved keys stay
+        // where they are.
+        let file = home.path().join("settings");
+        std::fs::write(&file, "").unwrap();
+        for overlay in ["/srv/my.toml".to_string(), file.display().to_string()] {
+            assert_eq!(
+                env_file_for(Some(overlay), Some(home.path().into())).unwrap(),
+                path
+            );
+        }
     }
 
     #[test]

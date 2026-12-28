@@ -804,7 +804,7 @@ impl Default for CompactionPolicy {
             threshold_frac: 0.8,
             min_interval_turns: 4,
             tail_messages: 6,
-            summary_max_bytes: 2048,
+            summary_max_bytes: 8192,
             bitmap_compaction: true,
         }
     }
@@ -1510,12 +1510,13 @@ pub struct EngineConfig {
     /// inherit it. Not sent on compaction, reviewer or router/judge requests.
     /// Changes the displayed thinking only, never billing.
     pub reasoning_summary: bool,
-    /// Cache keep-warm (pair mode; default `None` = off). While a turn's
-    /// tools run longer than this, the engine sends the turn's request
-    /// again with `max_tokens: 1` once per interval, so the provider's
-    /// prompt cache outlives a long hand-off. Anthropic only: other
-    /// providers keep no cache this would refresh. Sub-agents never
-    /// inherit it.
+    /// Cache keep-warm (default `None` = off; the binary turns it on). When
+    /// this long has passed since a turn's request was sent and the next one
+    /// has not gone out, because the answer or its tools take long, the
+    /// engine sends the request again with `max_tokens: 1`, once per
+    /// interval, so the provider's prompt cache is still there. Anthropic
+    /// only: other providers keep no cache this would refresh. Sub-agents
+    /// never inherit it.
     pub keep_warm: Option<std::time::Duration>,
     /// Count `max_total_tokens` by price weight (cache reads x0.1, output
     /// x5; see [`budget::cost_weighted_tokens`]) instead of raw tokens.

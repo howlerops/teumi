@@ -510,8 +510,7 @@ pub struct PairConfig {
     /// Partner instances of one `tasks` batch that run at once (default 4,
     /// 1 to 8). A batch always runs on fresh sessions, side by side.
     pub max_parallel: Option<usize>,
-    /// While the partner works, replay an Anthropic lead's last request
-    /// every 4 minutes so its prompt cache stays warm (default `true`).
+    /// `false` turns `[cache] keep_warm` off in pair mode (default `true`).
     pub keep_warm: Option<bool>,
     /// Delegation policy: `auto` (default in pair mode: after a turn whose
     /// test output shows at least `auto_min_units` separately failing test
@@ -558,10 +557,14 @@ pub struct CompactionConfig {
     pub bitmap_compaction: Option<bool>,
 }
 
-/// `[cache]` section: Anthropic prompt-cache TTL, `"5m"` (default) or `"1h"`.
+/// `[cache]` section: the Anthropic prompt cache.
 #[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
 pub struct CacheConfig {
+    /// `"5m"` (default) or `"1h"`.
     pub ttl: Option<String>,
+    /// Send a request again shortly before its cache would expire, when the
+    /// answer or its tools take that long (default `true`).
+    pub keep_warm: Option<bool>,
 }
 
 /// `[tools]` section.

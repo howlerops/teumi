@@ -24,7 +24,7 @@ const MAX_FILES: usize = 100;
 const MAX_FILE_BYTES: usize = 8 * 1024;
 /// Memory a compiled pattern may take.
 const MAX_PATTERN_BYTES: usize = 1 << 20;
-/// Room for a drafted rule (and for thinking about it).
+/// Room for a drafted rule.
 const DRAFT_MAX_OUTPUT_TOKENS: u32 = 2_000;
 /// The user's own rules, as shown.
 pub const PERSONAL: &str = "~/.teumi/rules";
