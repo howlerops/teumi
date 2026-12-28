@@ -221,7 +221,9 @@ fn summarized_images(older: &[SessionEvent]) -> Vec<crate::Attachment> {
                 unanswered += 1;
             }
             SessionEvent::UserShell { .. } => unanswered += 1,
-            SessionEvent::Message { message, .. } if message.role == Role::User => unanswered += 1,
+            SessionEvent::Message { message, .. } if message.role == Role::User => {
+                unanswered += usize::from(!teumi_types::is_plan_note(&message.content));
+            }
             _ => unanswered = 0,
         }
     }
@@ -292,6 +294,9 @@ pub(crate) fn limit_images(messages: &mut [Message], model: &str, own_images: bo
     for message in messages.iter_mut().rev() {
         if message.role != Role::User {
             unanswered = 0;
+            continue;
+        }
+        if teumi_types::is_plan_note(&message.content) {
             continue;
         }
         // The compact state's pictures were looked at when it was built.
@@ -430,11 +435,26 @@ fn is_gated(name: &str) -> bool {
 const PLAN_PHASE_REFUSAL: &str =
     "plan phase: read-only. Explore with read/grep/glob, then record the plan with the plan tool and stop.";
 
-/// The transient per-turn plan message (H2a), built into the TurnRequest
-/// only: `Current plan:` plus one `[status] text` line per item (with the
-/// done criteria when present), then the phase line in Plan phase. `None`
-/// when there is nothing to say (Build phase with no plan).
-fn plan_tail_message(phase: Phase, plan: Option<&[teumi_types::PlanItem]>) -> Option<Message> {
+/// How the phase line reads in Plan phase, with a plan and without one, and
+/// how it reads after that phase is over.
+const PLAN_PHASE_LINE: &str = "Phase: plan (read-only).";
+const PLAN_PHASE_ASK: &str =
+    "This session is in plan phase (read-only) and must end by recording a plan \
+     with the plan tool.";
+const BUILD_PHASE_LINE: &str = "Phase: build (the read-only plan phase is over).";
+
+/// After this many turns the model is shown an unchanged plan again.
+const PLAN_REPEAT_TURNS: usize = 12;
+
+/// The plan as the model is shown it (H2a): `Current plan:` plus one
+/// `[status] text` line per item (with the done criteria when present), then
+/// the phase line in Plan phase, or after it (`planned`). `None` when there
+/// is nothing to say (Build phase with no plan).
+fn plan_note(
+    phase: Phase,
+    planned: bool,
+    plan: Option<&[teumi_types::PlanItem]>,
+) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
     let has_plan = plan.is_some_and(|items| !items.is_empty());
     if let Some(items) = plan.filter(|items| !items.is_empty()) {
@@ -449,20 +469,14 @@ fn plan_tail_message(phase: Phase, plan: Option<&[teumi_types::PlanItem]>) -> Op
     }
     if phase == Phase::Plan {
         if has_plan {
-            lines.push("Phase: plan (read-only).".to_string());
+            lines.push(PLAN_PHASE_LINE.to_string());
         } else {
-            lines.push(
-                "This session is in plan phase (read-only) and must end by recording a plan \
-                 with the plan tool."
-                    .to_string(),
-            );
+            lines.push(PLAN_PHASE_ASK.to_string());
         }
+    } else if planned {
+        lines.push(BUILD_PHASE_LINE.to_string());
     }
-    if lines.is_empty() {
-        None
-    } else {
-        Some(Message::user(lines.join("\n")))
-    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// Byte cap for a user-issued command's output kept in the transcript. The
@@ -1240,7 +1254,7 @@ struct RunLoopState {
     tool_timings: Vec<teumi_types::ToolTiming>,
     /// The run's current plan (H2a): the latest `Plan` event, loaded at run
     /// start and refreshed after any turn whose tools included `plan`. It
-    /// feeds the transient per-turn tail message only, never the transcript.
+    /// feeds [`Engine::show_plan`].
     current_plan: Option<Vec<teumi_types::PlanItem>>,
     /// The provider and request of the latest model turn: what the cache
     /// keep-warm replays while that turn's tools run.
@@ -1679,6 +1693,8 @@ impl Engine {
             let output_capped = turn.response.stop_reason == StopReason::MaxTokens;
             if output_capped {
                 turn.response.tool_calls.clear();
+                // A thinking block may be what was cut off.
+                turn.response.provider_blocks.clear();
                 if turn.response.text.trim().is_empty() {
                     // Never an empty assistant message: providers refuse
                     // one, and an empty final answer would hide the cause.
@@ -2024,7 +2040,7 @@ impl Engine {
                 budget_remaining_usd: None,
             }))?,
         };
-        let (messages, uncached_tail) = self.turn_messages(state, &model);
+        let messages = self.turn_messages(state, &model);
         let request = Arc::new(TurnRequest {
             model: model.clone(),
             system: system.to_string(),
@@ -2037,7 +2053,7 @@ impl Engine {
             max_tokens: self.output_cap(&model),
             effort: self.config.effort(),
             reasoning_summary: self.config.reasoning_summary,
-            uncached_tail,
+            uncached_tail: 0,
             place: Some(state.place()),
         });
         let response = match provider.turn(request).await {
@@ -2135,25 +2151,50 @@ impl Engine {
         Ok(latest_plan(&events).filter(|items| !items.is_empty()))
     }
 
-    /// The messages for one model turn (H2a): the transcript plus, when
-    /// there is a plan or the run is in Plan phase, the transient tail
-    /// message. The tail lives only in the request; the transcript and the
-    /// persisted log never see it.
-    ///
-    /// Returns the messages and how many of them at the end are
-    /// request-only ([`TurnRequest::uncached_tail`]).
-    fn turn_messages(&self, state: &RunLoopState, model: &str) -> (Vec<Message>, usize) {
+    /// The messages for one model turn: the transcript, which only grows.
+    /// What has to reach the model beside it is appended to it first
+    /// ([`Self::show_plan`]), never put into one request and left out of the
+    /// next: Claude's thinking is bound to the exact conversation before it,
+    /// and each block written after such a passing message would be refused
+    /// or dropped as soon as the message is gone.
+    fn turn_messages(&self, state: &RunLoopState, model: &str) -> Vec<Message> {
         let mut messages = state.transcript.clone();
         limit_images(&mut messages, model, state.own_images);
-        let mut transient = 0;
-        let plan = plan_tail_message(self.config.phase(), state.current_plan.as_deref());
-        let plan = plan.map(|message| message.content);
+        messages
+    }
+
+    /// Show the model its plan (H2a), the phase and the MCP servers still
+    /// starting: one user message at the end of the conversation, whenever
+    /// that text differs from what it was last shown, and again after
+    /// [`PLAN_REPEAT_TURNS`] turns so that a long run keeps it in view.
+    /// What it was last shown is read from the transcript itself, so a
+    /// resumed, rewound or compacted session needs no bookkeeping.
+    async fn show_plan(&self, session_id: SessionId, state: &mut RunLoopState) -> Result<()> {
+        let planned = state.transcript.iter().any(|m| {
+            m.role == Role::User
+                && teumi_types::is_plan_note(&m.content)
+                && (m.content.contains(PLAN_PHASE_LINE) || m.content.contains(PLAN_PHASE_ASK))
+        });
+        let plan = plan_note(self.config.phase(), planned, state.current_plan.as_deref());
         let lines: Vec<String> = plan.into_iter().chain(self.starting_servers()).collect();
-        if !lines.is_empty() {
-            messages.push(Message::user(lines.join("\n")));
-            transient = 1;
+        if lines.is_empty() {
+            return Ok(());
         }
-        (messages, transient)
+        let text = lines.join("\n");
+        let mut turns = 0;
+        for message in state.transcript.iter().rev() {
+            match message.role {
+                Role::Assistant => turns += 1,
+                Role::User if teumi_types::is_plan_note(&message.content) => {
+                    if message.content == text && turns < PLAN_REPEAT_TURNS {
+                        return Ok(());
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        self.push_harness_message(session_id, text, state).await
     }
 
     /// What the model is told while MCP servers are still starting, so that it
@@ -2460,7 +2501,8 @@ impl Engine {
 
             // Shared by Arc: retries/escalation re-send it without
             // re-cloning the transcript.
-            let (messages, uncached_tail) = self.turn_messages(state, &model);
+            self.show_plan(session_id, state).await?;
+            let messages = self.turn_messages(state, &model);
             let request = std::sync::Arc::new(TurnRequest {
                 model: model.clone(),
                 system: system.to_string(),
@@ -2469,7 +2511,7 @@ impl Engine {
                 max_tokens: self.output_cap(&model),
                 effort: self.config.effort(),
                 reasoning_summary: self.config.reasoning_summary,
-                uncached_tail,
+                uncached_tail: 0,
                 place: Some(state.place()),
             });
             self.charge_keep_warm(session_id, state).await?;
@@ -5887,7 +5929,7 @@ impl Engine {
             .await?;
         state.transcript.push(handoff);
 
-        let (messages, uncached_tail) = self.turn_messages(state, &model);
+        let messages = self.turn_messages(state, &model);
         let request = std::sync::Arc::new(TurnRequest {
             model: model.clone(),
             system: format!("{system}{ESCALATION_SYSTEM_ADDENDUM}"),
@@ -5898,7 +5940,7 @@ impl Engine {
             max_tokens: self.output_cap(&model),
             effort: self.config.effort(),
             reasoning_summary: self.config.reasoning_summary,
-            uncached_tail,
+            uncached_tail: 0,
             place: Some(state.place()),
         });
         tracing::info!(
@@ -9428,82 +9470,108 @@ mod tests {
     }
 
     #[test]
-    fn plan_tail_message_shapes() {
+    fn plan_note_shapes() {
         let items = plan_items();
-        let plan_with = plan_tail_message(Phase::Plan, Some(&items)).unwrap();
-        assert_eq!(plan_with.content, PLAN_TAIL);
-        let build_with = plan_tail_message(Phase::Build, Some(&items)).unwrap();
+        let with = |phase, planned| plan_note(phase, planned, Some(&items)).unwrap();
+        assert_eq!(with(Phase::Plan, false), PLAN_TAIL);
+        let bare = PLAN_TAIL.replace("\nPhase: plan (read-only).", "");
+        assert_eq!(with(Phase::Build, false), bare);
         assert_eq!(
-            build_with.content,
-            PLAN_TAIL.replace("\nPhase: plan (read-only).", "")
+            with(Phase::Build, true),
+            format!("{bare}\n{BUILD_PHASE_LINE}")
         );
-        let plan_none = plan_tail_message(Phase::Plan, None).unwrap();
         assert_eq!(
-            plan_none.content,
+            plan_note(Phase::Plan, false, None).unwrap(),
             "This session is in plan phase (read-only) and must end by recording a plan with the plan tool."
         );
-        assert!(plan_tail_message(Phase::Build, None).is_none());
-        assert!(plan_tail_message(Phase::Build, Some(&[])).is_none());
+        assert_eq!(
+            plan_note(Phase::Build, true, None).unwrap(),
+            BUILD_PHASE_LINE
+        );
+        assert!(plan_note(Phase::Build, false, None).is_none());
+        assert!(plan_note(Phase::Build, false, Some(&[])).is_none());
+        // Clients know every shape for a note of ours.
+        for (phase, planned, plan) in [
+            (Phase::Plan, false, None),
+            (Phase::Plan, false, Some(items.as_slice())),
+            (Phase::Build, true, None),
+        ] {
+            let note = plan_note(phase, planned, plan).unwrap();
+            assert!(teumi_types::is_plan_note(&note), "{note}");
+        }
     }
 
+    /// Claude's thinking is bound to the conversation before it, so a
+    /// request must carry the one before it unchanged and only add to it:
+    /// over a plan that changes, a resume and a change of phase.
     #[tokio::test]
-    async fn plan_tail_is_transient_and_refreshed_after_a_plan_write() {
+    async fn a_conversation_with_a_plan_only_grows() {
         use std::collections::HashMap;
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(PlanWriteTool));
         let mock = Arc::new(crate::testing::MockProvider::with_script(vec![
             call("plan"),
-            text("done"),
+            call("plan"),
+            text("planned"),
+            text("built"),
         ]));
         let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
         providers.insert("mock".into(), Arc::clone(&mock) as Arc<dyn ModelProvider>);
-        let engine = Engine {
+        let mut engine = Engine {
             selector: Arc::new(crate::testing::StaticSelector::new("m", "mock")),
             providers,
             tools: Arc::new(registry),
             store: Arc::new(crate::testing::InMemoryStore::default()),
             config: plan_config(crate::ApprovalPolicy::default()),
         };
-        let summary = engine.run_task("ship it").await.unwrap();
-        assert_eq!(summary.turns, 2);
+        let session = engine.run_task("ship it").await.unwrap().session_id;
+        engine.config.phase = Phase::Build;
+        engine.config.live = Default::default();
+        engine.run_task_resuming(session, "go").await.unwrap();
 
         let requests = mock.requests();
-        assert_eq!(requests.len(), 2);
-        // Turn 1: no plan yet, so the tail only states the phase; the
-        // request is the task plus that tail.
-        let first = &requests[0].messages;
-        assert_eq!(first.len(), 2);
-        assert_eq!(
-            first.last().unwrap().content,
-            "This session is in plan phase (read-only) and must end by recording a plan with the plan tool."
-        );
-        // Turn 2: the plan written during turn 1 is in the tail, last.
-        let second = &requests[1].messages;
-        assert_eq!(second.len(), 4, "task, plan call, plan result, tail");
-        assert_eq!(second.last().unwrap().content, PLAN_TAIL);
-        // Both requests say the tail is request-only, so a prompt cache
-        // breakpoint stays before it.
-        assert!(requests.iter().all(|r| r.uncached_tail == 1));
-
-        // The tail is never persisted: no event carries it.
-        let session = engine.store.list().await.unwrap()[0].id;
-        let events = engine.store.load(session).await.unwrap();
-        let dump = format!("{events:?}");
-        assert!(!dump.contains("Current plan:"), "tail leaked into the log");
-        assert!(
-            !dump.contains("plan phase (read-only)"),
-            "tail leaked into the log"
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, SessionEvent::Plan { .. })),
-            "the plan itself is recorded"
-        );
+        assert_eq!(requests.len(), 4);
+        let said = |r: &TurnRequest| -> Vec<String> {
+            r.messages.iter().map(|m| format!("{m:?}")).collect()
+        };
+        for pair in requests.windows(2) {
+            let (before, after) = (said(&pair[0]), said(&pair[1]));
+            assert_eq!(before[..], after[..before.len()]);
+        }
+        let notes = |r: &TurnRequest| -> Vec<String> {
+            let notes = r.messages.iter().map(|m| m.content.clone());
+            notes.filter(|c| teumi_types::is_plan_note(c)).collect()
+        };
+        // The phase, then the plan once: the second write changed nothing.
+        assert_eq!(notes(&requests[0]).len(), 1);
+        assert_eq!(notes(&requests[1])[1..], [PLAN_TAIL.to_string()]);
+        assert_eq!(requests[1].messages.last().unwrap().content, PLAN_TAIL);
+        assert_eq!(notes(&requests[2]).len(), 2);
+        // The read-only phase it was told of is over, and it is told that.
+        let last = notes(&requests[3]).pop().unwrap();
+        assert!(last.ends_with(BUILD_PHASE_LINE), "{last}");
     }
 
     #[tokio::test]
-    async fn resumed_run_gets_the_plan_tail_not_a_transcript_copy() {
+    async fn a_long_run_is_shown_its_plan_again() {
+        let engine = admission_engine(EngineConfig::default());
+        let session = engine.store.create_session("long").await.unwrap().id;
+        let mut state = RunLoopState::new(vec![Message::user("go")], 1_000);
+        state.current_plan = Some(plan_items());
+        let mut shown = Vec::new();
+        for turn in 0..=PLAN_REPEAT_TURNS {
+            let before = state.transcript.len();
+            engine.show_plan(session, &mut state).await.unwrap();
+            if state.transcript.len() > before {
+                shown.push(turn);
+            }
+            state.transcript.push(Message::assistant("working"));
+        }
+        assert_eq!(shown, [0, PLAN_REPEAT_TURNS]);
+    }
+
+    #[tokio::test]
+    async fn resumed_run_is_shown_its_plan_once() {
         let mock = Arc::new(crate::testing::MockProvider::with_script(vec![text(
             "continued",
         )]));
@@ -9546,8 +9614,7 @@ mod tests {
 
         let requests = mock.requests();
         let messages = &requests[0].messages;
-        // Task, the new task, and exactly one plan tail: the plan is not
-        // also replayed as a transcript message.
+        // Task, the new task, and the plan once.
         assert_eq!(messages.len(), 3);
         assert_eq!(
             messages.last().unwrap().content,

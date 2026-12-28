@@ -638,6 +638,11 @@ tunnel, and refused on a share link.
   500 characters.
 - `Notify` on an attached client: an alert when the user is away (the
   terminal), unless it is about a sub-agent. Clients on the web use push.
+- A user `Message` event that begins with one of
+  `teumi_types::PLAN_NOTE_PREFIXES` (`Current plan:` and the like) is the
+  harness showing the model its plan, the phase or the MCP servers still
+  starting. Clients leave it out: the `Plan` event before it has the plan. An
+  older client shows it as a harness note.
 - A `Task` event that begins with `[retry]` (`/retry`) shows as a harness
   note, like `[background command`.
 

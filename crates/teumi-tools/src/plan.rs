@@ -4,8 +4,8 @@
 //! [`SessionEvent::Plan`] to the session log (a full replacement — the
 //! plan is a value, not a diff), so:
 //! - every client renders the plan from the replay (checkbox rows),
-//! - the context builder re-injects the latest plan each turn (the
-//!   stays-on-track mechanism),
+//! - the engine shows the model the plan again after each change and now
+//!   and then in a long run (the stays-on-track mechanism),
 //! - the log becomes the evidence trail for post-run review.
 //!
 //! Requires `ctx.session_id` (the engine supplies it); without a session
@@ -35,7 +35,7 @@ impl Tool for PlanTool {
                           with MEASURABLE done criteria and keep their statuses current. Call \
                           `set` first for any multi-step goal (one call replaces the whole \
                           plan), then `update` as work completes. Statuses: pending / active \
-                          / done / blocked. The plan is re-shown to you every turn and is \
+                          / done / blocked. The plan is shown to you again when it changes and is \
                           rendered to the user; done criteria must be objectively checkable. Keep it \
                           truthful."
                 .to_string(),

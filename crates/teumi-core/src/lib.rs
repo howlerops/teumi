@@ -379,12 +379,13 @@ pub struct TurnRequest {
     pub effort: Option<Effort>,
     /// Ask the provider for a readable reasoning summary (default `false`).
     /// Only a provider that supports it acts on this (Anthropic, for the
-    /// models in its supported table); every other provider ignores it, and
-    /// `false` keeps the request bytes identical to a build without it.
-    /// Display visibility only: it does not change billing or behaviour.
+    /// models in its supported table); every other provider ignores it.
+    /// Display visibility only: it does not change billing or behaviour, and
+    /// a model gets its own reasoning back without it too, where its
+    /// provider asks for that.
     pub reasoning_summary: bool,
-    /// How many trailing `messages` exist only in this request (the
-    /// per-turn plan message): the next turn will not repeat them. A
+    /// How many trailing `messages` exist only in this request (a side
+    /// question): the next turn will not repeat them. A
     /// provider with a prompt cache puts its conversation breakpoint just
     /// before them, so the next turn can read the conversation from cache.
     /// `0` = every message is part of the conversation.

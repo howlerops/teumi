@@ -307,10 +307,12 @@ fn a_task_sent_before_a_server_is_ready_gets_its_tools_while_it_runs() {
     let first = asked[0]["messages"].to_string();
     assert!(first.contains("still starting: hung, slow"), "{first}");
     assert!(has_tool(&asked[1]), "{}", asked[1]);
-    // What was told on the way is not kept in the conversation.
+    // What was told on the way stays where it was said, and what holds now
+    // comes after it.
     let last = asked.last().unwrap()["messages"].to_string();
-    assert!(last.contains("still starting: hung."), "{last}");
-    assert!(!last.contains("still starting: hung, slow. "), "{last}");
+    let before = last.find("still starting: hung, slow. ").expect(&last);
+    let now = last.rfind("still starting: hung. ").expect(&last);
+    assert!(before < now, "{last}");
 }
 
 /// `--no-mcp`: nothing of the user's starts, in a one-shot run and in the app,
