@@ -1963,6 +1963,7 @@ version = "0.1.20"
 dependencies = [
  "anyhow",
  "async-trait",
+ "futures",
  "ignore",
  "libc",
  "regex",

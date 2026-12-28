@@ -587,8 +587,9 @@ new binaries) so that an installed `modron upgrade` keeps working;
 
 ## 13. Background shell commands (additive)
 
-A `bash` call with `background: true`, or one that outlives its `timeout_ms`,
-runs on beside the agent. The session's list is one value, always sent whole:
+A `bash` call with `background: true`, one that outlives its `timeout_ms`, or one
+that goes silent (a minute without output or CPU use, five without output) runs
+on beside the agent. The session's list is one value, always sent whole:
 
 ```
 {"type":"jobs_changed","jobs":[{"id":"bg1","command":"cargo test",

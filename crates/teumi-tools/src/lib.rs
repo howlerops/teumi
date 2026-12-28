@@ -19,6 +19,7 @@
 //!   metadata calls is accepted for MVP.
 
 mod bash;
+mod bash_wait;
 mod board;
 mod common;
 pub use common::is_inside;
@@ -40,6 +41,7 @@ mod lsp;
 mod memory_search;
 mod minify;
 mod plan;
+mod proc_watch;
 mod read;
 pub mod reduce;
 mod remember;

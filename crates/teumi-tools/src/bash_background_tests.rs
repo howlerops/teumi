@@ -164,3 +164,88 @@ async fn without_a_session_there_is_no_background() {
         "{out:?}"
     );
 }
+
+/// A command that hangs without a word: it waits for a line that never comes.
+#[cfg(unix)]
+const HANGS: &str = "echo before; mkfifo pipe && read line < pipe | tail -3";
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_that_hangs_is_given_back_long_before_its_time_is_up() {
+    let dir = tempdir().unwrap();
+    let (ctx, session) = ctx(dir.path());
+    let started = std::time::Instant::now();
+    let out = bash(&ctx, json!({"command": HANGS, "timeout_ms": 600_000})).await;
+    assert!(started.elapsed() < Duration::from_secs(30), "{out:?}");
+    assert!(
+        !out.is_error && out.content.starts_with("before"),
+        "{out:?}"
+    );
+    assert!(out.content.contains("used no CPU for"), "{out:?}");
+    assert!(out.content.contains("run `wait bg1`"), "{out:?}");
+    assert!(
+        out.content.contains("Running in it now:\n- pid "),
+        "{out:?}"
+    );
+    assert_eq!(jobs::running(session).len(), 1, "it is not killed");
+
+    // Told once: asked to wait all the same, it does.
+    let args = json!({"command": "wait bg1", "timeout_ms": 4_000});
+    let out = bash(&ctx, args).await;
+    assert!(out.content.starts_with("still running after 4 s:\nbg1"));
+    jobs::forget(session);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_silent_command_at_work_and_one_that_sleeps_run_on() {
+    let dir = tempdir().unwrap();
+    let (ctx, session) = ctx(dir.path());
+    // Silent, idle to the eye, and longer than what counts as stuck.
+    let out = bash(&ctx, json!({"command": "sleep 3; echo done"})).await;
+    assert!(out.content.contains("exit code: 0"), "{out:?}");
+    // Busy for less than what counts as silent for too long.
+    let busy = "end=$(($(date +%s) + 3)); while [ $(date +%s) -lt $end ]; do :; done; echo done";
+    let out = bash(&ctx, json!({"command": busy})).await;
+    assert!(out.content.contains("exit code: 0"), "{out:?}");
+    // And for longer.
+    let out = bash(&ctx, json!({"command": "while :; do :; done"})).await;
+    assert!(out.content.contains("at work, but silent for"), "{out:?}");
+    jobs::forget(session);
+}
+
+#[tokio::test]
+async fn wait_returns_when_the_commands_have_ended() {
+    let dir = tempdir().unwrap();
+    let (ctx, session) = ctx(dir.path());
+    for secs in ["1", "2"] {
+        let command = format!("sleep {secs}; echo {secs}");
+        bash(&ctx, json!({"command": command, "background": true})).await;
+    }
+    let started = std::time::Instant::now();
+    let out = bash(&ctx, json!({"command": "wait bg1 bg2"})).await;
+    assert!(started.elapsed() < Duration::from_secs(20), "{out:?}");
+    assert!(out.content.starts_with("ended: bg1, bg2."), "{out:?}");
+    // The results are left for the run to take.
+    assert_eq!(jobs::take_notices(session).len(), 2);
+
+    let out = bash(&ctx, json!({"command": "wait bg9"})).await;
+    assert!(out.is_error && out.content.contains("no background command `bg9`"));
+    // Nothing runs, or no id of ours: that is the shell's own `wait`.
+    let out = bash(&ctx, json!({"command": "wait"})).await;
+    assert!(out.content.contains("exit code: 0"), "{out:?}");
+    jobs::forget(session);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wait_says_when_a_command_looks_stuck() {
+    let dir = tempdir().unwrap();
+    let (ctx, session) = ctx(dir.path());
+    bash(&ctx, json!({"command": HANGS, "background": true})).await;
+    let started = std::time::Instant::now();
+    let out = bash(&ctx, json!({"command": "wait"})).await;
+    assert!(started.elapsed() < Duration::from_secs(30), "{out:?}");
+    assert!(out.content.starts_with("bg1 still runs, but"), "{out:?}");
+    jobs::forget(session);
+}

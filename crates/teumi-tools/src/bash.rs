@@ -4,6 +4,7 @@ use crate::common::{arg_str, internal_tool_error, opt_bool, opt_u64, tool_err};
 use crate::compress;
 use crate::file_changes::LOOK_LIMIT;
 use crate::live_tail::LiveTail;
+use crate::proc_watch::{self, Still};
 use crate::reduce::reduce_output;
 use crate::validate::validate_args;
 use async_trait::async_trait;
@@ -36,8 +37,9 @@ pub const MAX_BYTES: usize = 10 * 1024;
 /// `background: true` starts the command beside the agent (see
 /// [`teumi_core::jobs`]) and returns at once. A foreground command that
 /// outlives its timeout moves there instead of dying, with the output so far
-/// in the result. Only without a session (or with the session's background
-/// slots full) does a timeout kill the command.
+/// in the result, and so does one that looks stuck (see
+/// [`crate::proc_watch`]). Only without a session (or with the session's
+/// background slots full) does a timeout kill the command.
 pub struct BashTool;
 
 #[async_trait]
@@ -51,15 +53,15 @@ impl Tool for BashTool {
                  files: cat/head/tail/sed -n). Output of common commands (git, cargo, test \
                  runners, installers, docker, make) is trimmed to what matters, with a pointer to \
                  the full text; raw: true skips the trimming. A command still running after \
-                 timeout_ms (default 120000, max 600000) moves to the background. background: \
-                 true starts it there at once (servers, watchers, long builds): you get its log \
-                 file to read any time and a message when it ends, so go on with other work and \
-                 never poll or sleep for it. Background commands stop when the session ends; a \
-                 service that MUST outlive it: `setsid nohup CMD >log 2>&1 </dev/null &`. \
-                 Not for file IO: read/edit/write/replace \
-                 do that with diffs (cat, sed -i and heredocs are redirected). After a failing \
-                 test list, read every implicated file in one turn and fix them all before \
-                 re-running the tests."
+                 timeout_ms (default 120000, max 600000) moves to the background, and so does a \
+                 silent one that looks stuck. background: true starts it there at once (servers, \
+                 watchers, long builds): you get its log file to read any time and a message \
+                 when it ends, so go on with other work and never poll or sleep for it. With \
+                 nothing else to do, the command `wait bg1` waits for it. Background commands \
+                 stop when the session ends; a service that MUST outlive it: `setsid nohup CMD \
+                 >log 2>&1 </dev/null &`. Not for file IO: read/edit/write/replace do that with \
+                 diffs (cat, sed -i and heredocs are redirected). After a failing test list, read every implicated file in one turn and \
+                 fix them all before re-running the tests."
                     .into(),
             parameters: json!({
                 "type": "object",
@@ -87,6 +89,11 @@ impl Tool for BashTool {
         let Some(command) = arg_str(&args, "command") else {
             return Ok(tool_err(NAME, "missing `command`", MAX_BYTES));
         };
+        if let Some(ids) = crate::bash_wait::waits_for(command, ctx) {
+            let limit = opt_u64(&args, "timeout_ms").unwrap_or(MAX_TIMEOUT_MS);
+            let limit = Duration::from_millis(limit.clamp(1, MAX_TIMEOUT_MS));
+            return Ok(crate::bash_wait::wait(ctx, &ids, limit).await);
+        }
         let raw = opt_bool(&args, "raw").unwrap_or(false);
         let background = opt_bool(&args, "background").unwrap_or(false);
         // Who a background command belongs to; `None` keeps it foreground.
@@ -177,6 +184,7 @@ impl Tool for BashTool {
         // Armed until the child is reaped normally. If this future is dropped
         // mid-command (user interrupt), the guard kills the group on the way out.
         let mut group = GroupGuard::armed(&child);
+        let child_pid = child.id();
         if guards(ctx) {
             instruction_guard::follow(&ctx.working_dir, child.id());
         }
@@ -196,7 +204,6 @@ impl Tool for BashTool {
         let err_reader = spawn_capture(stderr, live.clone());
 
         if let Some(owner) = owner.as_ref().filter(|_| background) {
-            let pid = child.id();
             return Ok(
                 match owner.adopt(command, child, group, (out_reader, err_reader), prepared) {
                     Ok(job) => job_outcome(
@@ -204,7 +211,7 @@ impl Tool for BashTool {
                             "started in the background as {}{}. Its output goes to {} (read it \
                              any time). You get a message when it ends.",
                             job.id,
-                            pid_note(pid),
+                            pid_note(child_pid),
                             job.log.display()
                         ),
                         &job.id,
@@ -223,8 +230,27 @@ impl Tool for BashTool {
                 None => child.wait().await,
             }
         };
-        // Bind first: the timeout future borrows `child`; the match must not.
-        let waited = tokio::time::timeout(Duration::from_millis(timeout_ms), ended).await;
+        let limit = Duration::from_millis(timeout_ms);
+        // Only a command that can go on in the background is given back
+        // before its time is up: nothing is killed for being slow.
+        let owner = owner.filter(JobOwner::has_room);
+        let pid = child_pid.filter(|_| owner.is_some());
+        let still = async {
+            match pid {
+                Some(pid) => {
+                    let printed = || lock(&out_reader.0).printed + lock(&err_reader.0).printed;
+                    proc_watch::still(pid, printed).await
+                }
+                None => std::future::pending().await,
+            }
+        };
+        // Bind first: the futures borrow `child`; the match must not.
+        let waited = tokio::select! {
+            biased;
+            status = ended => Ok(status),
+            still = still => Err(Some(still)),
+            () = tokio::time::sleep(limit) => Err(None),
+        };
         match waited {
             Ok(Ok(status)) => {
                 group.disarm();
@@ -329,38 +355,58 @@ impl Tool for BashTool {
                 })
             }
             Ok(Err(e)) => Err(internal_tool_error(NAME, format!("wait failed: {e}"))),
-            // Out of foreground time: it goes on in the background, and the
-            // result says what it printed so far.
-            Err(_elapsed) if owner.as_ref().is_some_and(JobOwner::has_room) => {
+            // Out of foreground time, or silent for too long: it goes on in
+            // the background, and the result says what it printed so far.
+            Err(why) if owner.is_some() => {
                 let owner = owner.as_ref().ok_or_else(|| {
                     internal_tool_error(NAME, "a background command lost its session")
                 })?;
-                let pid = child.id();
                 let (out, err) = (peek_captured(&out_reader.0), peek_captured(&err_reader.0));
                 let truncated = out.truncated || err.truncated;
                 let text = clean_output(ctx, merged_output(&out, &err));
                 let body =
                     with_truncation_marker(reduce_output(text, body_budget(truncated)), truncated);
+                let running = clean_output(ctx, now_running(child_pid).await);
+                let ran = child_started.elapsed();
                 match owner.adopt(command, child, group, (out_reader, err_reader), prepared) {
-                    Ok(job) => Ok(job_outcome(
-                        format!(
-                            "{body}\nstill running after {timeout_ms} ms; moved to the background \
-                             as {}{}. Output so far is above; all of it goes to {}. You get a \
-                             message when it ends.",
-                            job.id,
-                            pid_note(pid),
-                            job.log.display()
-                        ),
-                        &job.id,
-                    )),
+                    Ok(job) => {
+                        if matches!(why, Some(Still::Stuck(_))) {
+                            teumi_core::jobs::tell_stuck(owner.session, &job.id);
+                        }
+                        let advice = match why {
+                            Some(Still::Stuck(_)) => {
+                                " If a test hangs, stop it and run that test alone with a time \
+                                 limit."
+                            }
+                            _ => "",
+                        };
+                        let mut outcome = job_outcome(
+                            format!(
+                                "{body}\n{}; moved to the background as {}{}. Output so far is \
+                                 above; all of it goes to {}. You get a message when it ends; \
+                                 with nothing else to do, run `wait {}`.{advice}{running}",
+                                why_given_back(why, timeout_ms),
+                                job.id,
+                                pid_note(child_pid),
+                                job.log.display(),
+                                job.id,
+                            ),
+                            &job.id,
+                        );
+                        if let Some(meta) = &mut outcome.meta {
+                            meta["wait_us"] =
+                                json!(u64::try_from(ran.as_micros()).unwrap_or(u64::MAX));
+                        }
+                        Ok(outcome)
+                    }
                     // The log could not be created; the command was stopped.
                     Err(message) => Ok(ToolOutcome::err(format!(
-                        "{body}\ncommand timed out after {timeout_ms} ms and was killed \
-                         ({message}); partial output above"
+                        "{body}\ncommand stopped after {} s ({message}); partial output above",
+                        ran.as_secs()
                     ))),
                 }
             }
-            Err(_elapsed) => {
+            Err(_) => {
                 kill_child_tree(&mut child).await;
                 group.disarm();
                 let (out, err) = settle_readers(out_reader, err_reader).await;
@@ -493,6 +539,34 @@ impl JobOwner {
             teumi_core::jobs::settle(session, &job, state);
         });
         Ok(Adopted { id, log })
+    }
+}
+
+/// Why a command that still runs is no longer waited for.
+fn why_given_back(why: Option<Still>, timeout_ms: u64) -> String {
+    match why {
+        None => format!("still running after {timeout_ms} ms"),
+        Some(Still::Stuck(idle)) => format!(
+            "still running, but it printed nothing and used no CPU for {} s, so it may hang (or \
+             wait for the network)",
+            idle.as_secs()
+        ),
+        Some(Still::Silent(silent)) => format!(
+            "still running and at work, but silent for {} s",
+            silent.as_secs()
+        ),
+    }
+}
+
+/// What a command runs at the moment, as the end of a result.
+pub(crate) async fn now_running(pid: Option<u32>) -> String {
+    let Some(pid) = pid else {
+        return String::new();
+    };
+    let lines = tokio::task::spawn_blocking(move || proc_watch::running(pid)).await;
+    match lines.unwrap_or_default() {
+        lines if lines.is_empty() => lines,
+        lines => format!("\nRunning in it now:\n{lines}"),
     }
 }
 
@@ -895,6 +969,8 @@ const READER_GRACE: Duration = Duration::from_secs(2);
 #[derive(Default)]
 struct Captured {
     bytes: Vec<u8>,
+    /// Bytes printed in all, those not kept included.
+    printed: u64,
     truncated: bool,
     /// Set when the command moved to the background: later output goes
     /// here instead of into `bytes`.
@@ -935,6 +1011,7 @@ async fn drain_capped<R: AsyncRead + Unpin>(
             live.push(&chunk[..n]);
         }
         let mut cap = lock(&shared);
+        cap.printed += n as u64;
         if let Some(log) = &cap.log {
             log.lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -972,6 +1049,7 @@ fn peek_captured(shared: &SharedCapture) -> Captured {
     let captured = lock(shared);
     Captured {
         bytes: captured.bytes.clone(),
+        printed: captured.printed,
         truncated: captured.truncated,
         log: None,
     }
@@ -984,7 +1062,7 @@ fn take_captured(shared: &SharedCapture) -> Captured {
 /// `text` without the session's secrets. The engine hides them from the
 /// model and the log in any case; doing it here as well keeps them out of
 /// the saved full output, and a cut from leaving half of one.
-fn clean_output(ctx: &ToolCtx, text: String) -> String {
+pub(crate) fn clean_output(ctx: &ToolCtx, text: String) -> String {
     ctx.engine
         .as_ref()
         .and_then(|engine| engine.config.secrets.clean_text(&text))
