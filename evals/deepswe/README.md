@@ -88,6 +88,14 @@ reports a usage limit, the kit stops, throws that run away and waits for you to 
 - An agent doesn't see a normal setup: `cargo test` works as usual, but language servers and anything else that looks for an installed toolchain find none.
 - A sleeping Mac is kept awake while a run goes on, but not with the lid closed. Time asleep isn't counted; a dropped connection can still hurt that run.
 
+Two scripts read the finished logs and say where the time went. They are free, start nothing and print only numbers and names.
+They count Teumi's own calls; `summary.md` adds its helpers and the summaries of a shortened history, so its totals are higher:
+
+```sh
+python3 evals/deepswe/timing.py ~/teumi-bench/results   # Teumi: model and tool minutes, lost cache, rounds after its first answer
+python3 evals/deepswe/steps.py ~/teumi-bench/results    # Teumi and oh-my-pi: tools by count and minutes, repeated reads, helpers
+```
+
 `summary.md` holds the versions, scores, counts and task names, and no code, prompts, paths of yours or keys.
 The folders beside it hold full logs: look before you share those.
 
