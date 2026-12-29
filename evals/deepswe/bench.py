@@ -15,6 +15,7 @@ sets, copies or prints a key or a token. README.md says how it works and what it
 Needs Python 3.9 or newer, git and Docker (OrbStack is fine). No packages.
 """
 import argparse
+import hashlib
 import itertools
 import json
 import os
@@ -48,6 +49,7 @@ PRICES = {"opus": (4.0, 5.0, 0.20, 20.0), "sonnet": (2.0, 2.5, 0.10, 10.0), "hai
           "haiku": (1.0, 1.25, 0.10, 5.0), "fable": (8.0, 10.0, 0.20, 40.0)}
 # Words of an agent's own error, looked at only when it ended without finishing.
 LIMIT = re.compile(r"usage limit|limit reached|hit your .{0,20}limit|rate.?limit|too many requests|\b429\b|out of (?:extra )?usage|quota", re.I)
+STUCK = re.compile(r"usage limit|limit reached|hit your .{0,20}limit|out of (?:extra )?usage", re.I)  # LIMIT without what passes in a minute
 SIGNIN = re.compile(r"not signed in|not logged in|please run /login|log ?in again|unauthori[sz]ed|authentication|invalid (?:x-)?api.?key|no api key|\b401\b|\b403\b|oauth", re.I)
 SHIMS = {"go": ["go", "gofmt", "golangci-lint"], "rust": ["cargo", "rustc", "rustfmt"],
          "python": ["python", "python3", "pytest", "pip", "pip3", "tox", "mypy", "ruff"],
@@ -127,6 +129,14 @@ def launcher(path):
 def find_agent(name, opts):
     path = getattr(opts, name + "_bin", None) or shutil.which(name)
     return os.path.abspath(path) if path else None
+
+
+def which_build(path):
+    """What tells two builds of one version apart: the start of the program's checksum, and the commit of this kit."""
+    with open(os.path.realpath(path), "rb") as fh:
+        program = hashlib.sha256(fh.read()).hexdigest()[:8]
+    rc, commit = out(["git", "-C", HERE, "rev-parse", "--short=8", "HEAD"])
+    return {"build": program, "kit": commit.strip() if rc == 0 else "unknown"}
 
 
 STARTS = re.compile(r"^(.+?) +(?:starts with Teumi +(?:config\.toml|brought in with /sync)|trusted +\.(?:cursor/)?mcp\.json)$", re.M)
@@ -794,14 +804,14 @@ def one_run(task, name, path, version, run, opts, extra_env=None, home=HOME, ext
     with open(os.path.join(run, "change.diff"), "wb") as fh:
         fh.write(patch)
     m = READERS[name](run)
-    row = {"task": task["id"], "agent": name, "version": version, "model": opts.model, "effort": opts.effort, "seconds": round(seconds), "asleep": round(max(asleep, 0)), "exit": code,
+    row = {"task": task["id"], "agent": name, "version": version, **which_build(path), "model": opts.model, "effort": opts.effort, "seconds": round(seconds), "asleep": round(max(asleep, 0)), "exit": code,
            "committed": committed, **patch_size(patch),
            "commands": commands, "at": int(before), **{k: v for k, v in m.items() if k not in ("answer", "error")}}
     row["usd"] = round(row["usd"], 4)
     write(os.path.join(run, "answer.md"), m["answer"] + "\n")
     trouble = m["error"] or ("" if m["finished"] else tail(os.path.join(run, "errors.txt"), 1500))
-    if timeout:
-        row["outcome"] = "out of time"
+    if timeout:  # one that spent its time waiting for a limit to reset gets a new run
+        row["outcome"] = "usage limit" if not m["finished"] and STUCK.search(trouble[-1500:]) else "out of time"
     elif not m["finished"] and LIMIT.search(trouble):
         row["outcome"] = "usage limit"
     elif not m["finished"] and SIGNIN.search(trouble):
@@ -1043,6 +1053,11 @@ def report(opts):
             mid([r["seconds"] // 60 for r in mine]), mid([r["turns"] for r in mine]), mid([r["tools"] for r in mine]), count(total // len(mine)),
             count(each("output")), count(each("cache_write")) if each("cache_write") else "not logged", count(each("cache_write") + each("input")),
             round(100 * sum(r["cache_read"] for r in mine) / max(sum(r["cache_read"] + r["input"] + r["cache_write"] for r in mine), 1)), sum(r["compactions"] for r in mine), sum(r["usd"] for r in mine) / len(mine), sum(r["retries"] for r in mine)))
+    ran = lambda a, k: sorted({str(r[k]) for r in rows if r["agent"] == a and r.get(k)})
+    md += ["", "Added up over these %d: %s." % (len(even), "; ".join("%s %d min, $%.2f" % (SHOWN[a], sum(by[(*k, a)]["seconds"] for k in even) / 60, sum(by[(*k, a)]["usd"] for k in even)) for a in agents))] if even else []
+    md += ["", "Versions: %s. Kit: %s." % (", ".join("%s %s%s" % (SHOWN[a], " and ".join(ran(a, "version")), " (build %s)" % " and ".join(ran(a, "build")) if ran(a, "build") else "") for a in agents), " and ".join(sorted({str(r["kit"]) for r in rows if r.get("kit")})) or "not recorded")]
+    mixed = [SHOWN[a] for a in agents if len(ran(a, "version")) > 1 or len(ran(a, "build")) > 1]
+    md += ["", "%s changed between these runs, so they don't compare one program with another." % " and ".join(mixed)] if mixed else []
     md += ["", "Minutes, turns and tool calls are the middle run; tokens, output, cache writes, new input and price are the average of a run; the rest are totals. New input is all that didn't come from the cache, written to it or not. The price is what the tokens would cost on an API key, not what a plan is charged. Teumi doesn't log cache writes (they count as plain input), so its price reads a little low.", "", "| Task | " + " | ".join(SHOWN[a] for a in agents) + " |", "|---" * (len(agents) + 1) + "|"]
     for k in keys:
         cells = []

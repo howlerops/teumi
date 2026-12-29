@@ -3,7 +3,7 @@
 import glob, json, os, sys
 root = os.path.expanduser(sys.argv[1] if len(sys.argv) > 1 else "~/teumi-bench/results")
 P = lambda i, c, o: (4.0 * i + 0.2 * c + 20.0 * o) / 1e6
-tot = dict(model=0, tools=0, out=0, usd=0, late=0, late_tok=0, comp=0, comp_tok=0, other=0, other_tok=0, long=0, prompt=0, new=0, n=0, sums=0, warm=0, helpers=0)
+tot = dict(model=0, tools=0, out=0, usd=0, late=0, late_tok=0, comp=0, comp_tok=0, other=0, other_tok=0, long=0, prompt=0, new=0, n=0, sums=0, warm=0, helpers=0, wrote=0, kept=0)
 print("%-34s %5s %6s %6s %6s %5s %6s %6s | %s" % ("task", "turns", "model", "tools", "output", "helper", "peak", "written", "cache lost: after >5 min / after compaction / other"))
 for run in sorted(glob.glob(os.path.join(root, "r*-teumi"))):
     turns, helpers, sums = [], [0, 0], []
@@ -53,6 +53,10 @@ for run in sorted(glob.glob(os.path.join(root, "r*-teumi"))):
     print("%-34s paid calls: %d, of which %s" % ("", paid["all"][0], ", ".join("%d %s with %dk not from cache" % (paid[k][0], name, paid[k][2] / 1000) for k, name in (("sums", "summaries of a shortened history"), ("warm", "to keep the cache"), ("helpers", "by helpers")))))
     big = sorted(turns, key=lambda t: -t["lat"])[:3]
     print("%-34s longest answers: %s" % ("", ", ".join("%.0f min for %dk output" % (t["lat"] / 60, t["o"] / 1000) for t in big)))
+    long = [(a["o"], min(max(b["i"] - a["i"], 0), a["o"])) for a, b in zip(turns, turns[1:]) if a["o"] >= 8000 and b["model"] == a["model"] and not b["comp"]]
+    wrote, kept = sum(o for o, _ in long), sum(k for _, k in long)
+    if long: print("%-34s answers over 8k output: %d with %dk; the next prompt grew by at most %dk of it (%d%%)" % ("", len(long), wrote / 1000, kept / 1000, 100 * kept / wrote))
+    tot["wrote"] += wrote; tot["kept"] += kept
     tot["n"] += 1; tot["model"] += m; tot["tools"] += w; tot["out"] += o; tot["long"] += sum(t["lat"] > 300 for t in turns); tot["new"] += written; tot["prompt"] += paid["all"][1]
     for k in ("sums", "warm", "helpers"): tot[k] += paid[k][2]
     for k in lost: tot[k] += lost[k][0]; tot[k + "_tok"] += lost[k][1]
@@ -62,3 +66,4 @@ new = max(tot["new"], 1)
 parts = [("after more than 5 min", tot["late_tok"]), ("after a shortened history", tot["comp_tok"]), ("other losses", tot["other_tok"]), ("summaries", tot["sums"]), ("keeping the cache", tot["warm"]), ("helpers", tot["helpers"])]
 print("not from cache: %d%% of input, %dk a run. Of that: %s, new to the conversation %d%%" % (
     100 * tot["new"] / max(tot["prompt"], 1), tot["new"] / 1000 / n, ", ".join("%s %d%%" % (k, 100 * v / new) for k, v in parts), 100 * (tot["new"] - sum(v for _, v in parts)) / new))
+if tot["wrote"]: print("answers over 8k output: at most %d%% of what they held was in the next prompt (thinking that is sent back counts here, dropped thinking doesn't)" % (100 * tot["kept"] / tot["wrote"]))

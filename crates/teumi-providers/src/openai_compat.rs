@@ -10,6 +10,7 @@
 //! are pure functions; tests assert wire shape and parse recorded-JSON
 //! fixtures — no network.
 
+use crate::chat_reasoning::{Reasoning, Refused, Service};
 use crate::stream::StreamDelta;
 use async_trait::async_trait;
 use reqwest::Client;
@@ -17,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use teumi_core::{
     replayable_blocks, Effort, Error, ModelProvider, ProviderBlock, Result, Role, StopReason,
     ToolCall, TurnRequest, TurnResponse, Usage,
@@ -61,6 +63,10 @@ pub struct OpenAiCompatProvider {
     /// `max_completion_tokens`; remembered for this instance's lifetime.
     completion_tokens: AtomicBool,
     dialect: Dialect,
+    /// Who takes the model's own reasoning back, by `base_url`.
+    service: Service,
+    /// Reasoning that the server would not take back.
+    refused: Mutex<Refused>,
 }
 
 impl OpenAiCompatProvider {
@@ -74,6 +80,8 @@ impl OpenAiCompatProvider {
             http: build_client()?,
             completion_tokens: AtomicBool::new(false),
             dialect: Dialect::Plain,
+            service: Service::Other,
+            refused: Mutex::default(),
         })
     }
 
@@ -82,6 +90,7 @@ impl OpenAiCompatProvider {
     /// `/chat/completions` suffix is appended per request.
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
+        self.service = Service::of(&self.base_url);
         if !self.api_key.is_empty() {
             crate::http::warn_cleartext_once(PROVIDER_ID, &self.base_url);
         }
@@ -122,11 +131,21 @@ impl OpenAiCompatProvider {
         }
     }
 
+    /// [`Self::send_limited`], and once more without the model's earlier
+    /// reasoning when that is what the server refused.
+    async fn send_chat<T, F, Fut>(&self, body: Value, send: F) -> Result<T>
+    where
+        F: Fn(Value) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        Refused::send(&self.refused, body, |body| self.send_limited(body, &send)).await
+    }
+
     /// The one send path for both transports. The body carries `max_tokens`
     /// from [`build_body`] and goes out under [`Self::token_limit_key`]. A 400
     /// that refuses `max_tokens` in favour of `max_completion_tokens` is
     /// resent once under the new name, and the choice is remembered.
-    async fn send_chat<T, F, Fut>(&self, body: Value, send: F) -> Result<T>
+    async fn send_limited<T, F, Fut>(&self, body: Value, send: &F) -> Result<T>
     where
         F: Fn(Value) -> Fut,
         Fut: Future<Output = Result<T>>,
@@ -199,7 +218,7 @@ impl OpenAiCompatProvider {
         tx: UnboundedSender<StreamDelta>,
     ) -> Result<TurnResponse> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let mut body = build_body_for(req, self.dialect);
+        let mut body = request_body(req, self.dialect, self.service);
         body["stream"] = json!(true);
         body["stream_options"] = json!({ "include_usage": true });
         tracing::debug!(
@@ -218,7 +237,7 @@ impl OpenAiCompatProvider {
 
         let response = match json_instead_of_stream(PROVIDER_ID, response).await? {
             Ok(body) => {
-                let parsed = parse_response(body)?;
+                let parsed = parse_answer(body, self.service, &req.model)?;
                 if !parsed.text.is_empty() {
                     let _ = tx.send(StreamDelta::Text(parsed.text.clone()));
                 }
@@ -228,7 +247,10 @@ impl OpenAiCompatProvider {
             Err(response) => response,
         };
 
-        let mut acc = OaiStreamAccumulator::default();
+        let mut acc = OaiStreamAccumulator {
+            reasoning: Reasoning::from(self.service),
+            ..OaiStreamAccumulator::default()
+        };
         drain_sse(
             PROVIDER_ID,
             peek.wrap(response.bytes_stream()),
@@ -242,7 +264,7 @@ impl OpenAiCompatProvider {
             },
         )
         .await?;
-        let parsed = match acc.finish() {
+        let parsed = match acc.finish(&req.model) {
             Ok(parsed) => parsed,
             Err(err) => {
                 if matches!(
@@ -282,6 +304,7 @@ struct OaiStreamAccumulator {
     tools: Vec<ToolDraft>,
     finish_reason: Option<String>,
     usage: Option<OaiUsage>,
+    reasoning: Reasoning,
     done: bool,
 }
 
@@ -340,6 +363,7 @@ impl OaiStreamAccumulator {
             return Ok(());
         };
 
+        self.reasoning.take(delta);
         if let Some(content) = delta.get("content").and_then(Value::as_str) {
             if !content.is_empty() {
                 self.text.push_str(content);
@@ -419,7 +443,7 @@ impl OaiStreamAccumulator {
         Ok(())
     }
 
-    fn finish(self) -> Result<TurnResponse> {
+    fn finish(self, model: &str) -> Result<TurnResponse> {
         if !self.done {
             return Err(Error::Provider {
                 provider: PROVIDER_ID.into(),
@@ -457,6 +481,8 @@ impl OaiStreamAccumulator {
                 arguments,
             });
         }
+
+        provider_blocks.extend(self.reasoning.block(model));
 
         let usage = match self.usage {
             Some(usage) => Usage {
@@ -506,6 +532,12 @@ pub fn build_body(req: &TurnRequest) -> Value {
 
 /// [`build_body`] for a provider with wishes of its own.
 pub fn build_body_for(req: &TurnRequest, dialect: Dialect) -> Value {
+    request_body(req, dialect, Service::Other)
+}
+
+/// [`build_body_for`], with the model's earlier reasoning for a service that
+/// takes it back.
+fn request_body(req: &TurnRequest, dialect: Dialect, service: Service) -> Value {
     // Gemini 2.x neither sends nor checks signatures.
     let signed = dialect == Dialect::Gemini && !req.model.starts_with("gemini-2");
     let mut messages: Vec<Value> = Vec::new();
@@ -575,6 +607,7 @@ pub fn build_body_for(req: &TurnRequest, dialect: Dialect) -> Value {
                     }
                     message_json["tool_calls"] = Value::Array(calls);
                 }
+                service.give_back(&req.model, message, &mut message_json);
                 messages.push(message_json);
             }
         }
@@ -606,6 +639,7 @@ pub fn build_body_for(req: &TurnRequest, dialect: Dialect) -> Value {
     if let Some(effort) = req.effort {
         body["reasoning_effort"] = json!(reasoning_effort_word(dialect, &req.model, effort));
     }
+    service.ask(&req.model, &mut body);
     body
 }
 
@@ -675,6 +709,14 @@ fn reasoning_effort_word(dialect: Dialect, model: &str, effort: Effort) -> &'sta
 /// malformed string is a provider error. Missing usage logs a warning and
 /// reports zeros (some proxies omit it) — accounting never invents numbers.
 pub fn parse_response(body: Value) -> Result<TurnResponse> {
+    parse_answer(body, Service::Other, "")
+}
+
+/// [`parse_response`], keeping the reasoning of `model` where `service` takes
+/// it back.
+fn parse_answer(body: Value, service: Service, model: &str) -> Result<TurnResponse> {
+    let mut reasoning = Reasoning::from(service);
+    reasoning.take(&body["choices"][0]["message"]);
     let resp: OaiResponse = serde_json::from_value(body).map_err(|err| Error::Provider {
         provider: PROVIDER_ID.into(),
         message: format!("malformed response body: {err}"),
@@ -714,6 +756,8 @@ pub fn parse_response(body: Value) -> Result<TurnResponse> {
             arguments,
         });
     }
+
+    provider_blocks.extend(reasoning.block(model));
 
     let usage = match resp.usage {
         Some(usage) => Usage {
@@ -865,7 +909,7 @@ impl ModelProvider for OpenAiCompatProvider {
 
     async fn turn(&self, req: std::sync::Arc<TurnRequest>) -> Result<TurnResponse> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let body = build_body_for(&req, self.dialect);
+        let body = request_body(&req, self.dialect, self.service);
         tracing::debug!(
             provider = PROVIDER_ID,
             model = %req.model,
@@ -879,7 +923,7 @@ impl ModelProvider for OpenAiCompatProvider {
         let value = self
             .send_chat(body, |body| self.post_value(&url, body))
             .await?;
-        let parsed = parse_response(value)?;
+        let parsed = parse_answer(value, self.service, &req.model)?;
         tracing::debug!(
             provider = PROVIDER_ID,
             stop = ?parsed.stop_reason,
@@ -1456,7 +1500,7 @@ mod tests {
             acc.ingest(&chunk.to_string(), &tx).unwrap();
         }
         acc.done = true;
-        acc.finish().unwrap().tool_calls
+        acc.finish("").unwrap().tool_calls
     }
 
     /// Parallel calls that all say index 0 are separate calls when their
@@ -1513,6 +1557,283 @@ mod tests {
         assert_eq!(calls[1].arguments["command"], "ls");
     }
 
+    /// One turn that `service` streams in `chunks`, and the same turn as a
+    /// message of the next request.
+    fn turn_from(service: Service, model: &str, chunks: &[Value]) -> teumi_core::Message {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut acc = OaiStreamAccumulator {
+            reasoning: Reasoning::from(service),
+            ..OaiStreamAccumulator::default()
+        };
+        for delta in chunks {
+            let chunk = json!({ "choices": [{ "delta": delta }] });
+            acc.ingest(&chunk.to_string(), &tx).unwrap();
+        }
+        acc.done = true;
+        let turn = acc.finish(model).unwrap();
+        let mut message = Message::assistant(turn.text);
+        message.tool_calls = turn.tool_calls;
+        message.provider_blocks = turn.provider_blocks;
+        message
+    }
+
+    fn sent(service: Service, model: &str, message: &Message) -> Value {
+        let mut req = sample_request();
+        req.model = model.into();
+        req.messages = vec![message.clone()];
+        let body = request_body(&req, Dialect::Plain, service);
+        body["messages"].as_array().unwrap().last().unwrap().clone()
+    }
+
+    fn call_chunk() -> Value {
+        json!({"tool_calls": [{"index": 0, "id": "a", "function": {"name": "read", "arguments": "{}"}}]})
+    }
+
+    /// OpenRouter's entries arrive in pieces and go back whole, in order, to
+    /// the model that wrote them and to nobody else.
+    #[test]
+    fn openrouter_reasoning_returns_with_its_turn() {
+        let model = "anthropic/claude-opus-5.5";
+        let piece = |text: &str| {
+            json!({"reasoning": text, "reasoning_details": [
+                {"type": "reasoning.text", "index": 0, "format": "f", "text": text}]})
+        };
+        let encrypted = json!({"type": "reasoning.encrypted", "index": 1, "data": "ENC+/="});
+        let message = turn_from(
+            Service::OpenRouter,
+            model,
+            &[
+                piece("first "),
+                piece("second"),
+                json!({"reasoning_details": [
+                    {"type": "reasoning.text", "index": 0, "text": null, "signature": "SIG+/="}]}),
+                json!({"reasoning_details": [encrypted]}),
+                call_chunk(),
+            ],
+        );
+        let details = json!([
+            {"type": "reasoning.text", "index": 0, "format": "f", "text": "first second",
+             "signature": "SIG+/="},
+            encrypted
+        ]);
+        let back = sent(Service::OpenRouter, model, &message);
+        assert_eq!(back["reasoning_details"], details);
+        assert!(back.get("reasoning").is_none(), "the details say it all");
+
+        // The same answer in one document is kept the same way.
+        let whole = json!({"choices": [{"message": {
+            "reasoning": "first second", "reasoning_details": details}}]});
+        let whole = parse_answer(whole, Service::OpenRouter, model).unwrap();
+        assert_eq!(whole.provider_blocks, message.provider_blocks);
+
+        for (service, model) in [
+            (Service::OpenRouter, "openai/gpt-6"),
+            (Service::DeepSeek, model),
+            (Service::Other, model),
+        ] {
+            let back = sent(service, model, &message);
+            assert!(back.get("reasoning_details").is_none(), "{service:?}");
+        }
+    }
+
+    /// Z.ai, DeepSeek and Moonshot take the plain text back in the field it
+    /// came in. A server that promises nothing gets the request it always got.
+    #[test]
+    fn plain_reasoning_returns_in_its_own_field() {
+        let chunks = [
+            json!({"reasoning_content": "look "}),
+            json!({"reasoning_content": "first"}),
+            call_chunk(),
+        ];
+        for service in [Service::Zai, Service::DeepSeek, Service::Moonshot] {
+            let message = turn_from(service, "m", &chunks);
+            let back = sent(service, "m", &message);
+            assert_eq!(back["reasoning_content"], "look first", "{service:?}");
+        }
+        let message = turn_from(Service::Other, "m", &chunks);
+        assert!(message.provider_blocks.is_empty());
+        let back = sent(Service::Other, "m", &message);
+        assert!(back.get("reasoning_content").is_none());
+        // An answer without reasoning, from an older chat or another model:
+        // DeepSeek wants the field on every one, Kimi on those with calls.
+        let mut plain = message.clone();
+        plain.tool_calls.clear();
+        plain.content = "Done.".into();
+        for (service, model, call, words) in [
+            (Service::DeepSeek, "deepseek-v4-pro", json!(""), json!("")),
+            (Service::Moonshot, "kimi-k3", json!("."), Value::Null),
+            (
+                Service::Moonshot,
+                "moonshot-v1-8k",
+                Value::Null,
+                Value::Null,
+            ),
+        ] {
+            let field = |message| sent(service, model, message)["reasoning_content"].clone();
+            assert_eq!((field(&message), field(&plain)), (call, words), "{model}");
+        }
+        assert!(sent(Service::Zai, "m", &message)
+            .get("reasoning_content")
+            .is_none());
+    }
+
+    /// A chat that went through every provider carries the reasoning of each.
+    /// Whoever goes on with it gets its own back and nothing of the others,
+    /// which it could refuse.
+    #[test]
+    fn a_chat_can_change_providers_and_come_back() {
+        let block = |provider: &str, api: &str, kind: &str, payload: Value| ProviderBlock {
+            provider: provider.into(),
+            api: api.into(),
+            kind: kind.into(),
+            index: 0,
+            payload,
+        };
+        let item = |mark: &str| json!({"type": "reasoning", "id": "rs", "encrypted_content": mark});
+        let mut message = Message::assistant("ok");
+        message.provider_blocks = vec![
+            block(
+                "anthropic",
+                "messages",
+                "thinking",
+                json!({"type": "thinking", "thinking": "", "signature": "of-anthropic"}),
+            ),
+            block(
+                "openai-responses",
+                "responses",
+                "reasoning",
+                item("of-openai-responses"),
+            ),
+            block("chatgpt", "responses", "reasoning", item("of-chatgpt")),
+            block(
+                "openrouter",
+                "chat/m",
+                "reasoning_details",
+                json!([{"text": "of-openrouter"}]),
+            ),
+            block("zai", "chat", "reasoning_content", json!("of-zai")),
+            block(
+                "deepseek",
+                "chat",
+                "reasoning_content",
+                json!("of-deepseek"),
+            ),
+            block(
+                "moonshot",
+                "chat",
+                "reasoning_content",
+                json!("of-moonshot"),
+            ),
+        ];
+        let mut req = sample_request();
+        req.model = "m".into();
+        req.messages = vec![Message::user("one"), message, Message::user("two")];
+        let chat = |service| request_body(&req, Dialect::Plain, service);
+        let mut claude = req.clone();
+        claude.model = "claude-opus-5-5".into();
+        for (body, own) in [
+            (crate::anthropic::build_body(&claude), Some("of-anthropic")),
+            (
+                crate::openai_responses::build_body_for(&req, "openai-responses"),
+                Some("of-openai-responses"),
+            ),
+            (
+                crate::openai_responses::build_body(&req),
+                Some("of-chatgpt"),
+            ),
+            (chat(Service::OpenRouter), Some("of-openrouter")),
+            (chat(Service::Zai), Some("of-zai")),
+            (chat(Service::DeepSeek), Some("of-deepseek")),
+            (chat(Service::Moonshot), Some("of-moonshot")),
+            (chat(Service::Other), None),
+        ] {
+            let body = body.to_string();
+            let found: Vec<&str> = body
+                .split('"')
+                .filter(|word| word.starts_with("of-"))
+                .collect();
+            assert_eq!(found, Vec::from_iter(own));
+        }
+    }
+
+    #[test]
+    fn zai_is_asked_to_keep_thinking_only_where_it_is_on_by_default() {
+        let thinking = |service, model: &str| {
+            let mut req = sample_request();
+            req.model = model.into();
+            request_body(&req, Dialect::Zai, service)["thinking"].clone()
+        };
+        let keep = json!({"type": "enabled", "clear_thinking": false});
+        assert_eq!(thinking(Service::Zai, "glm-5.3"), keep);
+        assert_eq!(thinking(Service::Zai, "glm-4.7"), keep);
+        assert!(thinking(Service::Zai, "glm-4.5-flash").is_null());
+        assert!(thinking(Service::Other, "glm-5.3").is_null());
+    }
+
+    #[test]
+    fn a_service_is_told_by_its_host() {
+        for (url, service) in [
+            ("https://openrouter.ai/api/v1", Service::OpenRouter),
+            ("https://api.z.ai/api/coding/paas/v4", Service::Zai),
+            ("https://open.bigmodel.cn/api/paas/v4", Service::Zai),
+            ("https://api.deepseek.com", Service::DeepSeek),
+            ("https://api.moonshot.ai/v1", Service::Moonshot),
+            ("https://api.groq.com/openai/v1", Service::Other),
+            ("https://notopenrouter.ai/v1", Service::Other),
+            ("http://localhost:11434/v1", Service::Other),
+        ] {
+            assert_eq!(Service::of(url), service, "{url}");
+        }
+    }
+
+    /// Reasoning that no longer fits the conversation is refused once: the
+    /// request goes again without it, later requests leave it out, and newer
+    /// reasoning still goes along.
+    #[tokio::test]
+    async fn refused_reasoning_is_left_out_from_then_on() {
+        let refusal = reply(
+            "HTTP/1.1 400 Bad Request",
+            "application/json",
+            r#"{"error":{"message":"Provider returned error"}}"#,
+        );
+        let ok = reply("HTTP/1.1 200 OK", "application/json", CHAT_OK);
+        let (addr, seen) = serve_chat(vec![refusal, ok.clone(), ok]).await;
+        let mut provider = OpenAiCompatProvider::new("")
+            .unwrap()
+            .with_base_url(format!("http://{addr}/v1"));
+        provider.service = Service::OpenRouter;
+        let turn = |text: &str| {
+            let details = json!([{"type": "reasoning.text", "index": 0, "text": text}]);
+            turn_from(
+                Service::OpenRouter,
+                "m",
+                &[json!({"content": "ok", "reasoning_details": details})],
+            )
+        };
+        let mut req = sample_request();
+        req.model = "m".into();
+        req.messages = vec![Message::user("one"), turn("old")];
+        provider
+            .turn(std::sync::Arc::new(req.clone()))
+            .await
+            .unwrap();
+        req.messages.extend([Message::user("two"), turn("new")]);
+        provider.turn(std::sync::Arc::new(req)).await.unwrap();
+
+        let seen = seen.lock().unwrap();
+        let reasoning: Vec<Vec<String>> = seen
+            .iter()
+            .map(|body| {
+                let messages = body["messages"].as_array().unwrap().iter();
+                messages
+                    .filter_map(|m| m["reasoning_details"][0]["text"].as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(reasoning, [vec!["old"], vec![], vec!["new"]]);
+    }
+
     /// A streamed Gemini call: its signature is kept, goes back on the same
     /// call to Google, and to nobody else.
     #[test]
@@ -1531,7 +1852,7 @@ mod tests {
             acc.ingest(&chunk.to_string(), &tx).unwrap();
         }
         acc.done = true;
-        let turn = acc.finish().unwrap();
+        let turn = acc.finish("").unwrap();
         let whole = parse_response(json!({"choices": [{"finish_reason": "tool_calls", "message": {
             "tool_calls": [
                 {"id": "a", "function": {"name": "read", "arguments": "{}"}, "extra_content": signed},

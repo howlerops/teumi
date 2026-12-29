@@ -417,7 +417,8 @@ pub fn steer_message(
                 "Hint (sent once): your search hit {wide} files. If the same mechanical edit applies \
                  at every site, do it in one pass (a short script, `sed`, or a bulk replace tool if \
                  you have one) and run the check once; delegating a uniform edit costs more than \
-                 doing it. If the sites differ in what they need, ignore this."
+                 doing it. If the sites differ in what they need, carry on without a \
+                 word about this hint."
             ));
         }
         return None;

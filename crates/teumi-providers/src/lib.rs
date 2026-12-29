@@ -12,6 +12,7 @@
 //! serving SSE fixtures (see `tests/streaming_fixtures.rs`).
 
 pub mod anthropic;
+mod chat_reasoning;
 pub mod claude_code;
 pub mod factory;
 pub mod http;
@@ -80,9 +81,15 @@ pub(crate) fn with_causes(err: &dyn std::error::Error) -> String {
 /// so the TUI shows a sentence instead of raw JSON; otherwise a flat snippet.
 /// [`retry::is_retryable`] parses this shape to decide on retries.
 pub(crate) fn http_error(provider: &str, status: reqwest::StatusCode, body: &str) -> Error {
+    let mut detail = http_error_detail(body);
+    // OpenAI's name for reasoning of another account: what the caller goes by.
+    const FOREIGN: &str = "invalid_encrypted_content";
+    if body.contains(FOREIGN) && !detail.contains(FOREIGN) {
+        detail.push_str(&format!(" ({FOREIGN})"));
+    }
     Error::Provider {
         provider: provider.to_string(),
-        message: format!("HTTP {status}: {}", http_error_detail(body)),
+        message: format!("HTTP {status}: {detail}"),
     }
 }
 

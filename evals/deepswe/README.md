@@ -71,10 +71,13 @@ averaged 99 turns and $11.84 a task. With Opus 5.6's lower price and `high` effo
 
 A plan isn't charged this way, and no public number says what share of a weekly limit it is. The trial ends with the
 tokens it really used and what twelve tasks would take; compare `/usage` in Claude Code before and after it. When an agent
-reports a usage limit, the kit stops, throws that run away and waits for you to start it again.
+reports a usage limit, or spends its 90 minutes waiting for one to reset, the kit stops, throws that run away and waits for you to
+start it again.
 
 ## How to read the result
 
+- "Versions" under the table names each program's version and the start of its file's checksum, and the commit of the kit. It says so
+  when a program changed between the runs, for example after an update. `~/teumi-bench/NAME/results.jsonl` has them for each run.
 - The table counts only tasks that every agent has had. With 12 tasks, a gap of 5 or fewer can be luck; with 72 task rounds, 12.
 - Cost, tokens, turns and time show a difference much sooner than the number solved.
 - Read the diffs too: `~/teumi-bench/results/<run>/change.diff`, beside the agent's full log and the hidden tests' output.
@@ -97,7 +100,7 @@ Two scripts read the finished logs and say where the time went. They are free, s
 `timing.py` counts every paid call, so its new input is that of `summary.md`; `steps.py` counts the turns of the conversation:
 
 ```sh
-python3 evals/deepswe/timing.py ~/teumi-bench/results   # Teumi: model and tool minutes, lost cache, rounds after its first answer
+python3 evals/deepswe/timing.py ~/teumi-bench/results   # Teumi: model and tool minutes, lost cache, rounds after its first answer, how much of a long answer the next step still had
 python3 evals/deepswe/steps.py ~/teumi-bench/results    # Teumi and oh-my-pi: tools by count and minutes, repeated reads, helpers
 ```
 
