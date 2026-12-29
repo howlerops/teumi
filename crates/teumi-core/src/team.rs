@@ -580,6 +580,7 @@ impl Engine {
             tool_calls: report.rounds.iter().map(|r| r.items).sum::<usize>() as u32,
             usage: report.usage,
             models_used: Vec::new(),
+            stuck: false,
         })
     }
 }

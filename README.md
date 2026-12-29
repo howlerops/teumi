@@ -603,7 +603,7 @@ switching branches, and restores the log. The cloud container accepts
 - **TurnTrace:** every model turn appends an observability record to the session JSONL: harness
   version, provider and model, a sha256 over the prompt prefix (cache-stability auditing),
   latency, cost, usage, the finish gate's verdict, and a stop label (`end_turn`, `max_turns`,
-  `spend_cap`, `budget_exhausted`). Read them with `teumi traces <session>`.
+  `spend_cap`, `budget_exhausted`, `stuck`). Read them with `teumi traces <session>`.
 - **Background commands:** a command that outlives its time limit (2 minutes unless the model
   asks for more, up to 10) moves to the background instead of being killed, and the model can start
   servers and long builds there (`bash` with `background: true`). Output goes to a private log file.

@@ -113,6 +113,11 @@ A sub-agent's task is a prompt too: give it a run of its own.
 After a run Teumi sometimes asks the model to look over its work. It then says its
 last `text` once more.
 
+Teumi also notices a model that goes round in circles
+([`stuck_check`](CONFIG.md#when-the-agent-is-stuck)): a script with the same call and
+the same result six times in a row is stopped after the sixth. The `text` of the turn
+after it is then the answer, and its `calls` are left out.
+
 Nothing of the script is kept in Teumi, so it goes on with the next prompt after a
 restart and a `session/load`.
 

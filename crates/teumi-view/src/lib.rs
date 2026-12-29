@@ -1514,11 +1514,17 @@ pub fn dropped_note(calls: usize) -> String {
     )
 }
 
+/// What stands under the answer of a run that the stuck check stopped
+/// (`stuck_check`).
+pub const STUCK_NOTE: &str = "Paused: the agent went round in circles, also after Teumi asked it \
+    what it would do differently. Tell it how to go on, or write \"go on\" to let it try again.";
+
 /// The transcript row of a run that stopped at one of its own limits, which
 /// otherwise looks like one that is done. A stop at the spend cap says so in
 /// the answer.
 pub fn limit_note(stop_label: &str, turns: u32) -> Option<String> {
     let limit = match stop_label {
+        "stuck" => return Some(STUCK_NOTE.to_string()),
         "max_turns" => format!("after {turns} turns, the most one message gets"),
         "budget_exhausted" => "at the most tokens one message gets".to_string(),
         _ => return None,
@@ -2419,6 +2425,7 @@ mod turn_meta_tests {
             )
         );
         assert!(ended("budget_exhausted").is_some_and(|note| note.contains("tokens")));
+        assert_eq!(ended("stuck").as_deref(), Some(STUCK_NOTE));
         assert_eq!(ended("end_turn"), None);
         // This one is part of the answer already.
         assert_eq!(ended("spend_cap"), None);
