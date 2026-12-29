@@ -2013,6 +2013,12 @@ fn build_agent_opt(
             .max_input_tokens
             .or(cfg.max_input_tokens)
             .unwrap_or(engine_defaults.max_input_tokens),
+        // A cap the user set holds for every model.
+        input_cap_lookup: (cli.max_input_tokens.is_none() && cfg.max_input_tokens.is_none()).then(
+            || -> Arc<teumi_core::InputCapLookup> {
+                Arc::new(|model| teumi_router::lookup(model).and_then(|info| info.input_cap))
+            },
+        ),
         max_total_tokens: cli
             .max_total_tokens
             .or(cfg.max_total_tokens)

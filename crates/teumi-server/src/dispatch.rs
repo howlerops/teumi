@@ -6231,6 +6231,7 @@ mod tests {
             output_per_m: 0.0,
             tier,
             max_output_tokens: None,
+            input_cap: None,
             auto: true,
             until: None,
             priced: true,

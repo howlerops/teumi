@@ -997,6 +997,22 @@ pub fn is_side_usage(label: &str) -> bool {
 /// Clients show such a message as a harness note, not as the user's words.
 pub const JOB_NOTICE_PREFIX: &str = "[background command";
 
+/// How the notes begin in which the harness shows the model its plan, the
+/// phase and the MCP servers still starting. They stay in the conversation
+/// where they were sent; clients leave them out, since they show the plan
+/// itself.
+pub const PLAN_NOTE_PREFIXES: [&str; 4] = [
+    "Current plan:",
+    "This session is in plan phase",
+    "Phase: ",
+    "(MCP servers still starting:",
+];
+
+/// Whether a user message is one of those notes.
+pub fn is_plan_note(text: &str) -> bool {
+    PLAN_NOTE_PREFIXES.iter().any(|p| text.starts_with(p))
+}
+
 /// How the task that `/retry` sends begins. Clients show it as a harness
 /// note, not as the user's words.
 pub const RETRY_PREFIX: &str = "[retry]";

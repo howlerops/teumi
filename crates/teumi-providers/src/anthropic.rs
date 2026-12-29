@@ -887,12 +887,14 @@ impl StreamAccumulator {
             });
         }
 
-        self.replay_blocks.sort_by_key(|(index, _)| *index);
-        let provider_blocks = self
-            .replay_blocks
-            .into_iter()
-            .map(|(index, payload)| replay_block(index, payload))
+        let texts = self
+            .text_blocks
+            .iter()
+            .filter(|(index, _)| *index != u64::MAX)
+            .map(|(index, text)| (*index, text.as_str()))
             .collect();
+        let tools = self.tool_blocks.iter().map(|(index, ..)| *index).collect();
+        let provider_blocks = replay_blocks(self.replay_blocks, texts, tools);
 
         Ok(TurnResponse {
             text,
@@ -943,22 +945,58 @@ fn replay_block(index: u64, payload: Value) -> ProviderBlock {
     }
 }
 
-/// The thinking and redacted_thinking blocks of a complete (non-streaming)
-/// response body, with their content positions (H7b-2).
-fn replay_blocks_from_body(body: &Value) -> Vec<ProviderBlock> {
-    body.get("content")
-        .and_then(Value::as_array)
+/// What has to go back as it came: the thinking blocks of a turn, in order,
+/// and beside them the text blocks when there were several, since the
+/// message keeps those as one joined text. `tools` are the positions of the
+/// tool calls. A block's index is its place among what goes back, so a blank
+/// text block, which the API doesn't take, leaves no gap.
+fn replay_blocks(
+    thinking: Vec<(u64, Value)>,
+    texts: Vec<(u64, &str)>,
+    tools: Vec<u64>,
+) -> Vec<ProviderBlock> {
+    let mut blocks = thinking;
+    let texts: Vec<_> = texts
         .into_iter()
-        .flatten()
-        .enumerate()
-        .filter(|(_, block)| {
-            matches!(
-                block.get("type").and_then(Value::as_str),
-                Some("thinking") | Some("redacted_thinking")
-            )
-        })
-        .map(|(index, block)| replay_block(index as u64, block.clone()))
+        .filter(|(_, text)| !text.trim().is_empty())
+        .collect();
+    let mut places: Vec<u64> = tools;
+    places.extend(blocks.iter().map(|(index, _)| *index));
+    places.extend(texts.iter().map(|(index, _)| *index));
+    let place = |index: u64| places.iter().filter(|p| **p < index).count() as u64;
+    if !blocks.is_empty() && texts.len() > 1 {
+        blocks.extend(
+            texts
+                .into_iter()
+                .map(|(index, text)| (index, json!({ "type": "text", "text": text }))),
+        );
+    }
+    blocks.sort_by_key(|(index, _)| *index);
+    blocks
+        .into_iter()
+        .map(|(index, payload)| replay_block(place(index), payload))
         .collect()
+}
+
+/// [`replay_blocks`] of a complete (non-streaming) response body, with their
+/// content positions (H7b-2).
+fn replay_blocks_from_body(body: &Value) -> Vec<ProviderBlock> {
+    let (mut thinking, mut texts, mut tools) = (Vec::new(), Vec::new(), Vec::new());
+    let content = body.get("content").and_then(Value::as_array);
+    for (index, block) in content.into_iter().flatten().enumerate() {
+        match block.get("type").and_then(Value::as_str) {
+            Some("thinking") | Some("redacted_thinking") => {
+                thinking.push((index as u64, block.clone()));
+            }
+            Some("text") => {
+                let text = block.get("text").and_then(Value::as_str);
+                texts.push((index as u64, text.unwrap_or_default()));
+            }
+            Some("tool_use") => tools.push(index as u64),
+            _ => {}
+        }
+    }
+    replay_blocks(thinking, texts, tools)
 }
 
 /// Build the `/v1/messages` request body from a [`TurnRequest`] for an API
@@ -976,9 +1014,10 @@ const BLOCK_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 /// What differs between Claude models in the fields Teumi sends:
 /// - effort words an older model refuses are lowered or left out;
 /// - from the 5.5 models (Fable and Mythos 5.1) on, a thinking block is
-///   refused when the conversation before it changed, which compaction and
-///   the plan message do. The 5.6 models answer that with a 400 on every
-///   account, so the API is told to drop such a block instead.
+///   refused when the conversation before it changed, which compaction, a
+///   late MCP server and an edited AGENTS.md do. The 5.6 models answer that
+///   with a 400 on every account, so the API is told to drop such a block
+///   instead.
 fn fit_to_model(body: &mut Value, req: &TurnRequest) {
     if let Some(effort) = req.effort {
         match effort_for(&req.model, effort) {
@@ -1050,7 +1089,7 @@ fn binds_thinking(model: &str) -> bool {
 ///   from cache. Request-only trailing messages
 ///   ([`TurnRequest::uncached_tail`]) stay after them.
 pub fn build_body_with_prefix(req: &TurnRequest, system_prefix: &str) -> Value {
-    let (mut body, repeated_end) = build_body_inner(req);
+    let (mut body, repeated_end) = build_body_inner(req, thinks_by_default(&req.model));
     apply_cache_breakpoints(&mut body, repeated_end);
     if system_prefix.is_empty() {
         return body;
@@ -1160,7 +1199,7 @@ fn last_markable_block(message: &Value, upto: usize) -> Option<usize> {
 /// is identical for API-key and subscription auth.
 ///
 /// `repeated_end` is the last block the NEXT turn will repeat. Request-only
-/// trailing messages (the per-turn plan message, [`TurnRequest::uncached_tail`])
+/// trailing messages (a side question, [`TurnRequest::uncached_tail`])
 /// come after it and never carry a marker: they change every turn, so a
 /// breakpoint on one is written and never read.
 ///
@@ -1232,16 +1271,23 @@ type RepeatedEnd = Option<(usize, usize)>;
 
 /// The body without conversation breakpoints, and where the repeated part of
 /// the conversation ends (see [`apply_cache_breakpoints`]).
-fn build_body_inner(req: &TurnRequest) -> (Value, RepeatedEnd) {
+///
+/// `keep_reasoning` sends the model's own thinking blocks back to it. The
+/// API asks for them unchanged on every request: without them the model has
+/// to work out again after each tool call what it had already settled.
+/// Whether the user SEES any thinking is [`TurnRequest::reasoning_summary`]
+/// alone.
+fn build_body_inner(req: &TurnRequest, keep_reasoning: bool) -> (Value, RepeatedEnd) {
     let mut messages: Vec<Value> = Vec::new();
     let mut last_role: Option<&'static str> = None;
     // Stored thinking blocks go back only on a request that itself turns
     // thinking on: a request without the `thinking` field must not carry
     // thinking content (conservative; the blocks stay in the log).
-    let thinking_on = req.reasoning_summary && summarized_thinking_supported(&req.model);
+    let show_thinking = req.reasoning_summary && summarized_thinking_supported(&req.model);
+    let thinking_on = show_thinking || keep_reasoning;
 
     // The last message the next turn repeats: request-only trailing
-    // messages (the plan message) stay out of the cached prefix.
+    // messages stay out of the cached prefix.
     let cached_last = req
         .messages
         .len()
@@ -1283,28 +1329,13 @@ fn build_body_inner(req: &TurnRequest) -> (Value, RepeatedEnd) {
                 ("user", blocks)
             }
             Role::Assistant => {
-                // Thinking blocks first, in their original order, exactly as
-                // the API sent them (H7b-2). Only blocks from this provider
-                // and api are replayed.
-                let mut blocks: Vec<Value> = if thinking_on {
+                // Only blocks from this provider and api are replayed.
+                let own = if thinking_on {
                     replayable_blocks(message, PROVIDER_ID, REPLAY_API)
-                        .into_iter()
-                        .map(|block| block.payload.clone())
-                        .collect()
                 } else {
                     Vec::new()
                 };
-                if !message.content.is_empty() {
-                    blocks.push(json!({ "type": "text", "text": message.content }));
-                }
-                for call in &message.tool_calls {
-                    blocks.push(json!({
-                        "type": "tool_use",
-                        "id": call.id,
-                        "name": call.name,
-                        "input": call.arguments,
-                    }));
-                }
+                let mut blocks = assistant_blocks(message, &own);
                 if blocks.is_empty() {
                     blocks.push(json!({ "type": "text", "text": "(empty assistant message)" }));
                 }
@@ -1369,12 +1400,16 @@ fn build_body_inner(req: &TurnRequest) -> (Value, RepeatedEnd) {
         }
         body["tools"] = Value::Array(tools);
     }
-    // Reasoning summary (H7b): only when the caller opted in AND the model
-    // accepts adaptive thinking with `display: "summarized"`. Every other
-    // request keeps no `thinking` field at all (older models use a
-    // `budget_tokens` form this code never sends).
-    if thinking_on {
+    // Adaptive thinking, said out loud for a model that has it on anyway,
+    // since a request that carries thinking blocks needs the field. Its text
+    // is asked for (H7b) only when the caller opted in: without `display`
+    // the blocks come back signed and empty. Every other request keeps no
+    // `thinking` field at all (older models use a `budget_tokens` form this
+    // code never sends).
+    if show_thinking {
         body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
+    } else if thinking_on {
+        body["thinking"] = json!({ "type": "adaptive" });
     }
     // Reasoning effort (H7a): the GA `output_config.effort` field, merged
     // into `output_config` when another feature already set one. No beta
@@ -1386,6 +1421,61 @@ fn build_body_inner(req: &TurnRequest) -> (Value, RepeatedEnd) {
         body["output_config"]["effort"] = json!(effort.label());
     }
     (body, repeated_end)
+}
+
+/// An assistant turn as the API sent it: `own` (its thinking blocks, each at
+/// the content position it had) between the text and the tool calls. A
+/// thinking block counts as changed when it moved among the turn's blocks,
+/// or when anything before it did, so the order matters as much as the text.
+fn assistant_blocks(message: &teumi_core::Message, own: &[&ProviderBlock]) -> Vec<Value> {
+    // An answer in several text blocks keeps them apart (see
+    // [`replay_blocks`]); `content` holds them joined.
+    let has_texts = own.iter().any(|block| block.kind == "text");
+    let mut rest = Vec::with_capacity(message.tool_calls.len() + 1);
+    if !has_texts && !message.content.trim().is_empty() {
+        rest.push(json!({ "type": "text", "text": message.content }));
+    }
+    for call in &message.tool_calls {
+        rest.push(json!({
+            "type": "tool_use",
+            "id": call.id,
+            "name": call.name,
+            "input": call.arguments,
+        }));
+    }
+    let mut blocks = Vec::with_capacity(own.len() + rest.len());
+    let (mut own, mut rest) = (own.iter().peekable(), rest.into_iter());
+    loop {
+        if let Some(block) = own.next_if(|block| block.index as usize <= blocks.len()) {
+            blocks.push(block.payload.clone());
+        } else if let Some(block) = rest.next() {
+            blocks.push(block);
+        } else if let Some(block) = own.next() {
+            blocks.push(block.payload.clone());
+        } else {
+            break;
+        }
+    }
+    // The API takes no assistant message that ends on a thinking block: what
+    // followed it was cut off, never ran, or was blank.
+    while blocks.last().is_some_and(is_thinking) {
+        blocks.pop();
+    }
+    blocks
+}
+
+fn is_thinking(block: &Value) -> bool {
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("thinking") | Some("redacted_thinking")
+    )
+}
+
+/// Whether `model` thinks without being asked to. Sending `adaptive` to one
+/// of these changes nothing; to an older one it would turn thinking on.
+fn thinks_by_default(model: &str) -> bool {
+    summarized_thinking_supported(model)
+        && teumi_types::model_names::version(model).as_slice() >= [5].as_slice()
 }
 
 /// Model-id prefixes that accept `thinking: {type: "adaptive", display:
@@ -1657,7 +1747,10 @@ pub fn build_subscription_body(
         .find(|m| m.role == Role::User)
         .map(|m| m.content.as_str())
         .unwrap_or("");
-    let (mut body, repeated_end) = build_body_inner(&prefixed);
+    // Reasoning goes back here only with `reasoning_summary`, as before:
+    // this body never asks for `drop_block` ([`fit_to_model`]), and without
+    // it a compaction would make the API refuse the request.
+    let (mut body, repeated_end) = build_body_inner(&prefixed, false);
     let mut system = vec![
         json!({
             "type": "text",
@@ -2005,26 +2098,99 @@ mod tests {
             req.effort = Some(effort);
             let body = build_body(&req);
             assert_eq!(body["output_config"], json!({ "effort": label }));
-            assert!(body.get("thinking").is_none(), "no thinking field added");
+            assert!(body["thinking"].get("effort").is_none());
             assert_eq!(body["max_tokens"], 8192, "rest of the body unchanged");
         }
     }
 
-    /// H7b: flag false = byte-identical body (no `thinking` key at all),
-    /// for a model that would otherwise be supported.
+    /// Without the flag nothing readable is asked for: a model that thinks
+    /// anyway is told so (its blocks go back to it), and an older one, which
+    /// that would turn on, gets no `thinking` key at all.
     #[test]
-    fn reasoning_summary_false_leaves_the_body_unchanged() {
-        let mut req = sample_request();
-        req.model = "claude-opus-5-5".into();
-        req.reasoning_summary = false;
-        let off = build_body(&req);
-        assert!(off.get("thinking").is_none());
-        let baseline = {
-            let mut plain = sample_request();
-            plain.model = "claude-opus-5-5".into();
-            build_body(&plain)
+    fn reasoning_summary_false_asks_for_no_thinking_text() {
+        let thinking = |model: &str| {
+            let mut req = sample_request();
+            req.model = model.into();
+            build_body(&req).get("thinking").cloned()
         };
-        assert_eq!(off, baseline);
+        let adaptive = |more: Value| {
+            let mut field = json!({ "type": "adaptive" });
+            field
+                .as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            Some(field)
+        };
+        for model in ["claude-opus-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"] {
+            let drop = json!({"block_binding": {"prefix_mismatch_behavior": "drop_block"}});
+            assert_eq!(thinking(model), adaptive(drop), "{model}");
+        }
+        assert_eq!(thinking("claude-opus-5"), adaptive(json!({})));
+        for model in [
+            "claude-opus-4-8",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5",
+            "some-unknown-model",
+        ] {
+            assert_eq!(thinking(model), None, "{model}");
+        }
+    }
+
+    /// A turn goes back block for block as it came: hidden (empty) thinking,
+    /// thinking between texts and calls, and several texts kept apart.
+    #[test]
+    fn an_assistant_turn_goes_back_in_the_order_it_came() {
+        let think = |s: &str| json!({"type": "thinking", "thinking": "", "signature": s});
+        let text = |s: &str| json!({"type": "text", "text": s});
+        let tool = |s: &str| json!({"type": "tool_use", "id": s, "name": "read", "input": {}});
+        let sent_back = |content: Value| {
+            let parsed = parse_response(json!({
+                "content": content, "stop_reason": "tool_use",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }))
+            .unwrap();
+            let mut turn = Message::assistant(parsed.text);
+            turn.tool_calls = parsed.tool_calls;
+            turn.provider_blocks = parsed.provider_blocks;
+            let mut req = sample_request();
+            req.model = "claude-opus-5-6".into();
+            req.messages = vec![Message::user("q"), turn, Message::user("go on")];
+            let mut body = build_body(&req);
+            let mut blocks = body["messages"][1]["content"].take();
+            for block in blocks.as_array_mut().unwrap() {
+                block.as_object_mut().unwrap().remove("cache_control");
+            }
+            blocks
+        };
+        for content in [
+            json!([think("a"), text("I'll look."), tool("1"), tool("2")]),
+            json!([think("a"), think("b"), tool("1")]),
+            json!([text("First."), think("a"), tool("1"), think("b"), tool("2")]),
+            json!([
+                think("a"),
+                text("One."),
+                think("b"),
+                text("Two."),
+                tool("1")
+            ]),
+        ] {
+            assert_eq!(sent_back(content.clone()), content);
+        }
+        // Blank text can't be sent, and leaves the order alone.
+        assert_eq!(
+            sent_back(json!([text("\n\n"), think("a"), tool("1")])),
+            json!([think("a"), tool("1")])
+        );
+        // Nothing may end on a thinking block.
+        assert_eq!(
+            sent_back(json!([think("a"), text("Done."), think("b")])),
+            json!([think("a"), text("Done.")])
+        );
+        assert_eq!(
+            sent_back(json!([think("a")]))[0]["type"],
+            "text",
+            "a turn of thinking alone"
+        );
     }
 
     /// H7b: flag true on a supported id = exact adaptive+summarized field.

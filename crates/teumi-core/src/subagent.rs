@@ -2015,6 +2015,7 @@ pub(crate) fn child_config(
         model_flagged: false,
         max_turns: crate::agents::subagent_max_turns(persona),
         max_input_tokens: parent.max_input_tokens,
+        input_cap_lookup: parent.input_cap_lookup.clone(),
         max_total_tokens: budget_tokens,
         // A child's budget is counted by price weight: a long run re-sending
         // a cached context is cheap and must not trip it early.
