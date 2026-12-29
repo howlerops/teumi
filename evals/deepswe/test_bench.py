@@ -319,6 +319,46 @@ print("--no-pair" if help_ else "".join("%-20s %-28s %s\\n" % (n, "starts with T
         self.assertEqual(played, [0])
         self.assertEqual(len(bench.results(opts)), 1)
 
+    def test_a_usage_limit_stops_the_run_and_only_the_rest_runs_after_it(self):
+        opts = argparse.Namespace(name="limit-test", agents=("teumi", "omp"), only=None)
+        tasks, played, printed = bench.load_tasks()[:6], [], []
+        def one_run(task, name, *_):
+            played.append((task["id"], name))
+            outcome = "usage limit" if len(played) == 6 else "solved"
+            return {k: v for k, v in row(task["id"], name, outcome).items() if k != "round"}
+        with mock.patch.multiple(bench, check=lambda o: {a: (a, "1") for a in o.agents}, get_suite=lambda: None, get_image=lambda t: None, prove=lambda t: True, one_run=one_run,
+                                 report=lambda o: None, say=printed.append, drop_image=lambda i: None, free_space=lambda: 100 * bench.GB):
+            with self.assertRaises(SystemExit):
+                bench.play(opts, tasks, 1)
+            self.assertEqual(len(played), 6)
+            self.assertIn("usage limit", printed[-1])
+            bench.play(opts, tasks, 1)
+        every = [(t["id"], a) for i, t in enumerate(tasks) for a in bench.order(opts.agents, 1, i)]
+        self.assertEqual(played, every[:6] + every[5:])  # the stopped run again, and none that was finished
+        self.assertEqual([a for _, a in every[::2]].count("teumi"), 3)  # each goes first on half of the tasks
+        self.assertEqual({r["outcome"] for r in bench.results(opts).values()}, {"solved"})
+
+    def test_time_spent_waiting_for_a_limit_is_not_the_agents(self):
+        for text in ("You've hit your weekly limit", "Claude usage limit reached"):
+            self.assertTrue(bench.STUCK.search(text), text)
+        for text in ("429 too many requests, retrying", "rate limit, retry in 5 s"):
+            self.assertFalse(bench.STUCK.search(text), text)
+
+    def test_the_summary_names_what_ran(self):
+        opts, me = argparse.Namespace(name="builds"), bench.which_build(__file__)
+        self.assertRegex(me["build"], r"^[0-9a-f]{8}$")
+        rows = [dict(row(t, a), build=a[:1] + "1", kit="k1") for t in ("t1", "t2") for a in ("teumi", "omp")]
+        def summary():
+            bench.write(bench.results_file(opts), "".join(json.dumps(r) + "\n" for r in rows))
+            bench.report(opts)
+            return bench.tail(os.path.join(bench.ROOT, "builds", "summary.md"), 10 ** 5)
+        text = summary()
+        self.assertIn("Versions: Teumi 1.0.0 (build t1), oh-my-pi 1.0.0 (build o1). Kit: k1.", text)
+        self.assertIn("Added up over these 2: Teumi 20 min, $0.04; oh-my-pi 20 min, $0.04.", text)
+        self.assertNotIn("changed between these runs", text)
+        rows[2]["build"] = "t2"
+        self.assertIn("Teumi changed between these runs", summary())
+
     def test_packages_and_builds_stay_on_the_containers_own_disk(self):
         def words(lang, ignored, *folders):
             top = tempfile.mkdtemp(dir=TMP)
