@@ -400,6 +400,7 @@ enum Served {
 
 const READ_HINT: &str = "served by `read`; prefer the read tool";
 const WRITE_HINT: &str = "served by `write`; prefer the write tool";
+const REST_NOT_RUN: &str = "\nThe commands after this write did not run.";
 const EDIT_HINT: &str =
     "ran as written; prefer the `edit` tool for in-place edits (it shows a diff)";
 
@@ -4763,11 +4764,11 @@ impl Engine {
                 Served::Done((outcome, ran))
             }
             Redirect::Write => {
-                let Some((path, content)) = write_payload(command, wd) else {
+                let Some(write) = write_payload(command, wd) else {
                     return Served::Refuse;
                 };
                 let args = serde_json::json!({
-                    "path": path, "content": content, "overwrite": true
+                    "path": write.path, "content": write.content, "overwrite": true
                 });
                 let (mut outcome, ran) =
                     Box::pin(self.execute_tool(session_id, &sub("write", args), ctx, false)).await;
@@ -4775,7 +4776,22 @@ impl Engine {
                 if ran && !outcome.is_error {
                     outcome.content = format!("{WRITE_HINT}\n{}", outcome.content);
                 }
-                Served::Done((outcome, ran))
+                if write.rest.is_empty() {
+                    return Served::Done((outcome, ran));
+                }
+                if !ran || outcome.is_error {
+                    outcome.content.push_str(REST_NOT_RUN);
+                    return Served::Done((outcome, ran));
+                }
+                // The commands after the heredoc are a bash call of their
+                // own: every gate above holds for them too, and a second
+                // heredoc is served the same way.
+                let mut next = call.clone();
+                next.arguments["command"] = serde_json::json!(write.rest);
+                let (after, _) = Box::pin(self.execute_tool(session_id, &next, ctx, false)).await;
+                outcome.content = format!("{}\n{}", outcome.content, after.content);
+                outcome.is_error = after.is_error;
+                Served::Done((outcome, true))
             }
             Redirect::Edit => {
                 // Ask mode keeps the refusal: the user should see a diff in
@@ -9103,6 +9119,48 @@ mod tests {
             bash_served("cat > a.js <<EOF\n$HOME\nEOF", approve_all_config(), &all).await;
         assert!(out.is_error && !ran && out.content.contains("`write`"));
         assert!(log.lock().unwrap().is_empty());
+    }
+
+    /// Refusing such a command cost the model the whole file a second time.
+    #[tokio::test]
+    async fn commands_after_a_heredoc_write_run_once_it_is_written() {
+        let all = ["read", "edit", "write"];
+        let cmd = "cat > a.js <<'E'\nx\nE\ncat > b.js <<'E'\ny\nE\nnode a.js | tail -5";
+        let (out, ran, log) = bash_served(cmd, approve_all_config(), &all).await;
+        assert!(ran && !out.is_error, "{out:?}");
+        let write = |path: &str, text: &str| {
+            let args = json!({"path": path, "content": text, "overwrite": true});
+            ("write".to_string(), args)
+        };
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                write("a.js", "x\n"),
+                write("b.js", "y\n"),
+                (
+                    "bash".to_string(),
+                    json!({"command": "node a.js | tail -5"})
+                ),
+            ]
+        );
+        assert!(out.content.ends_with("bash result"), "{}", out.content);
+
+        // Each part is asked about by itself: a write that is turned down
+        // stops the rest.
+        let (out, ran, log) = bash_served(cmd, ask_config(false), &all).await;
+        assert!(out.is_error && !ran, "{out:?}");
+        assert!(out.content.ends_with(REST_NOT_RUN), "{}", out.content);
+        assert!(log.lock().unwrap().is_empty());
+        let only_writes: Arc<crate::Approver> =
+            Arc::new(|ask: &crate::ApprovalAsk<'_>| ask.call.name == "write");
+        let config = EngineConfig {
+            approver: Some(only_writes),
+            ..EngineConfig::default()
+        };
+        let (out, ran, log) = bash_served(cmd, config, &all).await;
+        assert!(out.is_error && ran, "{out:?}");
+        let names: Vec<String> = log.lock().unwrap().iter().map(|(n, _)| n.clone()).collect();
+        assert_eq!(names, ["write", "write"]);
     }
 
     #[tokio::test]
