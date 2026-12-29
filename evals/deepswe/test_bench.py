@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TMP = os.path.realpath(tempfile.mkdtemp(prefix="bench-test-"))
@@ -258,6 +259,65 @@ print("--no-pair" if help_ else "".join("%-20s %-28s %s\\n" % (n, "starts with T
         body = "print('  --no-mcp' if help_ else '' if a[0] == '--no-mcp' else 'web                  starts with Teumi            config.toml')"
         self.assertEqual(bench.teumi_alone(self.fake_teumi(body), self.dir, app=True), (["--no-mcp"], ["web"]))
         self.assertEqual(bench.teumi_alone(self.fake_teumi("print('no project MCP servers')"), self.dir), ([], []))
+
+    def pulls(self, *answers):
+        """bench.pull with a docker that gives these answers in turn: (its error or None, tries, seconds waited, what it printed)."""
+        tries, waited, printed = [], [], []
+        def docker(cmd, *_, **__):
+            self.assertEqual(cmd[:2], ["docker", "pull"])
+            tries.append(cmd)
+            return answers[min(len(tries), len(answers)) - 1]
+        with mock.patch.object(bench, "out", docker), mock.patch.object(bench.time, "sleep", waited.append), \
+                mock.patch.object(bench, "say", printed.append), mock.patch.object(bench, "MAC", False):
+            try:
+                bench.pull("an/image:1")
+                error = None
+            except RuntimeError as e:
+                error = str(e)
+        return error, len(tries), waited, "\n".join(printed)
+
+    BUSY = (1, "Error response from daemon: toomanyrequests: Rate exceeded\n")
+
+    def test_a_busy_image_server_is_asked_again_after_a_wait(self):
+        error, tries, waited, printed = self.pulls(self.BUSY, self.BUSY, (1, "net/http: TLS handshake timeout"), (0, "an/image:1"))
+        self.assertEqual((error, tries, waited), (None, 4, [30, 60, 60, 60]))
+        self.assertIn("toomanyrequests: Rate exceeded", printed)
+        self.assertIn("waits 30 s and tries again (try 2 of 7)", printed)
+        self.assertIn("waits 2 min and tries again (try 4 of 7)", printed)
+        self.assertIn("still waiting, 1 min left", printed)
+
+    def test_an_image_server_that_stays_busy_ends_the_tries(self):
+        error, tries, waited, _ = self.pulls(self.BUSY)
+        self.assertEqual((tries, sum(waited)), (7, sum(bench.WAITS)))
+        self.assertLessEqual(max(waited), 60)  # so something new shows every minute
+        self.assertIn("failed 7 times", error)
+        self.assertIn("Rate exceeded", error)
+
+    def test_what_waiting_cannot_fix_fails_at_once(self):
+        for text in ("Error response from daemon: manifest for an/image:1 not found: manifest unknown", "pull access denied for an/image, repository does not exist",
+                     "no matching manifest for linux/amd64 in the manifest list entries", "write /var/lib/docker/tmp/x: no space left on device", "not found", "no answer in 3600 s",
+                     "Cannot connect to the Docker daemon at unix:///docker.sock. Is the docker daemon running?", "error during connect: Get http://x: connection refused"):
+            error, tries, waited, _ = self.pulls((1, text))
+            self.assertEqual((tries, waited), (1, []), text)
+            self.assertIn(text, error)
+
+    def test_a_download_that_keeps_failing_stops_the_run_and_the_same_command_goes_on(self):
+        opts = argparse.Namespace(name="pull-test", agents=("teumi",), only=None)
+        task, printed, played, answers = bench.load_tasks()[0], [], [], [self.BUSY] * 7 + [(0, "")]
+        def docker(cmd, *_, **__):
+            return answers.pop(0) if cmd[1] == "pull" else (1, "")
+        def one_run(*_):
+            played.append(len(answers))
+            return {k: v for k, v in row(task["id"], "teumi").items() if k != "round"}
+        with mock.patch.multiple(bench, out=docker, check=lambda o: {"teumi": ("teumi", "1")}, get_suite=lambda: None, prove=lambda t: True, one_run=one_run,
+                                 report=lambda o: None, say=printed.append, pause=lambda s: None, free_space=lambda: 100 * bench.GB):
+            with self.assertRaises(SystemExit):
+                bench.play(opts, [task], 1)
+            self.assertEqual(played, [])  # no run began, so no minutes were counted
+            self.assertIn("the same command goes on from here", printed[-1])
+            bench.play(opts, [task], 1)
+        self.assertEqual(played, [0])
+        self.assertEqual(len(bench.results(opts)), 1)
 
     def test_no_secret_word_is_ever_written_down(self):
         source = bench.tail(os.path.join(HERE, "bench.py"), 10 ** 6)

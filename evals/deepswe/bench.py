@@ -545,13 +545,51 @@ def have_image(image):
     return out(["docker", "image", "inspect", image], 60)[0] == 0
 
 
+# What a download says when waiting can help. Anything else, such as an image that isn't there, fails at once.
+PASSING = re.compile(r"toomanyrequests|too many requests|rate exceeded|time-?out|deadline exceeded|connection (?:reset|refused|closed)|broken pipe|\bEOF\b|no such host"
+                     r"|temporary failure|network is (?:unreachable|down)|no route to host|internal server error|bad gateway|service unavailable", re.I)
+NO_DOCKER = re.compile(r"docker daemon running|error during connect", re.I)  # can hold "connection refused", but it is Docker that is gone
+WAITS = (30, 60, 120, 240, 480, 900)  # seconds before each new try, about half an hour in all
+
+
+def pause(seconds):
+    """Wait, and say each minute how long is left."""
+    awake = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())]) if MAC else None
+    try:
+        while seconds > 0:
+            part = min(seconds, 60)
+            time.sleep(part)
+            seconds -= part
+            if seconds:
+                say("    still waiting, %d min left" % (seconds // 60))
+    finally:
+        if awake:
+            awake.terminate()
+
+
+def pull(image):
+    """Download an image. When the server is busy or the connection drops, try again after a longer and longer wait."""
+    for n, wait in enumerate(WAITS + (None,), 1):
+        rc, text = out(["docker", "pull", "-q", "--platform", "linux/amd64", image], 3600)
+        if not rc:
+            return
+        text = text.strip()[-600:]
+        if NO_DOCKER.search(text) or not PASSING.search(text):
+            raise RuntimeError("Getting the image failed: " + text)
+        if wait is None:
+            raise RuntimeError("Getting the image failed %d times in a row, with longer and longer waits between: %s" % (n, text))
+        say("  the download failed: %s" % text.splitlines()[-1][-200:])
+        say("  this often passes, so it waits %s and tries again (try %d of %d)" % ("%d s" % wait if wait < 60 else "%d min" % (wait // 60), n + 1, len(WAITS) + 1))
+        pause(wait)
+
+
 def get_image(task):
     if have_image(task["image"]):
         return
     if free_space() < 12 * GB:
         raise RuntimeError("less than 12 GB of disk is free, so the next image doesn't fit. Free some space, or run `bench.py clean`.")
     say("  getting the project's image (about 1 GB, once) ...")
-    must(["docker", "pull", "-q", "--platform", "linux/amd64", task["image"]], "Getting the image", 3600)
+    pull(task["image"])
     write(os.path.join(ROOT, "images.txt"), task["image"] + "\n", "a")
 
 
@@ -819,6 +857,10 @@ def check(opts, app=False):
         if not have_image(tiny):
             os.makedirs(ROOT, exist_ok=True)
             write(os.path.join(ROOT, "images.txt"), tiny + "\n", "a")
+            try:
+                pull(tiny)
+            except RuntimeError as e:
+                stop("Not ready yet:\n- %s" % e)
         rc, text = out(["docker", "run", "--rm", "--platform", "linux/amd64", tiny, "uname", "-m"], 180)
         line(rc == 0 and "x86_64" in text, "it can run the projects' Intel images")
         if rc or "x86_64" not in text:
