@@ -426,8 +426,13 @@ pub fn build_body_for(req: &TurnRequest, provider_id: &str) -> Value {
             Role::Assistant => {
                 // Reasoning items first, in their original order, exactly as
                 // received (H7b-2); only this provider's Responses items.
+                // Nothing is stored on the server, so an item without its
+                // encrypted content is only an id that nobody can look up.
                 for block in replayable_blocks(message, provider_id, REPLAY_API) {
-                    input.push(block.payload.clone());
+                    let content = block.payload["encrypted_content"].as_str();
+                    if content.is_some_and(|content| !content.is_empty()) {
+                        input.push(block.payload.clone());
+                    }
                 }
                 if !message.content.is_empty() {
                     input.push(json!({
@@ -472,10 +477,10 @@ pub fn build_body_for(req: &TurnRequest, provider_id: &str) -> Value {
         "store": false,
         "stream": true,
     });
-    // Reasoning on: ask for the encrypted reasoning items so they can be
-    // sent back on the next turn (store is false, so this is the only copy).
-    // Absent when reasoning is off: the request bytes are unchanged then.
-    if req.effort.is_some() || req.reasoning_summary {
+    // Ask for the encrypted reasoning items so they can be sent back on the
+    // next turn (store is false, so this is the only copy). A model that
+    // reasons does so with no effort set too. Other models refuse the word.
+    if req.effort.is_some() || req.reasoning_summary || reasons(&req.model) {
         body["include"] = json!(["reasoning.encrypted_content"]);
     }
     if !tools.is_empty() {
@@ -494,6 +499,17 @@ pub fn build_body_for(req: &TurnRequest, provider_id: &str) -> Value {
         body["reasoning"]["effort"] = json!(effort_word(provider_id, &req.model, effort));
     }
     body
+}
+
+/// Whether `model` reasons without being asked: GPT-5 and later but for its
+/// chat versions, and the o series.
+fn reasons(model: &str) -> bool {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    let o_series = name
+        .strip_prefix('o')
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    let gpt = name.starts_with("gpt-") && !name.contains("chat");
+    o_series || (gpt && teumi_types::model_names::version(name) >= vec![5])
 }
 
 /// The effort word `model` takes with an API key: GPT-5.6 and later know
@@ -1038,9 +1054,38 @@ mod tests {
         assert_eq!(input[1], reasoning_item, "byte-for-byte item");
         assert_eq!(input[2]["type"], "function_call");
 
-        // Off: no include key at all.
+        // No effort set: GPT-5 reasons all the same.
         req.effort = None;
-        assert!(build_body(&req).get("include").is_none());
+        assert_eq!(build_body(&req)["include"], body["include"]);
+        assert_eq!(build_body(&req)["input"], body["input"]);
+        // An item that came without its content has nothing to give back.
+        req.messages[1].provider_blocks[0].payload["encrypted_content"] = Value::Null;
+        assert_eq!(build_body(&req)["input"][1]["type"], "function_call");
+    }
+
+    #[test]
+    fn reasoning_is_asked_for_only_from_models_that_reason() {
+        for (model, included) in [
+            ("gpt-5", true),
+            ("gpt-5.6", true),
+            ("gpt-6.2-sol", true),
+            ("gpt-5.1-codex-max", true),
+            ("o3", true),
+            ("o4-mini", true),
+            ("gpt-5-chat-latest", false),
+            ("gpt-4.1", false),
+            ("gpt-4o", false),
+            ("gpt-4-0613", false),
+            ("local-model-7", false),
+        ] {
+            let mut req = request();
+            req.model = model.into();
+            assert_eq!(
+                build_body(&req).get("include").is_some(),
+                included,
+                "{model}"
+            );
+        }
     }
 
     #[test]
@@ -1268,7 +1313,7 @@ mod tests {
     #[test]
     fn api_key_body_matches_the_chatgpt_body_shape() {
         let mut req = request();
-        // Without reasoning: byte-identical bodies.
+        // No effort set: byte-identical bodies.
         assert_eq!(build_body_for(&req, API_KEY_PROVIDER_ID), build_body(&req));
         // With reasoning: same include + reasoning.effort in both modes.
         req.effort = Some(teumi_core::Effort::Low);
@@ -1276,10 +1321,9 @@ mod tests {
         assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(body["reasoning"], json!({"effort": "low"}));
         assert_eq!(body, build_body(&req));
-        // Off again: no include, no reasoning key.
+        // Off again: no reasoning key.
         req.effort = None;
         let body = build_body_for(&req, API_KEY_PROVIDER_ID);
-        assert!(body.get("include").is_none());
         assert!(body.get("reasoning").is_none());
     }
 
