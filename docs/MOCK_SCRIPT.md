@@ -99,7 +99,9 @@ about again), and commits past the hooks:
   the one that stands last counts. The same prompt again plays its run again.
 - **`turns`**: the answers of the model, in order. Each has a `text`, `calls`, or
   both. Every turn but the last calls a tool, and the last has only a `text`, since a
-  turn without a call ends the run.
+  turn without a call ends the run. `tokens` (may be left out) is what a turn counts
+  for, to try [a limit](CONFIG.md#when-a-limit-ends-a-message) such as
+  `--max-total-tokens`.
 - **`calls`**: `tool` is the name of a tool, `args` are its arguments. The most used:
   `read` (`path`), `write` (`path`, `content`, `overwrite`), `edit` (`path`,
   `old_string`, `new_string`, `replace_all`) and `bash` (`command`). A tool of an MCP

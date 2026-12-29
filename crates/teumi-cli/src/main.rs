@@ -1629,7 +1629,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             outcome.iterations,
             if outcome.goal_met {
                 "goal reported complete"
-            } else if outcome.summary.stuck {
+            } else if outcome.summary.stuck() {
                 "stopped before the goal was reported (the agent is stuck)"
             } else {
                 "stopped before the goal was reported (cap or budget)"
@@ -1661,14 +1661,21 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
 
     if summary.answer.is_empty() {
         eprintln!(
-            "note: no final answer — the run stopped at a turn/budget limit \
-             ({} turns, {} tool calls); see the session transcript",
+            "note: no final answer ({} turns, {} tool calls); see the session transcript",
             summary.turns, summary.tool_calls
         );
     } else {
         println!("{}", summary.answer);
     }
-    if summary.stuck {
+    // The answer already tells of a stop at the spend cap.
+    let limit = teumi_view::limit_reached(summary.stop_label, summary.turns);
+    if let Some(limit) = limit.filter(|_| summary.stop_label != "spend_cap") {
+        println!(
+            "\n[stopped {limit}. The work may not be done. Go on with: teumi --resume={} \"...\"]",
+            summary.session_id
+        );
+    }
+    if summary.stuck() {
         println!(
             "\n[stopped: the agent went round in circles, also after it was asked what it would \
              do differently. Go on with: teumi --resume={} \"...\"]",
@@ -4725,8 +4732,8 @@ async fn run_chat(cli: &Cli, cfg: &config::Config) -> anyhow::Result<()> {
                 if summary.answer.is_empty() {
                     println!();
                 }
-                if summary.stuck {
-                    println!("\n{}", teumi_view::STUCK_NOTE);
+                if let Some(note) = teumi_view::stop_note(summary.stop_label, summary.turns) {
+                    println!("\n{note}");
                 }
                 println!(
                     "\n[+{} tok — cumulative {} tok, {} turns, {} tool calls]",

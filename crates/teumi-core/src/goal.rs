@@ -63,7 +63,7 @@ pub async fn run_goal_loop(
         current_session = Some(run.session_id);
         iterations += 1;
         let answer = run.answer.clone();
-        let stopped = answer.contains("[stopped:") || run.stuck;
+        let stopped = answer.contains("[stopped:") || run.stuck();
         let goal_met = answer.contains(GOAL_COMPLETE_MARKER);
         summary = Some(run);
         if goal_met || stopped {
@@ -177,7 +177,7 @@ mod tests {
         let out = run_goal_loop(&engine, None, "do it", "it is done", 9)
             .await
             .unwrap();
-        assert!(!out.goal_met && out.summary.stuck);
+        assert!(!out.goal_met && out.summary.stuck());
         assert_eq!((out.iterations, out.summary.turns), (1, 7));
     }
 

@@ -408,7 +408,7 @@ fn summary_to_json(summary: &RunSummary) -> Value {
             "cached_input_tokens": summary.usage.cached_input_tokens,
         },
         "models_used": summary.models_used,
-        "stuck": summary.stuck,
+        "stuck": summary.stuck(),
     })
 }
 

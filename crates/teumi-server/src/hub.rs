@@ -1446,7 +1446,7 @@ impl SessionHandle {
             RunEnd::Turn(Err(error)) | RunEnd::Shell(Err(error)) => Some(error.to_string()),
             _ => None,
         };
-        let stuck = matches!(&end, RunEnd::Turn(Ok(summary)) if summary.stuck);
+        let stuck = matches!(&end, RunEnd::Turn(Ok(summary)) if summary.stuck());
         self.stuck.store(stuck, Ordering::Relaxed);
         let looping = lock(&self.wake)
             .as_ref()
@@ -3319,7 +3319,7 @@ mod tests {
                 tool_calls: 0,
                 usage: Default::default(),
                 models_used: vec![],
-                stuck: false,
+                stop_label: "end_turn",
             })
         })
     }
@@ -3782,7 +3782,7 @@ mod tests {
                 tool_calls: 0,
                 usage: Default::default(),
                 models_used: vec![],
-                stuck: false,
+                stop_label: "end_turn",
             })
         })
     }

@@ -123,6 +123,23 @@ Where you see it:
 Sub-agents are not checked: they have a turn and a token limit and report to the main
 agent. `stuck_check = false` turns it off.
 
+### When a limit ends a message
+
+`--max-turns`, `max_total_tokens` and `--max-cost` each hold for one message, and none
+is set by default. A run that reaches one stops without a last answer, and your next
+message goes on from there. So that this does not look like work that is done, Teumi
+says which limit it was:
+
+- **App, `teumi chat` and `teumi acp`:** for example "Stopped at the most tokens one
+  message gets. The work may not be done: write "go on" and it continues." In the app
+  a stop at the spend cap has its own words, with the amount.
+- **`teumi acp`:** it comes as text of the agent, right before the prompt ends with
+  `end_turn`. ACP has the stop reasons `max_tokens` and `max_turn_requests`, but there
+  are clients that show `max_tokens` as a failed turn, and there is none for the spend
+  cap.
+- **One-off jobs (`teumi "..."`):** the line under the answer says it, with the command
+  that goes on. The exit code is 0.
+
 ## [permissions]
 
 The approval mode, and rules that decide, per tool call, whether it runs, asks or

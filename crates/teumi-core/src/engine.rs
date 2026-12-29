@@ -3360,7 +3360,7 @@ impl Engine {
             tool_calls: state.tool_calls_executed,
             usage: std::mem::take(&mut state.total),
             models_used: std::mem::take(&mut state.models_used),
-            stuck: state.stop_label == "stuck",
+            stop_label: state.stop_label,
         })
     }
 
