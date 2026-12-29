@@ -60,6 +60,7 @@ pub mod skills;
 /// Speculative mid-stream execution subsystem (private to the crate; the
 /// engine's run loop is the only client).
 pub(crate) mod speculative;
+mod stuck;
 pub mod subagent;
 pub mod team;
 pub mod testing;
@@ -1528,6 +1529,11 @@ pub struct EngineConfig {
     /// what is left), which becomes the run's answer. Set for `delegate`
     /// children so a paused child checks in with its lead (default `false`).
     pub limit_check_in: bool,
+    /// `stuck_check`: ask a run that goes round in circles what it will do
+    /// differently, and stop it for the user when that does not help
+    /// ([`stuck`]). For the lead only: a sub-agent has limits of its own.
+    /// Default `false`; the binary turns it on.
+    pub stuck_check: bool,
 }
 
 /// Per-tier ordered fallback candidates for [`EngineConfig::tier_fallbacks`].
@@ -1725,6 +1731,7 @@ impl Default for EngineConfig {
             keep_warm: None,
             weighted_budget: false,
             limit_check_in: false,
+            stuck_check: false,
         }
     }
 }

@@ -448,6 +448,8 @@ pub struct SessionHandle {
     /// with the run slot held, so an interrupt and a new run's start cannot
     /// interleave their writes (LG-c).
     aborted: AtomicBool,
+    /// The last run stopped because its agent went round in circles.
+    stuck: AtomicBool,
     /// How the last run ended: its error, or `None` when it went well.
     failed: Mutex<Option<String>>,
     /// When the rate limit that stopped a run ends, as the provider said.
@@ -1443,6 +1445,8 @@ impl SessionHandle {
             RunEnd::Turn(Err(error)) | RunEnd::Shell(Err(error)) => Some(error.to_string()),
             _ => None,
         };
+        let stuck = matches!(&end, RunEnd::Turn(Ok(summary)) if summary.stuck);
+        self.stuck.store(stuck, Ordering::Relaxed);
         let looping = lock(&self.wake)
             .as_ref()
             .is_some_and(|armed| armed.wire.rounds > 0);
@@ -1491,7 +1495,10 @@ impl SessionHandle {
                         &mut seq,
                         Payload::Notify {
                             kind: NotifyKind::Done,
-                            text: notify_done_text(self.id, title.as_deref()),
+                            text: match stuck {
+                                true => notify_stuck_text(self.id, title.as_deref()),
+                                false => notify_done_text(self.id, title.as_deref()),
+                            },
                         },
                     );
                 }
@@ -1555,6 +1562,8 @@ impl SessionHandle {
             Some("the session changed")
         } else if self.plan_pending() {
             Some("a plan waits for your decision")
+        } else if self.stuck.load(Ordering::Relaxed) {
+            Some("the agent went round in circles and needs you")
         } else {
             None
         }
@@ -2817,6 +2826,7 @@ impl SessionHub {
             pending: Mutex::new(HashMap::new()),
             gate_order: Mutex::new(()),
             aborted: AtomicBool::new(false),
+            stuck: AtomicBool::new(false),
             failed: Mutex::new(None),
             limit_ends: Mutex::new(None),
             busy: AtomicBool::new(false),
@@ -3172,15 +3182,19 @@ const NOTIFY_TITLE_CHARS: usize = 60;
 /// `done: <short session id>` when the session has no title. Every `Notify`
 /// text is built here, so the wording lives in one place (H5a).
 pub(crate) fn notify_done_text(session: SessionId, title: Option<&str>) -> String {
+    format!("done: {}", notify_name(session, title))
+}
+
+/// Notify text for a run that stopped for the user because its agent went
+/// round in circles, named like a finished one.
+pub(crate) fn notify_stuck_text(session: SessionId, title: Option<&str>) -> String {
+    format!("stuck, needs you: {}", notify_name(session, title))
+}
+
+fn notify_name(session: SessionId, title: Option<&str>) -> String {
     match title.map(str::trim).filter(|title| !title.is_empty()) {
-        Some(title) => format!(
-            "done: {}",
-            title.chars().take(NOTIFY_TITLE_CHARS).collect::<String>()
-        ),
-        None => {
-            let id = session.to_string();
-            format!("done: {}", &id[..8])
-        }
+        Some(title) => title.chars().take(NOTIFY_TITLE_CHARS).collect(),
+        None => session.to_string()[..8].to_string(),
     }
 }
 
@@ -3303,6 +3317,7 @@ mod tests {
                 tool_calls: 0,
                 usage: Default::default(),
                 models_used: vec![],
+                stuck: false,
             })
         })
     }
@@ -3765,6 +3780,7 @@ mod tests {
                 tool_calls: 0,
                 usage: Default::default(),
                 models_used: vec![],
+                stuck: false,
             })
         })
     }

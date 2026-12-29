@@ -1522,6 +1522,7 @@ async fn run_child(
     // short status instead of stopping silently (explore and reviewers
     // just stop).
     config.limit_check_in = subagent_role && !owner.review_only;
+    config.stuck_check = false;
     config.asked_in = parent.config.asked_in.or(owner.session);
     if owner.review_only {
         // Pre-approved: the guard on `bash` is the restriction, and a review

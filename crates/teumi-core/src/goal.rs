@@ -4,8 +4,8 @@
 //!
 //! The loop re-submits to the same session until the model reports
 //! `GOAL COMPLETE`, a cap trips (iterations, or the engine's own
-//! budget/turn governors — their stop notes end the loop), or an error
-//! surfaces. The session id is stable across iterations, so the whole run
+//! budget/turn governors — their stop notes end the loop), the agent is
+//! stuck, or an error surfaces. The session id is stable across iterations, so the whole run
 //! is one resumable, compactable transcript.
 
 use crate::{Engine, Result, RunSummary, SessionId};
@@ -63,10 +63,10 @@ pub async fn run_goal_loop(
         current_session = Some(run.session_id);
         iterations += 1;
         let answer = run.answer.clone();
-        let stopped_by_budget = answer.contains("[stopped:");
+        let stopped = answer.contains("[stopped:") || run.stuck;
         let goal_met = answer.contains(GOAL_COMPLETE_MARKER);
         summary = Some(run);
-        if goal_met || stopped_by_budget {
+        if goal_met || stopped {
             break;
         }
     }
@@ -160,6 +160,25 @@ mod tests {
             .unwrap();
         assert!(!out.goal_met);
         assert_eq!(out.iterations, 2, "stop note breaks the loop");
+    }
+
+    /// A model that calls one missing tool for ever, whatever it is told.
+    #[tokio::test]
+    async fn a_stuck_agent_ends_the_loop_early() {
+        let mut call = text("");
+        call.stop_reason = crate::StopReason::ToolUse;
+        call.tool_calls = vec![crate::ToolCall {
+            id: "c".into(),
+            name: "missing".into(),
+            arguments: serde_json::json!({}),
+        }];
+        let mut engine = engine_with(vec![call; 20]);
+        engine.config.stuck_check = true;
+        let out = run_goal_loop(&engine, None, "do it", "it is done", 9)
+            .await
+            .unwrap();
+        assert!(!out.goal_met && out.summary.stuck);
+        assert_eq!((out.iterations, out.summary.turns), (1, 7));
     }
 
     #[tokio::test]

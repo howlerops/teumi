@@ -2193,6 +2193,8 @@ impl From<&RunSummary> for WireRunSummary {
 impl From<WireRunSummary> for RunSummary {
     fn from(w: WireRunSummary) -> Self {
         Self {
+            // Not on the wire: a client reads it from the run's last trace.
+            stuck: false,
             session_id: w.session_id,
             answer: w.answer,
             turns: w.turns,
@@ -3360,6 +3362,7 @@ mod tests {
             tool_calls: 1,
             usage: Usage::default(),
             models_used: vec!["m".into()],
+            stuck: false,
         };
         let wire = WireRunSummary::from(&summary);
         let back: RunSummary = wire.into();

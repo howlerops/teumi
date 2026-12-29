@@ -1627,6 +1627,8 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             outcome.iterations,
             if outcome.goal_met {
                 "goal reported complete"
+            } else if outcome.summary.stuck {
+                "stopped before the goal was reported (the agent is stuck)"
             } else {
                 "stopped before the goal was reported (cap or budget)"
             }
@@ -1663,6 +1665,13 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         );
     } else {
         println!("{}", summary.answer);
+    }
+    if summary.stuck {
+        println!(
+            "\n[stopped: the agent went round in circles, also after it was asked what it would \
+             do differently. Go on with: teumi --resume={} \"...\"]",
+            summary.session_id
+        );
     }
 
     // The log can shrink below the cached baseline (corruption, concurrent
@@ -2177,6 +2186,7 @@ fn build_agent_opt(
         // its delegated children get both (see `subagent::child_config`).
         weighted_budget: false,
         limit_check_in: false,
+        stuck_check: cfg.stuck_check.unwrap_or(true),
         subagent_depth: 0,
         background_subagents: Default::default(),
         roles: config::model_roles(cfg),
@@ -4683,6 +4693,9 @@ async fn run_chat(cli: &Cli, cfg: &config::Config) -> anyhow::Result<()> {
                 total.cached_input_tokens += summary.usage.cached_input_tokens;
                 if summary.answer.is_empty() {
                     println!();
+                }
+                if summary.stuck {
+                    println!("\n{}", teumi_view::STUCK_NOTE);
                 }
                 println!(
                     "\n[+{} tok — cumulative {} tok, {} turns, {} tool calls]",

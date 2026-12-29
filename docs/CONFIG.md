@@ -57,6 +57,7 @@ Sources of truth in the code:
 | `escalate_on_check_failure` | string (model id) | unset (off) | When the finish gate runs out of rounds with verification still failing, one extra turn runs on this model. Its answer replaces the run answer if that turn succeeds. |
 | `review_model` | string (model id) | unset (no review) | When a run finishes with a diff, one tool-less review of that diff runs on this model. NeedsFix findings are fed back to the main model. Takes precedence over `[roles] critic`. |
 | `review_max_rounds` | integer | `1` | How many NeedsFix rounds the reviewer may request per run. Used only with `review_model`. |
+| `stuck_check` | boolean | `true` | Notice when the main agent goes round in circles, ask it once what it will do differently, and stop for you when that does not help. See [When the agent is stuck](#when-the-agent-is-stuck). |
 
 Note on `default_model`: the engine default is `claude-sonnet-5-6`. When neither
 `--model` nor `default_model` is set, the chosen provider's first automatic
@@ -77,6 +78,48 @@ for each turn it says `auto model` between runs (in the terminal app `model
 chosen for you`). A `/model` pick is kept with its
 session, so opening the session again goes on with it (`--model` and `--provider`
 win for that start).
+
+### When the agent is stuck
+
+A message has no turn or token limit, so nothing else ends a run whose agent goes
+round in circles. After each step Teumi compares what the agent did with what it
+did before in the same run. That needs no model call, and an agent that gets
+anywhere never hears of it.
+
+1. **Notice.** The same call gave the same result three times, or 20 steps in a row
+   brought nothing new.
+2. **Ask.** The agent gets one message: what is it stuck on, and what will it do
+   differently? It stands at the end of the conversation, so the prompt cache holds.
+3. **Pause.** When the agent is stuck again before it has made ten steps that got
+   somewhere, it says in a few words what it needs from you, and the run stops. Your
+   next message goes on from there.
+
+A step is new when it changes something in a way the run has not changed it before,
+or gives a result that the run has not seen since its last new change. How long a
+command took, the time of day and the order of the lines do not count. So these are
+all fine, for as long as they take: tests run again after each edit, files read again
+after they changed, and hours of reading in a big codebase.
+
+Waiting is no circle either: a command that sleeps, waits or watches for five seconds
+or more, and a look at a background command, a sub-agent or a program in `interact`.
+After 60 such looks at something that does not move, the agent is asked whether it
+can still end. Waiting never stops a run.
+
+What it does not catch: an agent that tries one new edit after the other against the
+same failing test, and one that waits for something that never comes. Calls that are
+the same but for a counter in them look new, too.
+
+Where you see it:
+
+- **App and `teumi chat`:** a note under the agent's last words says that it is
+  paused. A `/loop` ends there.
+- **`teumi acp`:** the same words come as text of the agent, and the prompt ends with
+  `end_turn`, since ACP has no stop reason for it.
+- **One-off jobs (`teumi "..."`):** the run ends with exit code 0, as at any other
+  limit. The last line says why and how to go on. `--goal` stops there as well.
+
+Sub-agents are not checked: they have a turn and a token limit and report to the main
+agent. `stuck_check = false` turns it off.
 
 ## [permissions]
 

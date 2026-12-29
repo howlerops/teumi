@@ -461,7 +461,7 @@ pub enum SessionEvent {
         #[serde(default)]
         verifier: Option<String>,
         /// Terminal stop label for the run's final record:
-        /// "max_turns", "spend_cap", "budget_exhausted", "end_turn".
+        /// "max_turns", "spend_cap", "budget_exhausted", "stuck", "end_turn".
         #[serde(default)]
         failure_label: Option<String>,
         /// Harness overhead of every tool call the run made (additive,
@@ -1028,6 +1028,9 @@ pub struct RunSummary {
     pub tool_calls: u32,
     pub usage: Usage,
     pub models_used: Vec<String>,
+    /// The agent went round in circles, so the run stopped for the user
+    /// (`stuck_check`). The answer says what it needs.
+    pub stuck: bool,
 }
 
 #[cfg(test)]

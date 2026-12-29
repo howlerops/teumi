@@ -33,6 +33,10 @@ pub struct Config {
     pub max_input_tokens: Option<u64>,
     /// Cumulative token budget for a whole task run.
     pub max_total_tokens: Option<u64>,
+    /// `false`: a run that goes round in circles is neither asked about it
+    /// nor stopped ([`teumi_core::EngineConfig::stuck_check`]).
+    #[serde(default)]
+    pub stuck_check: Option<bool>,
     /// Verify-failure escalation model id (engine `escalate_on_check_failure`):
     /// when the finish gate exhausts its feedback rounds with verification
     /// still failing, the run gets ONE extra model turn on this model whose

@@ -147,3 +147,54 @@ async fn a_loop_goes_on_until_its_command_succeeds() {
     let none = timer(&mut client, session, false, "reset").await;
     assert!(none.contains("no rate limit with a known end"), "{none}");
 }
+
+/// Nobody answers the agent's question between two rounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_loop_ends_when_its_agent_is_stuck() {
+    let server = spawn_server(vec![text_turn("ok")], 0).await;
+    let state = &server.server.state;
+    let mut client = WsClient::connect(server.addr).await;
+    let submit = |session_id, task: &str| Payload::Submit {
+        session_id,
+        task: task.into(),
+        attachments: vec![],
+    };
+    client.send(submit(None, "begin")).await;
+    let session = client
+        .recv_until(|p| matches!(p, Payload::Notify { .. }))
+        .await
+        .session
+        .unwrap();
+
+    let mut same = text_turn("Which one?");
+    same.stop_reason = teumi_core::StopReason::ToolUse;
+    same.tool_calls = vec![teumi_core::ToolCall {
+        id: "c".into(),
+        name: "missing".into(),
+        arguments: serde_json::json!({}),
+    }];
+    let model = Arc::new(MockProvider::with_script(vec![same]).then_repeat_last());
+    let handle = state.hub.handle(&session).unwrap();
+    {
+        let mut engine = handle.engine_cell();
+        engine.providers.insert("mock".into(), model);
+        engine.config.stuck_check = true;
+    }
+    client.send(submit(Some(session), "alone")).await;
+    let end = client
+        .recv_until(|p| matches!(p, Payload::Notify { .. }))
+        .await;
+    let Payload::Notify { text, .. } = end.payload else {
+        unreachable!()
+    };
+    assert!(text.starts_with("stuck, needs you: "), "{text}");
+
+    timer(&mut client, session, true, "x5 again").await;
+    let (kind, text) = loop_end(&mut client).await;
+    assert_eq!(kind, NotifyKind::Failed);
+    assert_eq!(
+        text,
+        "loop ended: the agent went round in circles and needs you"
+    );
+    assert_eq!(asked(state, session, "again").await, 1);
+}
