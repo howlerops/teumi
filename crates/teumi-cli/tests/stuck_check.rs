@@ -69,7 +69,7 @@ impl Ran {
     fn undisturbed(&self, answer: &str) {
         assert_eq!(self.asked(), [""; 0]);
         assert_eq!(self.summary.answer, answer);
-        assert!(!self.summary.stuck);
+        assert!(!self.summary.stuck());
         assert_eq!(self.label(), Some("end_turn"));
     }
 }
@@ -126,7 +126,7 @@ async fn a_loop_is_asked_about_then_stopped_with_the_agents_question() {
     script.push(text("I need the password of the test database."));
     let ran = run(script).await;
 
-    assert!(ran.summary.stuck);
+    assert!(ran.summary.stuck());
     assert_eq!(ran.label(), Some("stuck"));
     assert_eq!(
         ran.summary.answer,
@@ -162,7 +162,7 @@ async fn an_agent_that_does_something_else_after_the_question_goes_on() {
     let ran = run(script).await;
     assert_eq!(ran.asked().len(), 1);
     assert_eq!(ran.summary.answer, "fixed");
-    assert!(!ran.summary.stuck);
+    assert!(!ran.summary.stuck());
 }
 
 #[tokio::test]
@@ -234,7 +234,7 @@ async fn reading_the_same_after_each_compaction_is_a_loop() {
         _ => "ls".to_string(),
     };
     let ran = shortened((0..12).map(same)).await;
-    assert!(ran.summary.stuck);
+    assert!(ran.summary.stuck());
     let asked = ran.asked();
     assert!(asked[0].contains("history was shortened"), "{asked:#?}");
 

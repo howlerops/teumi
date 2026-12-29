@@ -1488,10 +1488,11 @@ impl Server {
                     return;
                 }
             }
-            // ACP has no stop reason for it: the turn ends as any other, and
-            // the text says that it waits for the user.
-            if summary.stuck {
-                let note = format!("\n\n{}", teumi_view::STUCK_NOTE);
+            // The turn ends as any other, and the text says that it waits for
+            // the user. ACP has no stop reason for a stuck agent or the spend
+            // cap, and clients show its `max_tokens` as a failed turn.
+            if let Some(note) = teumi_view::stop_note(summary.stop_label, summary.turns) {
+                let note = format!("\n\n{note}");
                 let note = chunk_notification(&running.session_id, "agent_message_chunk", &note);
                 self.reply(note.to_string());
             }

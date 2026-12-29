@@ -45,6 +45,9 @@ struct Turn {
     text: String,
     #[serde(default)]
     calls: Vec<Call>,
+    /// What the turn counts for, to reach `max_total_tokens`.
+    #[serde(default)]
+    tokens: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,7 +146,10 @@ impl ScriptedModel {
                 false => StopReason::ToolUse,
             },
             tool_calls,
-            usage: Usage::default(),
+            usage: Usage {
+                input_tokens: turn.tokens,
+                ..Usage::default()
+            },
             provider_blocks: Vec::new(),
         })
     }

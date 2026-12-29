@@ -35,6 +35,19 @@ impl Scripted {
         self.0.connect(self.command(args), asks)
     }
 
+    /// What a one-off job prints on stdout.
+    fn job(&self, args: &[&str]) -> String {
+        // The rig's command without its first word, `acp`.
+        let acp = self.command(&[]);
+        let mut command = Command::new(acp.get_program());
+        command.env_clear().current_dir(self.0.path(""));
+        command.envs(acp.get_envs().filter_map(|(k, v)| Some((k, v?))));
+        command.args(MOCK).args(args).stdin(Stdio::null());
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
     fn no_real_model(&self) {
         assert_eq!(self.0.asked.lock().unwrap().len(), 0);
     }
@@ -250,6 +263,15 @@ fn no_real_model_is_asked_beside_a_script() {
     script.no_real_model();
 }
 
+/// The text that the client got since its last prompt, as it came.
+fn said(client: &Client) -> String {
+    let updates = client.others.iter().map(|m| &m["params"]["update"]);
+    let texts = updates.filter(|u| u["sessionUpdate"] == "agent_message_chunk");
+    texts
+        .filter_map(|u| u["content"]["text"].as_str())
+        .collect()
+}
+
 /// A model that runs the same failing test for ever. `docs/CONFIG.md`,
 /// `stuck_check`.
 fn in_circles() -> Value {
@@ -269,11 +291,7 @@ fn a_prompt_that_goes_round_in_circles_ends_with_a_question() {
     let mut client = script.client(&MOCK);
     let (_, stop) = client.prompt("Fix the test", &[]);
     assert_eq!(stop, json!("end_turn"));
-    let said: String = client
-        .others
-        .iter()
-        .filter_map(|m| m["params"]["update"]["content"]["text"].as_str())
-        .collect();
+    let said = said(&client);
     let end = "Which database should the test use?\n\nPaused: the agent went round in circles";
     assert!(said.contains(end), "{said}");
     let (_, stop) = client.prompt("Use the local one", &[]);
@@ -292,15 +310,7 @@ fn a_one_off_job_that_goes_round_in_circles_ends_and_says_why() {
     let script = Scripted::new(&in_circles());
     let job = |config: &str| {
         script.0.put("../home/.config/teumi/config.toml", config);
-        // The rig's command without its first word, `acp`.
-        let acp = script.command(&[]);
-        let mut command = Command::new(acp.get_program());
-        command.env_clear().current_dir(script.0.path(""));
-        command.envs(acp.get_envs().filter_map(|(k, v)| Some((k, v?))));
-        command.args(MOCK).arg("Fix the test").stdin(Stdio::null());
-        let out = command.output().unwrap();
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).unwrap()
+        script.job(&["Fix the test"])
     };
     let said = job("");
     assert!(
@@ -311,4 +321,78 @@ fn a_one_off_job_that_goes_round_in_circles_ends_and_says_why() {
     assert!(said.contains("Go on with: teumi --resume="), "{said}");
     let said = job("stuck_check = false\n");
     assert!(!said.contains("[stopped"), "{said}");
+}
+
+/// Two steps of work, then the answer, each step for 600 tokens.
+fn two_steps() -> Value {
+    let step = |text: &str, n: u8| {
+        let args = json!({"command": format!("echo {n}")});
+        json!({"text": text, "calls": [{"tool": "bash", "args": args}], "tokens": 600})
+    };
+    json!({"runs": [
+        {"prompt": "Do the work", "turns": [
+            step("Step one.", 1), step("Step two.", 2), {"text": "All done."},
+        ]},
+        {"prompt": "go on", "turns": [{"text": "Now it is done."}]},
+    ]})
+}
+
+const TURNS: [&str; 2] = ["--max-turns", "2"];
+const TOKENS: [&str; 2] = ["--max-total-tokens", "1000"];
+const MONEY: [&str; 2] = ["--max-cost", "0.000001"];
+
+/// A limit ends the prompt like any other, and the last text says which one.
+#[test]
+fn a_prompt_that_a_limit_ends_says_so() {
+    let script = Scripted::new(&two_steps());
+    for (limit, words) in [
+        (
+            TURNS,
+            "Step one.Step two.\n\nStopped after 2 turns, the most one message gets.",
+        ),
+        (
+            TOKENS,
+            "Step one.Step two.\n\nStopped at the most tokens one message gets.",
+        ),
+        (
+            MONEY,
+            "Step one.\n\nStopped at the most money one message may cost.",
+        ),
+    ] {
+        let mut client = script.client(&[&MOCK[..], &limit[..]].concat());
+        let (_, stop) = client.prompt("Do the work", &[]);
+        assert_eq!(stop, json!("end_turn"));
+        let rest = " The work may not be done: write \"go on\" and it continues.";
+        assert_eq!(said(&client), format!("{words}{rest}"));
+        let (_, stop) = client.prompt("go on", &[]);
+        assert_eq!(stop, json!("end_turn"));
+        assert_eq!(said(&client), "Now it is done.");
+    }
+    // Limits that are not reached say nothing.
+    let mut client = script.client(&[&MOCK[..], &["--max-total-tokens", "9000"]].concat());
+    client.prompt("Do the work", &[]);
+    assert_eq!(said(&client), "Step one.Step two.All done.");
+    script.no_real_model();
+}
+
+#[test]
+fn a_one_off_job_that_a_limit_ends_says_so_once() {
+    let script = Scripted::new(&two_steps());
+    let job = |limit: &[&str]| script.job(&[limit, &["Do the work"]].concat());
+    for (limit, words) in [
+        (TURNS, "[stopped after 2 turns, the most one message gets."),
+        (TOKENS, "[stopped at the most tokens one message gets."),
+    ] {
+        let said = job(&limit);
+        assert!(said.starts_with(&format!("Step two.\n\n{words}")), "{said}");
+        assert!(said.contains("Go on with: teumi --resume="), "{said}");
+    }
+    let said = job(&MONEY);
+    assert!(said.contains("[stopped: USD spend cap exceeded"), "{said}");
+    assert_eq!(said.matches("[stopped").count(), 1, "{said}");
+    let said = job(&[]);
+    assert!(
+        said.starts_with("All done.") && !said.contains("[stopped"),
+        "{said}"
+    );
 }
