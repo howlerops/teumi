@@ -574,6 +574,18 @@ impl ResponsesAccumulator {
                     }
                 }
             }
+            "response.output_item.added" => {
+                let item = event.get("item").unwrap_or(&Value::Null);
+                let text = |field: &str| item.get(field).and_then(Value::as_str);
+                if let (Some("function_call"), Some(id), Some(name)) =
+                    (text("type"), text("call_id"), text("name"))
+                {
+                    let _ = tx.send(teumi_core::StreamDelta::ToolCallBegun {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                    });
+                }
+            }
             "response.output_item.done" => {
                 if let Some(item) = event.get("item") {
                     if item.get("type").and_then(Value::as_str) == Some("reasoning") {
@@ -1120,6 +1132,8 @@ mod tests {
             r#"{"type":"response.output_text.delta","delta":"hello "}"#,
             r#"{"type":"response.output_text.delta","delta":"world"}"#,
             r#"{"type":"response.reasoning_summary_text.delta","delta":"thinking"}"#,
+            r#"{"type":"response.output_item.added","item":{"type":"reasoning","id":"r1"}}"#,
+            r#"{"type":"response.output_item.added","item":{"type":"function_call","call_id":"c1","name":"bash","arguments":""}}"#,
             r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"c1","name":"bash","arguments":"{\"command\":\"ls\"}"}}"#,
             r#"{"type":"response.completed","response":{"usage":{"input_tokens":100,"output_tokens":7}}}"#,
         ];
@@ -1134,19 +1148,22 @@ mod tests {
         assert_eq!(parsed.tool_calls[0].arguments["command"], "ls");
         assert_eq!(parsed.usage.input_tokens, 100);
         assert_eq!(parsed.stop_reason, StopReason::ToolUse);
-        // Deltas streamed: two text + one reasoning.
+        // Deltas streamed: two text + one reasoning, and the call as it begins.
+        let mut begun = Vec::new();
         let mut text = 0;
         let mut reasoning = 0;
         while let Ok(d) = rx.try_recv() {
             match d {
                 teumi_core::StreamDelta::Text(_) => text += 1,
                 teumi_core::StreamDelta::Reasoning(_) => reasoning += 1,
+                teumi_core::StreamDelta::ToolCallBegun { id, name } => begun.push((id, name)),
                 teumi_core::StreamDelta::ToolCallReady(_)
                 | teumi_core::StreamDelta::Retrying { .. }
                 | teumi_core::StreamDelta::Done => {}
             }
         }
         assert_eq!((text, reasoning), (2, 1));
+        assert_eq!(begun, [("c1".to_string(), "bash".to_string())]);
     }
 
     #[test]

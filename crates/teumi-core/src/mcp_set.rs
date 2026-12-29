@@ -118,6 +118,21 @@ impl McpSet {
         self.changed.send_replace(());
     }
 
+    /// Has `server`, one of this set that did not start, start once more: it
+    /// is [`McpState::Starting`] again until [`Self::settle`]. Whether it was
+    /// one of those.
+    pub fn start_again(&self, server: &str) -> bool {
+        let failed = |s: &&mut McpServerStatus| {
+            s.name == server && matches!(s.state, McpState::Failed { .. })
+        };
+        match lock(&self.state).servers.iter_mut().find(failed) {
+            Some(row) => row.state = McpState::Starting,
+            None => return false,
+        }
+        self.changed.send_replace(());
+        true
+    }
+
     /// `work` stops when the set is dropped.
     pub fn own(&self, work: AbortHandle) {
         lock(&self.work).push(work);
@@ -316,6 +331,12 @@ mod tests {
         set.settle(server("hung", failed), Vec::new());
         assert!(set.is_settled());
         assert!(set.tool_when_ready("mcp__hung__t").await.is_none());
+        // It may start again; one that runs does not.
+        assert!(set.start_again("hung") && !set.start_again("hung"));
+        assert!(!set.start_again("quick") && !set.start_again("other"));
+        assert_eq!(set.starting(), ["hung"]);
+        set.settle(ready("hung"), tool("mcp__hung__t"));
+        assert!(set.tool("mcp__hung__t").is_some());
     }
 
     #[tokio::test]

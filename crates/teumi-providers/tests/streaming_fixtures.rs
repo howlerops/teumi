@@ -303,13 +303,17 @@ async fn anthropic_streaming_fixture_matches_non_streaming_contract() {
     assert_eq!(recorded.body.get("stream"), Some(&json!(true)));
     assert_eq!(recorded.body["tools"][0]["name"], "glob");
 
-    // Deltas: one Text fragment, the COMPLETE tool call emitted
+    // Deltas: one Text fragment, the call as it begins, the COMPLETE call
     // mid-stream (speculative-execution hook), then Done, in order.
     let deltas = drain(&mut rx);
     assert_eq!(
         deltas,
         vec![
             StreamDelta::Text("Let me check the repo.".into()),
+            StreamDelta::ToolCallBegun {
+                id: "toolu_01XYZ".into(),
+                name: "glob".into(),
+            },
             StreamDelta::ToolCallReady(teumi_core::ToolCall {
                 id: "toolu_01XYZ".into(),
                 name: "glob".into(),
@@ -663,13 +667,18 @@ async fn openai_streaming_fixture_matches_non_streaming_contract() {
         "usage must be requested; proxies that ignore it are handled below"
     );
 
-    // Deltas: two content fragments then Done, in order.
+    // Deltas: two content fragments, the call as it begins, then Done, in
+    // order.
     let deltas = drain(&mut rx);
     assert_eq!(
         deltas,
         vec![
             StreamDelta::Text("Reading ".into()),
             StreamDelta::Text("src/lib.rs".into()),
+            StreamDelta::ToolCallBegun {
+                id: "call_9".into(),
+                name: "read".into(),
+            },
             StreamDelta::Done,
         ]
     );

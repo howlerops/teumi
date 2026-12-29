@@ -834,6 +834,42 @@ fn a_server_that_hangs_or_fails_holds_nothing_up() {
     assert_nothing_kept(&rig);
 }
 
+/// The way to a client's server may be there only later: at the start it is
+/// tried a few times, and after that with each prompt.
+#[test]
+fn a_server_that_failed_is_tried_again_in_the_same_session() {
+    let rig = Rig::plain();
+    let heard = Arc::new(Mutex::new(0));
+    let open = Arc::new(Mutex::new(false));
+    let (count, gate) = (Arc::clone(&heard), Arc::clone(&open));
+    let url = listen(move |stream| {
+        let asked = read_request(&stream)?;
+        *count.lock().unwrap() += 1;
+        if !*gate.lock().unwrap() {
+            return respond(&stream, "502 Bad Gateway", "", "");
+        }
+        let Some(id) = asked.body.get("id") else {
+            return respond(&stream, "202 Accepted", "", "");
+        };
+        let result = mcp_result(asked.body["method"].as_str().unwrap_or(""), "http");
+        let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
+        respond(&stream, "200 OK", "", &reply.to_string())
+    });
+    let mut client = rig.client();
+    let session = client.session(json!([
+        {"type": "http", "name": "fleet", "url": url, "headers": []},
+    ]));
+    // The search waits until it is clear that the server is not there.
+    let said = client.prompt(&session, "FIND fleet");
+    assert!(said.contains("`fleet` is not running"), "{said}");
+    assert_eq!(*heard.lock().unwrap(), 3);
+    *open.lock().unwrap() = true;
+    let said = client.prompt(&session, "FIND fleet");
+    assert!(said.contains("mcp__fleet__search"), "{said}");
+    let said = client.prompt(&session, "CALL mcp__fleet__search");
+    assert!(said.contains("found by http"), "{said}");
+}
+
 #[test]
 fn a_clients_server_stands_in_for_one_of_the_same_name() {
     let rig = Rig::new(|rig| {

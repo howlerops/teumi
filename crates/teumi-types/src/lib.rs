@@ -293,6 +293,11 @@ pub enum StreamDelta {
     /// pattern); sinks never see this variant — the engine driver
     /// intercepts it.
     ToolCallReady(ToolCall),
+    /// The model began to write a tool call: its arguments still stream, which
+    /// takes a minute for a long file. `id` is that of the call to come. It is
+    /// no output of the turn: one that dies after it is still sent again, and
+    /// the call may never come. UI effect: none needed.
+    ToolCallBegun { id: String, name: String },
     /// The provider failed before sending any output and the turn will be
     /// sent again after a backoff. `retry` counts retries from 1; `wait_ms`
     /// is the backoff about to start. UI effect: a transient "retrying (n),
