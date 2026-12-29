@@ -230,6 +230,9 @@ use teumi_core::{Tool, ToolCtx, ToolOutcome, ToolRegistry, ToolSpec};
 /// A tool that sleeps and records how many calls overlapped.
 struct Probe {
     name: &'static str,
+    /// How many calls have to overlap. Each waits for that, since the files
+    /// that are saved before a call starts can take long on a slow disk.
+    together: usize,
     active: Arc<AtomicUsize>,
     max: Arc<AtomicUsize>,
     log: Arc<Mutex<Vec<String>>>,
@@ -257,7 +260,12 @@ impl Tool for Probe {
             .lock()
             .unwrap()
             .push(format!("start {} {path}", self.name));
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        for _ in 0..80 {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            if self.max.load(Ordering::SeqCst) >= self.together {
+                break;
+            }
+        }
         self.log
             .lock()
             .unwrap()
@@ -274,6 +282,13 @@ struct ProbeRun {
 }
 
 async fn run_probe(calls: Vec<(&'static str, serde_json::Value)>) -> ProbeRun {
+    run_probe_together(1, calls).await
+}
+
+async fn run_probe_together(
+    together: usize,
+    calls: Vec<(&'static str, serde_json::Value)>,
+) -> ProbeRun {
     let dir = tempfile::tempdir().unwrap();
     let sessions = tempfile::tempdir().unwrap();
     for name in ["a", "b", "c"] {
@@ -288,6 +303,7 @@ async fn run_probe(calls: Vec<(&'static str, serde_json::Value)>) -> ProbeRun {
     for name in ["read", "edit", "write", "bash"] {
         registry.register(Arc::new(Probe {
             name,
+            together,
             active: Arc::clone(&active),
             max: Arc::clone(&max),
             log: Arc::clone(&log),
@@ -339,12 +355,12 @@ async fn run_probe(calls: Vec<(&'static str, serde_json::Value)>) -> ProbeRun {
 
 #[tokio::test]
 async fn edits_to_different_files_run_in_parallel_and_report_in_call_order() {
-    let run = run_probe(vec![
+    let calls = vec![
         ("edit", json!({"path": "a"})),
         ("edit", json!({"path": "b"})),
         ("write", json!({"path": "c"})),
-    ])
-    .await;
+    ];
+    let run = run_probe_together(3, calls).await;
     assert_eq!(run.max, 3, "three independent files overlap: {:?}", run.log);
     assert_eq!(run.results, vec!["edit a", "edit b", "write c"]);
 }
@@ -377,12 +393,12 @@ async fn edits_to_the_same_file_stay_ordered() {
 
 #[tokio::test]
 async fn independent_reads_overlap_and_a_read_waits_for_an_edit_of_its_file() {
-    let run = run_probe(vec![
+    let calls = vec![
         ("read", json!({"path": "a"})),
         ("read", json!({"path": "b"})),
         ("read", json!({"path": "c"})),
-    ])
-    .await;
+    ];
+    let run = run_probe_together(3, calls).await;
     assert_eq!(run.max, 3, "{:?}", run.log);
 
     let run = run_probe(vec![
