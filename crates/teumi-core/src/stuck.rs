@@ -8,9 +8,14 @@
 //! A turn gets somewhere when one of its calls
 //! - changed something in a way the run has not changed it before (an edit
 //!   that is new, not one that puts back and forth), or
-//! - gave a result that the run has not seen since its last new change. So a
+//! - gave a line that the run has not seen since its last new change. So a
 //!   test that fails the same way after an edit is a new result, and the same
-//!   test run again without an edit is not.
+//!   test run again without an edit is not, nor is a part of a file it has read.
+//!
+//! That a call succeeded says nothing. After a compaction the agent has to
+//! read again what it needs, so that counts as new to it once more, but not to
+//! the run: an agent whose history is shortened again and again while it only
+//! reads the same things is stuck too.
 //!
 //! Waiting is not going round in circles: see [`Kind::Wait`].
 //!
@@ -29,6 +34,9 @@ const SAME_CALLS: u32 = 3;
 /// Turns in a row without anything new, whatever they called. An agent that
 /// looks back at things after a long stretch needs a few, never this many.
 const EMPTY_TURNS: u32 = 20;
+/// Compactions with nothing new to the run between them. The second can come
+/// from reading much again at once; the third means that it did so twice.
+const SAME_GROUND: u32 = 3;
 /// Turns in a row that waited for something that did not move. Asked about
 /// once; waiting never stops a run.
 const WAITS: u32 = 60;
@@ -67,6 +75,8 @@ pub(crate) enum Finding {
     SameCall(String),
     /// Many turns without anything new.
     NothingNew,
+    /// It read the same things again after each compaction.
+    SameGround,
     /// What it waits for has not moved for long.
     LongWait,
 }
@@ -86,6 +96,11 @@ impl Finding {
             Self::NothingNew => format!(
                 "{PREFIX}Your last {EMPTY_TURNS} steps brought no new change, finding or test \
                  result. {THEN}"
+            ),
+            Self::SameGround => format!(
+                "{PREFIX}Your history was shortened {SAME_GROUND} times, and in between you only \
+                 read again what you had read before. Read just the parts you need, and act on \
+                 them before you read more. {THEN}"
             ),
             Self::LongWait => format!(
                 "{PREFIX}You looked {WAITS} times and what you wait for has not moved. Check that \
@@ -110,8 +125,12 @@ pub(crate) enum Advice {
 pub(crate) struct Watch {
     /// Every change this run made. Making one of them again is no news.
     changes: HashSet<u64>,
-    /// Every result since the last new change.
-    results: HashSet<u64>,
+    /// Every line of a result since the last new change.
+    lines: HashSet<u64>,
+    /// Those of them that came after the last compaction.
+    in_view: HashSet<u64>,
+    /// Compactions since the run last got somewhere.
+    compactions: u32,
     /// Calls with their results since the last news, and how often.
     repeats: HashMap<u64, u32>,
     empty_turns: u32,
@@ -128,7 +147,8 @@ impl Watch {
         &mut self,
         calls: impl IntoIterator<Item = (&'a ToolCall, &'a ToolOutcome, Kind)>,
     ) -> Option<Advice> {
-        let mut news = false;
+        // New to the agent as it is now, and new to the run.
+        let (mut news, mut progress) = (false, false);
         let mut kinds = Vec::new();
         let mut made: Vec<(u64, &ToolCall)> = Vec::new();
         for (call, outcome, kind) in calls {
@@ -140,26 +160,38 @@ impl Watch {
             }
             if kind == Kind::Change {
                 if self.changes.insert(whole) {
-                    self.results.clear();
-                    news = true;
+                    self.lines.clear();
+                    self.in_view.clear();
+                    (news, progress) = (true, true);
                 }
             } else {
-                news |= self.results.insert(hash(&result));
+                for line in result.lines().map(|line| hash(&line)) {
+                    news |= self.in_view.insert(line);
+                    progress |= self.lines.insert(line);
+                }
             }
             kinds.push(kind);
         }
         if made.is_empty() {
             return None;
         }
+        let waited = kinds.iter().any(|kind| matches!(kind, Kind::Wait { .. }));
+        if progress {
+            self.asked = self.asked.map(|n| n + 1).filter(|n| *n < RECOVERED);
+        }
+        if progress || waited {
+            self.compactions = 0;
+        } else if self.compactions >= SAME_GROUND {
+            return Some(self.stuck(Finding::SameGround));
+        }
         if news {
             self.empty_turns = 0;
             self.waits = 0;
             self.asked_about_wait = false;
-            self.asked = self.asked.map(|n| n + 1).filter(|n| *n < RECOVERED);
             self.repeats = made.into_iter().map(|(whole, _)| (whole, 1)).collect();
             return None;
         }
-        if kinds.iter().any(|kind| matches!(kind, Kind::Wait { .. })) {
+        if waited {
             if kinds.contains(&Kind::Wait { long: true }) {
                 self.repeats.clear();
                 self.empty_turns = 0;
@@ -185,24 +217,36 @@ impl Watch {
             None if self.empty_turns >= EMPTY_TURNS => Finding::NothingNew,
             None => return None,
         };
+        Some(self.stuck(finding))
+    }
+
+    fn stuck(&mut self, finding: Finding) -> Advice {
         self.repeats.clear();
         self.empty_turns = 0;
-        Some(match self.asked.replace(0) {
+        self.compactions = 0;
+        match self.asked.replace(0) {
             None => Advice::Ask(finding),
             Some(_) => Advice::Pause(finding),
-        })
+        }
     }
 
     /// Something reached the agent from outside: a background command ended,
     /// a partner said something. What it looks at next may differ.
     pub(crate) fn told(&mut self) {
-        self.forget_results();
+        self.lines.clear();
+        self.look_again();
+        self.compactions = 0;
         self.waits = 0;
     }
 
     /// The history was shortened: the agent has to read again what it needs.
-    pub(crate) fn forget_results(&mut self) {
-        self.results.clear();
+    pub(crate) fn compacted(&mut self) {
+        self.look_again();
+        self.compactions += 1;
+    }
+
+    fn look_again(&mut self) {
+        self.in_view.clear();
         self.repeats.clear();
         self.empty_turns = 0;
     }

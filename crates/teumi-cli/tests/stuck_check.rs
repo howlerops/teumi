@@ -209,6 +209,39 @@ async fn an_edit_made_and_undone_is_a_loop() {
     assert_eq!(ran.asked().len(), 1, "{:#?}", ran.asked());
 }
 
+/// A history that is shortened before every turn, with `reads` in between.
+async fn shortened(reads: impl IntoIterator<Item = String>) -> Ran {
+    let mut script = Vec::new();
+    for command in reads {
+        script.push(bash(&command));
+        script.push(text(
+            "TASK: do it\nDECISIONS: none\nEDITS: none\nOPEN ITEMS: none",
+        ));
+    }
+    script.push(text("done"));
+    run_with(script, |config| {
+        config.compaction.threshold_frac = 0.000_001;
+        config.compaction.min_interval_turns = 1;
+        config.compaction.tail_messages = 1;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn reading_the_same_after_each_compaction_is_a_loop() {
+    let same = |n: usize| match n % 2 {
+        0 => "cat a.txt".to_string(),
+        _ => "ls".to_string(),
+    };
+    let ran = shortened((0..12).map(same)).await;
+    assert!(ran.summary.stuck);
+    let asked = ran.asked();
+    assert!(asked[0].contains("history was shortened"), "{asked:#?}");
+
+    let new = |n: usize| format!("echo {n} | cat - a.txt");
+    shortened((0..12).map(new)).await.undisturbed("done");
+}
+
 #[tokio::test]
 async fn off_means_off() {
     let mut script = times(30, || bash(FAILS));

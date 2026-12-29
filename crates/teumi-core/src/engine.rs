@@ -3039,8 +3039,8 @@ impl Engine {
             dispatched.into_iter().map(|(outcome, _)| outcome).collect();
         if self.config.stuck_check {
             // The first turn after a compaction (see `turns_since_compaction`).
-            if state.turns_since_compaction == 0 {
-                state.watch.forget_results();
+            if state.turns_since_compaction == 0 && state.turns > 1 {
+                state.watch.compacted();
             }
             let seen = tool_calls.iter().zip(&outcomes);
             let seen = seen.map(|(call, out)| (call, out, kind_of(session_id, call, out)));

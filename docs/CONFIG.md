@@ -86,8 +86,9 @@ round in circles. After each step Teumi compares what the agent did with what it
 did before in the same run. That needs no model call, and an agent that gets
 anywhere never hears of it.
 
-1. **Notice.** The same call gave the same result three times, or 20 steps in a row
-   brought nothing new.
+1. **Notice.** The same call gave the same result three times, 20 steps in a row
+   brought nothing new, or the history was compacted three times while the agent only
+   read the same things again.
 2. **Ask.** The agent gets one message: what is it stuck on, and what will it do
    differently? It stands at the end of the conversation, so the prompt cache holds.
 3. **Pause.** When the agent is stuck again before it has made ten steps that got
@@ -95,7 +96,7 @@ anywhere never hears of it.
    next message goes on from there.
 
 A step is new when it changes something in a way the run has not changed it before,
-or gives a result that the run has not seen since its last new change. How long a
+or gives a line that the run has not seen since its last new change. How long a
 command took, the time of day and the order of the lines do not count. So these are
 all fine, for as long as they take: tests run again after each edit, files read again
 after they changed, and hours of reading in a big codebase.
