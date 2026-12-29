@@ -11,6 +11,11 @@
 //!   so the model must issue a new, re-vetted call;
 //! - the body is read through a streaming cap, never buffered whole;
 //! - the tool refuses to run while the sandbox policy is not `Off`.
+//!
+//! In a container whose network goes through a filter that decides by host
+//! name, every name may resolve to a placeholder address, which the vetting
+//! would refuse. Whoever runs that container says so with [`EGRESS_FILTERED`];
+//! the filter then stands in for that one check, and for nothing else.
 
 use crate::common::{arg_str, internal_tool_error, opt_u64, tool_err};
 use crate::reduce::reduce_output;
@@ -33,6 +38,13 @@ const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 const USER_AGENT: &str = "teumi-webfetch";
 /// Byte cap for error messages.
 const ERROR_BYTES: usize = 4096;
+/// Set to `1` by whoever runs Teumi behind a network filter that decides by
+/// host name: the address that a name resolves to says nothing there and is
+/// not looked at. Read from the environment alone, so that no config file, and
+/// none of a repository, can set it.
+const EGRESS_FILTERED: &str = "TEUMI_EGRESS_FILTERED";
+/// What such a filter answers with, next to status 403.
+const FILTER_SAYS: &str = "egress policy";
 const UNTRUSTED_OPEN: &str = "--- untrusted web content ---";
 const UNTRUSTED_CLOSE: &str = "--- end untrusted web content ---";
 
@@ -82,11 +94,12 @@ impl Tool for WebFetchTool {
                 ERROR_BYTES,
             ));
         }
+        let filtered = egress_filtered(std::env::var(EGRESS_FILTERED).ok().as_deref());
         let url = match validate_url(raw_url) {
             Ok(url) => url,
             Err(message) => return Ok(tool_err(NAME, message, ERROR_BYTES)),
         };
-        let pin = match vet_host(&url).await {
+        let pin = match vet_host(&url, filtered).await {
             Ok(pin) => pin,
             Err(message) => return Ok(tool_err(NAME, message, ERROR_BYTES)),
         };
@@ -142,6 +155,10 @@ impl Tool for WebFetchTool {
             }
         };
         let text = String::from_utf8_lossy(&body);
+        if filtered && status == 403 && text.contains(FILTER_SAYS) {
+            let host = url.host_str().unwrap_or_default();
+            return Ok(tool_err(NAME, refused_by_filter(host), ERROR_BYTES));
+        }
         let converted = if is_html(&media) {
             html_to_text(&text)
         } else {
@@ -198,22 +215,47 @@ fn literal_ip(url: &Url) -> Option<IpAddr> {
         .ok()
 }
 
-/// Refuses `localhost`, `*.localhost` and `*.internal` names, and empty hosts.
+/// Refuses `localhost`, names that only a local network has, and empty hosts.
 fn check_host_name(host: &str) -> std::result::Result<(), String> {
     let name = host.trim_end_matches('.').to_ascii_lowercase();
     if name.is_empty() {
         return Err("URL has no host".to_string());
     }
-    if name == "localhost" || name.ends_with(".localhost") || name.ends_with(".internal") {
+    const LOCAL: [&str; 6] = [
+        ".localhost",
+        ".internal",
+        ".local",
+        ".localdomain",
+        ".lan",
+        ".home.arpa",
+    ];
+    if name == "localhost" || LOCAL.iter().any(|suffix| name.ends_with(suffix)) {
         return Err(format!("refused: local host name `{host}`"));
     }
     Ok(())
 }
 
+/// Whether [`EGRESS_FILTERED`] is on, by its value.
+fn egress_filtered(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "true"))
+}
+
+/// What the model reads when the filter of the workspace refused `host`.
+fn refused_by_filter(host: &str) -> String {
+    format!(
+        "refused by this workspace's network filter: `{host}` is not one of the sites it allows. \
+         Trying again or another way changes nothing; whoever runs the workspace can allow the site"
+    )
+}
+
 /// Resolves a domain host and refuses it if ANY answer is non-public.
 /// Returns the host and the first vetted address to pin, or `None` for a
 /// literal IP (nothing to resolve; [`validate_url`] already vetted it).
-async fn vet_host(url: &Url) -> std::result::Result<Option<(String, SocketAddr)>, String> {
+/// `filtered`: see [`EGRESS_FILTERED`].
+async fn vet_host(
+    url: &Url,
+    filtered: bool,
+) -> std::result::Result<Option<(String, SocketAddr)>, String> {
     if let Some(ip) = literal_ip(url) {
         return if is_blocked_ip(ip) {
             Err(format!("refused: {ip} is a private or local address"))
@@ -223,21 +265,35 @@ async fn vet_host(url: &Url) -> std::result::Result<Option<(String, SocketAddr)>
     }
     let host = url.host_str().unwrap_or_default().to_string();
     check_host_name(&host)?;
+    // A name with no dot is one of the local network, or of the container. Its
+    // address gives that away, except where addresses say nothing.
+    if filtered && !host.trim_end_matches('.').contains('.') {
+        return Err(format!("refused: local host name `{host}`"));
+    }
     let port = url.port_or_known_default().unwrap_or(443);
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
         .await
         .map_err(|e| format!("DNS lookup failed for `{host}`: {e}"))?
         .collect();
-    if addrs.is_empty() {
-        return Err(format!("no address found for `{host}`"));
-    }
-    if let Some(bad) = addrs.iter().find(|addr| is_blocked_ip(addr.ip())) {
+    let pin = vet_addresses(&host, &addrs, filtered)?;
+    Ok(Some((host, pin)))
+}
+
+/// The address to pin of those that `host` resolved to.
+fn vet_addresses(
+    host: &str,
+    addrs: &[SocketAddr],
+    filtered: bool,
+) -> std::result::Result<SocketAddr, String> {
+    let bad = addrs.iter().find(|addr| is_blocked_ip(addr.ip()));
+    if let Some(bad) = bad.filter(|_| !filtered) {
         return Err(format!(
             "refused: `{host}` resolves to a private or local address ({})",
             bad.ip()
         ));
     }
-    Ok(Some((host, addrs[0])))
+    let first = addrs.first().copied();
+    first.ok_or_else(|| format!("no address found for `{host}`"))
 }
 
 /// Builds the one-shot client: no proxy, no redirects, no cookies, the
@@ -693,6 +749,11 @@ mod tests {
             "http://localhost./",
             "http://api.localhost/",
             "https://metadata.internal/",
+            "http://printer.local/",
+            "http://PRINTER.LOCAL./",
+            "http://nas.lan/",
+            "http://router.home.arpa/",
+            "http://box.localdomain/",
             "http://127.0.0.1/",
             "http://0x7f.0.0.1/",
             "http://[::1]/",
@@ -821,6 +882,67 @@ mod tests {
         assert!(outcome.content.contains("refused"), "{outcome:?}");
         let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
         assert!(accepted.is_err(), "no connection may reach the listener");
+    }
+
+    #[test]
+    fn a_filtered_network_is_on_only_when_it_is_said() {
+        for on in ["1", "true", " 1 "] {
+            assert!(egress_filtered(Some(on)), "{on}");
+        }
+        for off in [None, Some(""), Some("0"), Some("false"), Some("yes")] {
+            assert!(!egress_filtered(off), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn a_filtered_network_waives_only_what_a_name_resolves_to() {
+        let placeholder: SocketAddr = "10.0.0.7:443".parse().unwrap();
+        let public: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let err = vet_addresses("nsh.dev", &[public, placeholder], false).unwrap_err();
+        assert!(err.contains("private or local address (10.0.0.7)"), "{err}");
+        let pin = vet_addresses("nsh.dev", &[placeholder], true);
+        assert_eq!(pin, Ok(placeholder), "the filter's address is the one used");
+        assert!(vet_addresses("nsh.dev", &[], true).is_err());
+    }
+
+    /// Every other refusal, and the target of a redirect, which the model has
+    /// to ask for by its own address.
+    #[tokio::test]
+    async fn a_filtered_network_keeps_every_other_refusal() {
+        for url in [
+            "http://127.0.0.1/",
+            "http://0x7f.1/",
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://100.64.0.1/",
+            "http://0.0.0.0/",
+            "http://[::1]/",
+            "http://[fd00::1]/",
+            "http://[fe80::1]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://localhost:8080/",
+            "http://api.localhost/",
+            "http://hub.internal/v1",
+            "http://HUB.INTERNAL./v1",
+            "http://metadata.google.internal/",
+            "http://printer.local/",
+            "http://nas.lan/",
+            "http://metadata/",
+            "http://hub./",
+        ] {
+            let url = Url::parse(url).unwrap();
+            let refused = vet_host(&url, true).await.expect_err(url.as_str());
+            assert!(refused.starts_with("refused: "), "{url}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_site_the_filter_refuses_is_told_plainly() {
+        let told = refused_by_filter("example.com");
+        assert!(told.contains("network filter") && told.contains("`example.com`"));
+        assert!("Forbidden by the workspace's egress policy\n".contains(FILTER_SAYS));
     }
 
     #[tokio::test]
