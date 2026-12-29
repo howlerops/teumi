@@ -223,36 +223,52 @@ pub async fn upgrade_now(keg: &Keg) -> anyhow::Result<()> {
 /// Whether a process runs one of the two programs in `bin`, or that cannot be
 /// told.
 fn in_use(bin: &Path) -> bool {
-    ["teumi", crate::app::APP_BIN]
-        .iter()
-        .any(|name| runs(&bin.join(name)).unwrap_or(true))
+    let Some(running) = running() else {
+        return true;
+    };
+    ["teumi", crate::app::APP_BIN].iter().any(|name| {
+        bin.join(name)
+            .canonicalize()
+            .map_or(true, |program| running.contains(&program))
+    })
 }
 
+/// The programs that run now, with their links resolved. Another user's may
+/// be missing; they have their own Homebrew.
 #[cfg(target_os = "linux")]
-fn runs(program: &Path) -> anyhow::Result<bool> {
-    let program = program.canonicalize()?;
-    // Another user's processes cannot be read; they have their own Homebrew.
-    Ok(std::fs::read_dir("/proc")?
-        .flatten()
-        .filter_map(|process| std::fs::read_link(process.path().join("exe")).ok())
-        .any(|exe| exe == program))
+fn running() -> Option<Vec<PathBuf>> {
+    let processes = std::fs::read_dir("/proc").ok()?.flatten();
+    let running = processes.filter_map(|process| process.path().join("exe").read_link().ok());
+    Some(running.collect())
 }
 
-#[cfg(not(target_os = "linux"))]
-fn runs(program: &Path) -> anyhow::Result<bool> {
-    let out = std::process::Command::new("/usr/sbin/lsof")
-        .args(["+w", "--"])
-        .arg(program)
-        .output()?;
-    // It ends with 1 both for "nobody" and for an error, which it prints.
-    if !out.stdout.is_empty() {
-        return Ok(true);
-    }
-    ensure!(
-        out.status.code() == Some(1) && out.stderr.is_empty(),
-        "lsof cannot tell"
-    );
-    Ok(false)
+#[cfg(target_os = "macos")]
+fn running() -> Option<Vec<PathBuf>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    // SAFETY: without a buffer it only counts.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    // Room for the ones that start in between.
+    let mut pids = vec![0i32; usize::try_from(count).ok()? + 64];
+    let bytes = i32::try_from(std::mem::size_of_val(pids.as_slice())).ok()?;
+    // SAFETY: the buffer is as long as it is said to be.
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    pids.truncate(usize::try_from(count).ok().filter(|count| *count > 0)?);
+    let path = |pid: i32| {
+        let mut buffer = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: as above. It answers how many bytes it wrote.
+        let length =
+            unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+        let length = usize::try_from(length).ok().filter(|length| *length > 0)?;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(
+            &buffer[..length],
+        )))
+    };
+    Some(pids.into_iter().filter_map(path).collect())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn running() -> Option<Vec<PathBuf>> {
+    None
 }
 
 #[cfg(all(test, unix))]
