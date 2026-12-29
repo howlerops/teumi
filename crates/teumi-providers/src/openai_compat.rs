@@ -10,7 +10,7 @@
 //! are pure functions; tests assert wire shape and parse recorded-JSON
 //! fixtures — no network.
 
-use crate::chat_reasoning::{self, Reasoning, Refused, Service};
+use crate::chat_reasoning::{Reasoning, Refused, Service};
 use crate::stream::StreamDelta;
 use async_trait::async_trait;
 use reqwest::Client;
@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 use teumi_core::{
     replayable_blocks, Effort, Error, ModelProvider, ProviderBlock, Result, Role, StopReason,
     ToolCall, TurnRequest, TurnResponse, Usage,
@@ -133,28 +133,12 @@ impl OpenAiCompatProvider {
 
     /// [`Self::send_limited`], and once more without the model's earlier
     /// reasoning when that is what the server refused.
-    async fn send_chat<T, F, Fut>(&self, mut body: Value, send: F) -> Result<T>
+    async fn send_chat<T, F, Fut>(&self, body: Value, send: F) -> Result<T>
     where
         F: Fn(Value) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let refused = || self.refused.lock().unwrap_or_else(PoisonError::into_inner);
-        refused().leave_out(&mut body);
-        match self.send_limited(body.clone(), &send).await {
-            Err(err) if Refused::is_refusal(&err, &mut body) => {
-                tracing::info!(
-                    provider = PROVIDER_ID,
-                    error = %err,
-                    "request refused; trying without the earlier reasoning"
-                );
-                let sent = self
-                    .send_limited(chat_reasoning::without(body.clone()), &send)
-                    .await?;
-                refused().note(&mut body);
-                Ok(sent)
-            }
-            result => result,
-        }
+        Refused::send(&self.refused, body, |body| self.send_limited(body, &send)).await
     }
 
     /// The one send path for both transports. The body carries `max_tokens`
@@ -1670,12 +1654,106 @@ mod tests {
         assert!(message.provider_blocks.is_empty());
         let back = sent(Service::Other, "m", &message);
         assert!(back.get("reasoning_content").is_none());
-        // DeepSeek refuses a call without the field.
-        let back = sent(Service::DeepSeek, "m", &message);
-        assert_eq!(back["reasoning_content"], "");
+        // An answer without reasoning, from an older chat or another model:
+        // DeepSeek wants the field on every one, Kimi on those with calls.
+        let mut plain = message.clone();
+        plain.tool_calls.clear();
+        plain.content = "Done.".into();
+        for (service, model, call, words) in [
+            (Service::DeepSeek, "deepseek-v4-pro", json!(""), json!("")),
+            (Service::Moonshot, "kimi-k3", json!("."), Value::Null),
+            (
+                Service::Moonshot,
+                "moonshot-v1-8k",
+                Value::Null,
+                Value::Null,
+            ),
+        ] {
+            let field = |message| sent(service, model, message)["reasoning_content"].clone();
+            assert_eq!((field(&message), field(&plain)), (call, words), "{model}");
+        }
         assert!(sent(Service::Zai, "m", &message)
             .get("reasoning_content")
             .is_none());
+    }
+
+    /// A chat that went through every provider carries the reasoning of each.
+    /// Whoever goes on with it gets its own back and nothing of the others,
+    /// which it could refuse.
+    #[test]
+    fn a_chat_can_change_providers_and_come_back() {
+        let block = |provider: &str, api: &str, kind: &str, payload: Value| ProviderBlock {
+            provider: provider.into(),
+            api: api.into(),
+            kind: kind.into(),
+            index: 0,
+            payload,
+        };
+        let item = |mark: &str| json!({"type": "reasoning", "id": "rs", "encrypted_content": mark});
+        let mut message = Message::assistant("ok");
+        message.provider_blocks = vec![
+            block(
+                "anthropic",
+                "messages",
+                "thinking",
+                json!({"type": "thinking", "thinking": "", "signature": "of-anthropic"}),
+            ),
+            block(
+                "openai-responses",
+                "responses",
+                "reasoning",
+                item("of-openai-responses"),
+            ),
+            block("chatgpt", "responses", "reasoning", item("of-chatgpt")),
+            block(
+                "openrouter",
+                "chat/m",
+                "reasoning_details",
+                json!([{"text": "of-openrouter"}]),
+            ),
+            block("zai", "chat", "reasoning_content", json!("of-zai")),
+            block(
+                "deepseek",
+                "chat",
+                "reasoning_content",
+                json!("of-deepseek"),
+            ),
+            block(
+                "moonshot",
+                "chat",
+                "reasoning_content",
+                json!("of-moonshot"),
+            ),
+        ];
+        let mut req = sample_request();
+        req.model = "m".into();
+        req.messages = vec![Message::user("one"), message, Message::user("two")];
+        let chat = |service| request_body(&req, Dialect::Plain, service);
+        let mut claude = req.clone();
+        claude.model = "claude-opus-5-5".into();
+        for (body, own) in [
+            (crate::anthropic::build_body(&claude), Some("of-anthropic")),
+            (
+                crate::openai_responses::build_body_for(&req, "openai-responses"),
+                Some("of-openai-responses"),
+            ),
+            (
+                crate::openai_responses::build_body(&req),
+                Some("of-chatgpt"),
+            ),
+            (chat(Service::OpenRouter), Some("of-openrouter")),
+            (chat(Service::Zai), Some("of-zai")),
+            (chat(Service::DeepSeek), Some("of-deepseek")),
+            (chat(Service::Moonshot), Some("of-moonshot")),
+            (chat(Service::Other), None),
+        ] {
+            let body = body.to_string();
+            let found: Vec<&str> = body
+                .split('"')
+                .filter(|word| word.starts_with("of-"))
+                .collect();
+            assert_eq!(found, Vec::from_iter(own));
+        }
     }
 
     #[test]

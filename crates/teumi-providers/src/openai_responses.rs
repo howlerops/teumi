@@ -22,6 +22,7 @@
 //! scripted SSE fixtures — no network. Live verification needs a real
 //! ChatGPT sign-in (the user's browser round-trip) or an OpenAI API key.
 
+use crate::chat_reasoning::Refused;
 use async_trait::async_trait;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -87,6 +88,9 @@ pub struct OpenAiResponsesProvider {
     /// Block-matching and error provider id ([`PROVIDER_ID`] or
     /// [`API_KEY_PROVIDER_ID`]).
     provider_id: &'static str,
+    /// Reasoning that OpenAI would not take back, for example because it was
+    /// made for another account.
+    refused: std::sync::Mutex<Refused>,
 }
 
 impl OpenAiResponsesProvider {
@@ -103,6 +107,7 @@ impl OpenAiResponsesProvider {
             refresh_lock: tokio::sync::Mutex::new(()),
             mode: Mode::Chatgpt,
             provider_id: PROVIDER_ID,
+            refused: Default::default(),
         })
     }
 
@@ -120,6 +125,7 @@ impl OpenAiResponsesProvider {
             refresh_lock: tokio::sync::Mutex::new(()),
             mode: Mode::ApiKey,
             provider_id: API_KEY_PROVIDER_ID,
+            refused: Default::default(),
         })
     }
 
@@ -147,6 +153,7 @@ impl OpenAiResponsesProvider {
                 refresh_lock: tokio::sync::Mutex::new(()),
                 mode: Mode::Chatgpt,
                 provider_id: PROVIDER_ID,
+                refused: Default::default(),
             }),
             Ok(None) => Err(Error::Config(
                 "no ChatGPT sign-in".into(),
@@ -166,17 +173,26 @@ impl OpenAiResponsesProvider {
         &self.base_url
     }
 
-    /// One streaming turn against the Responses endpoint.
+    /// One streaming turn against the Responses endpoint, and once more
+    /// without the earlier reasoning when that is what was refused.
     async fn turn_streaming_inner(
         &self,
         req: &TurnRequest,
+        tx: UnboundedSender<teumi_core::StreamDelta>,
+    ) -> Result<TurnResponse> {
+        let body = build_body_for(req, self.provider_id);
+        Refused::send(&self.refused, body, |body| self.stream(body, tx.clone())).await
+    }
+
+    async fn stream(
+        &self,
+        body: Value,
         tx: UnboundedSender<teumi_core::StreamDelta>,
     ) -> Result<TurnResponse> {
         // ChatGPT: BACKEND_URL is the complete endpoint — no path to append
         // (double-appending /responses 404s with {"detail":"Not Found"}).
         // API key: the base is the /v1 root, so `/responses` is appended.
         let url = self.endpoint();
-        let body = build_body_for(req, self.provider_id);
         debug_dump_request(self.provider_id, &body);
         let response = within_idle(
             self.provider_id,
@@ -1418,6 +1434,180 @@ mod tests {
         }
         assert!(raw.contains("\"include\":[\"reasoning.encrypted_content\"]"));
         assert!(raw.contains("\"store\":false"));
+    }
+
+    /// OpenAI as one account sees it: it takes back only the reasoning that it
+    /// made itself, and says so the way `refuse` does. Answers one request
+    /// per connection; returns the bodies it got.
+    async fn account(
+        name: &'static str,
+        refuse: fn(&Value) -> Option<String>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bodies = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let body: Value = loop {
+                    let mut chunk = [0u8; 4096];
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    raw.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&raw);
+                    let body = text.split_once("\r\n\r\n").map(|(_, body)| body);
+                    if let Some(Ok(body)) = body.map(serde_json::from_str) {
+                        break body;
+                    }
+                    assert!(n > 0, "request cut off");
+                };
+                let foreign = |item: &&Value| {
+                    item["type"] == "reasoning"
+                        && !item["encrypted_content"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with(name)
+                };
+                let input = body["input"].as_array().unwrap();
+                let refused = name == "none" || input.iter().any(|item| foreign(&item));
+                let refusal = refuse(&body).filter(|_| refused);
+                let count = bodies.lock().unwrap().len();
+                bodies.lock().unwrap().push(body);
+                let response = refusal.unwrap_or_else(|| {
+                    let item = json!({"type": "reasoning", "id": format!("rs_{name}{count}"),
+                        "summary": [], "encrypted_content": format!("{name}{count}")});
+                    sse(&[
+                        json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+                        json!({"type": "response.output_text.delta", "delta": "hi"}),
+                        json!({"type": "response.completed", "response": {"usage": {}}}),
+                    ])
+                });
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (format!("http://{addr}/v1"), seen)
+    }
+
+    fn answer(status: &str, kind: &str, body: &str) -> String {
+        let length = body.len();
+        format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}")
+    }
+
+    fn sse(events: &[Value]) -> String {
+        let events: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        answer(
+            "200 OK",
+            "text/event-stream",
+            &(events + "data: [DONE]\n\n"),
+        )
+    }
+
+    /// One message of the user and the answer to it, added to `chat`.
+    async fn say(provider: &OpenAiResponsesProvider, chat: &mut Vec<Message>) -> Result<()> {
+        chat.push(Message::user("go on"));
+        let mut req = request();
+        req.messages = chat.clone();
+        let turn = provider.turn(std::sync::Arc::new(req)).await?;
+        let mut message = Message::assistant(turn.text);
+        message.provider_blocks = turn.provider_blocks;
+        chat.push(message);
+        Ok(())
+    }
+
+    /// The reasoning in each request.
+    fn reasoning_sent(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<Vec<String>> {
+        let reasoning = |body: &Value| {
+            let input = body["input"].as_array().unwrap().iter();
+            let content = input.filter_map(|item| item["encrypted_content"].as_str());
+            content.map(str::to_string).collect()
+        };
+        seen.lock().unwrap().iter().map(reasoning).collect()
+    }
+
+    /// OpenAI's refusal, as an HTTP error and as the first event of a stream.
+    const FOREIGN: &str = "The encrypted content A0... could not be verified. Reason: Encrypted \
+         content organization_id did not match the target organization.";
+
+    #[tokio::test]
+    async fn a_chat_goes_on_with_another_openai_account() {
+        let as_status: fn(&Value) -> Option<String> = |_| {
+            let error = json!({"error": {"message": FOREIGN, "type": "invalid_request_error",
+                "code": "invalid_encrypted_content"}});
+            Some(answer(
+                "400 Bad Request",
+                "application/json",
+                &error.to_string(),
+            ))
+        };
+        // Only the code says what was wrong.
+        let as_code: fn(&Value) -> Option<String> = |_| {
+            let error =
+                json!({"error": {"message": "Bad input.", "code": "invalid_encrypted_content"}});
+            Some(answer(
+                "400 Bad Request",
+                "application/json",
+                &error.to_string(),
+            ))
+        };
+        let as_event: fn(&Value) -> Option<String> = |_| {
+            let error = json!({"code": "invalid_encrypted_content", "message": FOREIGN});
+            Some(sse(&[
+                json!({"type": "response.failed", "response": {"error": error}}),
+            ]))
+        };
+        for refuse in [as_status, as_code, as_event] {
+            let (first, _) = account("A", refuse).await;
+            let (second, seen) = account("B", refuse).await;
+            let sign_in = |base: &str| OpenAiResponsesProvider::with_api_key("k", base).unwrap();
+            let mut chat = Vec::new();
+            let before = sign_in(&first);
+            say(&before, &mut chat).await.unwrap();
+            say(&before, &mut chat).await.unwrap();
+
+            // The other account, in the middle of the chat.
+            let after = sign_in(&second);
+            say(&after, &mut chat).await.unwrap();
+            say(&after, &mut chat).await.unwrap();
+            assert_eq!(
+                reasoning_sent(&seen),
+                [vec!["A0", "A1"], vec![], vec!["B1"]],
+                "refused once, then left out, and the new reasoning goes along"
+            );
+
+            // The chat reopened from its log, with nothing remembered.
+            let log = serde_json::to_string(&chat).unwrap();
+            let mut chat: Vec<Message> = serde_json::from_str(&log).unwrap();
+            let reopened = sign_in(&second);
+            say(&reopened, &mut chat).await.unwrap();
+            say(&reopened, &mut chat).await.unwrap();
+            let sent = reasoning_sent(&seen).split_off(3);
+            assert_eq!(sent[0], ["A0", "A1", "B1", "B2"]);
+            assert_eq!(sent[1..], [vec![], vec!["B4".to_string()]]);
+        }
+    }
+
+    /// A model that has no encrypted reasoning refuses the word that asks for
+    /// it. That is asked once.
+    #[tokio::test]
+    async fn a_model_without_encrypted_reasoning_is_asked_once() {
+        let (base, seen) = account("none", |body| {
+            let error = json!({"error": {"message": "Encrypted content is not supported with this model."}});
+            body.get("include")
+                .map(|_| answer("400 Bad Request", "application/json", &error.to_string()))
+        })
+        .await;
+        let provider = OpenAiResponsesProvider::with_api_key("k", base).unwrap();
+        let mut chat = Vec::new();
+        say(&provider, &mut chat).await.unwrap();
+        say(&provider, &mut chat).await.unwrap();
+        let asked: Vec<bool> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|b| b.get("include").is_some())
+            .collect();
+        assert_eq!(asked, [true, false, false]);
     }
 
     #[test]
