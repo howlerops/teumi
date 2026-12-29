@@ -292,6 +292,19 @@ async fn an_edit_and_a_failing_test_a_hundred_times_is_work() {
     run(script).await.undisturbed("done");
 }
 
+/// The same in one command: a heredoc, and the test after it.
+#[tokio::test]
+async fn an_edit_and_a_failing_test_in_one_command_is_work() {
+    let edit = |n: u32| format!("cat > b.txt <<'E'\ntry {n}\nE\nsh -c 'echo 1 failed; exit 1'");
+    let mut script: Vec<TurnResponse> = (0..100).map(|n| bash(&edit(n))).collect();
+    script.push(text("done"));
+    run(script).await.undisturbed("done");
+    // The very same edit again and again is none.
+    let mut script = times(5, || bash(&edit(1)));
+    script.push(text("done"));
+    assert_eq!(run(script).await.asked().len(), 1);
+}
+
 #[tokio::test]
 async fn reading_a_big_codebase_for_long_is_work() {
     let mut script = vec![bash(

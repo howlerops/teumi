@@ -161,7 +161,8 @@ pub(crate) fn kind_of(session: SessionId, call: &ToolCall, outcome: &ToolOutcome
         _ => {}
     }
     let changed = match call.name.as_str() {
-        "bash" => call_mutates_files(call, outcome),
+        // The file is written even when a command after its heredoc fails.
+        "bash" => call_mutates_files(call, outcome) || outcome.content.starts_with(WRITE_HINT),
         _ if outcome.is_error => false,
         "write" | "edit" | "edit_lines" | "replace" => call_mutates_files(call, outcome),
         // A tool of an MCP server, a sub-agent: nobody knows.

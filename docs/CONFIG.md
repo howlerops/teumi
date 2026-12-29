@@ -107,8 +107,9 @@ After 60 such looks at something that does not move, the agent is asked whether 
 can still end. Waiting never stops a run.
 
 What it does not catch: an agent that tries one new edit after the other against the
-same failing test, and one that waits for something that never comes. Calls that are
-the same but for a counter in them look new, too.
+same failing test, one that reads and thinks for hours without building anything (each
+step still reads something new), and one that waits for something that never comes.
+Calls that are the same but for a counter in them look new, too.
 
 Where you see it:
 
