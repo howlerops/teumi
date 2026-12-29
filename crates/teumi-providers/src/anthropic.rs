@@ -679,12 +679,16 @@ impl StreamAccumulator {
                             .get("id")
                             .and_then(Value::as_str)
                             .unwrap_or_default()
-                            .into();
+                            .to_string();
                         let name = block
                             .get("name")
                             .and_then(Value::as_str)
                             .unwrap_or_default()
-                            .into();
+                            .to_string();
+                        let _ = tx.send(StreamDelta::ToolCallBegun {
+                            id: id.clone(),
+                            name: crate::claude_code::strip_tool_prefix(&name),
+                        });
                         self.tool_blocks.push((index, id, name, String::new()));
                     }
                     Some("thinking") | Some("redacted_thinking") => {

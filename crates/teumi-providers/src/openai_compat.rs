@@ -400,7 +400,14 @@ impl OaiStreamAccumulator {
                 if let Some(function) = call.get("function") {
                     if let Some(function_name) = function.get("name").and_then(Value::as_str) {
                         if !function_name.is_empty() {
+                            let first = draft.name.is_empty();
                             draft.name = function_name.into();
+                            if first && !draft.id.is_empty() {
+                                let _ = tx.send(StreamDelta::ToolCallBegun {
+                                    id: draft.id.clone(),
+                                    name: draft.name.clone(),
+                                });
+                            }
                         }
                     }
                     if let Some(fragment) = function.get("arguments").and_then(Value::as_str) {

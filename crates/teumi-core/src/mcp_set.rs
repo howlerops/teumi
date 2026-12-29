@@ -8,7 +8,7 @@
 //! of its own has those and the ones of the process.
 
 use crate::{McpServerStatus, McpState, Tool};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -25,6 +25,10 @@ struct State {
     servers: Vec<McpServerStatus>,
     /// By the name the model calls them.
     tools: BTreeMap<String, Arc<dyn Tool>>,
+    /// The servers that did not start and are being tried again. Their rows
+    /// stay as they are: what the model is told of them, and with it the
+    /// cached start of its request, changes only once one is there.
+    again: BTreeSet<String>,
     /// How often `tools` changed, or what the model is told of the servers.
     revision: u64,
 }
@@ -109,6 +113,12 @@ impl McpSet {
     pub fn settle(&self, server: McpServerStatus, tools: Vec<(String, Arc<dyn Tool>)>) {
         {
             let mut state = lock(&self.state);
+            let again = state.again.remove(&server.name);
+            if again && matches!(server.state, McpState::Failed { .. }) {
+                drop(state);
+                self.changed.send_replace(());
+                return;
+            }
             state.tools.extend(tools);
             state.revision += 1;
             if let Some(row) = state.servers.iter_mut().find(|s| s.name == server.name) {
@@ -116,6 +126,26 @@ impl McpSet {
             }
         }
         self.changed.send_replace(());
+    }
+
+    /// Marks `server` as tried again until [`Self::settle`], when it is one of
+    /// this set that did not start and that nobody tries again now. Whether it
+    /// was.
+    pub fn start_again(&self, server: &str) -> bool {
+        let mut state = lock(&self.state);
+        let failed =
+            |s: &McpServerStatus| s.name == server && matches!(s.state, McpState::Failed { .. });
+        state.servers.iter().any(failed) && state.again.insert(server.to_string())
+    }
+
+    /// Whether `server` did not start and is being tried again.
+    pub fn is_tried_again(&self, server: &str) -> bool {
+        let own = lock(&self.state).again.contains(server);
+        own || (!self.has_own(server)
+            && self
+                .under
+                .as_ref()
+                .is_some_and(|under| under.is_tried_again(server)))
     }
 
     /// `work` stops when the set is dropped.
@@ -240,7 +270,7 @@ impl McpSet {
             !set.is_looking()
                 && set
                     .server_of(name)
-                    .is_none_or(|server| server.state != McpState::Starting)
+                    .is_none_or(|s| s.state != McpState::Starting && !set.is_tried_again(&s.name))
         };
         self.wait(Some(TOOL_WAIT), settled).await;
         self.tool(name)
@@ -316,6 +346,37 @@ mod tests {
         set.settle(server("hung", failed), Vec::new());
         assert!(set.is_settled());
         assert!(set.tool_when_ready("mcp__hung__t").await.is_none());
+    }
+
+    /// What the model is told changes only when the server is there.
+    #[tokio::test]
+    async fn a_server_that_did_not_start_is_tried_again_without_a_word() {
+        let set = Arc::new(McpSet::looking());
+        let failed = |reason: &str| {
+            let reason = reason.into();
+            server("late", McpState::Failed { reason })
+        };
+        set.list(vec![ready("quick"), server("late", McpState::Starting)]);
+        assert!(!set.start_again("late"));
+        set.settle(failed("first"), Vec::new());
+        let before = (set.revision(), set.servers());
+        assert!(!set.start_again("quick") && !set.start_again("other"));
+        assert!(set.start_again("late") && !set.start_again("late"));
+        // Who wants its tool waits for it.
+        let call = tokio::spawn({
+            let set = Arc::clone(&set);
+            async move { set.tool_when_ready("mcp__late__t").await.is_some() }
+        });
+        tokio::task::yield_now().await;
+        assert!(!call.is_finished() && set.starting().is_empty());
+        set.settle(failed("second"), Vec::new());
+        assert!(!call.await.unwrap());
+        assert_eq!((set.revision(), set.servers()), before);
+
+        assert!(set.start_again("late"));
+        set.settle(ready("late"), tool("mcp__late__t"));
+        assert_ne!(set.revision(), before.0);
+        assert!(set.tool("mcp__late__t").is_some() && !set.start_again("late"));
     }
 
     #[tokio::test]

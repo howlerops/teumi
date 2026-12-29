@@ -10,7 +10,8 @@
 //!   goes on with it, also one of an earlier process. One that is not saved
 //!   here is an error (-32002)
 //! - `mcpServers` of both → MCP servers (stdio, HTTP, SSE) for that session
-//!   alone, next to those of the config ([`acp_servers`])
+//!   alone, next to those of the config ([`acp_servers`]). One that did not
+//!   start is tried again with the next prompt
 //! - `session/set_mode` and `session/set_config_option` → the session's mode,
 //!   model and effort from the next step on, also in a prompt that is running
 //!   (see [`crate::acp_settings`]); told as `current_mode_update` and
@@ -26,7 +27,9 @@
 //!   `plan` (the whole plan after each change, see [`crate::acp_plan`]),
 //!   `tool_call` (start: what runs, see [`crate::acp_steps`]) and `tool_call_update`
 //!   (completion, same `call-<n>` id as the start: what it printed and what it
-//!   changed, see [`crate::acp_changes`])
+//!   changed, see [`crate::acp_changes`]). A call that takes the model long to
+//!   write is `pending` until it starts, and a long pause before another try at
+//!   the provider is a step too (see [`crate::acp_waits`])
 //! - `session/request_permission`: about the step it names, with that step's
 //!   id and what is to run. A sub-agent's own call gets a step for it
 //!   ([`INSTRUCTION_WRITE`] marks one that only a person may answer: it is about a
@@ -45,6 +48,7 @@ use crate::acp_plan::Plan;
 use crate::acp_settings::Settings;
 use crate::acp_steer::{self, Words, DELIVERED, DROPPED, IDLE, SIDE_QUESTION, STEER};
 use crate::acp_steps::{Step, Steps};
+use crate::acp_waits::{Told, Waits};
 use crate::mcp_lineup::McpStart;
 use crate::{
     acp_prompt, acp_servers, begin_mcp_servers, build_agent_with, config, AgentSinks, Cli,
@@ -61,6 +65,7 @@ use teumi_core::{
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 /// The key in `_meta` for a change to `AGENTS.md` or `CLAUDE.md`, which steer
 /// the agent. In the capabilities of the client, `true` promises that it puts
@@ -353,6 +358,9 @@ pub struct ToolCallIds {
     /// have a step only because of the question.
     asked: Vec<Asked>,
     plan: Plan,
+    waits: Waits,
+    /// The step that says that the provider lets the run wait.
+    pause: Option<String>,
 }
 
 /// A sub-agent's call with a step of its own (see [`ToolCallIds::asked`]).
@@ -530,6 +538,64 @@ impl ToolCallIds {
             .collect()
     }
 
+    /// The lines on what the run waits for, after `delta`.
+    fn waited(&mut self, session_id: &str, update: &AcUpdate) -> Vec<String> {
+        let AcUpdate::Delta(delta) = update else {
+            return Vec::new();
+        };
+        let mut never = Vec::new();
+        let told = self.waits.follow(delta, Instant::now(), &mut never);
+        let mut lines = self.never_started(session_id, never);
+        lines.extend(self.paused(session_id, told));
+        lines
+    }
+
+    /// The line for the call that has been written for a while now.
+    fn long_written(&mut self, session_id: &str) -> Option<String> {
+        let writing = self.waits.take_due(Instant::now())?;
+        let id = self.start(&writing.name, Some(&writing.call_id));
+        let step = self.steps.being_written(&writing.name);
+        Some(tool_call_notification(session_id, &id, &step, "pending").to_string())
+    }
+
+    /// Ends what only said that the run waits.
+    fn end_waits(&mut self, session_id: &str) -> Vec<String> {
+        let (never, told) = self.waits.end();
+        let mut lines = self.never_started(session_id, never);
+        lines.extend(self.paused(session_id, told));
+        lines
+    }
+
+    fn never_started(&mut self, session_id: &str, calls: Vec<String>) -> Vec<String> {
+        let ids = calls.iter().filter_map(|call| self.by_call_id.remove(call));
+        ids.map(|id| tool_call_update_notification(session_id, &id, None, "failed", None))
+            .map(|line| line.to_string())
+            .collect()
+    }
+
+    fn paused(&mut self, session_id: &str, told: Told) -> Option<String> {
+        let line = match told {
+            Told::Nothing => return None,
+            Told::GoesOn => {
+                let id = self.pause.take()?;
+                tool_call_update_notification(session_id, &id, None, "completed", None)
+            }
+            Told::Pause(title) => match &self.pause {
+                Some(id) => {
+                    let title = Some(title.as_str());
+                    tool_call_update_notification(session_id, id, title, "in_progress", None)
+                }
+                None => {
+                    let id = self.fresh();
+                    let step = Step::plain(title, "other");
+                    self.pause = Some(id.clone());
+                    tool_call_notification(session_id, &id, &step, "in_progress")
+                }
+            },
+        };
+        Some(line.to_string())
+    }
+
     fn fresh(&mut self) -> String {
         self.counter += 1;
         format!("call-{}", self.counter)
@@ -587,8 +653,15 @@ pub fn update_to_line(
             call_id,
             arguments,
         }) => {
-            let id = tools.start(name, call_id.as_deref());
             let step = tools.steps.step(name, arguments.as_ref());
+            if tools.waits.starts(call_id.as_deref()) {
+                let id = tools.by_call_id.get(call_id.as_deref()?)?;
+                let mut started =
+                    tool_call_update_notification(session_id, id, None, "in_progress", None);
+                step.put_into(&mut started["params"]["update"]);
+                return Some(started.to_string());
+            }
+            let id = tools.start(name, call_id.as_deref());
             Some(tool_call_notification(session_id, &id, &step, "in_progress").to_string())
         }
         AcUpdate::Tool(done @ ToolActivity::Done { .. }) => {
@@ -928,6 +1001,8 @@ struct AcSession {
     /// The Teumi session, which is saved from its first prompt on.
     id: SessionId,
     engine: teumi_core::Engine,
+    /// Its client's MCP servers. The engine has their tools.
+    servers: Vec<McpStart>,
     /// The plan between two prompts. A running one has it.
     plan: Plan,
     /// What the client changed. The engine is under it.
@@ -984,6 +1059,17 @@ impl Server {
         self.running.as_ref().is_some_and(|r| r.words.waiting())
     }
 
+    /// When the client is told that the model writes a long call.
+    fn long_written_at(&self) -> Option<Instant> {
+        self.running.as_ref()?.tools.waits.due()
+    }
+
+    fn tell_long_written(&mut self) {
+        let running = self.running.as_mut();
+        let line = running.and_then(|r| r.tools.long_written(&r.session_id));
+        self.send_all(line.into_iter().collect());
+    }
+
     fn reply(&self, line: String) {
         let _ = self.write.send(line);
     }
@@ -1009,7 +1095,7 @@ impl Server {
             Err(why) => return self.reply_err(id, -32602, &why),
         };
         let session = SessionId::new_v4();
-        let mut engine = session_engine(&self.base, cwd, servers);
+        let mut engine = session_engine(&self.base, cwd, servers.clone());
         let mut settings = Settings::default();
         settings.rule(&mut engine);
         let acp = session.to_string();
@@ -1018,6 +1104,7 @@ impl Server {
         let entry = AcSession {
             id: session,
             engine,
+            servers,
             plan: Plan::default(),
             settings,
             said: false,
@@ -1060,7 +1147,7 @@ impl Server {
             Ok(_) => return self.reply(missing("nothing was said in it")),
             Err(error) => return self.reply(missing(&error.to_string())),
         };
-        let mut engine = session_engine(&self.base, cwd, servers);
+        let mut engine = session_engine(&self.base, cwd, servers.clone());
         for line in replay_lines(&events, &acp, Steps::of(&engine)) {
             self.reply(line);
         }
@@ -1079,6 +1166,7 @@ impl Server {
         let entry = AcSession {
             id: session,
             engine,
+            servers,
             plan: Plan::of(&events),
             settings,
             said: !events.is_empty(),
@@ -1196,6 +1284,7 @@ impl Server {
         if self.running.is_some() {
             return self.reply_err(id, -32000, "a prompt is already running");
         }
+        acp_servers::again(&session.servers, session.engine.tools.mcp());
         let plan = std::mem::take(&mut session.plan);
         let tools = ToolCallIds::telling(Steps::of(&session.engine), plan);
         let words = Words::default();
@@ -1324,6 +1413,7 @@ impl Server {
                 }
                 let (session, tools) = (&running.session_id, &mut running.tools);
                 let mut lines = tools.moved_on(session, &update);
+                lines.extend(tools.waited(session, &update));
                 lines.extend(update_to_line(&update, session, tools));
                 lines.extend(tools.planned(session, &update));
                 self.send_all(lines);
@@ -1373,6 +1463,7 @@ impl Server {
             return;
         };
         self.send_all(running.tools.end_asked(&running.session_id, |_| true));
+        self.send_all(running.tools.end_waits(&running.session_id));
         if outcome.is_ok() {
             running.words.started();
         }
@@ -1423,6 +1514,7 @@ impl Server {
         // One that was taken up just now may not be saved yet: better told
         // twice than lost.
         self.became(running.words.drop_rest(), DROPPED);
+        self.send_all(running.tools.end_waits(&running.session_id));
         self.keep_plan(&mut running);
         Some(running)
     }
@@ -1505,6 +1597,7 @@ where
     let mut lines = input.lines();
 
     loop {
+        let written = server.long_written_at().unwrap_or_else(Instant::now);
         tokio::select! {
             line = lines.next_line() => {
                 let Some(line) = line? else { break };
@@ -1516,6 +1609,9 @@ where
             Some(done) = done_rx.recv() => server.on_done(done, &mut events),
             // The run says nothing of its own when it takes up a word.
             _ = tokio::time::sleep(TAKEN_CHECK), if server.words_wait() => server.tell_taken(),
+            _ = tokio::time::sleep_until(written), if server.long_written_at().is_some() => {
+                server.tell_long_written();
+            }
         }
     }
 
@@ -1574,6 +1670,7 @@ fn json_error(id: Option<Value>, code: i64, message: &str) -> String {
 mod tests {
     mod settings;
     mod steer;
+    mod waits;
 
     use super::*;
     use std::future::Future;
