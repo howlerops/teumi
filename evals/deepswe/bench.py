@@ -55,7 +55,7 @@ SHIMS = {"go": ["go", "gofmt", "golangci-lint"], "rust": ["cargo", "rustc", "rus
 PASS_ENV = re.compile(r"^(GO|CGO|NODE_|RUST|CARGO_(?!HOME)|PYTHON|PYTEST|CI$|TZ$|DEBUG$|NO_COLOR$|FORCE_COLOR$|VITEST|JEST|INLINE_)")
 SECRET = re.compile(r"key|token|secret|passw|auth", re.I)
 
-PROMPT = """The project is in the current folder. Its toolchain is not installed on this computer: it runs in the project's own Linux container, where this folder is /app. These commands already run there, from any folder of the project: {shims}. For anything else that needs the project's environment, put `{box}` in front, for example `{box} make test`. If one of the commands above is missing or is the wrong version, use it through `{box}` too. The container has no network. Put scratch files in $TMPDIR, not in the project.
+PROMPT = """The project is in the current folder. Its toolchain is not installed on this computer: it runs in the project's own Linux container, where this folder is /app. These commands already run there, from any folder of the project: {shims}. For anything else that needs the project's environment, put `{box}` in front, for example `{box} make test`. If one of the commands above is missing or is the wrong version, use it through `{box}` too. The container has no network. Put scratch files in $TMPDIR, not in the project.{own}
 
 {task}"""
 
@@ -609,6 +609,32 @@ class WrongDisk(Exception):
     """The checkout differs from the image, for example where two names differ only in upper and lower case."""
 
 
+OWN = ("node_modules", "target")  # installed packages, and what cargo builds
+
+
+def own_disk(task, label, checkout, also=()):
+    """(docker's words that keep a project's packages and Rust builds on the container's own disk, the folders' names).
+
+    On a Mac the project folder reaches the container over a slow file share, and a build reads thousands of small files
+    in these. Docker fills each volume with what the image has there. The computer keeps the copy it got with the
+    checkout, so an agent can still read the packages. Only folders that git ignores: no agent's change is ever in them."""
+    names = [d for d in OWN if (os.path.isdir(os.path.join(checkout, d)) or (d == "target" and task["lang"] == "rust"))
+             and out(["git", "-C", checkout, "check-ignore", "-q", d + "/"])[0] == 0]
+    return [w for d in names for at in ("/app", *also) for w in ("-v", "%s-%s:%s/%s" % (label, d, at, d))], names
+
+
+def remove(label):
+    """A container and its volumes."""
+    out(["docker", "rm", "-f", label], 60)
+    volumes = out(["docker", "volume", "ls", "-q", "--filter", "name=" + label])
+    if volumes[0] == 0 and volumes[1].split():
+        out(["docker", "volume", "rm", *volumes[1].split()], 300)
+
+
+def told(own):
+    return " The container keeps its own copy of %s: a change made there does not show here, nor the other way round." % " and ".join("`%s`" % d for d in own) if own else ""
+
+
 def make_checkout(task, dest):
     """The project as the image holds it, installed packages included, in a folder of its own."""
     cid = must(["docker", "create", "--platform", "linux/amd64", task["image"]], "docker create").strip().splitlines()[-1]
@@ -711,8 +737,10 @@ def one_run(task, name, path, version, run, opts, extra_env=None, home=HOME, ext
         os.makedirs(d)
     make_checkout(task, checkout)
     label = "teumi-bench-" + uuid.uuid4().hex[:10]
-    rc, text = docker_run(task, ["-d", "--name", label, "-v", checkout + ":/app", "-v", checkout + ":" + checkout, "-v", tmp + ":" + tmp, "-e", "TMPDIR=" + tmp, "-w", "/app"], ["sleep", "infinity"], 300)
+    words, own = own_disk(task, label, checkout, [checkout])
+    rc, text = docker_run(task, ["-d", "--name", label, "-v", checkout + ":/app", "-v", checkout + ":" + checkout, *words, "-v", tmp + ":" + tmp, "-e", "TMPDIR=" + tmp, "-w", "/app"], ["sleep", "infinity"], 1200)
     if rc:
+        remove(label)
         raise RuntimeError("the project's container didn't start: " + text[-400:])
     box = p = None
     try:
@@ -724,7 +752,7 @@ def one_run(task, name, path, version, run, opts, extra_env=None, home=HOME, ext
         kinds = SHIMS.get(task["lang"], SHIMS["typescript"])
         for k in kinds:
             os.symlink("box", os.path.join(shims, k))
-        prompt = PROMPT.format(shims=", ".join(kinds), box=script, task=open(os.path.join(SUITE, "tasks", task["id"], "instruction.md")).read().strip() + extra_task)
+        prompt = PROMPT.format(own=told(own), shims=", ".join(kinds), box=script, task=open(os.path.join(SUITE, "tasks", task["id"], "instruction.md")).read().strip() + extra_task)
         write(os.path.join(run, "prompt.txt"), prompt)
         write(os.path.join(run, "env.sh"), 'export PATH="%s:$PATH"\n' % shims)
         env = dict(os.environ, **(extra_env or {}))
@@ -758,7 +786,7 @@ def one_run(task, name, path, version, run, opts, extra_env=None, home=HOME, ext
             end_group(p)
         if box:
             box.close()
-        out(["docker", "rm", "-f", label], 60)
+        remove(label)
     git = ["git", "-C", checkout]
     committed = out(git + ["status", "--porcelain"])[1].strip() == "" and out(git + ["rev-parse", "HEAD"])[1].strip() != task["base"]
     must(git + ["add", "-A"], "git add")
@@ -1121,7 +1149,8 @@ def watch(opts):
     os.makedirs(os.path.join(run, "tmp"))
     make_checkout(task, checkout)
     label = "teumi-bench-" + uuid.uuid4().hex[:10]
-    docker_run(task, ["-d", "--name", label, "-v", checkout + ":/app", "-w", "/app"], ["sleep", "infinity"], 300)
+    words, own = own_disk(task, label, checkout)
+    docker_run(task, ["-d", "--name", label, "-v", checkout + ":/app", *words, "-w", "/app"], ["sleep", "infinity"], 1200)
     box = Box(label, checkout, os.path.join(run, "box.jsonl"))
     script = os.path.join(run, "bin", "box")
     write(script, box_script(run, box.port, box.token))
@@ -1129,7 +1158,7 @@ def watch(opts):
     kinds = SHIMS.get(task["lang"], SHIMS["typescript"])
     for k in kinds:
         os.symlink("box", os.path.join(run, "bin", k))
-    write(os.path.join(checkout, "TASK.md"), PROMPT.format(shims=", ".join(kinds), box=script, task=open(os.path.join(SUITE, "tasks", task["id"], "instruction.md")).read()))
+    write(os.path.join(checkout, "TASK.md"), PROMPT.format(own=told(own), shims=", ".join(kinds), box=script, task=open(os.path.join(SUITE, "tasks", task["id"], "instruction.md")).read()))
     write(os.path.join(run, "env.sh"), 'export PATH="%s:$PATH"\n' % os.path.dirname(script))
     cmd = launcher(path) + {"claude": ["--model", opts.model, "--effort", opts.effort, "--dangerously-skip-permissions", "--strict-mcp-config"],
                             "omp": ["--model", "anthropic/" + opts.model, "--thinking", opts.effort, "--auto-approve", "--only-mcp=none"],
@@ -1171,7 +1200,7 @@ def watch(opts):
     finally:
         termios.tcsetattr(0, termios.TCSADRAIN, old)
         box.close()
-        out(["docker", "rm", "-f", label], 60)
+        remove(label)
     say("\nRecorded: %s\nIt shows everything that was on the screen, so look at it before you share it. Play it with `asciinema play`." % cast)
 
 
@@ -1180,6 +1209,8 @@ def clean(opts):
         drop_image(i)
     for cid in out(["docker", "ps", "-aq", "--filter", "name=teumi-bench-"])[1].split():
         out(["docker", "rm", "-f", cid], 60)
+    for volume in out(["docker", "volume", "ls", "-q", "--filter", "name=teumi-bench-"])[1].split():
+        out(["docker", "volume", "rm", volume], 300)
     for d in ("work", "grading", "deep-swe", "rehearsal"):
         shutil.rmtree(os.path.join(ROOT, d), ignore_errors=True)
     say("Removed the images, containers and checkouts. The results stay in %s" % ROOT)

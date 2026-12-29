@@ -319,6 +319,23 @@ print("--no-pair" if help_ else "".join("%-20s %-28s %s\\n" % (n, "starts with T
         self.assertEqual(played, [0])
         self.assertEqual(len(bench.results(opts)), 1)
 
+    def test_packages_and_builds_stay_on_the_containers_own_disk(self):
+        def words(lang, ignored, *folders):
+            top = tempfile.mkdtemp(dir=TMP)
+            subprocess.run(["git", "init", "-q", top], check=True)
+            bench.write(os.path.join(top, ".gitignore"), ignored)
+            for d in folders:
+                os.makedirs(os.path.join(top, d))
+            return bench.own_disk({"lang": lang}, "L", top, ["/here"])
+        self.assertEqual(words("typescript", "node_modules\n", "node_modules", "target"),
+                         (["-v", "L-node_modules:/app/node_modules", "-v", "L-node_modules:/here/node_modules"], ["node_modules"]))
+        self.assertEqual(words("rust", "/target/\n")[1], ["target"])  # cargo has not built there yet
+        self.assertEqual(words("rust", "")[1], [])  # git would show it, so it can be part of a change
+        self.assertEqual(words("go", "node_modules\ntarget\n")[1], [])
+        self.assertIn("own copy of `node_modules`", bench.told(["node_modules"]))
+        self.assertEqual(bench.told([]), "")
+        self.assertNotIn("{", bench.PROMPT.format(own="", shims="go", box="/b", task="x"))
+
     def test_no_secret_word_is_ever_written_down(self):
         source = bench.tail(os.path.join(HERE, "bench.py"), 10 ** 6)
         self.assertEqual(re.findall(r"environ(?:\.get\(|\[)[\"'][A-Z_]*(?:KEY|TOKEN)[A-Z_]*", source), [])

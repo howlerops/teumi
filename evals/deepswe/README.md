@@ -87,6 +87,9 @@ reports a usage limit, the kit stops, throws that run away and waits for you to 
   Epoch AI found this in DeepSWE. The 23 tasks it named are left out here, but it stopped looking at 23.
 - The images are for Intel. On Apple silicon the tests run emulated and slower; the agents themselves don't. That is the same
   for all three, so compare the times with each other and not with other people's.
+- The project folder is shared with the container, and on a Mac that share is slow for builds that read many small files. So
+  `node_modules` and Rust's `target` are on the container's own disk, the same for every agent. Runs from before this change
+  (Dec 29, 2026) had them on the share: don't compare their minutes on TypeScript and Rust tasks with newer ones.
 - An agent doesn't see a normal setup: `cargo test` works as usual, but language servers and anything else that looks for an installed toolchain find none.
 - A sleeping Mac is kept awake while a run goes on, but not with the lid closed. Time asleep isn't counted; a dropped connection can still hurt that run.
 
