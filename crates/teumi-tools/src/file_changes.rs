@@ -414,6 +414,8 @@ fn changes_since(
     touched.sort();
     touched.dedup();
     let mut changes = Vec::new();
+    let mut made = Made::default();
+    touched.retain(|rel| !made.by_a_tool(root, rel) || git_content(root, "HEAD", rel).is_some());
     for rel in touched.into_iter().take(MAX_NAMED * 2) {
         let path = root.join(&rel);
         if done.contains(&path) || !inside(working_dir, &path) {
@@ -797,7 +799,8 @@ fn git_root(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Paths (relative to the root) that `git status` lists: modified, added,
-/// deleted or untracked. Renames list both sides.
+/// deleted or untracked. Renames list both sides. An untracked file that a
+/// tool made for itself is left out, see [`Made`].
 fn git_dirty(root: &Path) -> Option<HashSet<String>> {
     // Not into network drives mounted inside the tree.
     let excludes = teumi_core::fsguard::git_excludes(root);
@@ -812,10 +815,14 @@ fn git_dirty(root: &Path) -> Option<HashSet<String>> {
     args.extend(excludes.iter().map(String::as_str));
     let out = git(root, &args)?;
     let mut paths = HashSet::new();
+    let mut made = Made::default();
     let mut entries = out.split(|b| *b == 0).filter(|e| !e.is_empty());
     while let Some(entry) = entries.next() {
         let entry = String::from_utf8_lossy(entry);
         let (code, path) = (entry.get(..2).unwrap_or(""), entry.get(3..).unwrap_or(""));
+        if code == "??" && made.by_a_tool(root, path) {
+            continue;
+        }
         paths.insert(path.to_string());
         // A rename's source follows as its own field.
         if code.starts_with('R') || code.starts_with('C') {
@@ -825,6 +832,38 @@ fn git_dirty(root: &Path) -> Option<HashSet<String>> {
         }
     }
     Some(paths)
+}
+
+/// Tells the files that a build, a package manager or a test runner made for
+/// itself from those somebody wrote. A repository that is new has no
+/// `.gitignore` yet, and one `cargo build` would bury what was changed.
+#[derive(Default)]
+struct Made {
+    /// The directories looked at so far.
+    seen: HashMap<PathBuf, bool>,
+}
+
+impl Made {
+    /// Directories only a tool writes, by name.
+    const NAMES: [&'static str; 2] = ["node_modules", "__pycache__"];
+    /// What a tool puts at the top of a directory of its own: the tag that
+    /// cargo, pytest, mypy and ruff write, and a Python environment's settings.
+    const MARKS: [&'static str; 2] = ["CACHEDIR.TAG", "pyvenv.cfg"];
+
+    /// `rel` is a file below `root` that git does not know.
+    fn by_a_tool(&mut self, root: &Path, rel: &str) -> bool {
+        let above = Path::new(rel).ancestors().skip(1);
+        above.filter(|dir| dir.file_name().is_some()).any(|dir| {
+            if let Some(known) = self.seen.get(dir) {
+                return *known;
+            }
+            let named = Self::NAMES.iter().any(|name| dir.ends_with(name));
+            let marked = |mark: &&str| root.join(dir).join(mark).is_file();
+            let made = named || Self::MARKS.iter().any(marked);
+            self.seen.insert(dir.to_path_buf(), made);
+            made
+        })
+    }
 }
 
 /// A path's content at `commit`, as a checkout would write it; `None` when
@@ -888,6 +927,56 @@ mod tests {
                  && {setup} && git add -A && git commit -qm init"
             ),
         );
+    }
+
+    #[test]
+    fn what_a_build_leaves_in_a_repo_without_a_gitignore_is_not_a_change() {
+        let build = "mkdir -p target/debug pkg/node_modules/a app/__pycache__ mine/target\n\
+             printf x > target/CACHEDIR.TAG\n\
+             printf x > target/debug/app\n\
+             printf x > pkg/node_modules/a/index.js\n\
+             printf x > app/__pycache__/a.pyc\n\
+             printf x > mine/target/kept.txt\n\
+             printf 'b\\n' > vendored/node_modules/b.js\n\
+             printf 'B\\n' > src.txt\n";
+        // The tree looked at before and after, and the one found by time.
+        for big in [BIG_INDEX_BYTES, 0] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            git_tree(
+                root,
+                "mkdir -p vendored/node_modules && echo a > src.txt \
+                 && echo a > vendored/node_modules/b.js",
+            );
+            std::fs::write(root.join("build.sh"), build).unwrap();
+            let snap = Snapshot::take_with("sh build.sh", root, big);
+            run(root, "sh build.sh");
+            let resolved = root.canonicalize().unwrap();
+            let mut files: Vec<String> = snap
+                .changes()
+                .files
+                .iter()
+                .map(|f| {
+                    f.path
+                        .strip_prefix(&resolved)
+                        .unwrap()
+                        .display()
+                        .to_string()
+                })
+                .collect();
+            files.retain(|path| path != "build.sh");
+            files.sort();
+            // A directory that is only called `target` is somebody's, and a
+            // file that git knows is a change wherever it is.
+            assert_eq!(
+                files,
+                [
+                    "mine/target/kept.txt",
+                    "src.txt",
+                    "vendored/node_modules/b.js"
+                ]
+            );
+        }
     }
 
     #[test]
