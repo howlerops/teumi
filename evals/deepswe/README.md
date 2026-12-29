@@ -97,7 +97,7 @@ Two scripts read the finished logs and say where the time went. They are free, s
 `timing.py` counts every paid call, so its new input is that of `summary.md`; `steps.py` counts the turns of the conversation:
 
 ```sh
-python3 evals/deepswe/timing.py ~/teumi-bench/results   # Teumi: model and tool minutes, lost cache, rounds after its first answer
+python3 evals/deepswe/timing.py ~/teumi-bench/results   # Teumi: model and tool minutes, lost cache, rounds after its first answer, how much of a long answer the next step still had
 python3 evals/deepswe/steps.py ~/teumi-bench/results    # Teumi and oh-my-pi: tools by count and minutes, repeated reads, helpers
 ```
 
