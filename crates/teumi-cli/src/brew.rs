@@ -53,6 +53,8 @@ struct Versions {
 pub struct Brew<'a> {
     keg: &'a Keg,
     program: PathBuf,
+    /// The user has Homebrew keep the versions it replaces.
+    keeps_old: bool,
 }
 
 impl<'a> Brew<'a> {
@@ -65,7 +67,11 @@ impl<'a> Brew<'a> {
         } else {
             "brew".into()
         };
-        Self { keg, program }
+        Self {
+            keg,
+            program,
+            keeps_old: std::env::var_os("HOMEBREW_NO_INSTALL_CLEANUP").is_some(),
+        }
     }
 
     /// Whether the user holds this version (`brew pin`).
@@ -172,7 +178,7 @@ impl<'a> Brew<'a> {
     /// Remove the versions before the linked one, unless something runs from
     /// them or the user keeps old versions. Any doubt leaves them.
     async fn clean(&self) {
-        if std::env::var_os("HOMEBREW_NO_INSTALL_CLEANUP").is_some() {
+        if self.keeps_old {
             return;
         }
         let Ok(linked) = self.keg.linked_bin().canonicalize() else {
@@ -447,7 +453,9 @@ esac
         let window = std::process::Command::new(&runs).arg("60").spawn();
         let mut window = window.unwrap();
         let keg = fake.linked();
-        let brew = Brew::of(&keg);
+        let mut brew = Brew::of(&keg);
+        // GitHub's Macs have the setting on.
+        brew.keeps_old = false;
         brew.clean().await;
         assert!(old.exists(), "a window is open on it");
 
@@ -458,6 +466,11 @@ esac
         assert!(old.exists(), "the user keeps old versions");
 
         std::fs::remove_file(fake.path("config")).unwrap();
+        brew.keeps_old = true;
+        brew.clean().await;
+        assert!(old.exists(), "the same, set in the environment");
+
+        brew.keeps_old = false;
         brew.clean().await;
         assert!(!old.exists());
         assert_eq!(fake.linked().version, "0.1.0");
