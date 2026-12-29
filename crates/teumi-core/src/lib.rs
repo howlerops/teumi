@@ -297,6 +297,17 @@ impl ToolRegistry {
         }
         starting
     }
+    /// Those, and the ones that did not start and are being tried again.
+    pub fn awaited_mcp(&self) -> Vec<String> {
+        let mut awaited = self.starting_mcp();
+        let servers = self.mcp.servers().into_iter().map(|server| server.name);
+        awaited.extend(servers.filter(|name| {
+            let only = self.mcp_only.as_ref();
+            self.mcp.is_tried_again(name)
+                && only.is_none_or(|only| other_agents::lists_server(only, name))
+        }));
+        awaited
+    }
     fn may_use_mcp(&self, name: &str) -> bool {
         !self.tools.contains_key(name)
             && self
