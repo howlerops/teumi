@@ -88,7 +88,7 @@ impl Tool for ToolSearchTool {
         // the one asked for, or when nothing else fits.
         let mcp = engine.tools.mcp();
         mcp.wait(Some(TOOL_WAIT), |mcp| {
-            let starting = engine.tools.starting_mcp();
+            let starting = engine.tools.awaited_mcp();
             let asked_for = starting.iter().any(|name| {
                 let name = name.to_lowercase();
                 tokens
@@ -100,7 +100,7 @@ impl Tool for ToolSearchTool {
         })
         .await;
         let mut lines = matches(&engine.tools, &tokens);
-        let starting = match engine.tools.starting_mcp() {
+        let starting = match engine.tools.awaited_mcp() {
             names if names.is_empty() => String::new(),
             names => format!(
                 "\n(still starting, search again for their tools: {})",

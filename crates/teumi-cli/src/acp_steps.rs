@@ -108,6 +108,18 @@ impl Steps {
         }
     }
 
+    /// The step for a call of `name` that the model still writes: what it is
+    /// about shows once it is written.
+    pub fn being_written(&self, name: &str) -> Step {
+        let title = match name {
+            "bash" => "Write a command".into(),
+            "write" => "Write a file".into(),
+            "edit" | "edit_lines" | "replace" => "Change a file".into(),
+            _ => teumi_view::steps::step_title(name, &json!({})),
+        };
+        Step::plain(title, kind(name))
+    }
+
     /// The step for a call of `name`. Without arguments (an older peer) the
     /// name is all there is.
     pub fn step(&self, name: &str, args: Option<&Value>) -> Step {

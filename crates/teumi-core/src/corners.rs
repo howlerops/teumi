@@ -235,7 +235,7 @@ fn shown(line: &str) -> String {
 }
 
 /// What the agent is told.
-pub(crate) fn message(found: &[Corner]) -> String {
+pub(crate) fn message(found: &[Corner], suite_passed: bool) -> String {
     let mut text =
         String::from("Before you finish: these places in your work look like shortcuts.\n");
     for corner in found.iter().take(MOST) {
@@ -248,12 +248,17 @@ pub(crate) fn message(found: &[Corner]) -> String {
     if found.len() > MOST {
         text.push_str(&format!("- and {} more\n", found.len() - MOST));
     }
-    text.push_str(
+    let suite = if suite_passed {
+        "A suite passed since the last edit: do not run it again."
+    } else {
+        "Do not run a suite again that passed since the last edit."
+    };
+    text.push_str(&format!(
         "Do properly what the task asked for there. What is right as it is stays: the task asked \
          for it, or there is a good reason. Then check the rest of the original task the same \
-         way, and reply with what you changed and, for what stayed, one sentence that tells the \
-         user why. No recap.",
-    );
+         way. {suite} Reply with what you changed and, for what stayed, one sentence that tells \
+         the user why. No recap."
+    ));
     text
 }
 
@@ -336,7 +341,7 @@ mod tests {
             line: Some("x".into()),
             why: "y".into(),
         };
-        let text = message(&(0..20).map(corner).collect::<Vec<_>>());
+        let text = message(&(0..20).map(corner).collect::<Vec<_>>(), false);
         assert!(
             text.contains("- a.rs:11: y: `x`") && text.contains("and 8 more"),
             "{text}"

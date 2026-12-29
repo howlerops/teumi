@@ -293,6 +293,11 @@ pub enum StreamDelta {
     /// pattern); sinks never see this variant — the engine driver
     /// intercepts it.
     ToolCallReady(ToolCall),
+    /// The model began to write a tool call: its arguments still stream, which
+    /// takes a minute for a long file. `id` is that of the call to come. It is
+    /// no output of the turn: one that dies after it is still sent again, and
+    /// the call may never come. UI effect: none needed.
+    ToolCallBegun { id: String, name: String },
     /// The provider failed before sending any output and the turn will be
     /// sent again after a backoff. `retry` counts retries from 1; `wait_ms`
     /// is the backoff about to start. UI effect: a transient "retrying (n),
@@ -991,6 +996,22 @@ pub fn is_side_usage(label: &str) -> bool {
 /// How every message the harness writes about a background command starts.
 /// Clients show such a message as a harness note, not as the user's words.
 pub const JOB_NOTICE_PREFIX: &str = "[background command";
+
+/// How the notes begin in which the harness shows the model its plan, the
+/// phase and the MCP servers still starting. They stay in the conversation
+/// where they were sent; clients leave them out, since they show the plan
+/// itself.
+pub const PLAN_NOTE_PREFIXES: [&str; 4] = [
+    "Current plan:",
+    "This session is in plan phase",
+    "Phase: ",
+    "(MCP servers still starting:",
+];
+
+/// Whether a user message is one of those notes.
+pub fn is_plan_note(text: &str) -> bool {
+    PLAN_NOTE_PREFIXES.iter().any(|p| text.starts_with(p))
+}
 
 /// How the task that `/retry` sends begins. Clients show it as a harness
 /// note, not as the user's words.

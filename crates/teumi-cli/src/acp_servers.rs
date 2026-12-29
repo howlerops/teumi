@@ -121,11 +121,23 @@ fn tool_name(name: &str) -> String {
 pub fn begin(servers: Vec<McpStart>, under: &Arc<McpSet>) -> Arc<McpSet> {
     let set = Arc::new(McpSet::over(Arc::clone(under)));
     set.list(servers.iter().map(McpStart::row).collect());
-    for server in servers {
-        let work = tokio::spawn(server.start(Arc::downgrade(&set)));
-        set.own(work.abort_handle());
-    }
+    servers.into_iter().for_each(|server| start(server, &set));
     set
+}
+
+fn start(server: McpStart, set: &Arc<McpSet>) {
+    let work = tokio::spawn(server.start(Arc::downgrade(set)));
+    set.own(work.abort_handle());
+}
+
+/// Starts those of `servers` once more that did not start in `set`: what was in
+/// the way may be gone since, and nobody but the client could try again.
+pub fn again(servers: &[McpStart], set: &Arc<McpSet>) {
+    for server in servers {
+        if set.start_again(&server.name) {
+            start(server.clone(), set);
+        }
+    }
 }
 
 #[cfg(test)]

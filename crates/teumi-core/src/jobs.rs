@@ -94,13 +94,15 @@ fn running_in(session: &SessionJobs) -> usize {
         .count()
 }
 
-/// List a running command under `session`; returns its id. `stop` ends the
-/// process when it fires (or when its sender is dropped).
+/// List a running command under `session`; returns its id. `ran` is how long
+/// it had been running before it came here. `stop` ends the process when it
+/// fires (or when its sender is dropped).
 pub fn register(
     session: SessionId,
     command: &str,
     log: PathBuf,
     pid: Option<u32>,
+    ran: std::time::Duration,
     stop: oneshot::Sender<()>,
     sink: Option<Arc<ToolActivitySink>>,
 ) -> String {
@@ -111,7 +113,7 @@ pub fn register(
         let job = BackgroundJob {
             id: format!("bg{}", mine.next),
             command: command.to_string(),
-            started_unix: now_unix(),
+            started_unix: now_unix().saturating_sub(ran.as_secs()),
             ended_unix: None,
             log: log.display().to_string(),
             state: JobState::Running,
@@ -168,6 +170,13 @@ pub fn list(session: SessionId) -> Vec<BackgroundJob> {
         .get(&session)
         .map(|s| s.entries.iter().map(|e| e.job.clone()).collect())
         .unwrap_or_default()
+}
+
+/// The process group of a command of `session` that still runs.
+pub fn pid(session: SessionId, id: &str) -> Option<u32> {
+    let all = jobs();
+    let entry = all.get(&session)?.entries.iter().find(|e| e.job.id == id)?;
+    entry.pid.filter(|_| entry.job.state == JobState::Running)
 }
 
 /// `session`'s commands that still run.
@@ -272,12 +281,13 @@ pub fn unfinished_text(running: &[BackgroundJob]) -> String {
         .iter()
         .map(|job| format!("- {}: `{}` (log: {})", job.id, short(&job.command), job.log))
         .collect();
+    let ids: Vec<&str> = running.iter().map(|job| job.id.as_str()).collect();
     format!(
         "{JOB_NOTICE_PREFIX}s still running]\n{}\nThey stop when this run ends. If the task \
-         needs a result, wait for it now with a bash call that ends when the work is done; if \
-         a service must keep running after this run, restart it detached (`setsid nohup`). \
-         Otherwise finish.",
-        list.join("\n")
+         needs a result, wait for it now (bash: `wait {}`); if a service must keep running after this run, \
+         restart it detached (`setsid nohup`). Otherwise finish.",
+        list.join("\n"),
+        ids.join(" ")
     )
 }
 
@@ -377,7 +387,15 @@ mod tests {
     ) -> (String, oneshot::Receiver<()>) {
         let (tx, rx) = oneshot::channel();
         (
-            register(session, command, log.to_path_buf(), None, tx, None),
+            register(
+                session,
+                command,
+                log.to_path_buf(),
+                None,
+                std::time::Duration::ZERO,
+                tx,
+                None,
+            ),
             rx,
         )
     }
@@ -409,6 +427,22 @@ mod tests {
         assert!(!has_notices(session), "taken once");
         assert_eq!(running(session), vec![]);
         assert_eq!(list(session).len(), 1, "a settled command stays listed");
+        forget(session);
+    }
+
+    #[test]
+    fn the_time_counts_from_the_start_of_the_command() {
+        let session = uuid::Uuid::new_v4();
+        let ran = std::time::Duration::from_secs(120);
+        let (tx, _rx) = oneshot::channel();
+        let id = register(session, "make", "/none.log".into(), None, ran, tx, None);
+        settle(session, &id, JobState::Exited { code: Some(0) });
+        let text = &take_notices(session)[0].text;
+        // The clock may tick over in between.
+        assert!(
+            text.contains("after 120s") || text.contains("after 121s"),
+            "{text}"
+        );
         forget(session);
     }
 

@@ -293,7 +293,11 @@ impl ModelProvider for RetryingProvider {
             // the provider dropping its tx when the call returns.
             let forwarder = tokio::spawn(async move {
                 while let Some(delta) = fwd_rx.recv().await {
-                    flag.store(true, Ordering::Relaxed);
+                    // That a call was begun is no output: nothing of it runs
+                    // or is kept, so the turn can still be sent again.
+                    if !matches!(delta, teumi_core::StreamDelta::ToolCallBegun { .. }) {
+                        flag.store(true, Ordering::Relaxed);
+                    }
                     let _ = sink.send(delta);
                 }
             });
@@ -765,6 +769,55 @@ mod tests {
             texts.push(t);
         }
         assert_eq!(texts, vec!["partial "], "no replay once output was sent");
+    }
+
+    /// That a call was begun is told, and is no output.
+    #[tokio::test]
+    async fn a_stream_that_dies_in_a_tool_call_is_sent_again() {
+        struct DiesInCall(AtomicUsize);
+        #[async_trait]
+        impl ModelProvider for DiesInCall {
+            fn id(&self) -> &str {
+                "dies-in-call"
+            }
+            async fn turn(&self, _req: std::sync::Arc<TurnRequest>) -> Result<TurnResponse> {
+                unreachable!()
+            }
+            async fn turn_streaming(
+                &self,
+                _req: std::sync::Arc<TurnRequest>,
+                tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+            ) -> Result<TurnResponse> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                let _ = tx.send(StreamDelta::ToolCallBegun {
+                    id: format!("c{n}"),
+                    name: "write".into(),
+                });
+                match n {
+                    0 => Err(provider_err("connection error: reset")),
+                    _ => Ok(TurnResponse {
+                        text: String::new(),
+                        tool_calls: Vec::new(),
+                        usage: Usage::default(),
+                        stop_reason: StopReason::EndTurn,
+                        provider_blocks: Vec::new(),
+                    }),
+                }
+            }
+        }
+        let provider = RetryingProvider::new(Arc::new(DiesInCall(AtomicUsize::new(0))))
+            .with_delay_fn(noop_delay());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        provider.turn_streaming(stream_request(), tx).await.unwrap();
+        let mut seen = Vec::new();
+        while let Ok(delta) = rx.try_recv() {
+            seen.push(match delta {
+                StreamDelta::ToolCallBegun { id, .. } => id,
+                StreamDelta::Retrying { .. } => "again".into(),
+                other => format!("{other:?}"),
+            });
+        }
+        assert_eq!(seen, ["c0", "again", "c1"]);
     }
 
     #[tokio::test]

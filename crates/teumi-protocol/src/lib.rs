@@ -1858,7 +1858,8 @@ pub struct PendingApproval {
 // ---------------------------------------------------------------------------
 
 /// Mirror of core `StreamDelta` minus `ToolCallReady` (engine-internal;
-/// sinks never see it).
+/// sinks never see it) and `ToolCallBegun` (no client of this protocol shows
+/// it).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireDelta {
@@ -1883,12 +1884,13 @@ pub enum WireDelta {
 }
 
 impl WireDelta {
-    /// The wire form of a sink-visible delta; `ToolCallReady` -> `None`.
+    /// The wire form of a sink-visible delta; `ToolCallReady` and `ToolCallBegun`
+    /// -> `None`.
     pub fn from_core(delta: &StreamDelta) -> Option<Self> {
         match delta {
             StreamDelta::Text(text) => Some(Self::Text { text: text.clone() }),
             StreamDelta::Reasoning(text) => Some(Self::Reasoning { text: text.clone() }),
-            StreamDelta::ToolCallReady(_) => None,
+            StreamDelta::ToolCallReady(_) | StreamDelta::ToolCallBegun { .. } => None,
             StreamDelta::Retrying {
                 retry,
                 wait_ms,

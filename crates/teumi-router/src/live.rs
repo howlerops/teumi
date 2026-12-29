@@ -162,6 +162,7 @@ fn row(provider: &str, entry: &Value) -> Option<ModelInfo> {
         max_output_tokens: output
             .and_then(|n| u32::try_from(n).ok())
             .filter(|n| *n > 0),
+        input_cap: sibling.and_then(|m| m.input_cap),
         auto: false,
         // A date, whatever time of day came with it.
         until: until.and_then(|day| day.get(..10).map(str::to_string)),

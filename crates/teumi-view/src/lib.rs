@@ -1230,6 +1230,8 @@ impl ReplayFolder {
                 });
             }
             SessionEvent::Message { message, .. } => match message.role {
+                // The plan has rows of its own.
+                teumi_types::Role::User if teumi_types::is_plan_note(&message.content) => {}
                 teumi_types::Role::User => {
                     self.flush_tools();
                     self.after_self_check = message
@@ -2730,6 +2732,22 @@ mod harness_note_tests {
                 ..teumi_types::Message::user("")
             },
         }
+    }
+
+    #[test]
+    fn the_plan_shown_to_the_model_is_no_row_of_its_own() {
+        let entries = replay(&[
+            msg(teumi_types::Role::Assistant, "Working."),
+            msg(
+                teumi_types::Role::User,
+                "Current plan:\n[active] fix the limiter",
+            ),
+            msg(teumi_types::Role::User, "Phase: build (over)."),
+        ]);
+        assert!(
+            matches!(&entries[..], [TranscriptEntry::Assistant { .. }]),
+            "{entries:?}"
+        );
     }
 
     #[test]

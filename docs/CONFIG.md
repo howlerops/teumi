@@ -48,10 +48,10 @@ Sources of truth in the code:
 |---|---|---|---|
 | `default_provider` | string | `anthropic` | Provider used when `--provider` is not given. Accepted ids: `anthropic`, `openai-compat`, `openai-responses`, `chatgpt`, `zai`, `mock`, and the free-tier ids in the environment section. Env: `TEUMI_DEFAULT_PROVIDER`. |
 | `default_model` | string | see note | Model that answers when `--model` is not given. Env: `TEUMI_DEFAULT_MODEL`. |
-| `max_input_tokens` | integer | `180000` | Per-turn cap on the assembled context (pre-flight estimate). Env: `TEUMI_MAX_INPUT_TOKENS`. `--max-input-tokens` overrides both. |
+| `max_input_tokens` | integer | by model | How many tokens a conversation may hold (pre-flight estimate) before it is compacted, see `[compaction]`. Unset, it is 500,000 for the current Claude Opus, Sonnet and Fable models, which charge a long prompt at the same rate and cached input at a fraction of it, and 180,000 for every other model. A number here holds for every model; the model's own window always applies when it is smaller. When a provider refuses a prompt as too long, Teumi compacts once, asks again, and stays at 180,000 for the rest of that run. Env: `TEUMI_MAX_INPUT_TOKENS`. `--max-input-tokens` overrides both. |
 | `max_total_tokens` | integer | none | Cumulative token cap for one message, from provider-reported usage. Without it (and without `--max-turns`) a run goes on until the model is done or you stop it; up to v0.1.20 it ended after 2 million tokens or 40 turns. It counts the lead's own turns (every token, cached included). Usage a partner or sub-agent spends is not counted here: each child is bounded by its own budget and turn cap (see `[pair]` and agent `budget_tokens`). Child usage still shows in the run's totals and in its USD spend, which the `--max-cost` flag caps when you set it (unset by default: no spend cap). Env: `TEUMI_MAX_TOTAL_TOKENS`. `--max-total-tokens` overrides both. |
-| `effort` | string | unset (provider default) | Reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. Sent on main-loop and escalation requests and inherited by sub-agents. Not sent on compaction, reviewer or router calls. `--effort` overrides it. |
-| `reasoning_summary` | boolean | `false` | Ask the provider for a readable summary of the model's reasoning on main-loop, self-check and escalation requests, and have sub-agents inherit it. Anthropic only, and only for models that accept adaptive thinking with `display: "summarized"`: `claude-fable-5*`, `claude-mythos-5*`, `claude-opus-5*`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-sonnet-5*`, `claude-sonnet-4-6` and `claude-haiku-5*` (an `anthropic.` or `anthropic/` namespace prefix is accepted). Other models, including Haiku 4.5, Sonnet 4.5 and Opus 4.5 and earlier, get no `thinking` field, as before. Other providers ignore it. This changes only whether the reasoning text is returned for display. It does not change billing, because the model thinks the same way either way. A session can switch it with a `ConfigPatch`; a client's reasoning display still needs its own opt-in. This has not been exercised against the live Anthropic API in this repository, so the exact response shape is unverified here. |
+| `effort` | string | unset (provider default) | Reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. Sent on main-loop and escalation requests and inherited by sub-agents. Not sent on reviewer or router calls, nor on a compaction that has a request of its own (see `[compaction]`). `--effort` overrides it. |
+| `reasoning_summary` | boolean | `false` | Ask the provider for a readable summary of the model's reasoning on main-loop, self-check and escalation requests, and have sub-agents inherit it. Anthropic only, and only for models that accept adaptive thinking with `display: "summarized"`: `claude-fable-5*`, `claude-mythos-5*`, `claude-opus-5*`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-sonnet-5*`, `claude-sonnet-4-6` and `claude-haiku-5*` (an `anthropic.` or `anthropic/` namespace prefix is accepted). Other models, including Haiku 4.5, Sonnet 4.5 and Opus 4.5 and earlier, get no `thinking` field. Other providers ignore it. This changes only whether the reasoning text is returned for display. It does not change billing, because the model thinks the same way either way. A Claude model that always thinks (version 5 and newer) gets its own thinking back on every request whether this is on or not, on an API key or a Claude subscription sign-in, because Anthropic asks for that; the text stays hidden. An older model gets it back only with this on. After a compaction the 5.5 models and newer are told to drop a thinking block whose conversation no longer matches, so the next request is not refused. A session can switch it with a `ConfigPatch`; a client's reasoning display still needs its own opt-in. This has not been exercised against the live Anthropic API in this repository, so the exact response shape is unverified here. |
 | `max_output_tokens` | integer | unset | Output-token cap per model response, reasoning included. Unset: the catalog's limit for the model when it lists one, at most 64000 and at most an eighth of the model's window, else 8192. A response cut off at the cap is continued, at most three times per run. |
 | `output_style` | string | unset (none) | The output style every session starts with; `/style` changes one session's. See "Skills and output styles". |
 | `escalate_on_check_failure` | string (model id) | unset (off) | When the finish gate runs out of rounds with verification still failing, one extra turn runs on this model. Its answer replaces the run answer if that turn succeeds. |
@@ -313,6 +313,14 @@ Autocompaction summarises older history when the context grows. The CLI flags
 `--no-compact` and `--compact-threshold` override the matching keys. The order
 is: engine default, then this section, then flags.
 
+When the model of the run also writes the summary, Teumi asks for it as one
+more message after the conversation, with the same system prompt, tools,
+effort and thinking settings, so the provider reads the history from its
+prompt cache. The older history is sent as text in a request of its own when
+another model writes the summary (a cheap tier, or `[roles] summary`), when
+the cache has run out or none was seen, for `/compact`, and when the first
+way gave no summary.
+
 In the app, `/autocompact on`, `/autocompact off` and `/autocompact 90` change
 `enabled` and `threshold_frac` for the current session, and `/max-tokens 500k`
 changes `max_input_tokens` the same way (the selected model's own window
@@ -326,7 +334,7 @@ session; put the keys in this file to keep them.
 | `threshold_frac` | float | `0.8` | Compact when the estimated context exceeds this fraction of the input window. Must be greater than 0 and less than 1. |
 | `min_interval_turns` | integer | `4` | Minimum number of turns between two automatic compactions. |
 | `tail_messages` | integer | `6` | Number of most recent messages kept verbatim after compaction. |
-| `summary_max_bytes` | integer | `8192` | Size limit for the summary text. |
+| `summary_max_bytes` | integer | `8192` | Size limit for the summary text. What you wrote yourself is kept word for word beside it, up to 24,000 bytes, the newest messages first. |
 | `bitmap_compaction` | bool | `true` | When `false`, keeps the summary text only and drops the bitmap attachment. |
 
 ## [cache]
@@ -1201,6 +1209,7 @@ here is not read by `teumi`.
 | `TEUMI_MAX_TOTAL_TOKENS` | Overrides `max_total_tokens`. |
 | `TEUMI_APPROVAL_TIMEOUT_SECS` | `teumi serve` and the terminal app: how long an unanswered approval waits before it is denied, in seconds. Default `600`. `0` waits forever. In `teumi acp` only for changes to `AGENTS.md` and `CLAUDE.md`. The tool result then says "approval request timed out (no answer from the user)". |
 | `TEUMI_GOAL_MAX_ITERATIONS` | Iteration cap for `--goal` runs. Default `10`. A non-numeric value is ignored. |
+| `TEUMI_EGRESS_FILTERED` | `1` or `true`: this machine reaches the internet only through a filter that decides by host name, such as a cloud workspace's, and names may resolve to a placeholder address. `webfetch` then does not look at the address that a name resolves to. It still refuses private and loopback addresses in a URL, `localhost`, and local names (`.internal`, `.local`, `.lan`, a name with no dot), and does not follow redirects. Off by default, and for the environment only: no config file sets it. Do not set it on a machine without such a filter. |
 | `RUST_LOG` | Tracing filter. Replaces the default `info`, or `debug` with `--verbose`. |
 | `TEUMI_HANDOFF_ON_EXIT` | `teumi serve`: `1` or `true` turns on `--handoff-on-exit`. |
 | `TEUMI_EXIT_WHEN_IDLE` | `teumi serve`: stop once nothing has happened for this many minutes and no run, background command or timer is left (same as `--exit-when-idle`; needs remote control). |

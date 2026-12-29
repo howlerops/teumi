@@ -134,6 +134,27 @@ async fn a_one_shot_run_is_warned_once_then_takes_its_commands_with_it() {
 }
 
 #[tokio::test]
+async fn each_command_left_running_is_told_of_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = || bash(json!({"command": "sleep 60", "background": true}));
+    let (engine, mock) = engine(
+        vec![start(), text("one"), start(), text("two"), text("done")],
+        dir.path(),
+        false,
+    );
+    let summary = engine.run_task("start them").await.unwrap();
+    assert_eq!(summary.answer, "done");
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 5);
+    let warnings = [last(&requests[2]), last(&requests[4])];
+    assert!(warnings[0].contains("bash: `wait bg1`"), "{warnings:?}");
+    assert!(
+        warnings[1].contains("bash: `wait bg2`") && !warnings[1].contains("bg1"),
+        "{warnings:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_session_run_leaves_its_commands_running() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, mock) = engine(

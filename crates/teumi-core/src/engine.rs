@@ -265,7 +265,9 @@ fn summarized_images(older: &[SessionEvent]) -> Vec<crate::Attachment> {
                 unanswered += 1;
             }
             SessionEvent::UserShell { .. } => unanswered += 1,
-            SessionEvent::Message { message, .. } if message.role == Role::User => unanswered += 1,
+            SessionEvent::Message { message, .. } if message.role == Role::User => {
+                unanswered += usize::from(!teumi_types::is_plan_note(&message.content));
+            }
             _ => unanswered = 0,
         }
     }
@@ -336,6 +338,9 @@ pub(crate) fn limit_images(messages: &mut [Message], model: &str, own_images: bo
     for message in messages.iter_mut().rev() {
         if message.role != Role::User {
             unanswered = 0;
+            continue;
+        }
+        if teumi_types::is_plan_note(&message.content) {
             continue;
         }
         // The compact state's pictures were looked at when it was built.
@@ -439,6 +444,7 @@ enum Served {
 
 const READ_HINT: &str = "served by `read`; prefer the read tool";
 const WRITE_HINT: &str = "served by `write`; prefer the write tool";
+const REST_NOT_RUN: &str = "\nThe commands after this write did not run.";
 const EDIT_HINT: &str =
     "ran as written; prefer the `edit` tool for in-place edits (it shows a diff)";
 
@@ -474,11 +480,26 @@ fn is_gated(name: &str) -> bool {
 const PLAN_PHASE_REFUSAL: &str =
     "plan phase: read-only. Explore with read/grep/glob, then record the plan with the plan tool and stop.";
 
-/// The transient per-turn plan message (H2a), built into the TurnRequest
-/// only: `Current plan:` plus one `[status] text` line per item (with the
-/// done criteria when present), then the phase line in Plan phase. `None`
-/// when there is nothing to say (Build phase with no plan).
-fn plan_tail_message(phase: Phase, plan: Option<&[teumi_types::PlanItem]>) -> Option<Message> {
+/// How the phase line reads in Plan phase, with a plan and without one, and
+/// how it reads after that phase is over.
+const PLAN_PHASE_LINE: &str = "Phase: plan (read-only).";
+const PLAN_PHASE_ASK: &str =
+    "This session is in plan phase (read-only) and must end by recording a plan \
+     with the plan tool.";
+const BUILD_PHASE_LINE: &str = "Phase: build (the read-only plan phase is over).";
+
+/// After this many turns the model is shown an unchanged plan again.
+const PLAN_REPEAT_TURNS: usize = 12;
+
+/// The plan as the model is shown it (H2a): `Current plan:` plus one
+/// `[status] text` line per item (with the done criteria when present), then
+/// the phase line in Plan phase, or after it (`planned`). `None` when there
+/// is nothing to say (Build phase with no plan).
+fn plan_note(
+    phase: Phase,
+    planned: bool,
+    plan: Option<&[teumi_types::PlanItem]>,
+) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
     let has_plan = plan.is_some_and(|items| !items.is_empty());
     if let Some(items) = plan.filter(|items| !items.is_empty()) {
@@ -493,20 +514,14 @@ fn plan_tail_message(phase: Phase, plan: Option<&[teumi_types::PlanItem]>) -> Op
     }
     if phase == Phase::Plan {
         if has_plan {
-            lines.push("Phase: plan (read-only).".to_string());
+            lines.push(PLAN_PHASE_LINE.to_string());
         } else {
-            lines.push(
-                "This session is in plan phase (read-only) and must end by recording a plan \
-                 with the plan tool."
-                    .to_string(),
-            );
+            lines.push(PLAN_PHASE_ASK.to_string());
         }
+    } else if planned {
+        lines.push(BUILD_PHASE_LINE.to_string());
     }
-    if lines.is_empty() {
-        None
-    } else {
-        Some(Message::user(lines.join("\n")))
-    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// Byte cap for a user-issued command's output kept in the transcript. The
@@ -575,13 +590,23 @@ fn approval_block_hint(mode: ApprovalMode) -> String {
 const SPEC_CHECK_MIN_TURNS: u32 = 3;
 
 /// The injected spec-check instruction (kept short: it is sent once).
-fn spec_check_message(dir: &std::path::Path, files: &[(String, String, bool)]) -> String {
+fn spec_check_message(
+    dir: &std::path::Path,
+    files: &[(String, String, bool)],
+    suite_passed: bool,
+) -> String {
+    let suite = if suite_passed {
+        "A suite passed since the last edit: do not run it again."
+    } else {
+        "Run no suite again that passed since the last edit."
+    };
     let mut text = format!(
         "Spec check: list at most 8 concrete rules the spec or doc comment states that the \
          visible tests do not exercise (ordering, ties, error positions and types, limits, \
          round-trips, edge inputs). Assert each in a throwaway script written with bash into \
          {} (outside the repo; never in test dirs), run it, and fix the code for any \
-         failure. Reply with ONE line: `spec checks: N rules, all pass`, or what you fixed.",
+         failure. {suite} Reply with ONE line: \
+         `spec checks: N rules, all pass`, or what you fixed.",
         dir.display()
     );
     // A checklist of the files whose doc comments state rules, delegated
@@ -1186,6 +1211,8 @@ struct RunLoopState {
     transcript: Vec<Message>,
     /// What the run was asked for: the last message it began with.
     prompt: Arc<str>,
+    /// The provider refused a prompt of this run as too long.
+    long_prompt_refused: bool,
     /// Cumulative reported-usage budget for the whole run.
     governor: BudgetGovernor,
     turns: u32,
@@ -1274,7 +1301,7 @@ struct RunLoopState {
     own_images: bool,
     job_marks: std::collections::HashMap<String, u32>,
     /// The "your background commands stop with this run" note was sent.
-    warned_unfinished_jobs: bool,
+    warned_unfinished_jobs: Vec<String>,
     /// Facts for the cheap claim checks on the final answer (H4b): bash
     /// commands that ran and the outcome of the last verify run.
     run_facts: review::RunFacts,
@@ -1288,7 +1315,7 @@ struct RunLoopState {
     tool_timings: Vec<teumi_types::ToolTiming>,
     /// The run's current plan (H2a): the latest `Plan` event, loaded at run
     /// start and refreshed after any turn whose tools included `plan`. It
-    /// feeds the transient per-turn tail message only, never the transcript.
+    /// feeds [`Engine::show_plan`].
     current_plan: Option<Vec<teumi_types::PlanItem>>,
     /// The provider and request of the latest model turn: what the cache
     /// keep-warm replays while that turn's tools run.
@@ -1296,12 +1323,20 @@ struct RunLoopState {
     /// The replays of `warm_request`, from the moment it was sent until the
     /// next one goes out (see [`KeepWarm`]).
     warm: Option<KeepWarm>,
+    /// When `warm_request` or a replay of it was last sent.
+    cache_used: Arc<std::sync::Mutex<std::time::Instant>>,
 }
 
 /// How the ask of a delegated child's limit status turn begins
 /// ([`EngineConfig::limit_check_in`]). The ask followed by an assistant reply
 /// in the child's log means the child checked in with its lead.
 pub const LIMIT_CHECK_IN_ASK: &str = "[limit check-in] ";
+
+/// How long a compaction counts on a prompt cache that nothing keeps warm
+/// (the shortest a provider keeps one is five minutes), and what it adds to
+/// the pace of the replays when something does.
+const CACHE_LASTS: std::time::Duration = std::time::Duration::from_secs(4 * 60);
+const CACHE_SLACK: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Who serves the prompt cache a keep-warm replay refreshes.
 const KEEP_WARM_PROVIDER: &str = "anthropic";
@@ -1325,11 +1360,12 @@ struct KeepWarm {
 
 impl KeepWarm {
     /// Start replaying `request` every `every` on `provider`, from the
-    /// first `every` on.
+    /// first `every` on. `used` is told of each replay.
     fn start(
         provider: Arc<dyn ModelProvider>,
         request: &TurnRequest,
         every: std::time::Duration,
+        used: Arc<std::sync::Mutex<std::time::Instant>>,
     ) -> Self {
         let replay = Arc::new(TurnRequest {
             max_tokens: 1,
@@ -1340,8 +1376,12 @@ impl KeepWarm {
         let task = tokio::spawn(async move {
             for _ in 0..KEEP_WARM_MAX_REPLAYS {
                 tokio::time::sleep(every).await;
+                let sent = std::time::Instant::now();
                 match provider.turn(Arc::clone(&replay)).await {
                     Ok(response) => {
+                        if let Ok(mut used) = used.lock() {
+                            *used = sent;
+                        }
                         tracing::info!(
                             model = %replay.model,
                             cached = response.usage.cached_input_tokens,
@@ -1415,6 +1455,7 @@ impl RunLoopState {
             output_cap_rounds: 0,
             self_check_sent: false,
             self_check_turn_pending: false,
+            long_prompt_refused: false,
             self_check_reply_open: false,
             corners_sent: false,
             corners_open: false,
@@ -1436,13 +1477,14 @@ impl RunLoopState {
             stuck: None,
             own_images,
             job_marks: Default::default(),
-            warned_unfinished_jobs: false,
+            warned_unfinished_jobs: Vec::new(),
             review_feedback_rounds: 0,
             stop_label: "end_turn",
             tool_timings: Vec::new(),
             current_plan: None,
             warm_request: None,
             warm: None,
+            cache_used: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
         }
     }
 }
@@ -1716,8 +1758,7 @@ impl Engine {
 
             // Route FIRST (Phase 5i): the selected model's context window
             // (from ModelChoice) is the compaction trigger — a 128k-window
-            // free model must compact at 0.8×128k even when the global cap
-            // is 180k.
+            // free model must compact at 0.8×128k even when the cap is higher.
             let route = self
                 .route_turn(session_id, task, &system, &tool_specs, &mut state)
                 .await?;
@@ -1737,6 +1778,8 @@ impl Engine {
             let output_capped = turn.response.stop_reason == StopReason::MaxTokens;
             if output_capped {
                 turn.response.tool_calls.clear();
+                // A thinking block may be what was cut off.
+                turn.response.provider_blocks.clear();
                 if turn.response.text.trim().is_empty() {
                     // Never an empty assistant message: providers refuse
                     // one, and an empty final answer would hide the cause.
@@ -2123,7 +2166,7 @@ impl Engine {
                 budget_remaining_usd: None,
             }))?,
         };
-        let (messages, uncached_tail) = self.turn_messages(state, &model);
+        let messages = self.turn_messages(state, &model);
         let request = Arc::new(TurnRequest {
             model: model.clone(),
             system: system.to_string(),
@@ -2136,7 +2179,7 @@ impl Engine {
             max_tokens: self.output_cap(&model),
             effort: self.config.effort(),
             reasoning_summary: self.config.reasoning_summary,
-            uncached_tail,
+            uncached_tail: 0,
             place: Some(state.place()),
         });
         // Whoever watches the run sees these words like all others.
@@ -2245,25 +2288,50 @@ impl Engine {
         Ok(latest_plan(&events).filter(|items| !items.is_empty()))
     }
 
-    /// The messages for one model turn (H2a): the transcript plus, when
-    /// there is a plan or the run is in Plan phase, the transient tail
-    /// message. The tail lives only in the request; the transcript and the
-    /// persisted log never see it.
-    ///
-    /// Returns the messages and how many of them at the end are
-    /// request-only ([`TurnRequest::uncached_tail`]).
-    fn turn_messages(&self, state: &RunLoopState, model: &str) -> (Vec<Message>, usize) {
+    /// The messages for one model turn: the transcript, which only grows.
+    /// What has to reach the model beside it is appended to it first
+    /// ([`Self::show_plan`]), never put into one request and left out of the
+    /// next: Claude's thinking is bound to the exact conversation before it,
+    /// and each block written after such a passing message would be refused
+    /// or dropped as soon as the message is gone.
+    fn turn_messages(&self, state: &RunLoopState, model: &str) -> Vec<Message> {
         let mut messages = state.transcript.clone();
         limit_images(&mut messages, model, state.own_images);
-        let mut transient = 0;
-        let plan = plan_tail_message(self.config.phase(), state.current_plan.as_deref());
-        let plan = plan.map(|message| message.content);
+        messages
+    }
+
+    /// Show the model its plan (H2a), the phase and the MCP servers still
+    /// starting: one user message at the end of the conversation, whenever
+    /// that text differs from what it was last shown, and again after
+    /// [`PLAN_REPEAT_TURNS`] turns so that a long run keeps it in view.
+    /// What it was last shown is read from the transcript itself, so a
+    /// resumed, rewound or compacted session needs no bookkeeping.
+    async fn show_plan(&self, session_id: SessionId, state: &mut RunLoopState) -> Result<()> {
+        let planned = state.transcript.iter().any(|m| {
+            m.role == Role::User
+                && teumi_types::is_plan_note(&m.content)
+                && (m.content.contains(PLAN_PHASE_LINE) || m.content.contains(PLAN_PHASE_ASK))
+        });
+        let plan = plan_note(self.config.phase(), planned, state.current_plan.as_deref());
         let lines: Vec<String> = plan.into_iter().chain(self.starting_servers()).collect();
-        if !lines.is_empty() {
-            messages.push(Message::user(lines.join("\n")));
-            transient = 1;
+        if lines.is_empty() {
+            return Ok(());
         }
-        (messages, transient)
+        let text = lines.join("\n");
+        let mut turns = 0;
+        for message in state.transcript.iter().rev() {
+            match message.role {
+                Role::Assistant => turns += 1,
+                Role::User if teumi_types::is_plan_note(&message.content) => {
+                    if message.content == text && turns < PLAN_REPEAT_TURNS {
+                        return Ok(());
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        self.push_harness_message(session_id, text, state).await
     }
 
     /// What the model is told while MCP servers are still starting, so that it
@@ -2339,21 +2407,23 @@ impl Engine {
         Ok(())
     }
 
-    /// Once per run: a run that ends takes its background commands with it
+    /// Once per command: a run that ends takes its background commands with it
     /// (see `jobs_outlive_run`), so say so while the model can still wait.
     async fn warn_unfinished_jobs(
         &self,
         session_id: SessionId,
         state: &mut RunLoopState,
     ) -> Result<bool> {
-        if self.config.jobs_outlive_run || state.warned_unfinished_jobs {
+        if self.config.jobs_outlive_run {
             return Ok(false);
         }
-        let running = crate::jobs::running(session_id);
+        let mut running = crate::jobs::running(session_id);
+        running.retain(|job| !state.warned_unfinished_jobs.contains(&job.id));
         if running.is_empty() || state.turns >= self.config.max_turns {
             return Ok(false);
         }
-        state.warned_unfinished_jobs = true;
+        let ids = running.iter().map(|job| job.id.clone());
+        state.warned_unfinished_jobs.extend(ids);
         self.push_harness_message(session_id, crate::jobs::unfinished_text(&running), state)
             .await?;
         Ok(true)
@@ -2431,13 +2501,10 @@ impl Engine {
                 .map(|cap| (cap - state.spend_usd).max(0.0)),
         });
         choice = self.with_role(choice, self.plan_role(), "plan");
-        let effective_cap = choice
-            .context_window
-            .unwrap_or(self.config.max_input_tokens)
-            .min(self.config.max_input_tokens);
+        let effective_cap = self.input_cap(&choice, state.long_prompt_refused);
 
-        // Autocompaction (PLAN.md §4.10): before any turn after the
-        // first, under context pressure and past the min-interval,
+        // Autocompaction (PLAN.md §4.10): before a turn, under context
+        // pressure and past the min-interval,
         // summarize the older transcript. Runs before the pre-flight
         // budget check so a compaction can rescue an over-cap context.
         // The current selection is the model taking the NEXT turn —
@@ -2448,29 +2515,22 @@ impl Engine {
             state.turns_since_compaction,
             context_tokens,
             effective_cap,
-        ) {
-            if let Some(outcome) = self.run_compaction(session_id, task, &choice.model).await? {
-                state.governor.feed_turn(outcome.usage);
-                state.spend_usd += self.turn_cost_usd(&outcome.model, &outcome.usage);
-                add_usage(&mut state.total, &outcome.usage);
-                if !state.models_used.contains(&outcome.model) {
-                    state.models_used.push(outcome.model);
-                }
-                state.transcript = outcome.transcript;
-                state.turns_since_compaction = 0;
-                context_tokens = estimate_context_tokens(system, tool_specs, &state.transcript);
-                // The context changed materially: re-route once.
-                choice = self.selector.select(&SelectRequest {
-                    task: task.to_string(),
-                    action,
-                    context_tokens,
-                    budget_remaining_usd: self
-                        .config
-                        .max_cost_usd
-                        .map(|cap| (cap - state.spend_usd).max(0.0)),
-                });
-                choice = self.with_role(choice, self.plan_role(), "plan");
-            }
+        ) && self
+            .compact_run(session_id, task, &choice.model, state)
+            .await?
+        {
+            context_tokens = estimate_context_tokens(system, tool_specs, &state.transcript);
+            // The context changed materially: re-route once.
+            choice = self.selector.select(&SelectRequest {
+                task: task.to_string(),
+                action,
+                context_tokens,
+                budget_remaining_usd: self
+                    .config
+                    .max_cost_usd
+                    .map(|cap| (cap - state.spend_usd).max(0.0)),
+            });
+            choice = self.with_role(choice, self.plan_role(), "plan");
         }
 
         // Pre-flight budget check on the assembled context, against the
@@ -2570,7 +2630,8 @@ impl Engine {
 
             // Shared by Arc: retries/escalation re-send it without
             // re-cloning the transcript.
-            let (messages, uncached_tail) = self.turn_messages(state, &model);
+            self.show_plan(session_id, state).await?;
+            let messages = self.turn_messages(state, &model);
             let request = std::sync::Arc::new(TurnRequest {
                 model: model.clone(),
                 system: system.to_string(),
@@ -2579,11 +2640,12 @@ impl Engine {
                 max_tokens: self.output_cap(&model),
                 effort: self.config.effort(),
                 reasoning_summary: self.config.reasoning_summary,
-                uncached_tail,
+                uncached_tail: 0,
                 place: Some(state.place()),
             });
             self.charge_keep_warm(session_id, state).await?;
             state.warm_request = Some((Arc::clone(&provider), Arc::clone(&request)));
+            state.cache_used = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
             state.warm = self.start_keep_warm(state);
             tracing::info!(
                 turn = state.turns + 1,
@@ -2654,6 +2716,21 @@ impl Engine {
                         );
                         break;
                     }
+                    // A prompt the provider finds too long (an account may
+                    // allow less than the model's window): shorten the
+                    // history and ask again, ONCE a run, in place of ending
+                    // it. Nothing was streamed yet.
+                    if !state.long_prompt_refused
+                        && self.config.compaction.enabled
+                        && Self::is_prompt_too_long(&e)
+                    {
+                        state.long_prompt_refused = true;
+                        tracing::warn!(error = %e, "prompt refused as too long; compacting");
+                        let task = Arc::clone(&state.prompt);
+                        if self.compact_run(session_id, &task, &model, state).await? {
+                            continue;
+                        }
+                    }
                     // Auth-class failure on a tier's primary: retry ONCE
                     // on the tier's fallback candidate (a dead token on
                     // one provider must not take a tier another signed-in
@@ -2718,8 +2795,32 @@ impl Engine {
     fn start_keep_warm(&self, state: &RunLoopState) -> Option<KeepWarm> {
         let every = self.config.keep_warm.filter(|d| !d.is_zero())?;
         let (provider, request) = state.warm_request.as_ref()?;
-        (provider.id() == KEEP_WARM_PROVIDER)
-            .then(|| KeepWarm::start(Arc::clone(provider), request, every))
+        (provider.id() == KEEP_WARM_PROVIDER).then(|| {
+            let used = Arc::clone(&state.cache_used);
+            KeepWarm::start(Arc::clone(provider), request, every, used)
+        })
+    }
+
+    /// The request the next turn would make, for a compaction to put its ask
+    /// after: everything before the ask is then read from the prompt cache.
+    /// `None` when that is not to be expected: no turn yet, a provider that
+    /// reported no cached token so far, or a cache that has run out by now.
+    fn live_turn(&self, state: &RunLoopState) -> Option<(Arc<dyn ModelProvider>, TurnRequest)> {
+        let (provider, last) = state.warm_request.as_ref()?;
+        let lasts = self.config.keep_warm.unwrap_or(CACHE_LASTS) + CACHE_SLACK;
+        if state.total.cached_input_tokens == 0
+            || state.long_prompt_refused
+            || state.cache_used.lock().ok()?.elapsed() > lasts
+        {
+            return None;
+        }
+        let mut messages = state.transcript.clone();
+        limit_images(&mut messages, &last.model, state.own_images);
+        let request = TurnRequest {
+            messages,
+            ..TurnRequest::clone(last)
+        };
+        Some((Arc::clone(provider), request))
     }
 
     /// Stop the keep-warm and charge its replays to the run, at the
@@ -3491,6 +3592,27 @@ impl Engine {
             }
             _ => false,
         }
+    }
+
+    /// The provider refused the request because the prompt is too long. By
+    /// the wording, like [`Self::is_auth_failure`]: every provider words it
+    /// its own way.
+    fn is_prompt_too_long(error: &Error) -> bool {
+        let Error::Provider { message, .. } = error else {
+            return false;
+        };
+        let m = message.to_ascii_lowercase();
+        [
+            "prompt is too long",
+            "input is too long",
+            "long context",
+            "maximum context length",
+            "context_length_exceeded",
+            "exceeds the context window",
+            "exceeds the maximum number of tokens",
+        ]
+        .iter()
+        .any(|needle| m.contains(needle))
     }
 
     /// The first same-tier fallback candidate on a different, registered
@@ -4762,11 +4884,11 @@ impl Engine {
                 Served::Done((outcome, ran))
             }
             Redirect::Write => {
-                let Some((path, content)) = write_payload(command, wd) else {
+                let Some(write) = write_payload(command, wd) else {
                     return Served::Refuse;
                 };
                 let args = serde_json::json!({
-                    "path": path, "content": content, "overwrite": true
+                    "path": write.path, "content": write.content, "overwrite": true
                 });
                 let (mut outcome, ran) =
                     Box::pin(self.execute_tool(session_id, &sub("write", args), ctx, false)).await;
@@ -4774,7 +4896,22 @@ impl Engine {
                 if ran && !outcome.is_error {
                     outcome.content = format!("{WRITE_HINT}\n{}", outcome.content);
                 }
-                Served::Done((outcome, ran))
+                if write.rest.is_empty() {
+                    return Served::Done((outcome, ran));
+                }
+                if !ran || outcome.is_error {
+                    outcome.content.push_str(REST_NOT_RUN);
+                    return Served::Done((outcome, ran));
+                }
+                // The commands after the heredoc are a bash call of their
+                // own: every gate above holds for them too, and a second
+                // heredoc is served the same way.
+                let mut next = call.clone();
+                next.arguments["command"] = serde_json::json!(write.rest);
+                let (after, _) = Box::pin(self.execute_tool(session_id, &next, ctx, false)).await;
+                outcome.content = format!("{}\n{}", outcome.content, after.content);
+                outcome.is_error = after.is_error;
+                Served::Done((outcome, true))
             }
             Redirect::Edit => {
                 // Ask mode keeps the refusal: the user should see a diff in
@@ -4910,10 +5047,10 @@ impl Engine {
         })
     }
 
-    /// Whether the autocompaction trigger fires before this turn (X1): never
-    /// on the first turn, only when the policy is enabled, under context
-    /// pressure (estimate > `threshold_frac × max_input_tokens`), and past
-    /// the min-interval since the last compaction.
+    /// Whether the autocompaction trigger fires before this turn (X1): only
+    /// when the policy is enabled, under context pressure (estimate >
+    /// `threshold_frac × max_input_tokens`), and past the min-interval since
+    /// the last compaction. The first turn compacts only over the cap itself.
     /// Compaction trigger against an effective cap (Phase 5i): the selected
     /// model's window, not the global config cap.
     fn should_compact_with_cap(
@@ -4924,10 +5061,13 @@ impl Engine {
         effective_cap: u64,
     ) -> bool {
         let policy = &self.config.compaction;
+        // Over the cap itself the turn could not be sent at all (a session
+        // that grew on a roomier model, then a switch or a resume).
         policy.enabled
-            && turns > 0
-            && turns_since_compaction >= policy.min_interval_turns
-            && (context_tokens as f64) > policy.threshold_frac * (effective_cap as f64)
+            && (context_tokens > effective_cap
+                || (turns > 0
+                    && turns_since_compaction >= policy.min_interval_turns
+                    && (context_tokens as f64) > policy.threshold_frac * (effective_cap as f64)))
     }
 
     /// Pre-flight estimate of the tokens the next provider call will see:
@@ -5153,8 +5293,12 @@ impl Engine {
         state.corners_open = true;
         // The message asks for the same look at the task.
         state.self_check_sent = true;
-        self.say_to_run(session_id, state, crate::corners::message(&found))
-            .await?;
+        self.say_to_run(
+            session_id,
+            state,
+            crate::corners::message(&found, state.passing_check_since_mutation),
+        )
+        .await?;
         Ok(true)
     }
 
@@ -5298,7 +5442,11 @@ impl Engine {
                 (f.path, f.why, delegated)
             })
             .collect();
-        let feedback = Message::user(spec_check_message(&dir, &files));
+        let feedback = Message::user(spec_check_message(
+            &dir,
+            &files,
+            state.passing_check_since_mutation,
+        ));
         self.store
             .append(
                 session_id,
@@ -6007,7 +6155,7 @@ impl Engine {
             .await?;
         state.transcript.push(handoff);
 
-        let (messages, uncached_tail) = self.turn_messages(state, &model);
+        let messages = self.turn_messages(state, &model);
         let request = std::sync::Arc::new(TurnRequest {
             model: model.clone(),
             system: format!("{system}{ESCALATION_SYSTEM_ADDENDUM}"),
@@ -6018,7 +6166,7 @@ impl Engine {
             max_tokens: self.output_cap(&model),
             effort: self.config.effort(),
             reasoning_summary: self.config.reasoning_summary,
-            uncached_tail,
+            uncached_tail: 0,
             place: Some(state.place()),
         });
         tracing::info!(
@@ -6170,15 +6318,47 @@ impl Engine {
     /// `Ok(None)` means there was nothing older than the tail to summarize —
     /// no provider call, no events, no interval reset. The caller feeds the
     /// returned usage into the budget governor and run totals.
+    ///
+    /// With `live` ([`Self::live_turn`]) and the summary going to the model
+    /// of the run, the ask follows the conversation itself, which the
+    /// provider then reads from its cache; the rendered text is the fallback.
     async fn run_compaction(
         &self,
         session_id: SessionId,
         task: &str,
         next_model: &str,
+        live: Option<(Arc<dyn ModelProvider>, TurnRequest)>,
     ) -> Result<Option<CompactionOutcome>> {
         let events = self.rewound_events(session_id).await?;
-        self.compact_events(session_id, task, &events, next_model, None)
+        self.compact_events(session_id, task, &events, next_model, None, live)
             .await
+    }
+
+    /// Compact the running conversation and charge the call to the run.
+    /// `false` when there was nothing to shorten.
+    async fn compact_run(
+        &self,
+        session_id: SessionId,
+        task: &str,
+        next_model: &str,
+        state: &mut RunLoopState,
+    ) -> Result<bool> {
+        let live = self.live_turn(state);
+        let Some(outcome) = self
+            .run_compaction(session_id, task, next_model, live)
+            .await?
+        else {
+            return Ok(false);
+        };
+        state.governor.feed_turn(outcome.usage);
+        state.spend_usd += self.turn_cost_usd(&outcome.model, &outcome.usage);
+        add_usage(&mut state.total, &outcome.usage);
+        if !state.models_used.contains(&outcome.model) {
+            state.models_used.push(outcome.model);
+        }
+        state.transcript = outcome.transcript;
+        state.turns_since_compaction = 0;
+        Ok(true)
     }
 
     /// The session's event log as a resume sees it: the rewind view applied,
@@ -6206,6 +6386,7 @@ impl Engine {
         events: &[SessionEvent],
         next_model: &str,
         focus: Option<&str>,
+        live: Option<(Arc<dyn ModelProvider>, TurnRequest)>,
     ) -> Result<Option<CompactionOutcome>> {
         let (older, _) = compact::split_older_tail(events, self.config.compaction.tail_messages);
         let summarized_count = older
@@ -6232,25 +6413,43 @@ impl Engine {
         let choice = self.with_role(choice, self.config.roles.summary.as_deref(), "summary");
         let (provider, model) = self.resolve_provider(&choice)?;
 
-        let request = std::sync::Arc::new(TurnRequest {
-            model: model.clone(),
-            system: compact::summarizer_prompt_for(focus),
-            messages: vec![Message::user(older_text.as_str())],
-            tools: Vec::new(),
-            max_tokens: self.answer_room(&model, COMPACTION_ANSWER_TOKENS),
-            // Summarizer stays on the provider default (H7a).
-            effort: None,
-            reasoning_summary: false,
-            uncached_tail: 0,
-            place: None,
+        let max_tokens = self.answer_room(&model, COMPACTION_ANSWER_TOKENS);
+        let live = live.filter(|(live_provider, request)| {
+            request.model == model && live_provider.id() == provider.id()
         });
-        tracing::info!(
-            provider = provider.id(),
-            model = %model,
-            summarized_events,
-            "compaction turn: summarizing older transcript"
-        );
-        let response = turn_unobserved(&provider, request).await?;
+        let cached = match live {
+            Some((provider, request)) => {
+                self.summary_after_the_turn(session_id, provider, request, max_tokens)
+                    .await?
+            }
+            None => (None, Usage::default()),
+        };
+        let (response, usage) = match cached {
+            (Some(response), usage) => (response, usage),
+            (None, mut usage) => {
+                let request = std::sync::Arc::new(TurnRequest {
+                    model: model.clone(),
+                    system: compact::summarizer_prompt_for(focus),
+                    messages: vec![Message::user(older_text.as_str())],
+                    tools: Vec::new(),
+                    max_tokens,
+                    // Summarizer stays on the provider default (H7a).
+                    effort: None,
+                    reasoning_summary: false,
+                    uncached_tail: 0,
+                    place: None,
+                });
+                tracing::info!(
+                    provider = provider.id(),
+                    model = %model,
+                    summarized_events,
+                    "compaction turn: summarizing older transcript"
+                );
+                let response = turn_unobserved(&provider, request).await?;
+                add_usage(&mut usage, &response.usage);
+                (response, usage)
+            }
+        };
 
         // Cap the summary before it is persisted (char boundary + marker).
         // An empty one would leave the model with nothing of its earlier
@@ -6277,7 +6476,7 @@ impl Engine {
                 session_id,
                 &SessionEvent::Usage {
                     model: model.clone(),
-                    usage: response.usage,
+                    usage,
                 },
             )
             .await?;
@@ -6287,11 +6486,7 @@ impl Engine {
         // The bitmap (when gated in below) rides on that message only — the
         // persisted `Compaction` event stays text-shaped, so old logs and
         // non-vision resumes are unaffected.
-        let mut compact_message = compact_state_message(&summary);
-        compact_message.attachments = summarized_images(&events[..older.len()]);
-        compact_message
-            .content
-            .push_str(&summarized_documents(&events[..older.len()]));
+        let mut compact_message = compact_state(&summary, &events[..older.len()]);
         if let Some(bitmap) = self.compaction_bitmap(&older_text, next_model) {
             compact_message.attachments.push(bitmap);
         }
@@ -6311,9 +6506,44 @@ impl Engine {
 
         Ok(Some(CompactionOutcome {
             transcript,
-            usage: response.usage,
+            usage,
             model,
         }))
+    }
+
+    /// The summary, asked for as one more message after the run's own
+    /// request: same system prompt, tools, messages and settings, so the
+    /// provider reads all of it from its prompt cache. `None` when no summary
+    /// came of it (an error, a tool call, another shape); the caller then
+    /// asks the plain way. The usage counts either way.
+    async fn summary_after_the_turn(
+        &self,
+        session_id: SessionId,
+        provider: Arc<dyn ModelProvider>,
+        mut request: TurnRequest,
+        max_tokens: u32,
+    ) -> Result<(Option<TurnResponse>, Usage)> {
+        request.messages.push(Message::user(compact::summary_ask()));
+        request.uncached_tail = 1;
+        request.max_tokens = max_tokens;
+        request.place = None;
+        match turn_unobserved(&provider, Arc::new(request)).await {
+            Ok(response) => {
+                let usage = response.usage;
+                tracing::info!(
+                    session = %session_id,
+                    input = usage.input_tokens,
+                    cached = usage.cached_input_tokens,
+                    "compaction turn: asked after the conversation"
+                );
+                let summary = response.tool_calls.is_empty() && compact::has_shape(&response.text);
+                Ok((summary.then_some(response), usage))
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "compaction after the conversation failed; rendering it instead");
+                Ok((None, Usage::default()))
+            }
+        }
     }
 
     /// The compact-state bitmap attachment, or `None` when it does not
@@ -6367,7 +6597,7 @@ impl Engine {
         // is the session's model when no run has selected another.
         let next_model = self.config.default_model.clone();
         match self
-            .compact_events(session_id, "", &events, &next_model, focus)
+            .compact_events(session_id, "", &events, &next_model, focus, None)
             .await?
         {
             None => Ok(CompactOutcome {
@@ -6413,17 +6643,29 @@ impl Engine {
 
     /// The window the context meter measures against (see
     /// [`Self::context_gauge`]).
-    pub(crate) fn context_window(&self, used: u64) -> u64 {
+    pub fn context_window(&self, used: u64) -> u64 {
         let choice = self.selector.select(&SelectRequest {
             task: String::new(),
             action: ActionKind::Chat,
             context_tokens: used,
             budget_remaining_usd: None,
         });
-        choice
-            .context_window
-            .unwrap_or(self.config.max_input_tokens)
-            .min(self.config.max_input_tokens)
+        self.input_cap(&choice, false)
+    }
+
+    /// The most tokens a conversation may hold with the chosen model: the
+    /// model's own cap when there is one, else `max_input_tokens`, and never
+    /// more than its window. `refused`: the provider turned a prompt of this
+    /// run down as too long, so the model's own cap no longer counts.
+    fn input_cap(&self, choice: &ModelChoice, refused: bool) -> u64 {
+        let cap = self
+            .config
+            .input_cap_lookup
+            .as_ref()
+            .filter(|_| !refused)
+            .and_then(|lookup| lookup(&choice.model))
+            .unwrap_or(self.config.max_input_tokens);
+        choice.context_window.unwrap_or(cap).min(cap)
     }
 }
 
@@ -6470,11 +6712,7 @@ fn context_parts(
         Some((idx, summary, summarized_events)) => {
             let before = &events[..idx];
             let boundary = compact::compaction_boundary(before, summarized_events, tail_messages);
-            let mut state = compact_state_message(summary);
-            state.attachments = summarized_images(&before[..boundary]);
-            state
-                .content
-                .push_str(&summarized_documents(&before[..boundary]));
+            let state = compact_state(summary, &before[..boundary]);
             (Some(state), &before[boundary..], &events[idx + 1..])
         }
     }
@@ -6495,6 +6733,16 @@ fn compact_state_message(summary: &str) -> Message {
 }
 
 pub(crate) const COMPACTED_LABEL: &str = "Conversation compacted; summary of earlier work:";
+
+/// [`compact_state_message`] with what a summary does not hold of the events
+/// it stands for: the user's own words, pictures, and the names of documents.
+fn compact_state(summary: &str, older: &[SessionEvent]) -> Message {
+    let mut message = compact_state_message(summary);
+    message.attachments = summarized_images(older);
+    message.content.push_str(&compact::user_words(older));
+    message.content.push_str(&summarized_documents(older));
+    message
+}
 
 /// Whether the event carries transcript content (counts toward the tail).
 pub(crate) fn is_transcript_item(event: &SessionEvent) -> bool {
@@ -7856,6 +8104,118 @@ mod tests {
         }
     }
 
+    /// One write, a compaction before the next turn, then the answer. The
+    /// first turn reports `cached` tokens read from the cache; `replies` are
+    /// what the compaction gets. Hands back the requests and the summary run.
+    async fn run_with_compaction(
+        cached: u64,
+        replies: Vec<TurnResponse>,
+        config: impl FnOnce(&mut EngineConfig),
+    ) -> (Vec<Arc<TurnRequest>>, RunSummary, Vec<SessionEvent>) {
+        let mut first = call("write");
+        first.usage = Usage {
+            input_tokens: 1_000,
+            output_tokens: 10,
+            cached_input_tokens: cached,
+        };
+        let mut script = vec![first];
+        script.extend(replies);
+        script.push(text("done"));
+        let mut wanted = approve_all_config();
+        wanted.self_check_on_finish = false;
+        wanted.effort = Some(crate::Effort::High);
+        wanted.compaction.threshold_frac = 0.000_001;
+        wanted.compaction.min_interval_turns = 1;
+        wanted.compaction.tail_messages = 1;
+        config(&mut wanted);
+        let (engine, _verify, mock) = finish_engine(script, wanted, false);
+        let summary = engine.run_task("do it").await.unwrap();
+        let events = engine.store.load(summary.session_id).await.unwrap();
+        (mock.requests(), summary, events)
+    }
+
+    const COMPACT_STATE: &str = "TASK: do it\nDECISIONS: none\nEDITS: a\nOPEN ITEMS: none";
+
+    fn summaries(events: &[SessionEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::Compaction { summary, .. } => Some(summary.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The compaction repeats the run's own request to the letter and only
+    /// adds its ask, so the provider can read the rest from its cache.
+    #[tokio::test]
+    async fn a_compaction_asks_after_the_conversation_it_has_in_the_cache() {
+        let (requests, summary, events) =
+            run_with_compaction(900, vec![text(COMPACT_STATE)], |_| {}).await;
+        assert_eq!(summary.answer, "done");
+        assert_eq!(requests.len(), 3);
+        let (turn, compaction) = (&requests[0], &requests[1]);
+        assert_eq!(compaction.system, turn.system);
+        assert_eq!(compaction.model, turn.model);
+        assert_eq!(compaction.effort, turn.effort);
+        assert_eq!(compaction.reasoning_summary, turn.reasoning_summary);
+        assert_eq!(
+            serde_json::to_value(&compaction.tools).unwrap(),
+            serde_json::to_value(&turn.tools).unwrap()
+        );
+        let wire = |messages: &[Message]| serde_json::to_value(messages).unwrap();
+        let said = turn.messages.len();
+        assert_eq!(wire(&compaction.messages[..said]), wire(&turn.messages));
+        assert_eq!(compaction.uncached_tail, 1);
+        assert_eq!(
+            compaction.messages.last().unwrap().content,
+            compact::summary_ask()
+        );
+        assert_eq!(summaries(&events), [COMPACT_STATE]);
+        // The ask itself never becomes part of the conversation.
+        let next = wire(&requests[2].messages).to_string();
+        assert!(next.contains("OPEN ITEMS: none") && !next.contains("is getting long"));
+    }
+
+    /// Without a cached prefix to read, or with a model of its own for
+    /// summaries, the transcript is rendered for a small request as before.
+    #[tokio::test]
+    async fn a_compaction_without_a_cache_to_read_renders_the_transcript() {
+        let plain = |requests: &[Arc<TurnRequest>]| {
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[1].system, compact::summarizer_prompt());
+            assert!(requests[1].tools.is_empty());
+        };
+        let reply = || vec![text(COMPACT_STATE)];
+        plain(&run_with_compaction(0, reply(), |_| {}).await.0);
+        let (requests, ..) = run_with_compaction(900, reply(), |config| {
+            config.roles.summary = Some("small".into());
+        })
+        .await;
+        plain(&requests);
+        assert_eq!(requests[1].model, "small");
+    }
+
+    /// A model that goes on with the work is asked the plain way, and both
+    /// calls are paid for in one compaction.
+    #[tokio::test]
+    async fn a_compaction_that_got_no_summary_is_asked_the_plain_way() {
+        for wrong in [call("write"), text("I'll run the tests next.")] {
+            let mut wrong = wrong;
+            wrong.usage.output_tokens = 7;
+            let mut right = text(COMPACT_STATE);
+            right.usage.output_tokens = 5;
+            let (requests, summary, events) =
+                run_with_compaction(900, vec![wrong, right], |_| {}).await;
+            assert_eq!(summary.answer, "done");
+            assert_eq!(summary.tool_calls, 1, "the reply's own call never ran");
+            assert_eq!(requests.len(), 4);
+            assert_eq!(requests[2].system, compact::summarizer_prompt());
+            assert_eq!(summaries(&events), [COMPACT_STATE]);
+            assert_eq!(summary.usage.output_tokens, 10 + 7 + 5);
+        }
+    }
+
     /// Answers like Anthropic: a tool call, then an answer; a one-token
     /// request is a keep-warm replay and reads the cache.
     struct CachingProvider {
@@ -8881,6 +9241,48 @@ mod tests {
         assert!(log.lock().unwrap().is_empty());
     }
 
+    /// Refusing such a command cost the model the whole file a second time.
+    #[tokio::test]
+    async fn commands_after_a_heredoc_write_run_once_it_is_written() {
+        let all = ["read", "edit", "write"];
+        let cmd = "cat > a.js <<'E'\nx\nE\ncat > b.js <<'E'\ny\nE\nnode a.js | tail -5";
+        let (out, ran, log) = bash_served(cmd, approve_all_config(), &all).await;
+        assert!(ran && !out.is_error, "{out:?}");
+        let write = |path: &str, text: &str| {
+            let args = json!({"path": path, "content": text, "overwrite": true});
+            ("write".to_string(), args)
+        };
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                write("a.js", "x\n"),
+                write("b.js", "y\n"),
+                (
+                    "bash".to_string(),
+                    json!({"command": "node a.js | tail -5"})
+                ),
+            ]
+        );
+        assert!(out.content.ends_with("bash result"), "{}", out.content);
+
+        // Each part is asked about by itself: a write that is turned down
+        // stops the rest.
+        let (out, ran, log) = bash_served(cmd, ask_config(false), &all).await;
+        assert!(out.is_error && !ran, "{out:?}");
+        assert!(out.content.ends_with(REST_NOT_RUN), "{}", out.content);
+        assert!(log.lock().unwrap().is_empty());
+        let only_writes: Arc<crate::Approver> =
+            Arc::new(|ask: &crate::ApprovalAsk<'_>| ask.call.name == "write");
+        let config = EngineConfig {
+            approver: Some(only_writes),
+            ..EngineConfig::default()
+        };
+        let (out, ran, log) = bash_served(cmd, config, &all).await;
+        assert!(out.is_error && ran, "{out:?}");
+        let names: Vec<String> = log.lock().unwrap().iter().map(|(n, _)| n.clone()).collect();
+        assert_eq!(names, ["write", "write"]);
+    }
+
     #[tokio::test]
     async fn a_served_write_keeps_the_approval_semantics_of_write() {
         let all = ["read", "edit", "write"];
@@ -9548,82 +9950,108 @@ mod tests {
     }
 
     #[test]
-    fn plan_tail_message_shapes() {
+    fn plan_note_shapes() {
         let items = plan_items();
-        let plan_with = plan_tail_message(Phase::Plan, Some(&items)).unwrap();
-        assert_eq!(plan_with.content, PLAN_TAIL);
-        let build_with = plan_tail_message(Phase::Build, Some(&items)).unwrap();
+        let with = |phase, planned| plan_note(phase, planned, Some(&items)).unwrap();
+        assert_eq!(with(Phase::Plan, false), PLAN_TAIL);
+        let bare = PLAN_TAIL.replace("\nPhase: plan (read-only).", "");
+        assert_eq!(with(Phase::Build, false), bare);
         assert_eq!(
-            build_with.content,
-            PLAN_TAIL.replace("\nPhase: plan (read-only).", "")
+            with(Phase::Build, true),
+            format!("{bare}\n{BUILD_PHASE_LINE}")
         );
-        let plan_none = plan_tail_message(Phase::Plan, None).unwrap();
         assert_eq!(
-            plan_none.content,
+            plan_note(Phase::Plan, false, None).unwrap(),
             "This session is in plan phase (read-only) and must end by recording a plan with the plan tool."
         );
-        assert!(plan_tail_message(Phase::Build, None).is_none());
-        assert!(plan_tail_message(Phase::Build, Some(&[])).is_none());
+        assert_eq!(
+            plan_note(Phase::Build, true, None).unwrap(),
+            BUILD_PHASE_LINE
+        );
+        assert!(plan_note(Phase::Build, false, None).is_none());
+        assert!(plan_note(Phase::Build, false, Some(&[])).is_none());
+        // Clients know every shape for a note of ours.
+        for (phase, planned, plan) in [
+            (Phase::Plan, false, None),
+            (Phase::Plan, false, Some(items.as_slice())),
+            (Phase::Build, true, None),
+        ] {
+            let note = plan_note(phase, planned, plan).unwrap();
+            assert!(teumi_types::is_plan_note(&note), "{note}");
+        }
     }
 
+    /// Claude's thinking is bound to the conversation before it, so a
+    /// request must carry the one before it unchanged and only add to it:
+    /// over a plan that changes, a resume and a change of phase.
     #[tokio::test]
-    async fn plan_tail_is_transient_and_refreshed_after_a_plan_write() {
+    async fn a_conversation_with_a_plan_only_grows() {
         use std::collections::HashMap;
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(PlanWriteTool));
         let mock = Arc::new(crate::testing::MockProvider::with_script(vec![
             call("plan"),
-            text("done"),
+            call("plan"),
+            text("planned"),
+            text("built"),
         ]));
         let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
         providers.insert("mock".into(), Arc::clone(&mock) as Arc<dyn ModelProvider>);
-        let engine = Engine {
+        let mut engine = Engine {
             selector: Arc::new(crate::testing::StaticSelector::new("m", "mock")),
             providers,
             tools: Arc::new(registry),
             store: Arc::new(crate::testing::InMemoryStore::default()),
             config: plan_config(crate::ApprovalPolicy::default()),
         };
-        let summary = engine.run_task("ship it").await.unwrap();
-        assert_eq!(summary.turns, 2);
+        let session = engine.run_task("ship it").await.unwrap().session_id;
+        engine.config.phase = Phase::Build;
+        engine.config.live = Default::default();
+        engine.run_task_resuming(session, "go").await.unwrap();
 
         let requests = mock.requests();
-        assert_eq!(requests.len(), 2);
-        // Turn 1: no plan yet, so the tail only states the phase; the
-        // request is the task plus that tail.
-        let first = &requests[0].messages;
-        assert_eq!(first.len(), 2);
-        assert_eq!(
-            first.last().unwrap().content,
-            "This session is in plan phase (read-only) and must end by recording a plan with the plan tool."
-        );
-        // Turn 2: the plan written during turn 1 is in the tail, last.
-        let second = &requests[1].messages;
-        assert_eq!(second.len(), 4, "task, plan call, plan result, tail");
-        assert_eq!(second.last().unwrap().content, PLAN_TAIL);
-        // Both requests say the tail is request-only, so a prompt cache
-        // breakpoint stays before it.
-        assert!(requests.iter().all(|r| r.uncached_tail == 1));
-
-        // The tail is never persisted: no event carries it.
-        let session = engine.store.list().await.unwrap()[0].id;
-        let events = engine.store.load(session).await.unwrap();
-        let dump = format!("{events:?}");
-        assert!(!dump.contains("Current plan:"), "tail leaked into the log");
-        assert!(
-            !dump.contains("plan phase (read-only)"),
-            "tail leaked into the log"
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, SessionEvent::Plan { .. })),
-            "the plan itself is recorded"
-        );
+        assert_eq!(requests.len(), 4);
+        let said = |r: &TurnRequest| -> Vec<String> {
+            r.messages.iter().map(|m| format!("{m:?}")).collect()
+        };
+        for pair in requests.windows(2) {
+            let (before, after) = (said(&pair[0]), said(&pair[1]));
+            assert_eq!(before[..], after[..before.len()]);
+        }
+        let notes = |r: &TurnRequest| -> Vec<String> {
+            let notes = r.messages.iter().map(|m| m.content.clone());
+            notes.filter(|c| teumi_types::is_plan_note(c)).collect()
+        };
+        // The phase, then the plan once: the second write changed nothing.
+        assert_eq!(notes(&requests[0]).len(), 1);
+        assert_eq!(notes(&requests[1])[1..], [PLAN_TAIL.to_string()]);
+        assert_eq!(requests[1].messages.last().unwrap().content, PLAN_TAIL);
+        assert_eq!(notes(&requests[2]).len(), 2);
+        // The read-only phase it was told of is over, and it is told that.
+        let last = notes(&requests[3]).pop().unwrap();
+        assert!(last.ends_with(BUILD_PHASE_LINE), "{last}");
     }
 
     #[tokio::test]
-    async fn resumed_run_gets_the_plan_tail_not_a_transcript_copy() {
+    async fn a_long_run_is_shown_its_plan_again() {
+        let engine = admission_engine(EngineConfig::default());
+        let session = engine.store.create_session("long").await.unwrap().id;
+        let mut state = RunLoopState::new(vec![Message::user("go")], 1_000);
+        state.current_plan = Some(plan_items());
+        let mut shown = Vec::new();
+        for turn in 0..=PLAN_REPEAT_TURNS {
+            let before = state.transcript.len();
+            engine.show_plan(session, &mut state).await.unwrap();
+            if state.transcript.len() > before {
+                shown.push(turn);
+            }
+            state.transcript.push(Message::assistant("working"));
+        }
+        assert_eq!(shown, [0, PLAN_REPEAT_TURNS]);
+    }
+
+    #[tokio::test]
+    async fn resumed_run_is_shown_its_plan_once() {
         let mock = Arc::new(crate::testing::MockProvider::with_script(vec![text(
             "continued",
         )]));
@@ -9666,8 +10094,7 @@ mod tests {
 
         let requests = mock.requests();
         let messages = &requests[0].messages;
-        // Task, the new task, and exactly one plan tail: the plan is not
-        // also replayed as a transcript message.
+        // Task, the new task, and the plan once.
         assert_eq!(messages.len(), 3);
         assert_eq!(
             messages.last().unwrap().content,
@@ -9679,6 +10106,110 @@ mod tests {
     }
 
     // ---- review 2026-11-23 fixes ----
+
+    /// A model with a cap of its own fills it, one without keeps the general
+    /// cap, a window is never exceeded, and a refused prompt ends the
+    /// model's own cap.
+    #[test]
+    fn a_models_own_input_cap_replaces_the_general_one() {
+        let engine = engine_over(
+            Vec::new(),
+            EngineConfig {
+                input_cap_lookup: Some(Arc::new(|model: &str| (model == "m").then_some(500_000))),
+                ..approve_all_config()
+            },
+            Vec::new(),
+        );
+        let choice = |model: &str, window: Option<u64>| crate::ModelChoice {
+            model: model.into(),
+            provider: "mock".into(),
+            reason: String::new(),
+            context_window: window,
+            confident: true,
+        };
+        assert_eq!(
+            engine.input_cap(&choice("m", Some(1_000_000)), false),
+            500_000
+        );
+        assert_eq!(
+            engine.input_cap(&choice("m", Some(200_000)), false),
+            200_000
+        );
+        assert_eq!(engine.input_cap(&choice("m", None), true), 180_000);
+        assert_eq!(
+            engine.input_cap(&choice("x", Some(1_000_000)), false),
+            180_000
+        );
+    }
+
+    /// A session that is over the cap before its first turn (it grew on a
+    /// roomier model) is compacted then; one that only nears it is not.
+    #[test]
+    fn the_first_turn_compacts_only_over_the_cap() {
+        let engine = engine_over(Vec::new(), approve_all_config(), Vec::new());
+        assert!(engine.should_compact_with_cap(0, 0, 180_001, 180_000));
+        assert!(!engine.should_compact_with_cap(0, 0, 170_000, 180_000));
+        assert!(engine.should_compact_with_cap(9, 9, 170_000, 180_000));
+        assert!(!engine.should_compact_with_cap(9, 1, 170_000, 180_000));
+    }
+
+    /// Refuses every prompt of more than `room` messages as too long, and
+    /// answers the others from the script.
+    struct TightProvider {
+        room: usize,
+        inner: Arc<crate::testing::MockProvider>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for TightProvider {
+        fn id(&self) -> &str {
+            "mock"
+        }
+        async fn turn(&self, req: Arc<TurnRequest>) -> Result<TurnResponse> {
+            if req.messages.len() > self.room {
+                return Err(Error::Provider {
+                    provider: "mock".into(),
+                    message: "400 Bad Request: prompt is too long: 9 tokens > 8 maximum".into(),
+                });
+            }
+            self.inner.turn(req).await
+        }
+    }
+
+    /// A prompt refused as too long is compacted and asked again.
+    #[tokio::test]
+    async fn a_prompt_refused_as_too_long_is_compacted_and_asked_again() {
+        let run = |room: usize| async move {
+            let script = vec![
+                call("write"),
+                call("write"),
+                text("summary of the work"),
+                text("done"),
+            ];
+            let (mut engine, _verify, mock) = finish_engine(script, approve_all_config(), false);
+            engine.config.compaction.tail_messages = 1;
+            let tight = TightProvider { room, inner: mock };
+            engine
+                .providers
+                .insert("mock".into(), Arc::new(tight) as Arc<dyn ModelProvider>);
+            let summary = engine.run_task("do it").await;
+            let store = Arc::clone(&engine.store);
+            let sessions = store.list().await.unwrap();
+            let events = store.load(sessions[0].id).await.unwrap();
+            let compactions = events
+                .iter()
+                .filter(|e| matches!(e, SessionEvent::Compaction { .. }))
+                .count();
+            (summary, compactions)
+        };
+        let (summary, compactions) = run(4).await;
+        assert_eq!(summary.unwrap().answer, "done");
+        assert_eq!(compactions, 1);
+        // Nothing to shorten: the provider's own words end the run.
+        let (summary, compactions) = run(0).await;
+        assert!(summary.unwrap_err().to_string().contains("too long"));
+        assert_eq!(compactions, 0);
+    }
 
     /// B5: the output cap of a turn request is the config override, else the
     /// model's own limit from the lookup, else 8192.
@@ -10966,7 +11497,7 @@ mod review_pass_tests {
 
     #[tokio::test]
     async fn the_spec_check_instruction_is_short() {
-        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &[]);
+        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &[], false);
         let words = text.split_whitespace().count();
         assert!(words < 90, "{words} words");
     }
@@ -10982,7 +11513,7 @@ mod review_pass_tests {
                 )
             })
             .collect();
-        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &files);
+        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &files, false);
         assert_eq!(text.matches("module_number_").count(), SPEC_CHECK_MAX_FILES);
         assert!(text.split_whitespace().count() < 160, "{text}");
     }
@@ -11032,7 +11563,7 @@ mod review_pass_tests {
             ),
             ("src/dates.ts".to_string(), "rules: must".to_string(), false),
         ];
-        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &files);
+        let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &files, false);
         let pq = text
             .find("src/pqueue.ts (partner's edit; rules: order, fifo)")
             .expect("partner file listed");
@@ -12091,9 +12622,13 @@ OPEN ITEMS: write the fix.";
         let messages = &requests[5].messages;
         assert_eq!(
             messages[0].content,
-            format!("Conversation compacted; summary of earlier work:\n{SUMMARY}"),
+            format!(
+                "Conversation compacted; summary of earlier work:\n{SUMMARY}{}",
+                crate::compact::user_words(&events[..1])
+            ),
             "resume starts from the compact state"
         );
+        assert!(messages[0].content.contains(TASK), "and the task's words");
         assert!(
             !messages
                 .iter()
@@ -12103,6 +12638,31 @@ OPEN ITEMS: write the fix.";
         let last = messages.last().unwrap();
         assert_eq!(last.role, Role::User);
         assert_eq!(last.content, "keep going");
+    }
+
+    /// Compacted again and again, a session keeps what the user wrote.
+    #[tokio::test]
+    async fn the_users_words_outlive_every_compaction() {
+        let mut script = long_run_script();
+        script.push(text_reply(SUMMARY));
+        script.extend(long_run_script());
+        script.push(text_reply("TASK: something else. OPEN ITEMS: none"));
+        script.push(text_reply("resumed answer"));
+        let provider = Arc::new(MockProvider::with_script(script));
+        let store = Arc::new(InMemoryStore::new());
+        let engine = engine(Arc::clone(&provider), Arc::clone(&store));
+        let id = engine.run_task(TASK).await.unwrap().session_id;
+        for turn in ["leave the tokens out", "go on"] {
+            let done = engine.compact_session(id, None).await.unwrap();
+            assert!(done.compacted, "{done:?}");
+            engine.run_task_resuming(id, turn).await.unwrap();
+        }
+        let requests = provider.requests();
+        let state = &requests.last().unwrap().messages[0].content;
+        assert!(state.contains("TASK: something else"), "{state}");
+        let words = format!("<user_messages>\n{TASK}\n---\nleave the tokens out\n</");
+        assert!(state.contains(&words), "{state}");
+        assert_eq!(state.matches(TASK).count(), 1);
     }
 
     #[tokio::test]

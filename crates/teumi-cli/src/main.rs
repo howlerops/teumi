@@ -20,6 +20,7 @@ mod acp_servers;
 mod acp_settings;
 mod acp_steer;
 mod acp_steps;
+mod acp_waits;
 pub mod app;
 pub mod daemon;
 mod handoff;
@@ -2021,6 +2022,12 @@ fn build_agent_opt(
             .max_input_tokens
             .or(cfg.max_input_tokens)
             .unwrap_or(engine_defaults.max_input_tokens),
+        // A cap the user set holds for every model.
+        input_cap_lookup: (cli.max_input_tokens.is_none() && cfg.max_input_tokens.is_none()).then(
+            || -> Arc<teumi_core::InputCapLookup> {
+                Arc::new(|model| teumi_router::lookup(model).and_then(|info| info.input_cap))
+            },
+        ),
         max_total_tokens: cli
             .max_total_tokens
             .or(cfg.max_total_tokens)
@@ -2750,7 +2757,7 @@ fn stdout_delta_sink() -> Arc<teumi_core::DeltaSink> {
             let _ = std::io::Write::flush(&mut std::io::stdout());
         }
         StreamDelta::Reasoning(_) => {}
-        StreamDelta::ToolCallReady(_) => {}
+        StreamDelta::ToolCallReady(_) | StreamDelta::ToolCallBegun { .. } => {}
         // Stderr, so piped output stays the model's text alone.
         StreamDelta::Retrying {
             retry,
@@ -3211,21 +3218,7 @@ impl McpStart {
     /// Connects and puts what came of it into `set`, if that is still there.
     async fn start(self, set: std::sync::Weak<McpSet>) {
         let loan = self.loan().await;
-        // On a task of its own, so that a panic is a server that failed and
-        // not one that starts forever; it ends with this one.
-        let mut connect = tokio::task::JoinSet::new();
-        let (name, server, by_client) = (self.name.clone(), self.server.clone(), self.by_client);
-        connect.spawn(async move {
-            match by_client {
-                true => connect_given_server(&name, &server).await,
-                false => connect_mcp_server(&name, &server).await,
-            }
-        });
-        let connected = match connect.join_next().await {
-            Some(Ok(connected)) => connected,
-            Some(Err(error)) => Err(error.into()),
-            None => Err(anyhow::anyhow!("it was not started")),
-        };
+        let connected = self.connect_in_time().await;
         let mut row = self.row();
         let mut tools = Vec::new();
         let others = set.upgrade().map_or(0, |set| set.tools().len());
@@ -3248,6 +3241,43 @@ impl McpStart {
             eprintln!("note: MCP server `{}` is left out: {reason}", self.name);
         }
         set.settle(row, tools);
+    }
+
+    /// Connects. A client's server at an address gets two more tries when it
+    /// fails at once: a client may start Teumi a moment before its own server
+    /// or the way to it is there.
+    async fn connect_in_time(&self) -> anyhow::Result<McpConnection> {
+        const QUICK: std::time::Duration = std::time::Duration::from_secs(5);
+        let tries = self.by_client && self.server.url.is_some();
+        let mut pauses = [1, 3].into_iter().filter(|_| tries);
+        loop {
+            let begun = std::time::Instant::now();
+            let connected = self.connect().await;
+            let failed = |e: &anyhow::Error| !e.is::<teumi_mcp::NeedsSignIn>();
+            let again = connected.as_ref().is_err_and(failed) && begun.elapsed() < QUICK;
+            match pauses.next().filter(|_| again) {
+                Some(pause) => tokio::time::sleep(std::time::Duration::from_secs(pause)).await,
+                None => return connected,
+            }
+        }
+    }
+
+    async fn connect(&self) -> anyhow::Result<McpConnection> {
+        // On a task of its own, so that a panic is a server that failed and
+        // not one that starts forever; it ends with this one.
+        let mut connect = tokio::task::JoinSet::new();
+        let (name, server, by_client) = (self.name.clone(), self.server.clone(), self.by_client);
+        connect.spawn(async move {
+            match by_client {
+                true => connect_given_server(&name, &server).await,
+                false => connect_mcp_server(&name, &server).await,
+            }
+        });
+        match connect.join_next().await {
+            Some(Ok(connected)) => connected,
+            Some(Err(error)) => Err(error.into()),
+            None => Err(anyhow::anyhow!("it was not started")),
+        }
     }
 
     /// What another agent has for the server, when Teumi has no sign-in to

@@ -233,7 +233,9 @@ is never rendered in the transcript.
   `ConfigPatch.auto_compact: Option<bool>` and
   `ConfigPatch.compact_threshold: Option<f64>` (strictly between 0 and 1)
   turn autocompaction on or off and move its trigger. `LiveState` reports all
-  three as `max_input_tokens`, `auto_compact` and `compact_threshold`. UI
+  three as `max_input_tokens` (what holds for the current model: its own cap
+  or window when that is what applies), `auto_compact` and
+  `compact_threshold`. UI
   effect: the status line says `auto-compact off` while it is off, and
   `/context` names the limit, the trigger and the tokens left before it.
 
@@ -585,8 +587,9 @@ new binaries) so that an installed `modron upgrade` keeps working;
 
 ## 13. Background shell commands (additive)
 
-A `bash` call with `background: true`, or one that outlives its `timeout_ms`,
-runs on beside the agent. The session's list is one value, always sent whole:
+A `bash` call with `background: true`, one that outlives its `timeout_ms`, or one
+that goes silent (three minutes without output or CPU use, five if busy) runs
+on beside the agent. The session's list is one value, always sent whole:
 
 ```
 {"type":"jobs_changed","jobs":[{"id":"bg1","command":"cargo test",
@@ -638,6 +641,11 @@ tunnel, and refused on a share link.
   500 characters.
 - `Notify` on an attached client: an alert when the user is away (the
   terminal), unless it is about a sub-agent. Clients on the web use push.
+- A user `Message` event that begins with one of
+  `teumi_types::PLAN_NOTE_PREFIXES` (`Current plan:` and the like) is the
+  harness showing the model its plan, the phase or the MCP servers still
+  starting. Clients leave it out: the `Plan` event before it has the plan. An
+  older client shows it as a harness note.
 - A `Task` event that begins with `[retry]` (`/retry`) shows as a harness
   note, like `[background command`.
 

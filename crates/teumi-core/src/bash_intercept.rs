@@ -446,12 +446,22 @@ pub fn read_requests(command: &str, working_dir: Option<&Path>) -> Option<Vec<Re
     )
 }
 
-/// The `(path, content)` of the `write` call that stands in for a heredoc
-/// or `echo`/`printf >` redirect, or `None` when the shell's result could
-/// differ from a literal write (an append, an unquoted heredoc or an
-/// argument that expands, `echo -e`, `printf` formats): the caller then
-/// refuses as before.
-pub fn write_payload(command: &str, working_dir: Option<&Path>) -> Option<(String, String)> {
+/// The `write` call that stands in for a shell command that writes a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WritePayload {
+    pub path: String,
+    pub content: String,
+    /// The commands after the heredoc's end, as written. Empty when the
+    /// write is the whole command.
+    pub rest: String,
+}
+
+/// The `write` call that stands in for a heredoc or `echo`/`printf >`
+/// redirect, and what the command does after it. `None` when the shell's
+/// result could differ from a literal write (an append, an unquoted heredoc
+/// or an argument that expands, `echo -e`, `printf` formats): the caller
+/// then refuses as before.
+pub fn write_payload(command: &str, working_dir: Option<&Path>) -> Option<WritePayload> {
     if bash_interception(command, working_dir) != Some(Redirect::Write) {
         return None;
     }
@@ -503,9 +513,10 @@ pub fn write_payload(command: &str, working_dir: Option<&Path>) -> Option<(Strin
             body.push_str(if strip_tabs { probe } else { line });
             body.push('\n');
         }
-        if !closed || lines.any(|l| !l.trim().is_empty()) {
+        if !closed {
             return None;
         }
+        let after = lines.collect::<Vec<_>>().join("\n");
         // An unquoted delimiter expands `$`, backticks and backslashes.
         if !quoted && body.contains(['$', '`', '\\']) {
             return None;
@@ -518,7 +529,11 @@ pub fn write_payload(command: &str, working_dir: Option<&Path>) -> Option<(Strin
                 .copied()?,
             _ => target?,
         };
-        return Some((path.to_string(), body));
+        return Some(WritePayload {
+            path: path.to_string(),
+            content: body,
+            rest: after.trim().to_string(),
+        });
     }
     let args = &words[1..];
     if args
@@ -538,7 +553,11 @@ pub fn write_payload(command: &str, working_dir: Option<&Path>) -> Option<(Strin
         }
         _ => return None,
     };
-    Some((target?.to_string(), content))
+    Some(WritePayload {
+        path: target?.to_string(),
+        content,
+        rest: String::new(),
+    })
 }
 
 /// What one file-printing command segment prints, so its output can be
@@ -946,32 +965,40 @@ mod tests {
     #[test]
     fn write_payload_serves_literal_writes_only() {
         let wd = Some(Path::new("/work/proj"));
+        let write = |command: &str| {
+            let w = write_payload(command, wd).expect(command);
+            (w.path, w.content, w.rest)
+        };
+        let whole = |path: &str, content: &str| (path.into(), content.into(), String::new());
         assert_eq!(
-            write_payload("cat > src/a.js <<'E'\nx = 1;\ny = $2;\nE", wd),
-            Some(("src/a.js".into(), "x = 1;\ny = $2;\n".into()))
+            write("cat > src/a.js <<'E'\nx = 1;\ny = $2;\nE"),
+            whole("src/a.js", "x = 1;\ny = $2;\n")
+        );
+        assert_eq!(write("tee a.txt <<'E'\nhi\nE"), whole("a.txt", "hi\n"));
+        assert_eq!(
+            write("cat <<-EOF > a.txt\n\thi\nEOF"),
+            whole("a.txt", "hi\n")
         );
         assert_eq!(
-            write_payload("tee a.txt <<'E'\nhi\nE", wd),
-            Some(("a.txt".into(), "hi\n".into()))
+            write("echo 'console.log(1)' > a.js"),
+            whole("a.js", "console.log(1)\n")
         );
+        assert_eq!(write("printf 'plain' > a.txt"), whole("a.txt", "plain"));
+        // What comes after the heredoc is handed back untouched.
         assert_eq!(
-            write_payload("cat <<-EOF > a.txt\n\thi\nEOF", wd),
-            Some(("a.txt".into(), "hi\n".into()))
-        );
-        assert_eq!(
-            write_payload("echo 'console.log(1)' > a.js", wd),
-            Some(("a.js".into(), "console.log(1)\n".into()))
-        );
-        assert_eq!(
-            write_payload("printf 'plain' > a.txt", wd),
-            Some(("a.txt".into(), "plain".into()))
+            write("cat > a.txt <<'E'\nx\nE\n\ncat > b.txt <<'E'\ny\nE\nls | wc -l\n"),
+            (
+                "a.txt".into(),
+                "x\n".into(),
+                "cat > b.txt <<'E'\ny\nE\nls | wc -l".into()
+            )
         );
         // Not literal, or not a whole-file write: refused as before.
         for command in [
             "cat >> a.txt <<EOF\nx\nEOF",
             "cat > a.txt <<EOF\nhome is $HOME\nEOF",
             "cat > a.txt <<'E'\nno end",
-            "cat > a.txt <<'E'\nx\nE\nrm -rf x",
+            "cat > a.txt <<EOF\nhome is $HOME\nEOF\nls",
             "echo -e 'a\\nb' > a.txt",
             "echo \"$HOME\" > a.txt",
             "printf 'a\\nb\\n' > a.txt",
