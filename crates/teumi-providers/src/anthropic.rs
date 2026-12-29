@@ -1747,10 +1747,11 @@ pub fn build_subscription_body(
         .find(|m| m.role == Role::User)
         .map(|m| m.content.as_str())
         .unwrap_or("");
-    // Reasoning goes back here only with `reasoning_summary`, as before:
-    // this body never asks for `drop_block` ([`fit_to_model`]), and without
-    // it a compaction would make the API refuse the request.
-    let (mut body, repeated_end) = build_body_inner(&prefixed, false);
+    // Same rule as an API key: a model that thinks by default gets its own
+    // blocks back, and `reasoning_summary` only chooses whether the text is
+    // shown. After a compaction the conversation before a stored block has
+    // changed, so [`fit_to_model`] asks the 5.5 models to drop that block.
+    let (mut body, repeated_end) = build_body_inner(&prefixed, thinks_by_default(&prefixed.model));
     let mut system = vec![
         json!({
             "type": "text",
@@ -1774,6 +1775,7 @@ pub fn build_subscription_body(
         "user_id": crate::claude_code::metadata_user_id(session_id, account_id),
     });
     apply_cache_breakpoints(&mut body, repeated_end);
+    fit_to_model(&mut body, &prefixed);
     body
 }
 
@@ -2861,7 +2863,7 @@ mod tests {
     }
 
     /// The 5.6 models refuse a request whose history changed under a stored
-    /// thinking block; an API-key request asks for the block to be dropped.
+    /// thinking block; both sign-ins ask for the block to be dropped.
     #[test]
     fn thinking_that_no_longer_fits_is_dropped_not_refused() {
         let mut req = sample_request();
@@ -2876,13 +2878,101 @@ mod tests {
             ("claude-opus-4-8", false),
         ] {
             req.model = model.into();
-            let body = build_body(&req);
-            let drops =
-                body["thinking"]["block_binding"]["prefix_mismatch_behavior"] == "drop_block";
-            assert_eq!(drops, bound, "{model}");
+            for body in [
+                build_body(&req),
+                build_subscription_body(&req, "sess", None),
+            ] {
+                let drops =
+                    body["thinking"]["block_binding"]["prefix_mismatch_behavior"] == "drop_block";
+                assert_eq!(drops, bound, "{model}");
+            }
         }
         req.reasoning_summary = false;
         assert!(build_body(&req).get("thinking").is_none());
+        assert!(build_subscription_body(&req, "sess", None)
+            .get("thinking")
+            .is_none());
+    }
+
+    /// On a subscription sign-in a model that thinks by default gets its
+    /// own blocks back even when the readable summary is off.
+    #[test]
+    fn a_subscription_request_sends_thinking_back_without_showing_it() {
+        let think = json!({"type": "thinking", "thinking": "", "signature": "sig"});
+        let mut turn = Message::assistant("Checking.");
+        turn.tool_calls = vec![ToolCall {
+            id: "toolu_1".into(),
+            name: "glob".into(),
+            arguments: json!({"pattern": "*.rs"}),
+        }];
+        turn.provider_blocks = vec![ProviderBlock {
+            provider: PROVIDER_ID.into(),
+            api: REPLAY_API.into(),
+            kind: "thinking".into(),
+            index: 0,
+            payload: think.clone(),
+        }];
+        let mut req = sample_request();
+        req.model = "claude-opus-5-6".into();
+        req.reasoning_summary = false;
+        req.messages = vec![
+            Message::user("list the rust files"),
+            turn,
+            Message::tool_result("toolu_1", &ToolOutcome::ok("main.rs")),
+        ];
+        let body = build_subscription_body(&req, "sess", None);
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "adaptive",
+                   "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+        );
+        assert!(body["thinking"].get("display").is_none());
+        let mut blocks = body["messages"][1]["content"].clone();
+        for block in blocks.as_array_mut().unwrap() {
+            block.as_object_mut().unwrap().remove("cache_control");
+        }
+        assert_eq!(blocks[0], think);
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[2]["type"], "tool_use");
+        assert_eq!(blocks[2]["name"], "_glob");
+
+        req.reasoning_summary = true;
+        let shown = build_subscription_body(&req, "sess", None);
+        assert_eq!(shown["thinking"]["display"], "summarized");
+        assert_eq!(
+            shown["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+            "drop_block"
+        );
+    }
+
+    /// After a compaction the kept tail still carries thinking whose prefix
+    /// changed; the subscription body asks for those blocks to be dropped
+    /// instead of letting the API refuse the request.
+    #[test]
+    fn a_subscription_request_after_a_compaction_asks_to_drop_stale_thinking() {
+        let mut kept = Message::assistant("still here");
+        kept.provider_blocks = vec![ProviderBlock {
+            provider: PROVIDER_ID.into(),
+            api: REPLAY_API.into(),
+            kind: "thinking".into(),
+            index: 0,
+            payload: json!({"type": "thinking", "thinking": "", "signature": "sig"}),
+        }];
+        let mut req = sample_request();
+        req.model = "claude-opus-5-6".into();
+        req.reasoning_summary = false;
+        req.messages = vec![
+            Message::user("compact state: the earlier work"),
+            kept,
+            Message::user("go on"),
+        ];
+        let body = build_subscription_body(&req, "sess", None);
+        assert_eq!(
+            body["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+            "drop_block"
+        );
+        assert_eq!(body["messages"][1]["content"][0]["type"], "thinking");
+        assert_eq!(body["messages"][1]["content"][0]["signature"], "sig");
     }
 
     /// A refusal is a normal answer that often says nothing: the user gets a
