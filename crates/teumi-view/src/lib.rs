@@ -1519,19 +1519,32 @@ pub fn dropped_note(calls: usize) -> String {
 pub const STUCK_NOTE: &str = "Paused: the agent went round in circles, also after Teumi asked it \
     what it would do differently. Tell it how to go on, or write \"go on\" to let it try again.";
 
-/// The transcript row of a run that stopped at one of its own limits, which
-/// otherwise looks like one that is done. A stop at the spend cap says so in
-/// the answer.
-pub fn limit_note(stop_label: &str, turns: u32) -> Option<String> {
-    let limit = match stop_label {
-        "stuck" => return Some(STUCK_NOTE.to_string()),
-        "max_turns" => format!("after {turns} turns, the most one message gets"),
-        "budget_exhausted" => "at the most tokens one message gets".to_string(),
-        _ => return None,
-    };
+/// The limit that a run stopped at, to follow "stopped".
+pub fn limit_reached(stop_label: &str, turns: u32) -> Option<String> {
+    match stop_label {
+        "max_turns" => Some(format!("after {turns} turns, the most one message gets")),
+        "budget_exhausted" => Some("at the most tokens one message gets".to_string()),
+        "spend_cap" => Some("at the most money one message may cost".to_string()),
+        _ => None,
+    }
+}
+
+/// What to tell the user about a run that Teumi stopped, which otherwise looks
+/// like one that is done. For clients that show no more than the model's words.
+pub fn stop_note(stop_label: &str, turns: u32) -> Option<String> {
+    if stop_label == "stuck" {
+        return Some(STUCK_NOTE.to_string());
+    }
+    let limit = limit_reached(stop_label, turns)?;
     Some(format!(
         "Stopped {limit}. The work may not be done: write \"go on\" and it continues."
     ))
+}
+
+/// The same as a transcript row, where the summary's answer already tells of a
+/// stop at the spend cap.
+pub fn limit_note(stop_label: &str, turns: u32) -> Option<String> {
+    stop_note(stop_label, turns).filter(|_| stop_label != "spend_cap")
 }
 
 /// The transcript row of a rewind: where the conversation goes on from is

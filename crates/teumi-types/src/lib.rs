@@ -1049,9 +1049,17 @@ pub struct RunSummary {
     pub tool_calls: u32,
     pub usage: Usage,
     pub models_used: Vec<String>,
+    /// Why the run ended, as in its last `TurnTrace`: `end_turn`, a limit
+    /// (`max_turns`, `budget_exhausted`, `spend_cap`) or `stuck`.
+    pub stop_label: &'static str,
+}
+
+impl RunSummary {
     /// The agent went round in circles, so the run stopped for the user
     /// (`stuck_check`). The answer says what it needs.
-    pub stuck: bool,
+    pub fn stuck(&self) -> bool {
+        self.stop_label == "stuck"
+    }
 }
 
 #[cfg(test)]
