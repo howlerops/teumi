@@ -53,6 +53,7 @@ impl Waits {
                 true
             }
             StreamDelta::Done => {
+                self.writing = None;
                 self.turn_over = true;
                 false
             }

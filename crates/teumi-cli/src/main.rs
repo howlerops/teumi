@@ -3232,23 +3232,18 @@ impl McpStart {
     /// or the way to it is there.
     async fn connect_in_time(&self) -> anyhow::Result<McpConnection> {
         const QUICK: std::time::Duration = std::time::Duration::from_secs(5);
-        let mut connected = self.connect().await;
-        if !self.by_client || self.server.url.is_none() {
-            return connected;
-        }
-        for pause in [1, 3] {
+        let tries = self.by_client && self.server.url.is_some();
+        let mut pauses = [1, 3].into_iter().filter(|_| tries);
+        loop {
             let begun = std::time::Instant::now();
-            match &connected {
-                Err(error) if !error.is::<teumi_mcp::NeedsSignIn>() => {}
-                _ => break,
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
-            connected = self.connect().await;
-            if begun.elapsed() > QUICK {
-                break;
+            let connected = self.connect().await;
+            let failed = |e: &anyhow::Error| !e.is::<teumi_mcp::NeedsSignIn>();
+            let again = connected.as_ref().is_err_and(failed) && begun.elapsed() < QUICK;
+            match pauses.next().filter(|_| again) {
+                Some(pause) => tokio::time::sleep(std::time::Duration::from_secs(pause)).await,
+                None => return connected,
             }
         }
-        connected
     }
 
     async fn connect(&self) -> anyhow::Result<McpConnection> {

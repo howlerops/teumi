@@ -863,6 +863,18 @@ fn a_server_that_failed_is_tried_again_in_the_same_session() {
     let said = client.prompt(&session, "FIND fleet");
     assert!(said.contains("`fleet` is not running"), "{said}");
     assert_eq!(*heard.lock().unwrap(), 3);
+    // A try in vain changes nothing of what the model is told: the start of
+    // its request stays the one in the provider's cache.
+    let told = |from: usize| -> Vec<Value> {
+        let asked = rig.asked.lock().unwrap();
+        let start = |body: &Value| json!([body["messages"][0], body["tools"]]);
+        asked[from..].iter().map(start).collect()
+    };
+    let before = told(0);
+    client.prompt(&session, "FIND fleet");
+    assert_eq!(*heard.lock().unwrap(), 6);
+    let after = told(before.len());
+    assert!(after.len() == 2 && after.iter().all(|now| Some(now) == before.last()));
     *open.lock().unwrap() = true;
     let said = client.prompt(&session, "FIND fleet");
     assert!(said.contains("mcp__fleet__search"), "{said}");

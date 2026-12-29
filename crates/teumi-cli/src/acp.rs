@@ -1514,6 +1514,7 @@ impl Server {
         // One that was taken up just now may not be saved yet: better told
         // twice than lost.
         self.became(running.words.drop_rest(), DROPPED);
+        self.send_all(running.tools.end_waits(&running.session_id));
         self.keep_plan(&mut running);
         Some(running)
     }
