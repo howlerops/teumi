@@ -174,6 +174,13 @@ impl Week {
             ));
         }
         for (label, count) in &self.limits {
+            if label == "stuck" {
+                let runs = count_of(*count, "run");
+                out.push(format!(
+                    "{runs} stopped because the agent went round in circles."
+                ));
+                continue;
+            }
             let limit = match label.as_str() {
                 "max_turns" => "the most turns a run may take (--max-turns)",
                 "spend_cap" => "the spend cap (--max-cost)",

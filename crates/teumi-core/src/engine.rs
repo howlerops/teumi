@@ -20,6 +20,7 @@ use crate::permissions::{RuleEffect, RuleSet, Verdict};
 use crate::review;
 use crate::rewind::{Before, PriorFile};
 use crate::speculative;
+use crate::stuck;
 use crate::{
     estimate_tokens, judge, ActionKind, ApprovalMode, CompactOutcome, ContextGauge, Engine, Error,
     JudgeMode, Message, ModelChoice, ModelProvider, Phase, Result, Role, RunSummary, SelectRequest,
@@ -128,6 +129,50 @@ const WORKSPACE_READ_ONLY_TOOLS: [&str; 6] = [
     "memory_search",
     "tool_search",
 ];
+
+/// More tools that only look, for the stuck check. One that is on neither list
+/// may change things, so each new call of it counts as progress.
+const LOOKING_TOOLS: [&str; 7] = [
+    "read_minified",
+    "webfetch",
+    "web_search",
+    "diagnostics",
+    "verify",
+    "skill",
+    "explore",
+];
+
+/// What a call was for, as the stuck check sees it.
+pub(crate) fn kind_of(session: SessionId, call: &ToolCall, outcome: &ToolOutcome) -> stuck::Kind {
+    let text = |key: &str| call.arguments.get(key).and_then(|v| v.as_str());
+    let wall = tool_timing_of(0, call, outcome).map_or(0, |timing| timing.wall_us);
+    let long = u128::from(wall) >= stuck::A_WAIT.as_micros();
+    let at_job = |text: &str| {
+        let mut running = crate::jobs::running(session).into_iter();
+        running.any(|job| text.contains(&job.log))
+    };
+    match call.name.as_str() {
+        "bash" if text("command").is_some_and(|c| (long && stuck::waits(c)) || at_job(c)) => {
+            return stuck::Kind::Wait { long };
+        }
+        "read" if text("path").is_some_and(at_job) => return stuck::Kind::Wait { long },
+        "interact" if text("action") == Some("capture") => return stuck::Kind::Wait { long },
+        "delegate_status" | "board" => return stuck::Kind::Wait { long },
+        _ => {}
+    }
+    let changed = match call.name.as_str() {
+        // The file is written even when a command after its heredoc fails.
+        "bash" => call_mutates_files(call, outcome) || outcome.content.starts_with(WRITE_HINT),
+        _ if outcome.is_error => false,
+        "write" | "edit" | "edit_lines" | "replace" => call_mutates_files(call, outcome),
+        // A tool of an MCP server, a sub-agent: nobody knows.
+        name => !LOOKING_TOOLS.contains(&name) && !WORKSPACE_READ_ONLY_TOOLS.contains(&name),
+    };
+    match changed {
+        true => stuck::Kind::Change,
+        false => stuck::Kind::Look,
+    }
+}
 
 /// For each call of a turn, whether a speculative result computed
 /// mid-stream (before any of the turn's calls ran) may still stand in for
@@ -1249,6 +1294,10 @@ struct RunLoopState {
     /// nudges this run has appended (see [`PLAN_CHURN_NUDGE`]).
     plan_only_turns: u32,
     plan_nudges: u32,
+    /// What the run did so far, to notice that it goes round in circles, and
+    /// what the latest turn says about that.
+    watch: stuck::Watch,
+    stuck: Option<stuck::Advice>,
     /// This run's task came with pictures (see [`limit_images`]).
     own_images: bool,
     job_marks: std::collections::HashMap<String, u32>,
@@ -1260,7 +1309,7 @@ struct RunLoopState {
     /// Reviewer feedback rounds spent this run (NeedsFix findings fed back).
     review_feedback_rounds: u32,
     /// Why the loop ended (`end_turn` / `max_turns` / `spend_cap` /
-    /// `budget_exhausted`) — the terminal TurnTrace's failure label.
+    /// `budget_exhausted` / `stuck`) — the terminal TurnTrace's failure label.
     stop_label: &'static str,
     /// Harness overhead of each tool call this run made, for the terminal
     /// trace record (G7).
@@ -1425,6 +1474,8 @@ impl RunLoopState {
             only_small_writes: true,
             plan_only_turns: 0,
             plan_nudges: 0,
+            watch: stuck::Watch::default(),
+            stuck: None,
             own_images,
             job_marks: Default::default(),
             warned_unfinished_jobs: Vec::new(),
@@ -1685,9 +1736,17 @@ impl Engine {
 
             // Steer inbox: messages typed while the run was active become
             // user messages between model turns, before the next route.
+            let said = state.transcript.len();
             self.drain_steer_inbox(session_id, &mut state).await?;
+            if state.transcript.len() > said {
+                state.watch = stuck::Watch::default();
+            }
+            let said = state.transcript.len();
             self.drain_job_notices(session_id, &mut state).await?;
             self.inject_board_digest(session_id, &mut state).await?;
+            if state.transcript.len() > said {
+                state.watch.told();
+            }
 
             // The tools of an MCP server that became ready since the last turn.
             let revision = self.tools.mcp().revision();
@@ -1993,6 +2052,10 @@ impl Engine {
                 state.stop_label = "budget_exhausted";
                 break;
             }
+            if self.stuck_round(session_id, &mut state).await? {
+                state.stop_label = "stuck";
+                break;
+            }
         }
 
         self.charge_keep_warm(session_id, &mut state).await?;
@@ -2001,19 +2064,52 @@ impl Engine {
             // remove it with the run.
             let _ = std::fs::remove_dir_all(Self::spec_scratch_dir(session_id));
         }
-        if self.config.limit_check_in
-            && matches!(state.stop_label, "max_turns" | "budget_exhausted")
-        {
+        let at_limit = matches!(state.stop_label, "max_turns" | "budget_exhausted");
+        if state.stop_label == "stuck" || (self.config.limit_check_in && at_limit) {
             self.limit_status_turn(session_id, task, &system, &tool_specs, &mut state)
                 .await?;
         }
         self.finalize_run(session_id, &mut state).await
     }
 
+    /// After a turn that left the run going round in circles
+    /// (`stuck_check`, see [`stuck`]): ask the agent about it once, as one
+    /// more message at the end of its conversation. `true` when it was asked
+    /// and nothing came of it, so the run has to stop for the user.
+    async fn stuck_round(&self, session_id: SessionId, state: &mut RunLoopState) -> Result<bool> {
+        let Some(advice) = state.stuck.take() else {
+            return Ok(false);
+        };
+        // Something new is on its way to it, or the run ends by itself now.
+        if self.steer_pending()
+            || crate::jobs::has_notices(session_id)
+            || state.turns >= self.config.max_turns
+        {
+            // It was not asked, so the next time is the first.
+            state.watch = stuck::Watch::default();
+            return Ok(false);
+        }
+        match advice {
+            stuck::Advice::Ask(finding) => {
+                tracing::info!(turn = state.turns, "stuck check: asking the agent");
+                self.push_harness_message(session_id, finding.question(), state)
+                    .await?;
+                Ok(false)
+            }
+            stuck::Advice::Pause(_) => {
+                tracing::warn!(turn = state.turns, "stuck check: stopping the run");
+                Ok(true)
+            }
+        }
+    }
+
     /// A delegated child stopped at its turn or token limit (see
     /// [`EngineConfig::limit_check_in`]): one more turn asks it for a short
     /// status, which replaces the run's answer so the lead learns what is
-    /// done and what is left. The request carries the run's own tool specs
+    /// done and what is left. A run that the stuck check stops is asked what
+    /// it needs from the user in the same way.
+    ///
+    /// The request carries the run's own tool specs
     /// (the transcript holds tool calls and results, and the specs are the
     /// first prompt-cache segment); any tool call in the reply is dropped,
     /// unrun. The ask and the reply are logged like any message, so a later
@@ -2038,13 +2134,17 @@ impl Engine {
                 self.config.max_total_tokens
             )
         };
-        let ask = Message::user(format!(
+        let status = format!(
             "{LIMIT_CHECK_IN_ASK}You reached {limit} and must stop now; your lead decides whether you continue. \
              Without calling tools, reply in under 120 words:\n\
              Done: what you finished (files, checks that pass).\n\
              Left: what remains, as concrete next steps.\n\
              State: anything half-done the next step must know (a failing test, an edit in progress)."
-        ));
+        );
+        let ask = Message::user(match state.stop_label {
+            "stuck" => format!("{}{}", stuck::PREFIX, stuck::LAST_WORDS),
+            _ => status,
+        });
         self.store
             .append(
                 session_id,
@@ -2083,7 +2183,18 @@ impl Engine {
             uncached_tail: 0,
             place: Some(state.place()),
         });
-        let response = match provider.turn(request).await {
+        // Whoever watches the run sees these words like all others.
+        let response = match self.config.on_delta.clone() {
+            Some(sink) => {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<StreamDelta>();
+                let forwarder = speculative::spawn_forwarder(sink, rx);
+                let response = provider.turn_streaming(request, tx).await;
+                let _ = forwarder.await;
+                response
+            }
+            None => turn_unobserved(&provider, request).await,
+        };
+        let response = match response {
             Ok(response) => response,
             Err(err) => {
                 tracing::warn!(error = %err, "limit status turn failed; keeping the last answer");
@@ -3028,6 +3139,15 @@ impl Engine {
         }
         let mut outcomes: Vec<ToolOutcome> =
             dispatched.into_iter().map(|(outcome, _)| outcome).collect();
+        if self.config.stuck_check {
+            // The first turn after a compaction (see `turns_since_compaction`).
+            if state.turns_since_compaction == 0 && state.turns > 1 {
+                state.watch.compacted();
+            }
+            let seen = tool_calls.iter().zip(&outcomes);
+            let seen = seen.map(|(call, out)| (call, out, kind_of(session_id, call, out)));
+            state.stuck = state.watch.turn(seen);
+        }
         // Plan upkeep guard: a turn that only edited the plan did no work.
         // After a short streak of them the plan result says so, a bounded
         // number of times per run. Not in the plan phase, where writing the
@@ -3240,6 +3360,7 @@ impl Engine {
             tool_calls: state.tool_calls_executed,
             usage: std::mem::take(&mut state.total),
             models_used: std::mem::take(&mut state.models_used),
+            stuck: state.stop_label == "stuck",
         })
     }
 

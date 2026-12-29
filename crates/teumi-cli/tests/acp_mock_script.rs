@@ -249,3 +249,66 @@ fn no_real_model_is_asked_beside_a_script() {
     assert_eq!(stop, "end_turn");
     script.no_real_model();
 }
+
+/// A model that runs the same failing test for ever. `docs/CONFIG.md`,
+/// `stuck_check`.
+fn in_circles() -> Value {
+    let test = json!({"tool": "bash", "args": {"command": "echo '1 failed'; exit 1"}});
+    let mut turns = vec![json!({"calls": [test]}); 6];
+    turns.push(json!({"text": "Which database should the test use?"}));
+    json!({"runs": [
+        {"prompt": "Fix the test", "turns": turns},
+        {"prompt": "Use the local one", "turns": [{"text": "It passes now."}]},
+    ]})
+}
+
+/// The client gets its answer, with what the agent needs, and goes on.
+#[test]
+fn a_prompt_that_goes_round_in_circles_ends_with_a_question() {
+    let script = Scripted::new(&in_circles());
+    let mut client = script.client(&MOCK);
+    let (_, stop) = client.prompt("Fix the test", &[]);
+    assert_eq!(stop, json!("end_turn"));
+    let said: String = client
+        .others
+        .iter()
+        .filter_map(|m| m["params"]["update"]["content"]["text"].as_str())
+        .collect();
+    let end = "Which database should the test use?\n\nPaused: the agent went round in circles";
+    assert!(said.contains(end), "{said}");
+    let (_, stop) = client.prompt("Use the local one", &[]);
+    assert_eq!(stop, json!("end_turn"));
+    let said = format!("{:?}", client.others);
+    assert!(
+        said.contains("It passes now.") && !said.contains("Paused"),
+        "{said}"
+    );
+    script.no_real_model();
+}
+
+/// Nobody there: the run ends, says why on stdout and how to go on.
+#[test]
+fn a_one_off_job_that_goes_round_in_circles_ends_and_says_why() {
+    let script = Scripted::new(&in_circles());
+    let job = |config: &str| {
+        script.0.put("../home/.config/teumi/config.toml", config);
+        // The rig's command without its first word, `acp`.
+        let acp = script.command(&[]);
+        let mut command = Command::new(acp.get_program());
+        command.env_clear().current_dir(script.0.path(""));
+        command.envs(acp.get_envs().filter_map(|(k, v)| Some((k, v?))));
+        command.args(MOCK).arg("Fix the test").stdin(Stdio::null());
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let said = job("");
+    assert!(
+        said.starts_with("Which database should the test use?"),
+        "{said}"
+    );
+    assert!(said.contains("[stopped: the agent went round in circles"));
+    assert!(said.contains("Go on with: teumi --resume="), "{said}");
+    let said = job("stuck_check = false\n");
+    assert!(!said.contains("[stopped"), "{said}");
+}

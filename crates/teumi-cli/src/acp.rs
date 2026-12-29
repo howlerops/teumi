@@ -1488,6 +1488,13 @@ impl Server {
                     return;
                 }
             }
+            // ACP has no stop reason for it: the turn ends as any other, and
+            // the text says that it waits for the user.
+            if summary.stuck {
+                let note = format!("\n\n{}", teumi_view::STUCK_NOTE);
+                let note = chunk_notification(&running.session_id, "agent_message_chunk", &note);
+                self.reply(note.to_string());
+            }
         }
         // The run before went well: that is the answer, and the word goes back.
         let unstarted = running.words.unstarted();
