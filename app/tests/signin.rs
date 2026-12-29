@@ -4,6 +4,7 @@
 //! sign-in's progress reaches this connection) and then sends the held
 //! actions in order. With a session attached they go out at once. Startup
 //! flags take the same path: the new session is attached before its config.
+//! So does a shell command or a setting that is the first thing typed.
 
 use std::{
     sync::mpsc,
@@ -185,6 +186,38 @@ fn sign_in_and_a_saved_key_start_a_session_when_none_is_attached() {
             assert_eq!(provider, "groq");
         }
         other => panic!("expected auth_remove, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_first_shell_command_or_setting_starts_a_session() {
+    let private = UiAction::Shell { command: "make".into(), private: true };
+    for (first, sent) in [
+        (UiAction::Shell { command: "ls".into(), private: false }, "shell"),
+        (private, "shell"),
+        (UiAction::SelectModel("glm-5.4".into()), "set_config"),
+        (UiAction::SetGoal("ship it".into()), "set_config"),
+    ] {
+        let session = Uuid::new_v4();
+        let (url, reports) = start_server(session);
+        let mut live = session::spawn(LiveOptions { url, token: None, ..Default::default() })
+            .expect("spawn driver");
+        wait_connected(&mut live);
+
+        // There is nothing to run: no session for it.
+        live.act(UiAction::Shell { command: " ".into(), private: false });
+        live.act(first.clone());
+        let request = next_request(&mut live, &reports);
+        assert!(matches!(request, Payload::NewSession { .. }), "{first:?}: {request:?}");
+        let request = next_request(&mut live, &reports);
+        assert!(matches!(request, Payload::Attach { .. }), "{first:?}: {request:?}");
+        let request = next_request(&mut live, &reports);
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains(&format!("\"{sent}\"")), "{first:?}: {json}");
+        if let Payload::Shell { session_id, command, private } = request {
+            assert_eq!(session_id, session);
+            assert_eq!(first, UiAction::Shell { command, private });
+        }
     }
 }
 
