@@ -44,13 +44,13 @@ teumi doctor
 
 ## Updates
 
-If you used the script, Teumi looks for a new version at most once a day, downloads it, checks its signature, and installs it the next time you start. Type `/restart` to do it at once and keep your session.
+Teumi gets new versions by itself while you work. It looks for one at most once an hour, checks its signature, and has it ready. With Homebrew, Homebrew installs it beside the version you have open. The bottom line says when it's there: type `/restart` to go on with your session in the new version, or open a new window.
 
 - **Update now:** `teumi upgrade`
 - **See what changed:** `/release-notes`
 - **Turn automatic updates off:** set `auto = false` under `[update]` in your [settings](@config)
 
-With Homebrew, Teumi only tells you there is a new version. `teumi upgrade` then runs `brew upgrade` for you.
+`teumi upgrade` gets it at once, with Homebrew too. If you ran `brew pin teumi`, Teumi stays at that version.
 
 ## Remove it
 

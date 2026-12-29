@@ -1,73 +1,50 @@
-//! Updates that arrive by themselves. Starting the terminal app also starts a
-//! detached `teumi upgrade --stage`, which looks for a newer release (at most
-//! once a day), downloads and checks it like `teumi upgrade` does, and leaves
-//! it next to the installed binaries. The next start, or `/restart` in the
-//! app, installs it before the app opens. Nothing that runs is replaced under
-//! its feet: the swap is a rename, and it happens in a new process.
+//! Updates that arrive by themselves. While the terminal app is open it
+//! starts `teumi upgrade --stage` now and then (`app/src/update.rs`), a
+//! process of its own that looks for a newer release, at most once an hour.
 //!
-//! Only an install Teumi owns updates this way. Homebrew's belongs to `brew`,
-//! and a binary built from source to whoever built it.
+//! An install Teumi owns gets the release downloaded and checked like
+//! `teumi upgrade` does it, next to the installed binaries. The next start, or
+//! `/restart` in the app, installs it before the app opens. In a Homebrew
+//! install `brew` puts the new version beside the old one (`crate::brew`), and
+//! the next start is the new one. A binary built from source belongs to
+//! whoever built it and is left alone.
+//!
+//! Nothing that runs is replaced under its feet: a swap is a rename, and it
+//! happens in a new process.
 //!
 //! Off with `[update] auto = false`, `TEUMI_NO_UPDATE=1`, or in CI.
 
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
+use anyhow::anyhow;
 use teumi_types::instances::FileLock;
-use teumi_types::update::{stage_dir, StagedUpdate, UPDATED_FROM_ENV, UPDATE_NOTICE_ENV};
+use teumi_types::update::{
+    is_newer, stage_dir, Install, Phase, StagedUpdate, UpdateStatus, UPDATED_FROM_ENV,
+};
 
-use crate::upgrade::{self, Files};
+use crate::brew::{Brew, Outcome};
+use crate::upgrade::{self, Files, Refused, Release};
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
-/// A failed download is not tried again before this many hours.
-const RETRY_HOURS: u64 = 6;
+/// GitHub is asked at most this often, by all windows together.
+const LOOK_EVERY: Duration = Duration::from_secs(3_600);
+/// The longest one update may take.
+const DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// How long a start waits for another window that is installing the update.
 const INSTALL_WAIT: Duration = Duration::from_secs(5);
-
-/// The Homebrew formula, by its full name: it is in a tap.
-pub const FORMULA: &str = "howlerops/tap/teumi";
-
-/// Who an installed binary belongs to.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Install {
-    /// Teumi's own: install.sh, or a release archive. The folder.
-    Own(PathBuf),
-    Homebrew,
-    /// Built from source, or in a folder this user cannot change.
-    Foreign,
-}
-
-/// `exe` with its links resolved.
-pub fn install_of(exe: &Path) -> Install {
-    let parts: Vec<&str> = exe
-        .components()
-        .filter_map(|part| match part {
-            Component::Normal(name) => name.to_str(),
-            _ => None,
-        })
-        .collect();
-    if parts.contains(&"Cellar") {
-        return Install::Homebrew;
-    }
-    let built = parts
-        .windows(2)
-        .any(|pair| matches!(pair, ["target", "debug" | "release"] | [".cargo", "bin"]));
-    // A target triple can stand between them.
-    let built =
-        built || (parts.contains(&"target") && parts.iter().rev().nth(1) == Some(&"release"));
-    match exe.parent() {
-        Some(dir) if !built => Install::Own(dir.to_path_buf()),
-        _ => Install::Foreign,
-    }
-}
 
 /// The install this process runs from.
 pub fn installed() -> Install {
     std::env::current_exe()
         .and_then(|exe| exe.canonicalize())
-        .map_or(Install::Foreign, |exe| install_of(&exe))
+        .map_or(Install::Foreign, |exe| Install::of(&exe))
+}
+
+fn data_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| teumi_core::brand::data_dir(&home))
 }
 
 fn enabled() -> bool {
@@ -79,44 +56,38 @@ fn enabled() -> bool {
 }
 
 /// Before the terminal app starts: install what is waiting (and start over as
-/// the new version), then look for the next one in the background. Returns
-/// what the app should know, as environment variables.
+/// the new version). Returns what the app should know, as environment
+/// variables.
 pub fn before_app(argv: &[OsString]) -> Vec<(&'static str, OsString)> {
-    if !enabled() {
+    let install = installed();
+    if install == Install::Foreign || !enabled() {
         return Vec::new();
     }
-    let install = installed();
-    let mut env = Vec::new();
-    match &install {
-        Install::Foreign => return env,
-        Install::Own(dir) => match apply(dir) {
+    if let Install::Own(dir) = &install {
+        match apply(dir) {
             Ok(Some(tag)) => {
                 eprintln!("teumi: updated to {tag}");
                 start_over(&dir.join("teumi"), argv);
             }
-            // Teumi could not get it by itself (a folder it may not change, a
-            // download that failed): the user can.
-            Ok(None) if !stage_dir(dir).is_dir() || stage_dir(dir).join("tried").exists() => {
-                env.extend(notice("teumi upgrade"));
-            }
             Ok(None) => {}
             Err(e) => eprintln!("note: the downloaded update was not installed: {e}"),
-        },
-        Install::Homebrew => {
-            env.extend(notice(&format!("brew upgrade {FORMULA}")));
         }
     }
-    look_in_the_background();
-    env
+    let from = data_dir().and_then(|data| last_started(&install.file(&data, "version")));
+    from.map(|from| (UPDATED_FROM_ENV, from.into()))
+        .into_iter()
+        .collect()
 }
 
-/// That a newer release is out, when the last check found one.
-fn notice(command: &str) -> Option<(&'static str, OsString)> {
-    let tag = upgrade::cached_update()?;
-    Some((
-        UPDATE_NOTICE_ENV,
-        format!("Teumi {tag} is out: `{command}`").into(),
-    ))
+/// The older version that started here last, when this start is the first of
+/// the new one: somebody else (Homebrew, another window) installed it.
+fn last_started(record: &Path) -> Option<String> {
+    let last = std::fs::read_to_string(record).unwrap_or_default();
+    if last != CURRENT {
+        let _ = record.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(record, CURRENT);
+    }
+    is_newer(CURRENT, &last).then_some(last)
 }
 
 /// Become the new `teumi`, with the same arguments. Returns only when that
@@ -136,26 +107,6 @@ fn start_over(teumi: &Path, argv: &[OsString]) {
     let _ = command;
 }
 
-/// `teumi upgrade --stage`, on its own: it outlives this process and never
-/// writes to its terminal.
-fn look_in_the_background() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let mut command = Command::new(exe);
-    command
-        .args(["upgrade", "--stage"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        command.process_group(0);
-    }
-    let _ = command.spawn();
-}
-
 /// Install the update that waits in `dir`, if it is newer than this version.
 /// Its tag when it was installed.
 pub fn apply(dir: &Path) -> anyhow::Result<Option<String>> {
@@ -169,7 +120,7 @@ pub fn apply(dir: &Path) -> anyhow::Result<Option<String>> {
     let Some(staged) = StagedUpdate::read(dir) else {
         return Ok(None);
     };
-    let installed = if upgrade::is_newer(&staged.tag, CURRENT) {
+    let installed = if is_newer(&staged.tag, CURRENT) {
         let files = Files::in_dir(&staged.files(dir));
         files
             .check(&staged.tag)
@@ -179,7 +130,7 @@ pub fn apply(dir: &Path) -> anyhow::Result<Option<String>> {
         Ok(None)
     };
     // Used, outdated or broken: none is worth keeping.
-    clear(dir, None);
+    clear(dir);
     installed
 }
 
@@ -188,14 +139,12 @@ fn lock(dir: &Path, wait: Duration) -> Option<FileLock> {
     FileLock::take(&stage_dir(dir).join("lock"), wait)
 }
 
-/// Remove what is staged, apart from the lock and the `keep` tag.
-fn clear(dir: &Path, keep: Option<&str>) {
+/// Remove what is staged, apart from the lock.
+fn clear(dir: &Path) {
     let stage = stage_dir(dir);
-    if keep.is_none() {
-        let _ = std::fs::remove_file(stage.join("ready.json"));
-    }
+    let _ = std::fs::remove_file(stage.join("ready.json"));
     for entry in std::fs::read_dir(&stage).into_iter().flatten().flatten() {
-        if entry.path().is_dir() && entry.file_name().to_str() != keep {
+        if entry.path().is_dir() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -204,82 +153,128 @@ fn clear(dir: &Path, keep: Option<&str>) {
 /// `teumi upgrade --stage`: look for a newer release and have it ready.
 pub async fn stage() -> anyhow::Result<()> {
     let install = installed();
-    if install == Install::Foreign {
-        return Ok(());
-    }
-    let known = upgrade::cached_check();
-    let Install::Own(dir) = install else {
-        // brew installs it: only the notice needs to know.
-        if known.is_none() {
-            upgrade::look_for_update().await?;
-        }
+    let Some(data) = data_dir().filter(|_| install != Install::Foreign) else {
         return Ok(());
     };
-    let waiting = StagedUpdate::read(&dir).map(|staged| staged.tag);
-    match &known {
+    let record = install.file(&data, "json");
+    if !enabled() {
+        // What it said before it was turned off.
+        let _ = std::fs::remove_file(record);
+        return Ok(());
+    }
+    if matches!(&install, Install::Homebrew(keg) if Brew::of(keg).pinned()) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(data.join("update"))?;
+    // One at a time, whoever started it.
+    let Some(_lock) = FileLock::try_take(&install.file(&data, "lock")) else {
+        return Ok(());
+    };
+    let settled = |tag: &str| {
+        waiting(&install).as_deref() == Some(tag)
+            || UpdateStatus::read(&record).is_some_and(|last| on_hold(&last, tag))
+    };
+    match upgrade::cached_check(LOOK_EVERY) {
         Some(None) => return Ok(()),
-        Some(Some(tag)) if waiting.as_ref() == Some(tag) => return Ok(()),
+        Some(Some(tag)) if settled(&tag) => return Ok(()),
         _ => {}
     }
-    if let Err(e) = std::fs::create_dir_all(stage_dir(&dir)) {
-        // Not a folder this user may change: enough to know what is out.
-        upgrade::look_for_update().await?;
-        return Err(e.into());
-    }
-    let Some(_lock) = lock(&dir, Duration::ZERO) else {
-        return Ok(());
-    };
-    if tried_lately(&dir) {
-        return Ok(());
-    }
     let Some(release) = upgrade::look_for_update().await? else {
+        let _ = std::fs::remove_file(record);
         return Ok(());
     };
-    if waiting.as_ref() == Some(&release.tag) {
+    if settled(&release.tag) {
         return Ok(());
     }
-    std::fs::write(stage_dir(&dir).join("tried"), &release.tag)?;
-    clear(&dir, None);
+    let failures = UpdateStatus::read(&record)
+        .filter(|last| last.tag == release.tag)
+        .map_or(0, |last| last.failures);
+    let status = |phase| UpdateStatus {
+        failures,
+        ..UpdateStatus::new(phase, &release.tag)
+    };
+    println!("teumi {CURRENT}: getting {}", release.tag);
+    status(Phase::Working).write(&record)?;
+    let outcome = tokio::time::timeout(DEADLINE, get(&install, &release, &data))
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("it took too long")));
+    match outcome {
+        Ok(Outcome::Installed) => std::fs::remove_file(&record)?,
+        Ok(Outcome::Behind) => status(Phase::Waiting).write(&record)?,
+        Err(e) => {
+            let phase = if e.is::<Refused>() {
+                Phase::Refused
+            } else {
+                Phase::Failed
+            };
+            let failed = UpdateStatus {
+                failures: failures + 1,
+                error: Some(format!("{e:#}")),
+                ..status(phase)
+            };
+            failed.write(&record)?;
+            return Err(e);
+        }
+    }
+    println!("teumi: {} is ready", release.tag);
+    Ok(())
+}
+
+/// The release that is downloaded and waits for the next start.
+fn waiting(install: &Install) -> Option<String> {
+    match install {
+        Install::Own(dir) => StagedUpdate::read(dir).map(|staged| staged.tag),
+        _ => None,
+    }
+}
+
+/// Whether it is too early to try release `tag` again.
+fn on_hold(last: &UpdateStatus, tag: &str) -> bool {
+    let minutes = match last.phase {
+        Phase::Waiting => 30,
+        // `Working` is one that was cut off: nobody works on it now.
+        Phase::Failed | Phase::Refused | Phase::Working if last.failures < 2 => 60,
+        Phase::Failed | Phase::Refused | Phase::Working => 6 * 60,
+    };
+    last.tag == tag && last.age() < minutes * 60
+}
+
+async fn get(install: &Install, release: &Release, data: &Path) -> anyhow::Result<Outcome> {
+    match install {
+        Install::Own(dir) => download(dir, release).await.map(|()| Outcome::Installed),
+        Install::Homebrew(keg) => {
+            let sums = upgrade::signed_sums(release).await?;
+            let scratch = data.join("update/try");
+            Brew::of(keg)
+                .install(&release.tag, &release.archive_name, &sums, &scratch)
+                .await
+        }
+        Install::Foreign => Err(anyhow!("this teumi was built from source")),
+    }
+}
+
+/// Leave `release` next to the binaries in `dir`, checked, for the next start.
+async fn download(dir: &Path, release: &Release) -> anyhow::Result<()> {
+    std::fs::create_dir_all(stage_dir(dir))?;
+    let _lock =
+        lock(dir, Duration::ZERO).ok_or_else(|| anyhow!("another window is installing one"))?;
+    clear(dir);
     let staged = StagedUpdate {
         tag: release.tag.clone(),
     };
-    let folder = staged.files(&dir);
+    let folder = staged.files(dir);
     std::fs::create_dir_all(&folder)?;
     let ready = async {
-        upgrade::download(&folder, &release)
-            .await?
-            .check(&staged.tag)?;
-        staged.write(&dir)?;
+        let files = upgrade::download(&folder, release).await?;
+        files.check(&staged.tag).map_err(Refused::because)?;
+        staged.write(dir)?;
         anyhow::Ok(())
     };
     let ready = ready.await;
-    match ready {
-        Ok(()) => {
-            let _ = std::fs::remove_file(stage_dir(&dir).join("tried"));
-        }
-        Err(_) => clear(&dir, None),
+    if ready.is_err() {
+        clear(dir);
     }
     ready
-}
-
-/// A download was started in the last hours and did not end well.
-fn tried_lately(dir: &Path) -> bool {
-    std::fs::metadata(stage_dir(dir).join("tried"))
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|at| at.elapsed().ok())
-        .is_some_and(|age| age.as_secs() < RETRY_HOURS * 3_600)
-}
-
-/// `teumi upgrade` for a Homebrew install.
-pub fn brew_upgrade() -> anyhow::Result<()> {
-    println!("teumi {CURRENT} is a Homebrew install: running `brew upgrade {FORMULA}`");
-    let status = Command::new("brew").args(["upgrade", FORMULA]).status();
-    match status {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => anyhow::bail!("brew ended with {status}"),
-        Err(e) => anyhow::bail!("cannot run brew ({e}); run `brew upgrade {FORMULA}` yourself"),
-    }
 }
 
 #[cfg(test)]
@@ -287,23 +282,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_teumis_own_install_updates_itself() {
-        let of = |path: &str| install_of(Path::new(path));
-        assert_eq!(
-            of("/home/a/.local/bin/teumi"),
-            Install::Own("/home/a/.local/bin".into())
-        );
-        assert_eq!(
-            of("/opt/homebrew/Cellar/teumi/0.1.8/bin/teumi"),
-            Install::Homebrew
-        );
-        for built in [
-            "/src/teumi/target/debug/teumi",
-            "/src/teumi/target/x86_64-unknown-linux-gnu/release/teumi",
-            "/home/a/.cargo/bin/teumi",
+    fn a_release_that_failed_is_left_for_a_while_and_a_newer_one_is_not() {
+        let last = |phase, failures, minutes: u64| {
+            let mut last = UpdateStatus::new(phase, "v9.0.0");
+            last.failures = failures;
+            last.at -= minutes * 60;
+            last
+        };
+        for (last, held) in [
+            (last(Phase::Waiting, 0, 29), true),
+            (last(Phase::Waiting, 0, 31), false),
+            (last(Phase::Working, 0, 1), true),
+            (last(Phase::Failed, 1, 59), true),
+            (last(Phase::Failed, 1, 61), false),
+            (last(Phase::Failed, 2, 61), true),
+            (last(Phase::Failed, 2, 361), false),
+            (last(Phase::Refused, 2, 359), true),
         ] {
-            assert_eq!(of(built), Install::Foreign, "{built}");
+            assert_eq!(on_hold(&last, "v9.0.0"), held, "{last:?}");
+            assert!(!on_hold(&last, "v9.0.1"), "{last:?}");
         }
+    }
+
+    #[test]
+    fn the_first_start_of_a_new_version_knows_the_old_one() {
+        let root = tempfile::tempdir().unwrap();
+        let record = root.path().join("update/own.version");
+        assert_eq!(last_started(&record), None, "no record is no update");
+        std::fs::write(&record, "0.0.9").unwrap();
+        assert_eq!(last_started(&record).as_deref(), Some("0.0.9"));
+        assert_eq!(last_started(&record), None, "said once");
     }
 
     #[cfg(unix)]

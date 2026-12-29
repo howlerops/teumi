@@ -59,13 +59,13 @@ mod terminal {
         startup::{self, Args, Plan, ServerChild, ServerSpec},
         statusline,
         term::{self, editor, ink},
-        voice, App,
+        update, voice, App,
     };
     use teumi_mobile_core::{default_socket_path, device_token_from_env};
     use teumi_protocol::ConfigPatch;
     use teumi_types::{
         instances::{held_sessions, lease_holder, FileLock, ServerRecord},
-        update::{StagedUpdate, UPDATED_FROM_ENV, UPDATE_NOTICE_ENV},
+        update::UPDATED_FROM_ENV,
     };
     use uuid::Uuid;
 
@@ -456,15 +456,12 @@ mod terminal {
         }
         // Read once and taken out: the server and the commands it runs are not
         // the app these were meant for.
-        let mut given = [startup::RESTART_CONFIG_ENV, UPDATED_FROM_ENV, UPDATE_NOTICE_ENV]
-            .into_iter()
-            .map(|name| {
+        let [restart_config, updated_from] =
+            [startup::RESTART_CONFIG_ENV, UPDATED_FROM_ENV].map(|name| {
                 let value = std::env::var(name).ok().filter(|v| !v.is_empty());
                 std::env::remove_var(name);
                 value
             });
-        let (restart_config, updated_from, notice) =
-            (given.next().flatten(), given.next().flatten(), given.next().flatten());
         let args = match startup::parse_args(std::env::args().skip(1)) {
             Ok(args) => args,
             Err(message) => {
@@ -476,7 +473,10 @@ mod terminal {
             println!("{}", startup::USAGE);
             return ExitCode::SUCCESS;
         }
-        teumi_app::chat::set_notice(updated_from.map(|_| updated_note()).or(notice));
+        let updated = updated_from.map(|_| updated_note());
+        teumi_app::chat::set_notice(updated.clone());
+        // Before an update can move it.
+        let teumi = find_teumi().map(update::Teumi::at);
         let mut patches = startup::startup_patches(&args);
         patches.extend(startup::restart_patches(restart_config.as_deref()));
         let env_url = teumi_types::brand::env_var("TEUMI_URL").filter(|s| !s.is_empty());
@@ -560,7 +560,10 @@ mod terminal {
             live.status.set_note(teumi_mobile_core::view::OWN_SERVER_NOTE);
         }
         teumi_app::chat::set_owns_server(startup::owns_server());
-        let outcome = run(live, folder(&args).unwrap_or_default());
+        let watch = teumi.clone().and_then(|teumi| {
+            update::Watch::new(teumi, &data_dir, log.with_file_name("update.log"))
+        });
+        let outcome = run(live, folder(&args).unwrap_or_default(), (watch, updated));
         // What a restart takes along, but only from a server that forgets it.
         let kept = startup::owns_server();
         // The app's own server stops here (unless --keep-server).
@@ -570,7 +573,7 @@ mod terminal {
             Err(e) => (Err(e), None, Vec::new()),
         };
         if teumi_app::chat::restart_requested() && matches!(outcome, Ok(None)) {
-            let error = start_over(session, if kept { changes } else { Vec::new() });
+            let error = start_over(teumi, session, if kept { changes } else { Vec::new() });
             eprintln!("teumi-app-tui: cannot start again: {error}");
         }
         // The terminal is restored by now: the hint lands in the normal buffer.
@@ -589,13 +592,17 @@ mod terminal {
 
     /// Becomes a new app on the same session. It goes through `teumi app`,
     /// which installs a waiting update first. Returns only when that fails.
-    fn start_over(session: Option<Uuid>, changes: Vec<ConfigPatch>) -> io::Error {
+    fn start_over(
+        teumi: Option<update::Teumi>,
+        session: Option<Uuid>,
+        changes: Vec<ConfigPatch>,
+    ) -> io::Error {
         use std::os::unix::process::CommandExt as _;
-        let Some(teumi) = find_teumi() else {
+        let Some(teumi) = teumi else {
             return io::Error::new(io::ErrorKind::NotFound, "no teumi binary found");
         };
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let mut command = std::process::Command::new(teumi);
+        let mut command = teumi.command();
         command.arg("app").args(startup::restart_args(&args, session));
         if let (false, Ok(json)) = (changes.is_empty(), serde_json::to_string(&changes)) {
             command.env(startup::RESTART_CONFIG_ENV, json);
@@ -616,28 +623,24 @@ mod terminal {
         format!("updated to v{}: /release-notes", env!("CARGO_PKG_VERSION"))
     }
 
-    /// Looks for a downloaded update that waits next to `teumi`, now and then
-    /// for as long as the app runs, and tells the composer about it once.
-    fn watch_for_update(wake: impl Fn() + Send + 'static) {
-        const EVERY: Duration = Duration::from_secs(30);
-        let Some(dir) = find_teumi()
-            .and_then(|teumi| teumi.canonicalize().ok())
-            .and_then(|teumi| teumi.parent().map(Path::to_path_buf))
-        else {
-            return;
-        };
-        std::thread::spawn(move || loop {
-            let ready = StagedUpdate::read(&dir)
-                .filter(|staged| staged.tag != concat!("v", env!("CARGO_PKG_VERSION")));
-            if let Some(staged) = ready {
-                teumi_app::chat::set_notice(Some(format!(
-                    "Teumi {} is ready: /restart to switch",
-                    staged.tag
-                )));
-                wake();
-                return;
+    /// Has `watch` look after updates for as long as the app runs, and tells
+    /// the composer what it says. `otherwise` is the notice without one.
+    fn watch_for_update(
+        mut watch: update::Watch,
+        otherwise: Option<String>,
+        wake: impl Fn() + Send + 'static,
+    ) {
+        std::thread::spawn(move || {
+            let mut said = None;
+            loop {
+                let says = watch.round();
+                if says != said {
+                    teumi_app::chat::set_notice(says.clone().or_else(|| otherwise.clone()));
+                    wake();
+                    said = says;
+                }
+                std::thread::sleep(update::EVERY);
             }
-            std::thread::sleep(EVERY);
         });
     }
 
@@ -724,7 +727,11 @@ mod terminal {
 
     /// Runs the UI until Ctrl+C, Esc during a reconnect, or the driver's own
     /// stop.
-    fn run(live: Option<Live>, dir: String) -> io::Result<Left> {
+    fn run(
+        live: Option<Live>,
+        dir: String,
+        (watch, updated): (Option<update::Watch>, Option<String>),
+    ) -> io::Result<Left> {
         let status: Arc<Status> =
             live.as_ref().map(|live| Arc::clone(&live.status)).unwrap_or_default();
         let (mut host, client) = link();
@@ -747,9 +754,11 @@ mod terminal {
         *teumi_app::CLIENT.lock().expect("client slot") = Some(client);
         let (wake_tx, wake_rx) = mpsc::channel::<()>();
         let (update_tx, status_wake) = (wake_tx.clone(), wake_tx.clone());
-        watch_for_update(move || {
-            let _ = update_tx.send(());
-        });
+        if let Some(watch) = watch {
+            watch_for_update(watch, updated, move || {
+                let _ = update_tx.send(());
+            });
+        }
         let mut options = AppOptions::default();
         options.wake = Some(Arc::new(move || {
             let _ = wake_tx.send(());

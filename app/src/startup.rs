@@ -730,7 +730,7 @@ fn last_step(log: &Path, from: u64, pid: u32) -> Option<String> {
 }
 
 /// The version `bin` says it has (`teumi 0.1.8`).
-fn version_of(bin: &Path) -> Option<String> {
+pub fn version_of(bin: &Path) -> Option<String> {
     let out = Command::new(bin).arg("--version").stdin(Stdio::null()).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let version = text.split_whitespace().nth(1)?;

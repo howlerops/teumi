@@ -29,9 +29,9 @@
 //! upgrade by 0.1.2 or older replaced only `modron` and left the app out).
 //! Redirects are followed only to https URLs.
 //!
-//! Update checks (`check_for_update`) are cached for 24h under
-//! `~/.teumi/update-check.json` so startup stays fast and offline-friendly;
-//! the TUI and chat render the notice when a newer version exists.
+//! Update checks are cached under `~/.teumi/update-check.json` so startup
+//! stays fast and offline-friendly: `teumi chat` asks at most once a day, the
+//! app's background update (`crate::update`) at most once an hour.
 //!
 //! Access: unauthenticated first; on failure, `TEUMI_GITHUB_TOKEN`, then
 //! `GITHUB_TOKEN`, then the `gh` keyring token — needed while the repo is
@@ -43,6 +43,9 @@ use serde_json::json;
 use serde_json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use teumi_types::update::Install;
+pub use teumi_types::update::{is_newer, parse_version};
 
 /// The asset name of the checksum manifest the release workflow uploads.
 pub const SUMS_ASSET: &str = "SHA256SUMS";
@@ -66,8 +69,9 @@ const LEGACY_BIN: &str = "modron";
 pub fn repos() -> [&'static str; 2] {
     [REPO, FALLBACK_REPO]
 }
-/// Update-check cache lifetime.
-pub const CHECK_TTL_HOURS: i64 = 24;
+/// How long the notice of `teumi chat` goes by the last check. The app's
+/// background look has a shorter limit of its own (`crate::update`).
+const NOTICE_TTL: Duration = Duration::from_secs(24 * 3_600);
 
 /// `(arch, os)` as release archives spell them.
 fn platform_parts() -> anyhow::Result<(&'static str, &'static str)> {
@@ -95,24 +99,6 @@ pub fn platform_archive() -> anyhow::Result<String> {
 pub fn legacy_platform_archive() -> anyhow::Result<String> {
     let (arch, os) = platform_parts()?;
     Ok(format!("modron-{arch}-{os}.tar.gz"))
-}
-
-/// Parse "0.1.0" / "v0.1.0" into comparable numbers.
-pub fn parse_version(tag: &str) -> Option<(u64, u64, u64)> {
-    let t = tag.trim_start_matches('v');
-    let mut parts = t.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next().unwrap_or("0").parse().ok()?;
-    Some((major, minor, patch))
-}
-
-/// True when `latest` is newer than `current`.
-pub fn is_newer(latest: &str, current: &str) -> bool {
-    match (parse_version(latest), parse_version(current)) {
-        (Some(l), Some(c)) => l > c,
-        _ => false,
-    }
 }
 
 /// Resolve the GitHub API auth header value: explicit env wins, then the gh
@@ -287,21 +273,21 @@ pub async fn look_for_update() -> anyhow::Result<Option<Release>> {
 }
 
 /// The cached update-check verdict: Some(tag) when a newer version exists.
-pub fn cached_update() -> Option<String> {
-    cached_check().flatten()
+fn cached_update() -> Option<String> {
+    cached_check(NOTICE_TTL).flatten()
 }
 
-/// What the last check found, `None` when it is too long ago (or there was
-/// none).
-pub fn cached_check() -> Option<Option<String>> {
+/// What the last check found, `None` when it is longer than `max_age` ago (or
+/// there was none).
+pub fn cached_check(max_age: Duration) -> Option<Option<String>> {
     let path = check_cache_path()?;
     let text = std::fs::read_to_string(path).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
     let checked_at = value.get("checked_at")?.as_str()?;
     let checked = teumi_types::Timestamp::parse_rfc3339(checked_at)?;
     let age = teumi_types::Timestamp::now() - checked;
-    // Truncated whole hours, as chrono's num_hours().
-    if age.as_secs() / 3_600 >= CHECK_TTL_HOURS {
+    // A clock that was set back must not keep an old answer.
+    if !(0..max_age.as_secs() as i64).contains(&age.as_secs()) {
         return None;
     }
     let tag = value.get("newer_version")?.as_str()?;
@@ -429,24 +415,50 @@ async fn download_and_install(
     swap_in(&files, current)
 }
 
+/// A release that did not pass the checks, apart from what may work the next
+/// time. It says why.
+#[derive(Debug)]
+pub struct Refused(String);
+
+impl Refused {
+    pub fn because(error: anyhow::Error) -> anyhow::Error {
+        Self(format!("{error:#}")).into()
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// Download the release into `staging`, verify it against its `SHA256SUMS`
 /// and unpack it there.
 pub async fn download(staging: &Path, release: &Release) -> anyhow::Result<Files> {
+    let sums = signed_sums(release).await?;
+    let archive_path = staging.join("teumi.tar.gz");
+    download_archive(&release.archive_url, &archive_path).await?;
+    let files = unpack_verified(staging, &archive_path, &release.archive_name, &sums)
+        .map_err(Refused::because)?;
+    let _ = std::fs::remove_file(&archive_path);
+    Ok(files)
+}
+
+/// The release's `SHA256SUMS`, once its signature has been checked.
+pub async fn signed_sums(release: &Release) -> anyhow::Result<String> {
     let sums = download_text(&release.sums_url).await?;
     if crate::signature::wanted() {
         let url = release.signature_url.as_deref().ok_or_else(|| {
-            anyhow!(
+            Refused::because(anyhow!(
                 "release {} is not signed - nothing was changed",
                 release.tag
-            )
+            ))
         })?;
-        crate::signature::verify(&sums, &download_text(url).await?)?;
+        crate::signature::verify(&sums, &download_text(url).await?).map_err(Refused::because)?;
     }
-    let archive_path = staging.join("teumi.tar.gz");
-    download_archive(&release.archive_url, &archive_path).await?;
-    let files = unpack_verified(staging, &archive_path, &release.archive_name, &sums)?;
-    let _ = std::fs::remove_file(&archive_path);
-    Ok(files)
+    Ok(sums)
 }
 
 /// The two binaries of a release, unpacked and not yet installed.
@@ -537,7 +549,7 @@ fn swap_in(files: &Files, current: &Path) -> anyhow::Result<PathBuf> {
 
 /// Verify `archive_path` against `sums` for the asset `archive_name`, then
 /// extract it into `staging`. Verification runs first.
-fn unpack_verified(
+pub fn unpack_verified(
     staging: &Path,
     archive_path: &Path,
     archive_name: &str,
@@ -702,8 +714,8 @@ fn app_is_found() -> bool {
 
 /// `teumi upgrade` (Phase 6e).
 pub(crate) async fn run_upgrade() -> anyhow::Result<()> {
-    if crate::update::installed() == crate::update::Install::Homebrew {
-        return crate::update::brew_upgrade();
+    if let Install::Homebrew(keg) = crate::update::installed() {
+        return crate::brew::upgrade_now(&keg).await;
     }
     let current = env!("CARGO_PKG_VERSION");
     println!("teumi {current} — checking {REPO} for the latest release…");
@@ -751,15 +763,6 @@ mod tests {
                 "teumi-aarch64-apple-darwin.tar.gz"
             );
         }
-    }
-
-    #[test]
-    fn version_comparison() {
-        assert!(is_newer("v0.2.0", "0.1.0"));
-        assert!(is_newer("0.10.0", "0.9.9"));
-        assert!(!is_newer("v0.1.0", "0.1.0"));
-        assert!(!is_newer("0.0.9", "0.1.0"));
-        assert!(is_newer("0.1.1", "0.1.0"));
     }
 
     /// Unpack, check and install, as `teumi upgrade` does with a download.
