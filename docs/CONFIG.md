@@ -361,7 +361,7 @@ OpenAI-compatible providers are unaffected.
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
-| `auto` | bool | `true` | Starting the terminal app looks for a newer release in the background (at most once a day), downloads and checks it, and the next start or `/restart` installs it. `false`: only `teumi upgrade` does. A Homebrew install is only told about it; a build from source never looks. |
+| `auto` | bool | `true` | While the terminal app is open, a newer release is looked for in the background, at most once an hour, and made ready: downloaded and checked for the next start or `/restart`, or installed by Homebrew beside the version that runs. `false`: only `teumi upgrade` does. A build from source never looks. |
 
 ## [models]
 
@@ -1341,5 +1341,7 @@ refuse to run while any sandbox is active.
 | `~/.teumi/logs/teumi.log` | Log file for interactive `teumi` runs, which keeps stderr clear. |
 | `~/.teumi/yolo-note-shown` | Marks that the one-time note about yolo mode was shown. |
 | `~/.teumi/model-lists.json` | The models your providers list beyond the built-in catalog (`[models]`). |
-| `~/.teumi/update-check.json` | Cache for the once-a-day update check. |
+| `~/.teumi/update-check.json` | What the last look for a release found. |
+| `~/.teumi/update/` | How far an update is, when one failed and why (`own.json`, `homebrew.json`), the version that started last, and a lock so that one window updates at a time. |
+| `~/.local/state/teumi/update.log` | What the background update printed. |
 | `.teumi/worktrees/` | Git worktrees for `delegate` with `isolate`, under the working directory. |

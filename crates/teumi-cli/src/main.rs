@@ -22,6 +22,7 @@ mod acp_steer;
 mod acp_steps;
 mod acp_waits;
 pub mod app;
+mod brew;
 pub mod daemon;
 mod handoff;
 mod handoff_furrow;

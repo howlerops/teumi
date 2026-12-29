@@ -46,6 +46,8 @@ pub mod ui;
 pub mod ui_chat;
 pub mod ui_screens;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod update;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod voice;
 #[cfg(target_arch = "wasm32")]
 pub mod web;

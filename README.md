@@ -174,18 +174,32 @@ inlined as documents. PDF extraction uses `pdftotext` (`brew install poppler`).
 
 ## Upgrade
 
-Teumi updates itself. Starting it also looks for a newer release in the
-background, at most once a day, downloads it and checks it. The next start
-installs it; `/restart` does so at once and keeps the session. Nothing is
-replaced while it runs. `[update] auto = false` or `TEUMI_NO_UPDATE=1` turns
-this off. A Homebrew install only says when there is something new, and a build
-from source is left alone. `/release-notes` shows what the last versions changed.
+Teumi updates itself while you work. As long as the app is open it looks for a
+newer release, at most once an hour, and gets it in the background: it is
+downloaded, checked, and waits next to `teumi`. On a Homebrew install Homebrew
+installs it beside the version you run. The bottom line then says
+`Teumi v0.1.22 is ready: /restart to switch`. `/restart` goes on with the same
+session in the new version, and every window you open from then on is the new
+one. Windows that are open keep the version they started with.
+
+If an update fails, the bottom line names the command to run yourself, and Teumi
+tries again after an hour, then every six. A release that fails the checks is not
+installed, and the line says so. What happened is in
+`~/.local/state/teumi/update.log`. `[update] auto = false` or `TEUMI_NO_UPDATE=1`
+turns all of this off, `brew pin teumi` stops it for a Homebrew install, and a
+build from source is left alone. `/release-notes` shows what the last versions
+changed.
+
+On Homebrew this runs `brew update`, then `brew upgrade` for Teumi alone. First
+the archive that Homebrew fetched has to be the one Teumi's key signed, and has
+to run. The version before stays until the next update, and longer while a window
+still runs it.
 
 ```sh
 teumi upgrade
 ```
 
-does it now (on a Homebrew install it runs `brew upgrade`). It checks the latest GitHub release, downloads the platform archive and installs
+does it now. On a Homebrew install it runs `brew update` and `brew upgrade`. Otherwise it checks the latest GitHub release, downloads the platform archive and installs
 both binaries it ships, `teumi` and `teumi-app-tui`, next to the running `teumi`.
 Previous files are kept as `teumi.bak` and `teumi-app-tui.bak`. Both binaries must
 be in the archive and the new `teumi` must run before anything is replaced, and a
@@ -211,8 +225,7 @@ curl -fsSL https://github.com/howlerops/teumi/releases/latest/download/teumi-aar
   | tar -xz -C ~/.local/bin teumi-app-tui
 ```
 `teumi chat` shows
-an upgrade notice when a newer release exists. The check runs at most once per
-24h and is cached in `~/.teumi/update-check.json`.
+an upgrade notice when a newer release exists; it looks at most once a day.
 
 ## Renamed from Modron
 
