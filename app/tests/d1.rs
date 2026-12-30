@@ -17,6 +17,7 @@ use teumi_app::{
 };
 use teumi_mobile_core::{ConfigPatch, ConnectionState, Effort, ViewModelSnapshot};
 use teumi_protocol::{Frame, LiveState, Payload, PROTOCOL_VERSION};
+use teumi_view::TranscriptEntry;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{accept_async, WebSocketStream};
@@ -165,56 +166,80 @@ fn ctrl(name: &str) -> Input {
     }
 }
 
-fn snapshot_with_tools(rows: Vec<String>) -> ViewModelSnapshot {
-    ViewModelSnapshot {
+/// `n` messages, each with one step that read a file.
+fn snapshot_with_turns(n: usize) -> ViewModelSnapshot {
+    let row = |entry| teumi_mobile_core::RenderedRow { entry, lines: Vec::new() };
+    let turn = |n: usize| {
+        let read = teumi_view::ToolEvent {
+            name: "read".into(),
+            title: Some(format!("file{n:02}.rs")),
+            call_id: Some(format!("call {n}")),
+            done: true,
+            ..Default::default()
+        };
+        [
+            TranscriptEntry::Task { text: format!("ask {n:02}") },
+            TranscriptEntry::Assistant { text: format!("Step {n:02}. It has to be read.") },
+            TranscriptEntry::ToolSummary { line: String::new(), events: vec![read] },
+        ]
+    };
+    let history: Vec<_> = (0..n).flat_map(turn).map(row).collect();
+    let turns = teumi_view::worksteps::Turns::of(history.iter().map(|row| &row.entry)).list;
+    let mut out = ViewModelSnapshot {
         connection: ConnectionState::Connected,
         connection_label: "connected".into(),
-        tool_detail_title: "\u{23fa} 2 tools \u{b7} read \u{d7}1 \u{b7} bash \u{d7}1".into(),
-        tool_detail: rows,
+        history,
         ..Default::default()
-    }
+    };
+    out.work.turns = turns;
+    out
 }
 
 #[test]
-fn ctrl_t_opens_the_tool_panel_with_the_snapshot_rows_and_esc_closes_it() {
+fn ctrl_t_opens_the_page_of_the_steps_and_esc_closes_it() {
     let mut h = Harness::new();
-    h.host.push(&snapshot_with_tools(vec![
-        "\u{2713} read \u{2014} 2.1 KB".into(),
-        "\u{25cf} bash ls".into(),
-    ]));
-    h.settle();
-    assert!(!h.screen().contains("bash ls"), "the panel starts closed");
+    h.host.push(&snapshot_with_turns(1));
+    h.settle_on("ask 00");
+    assert!(!h.screen().contains("What it did"), "the page starts closed");
     h.send(ctrl("t"));
+    h.settle_on("What it did");
+    assert!(h.screen().contains("\u{276f} \u{2713} Step 00"), "{}", h.screen());
+    // Enter opens the step the cursor is on, and what is in it.
+    h.send(key("Enter"));
+    h.settle_on("It has to be read.");
+    h.send(key("ArrowDown"));
+    h.send(key("Enter"));
+    h.settle_on("Read file00.rs");
+    // Left closes the row, then the step it is in.
+    h.send(key("ArrowLeft"));
+    h.send(key("ArrowLeft"));
     h.settle();
-    let open = h.screen();
-    assert!(open.contains("\u{2713} read \u{2014} 2.1 KB"), "{open}");
-    assert!(open.contains("\u{25cf} bash ls"), "{open}");
-    assert!(open.contains("What it did"), "{open}");
+    assert!(!h.screen().contains("It has to be read."), "{}", h.screen());
     h.send(key("Escape"));
     h.settle();
-    assert!(!h.screen().contains("bash ls"), "esc closes the panel");
+    assert!(!h.screen().contains("What it did"), "esc closes the page");
 }
 
 #[test]
-fn the_panel_pages_and_jumps_with_the_transcript_keys() {
+fn the_page_pages_and_jumps_with_the_transcript_keys() {
     let mut h = Harness::new();
-    let rows: Vec<String> = (0..60).map(|i| format!("row {i:02}")).collect();
-    h.host.push(&snapshot_with_tools(rows));
+    h.host.push(&snapshot_with_turns(60));
     h.settle();
     h.send(ctrl("t"));
     h.settle();
     let open = h.screen();
-    assert!(open.contains("row 59") && !open.contains("row 00"), "opens at the newest row");
+    assert!(open.contains("Step 59") && !open.contains("ask 00"), "opens at the newest\n{open}");
     h.send(key("Home"));
     h.settle();
     let top = h.screen();
-    assert!(top.contains("row 00") && !top.contains("row 59"), "home jumps to the top");
+    assert!(top.contains("ask 00") && !top.contains("Step 59"), "home jumps to the top\n{top}");
+    h.send(key("PageDown"));
     h.send(key("PageDown"));
     h.settle();
-    assert!(h.screen().contains("row 10"), "pgdn moves a page");
+    assert!(!h.screen().contains("ask 00"), "pgdn moves a page\n{}", h.screen());
     h.send(ctrl("t"));
     h.settle();
-    assert!(!h.screen().contains("row 10"), "ctrl+t closes it again");
+    assert!(!h.screen().contains("What it did"), "ctrl+t closes it again");
 }
 
 #[test]

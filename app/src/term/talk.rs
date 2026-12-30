@@ -1,24 +1,22 @@
 //! The conversation as rows: what you said on a gold bar, what Teumi says as
 //! text, and what it did as one quiet line you can open.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use ratatui::style::Modifier;
 use teumi_mobile_core::view::{route_warning, AgentLogView, AgentRowView};
 use teumi_mobile_core::{RenderedRow, ViewModelSnapshot};
-use teumi_types::{AgentState, ChangedFile};
+use teumi_types::AgentState;
 use teumi_view::agents::{agents_count, AGENTS_TITLE};
-use teumi_view::diff::{diff_row_text, DiffKind, DiffRow};
-use teumi_view::steps::{
-    closing_diff, closing_more, files_of, same_file, step_failed, step_result, step_words,
-    steps_line, FileChange, CHANGED_INDENT, CHANGED_LEAD, CLOSING_FILES,
-};
+use teumi_view::steps::{files_of, step_failed, step_result, step_words, steps_line};
 use teumi_view::{ToolEvent, TranscriptEntry};
 
 use super::ink::{Band, Ink};
 use super::row::{gap, row, t, wrap, wrapped, PictureAt, Row, Run};
-use super::{chart, rich, words};
+use super::work::{Count, WorkStep};
+use super::{chart, rich, words, work_rows};
 use crate::chat::UiAction;
 use crate::mascot::Sprite;
 use crate::nav::{HelperRow, NavStep};
@@ -45,6 +43,8 @@ pub struct At<'a> {
     pub running: bool,
     /// Every step has its row: a page that is about the steps.
     pub open: bool,
+    /// What the turns that are over changed, by their first call.
+    pub counts: &'a BTreeMap<String, Count>,
 }
 
 impl At<'_> {
@@ -175,64 +175,18 @@ fn folded(at: &At, events: &[&ToolEvent], newest: bool) -> Row {
     } else {
         vec![t("ctrl+t shows them").ink(Ink::Faint)]
     };
-    let [steps, failed, rest] = steps_line(events);
-    sides(at, vec![mark, t(steps).muted(), t(failed).ink(Ink::Bad), t(rest).muted()], hint)
-        .hit(UiAction::Tools(crate::chat::ToolsStep::Toggle))
-}
-
-/// `src/a.js  +3 −3`.
-pub fn change_runs(change: &FileChange, folder: Option<&Path>) -> Vec<Run> {
-    let mut out = vec![rich::file_run(&change.path, folder)];
-    if change.added > 0 {
-        out.push(t(format!("  +{}", change.added)).ink(Ink::Good));
-    }
-    if change.removed > 0 {
-        out.push(t(format!("  \u{2212}{}", change.removed)).ink(Ink::Bad));
-    }
-    out
-}
-
-fn changed(at: &At, files: &[FileChange], lines: &[ChangedFile], newest: bool) -> Vec<Row> {
-    let mut out: Vec<Row> = Vec::new();
-    let shown = files.len().min(CLOSING_FILES);
-    for (n, change) in files[..shown].iter().enumerate() {
-        let mut left = vec![t(if n == 0 { CHANGED_LEAD } else { CHANGED_INDENT }).muted()];
-        left.extend(change_runs(change, at.folder));
-        let hint = match n {
-            0 if newest && at.cols < 72 => vec![t("/diff").ink(Ink::Faint)],
-            0 if newest => vec![t("/diff opens it").ink(Ink::Faint)],
-            _ => Vec::new(),
-        };
-        let open = UiAction::Nav(NavStep::OpenDiff(String::new()));
-        out.push(sides(at, left, hint).hit(open));
-        let Some(file) = lines.iter().find(|file| same_file(&file.path, &change.path)) else {
-            continue;
-        };
-        let (rows, hidden) = closing_diff(file, shown);
-        out.extend(rows.iter().map(|line| sides(at, diff_line(line), Vec::new())));
-        if hidden > 0 {
-            let more = t(format!("      {}", closing_more(hidden))).ink(Ink::Faint);
-            out.push(sides(at, vec![more], Vec::new()));
-        }
-    }
-    if files.len() > shown {
-        let more = t(format!("{CHANGED_INDENT}and {} more", files.len() - shown)).muted();
-        out.push(sides(at, vec![more], Vec::new()));
-    }
-    out
-}
-
-/// A line of a diff: its number, quiet, then its sign and words.
-fn diff_line(line: &DiffRow) -> Vec<Run> {
-    let whole = teumi_view::terminal_text(&diff_row_text(line)).into_owned();
-    let cut = whole.char_indices().nth(5).map_or(whole.len(), |(at, _)| at);
-    let (number, words) = whole.split_at(cut);
-    let words = match line.kind {
-        DiffKind::Added => t(words).ink(Ink::Good),
-        DiffKind::Removed => t(words).ink(Ink::Bad),
-        _ => t(words).muted(),
+    // Their kinds say it: a step is a piece of the work here, not one call.
+    let [calls, failed, rest] = steps_line(events);
+    let failed = failed.trim_start_matches(", ").to_string();
+    let rest = match (rest.trim_start_matches(": "), failed.is_empty()) {
+        ("", true) => calls,
+        (rest, true) => rest.to_string(),
+        (_, false) => rest,
     };
-    vec![t(number).ink(Ink::Faint), words]
+    let said = vec![mark, t(failed).ink(Ink::Bad), t(rest).muted()];
+    let first = events.iter().find_map(|event| event.call_id.clone());
+    let open = first.map_or(WorkStep::Page, WorkStep::Call);
+    sides(at, said, hint).hit(UiAction::Work(open))
 }
 
 /// A plan as rows: what is done is quiet, what is on is gold.
@@ -256,6 +210,11 @@ pub fn plan_rows(items: &[teumi_types::PlanItem], cols: usize) -> Vec<Row> {
     out
 }
 
+/// A plan written without trouble.
+fn planned(event: &ToolEvent) -> bool {
+    event.name == "plan" && event.done && !event.is_error
+}
+
 /// Whether the entry has no row of its own.
 fn silent(entry: &TranscriptEntry) -> bool {
     match entry {
@@ -263,7 +222,7 @@ fn silent(entry: &TranscriptEntry) -> bool {
         | TranscriptEntry::Changes { .. }
         | TranscriptEntry::Steered => true,
         TranscriptEntry::Model { model, reason } => route_warning(model, reason).is_none(),
-        TranscriptEntry::ToolSummary { events, .. } => events.is_empty(),
+        TranscriptEntry::ToolSummary { events, .. } => events.iter().all(planned),
         _ => false,
     }
 }
@@ -273,9 +232,9 @@ pub fn history(rows: &[RenderedRow], at: &At) -> Vec<Row> {
     let mut out: Vec<Row> = Vec::new();
     let entries: Vec<&TranscriptEntry> = rows.iter().map(|row| &row.entry).collect();
     let is_task = |entry: &TranscriptEntry| matches!(entry, TranscriptEntry::Task { .. });
-    let last_group = entries.iter().rposition(
-        |entry| matches!(entry, TranscriptEntry::ToolSummary { events, .. } if !events.is_empty()),
-    );
+    let last_group = entries
+        .iter()
+        .rposition(|entry| matches!(entry, TranscriptEntry::ToolSummary { .. } if !silent(entry)));
     let mut from = 0;
     while from < entries.len() {
         // One exchange: your message and everything up to the next one.
@@ -328,7 +287,10 @@ fn turn(
                 let mut end = i - 1;
                 while let Some(entry) = entries.get(end) {
                     match entry {
-                        TranscriptEntry::ToolSummary { events: more, .. } => events.extend(more),
+                        TranscriptEntry::ToolSummary { events: more, .. } => {
+                            // The plan it wrote is on screen itself.
+                            events.extend(more.iter().filter(|event| !planned(event)))
+                        }
                         entry if silent(entry) => {}
                         _ => break,
                     }
@@ -350,9 +312,9 @@ fn turn(
                 block(rows, out);
             }
             TranscriptEntry::Plan { items } => {
-                // Only as it stands now, and not beside the panel that has it.
-                // While the turn works it stands at the end (see [`live`]).
-                if plan == Some(i - 1) && !(at.panel && last) && !live {
+                // Its points are the steps: the panel or the page has them. A
+                // helper's page has neither, and shows it as it stands now.
+                if at.open && plan == Some(i - 1) {
                     block(pad(plan_rows(items, at.text())).collect(), out);
                 }
             }
@@ -424,20 +386,37 @@ fn turn(
             | TranscriptEntry::Steered => {}
         }
     }
-    let files = files_of(entries.iter().copied());
-    if !files.is_empty() && !live {
-        // What a turn says of itself; a chat from before has the names alone.
-        let own = entries.iter().rev().find_map(|entry| match entry {
-            TranscriptEntry::Changes { files } => Some(files.as_slice()),
-            _ => None,
-        });
-        block(changed(at, &files, own.unwrap_or_default(), last), out);
+    if !live {
+        block(changed(at, entries).into_iter().collect(), out);
     }
 }
 
-/// Every file the chat changed.
-pub fn all_files(rows: &[RenderedRow]) -> Vec<FileChange> {
-    files_of(rows.iter().map(|row| &row.entry))
+/// How much a finished turn changed, in one row that opens the files.
+fn changed(at: &At, entries: &[&TranscriptEntry]) -> Option<Row> {
+    let calls = || {
+        let events = entries.iter().filter_map(|entry| match entry {
+            TranscriptEntry::ToolSummary { events, .. } => Some(events),
+            _ => None,
+        });
+        events.flatten()
+    };
+    let files = files_of(entries.iter().copied());
+    let id = calls().find_map(|event| event.call_id.as_ref());
+    // Without steps to go by, the names that the calls told.
+    let count = id.and_then(|id| at.counts.get(id)).copied().unwrap_or_else(|| Count {
+        files: files.len(),
+        least: calls().any(|event| event.more_files > 0),
+        read: None,
+        added: files.iter().map(|file| file.added).sum(),
+        removed: files.iter().map(|file| file.removed).sum(),
+    });
+    if count.files == 0 {
+        return None;
+    }
+    let one = files.first().filter(|_| files.len() == 1).map(|file| file.path.as_str());
+    let row = work_rows::changed(&count, one, at.text()).pad(LEAD);
+    // On a helper's page there is no list to open.
+    Some(if at.open { Row { hit: None, ..row } } else { row })
 }
 
 fn review(verdict: teumi_types::ReviewVerdict, findings: &[String], cols: usize) -> Vec<Row> {
@@ -495,15 +474,6 @@ pub fn asked(s: &ViewModelSnapshot, event: &ToolEvent) -> bool {
 /// What the running turn is at now, under the committed rows.
 pub fn live(s: &ViewModelSnapshot, helpers: &[HelperRow], at: &At, spinner: &str) -> Vec<Row> {
     let mut blocks: Vec<Vec<Row>> = Vec::new();
-    if !at.panel && s.running {
-        let turn = s.history.iter().rev();
-        let turn = turn.take_while(|row| !matches!(row.entry, TranscriptEntry::Task { .. }));
-        let plan = turn.into_iter().find_map(|row| match &row.entry {
-            TranscriptEntry::Plan { items } => Some(plan_rows(items, at.text())),
-            _ => None,
-        });
-        blocks.push(pad(plan.unwrap_or_default()).collect());
-    }
     if !at.panel {
         // The newest steps; a long run before them is one line.
         let live: Vec<&ToolEvent> = s.live_tools.iter().filter(|event| !asked(s, event)).collect();
@@ -770,9 +740,11 @@ pub fn welcome(s: &ViewModelSnapshot, place: &str, at: &At) -> Vec<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teumi_view::steps::FileChange;
 
     fn at(cols: usize, running: bool) -> At<'static> {
-        At { cols, folder: None, panel: false, running, open: false }
+        static NONE: BTreeMap<String, Count> = BTreeMap::new();
+        At { cols, folder: None, panel: false, running, open: false, counts: &NONE }
     }
 
     fn rendered(entry: TranscriptEntry) -> RenderedRow {
@@ -818,18 +790,18 @@ mod tests {
             "",
             "  Looking at the limiter.",
             "",
-            "  \u{2713} 3 steps: 1 command, 1 file read, 1 changed",
+            "  \u{2713} 1 command, 1 file read, 1 changed",
             "",
             "  It was the window.",
             "",
-            "  Changed  a.js  +3  \u{2212}1",
+            "  Changed a.js",
         ];
         assert_eq!(out.len(), want.len(), "{out:#?}");
         for (line, want) in out.iter().zip(want) {
             assert!(line.starts_with(want), "{line:?} is not {want:?}");
         }
         assert!(out[4].ends_with("ctrl+t shows them"));
-        assert!(out[8].ends_with("/diff opens it"));
+        assert!(out[8].ends_with("+3 \u{2212}1"), "{}", out[8]);
     }
 
     #[test]
@@ -844,8 +816,8 @@ mod tests {
         ]
         .map(rendered);
         let out = history(&rows, &at(40, false));
-        let line = out.iter().find(|row| row.text().contains("5 steps")).expect("the line");
-        assert!(line.text().starts_with("  \u{2022} 5 steps, 1 failed: 3"), "{}", line.text());
+        let line = out.iter().find(|row| row.text().contains("1 failed")).expect("the line");
+        assert!(line.text().starts_with("  \u{2022} 1 failed: 3 commands"), "{}", line.text());
         let failed = line.left.iter().find(|run| run.text.contains("failed")).expect("a run");
         assert_eq!(failed.ink, Ink::Bad);
     }
@@ -863,10 +835,15 @@ mod tests {
         let rows = exchange();
         let out = texts(&history(&rows[..5], &at(80, true)));
         assert!(out.iter().any(|line| line.contains("\u{2713} Read a.js")), "{out:#?}");
-        assert!(!out.iter().any(|line| line.contains("Changed  a.js")), "not over yet: {out:#?}");
+        assert!(
+            !out.iter().any(|line| line.starts_with("  Changed a.js")),
+            "not over yet: {out:#?}"
+        );
         // Beside the panel they are one line.
         let beside = At { panel: true, ..at(80, true) };
-        assert!(texts(&history(&rows[..5], &beside)).iter().any(|l| l.contains("3 steps")));
+        assert!(texts(&history(&rows[..5], &beside))
+            .iter()
+            .any(|l| l.contains("1 file read, 1 changed")));
     }
 
     #[test]

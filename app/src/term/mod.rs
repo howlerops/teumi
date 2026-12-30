@@ -19,6 +19,8 @@ pub mod side;
 pub mod talk;
 pub mod waiting;
 pub mod words;
+pub mod work;
+pub mod work_rows;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -28,13 +30,13 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use teumi_mobile_core::view::AgentRowView;
 use teumi_mobile_core::{ConnectionState, ViewModelSnapshot};
-use teumi_view::steps::FileChange;
 
 use crate::chat::UiAction;
-use crate::nav::{NavStep, NavView, Screen};
+use crate::nav::{NavView, Screen};
 use dock::{Question, Typing};
 use ink::{Ink, Palette};
 use row::{gap, paint, row, t, wrapped, Marks, Row};
+use work::{First, Model, Place, Shape, State, Tab, WorkStep};
 
 /// The native view's registered name.
 pub const COMPONENT: &str = "teumi/screen";
@@ -68,6 +70,9 @@ pub struct Scene {
     pub folder: Option<PathBuf>,
     /// `orders-api on main`.
     pub place: String,
+    /// The turns as steps, and what of them is open.
+    pub work: Arc<Model>,
+    pub desk: State,
 }
 
 impl Scene {
@@ -93,11 +98,15 @@ pub struct Frame {
     pub dock: Option<u16>,
     /// The columns a drag stays in, by the cell it starts on.
     pub panes: Vec<Rect>,
+    /// The list of steps or files, and the file on show.
+    pub work: Vec<Place>,
+    /// The window has the side panel, or would without the page over it.
+    pub panel: bool,
 }
 
 /// The conversation as rows, kept while nothing about it changes.
 struct Talk {
-    key: (u64, usize, bool, bool),
+    key: (u64, usize, bool, bool, u64),
     rows: Vec<Row>,
 }
 
@@ -106,7 +115,6 @@ struct Stage {
     scene: Option<Scene>,
     frame: Frame,
     talk: Option<Talk>,
-    files: Option<(u64, Vec<FileChange>)>,
 }
 
 static STAGE: Mutex<Option<Stage>> = Mutex::new(None);
@@ -171,7 +179,7 @@ fn top_line(scene: &Scene, files: usize) -> Row {
     };
     let row = row(place).pad(talk::LEAD).right([right, t(" ".repeat(talk::LEAD))]);
     if files > 0 {
-        row.hit(UiAction::Nav(NavStep::OpenDiff(String::new())))
+        row.hit(UiAction::Work(WorkStep::Files(None)))
     } else {
         row
     }
@@ -203,22 +211,23 @@ impl Stage {
         self.scene = Some(scene);
     }
 
-    /// The files this chat changed.
-    fn changed(&mut self, scene: &Scene) -> &[FileChange] {
-        if self.files.as_ref().is_none_or(|(rev, _)| *rev != scene.rev) {
-            self.files = Some((scene.rev, talk::all_files(&scene.snap.history)));
-        }
-        self.files.as_ref().map(|(_, files)| files.as_slice()).unwrap_or_default()
-    }
-
     fn compose(&mut self, scene: &Scene, area: Rect, buffer: &mut Buffer, palette: &Palette) {
         let cols = usize::from(area.width);
         // A short window keeps its rows for the conversation.
         let top = if area.height >= 14 { 2 } else { 0 };
-        let changed = self.changed(scene).len();
-        let chat = matches!(scene.nav.screen, Screen::Chat | Screen::Agent)
-            && scene.nav.tool_panel.is_none();
-        let panel = chat && panel_shown(scene, cols);
+        let changed = scene.work.count().files;
+        let chat = scene.nav.screen == Screen::Chat;
+        let panel = chat && scene.nav.panel && panel_shown(&scene.snap, cols);
+        self.frame.panel = panel;
+        let shape = match scene.nav.screen {
+            Screen::Chat => scene.desk.shape(panel),
+            _ => Shape::Talk,
+        };
+        if shape == Shape::Page {
+            self.work_page(scene, area, buffer, palette);
+            return;
+        }
+        let chat = matches!(scene.nav.screen, Screen::Chat | Screen::Agent);
         if top > 0 {
             let files = if panel { 0 } else { changed };
             let line = match &scene.nav.agent {
@@ -235,10 +244,7 @@ impl Stage {
         let foot_at = inner(bottom, last, 0);
         if !chat {
             let body = inner(area, top, if area.height > 6 { 2 } else { 1 });
-            let mut page = match scene.nav.tool_panel {
-                Some(at) if scene.nav.screen == Screen::Chat => pages::steps(scene, at, cols),
-                _ => pages::page(scene, cols, palette),
-            };
+            let mut page = pages::page(scene, cols, palette);
             let keys = std::mem::take(&mut page.keys);
             let typing = page.typing;
             let rows = pages::fit(&mut page, scene.nav.screen, usize::from(body.height));
@@ -271,9 +277,7 @@ impl Stage {
             let text = Rect { x: rule.x + 2, width: side_cols as u16 - 4, ..body };
             let rules = vec![row([t("\u{2502}").ink(Ink::Faint)]); usize::from(body.height)];
             paint(&rules, rule, buffer, palette, &mut self.frame.marks);
-            let files = self.changed(scene).to_vec();
-            let rows = side::rows(scene, &files, usize::from(text.width), usize::from(text.height));
-            paint(&rows, text, buffer, palette, &mut self.frame.marks);
+            self.panel(scene, text, buffer, palette);
             self.frame.panes = vec![left, text];
             left
         } else {
@@ -281,7 +285,9 @@ impl Stage {
             body
         };
         self.conversation(scene, left, panel, buffer, palette);
-        let foot = editor::with(|e| dock::foot(scene, e, usize::from(foot_at.width)));
+        let foot = editor::with(|e| {
+            dock::foot(scene, e, shape == Shape::Beside, usize::from(foot_at.width))
+        });
         paint(&[foot], foot_at, buffer, palette, &mut self.frame.marks);
     }
 
@@ -296,8 +302,15 @@ impl Stage {
     ) {
         let (cols, height) = (usize::from(area.width), usize::from(area.height));
         // A row of the talk stays in sight over anything.
-        let mut dock =
-            editor::with(|e| dock::dock(scene, e, cols, height.saturating_sub(2).max(1), palette));
+        let most = height.saturating_sub(2).max(1);
+        // The panel says it all; without one it is a line above the box.
+        let here = scene.nav.screen == Screen::Chat
+            && scene.snap.side.is_none()
+            && (scene.snap.running || !scene.snap.history.is_empty());
+        let begun = scene.work.newest().is_some_and(|turn| turn.running) || !scene.snap.running;
+        let line = (here && begun && !panel && height >= 12)
+            .then(|| work_rows::line(&scene.work, cols, scene.spinner));
+        let mut dock = editor::with(|e| dock::dock(scene, e, cols, most, line.flatten(), palette));
         if dock.rows.len() > height {
             // Too short a window for all of it: what you type stays.
             let cut = dock.rows.len() - height;
@@ -313,6 +326,13 @@ impl Stage {
         let room = height - dock.rows.len();
         // One blank row between the talk and the box.
         let visible = room.saturating_sub(1);
+        if here && scene.desk.shape(panel) == Shape::Beside {
+            let at = Rect { height: visible as u16, ..area };
+            self.file_beside(scene, at, buffer, palette);
+            paint(&dock.rows, under, buffer, palette, &mut self.frame.marks);
+            self.typing(scene, dock.typing, area, dock_y);
+            return;
+        }
         let (total, tail) = self.talk(scene, cols, panel);
         let offset = crate::chat::laid_out(total, visible);
         let kept = self.talk.as_ref().map(|talk| talk.rows.as_slice()).unwrap_or_default();
@@ -339,7 +359,12 @@ impl Stage {
             paint(&[line], at, buffer, palette, &mut self.frame.marks);
         }
         paint(&dock.rows, under, buffer, palette, &mut self.frame.marks);
-        if let Some(typing) = dock.typing {
+        self.typing(scene, dock.typing, area, dock_y);
+    }
+
+    /// The caret of the message box under the conversation.
+    fn typing(&mut self, scene: &Scene, typing: Option<Typing>, area: Rect, dock_y: u16) {
+        if let Some(typing) = typing {
             let (caret, text) = typed(&typing, area, dock_y);
             let takes = scene.nav.screen == Screen::Chat || scene.nav.agent_live;
             self.frame.caret = takes.then_some(caret);
@@ -347,12 +372,179 @@ impl Stage {
         }
     }
 
+    /// The panel beside the conversation: the tabs, the list, and what the
+    /// session used.
+    fn panel(&mut self, scene: &Scene, area: Rect, buffer: &mut Buffer, palette: &Palette) {
+        let cols = usize::from(area.width);
+        let below = side::below(scene);
+        paint(
+            &[work_rows::tabs(&scene.work, &scene.desk, cols)],
+            area,
+            buffer,
+            palette,
+            &mut self.frame.marks,
+        );
+        self.list(scene, inner(area, 2, below.len() + 1), false, buffer, palette);
+        let at = inner(area, usize::from(area.height).saturating_sub(below.len()).max(2), 0);
+        paint(&below, at, buffer, palette, &mut self.frame.marks);
+    }
+
+    /// The steps or the files in `area`, which has a row above and one below
+    /// for how much is out of sight.
+    fn list(
+        &mut self,
+        scene: &Scene,
+        area: Rect,
+        cursor: bool,
+        buffer: &mut Buffer,
+        palette: &Palette,
+    ) {
+        let (cols, room) = (usize::from(area.width), usize::from(area.height));
+        let list = work_rows::list(&scene.work, &scene.desk, cols, scene.spinner);
+        let last = list.rows.len().saturating_sub(room);
+        let first = match (scene.desk.tab, scene.desk.steps_at) {
+            (Tab::Files, _) => scene.desk.files_at,
+            (Tab::Steps, First::Row(at)) => at,
+            (Tab::Steps, First::Cursor) => {
+                let on = |line: &work_rows::Line| {
+                    line.step().is_some() && line.step() == scene.desk.cursor.as_ref()
+                };
+                list.rows.iter().position(on).unwrap_or(0).saturating_sub(1)
+            }
+            (Tab::Steps, First::Follow) => list.focus.0.min(list.focus.1.saturating_sub(room)),
+        }
+        .min(last);
+        let total = list.rows.len();
+        self.frame.work.push(Place { area, file: false, first, total });
+        let mut rows: Vec<Row> = Vec::new();
+        let mut chosen = None;
+        for (at, line) in list.rows.into_iter().enumerate().skip(first).take(room) {
+            let on = cursor && line.step().is_some() && line.step() == scene.desk.cursor.as_ref();
+            if on && chosen.is_none() {
+                chosen = Some((at - first) as u16);
+            }
+            rows.push(if on { line.row.on(ink::Band::Pick) } else { line.row });
+        }
+        paint(&rows, area, buffer, palette, &mut self.frame.marks);
+        if let Some(y) = chosen.filter(|_| area.x >= 2) {
+            let at = Rect { x: area.x - 2, y: area.y + y, width: 2, height: 1 };
+            let mark = row([t("\u{276f}").gold().bold()]);
+            paint(&[mark], at, buffer, palette, &mut self.frame.marks);
+        }
+        self.out_of_sight(area, first, total, buffer, palette);
+    }
+
+    /// How many rows stand above and below `area`, on the rows beside it.
+    fn out_of_sight(
+        &mut self,
+        area: Rect,
+        first: usize,
+        total: usize,
+        buffer: &mut Buffer,
+        palette: &Palette,
+    ) {
+        let below = total.saturating_sub(first + usize::from(area.height));
+        let above =
+            (first > 0).then(|| (area.y.saturating_sub(1), format!("\u{2191} {first} more")));
+        let below = (below > 0).then(|| (area.bottom(), format!("\u{2193} {below} more")));
+        for (y, text) in above.into_iter().chain(below) {
+            let line = row([]).right([t(text).ink(Ink::Faint)]);
+            let at = Rect { y, height: 1, ..area };
+            paint(&[line], at, buffer, palette, &mut self.frame.marks);
+        }
+    }
+
+    /// The change of one file in `area`.
+    fn file(&mut self, scene: &Scene, area: Rect, buffer: &mut Buffer, palette: &Palette) {
+        let rows =
+            work_rows::file(&scene.work, &scene.desk, usize::from(area.width), scene.spinner);
+        let last = rows.len().saturating_sub(usize::from(area.height));
+        let first = scene.desk.file_at.min(last);
+        self.frame.work.push(Place { area, file: true, first, total: rows.len() });
+        paint(&rows[first..], area, buffer, palette, &mut self.frame.marks);
+        self.out_of_sight(area, first, rows.len(), buffer, palette);
+    }
+
+    /// A file in place of the conversation, with the panel beside it.
+    fn file_beside(&mut self, scene: &Scene, area: Rect, buffer: &mut Buffer, palette: &Palette) {
+        let back = row([t("\u{2039} Conversation").muted()]).pad(2);
+        let back = back.right([t("esc  ").ink(Ink::Faint)]).hit(UiAction::Work(WorkStep::Back));
+        paint(&[back], area, buffer, palette, &mut self.frame.marks);
+        let text = inner(area, 2, 0);
+        let text = Rect { x: text.x + 2, width: text.width.saturating_sub(4), ..text };
+        self.file(scene, text, buffer, palette);
+    }
+
+    /// The page behind Ctrl+T: the lists over the whole window, or a file.
+    fn work_page(&mut self, scene: &Scene, area: Rect, buffer: &mut Buffer, palette: &Palette) {
+        let desk = &scene.desk;
+        let text =
+            Rect { x: area.x + 2.min(area.width), width: area.width.saturating_sub(4), ..area };
+        let cols = usize::from(text.width);
+        let waits = matches!(scene.question, Some((_, Question::Approval | Question::Plan)));
+        let running = scene.snap.running;
+        let stand = match (waits, running) {
+            (true, _) => t("Waiting for you, in the chat").gold(),
+            (false, true) => t(format!("Working, {}", scene.elapsed)).muted(),
+            (false, false) => t(""),
+        };
+        // A short window keeps its rows for the list.
+        let tall = area.height >= 14;
+        let mut head: Vec<Row> = Vec::new();
+        if desk.file.is_some() {
+            let list = work::reading_list(&scene.work, desk);
+            let at = list.iter().position(|path| Some(path) == desk.file.as_ref());
+            let near = at.map(|at| format!("{} of {}", at + 1, list.len())).unwrap_or_default();
+            let back = match (desk.page, desk.tab) {
+                (false, _) => "\u{2039} Conversation",
+                (true, Tab::Steps) => "\u{2039} Steps",
+                (true, Tab::Files) => "\u{2039} Files",
+            };
+            let right = if waits { stand.clone() } else { t(near).muted() };
+            let back = row([t(back).muted()]).right([right]);
+            let back = if waits && cols < 48 { row([stand]) } else { back };
+            head.push(back.hit(UiAction::Work(WorkStep::Back)));
+        } else {
+            let title = row([t("What it did").bold()]);
+            // Too narrow for both: that someone waits for you comes first.
+            if waits && cols < 48 {
+                head.push(row([stand]));
+            } else {
+                head.push(title.right([stand]));
+            }
+            head.extend(tall.then(gap));
+            head.push(work_rows::tabs(&scene.work, desk, cols));
+        }
+        let mut caret = None;
+        if let Some((find, col)) = work_rows::find_row(desk, cols).filter(|_| desk.file.is_none()) {
+            head.push(gap());
+            caret = desk.finding.then_some((head.len(), col));
+            head.push(find);
+        }
+        let top = head.len();
+        paint(&head, text, buffer, palette, &mut self.frame.marks);
+        if let Some((y, x)) = caret {
+            let x = text.x.saturating_add(x as u16).min(text.right().saturating_sub(1));
+            self.frame.caret = Some(Position::new(x, text.y + y as u16));
+        }
+        let list = inner(text, top + 1, 2);
+        match desk.file {
+            Some(_) => self.file(scene, list, buffer, palette),
+            None => self.list(scene, list, true, buffer, palette),
+        }
+        self.frame.panes = vec![area];
+        let foot = inner(text, usize::from(text.height).saturating_sub(1), 0);
+        let keys = pages::foot(work_rows::keys(desk), usize::from(foot.width));
+        paint(&[keys], foot, buffer, palette, &mut self.frame.marks);
+    }
+
     /// The rows of the talk: how many in all, and the ones after the kept
     /// conversation.
     fn talk(&mut self, scene: &Scene, cols: usize, panel: bool) -> (usize, (Vec<Row>, Whole)) {
         let s = &scene.snap;
         let folder = scene.folder.as_deref();
-        let at = talk::At { cols, folder, panel, running: s.running, open: false };
+        let counts = &scene.work.counts;
+        let at = talk::At { cols, folder, panel, running: s.running, open: false, counts };
         let alone = |rows: Vec<Row>| (rows.len(), (rows, Whole::Tail));
         if scene.nav.screen == Screen::Agent {
             let log = |agent: &AgentRowView| {
@@ -386,7 +578,7 @@ impl Stage {
             return alone(talk::welcome(s, &scene.place, &at));
         }
         tail.extend(ending(scene, cols));
-        let key = (scene.rev, cols, panel, s.running);
+        let key = (scene.rev, cols, panel, s.running, scene.work.counts_rev);
         if self.talk.as_ref().is_none_or(|talk| talk.key != key) {
             self.talk = Some(Talk { key, rows: talk::history(&s.history, &at) });
         }
@@ -401,14 +593,9 @@ enum Whole {
     Tail,
 }
 
-/// Whether the side panel shows in a window of `cols`.
-fn panel_shown(scene: &Scene, cols: usize) -> bool {
-    let s = &scene.snap;
-    scene.nav.panel
-        && scene.nav.screen == Screen::Chat
-        && cols >= side::FROM
-        && s.side.is_none()
-        && !(s.history.is_empty() && s.live_tools.is_empty())
+/// Whether there is something for the side panel to show, and `cols` for it.
+fn panel_shown(s: &ViewModelSnapshot, cols: usize) -> bool {
+    cols >= side::FROM && s.side.is_none() && !(s.history.is_empty() && s.live_tools.is_empty())
 }
 
 /// How a turn ended: how long a longer one took, the error, or that you

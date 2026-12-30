@@ -509,7 +509,15 @@ fn placeholder(scene: &Scene) -> &'static str {
 }
 
 /// Notes, what is queued, the question or the menu, and the box.
-pub fn dock(scene: &Scene, e: &mut Editor, cols: usize, max: usize, palette: &Palette) -> Dock {
+/// `line` stands right above it, unless a menu does.
+pub fn dock(
+    scene: &Scene,
+    e: &mut Editor,
+    cols: usize,
+    max: usize,
+    line: Option<Row>,
+    palette: &Palette,
+) -> Dock {
     let s = &scene.snap;
     let mut out = Dock::default();
     let text = cols.saturating_sub(4).max(8);
@@ -567,7 +575,9 @@ pub fn dock(scene: &Scene, e: &mut Editor, cols: usize, max: usize, palette: &Pa
         }
     }
     let items = suggest::for_draft(e.text());
-    if chat && !scene.nav.slash_hidden && !items.names.is_empty() && e.search.is_none() {
+    let menu_shown =
+        chat && !scene.nav.slash_hidden && !items.names.is_empty() && e.search.is_none();
+    if menu_shown {
         out.add(menu(&items, &scene.nav, e.text(), cols));
     }
     // The box keeps three lines, and a part of the window is the talk's.
@@ -575,6 +585,7 @@ pub fn dock(scene: &Scene, e: &mut Editor, cols: usize, max: usize, palette: &Pa
     let half = if crate::picture::large() { max } else { max * 3 / 5 };
     let waiting = waiting::rows(&scene.staged, e, text, half.saturating_sub(used + 5));
     out.add(waiting.into_iter().map(|r| r.pad(2)).collect());
+    out.add(line.filter(|_| !menu_shown).into_iter().collect());
     let lines = max.saturating_sub(out.rows.len() + 2).max(1);
     let (rows, mut typing) = typing_box(e, placeholder(scene), cols, lines, false, palette);
     typing.y += out.rows.len();
@@ -589,8 +600,9 @@ fn note_lines(runs: Vec<Run>, cols: usize) -> Vec<Row> {
 }
 
 /// The bottom line: Teumi's badge, what is going on or the keys that matter
-/// now, and at the right edge the model and what it may do.
-pub fn foot(scene: &Scene, e: &Editor, cols: usize) -> Row {
+/// now, and at the right edge the model and what it may do. `file`: a file is
+/// open in place of the conversation.
+pub fn foot(scene: &Scene, e: &Editor, file: bool, cols: usize) -> Row {
     let s = &scene.snap;
     let narrow = cols < 84;
     let keys = |text: &str| vec![t(text).muted()];
@@ -613,7 +625,9 @@ pub fn foot(scene: &Scene, e: &Editor, cols: usize) -> Row {
         }
         runs
     } else if matches!(scene.question, Some((_, Question::Approval))) {
-        keys("enter says no and sends this   esc says no")
+        // With a file on show Esc closes that first.
+        let esc = if file { "closes the file" } else { "says no" };
+        keys(&format!("enter says no and sends this   esc {esc}"))
     } else if matches!(scene.question, Some((_, Question::Plan))) {
         keys("enter sends it as a change to the plan")
     } else if scene.menu {
@@ -639,13 +653,14 @@ pub fn foot(scene: &Scene, e: &Editor, cols: usize) -> Row {
             runs = vec![t(words::sentence(&s.running_label)).ink(Ink::Warn).bold()];
         }
         let helpers = scene.nav.helpers.iter().any(|row| row.agent.running);
+        let esc = if file { "closes the file" } else { "stops it" };
         let queue = match (e.is_empty(), narrow) {
             (_, true) => "",
             (true, _) if helpers => "   ctrl+a shows the helpers",
             (true, _) => "",
             (false, _) => "   alt+enter keeps it for after",
         };
-        runs.push(t(format!(", {}   esc stops it{queue}", scene.elapsed)).muted());
+        runs.push(t(format!(", {}   esc {esc}{queue}", scene.elapsed)).muted());
         runs
     } else if matches!(scene.question, Some((_, Question::Failed(_)))) && e.is_empty() {
         keys("\u{2191} \u{2193} choose   enter picks")
@@ -657,6 +672,8 @@ pub fn foot(scene: &Scene, e: &Editor, cols: usize) -> Row {
         keys("enter asks   esc goes back to the chat")
     } else if let Some(notice) = scene.notice.as_ref().filter(|_| e.is_empty()) {
         vec![t(notice).gold()]
+    } else if file {
+        keys("enter sends   pgup pgdn scroll the file   esc closes it")
     } else if narrow {
         keys("enter sends   / commands")
     } else if e.is_empty() {

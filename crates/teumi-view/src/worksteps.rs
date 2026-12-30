@@ -639,6 +639,23 @@ pub fn where_line(steps: &[Step]) -> String {
     }
 }
 
+/// The files that `steps` changed together, each once, how many there are at
+/// least, and whether that is all of them. The names may be fewer.
+pub fn changed_by(steps: &[Step]) -> (Vec<FileChange>, usize, bool) {
+    let mut files = Files::default();
+    let changing: Vec<&Step> = steps.iter().filter(|step| step.count > 0).collect();
+    let named = changing.iter().flat_map(|step| &step.changed);
+    named.for_each(|file| files.add(file));
+    let most = changing.iter().map(|step| step.count).max().unwrap_or(0);
+    let count = files.list.len().max(most);
+    let exact = match &changing[..] {
+        [one] => one.exact,
+        // Two that left names out may have left out the same ones.
+        many => many.iter().all(|step| step.changed.len() == step.count),
+    };
+    (files.list, count, exact)
+}
+
 /// The steps that changed `path`, counted from one.
 pub fn steps_of_file(path: &str, steps: &[Step]) -> Vec<usize> {
     let touched = |step: &Step| step.changed.iter().any(|file| same_file(&file.path, path));
@@ -653,7 +670,7 @@ pub fn steps_of_file(path: &str, steps: &[Step]) -> Vec<usize> {
 
 /// What a tool's call is to its step. The kinds are the ones an ACP client is
 /// told (teumi-cli `acp_steps::kind`), so both apps count the same.
-fn call_kind(tool: &str) -> CallKind {
+pub fn call_kind(tool: &str) -> CallKind {
     match tool {
         "bash" | "verify" | "diagnostics" | "interact" => CallKind::Run,
         "read" | "read_minified" => CallKind::Read,

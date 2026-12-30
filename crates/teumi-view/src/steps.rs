@@ -75,7 +75,7 @@ fn tried(name: &str) -> Option<&'static str> {
 }
 
 /// Whether the user said no to the call, which is no failure of it.
-pub(crate) fn refused(event: &ToolEvent) -> bool {
+pub fn refused(event: &ToolEvent) -> bool {
     event.is_error
         && event
             .output

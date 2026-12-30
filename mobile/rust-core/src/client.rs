@@ -399,6 +399,9 @@ struct CoreState {
     /// The last question for a turn's changed files: its frame, the turn and
     /// the caller's stamp of it. And the one for a file's lines.
     work_asked: Option<(u64, String, u64)>,
+    /// The question whose answer came last, and the turn it was about: the
+    /// server works on several at once, and an older one can take longer.
+    work_told: Option<(u64, String)>,
     file_asked: Option<u64>,
 }
 
@@ -2404,6 +2407,7 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
         creating,
         alerts,
         work_asked,
+        work_told,
         file_asked,
         ..
     } = &mut *st;
@@ -2476,7 +2480,7 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
             events,
             live,
         } => {
-            (*work_asked, *file_asked) = (None, None);
+            (*work_asked, *work_told, *file_asked) = (None, None, None);
             fold_snapshot(vm, fold, session_id, last_seq, &events, &live);
         }
         Payload::Event { event } => fold.fold_event(vm, event),
@@ -2655,7 +2659,14 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
             work,
             ..
         } => {
-            vm.work.work.insert(turn, Arc::from(work));
+            let id = frame.id.unwrap_or(u64::MAX);
+            let late = work_told
+                .as_ref()
+                .is_some_and(|(told, of)| *of == turn && id < *told);
+            if !late {
+                *work_told = Some((id, turn.clone()));
+                vm.work.work.insert(turn, Arc::from(work));
+            }
         }
         Payload::WorkFile {
             file, lines, more, ..
