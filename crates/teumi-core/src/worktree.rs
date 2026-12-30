@@ -124,16 +124,35 @@ async fn git_output(dir: &Path, args: &[&OsStr]) -> Result<std::process::Output,
     out.map_err(|e| e.to_string())
 }
 
+/// Run `git worktree add <args>`, which writes every file of the project. Git
+/// writes them one by one unless told otherwise; `checkout.workers=0` has it
+/// use every core (it still writes a small project alone). A number the user
+/// set in their own git config stands.
+async fn add(main: &Path, args: &[&OsStr]) -> Result<(), String> {
+    let set = git_output(main, &["config", "--get", WORKERS].map(OsStr::new)).await;
+    let all_cores = format!("{WORKERS}=0");
+    let mut command: Vec<&OsStr> = Vec::new();
+    if !set.is_ok_and(|out| out.status.success()) {
+        command.extend(["-c", &all_cores].map(OsStr::new));
+    }
+    command.extend(["worktree", "add"].map(OsStr::new));
+    command.extend(args);
+    in_turn(main, &command).await
+}
+
+/// How many processes write the files of a checkout (git's own setting).
+const WORKERS: &str = "checkout.workers";
+
 /// Create a worktree of `main`'s HEAD at `path`. The error is git's stderr (or
 /// the spawn error).
 pub async fn create(main: &Path, path: &Path) -> Result<(), String> {
-    in_turn(main, &["worktree".as_ref(), "add".as_ref(), path.as_ref()]).await
+    add(main, &[path.as_ref()]).await
 }
 
 /// Create a worktree of commit `at` at `path`, on no branch.
 pub async fn create_detached(main: &Path, path: &Path, at: &str) -> Result<(), String> {
-    let add = ["worktree", "add", "--detach", "--quiet"].map(OsStr::new);
-    in_turn(main, &[&add[..], &[path.as_ref(), at.as_ref()]].concat()).await
+    let quiet = ["--detach", "--quiet"].map(OsStr::new);
+    add(main, &[&quiet[..], &[path.as_ref(), at.as_ref()]].concat()).await
 }
 
 /// Force-remove a worktree. Best effort: a worktree that cannot be removed is
@@ -572,13 +591,7 @@ pub async fn create_on_branch(
     // Two steps, each of which can be run again: `worktree add -b` makes the
     // branch before it reads the other worktrees, and would then find its own.
     in_turn(main, &["branch", branch, at].map(OsStr::new)).await?;
-    let add = [
-        OsStr::new("worktree"),
-        "add".as_ref(),
-        path.as_ref(),
-        branch.as_ref(),
-    ];
-    let added = in_turn(main, &add).await;
+    let added = add(main, &[path.as_ref(), branch.as_ref()]).await;
     if added.is_err() {
         let _ = in_turn(main, &["branch", "-D", branch].map(OsStr::new)).await;
     }
@@ -980,5 +993,47 @@ mod tests {
         assert_eq!(folder_in(&tree, &repo), tree);
         assert_eq!(folder_in(&tree, &repo.join("app/new")), tree, "not in it");
         assert_eq!(folder_in(&tree, dir.path()), tree, "no repository");
+    }
+
+    /// Git tells a hook the settings it runs under, so the hook can say how
+    /// many workers write the files.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_checkout_uses_every_core_unless_the_user_chose_a_number() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| assert!(git_sync(&repo, args), "git {args:?}");
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "core.hooksPath", ".git/hooks"]);
+        git(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--no-verify",
+            "-m",
+            "first",
+        ]);
+        let (hooks, said) = (repo.join(".git/hooks"), dir.path().join("said"));
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("post-checkout");
+        let script = format!(
+            "#!/bin/sh\ngit config --get {WORKERS} >'{}'\n",
+            said.display()
+        );
+        std::fs::write(&hook, script).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let workers = || std::fs::read_to_string(&said).unwrap().trim().to_string();
+
+        create(&repo, &dir.path().join("one")).await.unwrap();
+        assert_eq!(workers(), "0");
+        git(&["config", WORKERS, "3"]);
+        create_detached(&repo, &dir.path().join("two"), "HEAD")
+            .await
+            .unwrap();
+        assert_eq!(workers(), "3");
     }
 }
