@@ -135,6 +135,7 @@ What each run showed:
 | Run commands of one turn side by side (#157, #159) | Run 5: 8.0 minutes in line (scc 4.1, scriggo 3.4, wasmi 0.5). omp starts all calls of a turn at once | **Not shown.** In scripted turns 10 s became 5 s, and 11 s became 6 s. In run 6 it happened once and saved about 17 s; the model marked 2 of 305 calls. No wrong mark |
 | Log the real time of a call that writes a file and then runs commands (#158) | Run 5: 1.2 minutes in wasmi were logged as 0 | Fixes the log, not the speed |
 | Say to look before waiting on a silent build again (#158) | Run 5: four waits of 185 s on hung builds in vitest, at most half of them avoidable (estimate) | Not tested on a hung build: vitest is not in run 6. On a healthy suite the model waited again without looking |
+| Let `wait bg1` have commands after it, and let a silent command take as long as the same one took before in the session | Run 6: `wait bg1; cat ...` went to the shell, which knows no `bg1` and went on at once; one healthy suite of 12 minutes took four waits | Not run yet |
 | Read the history from the cache when compacting, keep the user's own words (#145) | Run 2: 843k tokens of summary calls with nothing from the cache. Run 1: the lost wording above | Never used since: nothing has compacted |
 | Ask the model to write down what it settles (#152) | Run 4: scriggo planned at length and wrote none of it down | Not measured |
 
@@ -157,7 +158,6 @@ which #136, #141 and #142 fixed.
 ### Open
 
 - **Long test suites run again and again** are the largest gap left: 13 minutes more commands than omp in run 5 and 27 in run 6, on scriggo alone.
-- **Waiting for a background command** works only as `wait bg1` alone, not with other commands after it, and comes back every 3 minutes when the command is silent.
 - **Side by side** needs several rounds of a task that has long commands in one turn, such as scc, before anyone can say what it is worth.
 
 ### What makes the numbers unreliable
