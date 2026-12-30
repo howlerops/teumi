@@ -19,6 +19,7 @@ teumi doctor
 ## It stopped in the middle
 
 - **The provider said no:** type `/retry` to go on. For a rate limit, `/schedule reset` goes on when it ends.
+- **Teumi itself crashed:** the window starts it again and goes on with the job. After two tries that got nowhere it waits for you: type `/retry`, or `/autoretry off` if you'd rather always decide yourself.
 - **It reached a limit:** say "go on". Limits are there so a job can't run away with your money.
 - **A command is stuck:** Esc stops the job. `/tasks` lists background commands, and `x` stops one.
 
