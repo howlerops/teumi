@@ -720,7 +720,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   |---|---|
   | `/model opus`, Alt+P or F3 | switch this session's model by any part of its name; the picker opens when several match (Shift+S there saves a default) |
   | `/compact [focus]` | compact now; the focus says what the summary keeps in detail |
-  | `/retry` | go on with the last turn after it failed or was interrupted |
+  | `/retry` | go on with the last turn after it failed or was interrupted. In the terminal, Enter in an empty message box does the same after a turn that did not finish, unless you stopped it |
   | `/copy`, `/copy code` | the last answer, or its last code block, to the clipboard (over SSH through the terminal) |
   | `/export [file]` | save the session as Markdown; also `teumi sessions export <id>` |
   | `/rename <title>`, `/pin` | name the session; keep it at the top of the list (`p` there) and out of `sessions vacuum` |
@@ -765,6 +765,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/feedback <text>` | tell Teumi's makers. It looks for issues on GitHub that say the same, shows exactly what would be posted, and posts nothing until you pick: add it to one of them, or open a new one. Uses your `gh` sign-in, else your browser |
   | `/voice` or F4 | terminal only: say your message. F4 listens, F4 again writes it into the message box, unsent; Esc drops it. Speech is recognized on your own computer: `brew install sox whisper-cpp`, then `/voice setup` once. [More](app/README.md) |
   | `/panel on\|off` | terminal only: the side panel beside the chat, when the window has 110 columns or more; also a row in Settings |
+  | `/autoretry on\|off` | terminal only: when Teumi's server crashes in a turn, the window starts it again and goes on with the turn by itself. On by default. It goes on at most twice without a finished step, and never after you pressed Esc |
   | `/alerts on\|off` | terminal only: a desktop notification or the bell when a turn ends or needs you while you are in another window |
 
   The web bundle needs the NSH CLI (0.6.0), the wasm32 target and wasm-bindgen CLI 0.2.130:

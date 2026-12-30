@@ -912,6 +912,18 @@ impl RemoteClient {
         }
     }
 
+    /// The snapshots this client got so far. A shell that waits for the state
+    /// of a server that is new waits for the next one.
+    pub fn snapshots(&self) -> u64 {
+        self.shared.state.lock().unwrap().vm.snapshots
+    }
+
+    /// Whether going on with a cut-off turn is up to the user by now: it was
+    /// tried twice without a finished step, or five times in all.
+    pub fn went_on_enough(&self) -> bool {
+        self.shared.state.lock().unwrap().vm.went_on_enough
+    }
+
     /// `/pin`: pin the attached session, or unpin it when it is pinned.
     pub fn toggle_pin(&self) -> Result<(), ClientError> {
         let session_id = self.require_session()?;

@@ -189,15 +189,39 @@ fn decode_form(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// What becomes of a server that the app runs itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerNews {
+    /// It stopped; the app starts it again. `crashed`: nobody asked it to.
+    Down { crashed: bool },
+    /// It answers again.
+    Up,
+    /// It stays off, for this reason.
+    Gone(String),
+}
+
 /// Flags the driver raises for the terminal host, shared between the two.
 #[derive(Debug, Default)]
 pub struct Status {
     reconnecting: AtomicBool,
     fatal: Mutex<Option<String>>,
     note: Mutex<String>,
+    /// What the host tells the driver of the app's own server.
+    server: Mutex<Vec<ServerNews>>,
 }
 
 impl Status {
+    /// Tells the driver what became of the app's own server.
+    pub fn tell(&self, news: ServerNews) {
+        if let Ok(mut server) = self.server.lock() {
+            server.push(news);
+        }
+    }
+
+    fn server_news(&self) -> Vec<ServerNews> {
+        self.server.lock().map(|mut news| std::mem::take(&mut *news)).unwrap_or_default()
+    }
+
     /// True while the connection is down and the driver is retrying.
     pub fn reconnecting(&self) -> bool {
         self.reconnecting.load(Ordering::SeqCst)
@@ -325,6 +349,18 @@ enum Stage {
     Listing(Instant),
 }
 
+/// What the driver takes to a server that was started again: that one knows
+/// the session's log and nothing else of it.
+struct Again {
+    session: Uuid,
+    /// The snapshots seen before: the next one is the new server's.
+    snapshots: u64,
+    /// The settings changed in the session.
+    changes: Vec<ConfigPatch>,
+    /// The server died in a turn, which goes on.
+    turn: bool,
+}
+
 /// The driver: one client, its connection and attach state, and the last
 /// snapshot sent.
 pub struct Driver {
@@ -366,6 +402,14 @@ pub struct Driver {
     session_asked: bool,
     /// The file name `/export` was given, until the export arrives.
     export_to: Option<String>,
+    /// A turn runs that the user did not stop, by the last state of a
+    /// connection that was up.
+    at_work: bool,
+    /// The user stopped the running turn.
+    stopped: bool,
+    again: Option<Again>,
+    /// Why the app's own server stays off: nothing to reconnect to.
+    gone: Option<String>,
 }
 
 impl Driver {
@@ -403,6 +447,10 @@ impl Driver {
                 held: Vec::new(),
                 session_asked: false,
                 export_to: None,
+                at_work: false,
+                stopped: false,
+                again: None,
+                gone: None,
             }),
             Err(e) => {
                 let _ = out.send(ViewModelSnapshot {
@@ -429,6 +477,12 @@ impl Driver {
                 Ok(action) => {
                     if let UiAction::Export(target) = &action {
                         self.export_to = target.clone();
+                    }
+                    if action == UiAction::Interrupt {
+                        (self.stopped, self.at_work) = (true, false);
+                        if let Some(again) = &mut self.again {
+                            again.turn = false;
+                        }
                     }
                     apply(&self.client, action);
                 }
@@ -469,6 +523,13 @@ impl Driver {
         if state.session_id.is_some() {
             self.resume = state.session_id;
         }
+        if state.connection == ConnectionState::Connected && self.again.is_none() {
+            self.stopped &= state.running;
+            self.at_work = state.running && !self.stopped;
+        }
+        for news in self.status.server_news() {
+            self.hear(news, &state);
+        }
         match state.connection {
             ConnectionState::Connected => {
                 self.status.reconnecting.store(false, Ordering::SeqCst);
@@ -505,7 +566,12 @@ impl Driver {
                 let due = *self
                     .retry_at
                     .get_or_insert_with(|| Instant::now() + retry_delay(self.attempts));
-                if !ticketed && Instant::now() >= due {
+                if let Some(reason) = &self.gone {
+                    // Over what the last try to connect said.
+                    if state.last_error.as_ref() != Some(reason) {
+                        self.client.note_local_error(reason);
+                    }
+                } else if !ticketed && Instant::now() >= due {
                     self.retry_at = None;
                     self.attempts = self.attempts.saturating_add(1);
                     self.reconnect();
@@ -546,6 +612,7 @@ impl Driver {
                 }
             }
         }
+        self.go_on();
         self.run_held(&state);
         let state = self.state();
         let label = self.label(retrying_label(&state.connection, self.status.reconnecting()));
@@ -562,6 +629,64 @@ impl Driver {
             }
         }
         true
+    }
+
+    /// The app's own server stopped, runs again or stays off.
+    fn hear(&mut self, news: ServerNews, state: &ViewModelSnapshot) {
+        trace(format!("server {news:?} at_work={}", self.at_work));
+        match news {
+            ServerNews::Down { crashed } => {
+                let Some(session) = self.resume else { return };
+                let mut changes = state.config_changes.clone();
+                // It died before it got them.
+                if let Some(earlier) = self.again.take().filter(|a| a.session == session) {
+                    self.at_work |= earlier.turn;
+                    changes = earlier.changes;
+                }
+                self.again = Some(Again {
+                    session,
+                    snapshots: self.client.snapshots(),
+                    changes,
+                    turn: crashed && std::mem::take(&mut self.at_work),
+                });
+            }
+            ServerNews::Up => {
+                self.attempts = 0;
+                self.retry_at = Some(Instant::now());
+            }
+            ServerNews::Gone(reason) => {
+                self.again = None;
+                self.gone = Some(reason);
+            }
+        }
+    }
+
+    /// Once the session is open on the server that was started again: its
+    /// settings, and then the turn that was cut off.
+    fn go_on(&mut self) {
+        let snapshots = self.client.snapshots();
+        let Some(again) = self.again.take_if(|again| again.snapshots != snapshots) else {
+            return;
+        };
+        let state = self.state();
+        if state.session_id != Some(again.session) {
+            return;
+        }
+        for patch in again.changes {
+            if let Err(error) = self.client.set_config(patch) {
+                self.client.note_local_error(error.to_string());
+            }
+        }
+        if state.running || state.turn_finished != Some(false) {
+            self.client.note_local(BACK);
+        } else if !again.turn || !goes_on() {
+            self.client.note_local(BACK_TURN_WAITS);
+        } else if self.client.went_on_enough() {
+            self.client.note_local_error(BACK_TOO_OFTEN);
+        } else {
+            self.client.note_local(BACK_GOES_ON);
+            apply(&self.client, UiAction::Retry);
+        }
     }
 
     /// The client's state, copied again only when it changed since the last
@@ -851,6 +976,10 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::PinSession(id, pinned) => client.update_session(id, None, Some(pinned)),
         UiAction::Alerts(on) => {
             client.note_local(set_alerts(on));
+            Ok(())
+        }
+        UiAction::Autoretry(on) => {
+            client.note_local(set_autoretry(on));
             Ok(())
         }
         UiAction::Statusline(command) => {
@@ -1166,27 +1295,70 @@ fn set_statusline(_command: &str) -> String {
 /// `/alerts [on|off]` on the terminal: saves the choice; returns the note.
 fn set_alerts(on: Option<bool>) -> String {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        use crate::outbox::{alerts_on, ALERTS_KEY};
-        let path = crate::theme::FileStore::default_path();
-        if let (Some(on), Some(path)) = (on, &path) {
-            let word = if on { "on" } else { "off" };
-            if let Err(reason) = crate::prefs::set(path, ALERTS_KEY, word) {
-                return format!("could not save the setting: {reason}");
+    return set_switch(crate::outbox::ALERTS_KEY, on).map_or_else(
+        |reason| reason,
+        |on| match on {
+            true => {
+                "alerts are on: a notification or the bell while you are in another window".into()
             }
-        }
-        if alerts_on(path.as_deref()) {
-            "alerts are on: a notification or the bell while you are in another window".into()
-        } else {
-            "alerts are off".into()
-        }
-    }
+            false => "alerts are off".into(),
+        },
+    );
     #[cfg(target_arch = "wasm32")]
     {
         let _ = on;
         String::new()
     }
 }
+
+/// `/autoretry [on|off]` on the terminal: saves the choice; returns the note.
+fn set_autoretry(on: Option<bool>) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    return set_switch(AUTORETRY_KEY, on).map_or_else(
+        |reason| reason,
+        |on| match on {
+            true => "autoretry is on: a turn goes on by itself when Teumi's server crashed".into(),
+            false => "autoretry is off: after a crash the turn waits for /retry".into(),
+        },
+    );
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = on;
+        String::new()
+    }
+}
+
+/// Saves one of the terminal's own settings that are on by default (`None`:
+/// only reads it). Returns what it is, or why it was not saved.
+#[cfg(not(target_arch = "wasm32"))]
+fn set_switch(key: &str, on: Option<bool>) -> Result<bool, String> {
+    let path = crate::theme::FileStore::default_path();
+    if let (Some(on), Some(path)) = (on, &path) {
+        crate::prefs::set(path, key, if on { "on" } else { "off" })
+            .map_err(|reason| format!("could not save the setting: {reason}"))?;
+    }
+    Ok(crate::prefs::is_on(path.as_deref(), key))
+}
+
+/// Whether a turn goes on by itself after a crash of the app's own server.
+fn goes_on() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return crate::prefs::is_on(crate::theme::FileStore::default_path().as_deref(), AUTORETRY_KEY);
+    #[cfg(target_arch = "wasm32")]
+    false
+}
+
+/// The setting of `/autoretry` in `app.toml`.
+#[cfg(not(target_arch = "wasm32"))]
+const AUTORETRY_KEY: &str = "autoretry";
+
+/// What the window says when its server was started again.
+const BACK: &str = "Teumi's server stopped and was started again";
+const BACK_GOES_ON: &str = "Teumi's server crashed and was started again: the turn goes on";
+const BACK_TURN_WAITS: &str =
+    "Teumi's server stopped in the middle of the turn and was started again: /retry goes on";
+const BACK_TOO_OFTEN: &str = "Teumi's server crashed again in the same turn, so it waits for you: \
+                              /retry goes on, or send something else";
 
 /// The core's connect options for these live options (the LAN opt-in).
 fn connect_options(options: &LiveOptions) -> ConnectOptions {

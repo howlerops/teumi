@@ -288,6 +288,35 @@ fn slash_compact_sends_compact_instead_of_text() {
     assert_eq!(h.action(), Some(UiAction::Compact(String::new())));
 }
 
+/// Enter alone goes on with a turn that did not finish, but not with one that
+/// the user stopped, and a message is sent as ever.
+#[test]
+fn enter_goes_on_with_a_turn_that_did_not_finish() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    (snapshot.running, snapshot.turn_finished) = (false, Some(false));
+    h.push(&snapshot);
+    h.wait_for("the offer", None, |s| s.contains("Enter goes on from here."));
+    h.send(key("Enter"));
+    assert_eq!(h.action(), Some(UiAction::Retry));
+    h.type_text("something else");
+    h.wait_draft("something else");
+    h.send(key("Enter"));
+    assert_eq!(h.action(), Some(UiAction::Send("something else".into())));
+
+    drop(h);
+    let mut h = Harness::new();
+    (snapshot.running, snapshot.turn_finished) = (true, None);
+    h.push(&snapshot);
+    h.send(key("Escape"));
+    assert_eq!(h.action(), Some(UiAction::Interrupt));
+    (snapshot.running, snapshot.turn_finished) = (false, Some(false));
+    h.push(&snapshot);
+    h.wait_for("the end", None, |s| s.contains("/retry goes on from here."));
+    h.send(key("Enter"));
+    assert_eq!(h.action(), None);
+}
+
 #[test]
 fn y_approves_and_r_revises_a_pending_plan() {
     let mut h = Harness::new();
