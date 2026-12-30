@@ -593,6 +593,10 @@ pub struct ToolsConfig {
     /// redirect into a missing directory is refused with a one-line reason.
     /// Default `false`.
     pub preflight: Option<bool>,
+    /// Run the shell commands of one model turn at the same time, also when
+    /// they may write files. Commands that only look, check or test overlap
+    /// anyway. Default `false`: the others run one after another.
+    pub parallel_commands: Option<bool>,
     /// Byte cap for the output of a bash command that only prints workspace
     /// files (`cat a b c`, `sed -n 1,80p f`, `head`, `tail`, `nl`). Such
     /// output is never trimmed; past this cap it is cut at a file boundary

@@ -154,10 +154,22 @@ fn acp_initialize_session_prompt_and_streaming() {
         })
         .collect();
     assert!(!starts.is_empty(), "a tool call started: {updates:?}");
-    assert!(
-        starts.iter().zip(finishes.iter()).all(|(s, f)| s == f) && !finishes.is_empty(),
-        "each completion reuses its start id: starts={starts:?} finishes={finishes:?}"
-    );
+    // Calls that overlap may end in another order than they started in.
+    let (mut started, mut ended) = (starts.clone(), finishes.clone());
+    started.sort();
+    ended.sort();
+    assert_eq!(started, ended, "each completion reuses its start id");
+    for id in &starts {
+        let at = |wanted: &str| {
+            updates.iter().position(|u| {
+                kind(&u) == wanted
+                    && u.pointer("/params/update/toolCallId")
+                        .and_then(|v| v.as_str())
+                        == Some(id)
+            })
+        };
+        assert!(at("tool_call") < at("tool_call_update"), "{id} ended first");
+    }
     // The session cwd drove every tool: the mock's scripted write landed
     // in the editor's project dir (not the process launch dir).
     assert!(
