@@ -2022,3 +2022,63 @@ mod fork_lineage_tests {
         );
     }
 }
+
+/// Only to read the numbers in the log of the checks; goes before the merge.
+#[cfg(test)]
+mod flush_cost {
+    use std::io::Write as _;
+    use std::time::{Duration, Instant};
+
+    fn told(mut ms: Vec<f64>) -> String {
+        ms.sort_by(|a, b| a.total_cmp(b));
+        let at = |part: usize| ms[(ms.len() - 1) * part / 100];
+        format!(
+            "median {:.2} ms, worst {:.2} ms of {}",
+            at(50),
+            at(100),
+            ms.len()
+        )
+    }
+
+    #[test]
+    fn what_a_flush_costs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut log = std::fs::File::create(&path).unwrap();
+        let line = "x".repeat(2000);
+        let (mut flush, mut alone, mut beside) = (vec![], vec![], vec![]);
+        let ms = |at: Instant| at.elapsed().as_secs_f64() * 1e3;
+        for _ in 0..60 {
+            for _ in 0..50 {
+                let at = Instant::now();
+                log.write_all(line.as_bytes()).unwrap();
+                alone.push(ms(at));
+            }
+            let path = path.clone();
+            let flushing = std::thread::spawn(move || {
+                let at = Instant::now();
+                std::fs::File::open(path).unwrap().sync_data().unwrap();
+                ms(at)
+            });
+            loop {
+                let at = Instant::now();
+                log.write_all(line.as_bytes()).unwrap();
+                beside.push(ms(at));
+                if flushing.is_finished() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(300));
+            }
+            flush.push(flushing.join().unwrap());
+        }
+        // Past the capture of the test harness.
+        let mut out = std::io::stderr();
+        for (what, ms) in [
+            ("flush", flush),
+            ("append", alone),
+            ("append beside a flush", beside),
+        ] {
+            writeln!(out, "FLUSH-COST {what}: {}", told(ms)).unwrap();
+        }
+    }
+}
