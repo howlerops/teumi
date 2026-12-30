@@ -639,14 +639,7 @@ impl Tool for ReplaceTool {
                 continue;
             }
             if matches!(ctx.sandbox, teumi_core::SandboxPolicy::Off) {
-                let (text, path, root) = (
-                    file.edit.new_text.clone(),
-                    file.path.clone(),
-                    ctx.working_dir.clone(),
-                );
-                let _ =
-                    tokio::task::spawn_blocking(move || crate::lsp::did_write(&path, &text, &root))
-                        .await;
+                crate::lsp::did_write(&file.path, &file.edit.new_text, &ctx.working_dir);
             }
         }
         let mut report = render_report(&plan, true, &scope) + &gaps;

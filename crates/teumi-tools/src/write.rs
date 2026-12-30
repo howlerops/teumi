@@ -170,13 +170,7 @@ impl Tool for WriteTool {
         // D6: language servers run repo code outside the sandbox, so they
         // are not started while one is active.
         if matches!(ctx.sandbox, teumi_core::SandboxPolicy::Off) {
-            let lsp_path = path.clone();
-            let lsp_content = content.to_string();
-            let lsp_root = ctx.working_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::lsp::did_write(&lsp_path, &lsp_content, &lsp_root)
-            })
-            .await;
+            crate::lsp::did_write(&path, content, &ctx.working_dir);
         }
         Ok(ToolOutcome::ok(reduce_output(
             format!("wrote {} bytes to {}", content.len(), path.display()),

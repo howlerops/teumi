@@ -156,13 +156,7 @@ impl Tool for EditTool {
         // D6: language servers run repo code (build scripts, proc macros)
         // outside the sandbox, so they are not started while one is active.
         if matches!(ctx.sandbox, teumi_core::SandboxPolicy::Off) {
-            let updated_owned = updated.clone();
-            let lsp_path = path.clone();
-            let lsp_root = ctx.working_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::lsp::did_write(&lsp_path, &updated_owned, &lsp_root)
-            })
-            .await;
+            crate::lsp::did_write(&path, &updated, &ctx.working_dir);
         }
         // Diff rail (Phase 14, jcode pattern): the change surfaced in the
         // tool result itself, so the next turn (and the human) sees what
