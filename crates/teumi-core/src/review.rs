@@ -868,7 +868,7 @@ fn claims(tokens: &[String], phrases: &[Phrase]) -> bool {
 /// environment assignments and wrappers (`time`, `sudo`, `env`) removed.
 /// Segments split on `&&`, `||`, `;`, `|` and newlines; quoting is not
 /// parsed, which is fine for the leading words this module inspects.
-fn command_segments(command: &str) -> Vec<Vec<&str>> {
+pub(crate) fn command_segments(command: &str) -> Vec<Vec<&str>> {
     command
         .split(['\n', ';', '|', '&'])
         .map(|segment| {
@@ -892,12 +892,12 @@ fn command_segments(command: &str) -> Vec<Vec<&str>> {
 }
 
 /// The program name of a word: `./node_modules/.bin/jest` -> `jest`.
-fn program(word: &str) -> &str {
+pub(crate) fn program(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
 /// Whether one segment runs a test suite.
-fn segment_runs_tests(words: &[&str]) -> bool {
+pub(crate) fn segment_runs_tests(words: &[&str]) -> bool {
     let Some(first) = words.first().map(|w| program(w)) else {
         return false;
     };
@@ -942,7 +942,7 @@ fn segment_runs_tests(words: &[&str]) -> bool {
 
 /// Whether one segment runs a build, typecheck or lint (a check short of
 /// tests).
-fn segment_runs_build(words: &[&str]) -> bool {
+pub(crate) fn segment_runs_build(words: &[&str]) -> bool {
     let Some(first) = words.first().map(|w| program(w)) else {
         return false;
     };
@@ -1090,6 +1090,19 @@ pub fn verification_passed(command: &str, output: &str, is_error: bool) -> bool 
     !is_error
 }
 
+/// The command without redirects that write no file: `2>&1`, `>/dev/null`.
+/// The `&` in one would else read as the end of a command.
+pub(crate) fn without_stream_plumbing(command: &str) -> String {
+    command
+        .replace("2>&1", "")
+        .replace("2>/dev/null", "")
+        .replace("&>/dev/null", "")
+        .replace(">/dev/null", "")
+        .replace("> /dev/null", "")
+        .replace("1>&2", "")
+        .replace(">&2", "")
+}
+
 /// Whether a bash command line may change files. `false` only when every
 /// shell segment is a plain reader (`ls`, `cat`, `grep`, read-only `git`
 /// ...), a shell no-op (`cd`, `export`), or a test/build/lint run, and no
@@ -1168,14 +1181,7 @@ pub fn bash_may_mutate(command: &str) -> bool {
         "describe",
         "shortlog",
     ];
-    let stripped = command
-        .replace("2>&1", "")
-        .replace("2>/dev/null", "")
-        .replace("&>/dev/null", "")
-        .replace(">/dev/null", "")
-        .replace("> /dev/null", "")
-        .replace("1>&2", "")
-        .replace(">&2", "");
+    let stripped = without_stream_plumbing(command);
     if stripped.contains('>') || stripped.contains("<<") || stripped.contains("tee ") {
         return true;
     }

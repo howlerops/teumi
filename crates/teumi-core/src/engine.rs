@@ -2881,9 +2881,11 @@ impl Engine {
     /// How a call may overlap with its neighbours (see [`parallel`]).
     /// Read-only calls overlap freely; `write`/`edit`/`edit_lines`, and a
     /// `replace` aimed at one file, overlap with calls on OTHER files.
-    /// Prompting calls, `bash`, `verify`, a directory-wide `replace` and any
-    /// mutation while a `pre_tool`/`post_tool` hook is configured (a hook
-    /// may assume one call at a time) run alone.
+    /// A shell command overlaps by what its words say it does (see
+    /// [`crate::shell_class`]). Prompting calls, other shell commands,
+    /// `verify`, a directory-wide `replace` and any shell command or mutation
+    /// while a `pre_tool`/`post_tool` hook is configured (a hook may assume
+    /// one call at a time) run alone.
     ///
     /// Resolving a path asks the file system. When that does not answer, the
     /// call runs on its own terms: a read overlaps, a mutation runs alone.
@@ -2902,6 +2904,17 @@ impl Engine {
             };
         }
         let hooked = self.config.hooks.pre_tool.is_some() || self.config.hooks.post_tool.is_some();
+        // Without an id its start and end are paired by name.
+        if name == "bash" && !hooked && !call.id.is_empty() {
+            let command = call.arguments.get("command").and_then(|c| c.as_str());
+            let background = call.arguments.get("background").and_then(|b| b.as_bool());
+            return match command {
+                // It returns at once, and `wait` may follow.
+                _ if background == Some(true) => CallClass::Barrier,
+                Some(command) => crate::shell_class::shell_class(command),
+                None => CallClass::Barrier,
+            };
+        }
         if hooked || !matches!(name, "write" | "edit" | "edit_lines" | "replace") {
             return CallClass::Barrier;
         }
@@ -3041,7 +3054,8 @@ impl Engine {
         )
         .await;
         let mut dispatched: Vec<(ToolOutcome, bool)> = Vec::with_capacity(tool_calls.len());
-        for (start, end) in parallel::plan_waves(&classes) {
+        let waves = parallel::plan_waves(&classes);
+        for &(start, end) in &waves {
             if end - start == 1 {
                 let result = self
                     .dispatch_tool_call(
@@ -3081,10 +3095,23 @@ impl Engine {
         // check sets it, a failing check clears it; a failing ad-hoc
         // command changes nothing.
         let mut delegate_ran = false;
-        for (call, (outcome, ran)) in tool_calls.iter().zip(&dispatched) {
+        for (at, (call, (outcome, ran))) in tool_calls.iter().zip(&dispatched).enumerate() {
             if !*ran {
                 continue;
             }
+            // A command that ran beside one that wrote files says nothing
+            // about the files as they are now.
+            let beside_a_write = || {
+                let wave = waves
+                    .iter()
+                    .find(|(start, end)| (*start..*end).contains(&at));
+                wave.is_some_and(|&(start, end)| {
+                    (start..end).any(|other| {
+                        let (outcome, ran) = &dispatched[other];
+                        other != at && *ran && call_mutates_files(&tool_calls[other], outcome)
+                    })
+                })
+            };
             if call.name == "delegate" && !outcome.is_error {
                 state.delegated_work = true;
                 delegate_ran = true;
@@ -3114,7 +3141,7 @@ impl Engine {
                                 command,
                                 &outcome.content,
                                 outcome.is_error,
-                            );
+                            ) && !beside_a_write();
                         }
                     }
                 }
@@ -9206,6 +9233,87 @@ mod tests {
         assert_eq!(summary.turns, 2, "one tool turn, one answer");
         let names: Vec<String> = log.lock().unwrap().iter().map(|(n, _)| n.clone()).collect();
         assert_eq!(names, ["read", "bash"]);
+    }
+
+    /// A `bash` that takes a moment and counts how many of it run at once.
+    #[derive(Default)]
+    struct CountingBash {
+        now: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Tool for CountingBash {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "bash".into(),
+                description: "counting stand-in".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        async fn execute(&self, args: serde_json::Value, _ctx: &ToolCtx) -> Result<ToolOutcome> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.now.fetch_add(1, SeqCst) + 1;
+            self.most.fetch_max(now, SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            self.now.fetch_sub(1, SeqCst);
+            Ok(ToolOutcome::ok(format!("ran {}", args["command"])))
+        }
+    }
+
+    /// How many of `commands`, called in one turn, ran at once, and the
+    /// results in the order the model reads them.
+    async fn at_once(config: EngineConfig, commands: &[&str]) -> (usize, Vec<String>) {
+        let bash = Arc::new(CountingBash::default());
+        let calls = commands.iter().enumerate().map(|(n, command)| ToolCall {
+            id: format!("c{n}"),
+            name: "bash".into(),
+            arguments: json!({"command": command}),
+        });
+        let batch = TurnResponse {
+            tool_calls: calls.collect(),
+            ..call("bash")
+        };
+        let tools = vec![Arc::clone(&bash) as Arc<dyn Tool>];
+        let engine = engine_over(vec![batch, text("done")], config, tools);
+        let id = engine.run_task("go").await.unwrap().session_id;
+        let results = engine.store.load(id).await.unwrap();
+        let results = results.into_iter().filter_map(|event| match event {
+            SessionEvent::ToolResult { outcome, .. } => Some(outcome.content),
+            _ => None,
+        });
+        let most = bash.most.load(std::sync::atomic::Ordering::SeqCst);
+        (most, results.collect())
+    }
+
+    #[tokio::test]
+    async fn commands_that_look_check_or_test_run_side_by_side() {
+        let looks = ["git status", "go vet ./...", "go test ./..."];
+        let (most, results) = at_once(approve_all_config(), &looks).await;
+        assert_eq!(most, 3);
+        let ran = looks.map(|command| format!("ran {}", json!(command)));
+        assert_eq!(results, ran, "results stay in call order");
+
+        // What may write, and a second test run, wait their turn.
+        let writes = ["./a.sh", "./b.sh", "python3 gen.py"];
+        assert_eq!(at_once(approve_all_config(), &writes).await.0, 1);
+        let tests = ["go test ./a", "go test ./b"];
+        assert_eq!(at_once(approve_all_config(), &tests).await.0, 1);
+
+        // With a hook, which may assume one call at a time, everything does.
+        let mut hooked = approve_all_config();
+        hooked.hooks.post_tool = Some("true".into());
+        assert_eq!(at_once(hooked, &looks).await.0, 1);
+
+        // Where the user is asked, one question at a time.
+        let (most, results) = at_once(ask_config(true), &looks).await;
+        assert_eq!((most, results), (1, ran.to_vec()));
+        let (most, results) = at_once(ask_config(false), &looks).await;
+        assert_eq!((most, results.len()), (0, 3), "each is turned down");
+
+        // What may write keeps its place between two that do not.
+        let mixed = ["go vet ./...", "./gen.sh", "go test ./..."];
+        assert_eq!(at_once(approve_all_config(), &mixed).await.0, 1);
     }
 
     #[tokio::test]

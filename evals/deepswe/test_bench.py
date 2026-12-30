@@ -376,6 +376,31 @@ print("--no-pair" if help_ else "".join("%-20s %-28s %s\\n" % (n, "starts with T
         self.assertEqual(bench.told([]), "")
         self.assertNotIn("{", bench.PROMPT.format(own="", shims="go", box="/b", task="x"))
 
+    def test_waits_shows_what_stood_in_line_and_no_command(self):
+        top = tempfile.mkdtemp(dir=TMP)
+        call = lambda n, cmd, **more: {"id": "c%d" % n, "name": "bash", "arguments": dict(command=cmd, **more)}
+        done = lambda n, secs, text: {"type": "tool_result", "call_id": "c%d" % n, "outcome": {"content": text, "meta": {"timing": {"wall_us": secs * 10 ** 6}}}}
+        teumi = [{"type": "task", "text": "The project is in the current folder. SECRET-TASK"},
+                 {"type": "message", "message": {"role": "assistant", "tool_calls": [call(1, "go test ./SECRET", timeout_ms=600000), call(2, "go vet ./... 2>&1")]}},
+                 done(1, 180, "still running, but silent for 180 s, with no CPU used for it on this computer; moved"), done(2, 60, "ok"),
+                 {"type": "message", "message": {"role": "user", "content": "[background command bg1 ended by a signal, after 308s] `SECRET`"}},
+                 {"type": "message", "message": {"role": "assistant", "tool_calls": [call(3, "./SECRET.sh"), call(4, "python3 SECRET.py")]}}, done(3, 60, ""), done(4, 120, "")]
+        said = lambda at, role, **more: {"type": "message", "timestamp": "2026-12-29T21:%s.000Z" % at, "message": dict(role=role, **more)}
+        omp = [said("00:00", "assistant", content=[{"type": "toolCall", "id": i, "name": "bash", "arguments": {"command": "go test ./" + i}} for i in "ab"]),
+               said("01:00", "toolResult", toolCallId="a", content=[]), said("02:00", "toolResult", toolCallId="b", content=[])]
+        for name, where, rows in (("teumi", "sessions/teumi", teumi), ("omp", "sessions", omp)):
+            run = os.path.join(top, "r1-one-" + name)
+            os.makedirs(os.path.join(run, where))
+            bench.write(os.path.join(run, where, "s.jsonl"), "".join(json.dumps(r) + "\n" for r in rows))
+            bench.write(os.path.join(run, "change.diff"), "diff --git a/x b/a_test.go\n+++ b/a_test.go\n+one\ndiff --git a/x b/a.go\n+two\n+three\n")
+        text = subprocess.run([sys.executable, "-I", os.path.join(HERE, "waits.py"), top], stdout=subprocess.PIPE, check=True, text=True).stdout
+        self.assertNotIn("SECRET", text)
+        self.assertIn("one-teumi: 4 calls in 2 turns | tool minutes: one by one 7.0, longest of each turn 5.0, with the new rule 6.0, with commands side by side 5.0", text)
+        self.assertIn("one-omp: 2 calls in 1 turns | tool minutes: one by one 3.0, longest of each turn 2.0", text)
+        self.assertIn("turn 1: test 180s (limit 600 s) given back after silence | check 60s", text)
+        self.assertIn("bg1 ended by a signal after 308 s, told in turn 1", text)
+        self.assertIn("lines added: tests 1, other 2", text)
+
     def test_no_secret_word_is_ever_written_down(self):
         source = bench.tail(os.path.join(HERE, "bench.py"), 10 ** 6)
         self.assertEqual(re.findall(r"environ(?:\.get\(|\[)[\"'][A-Z_]*(?:KEY|TOKEN)[A-Z_]*", source), [])

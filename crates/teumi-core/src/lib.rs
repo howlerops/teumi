@@ -54,6 +54,7 @@ pub mod rewind;
 pub mod rules;
 pub mod sandbox;
 pub mod secrets;
+mod shell_class;
 mod side;
 pub use side::NOTHING_TO_HAND_OVER;
 pub mod skills;

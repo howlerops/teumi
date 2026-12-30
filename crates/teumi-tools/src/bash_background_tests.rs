@@ -298,3 +298,119 @@ async fn healthy_work_elsewhere_is_not_called_a_hang_and_runs_to_its_end() {
     assert!(notices[0].text.contains("42 passed"), "{}", notices[0].text);
     jobs::forget(session);
 }
+
+/// An engine whose model calls these commands in one turn, with the real
+/// `bash`. `jest` and `eslint` are scripts in `dir`.
+#[cfg(unix)]
+fn one_turn(dir: &Path, jest: &str, eslint: &str, calls: &[Value]) -> Engine {
+    use std::os::unix::fs::PermissionsExt as _;
+    for (name, script) in [("jest", jest), ("eslint", eslint)] {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let calls = calls.iter().enumerate();
+    let calls = calls.map(|(n, args)| teumi_core::ToolCall {
+        id: format!("c{n}"),
+        name: "bash".into(),
+        arguments: args.clone(),
+    });
+    let answer = |text: &str, tool_calls, stop_reason| teumi_core::TurnResponse {
+        text: text.into(),
+        tool_calls,
+        usage: Default::default(),
+        stop_reason,
+        provider_blocks: Vec::new(),
+    };
+    let turn = answer("", calls.collect(), teumi_core::StopReason::ToolUse);
+    // Said twice where a command in the background ends after the first.
+    let done = answer("done", Vec::new(), teumi_core::StopReason::EndTurn);
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(BashTool));
+    let model = Arc::new(MockProvider::with_script(vec![turn, done.clone(), done]));
+    Engine {
+        selector: Arc::new(StaticSelector::new("m", "mock")),
+        providers: std::collections::HashMap::from([(
+            "mock".to_string(),
+            model as Arc<dyn teumi_core::ModelProvider>,
+        )]),
+        tools: Arc::new(tools),
+        store: Arc::new(InMemoryStore::default()),
+        config: EngineConfig {
+            working_dir: dir.to_path_buf(),
+            approvals: teumi_core::ApprovalPolicy {
+                mode: teumi_core::ApprovalMode::ApproveAll,
+                ..Default::default()
+            },
+            ..EngineConfig::default()
+        },
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopping_a_turn_kills_every_command_that_runs_side_by_side() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let script = |name: &str| format!("echo $$ > {name}.pid; sleep 60; touch {name}.survived");
+    let calls = [
+        json!({"command": "./eslint src"}),
+        json!({"command": "./jest"}),
+    ];
+    let engine = one_turn(&path, &script("jest"), &script("eslint"), &calls);
+    let run = tokio::spawn(async move { engine.run_task("go").await.map(|_| ()) });
+    let pid = |name: &str| {
+        let text = std::fs::read_to_string(path.join(format!("{name}.pid"))).ok()?;
+        text.trim().parse::<i32>().ok()
+    };
+    let mut both = None;
+    for _ in 0..200 {
+        both = pid("jest").zip(pid("eslint"));
+        if both.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (jest, eslint) = both.expect("both run at the same time");
+    run.abort();
+    assert!(run.await.unwrap_err().is_cancelled());
+    // SAFETY: signal 0 only asks whether the process is there.
+    let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+    for _ in 0..100 {
+        if !alive(jest) && !alive(eslint) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("a command outlived its turn");
+}
+
+/// One of two overlapping commands goes on in the background: the other one's
+/// result, the order and the message at the end are as ever.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_beside_another_can_move_to_the_background() {
+    let dir = tempdir().unwrap();
+    let calls = [
+        json!({"command": "./jest", "timeout_ms": 400}),
+        json!({"command": "./eslint src"}),
+        json!({"command": "echo late > made; cat made"}),
+    ];
+    let engine = one_turn(dir.path(), "sleep 1; echo tested", "echo linted", &calls);
+    let id = engine.run_task("go").await.unwrap().session_id;
+    let events = engine.store.load(id).await.unwrap();
+    let results: Vec<ToolOutcome> = events
+        .iter()
+        .filter_map(|event| match event {
+            teumi_core::SessionEvent::ToolResult { outcome, .. } => Some(outcome.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 3);
+    let first = &results[0];
+    assert!(first.content.contains("moved to the background as bg1"));
+    assert_eq!(first.meta.as_ref().unwrap()["job"], "bg1");
+    assert!(results[1].content.starts_with("linted"), "{results:?}");
+    assert!(results[2].content.contains("late"), "{results:?}");
+    jobs::forget(id);
+}
