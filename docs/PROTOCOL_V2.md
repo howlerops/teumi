@@ -78,6 +78,12 @@ Engine: `EngineConfig.steer: Option<Arc<SteerInbox>>`. Injected messages
 persist as `SessionEvent::Task { text }`, so replay shows them as task
 echoes in order. An interrupt clears pending steers but keeps the queue.
 
+What waits is saved with the session (`<id>.waiting.json`: a JSON list, no file
+when nothing waits): the steers no turn has taken yet, then the queue. A
+session that is opened again, after a crash or after its window was closed, has
+them all in its queue. Nothing starts by itself: they wait there as after an
+interrupt.
+
 UI effect: `Steered` shows the text as a pending task echo (dim) until its
 persisted `Task` event arrives. `QueueChanged` replaces the queue chips
 above the composer. Composer semantics in every client: submit while
