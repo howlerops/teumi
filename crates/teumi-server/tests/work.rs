@@ -143,7 +143,7 @@ async fn each_step_has_its_own_part_of_a_file_and_the_session_the_whole() {
 
     done(&mut client, session, "and the rest").await;
     let work = ask(&mut client, session, None).await;
-    assert_eq!(work.turn.files, 1, "one is no text: {work:?}");
+    assert_eq!(work.turn.files, 2, "also the one that is no text: {work:?}");
     assert_eq!(work.steps.len(), 1);
     let rest = &work.steps[0].list.files;
     assert_eq!((rest[0].path.as_str(), rest[0].first), ("Cargo.toml", true));

@@ -15,8 +15,8 @@ use teumi_core::{Role, SessionEvent, SessionId};
 use teumi_protocol::Payload;
 use teumi_types::ToolCall;
 use teumi_view::filekinds::{
-    changed_lines, list_change, sort_change, FileList, FileParts, Shared, StepFiles, Totals, Work,
-    WorkFile, WorkLine,
+    changed_lines, list_change, FileList, FileParts, Shared, StepFiles, Totals, Work, WorkFile,
+    WorkLine,
 };
 use teumi_view::worksteps::Turns;
 use teumi_view::ToolEvent;
@@ -263,12 +263,8 @@ fn work_of(events: &[SessionEvent], stories: &[FileStory], asked: Option<&str>) 
     let Some(turn) = turns.into_iter().rev().find(has) else {
         return work;
     };
-    let (files, sorted) = sort_change(&parts(stories, |at| turn.contains(&at)));
-    let listed = files
-        .iter()
-        .enumerate()
-        .map(|(at, file)| WorkFile::of(file, sorted.kinds[at], sorted.first[at]));
-    work.turn = Totals::of(&listed.collect::<Vec<_>>());
+    let (files, _) = list_change(&parts(stories, |at| turn.contains(&at)));
+    work.turn = Totals::of(&files);
 
     let (owners, open) = owners(events, turn.clone());
     // As the client has them: the calls that go on are not in the log yet.
