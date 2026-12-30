@@ -14,6 +14,7 @@ use crate::fsguard;
 use crate::hooks;
 use crate::instruction_guard::{By, Change, Guard, Seen, Watch};
 use crate::instructions::ProposedWrite;
+use crate::leftover;
 use crate::other_agents;
 use crate::parallel::{self, CallClass};
 use crate::permissions::{RuleEffect, RuleSet, Verdict};
@@ -1727,15 +1728,20 @@ impl Engine {
         // The run's starting plan comes from the same (rewound) events the
         // transcript was rebuilt from (the prune never touches a plan).
         let initial_plan = latest_plan(sliced).filter(|items| !items.is_empty());
-        self.store
-            .append(
-                session_id,
-                &SessionEvent::Task {
-                    text: task.to_string(),
-                    attachments: attachments.clone(),
-                },
-            )
-            .await?;
+        let mut asked = Vec::new();
+        if let Some(notice) = leftover::notice(&leftover::leftovers(&events)) {
+            let message = Message::user(notice);
+            transcript.push(message.clone());
+            asked.push(SessionEvent::Message {
+                parent_id: None,
+                message,
+            });
+        }
+        asked.push(SessionEvent::Task {
+            text: task.to_string(),
+            attachments: attachments.clone(),
+        });
+        self.store.append_batch(session_id, &asked).await?;
         transcript.push(Message::user_with_attachments(task, attachments));
         self.run_loop(session_id, task, transcript, initial_plan)
             .await
@@ -7082,6 +7088,7 @@ fn events_to_messages<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
             SessionEvent::Progress { .. }
             | SessionEvent::ToolStarted { .. }
             | SessionEvent::Steered {}
+            | SessionEvent::CommandStarted { .. }
             | SessionEvent::Changes { .. } => {}
             // Already applied to the results (`context_use::without_dropped`).
             SessionEvent::OutputDropped { .. } => {}
