@@ -230,6 +230,7 @@ struct SessionRecord {
 #[derive(Default)]
 pub struct InMemoryStore {
     sessions: Mutex<HashMap<SessionId, SessionRecord>>,
+    waiting: Mutex<HashMap<SessionId, Vec<String>>>,
 }
 
 impl InMemoryStore {
@@ -287,6 +288,15 @@ impl SessionStore for InMemoryStore {
             record.meta.approval_mode =
                 (mode != crate::ApprovalMode::ApproveAll).then(|| mode.word().to_string());
         }
+        Ok(())
+    }
+
+    fn saved_waiting(&self, id: SessionId) -> Vec<String> {
+        lock(&self.waiting).get(&id).cloned().unwrap_or_default()
+    }
+
+    fn save_waiting(&self, id: SessionId, messages: &[String]) -> Result<()> {
+        lock(&self.waiting).insert(id, messages.to_vec());
         Ok(())
     }
 
