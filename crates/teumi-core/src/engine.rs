@@ -2911,9 +2911,7 @@ impl Engine {
             return match command {
                 // It returns at once, and `wait` may follow.
                 _ if background == Some(true) => CallClass::Barrier,
-                Some(command) => {
-                    crate::shell_class::shell_class(command, self.config.parallel_commands)
-                }
+                Some(command) => crate::shell_class::shell_class(command),
                 None => CallClass::Barrier,
             };
         }
@@ -9306,24 +9304,16 @@ mod tests {
         let mut hooked = approve_all_config();
         hooked.hooks.post_tool = Some("true".into());
         assert_eq!(at_once(hooked, &looks).await.0, 1);
-    }
 
-    #[tokio::test]
-    async fn parallel_commands_lets_scripts_and_test_runs_overlap() {
-        let config = || EngineConfig {
-            parallel_commands: true,
-            ..approve_all_config()
-        };
-        let long = ["./a.sh", "go test ./a", "go test ./b"];
-        assert_eq!(at_once(config(), &long).await.0, 3);
-        let prepares = ["mkdir -p out", "go build -o out/a .", "git add ."];
-        assert_eq!(at_once(config(), &prepares).await.0, 1);
         // Where the user is asked, one question at a time.
-        let asks = EngineConfig {
-            parallel_commands: true,
-            ..ask_config(true)
-        };
-        assert_eq!(at_once(asks, &long).await.0, 1);
+        let (most, results) = at_once(ask_config(true), &looks).await;
+        assert_eq!((most, results), (1, ran.to_vec()));
+        let (most, results) = at_once(ask_config(false), &looks).await;
+        assert_eq!((most, results.len()), (0, 3), "each is turned down");
+
+        // What may write keeps its place between two that do not.
+        let mixed = ["go vet ./...", "./gen.sh", "go test ./..."];
+        assert_eq!(at_once(approve_all_config(), &mixed).await.0, 1);
     }
 
     #[tokio::test]

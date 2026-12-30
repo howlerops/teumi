@@ -14,71 +14,13 @@ use crate::review::{
 /// What signals other processes, waits for them, or gives them time.
 const ABOUT_PROCESSES: [&str; 5] = ["kill", "pkill", "killall", "wait", "sleep"];
 
-/// Programs that get something ready for a later command and are done soon.
-const PREPARES: [&str; 28] = [
-    "cat",
-    "echo",
-    "printf",
-    "mkdir",
-    "rmdir",
-    "cp",
-    "mv",
-    "rm",
-    "touch",
-    "chmod",
-    "ln",
-    "install",
-    "mktemp",
-    "tar",
-    "unzip",
-    "patch",
-    "tee",
-    "sed",
-    "awk",
-    "perl",
-    "gofmt",
-    "goimports",
-    "rustfmt",
-    "prettier",
-    "black",
-    "source",
-    ".",
-    "git",
-];
-
-/// Words that make a package manager change what is installed.
-const INSTALLS: [&str; 12] = [
-    "install",
-    "i",
-    "ci",
-    "add",
-    "remove",
-    "uninstall",
-    "update",
-    "upgrade",
-    "sync",
-    "mod",
-    "get",
-    "download",
-];
-
-/// The class of `command`. `side_by_side`: the user lets commands that may
-/// write overlap too (`[tools] parallel_commands`).
-pub fn shell_class(command: &str, side_by_side: bool) -> CallClass {
-    let seen = seen(command);
-    if !side_by_side {
-        return seen.unwrap_or(CallClass::Barrier);
-    }
-    match seen {
-        Some(CallClass::Tests) => CallClass::Command,
-        Some(class) => class,
-        None if stands_alone(command) => CallClass::Barrier,
-        None => CallClass::Command,
-    }
+/// The class of `command`; [`CallClass::Barrier`] unless it is known to only
+/// look, check or test.
+pub fn shell_class(command: &str) -> CallClass {
+    known(command).unwrap_or(CallClass::Barrier)
 }
 
-/// The class of a command that only looks, checks or tests.
-fn seen(command: &str) -> Option<CallClass> {
+fn known(command: &str) -> Option<CallClass> {
     // What runs inside `$(...)` is not judged.
     if ["$(", "`", "<(", ">("]
         .iter()
@@ -87,13 +29,17 @@ fn seen(command: &str) -> Option<CallClass> {
         return None;
     }
     let command = &without_stream_plumbing(command);
+    // `cmd &` goes on after its call has returned.
+    if command.replace("&&", "").contains('&') {
+        return None;
+    }
     let segments = command_segments(command);
     if segments.is_empty() {
         return None;
     }
     let (mut tests, mut checks) = (false, false);
     for words in &segments {
-        if segment_runs_tests(words) {
+        if only_tests(words) {
             tests = true;
         } else if only_checks(words) {
             checks = true;
@@ -112,13 +58,43 @@ fn seen(command: &str) -> Option<CallClass> {
     })
 }
 
+/// A test runner started by its own name. What `make test` or `npm test` do
+/// besides is written elsewhere, and so is not certain. Neither is one told to
+/// write: snapshots, reports, a coverage file.
+fn only_tests(words: &[&str]) -> bool {
+    const WRITES: [&str; 7] = [
+        "update", "cover", "report", "junit", "output", "profile", "snapshot",
+    ];
+    let writes = |word: &&str| {
+        let flag = word.starts_with('-');
+        flag && (matches!(*word, "-u" | "-o" | "-c") || WRITES.iter().any(|w| word.contains(w)))
+    };
+    let runner = matches!(
+        program(words[0]),
+        "go" | "cargo"
+            | "pytest"
+            | "py.test"
+            | "python"
+            | "python3"
+            | "jest"
+            | "vitest"
+            | "mocha"
+            | "npx"
+            | "node"
+    );
+    runner && segment_runs_tests(words) && !words.iter().any(writes)
+}
+
 /// A linter or type check that rewrites nothing and builds nothing a later
 /// command would start.
 fn only_checks(words: &[&str]) -> bool {
     let rewrites = |word: &&str| {
-        matches!(*word, "-w" | "format" | "fmt") || word.starts_with("--fix") || {
-            word.starts_with("--write") || word.starts_with("--apply")
-        }
+        matches!(*word, "-w" | "format" | "fmt")
+            || ["--fix", "--write", "--apply"]
+                .iter()
+                .any(|flag| word.starts_with(flag))
+            || word.contains("output")
+            || word.contains("install")
     };
     if words.iter().any(rewrites) {
         return false;
@@ -156,80 +132,31 @@ fn only_looks(words: &[&str]) -> bool {
             return false;
         }
     }
-    let prints_to_file = |word: &&str| word.starts_with("-fprint") || word.starts_with("-fls");
-    if first == "find" && words.iter().any(prints_to_file) {
-        return false;
-    }
-    if matches!(first, "sort" | "tree") && words.iter().any(|word| word.starts_with("-o")) {
+    let has = |start: &str| words.iter().any(|word| word.starts_with(start));
+    let writes = match first {
+        "find" => has("-fprint") || has("-fls") || has("-ok"),
+        "sort" | "tree" => has("-o"),
+        // `uniq in out`.
+        "uniq" => words[1..].iter().filter(|w| !w.starts_with('-')).count() > 1,
+        // Programs of their own that can write and start others; a range of
+        // lines is the one thing told apart here.
+        "awk" => true,
+        "sed" => !(words.get(1) == Some(&"-n") && words.get(2).is_some_and(|w| is_line_range(w))),
+        _ => false,
+    };
+    if writes {
         return false;
     }
     // Builds and tests count as no change there.
     !segment_runs_build(words) && !segment_runs_tests(words) && !bash_may_mutate(&words.join(" "))
 }
 
-/// A command that others wait for even where commands overlap: it gets
-/// something ready (files, a build, a package), or is about processes.
-fn stands_alone(command: &str) -> bool {
-    let text = without_heredocs(&without_stream_plumbing(command));
-    let segments = command_segments(&text);
-    let quick = |words: &Vec<&str>| {
-        let first = program(words[0]);
-        PREPARES.contains(&first)
-            || ABOUT_PROCESSES.contains(&first)
-            || inline_script(words)
-            || segment_runs_build(words)
-            || only_looks(words)
-    };
-    segments.iter().any(|words| touches_everything(words)) || segments.iter().all(quick)
-}
-
-/// Git commands that move the work tree, package managers that change what is
-/// installed, and signals.
-fn touches_everything(words: &[&str]) -> bool {
-    let first = program(words[0]);
-    let second = words.get(1).copied().unwrap_or("");
-    match first {
-        "git" => !only_looks(words),
-        "npm" | "pnpm" | "yarn" | "bun" | "pip" | "pip3" | "uv" | "poetry" | "cargo" | "go"
-        | "apt" | "apt-get" | "apk" | "brew" => INSTALLS.contains(&second),
-        _ => matches!(first, "kill" | "pkill" | "killall" | "wait"),
-    }
-}
-
-/// `python3 - <<EOF`, `node -e '...'`: most often an edit by script.
-fn inline_script(words: &[&str]) -> bool {
-    let interpreter = matches!(
-        program(words[0]),
-        "python" | "python3" | "node" | "ruby" | "bun" | "deno"
-    );
-    let inline = |word: &&str| matches!(*word, "-" | "-c" | "-e") || word.starts_with("<<");
-    interpreter && words.get(1).is_some_and(inline)
-}
-
-/// The command without the text of its heredocs, which is no command.
-fn without_heredocs(command: &str) -> String {
-    let mut kept = Vec::new();
-    let mut lines = command.lines();
-    while let Some(line) = lines.next() {
-        kept.push(line);
-        let mut ends = Vec::new();
-        for part in line.split("<<").skip(1) {
-            // `<<<` is a here-string: its text is on the line.
-            let part = part.trim_start_matches('-').trim_start();
-            let end: String = part
-                .trim_start_matches(['\'', '"', '\\'])
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if !end.is_empty() && !line.contains("<<<") {
-                ends.push(end);
-            }
-        }
-        for end in ends {
-            lines.by_ref().find(|line| line.trim() == end);
-        }
-    }
-    kept.join("\n")
+/// `80p`, `1,80p`, `'10,$p'`.
+fn is_line_range(script: &str) -> bool {
+    let script = script.trim_matches(['\'', '"']);
+    script
+        .strip_suffix('p')
+        .is_some_and(|range| !range.is_empty() && range.chars().all(|c| "0123456789,$".contains(c)))
 }
 
 #[cfg(test)]
@@ -237,7 +164,7 @@ mod tests {
     use super::*;
 
     fn class(command: &str) -> CallClass {
-        shell_class(command, false)
+        shell_class(command)
     }
 
     #[test]
@@ -277,6 +204,15 @@ mod tests {
             "go test ./... > out.txt",
             "go build ./...",
             "npm run build",
+            "npm test",
+            "make test",
+            "go test ./... -update",
+            "npx vitest run -u",
+            "npx jest --coverage",
+            "go test -coverprofile=c.out ./...",
+            "eslint -f json --output-file x src",
+            "FOO=1 ./unknown",
+            "go test ./... && ./deploy",
             "npm run lint",
             "npx tsc",
             "eslint --fix src",
@@ -286,6 +222,11 @@ mod tests {
             "git checkout main",
             "sort -o a a",
             "find . -fprint out",
+            "uniq a b",
+            "awk '{system(\"rm x\")}' f",
+            "sed -n '1w out' f",
+            "go test ./... &",
+            "mypy --install-types src",
             "sleep 30; cat log",
             "kill 123",
             "wait bg1",
@@ -293,38 +234,6 @@ mod tests {
             "find . -name '*.o' -delete",
         ] {
             assert_eq!(class(command), CallClass::Barrier, "{command}");
-        }
-    }
-
-    #[test]
-    fn side_by_side_lets_long_work_overlap() {
-        for command in [
-            "go test ./...",
-            "go build -o $TMPDIR/scc . && cat > $TMPDIR/v.sh <<'EOF'\nrm -rf x\nEOF\nsh $TMPDIR/v.sh",
-            "./run_corpus.sh a b",
-            "python3 compare.py --all",
-            "npm run bench > bench.txt",
-        ] {
-            assert_eq!(shell_class(command, true), CallClass::Command, "{command}");
-        }
-    }
-
-    #[test]
-    fn side_by_side_still_waits_for_what_gets_things_ready() {
-        for command in [
-            "mkdir -p a && cp x a/",
-            "go build -o /tmp/scc .",
-            "cat > run.sh <<'EOF'\n./run_corpus.sh\nEOF",
-            "python3 - <<'EOF'\nopen('a').read()\nEOF",
-            "sed -i s/a/b/ f",
-            "git stash",
-            "npm install && npm test",
-            "go test ./... & wait",
-            "pkill -f scc; ./scc .",
-            "wait bg1",
-            "sleep 20",
-        ] {
-            assert_eq!(shell_class(command, true), CallClass::Barrier, "{command}");
         }
     }
 }

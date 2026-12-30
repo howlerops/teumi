@@ -2151,11 +2151,6 @@ fn build_agent_opt(
             .as_ref()
             .and_then(|t| t.preflight)
             .unwrap_or(false),
-        parallel_commands: cfg
-            .tools
-            .as_ref()
-            .and_then(|t| t.parallel_commands)
-            .unwrap_or(false),
         // config.toml top-level `escalate_on_check_failure = "<model id>"`:
         // one verify-failure escalation turn on that model (None = off).
         escalate_on_check_failure: cfg.escalate_on_check_failure.clone(),

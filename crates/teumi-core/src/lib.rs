@@ -1378,10 +1378,6 @@ pub struct EngineConfig {
     /// command runs ([`bash_preflight`]); a command that cannot work is
     /// refused with a one-line reason. Default `false`.
     pub shell_preflight: bool,
-    /// `[tools] parallel_commands = true`: shell commands of one turn run at
-    /// the same time also when they may write. Default `false`: only those
-    /// that look, check or test overlap ([`parallel`]).
-    pub parallel_commands: bool,
     /// Verify-failure escalation (additive, `None` by default): when the
     /// finish gate exhausts its feedback rounds (`MAX_VERIFY_ROUNDS` in
     /// `engine.rs` — verification still failing), the run gets ONE extra
@@ -1719,7 +1715,6 @@ impl Default for EngineConfig {
             other_agents: false,
             asked_in: None,
             shell_preflight: false,
-            parallel_commands: false,
             escalate_on_check_failure: None,
             reviewer: None,
             review_independent: false,

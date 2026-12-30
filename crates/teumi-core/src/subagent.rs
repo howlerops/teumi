@@ -2009,7 +2009,6 @@ pub(crate) fn child_config(
         skills: parent.skills.clone(),
         remembered: parent.remembered.clone(),
         other_agents: parent.other_agents,
-        parallel_commands: parent.parallel_commands,
         secrets: parent.secrets.clone(),
         pause: parent.pause.clone(),
         default_model: String::new(),

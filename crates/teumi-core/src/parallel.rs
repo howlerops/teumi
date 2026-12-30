@@ -28,32 +28,29 @@ pub enum CallClass {
     /// Runs tests. They may leave reports that a later read is after, and
     /// two test runs may want the same port or database.
     Tests,
-    /// Any other command, where the user lets these overlap: the model was
-    /// told that the calls of one turn do not depend on each other.
-    Command,
 }
 
 /// Splits `classes` into consecutive `[start, end)` waves. Within a wave no
 /// two calls conflict: a write conflicts with any read or write of the same
 /// file, with every opaque read and with every command; reads never conflict
-/// with each other, but one that comes after tests or a command waits for it;
-/// a second test run waits for the first.
+/// with each other, but one that comes after tests waits for them, and so
+/// does a second test run.
 pub fn plan_waves(classes: &[CallClass]) -> Vec<(usize, usize)> {
     let mut waves = Vec::new();
     let mut start = 0usize;
     let mut writes: HashSet<&PathBuf> = HashSet::new();
     let mut reads: HashSet<&PathBuf> = HashSet::new();
     let mut opaque_read = false;
-    let (mut tests, mut command) = (false, false);
+    let mut tests = false;
     for (i, class) in classes.iter().enumerate() {
         let conflict = match class {
             CallClass::Barrier => true,
-            CallClass::ReadFile(path) => writes.contains(path) || tests || command,
-            CallClass::ReadOpaque => !writes.is_empty() || tests || command,
+            CallClass::ReadFile(path) => writes.contains(path) || tests,
+            CallClass::ReadOpaque => !writes.is_empty() || tests,
             CallClass::WriteFile(path) => {
                 writes.contains(path) || reads.contains(path) || opaque_read
             }
-            CallClass::Check | CallClass::Command => !writes.is_empty(),
+            CallClass::Check => !writes.is_empty(),
             CallClass::Tests => !writes.is_empty() || tests,
         };
         if conflict && i > start {
@@ -61,7 +58,7 @@ pub fn plan_waves(classes: &[CallClass]) -> Vec<(usize, usize)> {
             start = i;
             writes.clear();
             reads.clear();
-            (opaque_read, tests, command) = (false, false, false);
+            (opaque_read, tests) = (false, false);
         }
         match class {
             CallClass::Barrier => {
@@ -76,7 +73,6 @@ pub fn plan_waves(classes: &[CallClass]) -> Vec<(usize, usize)> {
                 writes.insert(path);
             }
             CallClass::Tests => (opaque_read, tests) = (true, true),
-            CallClass::Command => (opaque_read, command) = (true, true),
         }
     }
     if start < classes.len() {
@@ -162,15 +158,13 @@ mod tests {
     }
 
     #[test]
-    fn commands_overlap_each_other_but_never_an_edit() {
-        assert_eq!(plan_waves(&[ReadOpaque, Command, Command]), vec![(0, 3)]);
-        for run in [Check, Tests, Command] {
+    fn commands_never_overlap_an_edit() {
+        for run in [Check, Tests] {
             let after = [WriteFile(p("a")), run.clone()];
             assert_eq!(plan_waves(&after), vec![(0, 1), (1, 2)], "{run:?}");
             let before = [run.clone(), WriteFile(p("a"))];
             assert_eq!(plan_waves(&before), vec![(0, 1), (1, 2)], "{run:?}");
         }
-        assert_eq!(plan_waves(&[Command, ReadOpaque]), vec![(0, 1), (1, 2)]);
     }
 
     #[test]
