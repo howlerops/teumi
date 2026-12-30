@@ -23,6 +23,8 @@ use teumi_core::{Result, Tool, ToolCtx, ToolOutcome, ToolSpec};
 
 const REDUCE_CAP: usize = 16 * 1024;
 const TIMEOUT_MS: u64 = 180_000;
+/// How long the language servers may take, their start included.
+const LIVE_WAIT: Duration = Duration::from_millis(2500);
 
 /// Run the project's checker; return its diagnostics.
 pub struct DiagnosticsTool;
@@ -74,11 +76,18 @@ impl Tool for DiagnosticsTool {
             },
         };
 
-        // Live LSP diagnostics first (Phase 14): anything a language
-        // server published for files this session wrote. Bounded wait
-        // (servers take a moment after didChange), beside the checker.
-        let live = tokio::task::spawn_blocking(|| {
-            crate::lsp::wait_diagnostics(2500, "")
+        // Live LSP diagnostics first (Phase 14): what the language servers say
+        // about the files written here. This starts them; the wait is bounded
+        // and beside the checker.
+        // D6: language servers run repo code outside the sandbox, so they
+        // are not started while one is active.
+        let unboxed = matches!(ctx.sandbox, teumi_core::SandboxPolicy::Off);
+        let root = ctx.working_dir.clone();
+        let live = tokio::task::spawn_blocking(move || {
+            if !unboxed {
+                return Vec::new();
+            }
+            crate::lsp::diagnostics(&root, LIVE_WAIT)
                 .into_iter()
                 .map(|d| {
                     format!(
