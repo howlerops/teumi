@@ -93,10 +93,34 @@ impl Tool for BashTool {
         let Some(command) = arg_str(&args, "command") else {
             return Ok(tool_err(NAME, "missing `command`", MAX_BYTES));
         };
-        if let Some(ids) = crate::bash_wait::waits_for(command, ctx) {
+        if let Some(wait) = crate::bash_wait::waits_for(command, ctx) {
             let limit = opt_u64(&args, "timeout_ms").unwrap_or(MAX_TIMEOUT_MS);
             let limit = Duration::from_millis(limit.clamp(1, MAX_TIMEOUT_MS));
-            return Ok(crate::bash_wait::wait(ctx, &ids, limit).await);
+            let (mut waited, over) = crate::bash_wait::wait(ctx, &wait.ids, limit).await;
+            let Some(rest) = wait.rest else {
+                return Ok(waited);
+            };
+            let why = if !over {
+                NOT_RUN_YET
+            } else if wait.if_ok && crate::bash_wait::failed(ctx, &wait.ids) {
+                NOT_RUN_FAILED
+            } else {
+                ""
+            };
+            if !why.is_empty() {
+                // No success: what follows may be a check, and it did not run.
+                waited.is_error = true;
+                waited.content.push_str(why);
+                return Ok(waited);
+            }
+            let mut next = args.clone();
+            next["command"] = json!(rest);
+            let mut after = self.execute(next, ctx).await?;
+            after.content = format!("{}\n{}", waited.content, after.content);
+            return Ok(after);
+        }
+        if let Some(message) = crate::bash_wait::misplaced(command, ctx) {
+            return Ok(tool_err(NAME, message, MAX_BYTES));
         }
         let raw = opt_bool(&args, "raw").unwrap_or(false);
         let background = opt_bool(&args, "background").unwrap_or(false);
@@ -558,6 +582,12 @@ impl JobOwner {
 const IDLE_ADVICE: &str = " Such silence is normal when the work goes on elsewhere (a \
      container, another machine, a daemon), and then it is no reason to stop it. If it takes \
      longer than it should, look at what runs there (`ps`) before you decide.";
+
+/// Follows on a `wait` that came back too soon for the commands after it.
+const NOT_RUN_YET: &str = "\nWhat follows `wait` in this call was not run.";
+
+/// Follows on `wait bg1 && ...` when bg1 failed.
+const NOT_RUN_FAILED: &str = "\nNot all went well there, so what follows `&&` was not run.";
 
 /// Why a command that still runs is no longer waited for.
 fn why_given_back(why: Option<Still>, timeout_ms: u64) -> String {

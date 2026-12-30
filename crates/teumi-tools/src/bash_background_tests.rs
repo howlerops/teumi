@@ -267,6 +267,89 @@ async fn wait_comes_back_from_a_command_that_hangs() {
     jobs::forget(session);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn commands_after_a_wait_run_once_it_is_over() {
+    let dir = tempdir().unwrap();
+    let (ctx, session) = ctx(dir.path());
+    bash(
+        &ctx,
+        json!({"command": "sleep 1; echo 42 > out.txt", "background": true}),
+    )
+    .await;
+    let out = bash(
+        &ctx,
+        json!({"command": "wait bg1 2>/dev/null; cat out.txt; exit 3"}),
+    )
+    .await;
+    assert!(out.content.starts_with("ended: bg1."), "{out:?}");
+    assert!(out.content.contains("\n42\n"), "{out:?}");
+    assert!(out.content.contains("exit code: 3"), "{out:?}");
+
+    // `&&` asks for a good end.
+    bash(&ctx, json!({"command": "exit 1", "background": true})).await;
+    let out = bash(&ctx, json!({"command": "wait bg1 && echo well"})).await;
+    assert!(out.content.contains("\nwell\n"), "{out:?}");
+    let out = bash(&ctx, json!({"command": "wait bg1 bg2 && touch ran"})).await;
+    assert!(
+        out.is_error && out.content.ends_with(NOT_RUN_FAILED),
+        "{out:?}"
+    );
+
+    // It came back too soon: what follows did not run, and that is no success.
+    bash(&ctx, json!({"command": "sleep 30", "background": true})).await;
+    let args = json!({"command": "wait bg3; touch ran", "timeout_ms": 300});
+    let out = bash(&ctx, args).await;
+    assert!(
+        out.is_error && out.content.ends_with(NOT_RUN_YET),
+        "{out:?}"
+    );
+    assert!(!dir.path().join("ran").exists());
+
+    // Behind other commands only the shell would see it.
+    let out = bash(&ctx, json!({"command": "touch ran; wait bg3; ls"})).await;
+    assert!(
+        out.is_error && out.content.contains("`wait bg3; ...`"),
+        "{out:?}"
+    );
+    assert!(!dir.path().join("ran").exists());
+    jobs::forget(session);
+}
+
+/// A suite that is silent for as long as it was the time before is no news.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_silent_command_may_take_as_long_as_it_took_before() {
+    let dir = tempdir().unwrap();
+    let (ctx, session) = ctx(dir.path());
+    // `read` from a pipe that opens late: silent, idle, and no `sleep` here.
+    let suite = "rm -f p; mkfifo p; read line < p";
+    let feed = |secs: u64| {
+        let pipe = dir.path().join("p");
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(secs));
+            let _ = std::fs::write(pipe, "done\n");
+        })
+    };
+    let first = feed(6);
+    bash(&ctx, json!({"command": suite, "background": true})).await;
+    let out = bash(&ctx, json!({"command": "wait bg1"})).await;
+    assert!(out.content.starts_with("bg1 still runs"), "{out:?}");
+    first.join().unwrap();
+    settled(session).await;
+
+    let second = feed(5);
+    bash(&ctx, json!({"command": suite, "background": true})).await;
+    let out = bash(&ctx, json!({"command": "wait bg2"})).await;
+    assert!(out.content.starts_with("ended: bg2."), "{out:?}");
+    second.join().unwrap();
+    // Longer than ever, it is given back as before.
+    bash(&ctx, json!({"command": suite, "background": true})).await;
+    let out = bash(&ctx, json!({"command": "wait bg3"})).await;
+    assert!(out.content.starts_with("bg3 still runs"), "{out:?}");
+    jobs::forget(session);
+}
+
 /// The work goes on elsewhere (a container, another machine), and all there
 /// is to see here is a client that waits for its answer.
 #[cfg(unix)]
