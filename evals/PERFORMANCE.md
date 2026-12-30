@@ -439,3 +439,8 @@ Harness overhead per tool call, p50 on a synthetic 50,000-file tree (`teumi benc
 A profile of Dec 30, 2026 (Linux, 4 cores, scripted model) puts this in proportion: a session of 62 turns cost Teumi 3 to 16 seconds of its own time and its commands',
 on projects of 745 to 83,643 files, next to 9 to 20 minutes of model time in a real run. It found no case for a search index, Merkle trees or a
 file watcher: the real runs hardly use the search tool, and git already knows which files changed. #162 has what it did find.
+
+Language servers start with the first `diagnostics` call, not with the first edit. One that starts at an edit indexes and
+builds the project beside the agent's own build: a cold `cargo test --no-run -p teumi-types` 5 seconds after an edit took
+13.6 to 13.9 seconds with rust-analyzer running, and 7.0 to 8.0 seconds now. A cold first `diagnostics` takes the same 45 to 49
+seconds with rust-analyzer or without. The five real runs of Dec 30 called `diagnostics` 0 times.

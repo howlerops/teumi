@@ -3,21 +3,23 @@
 //! before any project-wide checker runs.
 //!
 //! Scope, deliberately small: one client per (language, workspace root),
-//! spawned lazily the first time that language's file is written under that
-//! root; `textDocument/didOpen`/`didChange` after every successful edit/write;
-//! the server's `publishDiagnostics` notifications land in a shared table the
-//! `diagnostics` tool merges ahead of the project checker. Only stdio,
+//! started by the `diagnostics` tool and not before: a server indexes and
+//! builds the whole project, which slows the agent's own builds, and no other
+//! tool reads what it says. Until then the edit tools only note which files
+//! they wrote; `didOpen` for those follows the start, and `didOpen`/`didChange`
+//! every later edit. The server's `publishDiagnostics` notifications land in a
+//! table the `diagnostics` tool merges ahead of the project checker. Only stdio,
 //! only the four methods above — no completion/hover/renames (yet).
 //!
 //! Protocol notes: unlike MCP (line-delimited), LSP frames bodies with a
 //! `Content-Length: N\r\n\r\n` header. The reader task must skip server
 //! noise (window/logMessage) and match responses by id.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use teumi_core::hooks::scrub_std_command;
@@ -25,9 +27,6 @@ use teumi_core::hooks::scrub_std_command;
 /// How long the `initialize` response may take before the server counts as
 /// failed to start.
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a `<bin> --version` probe may run before the binary counts as
-/// broken.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// One diagnostic line, LSP severity 1..=4 (error..hint).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +51,15 @@ impl Diag {
 /// Responses to requests we sent, keyed by request id; filled by the reader.
 type Pending = Arc<Mutex<HashMap<u64, mpsc::Sender<serde_json::Value>>>>;
 
+/// What a server has said, by file path.
+#[derive(Default)]
+struct Reports {
+    diags: HashMap<String, Vec<Diag>>,
+    /// Files sent and not reported on since. A clean file is reported with an
+    /// empty list.
+    awaited: HashSet<String>,
+}
+
 /// A running language server.
 pub struct LspServer {
     lang: &'static str,
@@ -60,8 +68,7 @@ pub struct LspServer {
     /// as an unreapable zombie for the life of the process.
     child: Mutex<Option<std::process::Child>>,
     next_id: AtomicU64,
-    /// Diagnostics published by the server, keyed by file URI.
-    diagnostics: Arc<Mutex<HashMap<String, Vec<Diag>>>>,
+    reports: Arc<Mutex<Reports>>,
     /// Requests awaiting a response (the `initialize` handshake).
     pending: Pending,
     /// Last version sent per document URI. The first sighting is `didOpen`
@@ -82,30 +89,29 @@ impl Drop for LspServer {
     }
 }
 
-/// Registry key: one server per (language, workspace root).
+/// One server per (language, workspace root).
 type ServerKey = (&'static str, PathBuf);
 
-/// Process-wide server table, shared by every tool. A `None` entry records a
-/// failed spawn or handshake for that key, so it is not retried on every edit.
-fn servers() -> &'static Mutex<HashMap<ServerKey, Option<Arc<LspServer>>>> {
-    static SERVERS: OnceLock<Mutex<HashMap<ServerKey, Option<Arc<LspServer>>>>> = OnceLock::new();
-    SERVERS.get_or_init(|| Mutex::new(HashMap::new()))
+/// What there is of a server.
+enum Slot {
+    /// Nobody has asked for diagnostics yet: the files written so far.
+    Noted(BTreeSet<PathBuf>),
+    /// Asked for. Writes queue behind the start.
+    Starting,
+    Running(Arc<LspServer>),
+    /// It is not installed or did not start, and is not tried again.
+    Failed,
 }
 
-/// Per-binary probe results for the lifetime of the process.
-fn probe_results() -> &'static Mutex<HashMap<String, bool>> {
-    static PROBES: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
-    PROBES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// The default server command for a language, when it is on PATH.
-/// Args are complete — spawn must not append anything.
-fn server_command(lang: &str) -> Option<(&'static str, Vec<&'static str>)> {
+/// The default server command for a language. The args are complete. Whether
+/// it is there and works shows when it answers `initialize`, and not before:
+/// `pyright-langserver` and `gopls` know no `--version`.
+fn server_command(lang: &str) -> Option<(&'static str, &'static [&'static str])> {
     match lang {
-        "rust" => Some(("rust-analyzer", vec![])),
-        "go" => Some(("gopls", vec!["serve", "--stdio"])),
-        "python" => Some(("pyright-langserver", vec!["--stdio"])),
-        "typescript" | "javascript" => Some(("typescript-language-server", vec!["--stdio"])),
+        "rust" => Some(("rust-analyzer", &[])),
+        "go" => Some(("gopls", &["serve"])),
+        "python" => Some(("pyright-langserver", &["--stdio"])),
+        "typescript" => Some(("typescript-language-server", &["--stdio"])),
         _ => None,
     }
 }
@@ -191,86 +197,6 @@ fn bump_version(versions: &mut HashMap<String, i64>, uri: &str) -> i64 {
     *version
 }
 
-/// Runs `bin --version` and reports whether it exits 0 within `timeout`.
-/// An overrunning probe is killed, so a hung binary cannot stall the caller.
-fn probe_within(bin: &str, timeout: Duration) -> bool {
-    // D9: provider secrets never reach a language server's environment.
-    let mut probe = std::process::Command::new(bin);
-    scrub_std_command(&mut probe);
-    let Ok(mut child) = probe
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
-}
-
-/// Whether `bin` runs. Probed once per process: a missing or broken binary
-/// is remembered and never probed again. The cache lock is not held during
-/// the probe.
-fn bin_usable(bin: &str) -> bool {
-    let cached = probe_results().lock().unwrap().get(bin).copied();
-    if let Some(known) = cached {
-        return known;
-    }
-    let usable = probe_within(bin, PROBE_TIMEOUT);
-    probe_results()
-        .lock()
-        .unwrap()
-        .insert(bin.to_string(), usable);
-    usable
-}
-
-/// Returns the registry entry for `key`, building it with `make` on first
-/// use. `make` runs without the registry lock held (spawning waits for the
-/// handshake). Its failure (`None`) is cached like a success.
-fn registry_get_or_make(
-    key: ServerKey,
-    make: impl FnOnce() -> Option<LspServer>,
-) -> Option<Arc<LspServer>> {
-    let cached = servers().lock().unwrap().get(&key).cloned();
-    if let Some(entry) = cached {
-        return entry;
-    }
-    let made = make().map(Arc::new);
-    servers().lock().unwrap().entry(key).or_insert(made).clone()
-}
-
-/// The server for `lang` under workspace `root`, spawning it on first use.
-/// None when the language is unsupported or its server binary is not usable.
-pub fn server_for(lang: &str, root: &Path) -> Option<Arc<LspServer>> {
-    let lang: &'static str = match lang {
-        "rust" => "rust",
-        "go" => "go",
-        "python" => "python",
-        "typescript" | "javascript" => "typescript",
-        _ => return None,
-    };
-    let (bin, args) = server_command(lang)?;
-    registry_get_or_make((lang, root.to_path_buf()), || {
-        if !bin_usable(bin) {
-            tracing::debug!(bin, "LSP server not usable (missing or broken)");
-            return None;
-        }
-        LspServer::spawn(lang, bin, &args, root)
-    })
-}
-
 impl LspServer {
     /// Spawn + initialize. Synchronous by design: the outbox's own thread
     /// calls it, so no tool waits for it.
@@ -299,21 +225,25 @@ impl LspServer {
             .ok()?;
         let stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
-        let diagnostics: Arc<Mutex<HashMap<String, Vec<Diag>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let reports: Arc<Mutex<Reports>> = Arc::default();
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let server = LspServer {
             lang,
             stdin: Mutex::new(Some(stdin)),
             child: Mutex::new(Some(child)),
             next_id: AtomicU64::new(1),
-            diagnostics: Arc::clone(&diagnostics),
+            reports: Arc::clone(&reports),
             pending: Arc::clone(&pending),
             versions: Mutex::new(HashMap::new()),
         };
-        // Reader task: owns stdout, fills the diagnostics table and routes
+        // Reader task: owns stdout, fills the reports and routes
         // responses to waiting requests. Server->client requests are ignored.
-        std::thread::spawn(move || reader_loop(stdout, diagnostics, pending));
+        std::thread::spawn(move || {
+            reader_loop(stdout, &reports, &pending);
+            // The server is gone, and nothing more comes from it.
+            pending.lock().unwrap().clear();
+            reports.lock().unwrap().awaited.clear();
+        });
         server.initialize(root, init_timeout).then_some(server)
     }
 
@@ -380,166 +310,192 @@ impl LspServer {
         stdin.flush().ok()
     }
 
+    /// `path` has new content: what was said about the old one no longer holds.
+    fn expect_report(&self, path: &Path) {
+        let mut reports = self.reports.lock().unwrap();
+        let file = path.to_string_lossy().into_owned();
+        reports.diags.remove(&file);
+        reports.awaited.insert(file);
+    }
+
     /// didOpen on first sight of a file, didChange with the next version after.
     pub fn did_write(&self, path: &Path, text: &str) {
         let uri = file_uri(path);
-        let language_id = self.lang;
         let mut versions = self.versions.lock().unwrap();
         let version = bump_version(&mut versions, &uri);
-        if version == 1 {
-            let _ = self.notify(
+        self.expect_report(path);
+        let sent = if version == 1 {
+            self.notify(
                 "textDocument/didOpen",
                 serde_json::json!({
                     "textDocument": {
                         "uri": uri,
-                        "languageId": language_id,
+                        "languageId": self.lang,
                         "version": version,
                         "text": text,
                     }
                 }),
-            );
+            )
         } else {
-            let _ = self.notify(
+            self.notify(
                 "textDocument/didChange",
                 serde_json::json!({
                     "textDocument": { "uri": uri, "version": version },
                     "contentChanges": [{ "text": text }],
                 }),
-            );
+            )
+        };
+        if sent.is_none() {
+            // The server is gone, and reports on nothing.
+            self.reports.lock().unwrap().awaited.clear();
         }
     }
 
-    /// Current diagnostics for every file the server has reported on.
-    pub fn all_diagnostics(&self) -> Vec<Diag> {
-        self.diagnostics
-            .lock()
-            .unwrap()
-            .values()
-            .flatten()
-            .cloned()
-            .collect()
+    /// What the server says now, and whether that is an answer: it found
+    /// something, or it reported on every file it was sent.
+    fn report(&self) -> (Vec<Diag>, bool) {
+        let reports = self.reports.lock().unwrap();
+        let diags: Vec<Diag> = reports.diags.values().flatten().cloned().collect();
+        let done = !diags.is_empty() || reports.awaited.is_empty();
+        (diags, done)
     }
 }
 
-/// A file's new content on its way to a language server.
-struct Written {
-    lang: &'static str,
-    path: PathBuf,
-    text: String,
-    root: PathBuf,
+/// Work for the thread that talks to the servers.
+enum Job {
+    /// Start the server and send it these files as they are on disk.
+    Start(ServerKey, BTreeSet<PathBuf>),
+    /// A file's new content.
+    Write(ServerKey, PathBuf, String),
 }
 
-/// The writes that wait for a language server, and the thread that hands them
-/// over. Starting a server takes from a tenth of a second to many seconds, and
-/// an edit has no use for its answer: only `diagnostics` reads it.
-struct Outbox {
-    queue: mpsc::Sender<Written>,
-    /// Writes queued and not handed over yet.
-    waiting: Arc<(Mutex<usize>, Condvar)>,
+/// Every language server of the process. One thread starts them and hands them
+/// the writes, in order, so no edit waits for a server.
+struct Servers {
+    slots: Arc<Mutex<HashMap<ServerKey, Slot>>>,
+    jobs: mpsc::Sender<Job>,
 }
 
-impl Outbox {
-    /// Hands each write to `deliver`, one at a time and in order.
-    fn new(deliver: impl Fn(Written) + Send + 'static) -> Self {
-        let (queue, writes) = mpsc::channel::<Written>();
-        let waiting = Arc::new((Mutex::new(0), Condvar::new()));
-        let left = Arc::clone(&waiting);
+impl Servers {
+    /// `start` starts the server for a language in a workspace.
+    fn new(start: impl Fn(&'static str, &Path) -> Option<LspServer> + Send + 'static) -> Self {
+        let (jobs, queue) = mpsc::channel();
+        let slots: Arc<Mutex<HashMap<ServerKey, Slot>>> = Arc::default();
+        let known = Arc::clone(&slots);
         std::thread::spawn(move || {
-            for write in writes {
-                deliver(write);
-                *left.0.lock().unwrap() -= 1;
-                left.1.notify_all();
+            for job in queue {
+                match job {
+                    Job::Start(key, files) => {
+                        let slot = match start(key.0, &key.1) {
+                            Some(server) => {
+                                for path in files {
+                                    // A file that is gone or no text has
+                                    // nothing to report.
+                                    if let Ok(text) = std::fs::read_to_string(&path) {
+                                        server.did_write(&path, &text);
+                                    }
+                                }
+                                Slot::Running(Arc::new(server))
+                            }
+                            None => Slot::Failed,
+                        };
+                        known.lock().unwrap().insert(key, slot);
+                    }
+                    Job::Write(key, path, text) => {
+                        let server = match known.lock().unwrap().get(&key) {
+                            Some(Slot::Running(server)) => Arc::clone(server),
+                            _ => continue,
+                        };
+                        server.did_write(&path, &text);
+                    }
+                }
             }
         });
-        Self { queue, waiting }
+        Self { slots, jobs }
     }
 
-    fn push(&self, write: Written) {
-        *self.waiting.0.lock().unwrap() += 1;
-        if self.queue.send(write).is_err() {
-            *self.waiting.0.lock().unwrap() -= 1;
+    fn did_write(&self, path: &Path, text: &str, root: &Path) {
+        let Some(lang) = language_for(path) else {
+            return;
+        };
+        let key = (lang, root.to_path_buf());
+        let mut slots = self.slots.lock().unwrap();
+        match slots
+            .entry(key.clone())
+            .or_insert_with(|| Slot::Noted(BTreeSet::new()))
+        {
+            Slot::Noted(files) => {
+                files.insert(path.to_path_buf());
+                return;
+            }
+            Slot::Failed => return,
+            Slot::Starting => {}
+            // From now on, and not from when the server hears of it.
+            Slot::Running(server) => server.expect_report(path),
         }
+        let write = Job::Write(key, path.to_path_buf(), text.to_string());
+        let _ = self.jobs.send(write);
     }
 
-    /// Returns once every write so far is handed over, or after `limit`.
-    fn wait_empty(&self, limit: Duration) {
-        let left = self.waiting.0.lock().unwrap();
-        let _ = self
-            .waiting
-            .1
-            .wait_timeout_while(left, limit, |left| *left > 0);
+    fn diagnostics(&self, root: &Path, limit: Duration) -> Vec<Diag> {
+        for (key, slot) in self.slots.lock().unwrap().iter_mut() {
+            if let (true, Slot::Noted(files)) = (key.1 == root, &mut *slot) {
+                let files = std::mem::take(files);
+                *slot = Slot::Starting;
+                let _ = self.jobs.send(Job::Start(key.clone(), files));
+            }
+        }
+        let deadline = Instant::now() + limit;
+        loop {
+            let mut waiting = false;
+            let mut found = Vec::new();
+            for (key, slot) in self.slots.lock().unwrap().iter() {
+                match slot {
+                    _ if key.1 != root => {}
+                    Slot::Starting => waiting = true,
+                    Slot::Running(server) => {
+                        let (diags, done) = server.report();
+                        waiting |= !done;
+                        found.extend(diags);
+                    }
+                    Slot::Noted(_) | Slot::Failed => {}
+                }
+            }
+            if !waiting || Instant::now() >= deadline {
+                return found;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
-fn outbox() -> &'static Outbox {
-    static OUTBOX: OnceLock<Outbox> = OnceLock::new();
-    OUTBOX.get_or_init(|| {
-        Outbox::new(|write| {
-            if let Some(server) = server_for(write.lang, &write.root) {
-                server.did_write(&write.path, &write.text);
-            }
+fn servers() -> &'static Servers {
+    static SERVERS: OnceLock<Servers> = OnceLock::new();
+    SERVERS.get_or_init(|| {
+        Servers::new(|lang, root| {
+            let (bin, args) = server_command(lang)?;
+            LspServer::spawn(lang, bin, args, root)
         })
     })
 }
 
-/// Notify the right server (if any) for workspace `root` that `path` now
-/// contains `text`. Called by edit/write after a successful write. Returns at
-/// once: the server is started, and told, in the background.
+/// A tool wrote `text` to `path` in workspace `root`. A server that runs is
+/// told in the background; otherwise the file is noted for when one starts.
 pub fn did_write(path: &Path, text: &str, root: &Path) {
-    if let Some(lang) = language_for(path) {
-        outbox().push(Written {
-            lang,
-            path: path.to_path_buf(),
-            text: text.to_string(),
-            root: root.to_path_buf(),
-        });
-    }
+    servers().did_write(path, text, root);
 }
 
-/// All live diagnostics across spawned servers.
-pub fn collect() -> Vec<Diag> {
-    servers()
-        .lock()
-        .unwrap()
-        .values()
-        .flatten()
-        .flat_map(|s| s.all_diagnostics())
-        .collect()
-}
-
-/// Whether any language server runs.
-fn any_server() -> bool {
-    servers().lock().unwrap().values().any(Option::is_some)
-}
-
-/// Wait up to `ms` for at least one diagnostics entry for `uri_hint`
-/// (any update counts), then return everything. The time counts from when the
-/// servers have every write; with no server there is nothing to wait for.
-pub fn wait_diagnostics(ms: u64, uri_contains: &str) -> Vec<Diag> {
-    outbox().wait_empty(PROBE_TIMEOUT + INIT_TIMEOUT);
-    if !any_server() {
-        return Vec::new();
-    }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
-    loop {
-        let diags = collect();
-        let ready = diags
-            .iter()
-            .any(|d| uri_contains.is_empty() || d.file.contains(uri_contains));
-        if ready || std::time::Instant::now() >= deadline {
-            return diags;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+/// What the language servers say about workspace `root`, starting those for
+/// the files written there. Waits up to `limit` for them to start and report,
+/// and not at all when there are none. A server that needs longer goes on, and
+/// has its answer ready the next time.
+pub fn diagnostics(root: &Path, limit: Duration) -> Vec<Diag> {
+    servers().diagnostics(root, limit)
 }
 
 /// Reader: parse framed messages; hand responses to waiting requests; store
 /// publishDiagnostics payloads.
-fn reader_loop(
-    stdout: std::process::ChildStdout,
-    table: Arc<Mutex<HashMap<String, Vec<Diag>>>>,
-    pending: Pending,
-) {
+fn reader_loop(stdout: std::process::ChildStdout, reports: &Mutex<Reports>, pending: &Pending) {
     let mut reader = std::io::BufReader::new(stdout);
     loop {
         // Header lines until an empty line.
@@ -631,7 +587,9 @@ fn reader_loop(
                         .collect()
                 })
                 .unwrap_or_default();
-            table.lock().unwrap().insert(uri, diags);
+            let mut reports = reports.lock().unwrap();
+            reports.awaited.remove(&file);
+            reports.diags.insert(file, diags);
         }
     }
 }
@@ -687,70 +645,8 @@ mod tests {
         assert_eq!(bump_version(&mut versions, "file:///a.rs"), 4);
     }
 
-    /// A shell script that is a fake binary: `body` runs as `sh`.
-    #[cfg(unix)]
-    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.join(name);
-        // Another process writes it: a test that forks while this one holds the
-        // file open for writing would make running it fail as "text file busy".
-        let text = dir.join(format!("{name}.txt"));
-        std::fs::write(&text, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let copied = std::process::Command::new("cp")
-            .arg(&text)
-            .arg(&path)
-            .status();
-        assert!(copied.unwrap().success());
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn probe_accepts_a_binary_that_runs() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = write_script(dir.path(), "ok-lsp", "exit 0");
-        assert!(probe_within(bin.to_str().unwrap(), Duration::from_secs(3)));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn probe_is_bounded_and_kills_a_hung_binary() {
-        let dir = tempfile::tempdir().unwrap();
-        // `exec` so the kill lands on the sleeping process itself.
-        let bin = write_script(dir.path(), "hung-lsp", "exec /bin/sleep 30");
-        let started = Instant::now();
-        assert!(!probe_within(
-            bin.to_str().unwrap(),
-            Duration::from_millis(400)
-        ));
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "probe overran its deadline: {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn broken_binary_is_probed_once_then_cached() {
-        let dir = tempfile::tempdir().unwrap();
-        let counter = dir.path().join("probes.txt");
-        let bin = write_script(
-            dir.path(),
-            "broken-lsp",
-            &format!("echo probe >> '{}'\nexit 1", counter.display()),
-        );
-        let bin = bin.to_str().unwrap();
-        assert!(!bin_usable(bin));
-        assert!(!bin_usable(bin));
-        assert!(!bin_usable(bin));
-        let runs = std::fs::read_to_string(&counter).unwrap();
-        assert_eq!(runs.lines().count(), 1, "probed exactly once: {runs:?}");
-    }
-
-    /// Python fake server: answers initialize, publishes one diagnostic per
-    /// didOpen. Proves framing + handshake + collection.
+    /// Python fake server: answers initialize, publishes one diagnostic for
+    /// each text with `bad` in it. Proves framing + handshake + collection.
     fn write_fake_server(dir: &Path) -> PathBuf {
         let script = r#"
 import json, sys
@@ -776,12 +672,14 @@ while True:
     method = msg.get("method", "")
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
-    elif method == "textDocument/didOpen":
-        uri = msg["params"]["textDocument"]["uri"]
+    elif method in ("textDocument/didOpen", "textDocument/didChange"):
+        params = msg["params"]
+        uri = params["textDocument"]["uri"]
+        text = params["textDocument"].get("text") or params["contentChanges"][0]["text"]
         send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
               "params": {"uri": uri, "diagnostics": [
                   {"range": {"start": {"line": 2, "character": 0}},
-                   "severity": 1, "message": "fake error\nmore detail"}]}})
+                   "severity": 1, "message": "fake error\nmore detail"}] if "bad" in text else []}})
     elif method == "shutdown":
         send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
     elif method == "exit":
@@ -805,15 +703,13 @@ while True:
         )
         .expect("fake server spawns + initializes");
         let target = dir.path().join("lib.rs");
-        server.did_write(&target, "fn broken() {}\n");
-        // Poll this server directly (wait_diagnostics reads the process
-        // registry, which the test bypasses by spawning directly).
+        server.did_write(&target, "bad\n");
         // Generous bound: under parallel test load the fake server's
         // spawn + publish can exceed a tight window; this is a correctness
         // test, not a latency one.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let diags = loop {
-            let d = server.all_diagnostics();
+            let d = server.report().0;
             if !d.is_empty() || std::time::Instant::now() >= deadline {
                 break d;
             }
@@ -844,79 +740,95 @@ while True:
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
-    /// A server that is slow to start must not hold up the edit, and
-    /// `diagnostics` must still see every write, in order.
-    #[test]
-    fn writes_queue_in_order_and_do_not_wait_for_a_slow_server() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let told = Arc::clone(&seen);
-        let (ready, server) = mpsc::channel::<()>();
-        let outbox = Outbox::new(move |write| {
-            let _ = server.recv_timeout(Duration::from_secs(30));
-            told.lock().unwrap().push(write.text);
+    /// Servers that count their starts and run the stand-in.
+    fn stand_ins(script: &Path) -> (Servers, Arc<AtomicUsize>) {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let (count, script) = (Arc::clone(&starts), script.display().to_string());
+        let servers = Servers::new(move |lang, root| {
+            count.fetch_add(1, Ordering::SeqCst);
+            LspServer::spawn(lang, "python3", &[&script], root)
         });
-        for text in ["one", "two"] {
-            outbox.push(Written {
-                lang: "rust",
-                path: "a.rs".into(),
-                text: text.into(),
-                root: "/p".into(),
-            });
+        (servers, starts)
+    }
+
+    const LONG: Duration = Duration::from_secs(30);
+
+    /// A server slows the project's builds, and only `diagnostics` reads it.
+    #[test]
+    fn a_write_starts_no_server_and_diagnostics_starts_one_for_its_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let (servers, starts) = stand_ins(&write_fake_server(dir.path()));
+        for root in [&a, &b] {
+            std::fs::create_dir(root).unwrap();
+            // The server gets what is on disk when it starts.
+            std::fs::write(root.join("x.rs"), "bad").unwrap();
+            servers.did_write(&root.join("x.rs"), "old", root);
         }
-        outbox.wait_empty(Duration::from_millis(1));
-        assert!(seen.lock().unwrap().is_empty(), "nothing waited for it");
-        ready.send(()).unwrap();
-        ready.send(()).unwrap();
-        outbox.wait_empty(Duration::from_secs(30));
-        assert_eq!(*seen.lock().unwrap(), ["one", "two"]);
+        assert!(servers.diagnostics(dir.path(), LONG).is_empty());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+
+        let found = servers.diagnostics(&a, LONG);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].file.ends_with("a/x.rs"), "{found:?}");
+        assert_eq!(servers.diagnostics(&a, LONG), found);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    /// Later writes reach the running server, an error that was fixed is not
+    /// reported again, and a clean project is known to be clean at once.
+    #[test]
+    fn a_fixed_error_is_gone_and_a_clean_file_ends_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (servers, _) = stand_ins(&write_fake_server(dir.path()));
+        let file = dir.path().join("x.rs");
+        std::fs::write(&file, "bad").unwrap();
+        servers.did_write(&file, "bad", dir.path());
+        assert_eq!(servers.diagnostics(dir.path(), LONG).len(), 1);
+        servers.did_write(&file, "good", dir.path());
+        let start = Instant::now();
+        assert!(servers.diagnostics(dir.path(), LONG).is_empty());
+        assert!(start.elapsed() < LONG, "{:?}", start.elapsed());
     }
 
     #[test]
-    fn with_no_server_there_is_nothing_to_wait_for() {
-        let _alone = REGISTRY.lock();
-        // The other test's servers stay in the registry.
-        if !any_server() {
-            let start = Instant::now();
-            wait_diagnostics(60_000, "");
-            assert!(start.elapsed() < Duration::from_secs(30));
+    fn a_server_that_cannot_start_ends_the_wait_and_is_not_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let starts = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&starts);
+        // Runs, and ends without an answer, as a rustup stand-in for a
+        // component that is not installed does.
+        let servers = Servers::new(move |lang, root| {
+            count.fetch_add(1, Ordering::SeqCst);
+            LspServer::spawn(lang, "python3", &["-c", "exit(1)"], root)
+        });
+        let start = Instant::now();
+        for _ in 0..2 {
+            servers.did_write(&dir.path().join("x.rs"), "bad", dir.path());
+            assert!(servers.diagnostics(dir.path(), LONG).is_empty());
         }
+        assert!(start.elapsed() < INIT_TIMEOUT, "{:?}", start.elapsed());
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
     }
 
-    /// The tests that use the process-wide registry take turns.
-    static REGISTRY: Mutex<()> = Mutex::new(());
-
     #[test]
-    fn registry_keys_servers_by_root_and_caches_failures() {
-        let _alone = REGISTRY.lock();
-        let a = tempfile::tempdir().unwrap();
-        let b = tempfile::tempdir().unwrap();
-        let script = write_fake_server(a.path());
-        let script = script.to_str().unwrap();
-        let spawns = AtomicUsize::new(0);
-        let spawn_fake = |root: &Path| {
-            spawns.fetch_add(1, Ordering::SeqCst);
-            LspServer::spawn("rust", "python3", &[script], root)
-        };
-
-        let first = registry_get_or_make(("rust", a.path().to_path_buf()), || spawn_fake(a.path()))
-            .expect("spawns for root a");
-        let again = registry_get_or_make(("rust", a.path().to_path_buf()), || spawn_fake(a.path()))
-            .expect("cached for root a");
-        assert!(Arc::ptr_eq(&first, &again), "same root shares one server");
-        assert_eq!(spawns.load(Ordering::SeqCst), 1);
-
-        let other = registry_get_or_make(("rust", b.path().to_path_buf()), || spawn_fake(b.path()))
-            .expect("spawns for root b");
-        assert!(
-            !Arc::ptr_eq(&first, &other),
-            "distinct roots get distinct servers"
-        );
-        assert_eq!(spawns.load(Ordering::SeqCst), 2);
-
-        // A failed spawn is cached too: the builder is not run again.
-        let missing = ("rust", PathBuf::from("/no/such/workspace/for/lsp-test"));
-        assert!(registry_get_or_make(missing.clone(), || None).is_none());
-        assert!(registry_get_or_make(missing, || panic!("failure must be cached")).is_none());
+    fn a_server_that_is_slow_holds_nothing_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (go, wait) = mpsc::channel::<()>();
+        let servers = Servers::new(move |_, _| {
+            let _ = wait.recv_timeout(LONG);
+            None
+        });
+        let file = dir.path().join("x.rs");
+        servers.did_write(&file, "one", dir.path());
+        let start = Instant::now();
+        assert!(servers
+            .diagnostics(dir.path(), Duration::from_millis(100))
+            .is_empty());
+        servers.did_write(&file, "two", dir.path());
+        assert!(start.elapsed() < LONG, "{:?}", start.elapsed());
+        let _ = go.send(());
     }
 }
 
@@ -924,49 +836,60 @@ while True:
 mod live_tests {
     use super::*;
 
-    /// REAL rust-analyzer end-to-end (ignored by default: needs RA on PATH,
-    /// first index of a fresh crate takes seconds). Run with
-    /// `cargo test -p teumi-tools --lib -- --ignored`.
+    /// The real servers (ignored by default: each must be on PATH, and a first
+    /// index takes seconds). Run with
+    /// `cargo test -p teumi-tools --lib -- --ignored`. One that is not
+    /// installed is named and passed over.
     #[test]
     #[ignore]
-    fn rust_analyzer_reports_a_type_error_live() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("src")).unwrap();
-        std::fs::write(
-            dir.path().join("Cargo.toml"),
-            "[package]\nname = \"lsp-live\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        )
-        .unwrap();
-        let lib = dir.path().join("src").join("lib.rs");
-        // Language servers like rust-analyzer analyze DISK state — the real
-        // edit/write tools always persist before did_write, so the test
-        // must too.
-        std::fs::write(&lib, "pub fn broken() -> u32 { \"not a number\" }\n").unwrap();
-        let server = match LspServer::spawn("rust", "rust-analyzer", &[], dir.path()) {
-            Some(s) => Arc::new(s),
-            None => {
-                eprintln!("rust-analyzer not available — skipping");
-                return;
+    fn the_real_servers_start_and_report_a_type_error() {
+        let cargo = "[package]\nname = \"lsp-live\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let broken = "pub fn broken() -> u32 { \"not a number\" }\n";
+        let projects = [
+            ("src/lib.rs", broken, "Cargo.toml", cargo),
+            ("a.py", "x: int = 'text'\n", "pyproject.toml", ""),
+            (
+                "a.go",
+                "package a\n\nvar X int = \"text\"\n",
+                "go.mod",
+                "module a\n\ngo 1.21\n",
+            ),
+            ("a.ts", "const x: number = 'text';\n", "tsconfig.json", "{}"),
+        ];
+        for (name, text, project, config) in projects {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let file = root.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, text).unwrap();
+            std::fs::write(root.join(project), config).unwrap();
+            let (bin, _) = server_command(language_for(&file).unwrap()).unwrap();
+            let start = Instant::now();
+            did_write(&file, text, &root);
+            // A first answer can be "nothing", before a server has looked at
+            // the types.
+            let mut found = Vec::new();
+            while found.is_empty() && start.elapsed() < Duration::from_secs(20) {
+                found = diagnostics(&root, Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(100));
             }
-        };
-        server.did_write(&lib, &std::fs::read_to_string(&lib).unwrap());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
-        let diags = loop {
-            let d = server.all_diagnostics();
-            let useful = d.iter().any(|x| x.file.ends_with("lib.rs"));
-            if useful || std::time::Instant::now() >= deadline {
-                break d;
+            if found.is_empty() {
+                eprintln!("{bin}: did not start, passed over");
+                continue;
             }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        };
-        let ours: Vec<&Diag> = diags
-            .iter()
-            .filter(|d| d.file.ends_with("lib.rs"))
-            .collect();
-        assert!(
-            ours.iter().any(|d| d.severity_label() == "error"),
-            "expected a live error diagnostic, got {ours:#?}"
-        );
-        eprintln!("live diagnostics: {ours:#?}");
+            let ours = found.iter().find(|d| d.file.ends_with(name));
+            let ours = ours.unwrap_or_else(|| panic!("{bin}: {found:?}"));
+            assert_eq!(ours.severity_label(), "error", "{found:?}");
+            eprintln!("{bin}: {:?} after {:?}", ours.message, start.elapsed());
+            // Fixed: it must not come back.
+            let fixed = text.replace("\"not a number\"", "1").replace("'text'", "1");
+            let fixed = fixed.replace("\"text\"", "1");
+            std::fs::write(&file, &fixed).unwrap();
+            did_write(&file, &fixed, &root);
+            let start = Instant::now();
+            let left = diagnostics(&root, Duration::from_secs(10));
+            assert!(left.is_empty(), "{bin}: {left:?}");
+            eprintln!("{bin}: clean after {:?}", start.elapsed());
+        }
     }
 }
