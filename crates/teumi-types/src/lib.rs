@@ -96,7 +96,10 @@ impl SessionEvent {
     /// Whether the event is there for the log's own reader only, and never
     /// leaves the server: an older client could not read it.
     pub fn is_log_only(&self) -> bool {
-        matches!(self, SessionEvent::ToolStarted { .. })
+        matches!(
+            self,
+            SessionEvent::ToolStarted { .. } | SessionEvent::CommandStarted { .. }
+        )
     }
 
     /// Drop what only the server needs before the event leaves it (H7b-2,
@@ -427,6 +430,15 @@ pub enum SessionEvent {
     /// clients do not get it ([`SessionEvent::is_log_only`]).
     ToolStarted {
         call_id: String,
+    },
+    /// A shell command that runs for longer than a moment (additive, log
+    /// only): its process id, when that process began in the system's own
+    /// unit, and what it is. When Teumi is killed the command goes on, and
+    /// whoever continues the log can find it.
+    CommandStarted {
+        pid: u32,
+        started: u64,
+        command: String,
     },
     ModelSelected {
         model: String,

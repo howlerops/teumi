@@ -37,6 +37,7 @@ pub mod instructions;
 pub mod jobs;
 pub mod judge;
 pub mod known_keys;
+pub mod leftover;
 pub mod line_diff;
 pub mod live_output;
 pub(crate) mod lockfile;

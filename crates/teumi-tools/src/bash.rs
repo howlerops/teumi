@@ -16,6 +16,7 @@ use std::time::Duration;
 use teumi_core::fsguard;
 use teumi_core::hooks::scrub_tokio_command;
 use teumi_core::instruction_guard;
+use teumi_core::leftover;
 use teumi_core::{Result, Tool, ToolCtx, ToolOutcome, ToolSpec};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -232,7 +233,12 @@ impl Tool for BashTool {
         let out_reader = spawn_capture(stdout, live.clone());
         let err_reader = spawn_capture(stderr, live.clone());
 
+        // Should Teumi be killed while it runs, the session says so later.
+        let noted = ctx.engine.as_ref().zip(ctx.session_id).zip(child_pid);
         if let Some(owner) = owner.as_ref().filter(|_| background) {
+            if let Some(((engine, session), pid)) = noted {
+                leftover::note_now(engine.store.as_ref(), session, pid, command).await;
+            }
             let ran = Duration::ZERO;
             return Ok(
                 match owner.adopt(
@@ -280,10 +286,17 @@ impl Tool for BashTool {
                 None => std::future::pending().await,
             }
         };
+        let note = async {
+            if let Some(((engine, session), pid)) = noted {
+                leftover::note(engine.store.as_ref(), session, pid, command).await;
+            }
+            std::future::pending::<std::convert::Infallible>().await
+        };
         // Bind first: the futures borrow `child`; the match must not.
         let waited = tokio::select! {
             biased;
             status = ended => Ok(status),
+            never = note => match never {},
             still = still => Err(Some(still)),
             () = tokio::time::sleep(limit) => Err(None),
         };

@@ -1409,7 +1409,7 @@ impl ReplayFolder {
                 });
             }
             // For whoever continues the log, not for whoever reads it.
-            SessionEvent::ToolStarted { .. } => {}
+            SessionEvent::ToolStarted { .. } | SessionEvent::CommandStarted { .. } => {}
             // A team stage note: one transcript note, shown as written.
             SessionEvent::Progress { text } => {
                 self.flush_tools();

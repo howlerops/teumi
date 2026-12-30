@@ -132,3 +132,49 @@ async fn a_client_lists_reads_and_stops_and_the_end_of_one_wakes_the_session() {
     teumi_core::jobs::forget(session);
     server.server.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_opens_a_session_reads_of_a_command_that_a_dead_teumi_left() {
+    use teumi_types::SessionEvent;
+    let server = spawn_server(vec![], 0).await;
+    let store = &server.server.state.store;
+    let session = store.create_session("t").await.unwrap().id;
+    let mut left = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let event = SessionEvent::CommandStarted {
+        pid: left.id(),
+        started: teumi_core::leftover::started(left.id()).unwrap(),
+        command: "npm run dev".into(),
+    };
+    store.append(session, &event).await.unwrap();
+
+    let mut client = WsClient::connect(server.addr).await;
+    let attach = Payload::Attach {
+        session_id: session,
+        last_seq: 0,
+    };
+    client.send(attach).await;
+    let snapshot = client
+        .recv_until(|p| matches!(p, Payload::Snapshot { .. }))
+        .await;
+    let Payload::Snapshot { events, .. } = snapshot.payload else {
+        unreachable!()
+    };
+    assert!(events.is_empty(), "the line itself is not for clients");
+    let note = client
+        .recv_until(|p| matches!(p, Payload::Note { .. }))
+        .await;
+    let Payload::Note { text } = note.payload else {
+        unreachable!()
+    };
+    assert!(text.contains("`npm run dev`"), "{text}");
+    assert!(
+        text.contains(&format!("`!kill -- -{}`", left.id())),
+        "{text}"
+    );
+    left.kill().unwrap();
+    left.wait().unwrap();
+    server.server.shutdown();
+}
