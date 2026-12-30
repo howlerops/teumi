@@ -564,6 +564,17 @@ pub trait SessionStore: Send + Sync {
         let _ = (id, pick);
         Ok(())
     }
+    /// The messages that wait in a session, oldest first: queued ones, and
+    /// ones sent into a turn that has not taken them yet. Default: none.
+    fn saved_waiting(&self, id: SessionId) -> Vec<String> {
+        let _ = id;
+        Vec::new()
+    }
+    /// Save them, in place of the ones before. Default: not kept.
+    fn save_waiting(&self, id: SessionId, messages: &[String]) -> Result<()> {
+        let _ = (id, messages);
+        Ok(())
+    }
     /// Number of parsed events in a session, cheaply. Default: a full
     /// `load` (correct everywhere). Stores with an on-disk log override
     /// this when callers ask repeatedly — the engine's checkpoint path
@@ -1218,6 +1229,11 @@ impl SteerInbox {
     /// Take every queued message, oldest first, leaving the inbox empty.
     pub fn drain(&self) -> Vec<String> {
         self.lock().drain(..).collect()
+    }
+
+    /// The messages that wait, oldest first.
+    pub fn waiting(&self) -> Vec<String> {
+        self.lock().iter().cloned().collect()
     }
 
     /// How many messages wait.

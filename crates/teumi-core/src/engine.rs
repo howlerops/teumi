@@ -2423,18 +2423,19 @@ impl Engine {
         let Some(inbox) = self.config.steer.as_ref() else {
             return Ok(());
         };
+        let mut taken = Vec::new();
         for text in inbox.drain() {
             let text = self.expand_command(&text).await.unwrap_or(text);
-            self.store
-                .append(
-                    session_id,
-                    &SessionEvent::Task {
-                        text: text.clone(),
-                        attachments: Vec::new(),
-                    },
-                )
-                .await?;
-            state.transcript.push(Message::user(text));
+            state.transcript.push(Message::user(text.clone()));
+            taken.push(SessionEvent::Task {
+                text,
+                attachments: Vec::new(),
+            });
+        }
+        // One write: they stop waiting (`SessionStore::saved_waiting`) with
+        // the first one that is in the log.
+        if !taken.is_empty() {
+            self.store.append_batch(session_id, &taken).await?;
         }
         Ok(())
     }

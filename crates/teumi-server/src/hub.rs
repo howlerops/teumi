@@ -230,6 +230,14 @@ impl SessionStore for BroadcastingStore {
         self.inner.save_approval_mode(id, mode)
     }
 
+    fn saved_waiting(&self, id: SessionId) -> Vec<String> {
+        self.inner.saved_waiting(id)
+    }
+
+    fn save_waiting(&self, id: SessionId, messages: &[String]) -> teumi_core::Result<()> {
+        self.inner.save_waiting(id, messages)
+    }
+
     fn saved_model_pick(&self, id: SessionId) -> Option<teumi_types::ModelPick> {
         self.inner.saved_model_pick(id)
     }
@@ -363,6 +371,14 @@ impl SessionStore for PinnedCreateStore {
         mode: teumi_core::ApprovalMode,
     ) -> teumi_core::Result<()> {
         self.inner.save_approval_mode(id, mode)
+    }
+
+    fn saved_waiting(&self, id: SessionId) -> Vec<String> {
+        self.inner.saved_waiting(id)
+    }
+
+    fn save_waiting(&self, id: SessionId, messages: &[String]) -> teumi_core::Result<()> {
+        self.inner.save_waiting(id, messages)
     }
 
     fn saved_model_pick(&self, id: SessionId) -> Option<teumi_types::ModelPick> {
@@ -521,6 +537,12 @@ pub struct SessionHandle {
     /// interrupts; popped only when a run completes successfully. Lock
     /// order: `run` -> `seq` -> `queue`.
     queue: Mutex<VecDeque<String>>,
+    /// The queued message whose run is starting: it waits until the run has
+    /// it in the log.
+    starting: Mutex<Option<String>>,
+    /// The waiting messages as they were last saved with the session (see
+    /// [`SessionHandle::keep_waiting`], which takes the queue's lock in it).
+    waiting_saved: Mutex<Vec<String>>,
     /// The newest `SessionEvent::Plan` this handle has seen via
     /// `on_persisted` (H2b). Read when a plan-phase run completes.
     plan: Mutex<Vec<PlanItem>>,
@@ -1345,6 +1367,7 @@ impl SessionHandle {
         // An interrupt discards undelivered steers (the queue, if any, is
         // a separate concept and is not kept here).
         let _discarded = self.steer.drain();
+        self.keep_waiting();
         let mut seq = lock(&self.seq);
         self.deny_parked_locked(&mut seq);
         if had_run {
@@ -1389,6 +1412,7 @@ impl SessionHandle {
             return Err(STEER_IDLE.to_string());
         }
         self.steer.push(text.clone());
+        self.keep_waiting();
         let mut seq = lock(&self.seq);
         self.publish_locked(&mut seq, Payload::Steered { text });
         drop(seq);
@@ -1614,6 +1638,7 @@ impl SessionHandle {
             queue.push_back(text);
             queue.iter().cloned().collect::<Vec<_>>()
         };
+        self.keep_waiting();
         self.publish_locked(&mut seq, Payload::QueueChanged { queued });
         drop(seq);
         drop(slot);
@@ -1632,6 +1657,7 @@ impl SessionHandle {
             queue.remove(index);
             queue.iter().cloned().collect::<Vec<_>>()
         };
+        self.keep_waiting();
         self.publish_locked(&mut seq, Payload::QueueChanged { queued });
         Ok(())
     }
@@ -1828,8 +1854,31 @@ impl SessionHandle {
             let next = queue.pop_front()?;
             (next, queue.iter().cloned().collect::<Vec<_>>())
         };
+        *lock(&self.starting) = Some(next.clone());
         self.publish_locked(seq, Payload::QueueChanged { queued });
         Some(next)
+    }
+
+    /// Saves the messages that wait, when they are others than the last time,
+    /// so that a session has them again after a crash or when its window was
+    /// closed. They come back as the queue: the user decides about them.
+    fn keep_waiting(&self) {
+        let mut saved = lock(&self.waiting_saved);
+        let mut waiting = self.steer.waiting();
+        waiting.extend(lock(&self.starting).clone());
+        waiting.extend(lock(&self.queue).iter().cloned());
+        for text in &mut waiting {
+            if let Some(clean) = self.secrets.clean_text(text) {
+                *text = clean;
+            }
+        }
+        if *saved == waiting {
+            return;
+        }
+        match self.shared_store.save_waiting(self.id, &waiting) {
+            Ok(()) => *saved = waiting,
+            Err(error) => tracing::warn!(session = %self.id, %error, "messages not saved"),
+        }
     }
 
     /// Fold one persisted event into the live view (usage accounting) and
@@ -1837,6 +1886,11 @@ impl SessionHandle {
     pub fn on_persisted(&self, event: &SessionEvent) {
         if event.is_log_only() {
             return;
+        }
+        // What was sent into the turn, or started this run, waits no more.
+        if matches!(event, SessionEvent::Task { .. }) {
+            lock(&self.starting).take();
+            self.keep_waiting();
         }
         let mut seq = lock(&self.seq);
         if let SessionEvent::Usage { usage, .. } = event {
@@ -2693,6 +2747,15 @@ impl SessionHub {
     pub fn interrupt_all(&self) {
         let handles: Vec<_> = lock(&self.inner.sessions).values().cloned().collect();
         for handle in handles {
+            // Nobody took back what was sent into the turn: it waits with the
+            // queue for the next time.
+            let unread = handle.steer.drain();
+            let mut queue = lock(&handle.queue);
+            unread
+                .into_iter()
+                .rev()
+                .for_each(|text| queue.push_front(text));
+            drop(queue);
             handle.interrupt();
         }
     }
@@ -2748,7 +2811,8 @@ impl SessionHub {
     ) -> Arc<SessionHandle> {
         // Callers that can refuse ask `claim` first; this covers sessions
         // this server just created.
-        if let Err(message) = self.claim(id) {
+        let claimed = self.claim(id);
+        if let Err(message) = &claimed {
             tracing::warn!(session = %id, "{message}");
         }
         let mut sessions = lock(&self.inner.sessions);
@@ -2835,6 +2899,13 @@ impl SessionHub {
         config.pause = Default::default();
         engine.config = config;
 
+        // What waited here when the session was left waits again. One that is
+        // open in another window has its messages there.
+        let waiting = match claimed {
+            Ok(()) => shared_store.saved_waiting(id),
+            Err(_) => Vec::new(),
+        };
+
         let (tx, _) = broadcast::channel(CHANNEL_CAPACITY);
         let handle = Arc::new(SessionHandle {
             id,
@@ -2866,7 +2937,9 @@ impl SessionHub {
             persona_base: Mutex::new(None),
             engine: Mutex::new(engine),
             steer,
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(waiting.iter().cloned().collect()),
+            starting: Mutex::new(None),
+            waiting_saved: Mutex::new(waiting),
             plan: Mutex::new(Vec::new()),
             plan_pending: AtomicBool::new(false),
             context: Mutex::new(None),
@@ -3872,6 +3945,88 @@ mod tests {
         assert_eq!(hub.enqueue(id, "overflow".into()).unwrap_err(), QUEUE_FULL);
         assert_eq!(queued_of(&handle).len(), QUEUE_CAP);
         handle.interrupt();
+    }
+
+    /// The hub of a new process over the same sessions, after the old one died
+    /// without another word.
+    fn after_a_crash(hub: &SessionHub) -> SessionHub {
+        let engine = lock(&hub.inner.template).clone().unwrap();
+        let new = SessionHub::empty();
+        new.set_engine(engine);
+        new
+    }
+
+    fn task_event(text: &str) -> SessionEvent {
+        SessionEvent::Task {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_messages_are_back_in_the_queue_after_a_crash() {
+        let hub = test_hub();
+        let id = SessionId::new_v4();
+        let handle = hub.ensure_session(id, None);
+        hub.start_run(id, parked_run(id)).unwrap();
+        hub.enqueue(id, "then this".into()).unwrap();
+        hub.steer(id, "not that file".into()).unwrap();
+        hub.enqueue(id, "and that".into()).unwrap();
+        hub.dequeue(id, 1).unwrap();
+
+        let new = after_a_crash(&hub);
+        let mut starts = recording_starter(&new);
+        let back = new.ensure_session(id, None);
+        assert_eq!(queued_of(&back), ["not that file", "then this"]);
+        assert!(!back.is_busy() && back.steer.is_empty());
+        assert!(starts.try_recv().is_err(), "they wait for the user");
+
+        // The run takes the one sent into it, so only the queue waits.
+        handle.steer.drain();
+        handle.on_persisted(&task_event("not that file"));
+        let back = after_a_crash(&hub).ensure_session(id, None);
+        assert_eq!(queued_of(&back), ["then this"]);
+        handle.interrupt();
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_waits_until_its_run_has_it() {
+        let hub = test_hub();
+        let mut starts = recording_starter(&hub);
+        let id = SessionId::new_v4();
+        let handle = hub.ensure_session(id, None);
+        let (done, gate) = tokio::sync::oneshot::channel();
+        hub.start_run(id, gated_run(id, gate)).unwrap();
+        hub.enqueue(id, "next".into()).unwrap();
+        done.send(()).unwrap();
+        starts.recv().await.expect("starter invoked");
+        assert!(queued_of(&handle).is_empty());
+
+        let back = after_a_crash(&hub).ensure_session(id, None);
+        assert_eq!(queued_of(&back), ["next"], "its run had not begun");
+        handle.on_persisted(&task_event("next"));
+        let back = after_a_crash(&hub).ensure_session(id, None);
+        assert!(queued_of(&back).is_empty());
+    }
+
+    /// Esc takes back what was sent into the turn; closing the window doesn't.
+    #[tokio::test]
+    async fn closing_keeps_what_an_interrupt_takes_back() {
+        for (closed, kept) in [(false, vec!["queued"]), (true, vec!["sent", "queued"])] {
+            let hub = test_hub();
+            let id = SessionId::new_v4();
+            let handle = hub.ensure_session(id, None);
+            hub.start_run(id, parked_run(id)).unwrap();
+            hub.enqueue(id, "queued".into()).unwrap();
+            hub.steer(id, "sent".into()).unwrap();
+            if closed {
+                hub.interrupt_all();
+            } else {
+                handle.interrupt();
+            }
+            let back = after_a_crash(&hub).ensure_session(id, None);
+            assert_eq!(queued_of(&back), kept);
+        }
     }
 
     #[tokio::test]

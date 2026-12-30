@@ -159,6 +159,11 @@ impl Inner {
         self.root.join(format!("{id}.meta.json"))
     }
 
+    /// The messages that wait in the session, as a JSON list; no file, none.
+    fn waiting_path(&self, id: SessionId) -> PathBuf {
+        self.root.join(format!("{id}.waiting.json"))
+    }
+
     fn ensure_root(&self) -> Result<()> {
         let fail = |e: std::io::Error| {
             Error::Session(format!("could not create {}: {e}", self.root.display()))
@@ -239,12 +244,15 @@ impl Inner {
     }
 
     fn write_meta(&self, meta: &SessionMeta) -> Result<()> {
-        let path = self.meta_path(meta.id);
         let data = serde_json::to_string_pretty(meta)
             .map_err(|e| Error::Session(format!("could not serialize meta: {e}")))?;
-        // Write-then-rename: a truncate-in-place write interrupted by a
-        // crash corrupts the meta file and permanently bricks every future
-        // append (read_meta fails forever after). The temp name is unique per
+        self.replace_file(&self.meta_path(meta.id), &data)
+    }
+
+    /// Write `data` in place of what the file at `path` holds.
+    fn replace_file(&self, path: &Path, data: &str) -> Result<()> {
+        // Write-then-rename: a truncate-in-place write that a crash
+        // interrupts leaves half a file. The temp name is unique per
         // writer (pid, clock, sequence), so two writers never share, clobber
         // or rename each other's temp file. `create_new` makes a collision a
         // hard error instead of a silent overwrite.
@@ -253,11 +261,10 @@ impl Inner {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = self.root.join(format!(
-            "{}.meta.json.{}.{nanos}.{seq}.tmp",
-            meta.id,
-            std::process::id()
-        ));
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let tmp = self
+            .root
+            .join(format!("{name}.{}.{nanos}.{seq}.tmp", std::process::id()));
         let written = private_file_options()
             .write(true)
             .create_new(true)
@@ -270,7 +277,7 @@ impl Inner {
                 tmp.display()
             )));
         }
-        std::fs::rename(&tmp, &path).map_err(|e| {
+        std::fs::rename(&tmp, path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             Error::Session(format!("could not replace {}: {e}", path.display()))
         })
@@ -664,7 +671,7 @@ impl Inner {
         let meta = base.with_extension("meta.json");
         let rewind = base.with_extension("rewind");
         let mut existed = false;
-        for path in [jsonl, meta, rewind] {
+        for path in [jsonl, meta, rewind, self.waiting_path(id)] {
             match std::fs::remove_file(&path) {
                 Ok(()) => existed = true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -861,6 +868,36 @@ impl SessionStore for JsonlSessionStore {
 
     fn save_model_pick(&self, id: SessionId, pick: Option<ModelPick>) -> Result<()> {
         self.inner.set_kept_sync(id, |meta| meta.model_pick = pick)
+    }
+
+    fn saved_waiting(&self, id: SessionId) -> Vec<String> {
+        let path = self.inner.waiting_path(id);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        serde_json::from_str(&text).unwrap_or_else(|error| {
+            tracing::warn!(path = %path.display(), %error, "waiting messages unreadable");
+            Vec::new()
+        })
+    }
+
+    /// A file of its own, not the meta: that one is rewritten with every
+    /// event, by every process that has the session, and clients get it.
+    fn save_waiting(&self, id: SessionId, messages: &[String]) -> Result<()> {
+        let path = self.inner.waiting_path(id);
+        if messages.is_empty() {
+            return match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::Session(format!(
+                    "cannot delete {}: {e}",
+                    path.display()
+                ))),
+                _ => Ok(()),
+            };
+        }
+        self.inner.ensure_root()?;
+        let data = serde_json::to_string(messages)
+            .map_err(|e| Error::Session(format!("could not serialize messages: {e}")))?;
+        self.inner.replace_file(&path, &data)
     }
 
     /// Fork at a user turn (Program V4): create the new transcript, record
@@ -1821,6 +1858,31 @@ mod fork_lineage_tests {
         let asking = JsonlSessionStore::new(dir.path()).with_new_session_mode(ApprovalMode::Deny);
         let id = asking.create_session("s").await.unwrap().id;
         assert_eq!(store.saved_approval_mode(id), Some(ApprovalMode::Deny));
+    }
+
+    /// Other processes see them, a lost meta file does not take them along,
+    /// and an empty list leaves no file.
+    #[tokio::test]
+    async fn waiting_messages_are_kept_beside_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path());
+        let id = store.create_session("t").await.unwrap().id;
+        let file = dir.path().join(format!("{id}.waiting.json"));
+        assert!(store.saved_waiting(id).is_empty());
+        store.save_waiting(id, &[]).unwrap();
+        let messages = ["first\nline two".to_string(), "second".to_string()];
+        store.save_waiting(id, &messages).unwrap();
+        std::fs::remove_file(dir.path().join(format!("{id}.meta.json"))).unwrap();
+        let other = JsonlSessionStore::new(dir.path());
+        assert_eq!(other.saved_waiting(id), messages);
+        assert!(other.list().await.unwrap().is_empty(), "it is no session");
+        store.save_waiting(id, &[]).unwrap();
+        assert!(!file.exists() && other.saved_waiting(id).is_empty());
+
+        std::fs::write(&file, "[\"torn").unwrap();
+        assert!(other.saved_waiting(id).is_empty());
+        assert!(store.delete(id).await.unwrap());
+        assert!(!file.exists());
     }
 
     #[tokio::test]
