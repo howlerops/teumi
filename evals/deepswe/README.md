@@ -4,6 +4,9 @@ Runs the three agents on the same hard tasks from [DeepSWE v1.1](https://github.
 (Apache-2.0) and scores each change with the benchmark's own hidden tests. You start it yourself; it uses each
 agent as it is installed and signed in, and never reads, sets, copies or prints a key or a token.
 
+This page is the manual. What the runs showed so far, what was changed because of them and what didn't help is in
+[PERFORMANCE.md](../PERFORMANCE.md#long-code-changes-deepswe).
+
 ```sh
 python3 evals/deepswe/bench.py rehearse   # free: the whole path with a stand-in model, about 5 minutes after the download
 python3 evals/deepswe/bench.py trial      # one real task with each of the three
@@ -68,6 +71,9 @@ averaged 99 turns and $11.84 a task. With Opus 5.6's lower price and `high` effo
 | `trial` | 3 | $10 to $30 | 1 to 2 hours |
 | `run` | 36 (the trial counts) | $100 to $350 | about a day |
 | `run --tasks 24 --rounds 3` | 216 | $650 to $2,000 | about a week |
+
+The first full run came out within that: twelve tasks with all three were $179 at list prices. Teumi and oh-my-pi alone on six tasks took
+about 5 and a half hours and $48.
 
 A plan isn't charged this way, and no public number says what share of a weekly limit it is. The trial ends with the
 tokens it really used and what twelve tasks would take; compare `/usage` in Claude Code before and after it. When an agent
