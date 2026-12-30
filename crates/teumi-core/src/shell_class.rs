@@ -20,6 +20,84 @@ pub fn shell_class(command: &str) -> CallClass {
     known(command).unwrap_or(CallClass::Barrier)
 }
 
+/// The class of a command that the model called independent. Its word decides
+/// where the words of the command do not, and never against them: what plainly
+/// changes the project, installs something or is about processes runs alone.
+pub fn independent(command: &str) -> CallClass {
+    match known(command) {
+        Some(CallClass::Tests) => CallClass::Independent,
+        Some(class) => class,
+        None if plainly_not(command) => CallClass::Barrier,
+        None => CallClass::Independent,
+    }
+}
+
+/// Whether some part of `command` moves the work tree, writes into it by
+/// redirect, installs, or signals.
+fn plainly_not(command: &str) -> bool {
+    const INSTALLS: [&str; 10] = [
+        "install",
+        "i",
+        "ci",
+        "add",
+        "remove",
+        "uninstall",
+        "update",
+        "upgrade",
+        "sync",
+        "link",
+    ];
+    let command = &without_stream_plumbing(command);
+    // What a script it writes does with its own processes is its affair.
+    let outside = without_heredocs(command);
+    let own_place = |target: &str| {
+        let target = target.trim_start_matches([' ', '"', '\'', '>']);
+        target.is_empty() || target.starts_with(['/', '$'])
+    };
+    if outside.replace("&&", "").contains('&') || !outside.split('>').skip(1).all(own_place) {
+        return true;
+    }
+    let signals = |words: &Vec<&str>| {
+        let first = program(words[0]);
+        ABOUT_PROCESSES.contains(&first) && first != "sleep"
+    };
+    if command_segments(&outside).iter().any(signals) {
+        return true;
+    }
+    command_segments(command).iter().any(|words| {
+        let second = words.get(1).copied().unwrap_or("");
+        match program(words[0]) {
+            "git" => !only_looks(words),
+            "npm" | "pnpm" | "yarn" | "bun" | "pip" | "pip3" | "uv" | "poetry" | "cargo"
+            | "apt" | "apt-get" | "apk" | "brew" => INSTALLS.contains(&second),
+            "go" => matches!(second, "get" | "mod" | "generate" | "fmt"),
+            _ => false,
+        }
+    })
+}
+
+/// The command without the text of its heredocs.
+fn without_heredocs(command: &str) -> String {
+    let mut kept = Vec::new();
+    let mut lines = command.lines();
+    while let Some(line) = lines.next() {
+        kept.push(line);
+        // `<<<` is a here-string: its text is on the line.
+        let starts = line.split("<<").skip(1).filter(|_| !line.contains("<<<"));
+        for start in starts {
+            let end: String = start
+                .trim_start_matches(['-', ' ', '\'', '"', '\\'])
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !end.is_empty() {
+                lines.by_ref().find(|line| line.trim() == end);
+            }
+        }
+    }
+    kept.join("\n")
+}
+
 fn known(command: &str) -> Option<CallClass> {
     // What runs inside `$(...)` is not judged.
     if ["$(", "`", "<(", ">("]
@@ -192,6 +270,35 @@ mod tests {
             "go vet ./... && go test ./...",
         ] {
             assert_eq!(class(command), CallClass::Tests, "{command}");
+        }
+    }
+
+    #[test]
+    fn the_word_of_the_model_counts_where_the_command_does_not_tell() {
+        for command in [
+            "go build -o $TMPDIR/scc . && sh $TMPDIR/compare.sh",
+            "go test ./...",
+            "npm test",
+            "./run_corpus.sh a b",
+            "sleep 5; curl -s localhost:8080",
+            "cat > $TMPDIR/v.sh <<'EOF'\n./a > x & wait\nkill $!\nEOF\nsh $TMPDIR/v.sh > /tmp/out",
+        ] {
+            assert_eq!(independent(command), CallClass::Independent, "{command}");
+        }
+        assert_eq!(independent("git status"), CallClass::ReadOpaque);
+        for command in [
+            "git stash && go test ./... && git stash pop",
+            "npm install && npm test",
+            "go generate ./...",
+            "cargo add serde",
+            "pkill -f scc; ./scc .",
+            "wait bg1",
+            "./server & sleep 1; ./client",
+            "./bench.sh > bench.txt",
+            "cat > run.sh <<'EOF'\n./a\nEOF\nsh run.sh",
+            "cat > /tmp/v.sh <<'EOF'\ngit checkout main\nEOF\nsh /tmp/v.sh",
+        ] {
+            assert_eq!(independent(command), CallClass::Barrier, "{command}");
         }
     }
 
