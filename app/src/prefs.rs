@@ -18,6 +18,11 @@ pub fn get(path: &Path, key: &str) -> Option<String> {
     text.lines().find_map(|line| value_of(line, key))
 }
 
+/// Whether a setting that is on by default is on.
+pub fn is_on(path: Option<&Path>, key: &str) -> bool {
+    path.and_then(|path| get(path, key)).is_none_or(|value| value != "off")
+}
+
 /// Sets `key`, creating the file (and its folder) when needed.
 pub fn set(path: &Path, key: &str, value: &str) -> Result<(), String> {
     let mut lines: Vec<String> = std::fs::read_to_string(path)

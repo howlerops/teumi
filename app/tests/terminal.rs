@@ -13,11 +13,13 @@ use std::{
 use futures_util::{SinkExt, StreamExt};
 use teumi_app::{
     chat::UiAction,
+    session::ServerNews,
     session::{self, LiveOptions, Resume},
-    startup::{self, Args, Plan, ServerChild, ServerSpec, Source},
+    startup::{self, Args, Keeper, Plan, ServerChild, ServerSpec, Source},
 };
-use teumi_mobile_core::ConnectionState;
+use teumi_mobile_core::{ConfigPatch, ConnectionState};
 use teumi_protocol::{Frame, LiveState, Payload, PROTOCOL_VERSION};
+use teumi_types::{Message, SessionEvent, ToolCall};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{accept_async, WebSocketStream};
@@ -196,6 +198,66 @@ exit 2",
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The app's own server is started again when it dies, and stays off when it
+/// dies again and again. Quitting stops it as before.
+#[test]
+fn the_apps_server_is_kept_up() {
+    let dir = std::env::temp_dir().join(format!("teumi-keep-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("dir");
+    let (bin, socket) = (dir.join("fake-serve"), dir.join("s"));
+    // Listens where it is told to, as `teumi serve` does.
+    let listens = "import os, socket, sys, time
+path = sys.argv[sys.argv.index(\"--socket\") + 1]
+if os.path.exists(path): os.unlink(path)
+s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen()
+time.sleep(60)";
+    script(&bin, &format!("exec python3 -c '{listens}' \"$@\""));
+    let spec = ServerSpec {
+        bin,
+        listen: "disabled".into(),
+        socket: Some(socket.clone()),
+        log: dir.join("log"),
+        ..ServerSpec::default()
+    };
+    let start = || {
+        let server = ServerChild::start(&spec, WAIT).expect("starts");
+        let (tell, news) = mpsc::channel();
+        let pid = server.pid();
+        let keeper = Keeper::new(server, spec.clone(), move |said| {
+            let _ = tell.send(said);
+        });
+        (pid, keeper, news)
+    };
+    let running = || {
+        let list = Command::new("pgrep").arg("-f").arg(&socket).output().expect("pgrep").stdout;
+        let list = String::from_utf8_lossy(&list).into_owned();
+        list.lines().filter_map(|pid| pid.parse().ok()).collect::<Vec<u32>>()
+    };
+    let kill = |pid: u32| {
+        assert!(Command::new("kill").arg("-9").arg(pid.to_string()).status().unwrap().success());
+    };
+
+    let (pid, keeper, news) = start();
+    assert_eq!(running(), [pid]);
+    for _ in 0..2 {
+        kill(running()[0]);
+        assert_eq!(news.recv_timeout(WAIT), Ok(ServerNews::Down { crashed: true }));
+        assert_eq!(news.recv_timeout(WAIT), Ok(ServerNews::Up));
+        assert_eq!(running().len(), 1);
+    }
+    kill(running()[0]);
+    assert_eq!(news.recv_timeout(WAIT), Ok(ServerNews::Down { crashed: true }));
+    let Ok(ServerNews::Gone(why)) = news.recv_timeout(WAIT) else { panic!("it goes on") };
+    assert!(why.contains("3 times") && why.contains("/restart"), "{why}");
+    drop(keeper);
+
+    let (pid, keeper, news) = start();
+    drop(keeper);
+    assert!(!alive(pid) && running().is_empty(), "it stops with the app");
+    assert!(news.recv().is_err(), "and that is no news");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn spec(bin: PathBuf, listen: &str) -> ServerSpec {
     ServerSpec {
         bin,
@@ -312,10 +374,28 @@ async fn send_frame(ws: &mut Ws, frame: &Frame) {
     ws.send(WsMessage::Text(json.into())).await.expect("server: send");
 }
 
-/// Two connections. The first attaches, then the socket drops. The second
-/// must start with an attach to the same session again. Each attach the
-/// server receives is reported.
-fn start_flaky_server(session: Uuid) -> (String, mpsc::Receiver<Payload>) {
+/// What one connection of the scripted server shows, and what ends it.
+struct Round {
+    events: Vec<SessionEvent>,
+    running: bool,
+    /// Sent after the snapshot.
+    then: Vec<Payload>,
+    /// The socket drops when this says so (or its sender is gone).
+    until: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl Round {
+    fn idle(until: Option<tokio::sync::oneshot::Receiver<()>>) -> Self {
+        Self { events: Vec::new(), running: false, then: Vec::new(), until }
+    }
+}
+
+/// One connection after the other. Each frame of the client after its hello
+/// is reported, with the number of the connection.
+fn start_scripted_server(
+    session: Uuid,
+    rounds: Vec<Round>,
+) -> (String, mpsc::Receiver<(usize, Payload)>) {
     let (url_tx, url_rx) = mpsc::channel();
     let (report_tx, report_rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -327,48 +407,49 @@ fn start_flaky_server(session: Uuid) -> (String, mpsc::Receiver<Payload>) {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
             let addr = listener.local_addr().expect("addr");
             url_tx.send(format!("ws://{addr}")).expect("send url");
-            for round in 0..2 {
+            for (number, round) in rounds.into_iter().enumerate() {
                 let (stream, _) = listener.accept().await.expect("accept");
                 let mut ws = accept_async(stream).await.expect("ws accept");
                 let hello = read_frame(&mut ws).await;
                 assert!(matches!(hello.payload, Payload::Hello { .. }), "expected hello");
-                send_frame(
-                    &mut ws,
-                    &Frame::event(
-                        None,
-                        0,
-                        Payload::Welcome {
-                            server_version: "0.1.3".into(),
-                            protocol: PROTOCOL_VERSION,
-                            commands: Vec::new(),
-                            approval_mode: None,
-                            command_rows: Vec::new(),
-                        },
-                    ),
-                )
-                .await;
+                let welcome = Payload::Welcome {
+                    server_version: "0.1.3".into(),
+                    protocol: PROTOCOL_VERSION,
+                    commands: Vec::new(),
+                    approval_mode: None,
+                    command_rows: Vec::new(),
+                };
+                send_frame(&mut ws, &Frame::event(None, 0, welcome)).await;
                 let attach = read_frame(&mut ws).await;
-                report_tx.send(attach.payload).expect("report attach");
-                let live = LiveState::default();
-                send_frame(
-                    &mut ws,
-                    &Frame::event(
-                        Some(session),
-                        0,
-                        Payload::Snapshot {
-                            session_id: session,
-                            last_seq: 0,
-                            events: vec![],
-                            live,
+                report_tx.send((number, attach.payload)).expect("report attach");
+                let snapshot = Payload::Snapshot {
+                    session_id: session,
+                    last_seq: 0,
+                    events: round.events,
+                    live: LiveState { running: round.running, ..LiveState::default() },
+                };
+                for payload in std::iter::once(snapshot).chain(round.then) {
+                    send_frame(&mut ws, &Frame::event(Some(session), 0, payload)).await;
+                }
+                let mut until = round.until;
+                loop {
+                    let dropped = async {
+                        match until.as_mut() {
+                            Some(until) => drop(until.await),
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        () = dropped => break,
+                        message = ws.next() => match message {
+                            Some(Ok(WsMessage::Text(json))) => {
+                                let frame: Frame = serde_json::from_str(&json).expect("json");
+                                let _ = report_tx.send((number, frame.payload));
+                            }
+                            Some(Ok(_)) => {}
+                            _ => break,
                         },
-                    ),
-                )
-                .await;
-                if round == 0 {
-                    // Drop the socket: the client must come back on its own.
-                    drop(ws);
-                } else {
-                    while ws.next().await.is_some() {}
+                    }
                 }
             }
         });
@@ -380,7 +461,10 @@ fn start_flaky_server(session: Uuid) -> (String, mpsc::Receiver<Payload>) {
 #[test]
 fn dropped_connection_reattaches_to_the_same_session() {
     let session = Uuid::new_v4();
-    let (url, attaches) = start_flaky_server(session);
+    let (drop_it, dropped) = tokio::sync::oneshot::channel();
+    drop(drop_it);
+    let rounds = vec![Round::idle(Some(dropped)), Round::idle(None)];
+    let (url, reports) = start_scripted_server(session, rounds);
     let mut live = session::spawn(LiveOptions {
         url,
         session: Some(session),
@@ -397,7 +481,7 @@ fn dropped_connection_reattaches_to_the_same_session() {
         while let Some(s) = live.try_snapshot() {
             saw_down |= s.connection == ConnectionState::Disconnected;
         }
-        if let Ok(payload) = attaches.try_recv() {
+        if let Ok((_, payload @ Payload::Attach { .. })) = reports.try_recv() {
             attached.push(payload);
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -408,5 +492,81 @@ fn dropped_connection_reattaches_to_the_same_session() {
             matches!(payload, Payload::Attach { session_id, .. } if *session_id == session),
             "expected attach to {session}, got {payload:?}"
         );
+    }
+}
+
+/// The app's own server dies in a turn and is started again: the new one gets
+/// the session's settings, then the turn goes on. Not when the user had
+/// stopped it, when the server was asked to stop, when the turn had ended, or
+/// when it went on twice without a step.
+#[test]
+fn a_turn_goes_on_when_the_apps_own_server_crashed() {
+    let task = |text: &str| SessionEvent::Task { text: text.into(), attachments: Vec::new() };
+    let asks = || {
+        let mut message = Message::assistant("");
+        message.tool_calls = vec![ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "make"}),
+        }];
+        SessionEvent::Message { parent_id: None, message }
+    };
+    let says =
+        |text: &str| SessionEvent::Message { parent_id: None, message: Message::assistant(text) };
+    let cut_off = vec![task("build it"), asks()];
+    let again = || task("[retry] The last turn stopped.");
+    let twice = vec![task("build it"), asks(), again(), asks(), again(), asks()];
+    let ended = vec![task("build it"), asks(), says("Built.")];
+    let cases = [
+        (true, false, cut_off.clone(), true),
+        (true, true, cut_off.clone(), false),
+        (false, false, cut_off, false),
+        (true, false, ended, false),
+        (true, false, twice, false),
+    ];
+    for (number, (crashed, esc, events, goes_on)) in cases.into_iter().enumerate() {
+        let session = Uuid::new_v4();
+        let (drop_it, dropped) = tokio::sync::oneshot::channel();
+        let picked = ConfigPatch { model: Some("other-model".into()), ..Default::default() };
+        let first = Round {
+            events: vec![task("build it"), asks()],
+            running: true,
+            then: vec![Payload::ConfigChanged { patch: picked.clone() }],
+            until: Some(dropped),
+        };
+        let second = Round { events, ..Round::idle(None) };
+        let (url, reports) = start_scripted_server(session, vec![first, second]);
+        let options = LiveOptions { url, session: Some(session), ..Default::default() };
+        let mut live = session::spawn(options).expect("driver");
+        let wait = |live: &mut session::Live, what: &str, done: &dyn Fn(&_) -> bool| {
+            let deadline = Instant::now() + WAIT;
+            while !live.try_snapshot().is_some_and(|s| done(&s)) {
+                assert!(Instant::now() < deadline, "case {number}: never {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&mut live, "at work", &|s: &teumi_mobile_core::ViewModelSnapshot| {
+            s.running && !s.config_changes.is_empty()
+        });
+        if esc {
+            live.act(UiAction::Interrupt);
+            while !matches!(reports.recv_timeout(WAIT), Ok((0, Payload::Interrupt { .. }))) {}
+        }
+        live.status.tell(ServerNews::Down { crashed });
+        drop(drop_it);
+        live.status.tell(ServerNews::Up);
+        wait(&mut live, "back", &|s: &teumi_mobile_core::ViewModelSnapshot| {
+            let said = s.last_note.iter().chain(&s.last_error);
+            said.clone().any(|said| said.contains("started again") || said.contains("again in"))
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let sent: Vec<Payload> = reports.try_iter().filter(|(n, _)| *n == 1).map(|r| r.1).collect();
+        let at = |wanted: &dyn Fn(&Payload) -> bool| sent.iter().position(wanted);
+        let config = at(&|p| matches!(p, Payload::SetConfig { patch } if *patch == picked));
+        let retry =
+            at(&|p| matches!(p, Payload::Submit { task, .. } if task.starts_with("[retry]")));
+        assert!(config.is_some(), "case {number}: {sent:?}");
+        assert_eq!(retry.is_some(), goes_on, "case {number}: {sent:?}");
+        assert!(retry.is_none() || retry > config, "case {number}: {sent:?}");
     }
 }

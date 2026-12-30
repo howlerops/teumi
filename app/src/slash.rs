@@ -153,7 +153,7 @@ pub const LOCAL: &[Entry] = &[
 /// The app's own commands for this target: [`LOCAL`], the shared crate's
 /// `APP_COMMANDS` (`/clear`, `/context`, `/theme`) and `/cloud` (on the web the
 /// owner's Cloud screen, in the terminal runs of this repository), plus
-/// `/restart` and `/alerts` on the terminal (the web has push notifications in
+/// `/restart`, `/alerts` and `/autoretry` on the terminal (the web has push notifications in
 /// Settings).
 pub fn local_entries() -> Vec<Entry> {
     let mut entries = LOCAL.to_vec();
@@ -200,6 +200,11 @@ pub fn local_entries() -> Vec<Entry> {
             about: Cow::Borrowed(
                 "notify or ring when a turn ends or needs you while you are in another window",
             ),
+        });
+        entries.push(Entry {
+            name: Cow::Borrowed("autoretry"),
+            usage: Cow::Borrowed("/autoretry [on|off]"),
+            about: Cow::Borrowed("go on with a turn by itself when Teumi's server crashed in it"),
         });
     }
     entries
@@ -364,6 +369,12 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
             "on" => UiAction::Alerts(Some(true)),
             "off" => UiAction::Alerts(Some(false)),
             _ => usage("alerts"),
+        },
+        "autoretry" if !WEB_CONTROLS => match args {
+            "" => UiAction::Autoretry(None),
+            "on" => UiAction::Autoretry(Some(true)),
+            "off" => UiAction::Autoretry(Some(false)),
+            _ => usage("autoretry"),
         },
         "sessions" => UiAction::Nav(NavStep::Open(Screen::Sessions)),
         "settings" => UiAction::Nav(NavStep::Open(Screen::Settings)),
@@ -757,6 +768,7 @@ mod tests {
         assert_eq!(run("/pin"), UiAction::TogglePin);
         assert_eq!(run("/retry"), UiAction::Retry);
         assert_eq!(run("/alerts off"), UiAction::Alerts(Some(false)));
+        assert_eq!(run("/autoretry off"), UiAction::Autoretry(Some(false)));
     }
 
     #[test]

@@ -242,9 +242,7 @@ mod native {
 
     /// Whether alerts are on.
     pub fn alerts_on(config: Option<&Path>) -> bool {
-        config
-            .and_then(|path| crate::prefs::get(path, ALERTS_KEY))
-            .is_none_or(|value| value != "off")
+        crate::prefs::is_on(config, ALERTS_KEY)
     }
 
     #[cfg(test)]
