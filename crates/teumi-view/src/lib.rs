@@ -1242,6 +1242,11 @@ impl ReplayFolder {
         &self.entries[start..]
     }
 
+    /// Reads an event that is on screen already, for what the next ones mean.
+    pub fn follow(&mut self, event: &SessionEvent) {
+        self.closing.read(event);
+    }
+
     /// Fold one event into the accumulator, then flush any tools the event
     /// boundary closes. `push` returns exactly what this appended.
     fn fold_event(&mut self, event: &SessionEvent) {

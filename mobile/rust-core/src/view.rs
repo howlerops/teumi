@@ -3689,11 +3689,11 @@ pub(crate) struct FoldState {
     /// Event/ToolResult path); guards the live-strip commit at turn end
     /// against servers that send both.
     pub committed_tools: bool,
-    /// The text of the newest assistant `Message` that arrived live and
-    /// was committed through the Event path (None after a snapshot, a
-    /// turn end, or a tool-only message). At `TurnDone` it tells whether
-    /// the run's answer is already on screen.
-    answer_seen: Option<String>,
+    /// What the agent said in this run, message by message, as it was
+    /// committed through the Event path or a snapshot. At `TurnDone` it tells
+    /// how much of the run's answer is already on screen: the reply to a
+    /// closing check can be a part of it (`teumi_types::closing`).
+    said: Vec<String>,
     /// When the current run's task landed (epoch ms), to time its footer.
     turn_started_ms: Option<u64>,
     /// The tool calls of the current and the closing run (name and
@@ -3795,6 +3795,7 @@ impl FoldState {
                 vm.turn_finished = None;
                 self.turn_started_ms = teumi_view::now_epoch_ms();
                 new_run = true;
+                self.said.clear();
             }
         }
         if let SessionEvent::ModelSelected { model, .. } = &event {
@@ -3812,8 +3813,9 @@ impl FoldState {
             if message.role == Role::Assistant {
                 vm.streaming_text.clear();
                 vm.streaming_reasoning.clear();
-                self.answer_seen =
-                    (!message.content.trim().is_empty()).then(|| message.content.clone());
+                if !message.content.trim().is_empty() {
+                    self.said.push(message.content.clone());
+                }
             }
         }
         // The single incremental push: the folder returns exactly the
@@ -3882,7 +3884,7 @@ impl FoldState {
         // seeded above lists the same calls. Without the mark the turn end
         // would commit the strip as a second summary row.
         self.committed_tools = live.running && run_tools_committed(&vm.history, &live.turn_tools);
-        self.answer_seen = None;
+        self.said.clear();
     }
 
     /// Fold one live `Tool` frame through the canonical tracker.
@@ -4146,6 +4148,19 @@ pub(crate) fn fold_snapshot(
         .into_iter()
         .collect();
     fold.reset_to_prefix();
+    let run = events
+        .iter()
+        .rposition(|event| matches!(event, SessionEvent::Task { .. }))
+        .unwrap_or(0);
+    for event in &events[run..] {
+        // What the reply to a closing check is depends on what came before.
+        fold.folder.follow(event);
+        if let SessionEvent::Message { message, .. } = event {
+            if message.role == Role::Assistant && !message.content.trim().is_empty() {
+                fold.said.push(message.content.clone());
+            }
+        }
+    }
 }
 
 /// Session counters from a persisted log, the same units the live
@@ -4198,6 +4213,22 @@ pub(crate) fn resolve_approval(vm: &mut SessionViewModel, request_id: &str) {
     vm.pending_approvals.retain(|p| p.request_id != request_id);
 }
 
+/// What `answer` has beyond the messages that make it up, in their order;
+/// `None` when it begins with none of them.
+fn beyond<'a>(answer: &'a str, said: &[String]) -> Option<&'a str> {
+    let after = |text: &'a str, message: &String| {
+        let rest = text.strip_prefix(message.trim())?;
+        (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim_start())
+    };
+    // An earlier message can happen to be the answer's first words: the
+    // longest that fits is meant.
+    let fits = |(_, message): &(usize, &String)| after(answer.trim(), message).is_some();
+    let (first, message) = (said.iter().enumerate().filter(fits)).max_by_key(|(_, m)| m.len())?;
+    let rest = after(answer.trim(), message)?;
+    let more = said[first + 1..].iter();
+    Some(more.fold(rest, |rest, message| after(rest, message).unwrap_or(rest)))
+}
+
 /// `TurnDone`: held tool rows commit, the streaming buffer commits as the
 /// assistant turn (or the summary answer when the server never streamed),
 /// the swarm block commits, and the live view goes idle.
@@ -4221,7 +4252,7 @@ pub(crate) fn fold_turn_done(
     }
     fold.committed_tools = false;
     let mut text = std::mem::take(&mut vm.streaming_text);
-    let seen = fold.answer_seen.take();
+    let said = std::mem::take(&mut fold.said);
     if text.is_empty() {
         text = summary.answer.clone();
     }
@@ -4231,11 +4262,9 @@ pub(crate) fn fold_turn_done(
     // cap), and replay splits a `modron-ui` block into its own rows and
     // trims a leading newline. So the test is against the message's own
     // text, not against the last row; only what the engine added after
-    // the message is new, and it lands as a note.
-    let appended = seen
-        .as_deref()
-        .and_then(|seen| text.trim_start().strip_prefix(seen.trim_start()));
-    match appended {
+    // the message is new, and it lands as a note. An answer of two messages
+    // (a summary, and what a closing check adds to it) is on screen as both.
+    match beyond(&text, &said) {
         Some(rest) => {
             let rest = rest.trim();
             if !rest.is_empty() {
@@ -4303,7 +4332,7 @@ pub(crate) fn fold_turn_unfinished(
         );
     }
     fold.committed_tools = false;
-    fold.answer_seen = None;
+    fold.said.clear();
     fold.finish_turn_footer(vm);
     vm.streaming_text.clear();
     vm.streaming_reasoning.clear();
@@ -5491,6 +5520,48 @@ mod tests {
         let rows = vm.history.len();
         fold_turn_done(&mut vm, &mut fold, &summary("\nAll done."));
         assert_eq!(vm.history.len(), rows, "nothing new at turn end");
+
+        // The look at the work adds a reason to the summary: both are there.
+        let (whole, why) = (
+            "Renamed it.\n\nThe old name works.",
+            "One test stays skipped.",
+        );
+        let answer = format!("{whole}\n\n{why}");
+        let mut fold = FoldState::default();
+        let mut vm = SessionViewModel::default();
+        for said in ["Renamed", whole, why] {
+            fold.fold_event(&mut vm, message(said));
+        }
+        let rows = vm.history.len();
+        fold_turn_done(&mut vm, &mut fold, &summary(&answer));
+        assert_eq!(vm.history.len(), rows, "{:?}", vm.history);
+
+        // Also when the link came back between the two.
+        let live = LiveState {
+            running: true,
+            ..LiveState::default()
+        };
+        let task = SessionEvent::Task {
+            text: "rename it".into(),
+            attachments: Vec::new(),
+        };
+        let log = [task.clone(), message(whole)];
+        fold_snapshot(&mut vm, &mut fold, Uuid::nil(), 2, &log, &live);
+        fold.fold_event(&mut vm, message(why));
+        let rows = vm.history.len();
+        fold_turn_done(&mut vm, &mut fold, &summary(&answer));
+        assert_eq!(vm.history.len(), rows, "{:?}", vm.history);
+
+        // And a reply that only confirms is still no answer then.
+        let check = SessionEvent::Message {
+            parent_id: None,
+            message: Message::user("Before finishing: look again."),
+        };
+        let log = [task, message(whole), check];
+        fold_snapshot(&mut vm, &mut fold, Uuid::nil(), 3, &log, &live);
+        fold.fold_event(&mut vm, message("Everything matches."));
+        fold_turn_done(&mut vm, &mut fold, &summary(whole));
+        assert_eq!(assistant_rows(&vm), 1, "{:?}", vm.history);
 
         // No persisted message this turn: the summary answer commits.
         let mut fold = FoldState::default();
