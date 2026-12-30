@@ -1,6 +1,6 @@
 # Cross-harness eval (omp vs Teumi)
 
-Run from this directory. Results, methodology and the latest numbers: [../PERFORMANCE.md](../PERFORMANCE.md).
+Run from this directory. Results, methodology and the latest numbers: [../PERFORMANCE.md](../PERFORMANCE.md#short-tasks-dec-18-to-22-2026).
 The 8 held-out tasks (`ho-*`) are kept out of this repo so they stay held out.
 
 Small, offline, dependency-free coding tasks in **JS, TS, Rust and Go**, five tiers each:
