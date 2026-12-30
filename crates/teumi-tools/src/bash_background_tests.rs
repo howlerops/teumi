@@ -200,6 +200,11 @@ async fn a_command_that_hangs_is_given_back_long_before_its_time_is_up() {
         out.content.starts_with("bg1 still runs, but was silent"),
         "{out:?}"
     );
+    // The second time it is told to look before it waits once more.
+    assert!(
+        out.content.contains("Look there before you wait again"),
+        "{out:?}"
+    );
     let out = bash(&ctx, json!({"command": "wait bg1", "timeout_ms": 500})).await;
     assert!(
         out.content.starts_with("still running after 0 s:\nbg1"),
