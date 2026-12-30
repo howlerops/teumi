@@ -259,7 +259,9 @@ pub fn plan_rows(items: &[teumi_types::PlanItem], cols: usize) -> Vec<Row> {
 /// Whether the entry has no row of its own.
 fn silent(entry: &TranscriptEntry) -> bool {
     match entry {
-        TranscriptEntry::Usage { .. } | TranscriptEntry::Changes { .. } => true,
+        TranscriptEntry::Usage { .. }
+        | TranscriptEntry::Changes { .. }
+        | TranscriptEntry::Steered => true,
         TranscriptEntry::Model { model, reason } => route_warning(model, reason).is_none(),
         TranscriptEntry::ToolSummary { events, .. } => events.is_empty(),
         _ => false,
@@ -417,7 +419,9 @@ fn turn(
                     .collect();
                 block(pad(rows).collect(), out);
             }
-            TranscriptEntry::Usage { .. } | TranscriptEntry::Changes { .. } => {}
+            TranscriptEntry::Usage { .. }
+            | TranscriptEntry::Changes { .. }
+            | TranscriptEntry::Steered => {}
         }
     }
     let files = files_of(entries.iter().copied());

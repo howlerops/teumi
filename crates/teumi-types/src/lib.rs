@@ -432,6 +432,9 @@ pub enum SessionEvent {
     ToolStarted {
         call_id: String,
     },
+    /// The `Task` right before came while the run was at work, and the run
+    /// took it along (additive): it goes on with the turn and starts none.
+    Steered {},
     /// A shell command that runs for longer than a moment (additive, log
     /// only): its process id, when that process began in the system's own
     /// unit, and what it is. When Teumi is killed the command goes on, and

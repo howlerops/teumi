@@ -3,10 +3,12 @@
 //! A client reads nothing about a step after its end, so both go out with the
 //! end. What a file held before comes from the checkpoints that the engine
 //! saves for `rewind`; what it holds now is read when the tool is done, before
-//! the next one starts.
+//! the next one starts. A step that changed many files tells the text of the
+//! first and the names of all.
 
 use crate::acp_steps::Steps;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
@@ -19,8 +21,14 @@ const FILE_MAX: usize = 512 * 1024;
 /// step together.
 const CHANGE_MAX: usize = 96 * 1024;
 const STEP_MAX: usize = 256 * 1024;
-/// At most this many files per step.
+/// At most this many files per step are told with their text.
 const FILES_MAX: usize = 20;
+/// The key in the `_meta` of a step's end for the names of all files it
+/// changed ([`Names`]), where `content` does not tell every one.
+pub const FILES: &str = "com.howlerops.teumi/files";
+/// At most this many are named; the rest are counted. That many names are
+/// about 100 KB.
+const NAMES_MAX: usize = 2000;
 /// Unchanged lines around a change.
 const CONTEXT: usize = 3;
 /// A result's text: this much of its start and of its end.
@@ -223,6 +231,64 @@ fn read_now(paths: Vec<PathBuf>, cwd: &Path) -> Vec<(PathBuf, Result<Option<Stri
     tokio::task::block_in_place(wait)
 }
 
+/// The files that a step changed, each once: its path as the engine has it, and
+/// whether there was no such file before.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Names {
+    files: Vec<(String, bool)>,
+    known: HashSet<String>,
+}
+
+impl Names {
+    pub fn add(&mut self, event: &SessionEvent) {
+        let SessionEvent::Checkpoint {
+            path,
+            prior_content_b64,
+            uncaptured,
+            ..
+        } = event
+        else {
+            return;
+        };
+        if self.known.insert(path.clone()) {
+            let new = prior_content_b64.is_none() && !uncaptured;
+            self.files.push((path.clone(), new));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// The step's `_meta` when only `told` of the files are in its `content`:
+    /// the paths from the session's folder, and how many are left out.
+    pub fn meta(&self, told: usize, steps: &Steps) -> Option<Value> {
+        if self.files.len() <= told {
+            return None;
+        }
+        let entry = |(path, new): &(String, bool)| {
+            let own = Path::new(path).strip_prefix(&steps.cwd);
+            let own = own.map_or(path.clone(), |own| own.to_string_lossy().into_owned());
+            let mut entry = json!({"path": steps.clean(&own)});
+            if *new {
+                entry["new"] = json!(true);
+            }
+            entry
+        };
+        let files: Vec<Value> = self.files.iter().take(NAMES_MAX).map(entry).collect();
+        let more = self.files.len() - files.len();
+        Some(json!({FILES: {"files": files, "more": more}}))
+    }
+}
+
+/// What came of a call: the files it changed with their text, and the names of
+/// all of them.
+#[derive(Debug, Clone, Default)]
+pub struct Changed {
+    pub texts: Vec<FileChange>,
+    pub names: Names,
+}
+
 /// A call that is running, and what the files it changes held before.
 struct Open {
     call_id: Option<String>,
@@ -230,6 +296,7 @@ struct Open {
     /// The file it names, when it is a file tool's.
     path: Option<String>,
     before: Vec<(String, Option<String>)>,
+    names: Names,
 }
 
 /// Follows the engine's tool calls and checkpoints. All of it is told by the
@@ -250,13 +317,20 @@ impl Changes {
     /// A file is about to change, or a command just changed it. It belongs to
     /// the call that names it; a command that changes files runs alone.
     pub fn checkpoint(&self, event: &SessionEvent) {
-        let Some((path, before)) = held_before(event) else {
+        let SessionEvent::Checkpoint { path, .. } = event else {
             return;
         };
         let mut open = self.open();
         let by_name = open.iter().rposition(|c| c.path.as_deref() == Some(path));
         let at = by_name.or_else(|| open.iter().rposition(|c| c.path.is_none()));
         let Some(call) = at.map(|at| &mut open[at]) else {
+            return;
+        };
+        // A file tool names its one file itself, and it may yet fail.
+        if call.path.is_none() {
+            call.names.add(event);
+        }
+        let Some((path, before)) = held_before(event) else {
             return;
         };
         let known = call.before.iter().any(|(p, _)| p == path);
@@ -266,7 +340,7 @@ impl Changes {
     }
 
     /// Follows a call; at its end, the files it changed.
-    pub fn follow(&self, activity: &ToolActivity, cwd: &Path) -> Vec<FileChange> {
+    pub fn follow(&self, activity: &ToolActivity, cwd: &Path) -> Changed {
         match activity {
             ToolActivity::Start {
                 name,
@@ -279,10 +353,16 @@ impl Changes {
                     name: name.clone(),
                     path,
                     before: Vec::new(),
+                    names: Names::default(),
                 });
-                Vec::new()
+                Changed::default()
             }
-            ToolActivity::Done { name, call_id, .. } => {
+            ToolActivity::Done {
+                name,
+                call_id,
+                is_error,
+                ..
+            } => {
                 let ended = {
                     let mut open = self.open();
                     let at = open
@@ -290,21 +370,34 @@ impl Changes {
                         .position(|c| c.call_id == *call_id && c.name == *name);
                     at.map(|at| open.remove(at))
                 };
-                let before = ended.map(|call| call.before).unwrap_or_default();
+                let Some(Open {
+                    before, mut names, ..
+                }) = ended
+                else {
+                    return Changed::default();
+                };
+                // A command that failed has changed what it changed; a sweep
+                // that failed has not begun.
+                if *is_error && name == "replace" {
+                    names = Names::default();
+                }
                 let paths = before.iter().map(|(path, _)| cwd.join(path)).collect();
                 let now = read_now(paths, cwd);
                 let both = before.into_iter().zip(now);
-                both.filter_map(|((_, before), (path, after))| {
+                let texts = both.filter_map(|((_, before), (path, after))| {
                     let after = after.ok()?;
                     (before != after).then_some(FileChange {
                         path,
                         before,
                         after,
                     })
-                })
-                .collect()
+                });
+                Changed {
+                    texts: texts.collect(),
+                    names,
+                }
             }
-            _ => Vec::new(),
+            _ => Changed::default(),
         }
     }
 }
@@ -517,6 +610,41 @@ mod tests {
             std::os::unix::fs::symlink("../mine", cwd.join("link")).unwrap();
             assert_eq!(ahead("link"), None);
         }
+    }
+
+    #[test]
+    fn every_file_of_a_big_step_is_named() {
+        let steps = Steps {
+            cwd: "/w".into(),
+            ..Steps::default()
+        };
+        let named = |count: usize| {
+            let mut names = Names::default();
+            for n in 0..count {
+                let event = SessionEvent::Checkpoint {
+                    path: format!("/w/crates/teumi-core/src/a_module/file_{n}.rs"),
+                    prior_content_b64: (n > 0).then(String::new),
+                    event_index: 0,
+                    uncaptured: false,
+                };
+                // Twice is once.
+                names.add(&event);
+                names.add(&event);
+            }
+            names
+        };
+        assert_eq!(named(20).meta(20, &steps), None);
+        let told = named(300).meta(20, &steps).unwrap();
+        let list = &told[FILES];
+        let path = |n| format!("crates/teumi-core/src/a_module/file_{n}.rs");
+        assert_eq!(list["files"][0], json!({"path": path(0), "new": true}));
+        assert_eq!(list["files"][299], json!({"path": path(299)}));
+        assert_eq!(list["more"], 0);
+        assert!(told.to_string().len() < 20 * 1024);
+        let told = named(5000).meta(20, &steps).unwrap();
+        assert_eq!(told[FILES]["files"].as_array().unwrap().len(), NAMES_MAX);
+        assert_eq!(told[FILES]["more"], 5000 - NAMES_MAX);
+        assert!(told.to_string().len() < 128 * 1024);
     }
 
     #[test]

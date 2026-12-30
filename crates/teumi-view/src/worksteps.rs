@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use crate::steps::{refused, same_file, step_failed, FileChange};
 use crate::{ToolEvent, TranscriptEntry};
@@ -144,6 +145,8 @@ pub struct Step {
     pub helpers: Vec<(String, String, CallState)>,
     /// The call that is going on.
     pub now: Option<String>,
+    /// The ids of all its calls, in their order.
+    pub calls: Vec<String>,
 }
 
 /// The longest name and the longest reason, in characters.
@@ -314,6 +317,7 @@ impl Draft<'_, '_> {
             used: Vec::new(),
             helpers: Vec::new(),
             now: None,
+            calls: Vec::new(),
         };
         let mut files = Files::default();
         // Two calls that left names out may have left out the same ones.
@@ -326,6 +330,10 @@ impl Draft<'_, '_> {
             step.count = step.count.max(whole);
             if call.state == CallState::Going {
                 step.now = Some(call.id.to_string());
+            }
+            // Helpers that one call started have its id in common.
+            if step.calls.last().is_none_or(|last| last != call.id) {
+                step.calls.push(call.id.to_string());
             }
             match call.kind {
                 CallKind::Search => step.searches += 1,
@@ -434,9 +442,12 @@ pub fn cut_steps(items: &[Item], end: TurnEnd) -> Vec<Step> {
                 Some(at) if said.is_empty() && drafts[at].point.is_none() => at,
                 _ => {
                     let (name, rest) = first_sentence(&said);
+                    let short = clip(name, NAME_MAX);
+                    // A name that was cut stands under it in full.
+                    let rest = if short == name { rest } else { &said };
                     drafts.push(Draft {
                         id: format!("call:{}", call.id),
-                        name: clip(name, NAME_MAX),
+                        name: short,
                         from: if said.is_empty() {
                             NameFrom::Did
                         } else {
@@ -500,9 +511,9 @@ pub fn cut_steps(items: &[Item], end: TurnEnd) -> Vec<Step> {
         let state = match draft.point {
             _ if working == Some(at) => StepState::Working,
             Some(PointState::Next) if draft.calls.is_empty() => StepState::Next,
-            Some(PointState::Next | PointState::Done) => StepState::Done,
             Some(PointState::Active) => over.unwrap_or(StepState::Stopped),
             Some(PointState::Blocked) => StepState::Stopped,
+            Some(PointState::Next | PointState::Done) => StepState::Done,
             None if newest == Some(at) => over.unwrap_or(StepState::Done),
             None => StepState::Done,
         };
@@ -692,7 +703,18 @@ fn add_calls<'a>(
 ) {
     for event in events {
         if event.name != "plan" {
-            out.push(Item::Call(call_of(event, running)));
+            let call = call_of(event, running);
+            for (nth, name) in event.helpers.iter().enumerate() {
+                let files = if nth == 0 { call.files } else { &[] };
+                out.push(Item::Call(Call {
+                    what: Cow::from(name.as_str()),
+                    files,
+                    ..call.clone()
+                }));
+            }
+            if event.helpers.is_empty() {
+                out.push(Item::Call(call));
+            }
         } else if event.done && !event.is_error {
             out.extend(plans.pop_front());
         }
@@ -738,6 +760,93 @@ fn turn_items<'a>(
     add_calls(&mut out, live, &mut plans, running);
     out.extend(plans);
     out
+}
+
+/// A turn as its steps need it: what it was asked, and what it did since.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Turn {
+    /// The user's words. Empty for work that came before any.
+    pub said: String,
+    /// The agent's words, its plans and its calls, in order.
+    pub entries: Vec<TranscriptEntry>,
+    /// How it ended, when that was not well.
+    pub ended: Option<TurnEnd>,
+}
+
+impl Turn {
+    /// The id of its first call, which tells it from the other turns.
+    pub fn id(&self) -> Option<&str> {
+        self.entries.iter().find_map(|entry| match entry {
+            TranscriptEntry::ToolSummary { events, .. } => {
+                events.iter().find_map(|event| event.call_id.as_deref())
+            }
+            _ => None,
+        })
+    }
+
+    pub fn steps(&self, live: &[ToolEvent], running: bool) -> Vec<Step> {
+        let end = match running {
+            true => TurnEnd::Running,
+            false => self.ended.unwrap_or(TurnEnd::Done),
+        };
+        turn_steps(&self.entries, live, end)
+    }
+}
+
+/// The turns of a session, for the panel: a transcript entry goes to the turn
+/// it belongs to. A message that a run at work took along starts none.
+#[derive(Clone, Debug, Default)]
+pub struct Turns {
+    pub list: Vec<Arc<Turn>>,
+}
+
+/// The most turns that are kept; the oldest go first.
+const TURNS_MAX: usize = 200;
+
+impl Turns {
+    pub fn of<'a>(entries: impl IntoIterator<Item = &'a TranscriptEntry>) -> Self {
+        let mut turns = Self::default();
+        entries.into_iter().for_each(|entry| turns.add(entry));
+        turns
+    }
+
+    pub fn add(&mut self, entry: &TranscriptEntry) {
+        match entry {
+            // The turn that the message seemed to start is the one before.
+            TranscriptEntry::Steered => {
+                let begun = self.list.last().is_some_and(|turn| turn.entries.is_empty());
+                if begun && self.list.len() > 1 {
+                    self.list.pop();
+                }
+            }
+            TranscriptEntry::Task { text } => {
+                self.list.push(Arc::new(Turn {
+                    said: text.clone(),
+                    ..Turn::default()
+                }));
+                let over = self.list.len().saturating_sub(TURNS_MAX);
+                self.list.drain(..over);
+            }
+            TranscriptEntry::Assistant { .. }
+            | TranscriptEntry::Plan { .. }
+            | TranscriptEntry::ToolSummary { .. } => {
+                if self.list.is_empty() {
+                    self.list.push(Arc::default());
+                }
+                if let Some(turn) = self.list.last_mut() {
+                    Arc::make_mut(turn).entries.push(entry.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The newest turn is over, and not well.
+    pub fn end(&mut self, how: TurnEnd) {
+        if let Some(turn) = self.list.last_mut() {
+            Arc::make_mut(turn).ended = Some(how);
+        }
+    }
 }
 
 /// The steps of the turn that `entries` hold, and `live` the calls of it that
@@ -805,6 +914,46 @@ mod tests {
         assert_eq!(ran(&steps[1]), ["mkdocs"]);
         assert_eq!(steps[1].state, StepState::Working);
         assert_eq!(where_line(&steps), "Step 2 of 2");
+    }
+
+    #[test]
+    fn a_message_that_the_run_took_along_starts_no_turn() {
+        let said = |text: &str| TranscriptEntry::Task { text: text.into() };
+        let mut turns = Turns::of(&[
+            said("do it"),
+            group(vec![event("bash", "a")]),
+            said("the other one"),
+            TranscriptEntry::Steered,
+            group(vec![event("bash", "b")]),
+        ]);
+        assert_eq!(turns.list.len(), 1);
+        assert_eq!(turns.list[0].id(), Some("a"));
+        assert_eq!(turns.list[0].steps(&[], false)[0].calls, ["a", "b"]);
+        turns.add(&said("next"));
+        turns.add(&group(vec![event("bash", "c")]));
+        turns.end(TurnEnd::Failed);
+        assert_eq!(turns.list[1].said, "next");
+        let steps = turns.list[1].steps(&[], false);
+        assert_eq!(steps[0].state, StepState::Failed);
+    }
+
+    #[test]
+    fn each_helper_of_a_call_has_its_own_name() {
+        let helpers = |args| crate::steps::helpers("delegate", &args);
+        let several = serde_json::json!({"tasks": [
+            {"task": "Look at\nit", "description": "Read  it"},
+            {"task": "Count the crates\nall of them"},
+        ]});
+        assert_eq!(helpers(several.clone()), ["Read it", "Count the crates"]);
+        assert_eq!(helpers(serde_json::json!({"task": "Do it"})), ["Do it"]);
+        let call = ToolEvent {
+            helpers: helpers(several),
+            ..event("delegate", "d")
+        };
+        let steps = turn_steps(&[group(vec![call])], &[], TurnEnd::Done);
+        assert_eq!(steps[0].name, "Started 2 helpers");
+        assert_eq!(steps[0].helpers[1].1, "Count the crates");
+        assert_eq!(steps[0].calls, ["d"]);
     }
 
     #[test]

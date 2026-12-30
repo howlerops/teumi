@@ -404,6 +404,8 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Subtask { session_id, .. }
         | Payload::Review { session_id, .. }
         | Payload::DiffReq { session_id, .. }
+        | Payload::WorkReq { session_id, .. }
+        | Payload::WorkFileReq { session_id, .. }
         | Payload::DropOutput { session_id }
         | Payload::Pause { session_id, .. } => {
             if own(session_id) {
@@ -502,6 +504,8 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Rewound { .. }
         | Payload::BtwAnswer { .. }
         | Payload::Diff { .. }
+        | Payload::Work { .. }
+        | Payload::WorkFile { .. }
         | Payload::Page { .. }
         | Payload::FeedbackDraft { .. }
         | Payload::Rules { .. }
@@ -1144,6 +1148,24 @@ async fn dispatch_frame(
                 request_id,
                 session_id,
                 move |state| async move { crate::side::diff(&state, session_id, &what).await },
+            );
+        }
+        Payload::WorkReq { session_id, turn } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::work::work(&state, session_id, turn).await },
+            );
+        }
+        Payload::WorkFileReq { session_id, path } => {
+            answer_later(
+                ctx,
+                state,
+                request_id,
+                session_id,
+                move |state| async move { crate::work::work_file(&state, session_id, path).await },
             );
         }
         Payload::PageReq { session_id, page } => {
@@ -3463,6 +3485,10 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Review { .. } => "review",
         Payload::DiffReq { .. } => "diff_req",
         Payload::Diff { .. } => "diff",
+        Payload::WorkReq { .. } => "work_req",
+        Payload::Work { .. } => "work",
+        Payload::WorkFileReq { .. } => "work_file_req",
+        Payload::WorkFile { .. } => "work_file",
         Payload::PageReq { .. } => "page_req",
         Payload::Page { .. } => "page",
         Payload::DropOutput { .. } => "drop_output",
@@ -4484,6 +4510,22 @@ mod tests {
                 [false, true, false, false],
             ),
             (
+                "work_req",
+                Payload::WorkReq {
+                    session_id: own,
+                    turn: None,
+                },
+                [false, true, false, false],
+            ),
+            (
+                "work_file_req",
+                Payload::WorkFileReq {
+                    session_id: own,
+                    path: text(),
+                },
+                [false, true, false, false],
+            ),
+            (
                 "page_req",
                 Payload::PageReq {
                     session_id: Some(own),
@@ -4603,6 +4645,8 @@ mod tests {
         "rule_save",
         "rule_remove",
         "agent_log_req",
+        "work_req",
+        "work_file_req",
         "set_secret",
         "hello",
         "attach",
@@ -5258,6 +5302,8 @@ mod tests {
                 "btw",
                 "recap",
                 "diff_req",
+                "work_req",
+                "work_file_req",
                 "page_req",
                 "drop_output",
                 "forget_fact",

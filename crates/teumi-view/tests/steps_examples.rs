@@ -4,7 +4,9 @@
 use std::borrow::Cow;
 
 use serde_json::Value;
-use teumi_view::filekinds::{hunks_of, sort_files, FileIn, FileKind, Shared, Sorted};
+use teumi_view::filekinds::{
+    hunks_of, sort_change, sort_files, FileIn, FileKind, FileParts, Shared, Sorted,
+};
 use teumi_view::steps::FileChange;
 use teumi_view::worksteps::{
     cut_steps, Call, CallKind, CallState, Item, NameFrom, Point, PointState, Step, StepState,
@@ -33,16 +35,21 @@ fn state(status: &str) -> CallState {
 }
 
 fn point(value: &Value) -> Point<'_> {
+    let name = text(&value[0]);
+    // ACP, whose words the examples use, has none for a point that is stuck.
+    if let Some(name) = name.strip_suffix(" (blocked)") {
+        return Point {
+            text: name,
+            state: PointState::Blocked,
+        };
+    }
     let state = match text(&value[1]) {
         "completed" => PointState::Done,
         "in_progress" => PointState::Active,
         "pending" => PointState::Next,
         other => panic!("a new status: {other}"),
     };
-    Point {
-        text: text(&value[0]),
-        state,
-    }
+    Point { text: name, state }
 }
 
 /// The files each line of a log changed: the first by its name, the others
@@ -232,6 +239,74 @@ fn check_kinds(files: &[FileIn], sorted: &Sorted, want: &Value, name: &str) {
                 let paths: Vec<&str> = list(&want[key]).iter().map(text).collect();
                 assert_eq!(told, paths, "{key}: {name}");
             }
+        }
+    }
+}
+
+/// A text of an example: as it stands, or so many lines made after a pattern.
+fn whole_text(value: &Value) -> Option<String> {
+    let Some(count) = value["lines"].as_u64() else {
+        return value.as_str().map(str::to_string);
+    };
+    let line = |n: u64| match value["with"][n.to_string()].as_str() {
+        Some(own) => own.to_string(),
+        None => text(&value["line"]).replace("{n}", &n.to_string()),
+    };
+    let lines: Vec<String> = (1..=count).map(line).collect();
+    Some(lines.join("\n") + "\n")
+}
+
+#[test]
+fn files_told_one_by_one_come_to_what_both_apps_list() {
+    let examples = examples();
+    let cases = list(&examples["told"]);
+    assert!(cases.len() >= 3);
+    for case in cases {
+        let name = text(&case["name"]);
+        let texts: Vec<(&str, Option<String>, Option<String>)> = list(&case["told"])
+            .iter()
+            .map(|file| {
+                // No text after is a file that is gone.
+                let after = whole_text(&file["after"]).filter(|text| !text.is_empty());
+                (text(&file["path"]), whole_text(&file["before"]), after)
+            })
+            .collect();
+        let change: Vec<FileParts> = texts
+            .iter()
+            .map(|(path, before, after)| FileParts {
+                path,
+                parts: vec![(before.as_deref(), after.as_deref())],
+                unknown: false,
+            })
+            .collect();
+        let (files, sorted) = sort_change(&change);
+        let want = &case["want"];
+        assert_eq!(Some(files.len() as u64), want["count"].as_u64(), "{name}");
+        let mut told = want.clone();
+        // An example names only the kinds it is about.
+        for (key, kind) in [
+            ("read", FileKind::Read),
+            ("same", FileKind::Same),
+            ("moved", FileKind::Moved),
+            ("generated", FileKind::Generated),
+        ] {
+            if want.get(key).is_none() {
+                told[key] = Value::from(0);
+                assert_eq!(sorted.count(kind), 0, "{key}: {name}");
+            }
+        }
+        if want.get("first").is_none() {
+            told["first"] = Value::from(sorted.first.iter().filter(|first| **first).count());
+        }
+        check_kinds(&files, &sorted, &told, name);
+        for file in &files {
+            if let Some(from) = want["from"][file.path].as_str() {
+                assert_eq!(file.from, Some(from), "{name}");
+            }
+        }
+        if let Some(count) = want["removed"].as_u64() {
+            let lines = files.iter().flat_map(|file| &file.hunks);
+            assert_eq!(lines.map(|hunk| hunk.old.len() as u64).sum::<u64>(), count);
         }
     }
 }

@@ -173,6 +173,7 @@ pub fn export_markdown(title: &str, id: &str, entries: &[TranscriptEntry]) -> St
             ),
             TranscriptEntry::Note { text } => (speaker, quoted([text])),
             TranscriptEntry::Model { .. }
+            | TranscriptEntry::Steered
             | TranscriptEntry::Changes { .. }
             | TranscriptEntry::Usage { .. } => continue,
         };

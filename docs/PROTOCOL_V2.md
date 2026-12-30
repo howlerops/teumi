@@ -970,3 +970,57 @@ them, once. A client that opens such a session gets a `Note` about it. Teumi
 stops none of them by itself.
 
 An older binary skips both lines.
+
+## 24. A message that a run took along (additive)
+
+`SessionEvent::Steered {}`, a line of the log and a live `Event` frame, right
+after the `Task` line of a message that was sent while a run was at work:
+
+```
+{"type":"task","text":"use the other name"}
+{"type":"steered"}
+```
+
+Effect: that message goes on with the turn. The panel's steps go on too, where
+any other `Task` starts a new turn. No client shows a row for it, and no
+provider request sees it. Old logs have none: there each message starts a turn.
+An older binary skips the line, and an older client cannot decode the frame, as
+with every additive event.
+
+## 25. What each step changed (`work_req`, `work_file_req`)
+
+A turn is shown as steps (`teumi_view::worksteps`), and a step's files as those
+to read and those that only got what many files got
+(`teumi_view::filekinds`). The calls' own results name at most 8 files, so a
+client asks for the rest:
+
+```
+-> {"type":"work_req","session_id":"...","turn":"call_1"}
+<- {"type":"work","session_id":"...","turn":"call_1","work":{
+     "all":{"files":[{"path":"src/a.rs","kind":"read","added":3,"removed":1}]},
+     "swaps":[{"old":"modron","new":"teumi"}],
+     "turn":{"files":285,"read":64,"added":6049,"removed":4520},
+     "steps":[{"id":"point:Rename the crates","list":{"files":[...]}}],
+     "outside":2}}
+-> {"type":"work_file_req","session_id":"...","path":"src/a.rs"}
+<- {"type":"work_file","session_id":"...","file":{...},"lines":[
+     {"add":false,"n":12,"text":"use modron;","shared":true},
+     {"add":true,"n":12,"text":"use teumi;","shared":true}]}
+```
+
+`turn` is the id of any tool call of the turn; without it, the newest turn
+that has one. `all` is the whole session. A step's `id` is the one the client
+cuts for itself from the transcript. `kind` is `read`, `same`, `moved` or
+`generated`. `outside` counts the files that git shows as changed and no call
+accounts for.
+
+The server works it out when it is asked, from the `Checkpoint` lines that a
+rewind uses and the files as they are now. Nothing is written for it and the
+run knows nothing of it. The session's secrets are hidden, and a file that is
+no text or over 256 KB is named with `unknown`. A list names at most 2,000
+files and says in `more` how many it left out; a file shows at most 4,000
+lines. Both requests need the role that `diff_req` needs.
+
+Effect (every client): the panel's lists. A client that gets an error (it only
+watches, or the server is older and cannot read the request) shows no error: it
+keeps the names and counts that the calls gave it.

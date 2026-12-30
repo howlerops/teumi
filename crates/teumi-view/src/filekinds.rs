@@ -5,10 +5,16 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 /// What a changed file is to a person who looks through the change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum FileKind {
     /// Worth reading.
+    #[default]
     Read,
     /// It got what many files got, and nothing else.
     Same,
@@ -36,7 +42,7 @@ pub struct FileIn<'a> {
 }
 
 /// A change that many files share: these words became those.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Swap {
     pub old: String,
     pub new: String,
@@ -390,6 +396,357 @@ pub fn sort_files(files: &[FileIn]) -> Sorted {
     }
 }
 
+/// More pairs of a gone and a new file than this are not all compared: then
+/// only files of one name are.
+const MAX_PAIRS: usize = 40_000;
+
+/// A file of fewer lines than this looks like many others.
+const MOVED_LINES: usize = 5;
+
+/// Which new file is which gone one, moved: the two share at least half of the
+/// longer one's text. The likest pair goes first; of equals the one of the
+/// same name, then the one with more folders in common, from the file up.
+/// `gone` and `came` are paths with their texts; a pair is an index in each.
+pub fn moved_pairs<'a>(
+    gone: &[(&'a str, &'a str)],
+    came: &[(&'a str, &'a str)],
+) -> Vec<(usize, usize)> {
+    /// The lines of a text without the blanks around them, by a number that
+    /// each has in all texts, and how often they are there.
+    struct Lines {
+        each: Vec<(usize, usize)>,
+        count: usize,
+        chars: usize,
+    }
+    let mut known: HashMap<&str, usize> = HashMap::new();
+    let mut length: Vec<usize> = Vec::new();
+    let mut lines_of = |files: &[(&'a str, &'a str)]| -> Vec<Lines> {
+        let mut out = Vec::new();
+        for (_, text) in files {
+            let mut each: Vec<usize> = Vec::new();
+            for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                each.push(*known.entry(line).or_insert_with(|| {
+                    length.push(line.chars().count());
+                    length.len() - 1
+                }));
+            }
+            each.sort_unstable();
+            out.push(Lines {
+                count: each.len(),
+                chars: each.iter().map(|line| length[*line]).sum(),
+                each: each
+                    .chunk_by(|a, b| a == b)
+                    .map(|same| (same[0], same.len()))
+                    .collect(),
+            });
+        }
+        out
+    };
+    let (gone_lines, came_lines) = (lines_of(gone), lines_of(came));
+    let shared = |old: &Lines, new: &Lines| -> usize {
+        let (mut sum, mut at) = (0, 0);
+        for (line, n) in &old.each {
+            while new.each.get(at).is_some_and(|(other, _)| other < line) {
+                at += 1;
+            }
+            if let Some((_, m)) = new.each.get(at).filter(|(other, _)| other == line) {
+                sum += length[*line] * n.min(m);
+            }
+        }
+        sum
+    };
+    let few = gone.len().saturating_mul(came.len()) <= MAX_PAIRS;
+    let mut alike: Vec<(usize, bool, usize, usize, usize)> = Vec::new();
+    for (i, file) in gone.iter().enumerate() {
+        let old = &gone_lines[i];
+        let (folders, name) = parts(file.0);
+        for (j, new) in came_lines.iter().enumerate() {
+            let (new_folders, new_name) = parts(came[j].0);
+            let same_name = name == new_name;
+            let longer = old.chars.max(new.chars);
+            let common = if file.1 == came[j].1 {
+                old.chars
+            } else if old.count.min(new.count) < MOVED_LINES
+                || !(few || same_name)
+                || 2 * old.chars.min(new.chars) < longer
+            {
+                continue;
+            } else {
+                shared(old, new)
+            };
+            let short = old.count < MOVED_LINES;
+            if longer == 0 || 2 * common < longer || (short && !same_name) {
+                continue;
+            }
+            let ups = folders.iter().rev().zip(new_folders.iter().rev());
+            let near = ups.take_while(|(a, b)| a == b).count();
+            alike.push((common * 1_000_000 / longer, same_name, near, i, j));
+        }
+    }
+    alike.sort_by(|a, b| {
+        let key = |p: &(usize, bool, usize, usize, usize)| (p.0, p.1, p.2);
+        key(b).cmp(&key(a)).then((a.3, a.4).cmp(&(b.3, b.4)))
+    });
+    let (mut old, mut new) = (HashSet::new(), HashSet::new());
+    let mut out = Vec::new();
+    for (.., i, j) in alike {
+        if !old.contains(&i) && !new.contains(&j) {
+            old.insert(i);
+            new.insert(j);
+            out.push((i, j));
+        }
+    }
+    out
+}
+
+/// A changed file as a list shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkFile {
+    pub path: String,
+    #[serde(default)]
+    pub kind: FileKind,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub added: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub removed: u32,
+    /// It stands above the rest of those to read.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub first: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deleted: bool,
+    /// Its path before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Its lines are not known: no text, or too much of it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unknown: bool,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
+impl WorkFile {
+    /// `file` as it was sorted.
+    pub fn of(file: &FileIn, kind: FileKind, first: bool) -> Self {
+        let count = |lines: usize| u32::try_from(lines).unwrap_or(u32::MAX);
+        Self {
+            path: file.path.to_string(),
+            kind,
+            added: count(file.hunks.iter().map(|hunk| hunk.new.len()).sum()),
+            removed: count(file.hunks.iter().map(|hunk| hunk.old.len()).sum()),
+            first,
+            deleted: file.deleted,
+            from: file.from.map(str::to_string),
+            unknown: false,
+        }
+    }
+}
+
+/// What one file went through: its text before and after each part of the
+/// change, `None` where there was no such file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileParts<'a> {
+    pub path: &'a str,
+    pub parts: Vec<(Option<&'a str>, Option<&'a str>)>,
+    /// It changed, and its lines are not known.
+    pub unknown: bool,
+}
+
+/// The files of a change and what many of them share, the most common first.
+/// A file that ended as it began is left out, and one that moved is told once,
+/// where it is now.
+pub fn sort_change<'a>(change: &[FileParts<'a>]) -> (Vec<FileIn<'a>>, Sorted) {
+    let known = |file: &&FileParts<'a>| !file.unknown && !file.parts.is_empty();
+    let ends = |file: &FileParts<'a>| -> (Option<&'a str>, Option<&'a str>) {
+        let first = file.parts.first().and_then(|part| part.0);
+        (first, file.parts.last().and_then(|part| part.1))
+    };
+    let (mut gone, mut came, mut files) = (Vec::new(), Vec::new(), Vec::new());
+    for file in change.iter().filter(known) {
+        match ends(file) {
+            (None, None) => {}
+            (Some(text), None) => gone.push((file.path, text)),
+            (None, Some(text)) => came.push((file.path, text)),
+            (Some(_), Some(_)) => {
+                let hunks: Vec<Hunk> = file
+                    .parts
+                    .iter()
+                    .flat_map(|(old, new)| hunks_of(old.unwrap_or(""), new.unwrap_or("")))
+                    .collect();
+                if !hunks.is_empty() {
+                    files.push(FileIn {
+                        path: file.path,
+                        hunks,
+                        ..FileIn::default()
+                    });
+                }
+            }
+        }
+    }
+    let pairs = moved_pairs(&gone, &came);
+    for (nth, (path, text)) in came.iter().enumerate() {
+        let from = pairs.iter().find(|(_, new)| *new == nth);
+        let from = from.map(|(old, _)| gone[*old]);
+        files.push(FileIn {
+            path,
+            hunks: hunks_of(from.map_or("", |(_, old)| old), text),
+            from: from.map(|(path, _)| path),
+            deleted: false,
+        });
+    }
+    for (nth, (path, text)) in gone.iter().enumerate() {
+        if pairs.iter().all(|(old, _)| *old != nth) {
+            files.push(FileIn {
+                path,
+                hunks: hunks_of(text, ""),
+                from: None,
+                deleted: true,
+            });
+        }
+    }
+    files.sort_by_key(|file| file.path);
+    let sorted = sort_files(&files);
+    (files, sorted)
+}
+
+/// [`sort_change`] as a list shows it, those to read first. At the end, those
+/// whose lines are not known.
+pub fn list_change(change: &[FileParts]) -> (Vec<WorkFile>, Vec<Swap>) {
+    let (files, sorted) = sort_change(change);
+    let mut out: Vec<WorkFile> = files
+        .iter()
+        .enumerate()
+        .map(|(at, file)| WorkFile::of(file, sorted.kinds[at], sorted.first[at]))
+        .collect();
+    out.extend(change.iter().filter(|file| file.unknown).map(|file| {
+        let generated = is_generated(file.path);
+        WorkFile {
+            path: file.path.to_string(),
+            kind: match generated {
+                true => FileKind::Generated,
+                false => FileKind::Read,
+            },
+            first: !generated && looks_first(file.path),
+            unknown: true,
+            ..WorkFile::default()
+        }
+    }));
+    out.sort_by_key(|file| file.kind);
+    (out, sorted.swaps)
+}
+
+/// What one turn's steps changed, and the whole session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Work {
+    /// Every file that the session changed, once.
+    pub all: FileList,
+    /// What many of them got, the most common first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swaps: Vec<Swap>,
+    /// The turn's own part.
+    pub turn: Totals,
+    /// The steps of the turn that changed files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<StepFiles>,
+    /// Files that git shows as changed and no call accounts for.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub outside: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileList {
+    /// Those to read first.
+    pub files: Vec<WorkFile>,
+    /// How many are left out at the end.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more: u32,
+}
+
+/// The files of one step, each with that step's part of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepFiles {
+    /// [`crate::worksteps::Step::id`].
+    pub id: String,
+    pub list: FileList,
+}
+
+/// A list of files in four numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Totals {
+    pub files: u32,
+    pub read: u32,
+    pub added: u32,
+    pub removed: u32,
+}
+
+impl FileList {
+    /// `files`, at most `most` of them.
+    pub fn new(mut files: Vec<WorkFile>, most: usize) -> Self {
+        let more = files.len().saturating_sub(most);
+        files.truncate(most);
+        Self {
+            files,
+            more: u32::try_from(more).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+impl Totals {
+    pub fn of<'a>(files: impl IntoIterator<Item = &'a WorkFile>) -> Self {
+        let mut sum = Self::default();
+        for file in files {
+            sum.files += 1;
+            sum.read += u32::from(file.kind == FileKind::Read);
+            sum.added = sum.added.saturating_add(file.added);
+            sum.removed = sum.removed.saturating_add(file.removed);
+        }
+        sum
+    }
+}
+
+/// A changed line of one file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkLine {
+    /// It came; else it went.
+    pub add: bool,
+    /// Where it stands in the new file, or stood in the old one.
+    pub n: u32,
+    pub text: String,
+    /// It only got what many files got.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shared: bool,
+}
+
+/// The changed lines between two texts, in order.
+pub fn changed_lines(old: &str, new: &str, shared: &Shared) -> Vec<WorkLine> {
+    // A line of a hunk is a piece of its text: where it starts tells which.
+    let numbers = |text: &str| -> HashMap<usize, u32> {
+        let starts = text.split('\n').map(|line| line.as_ptr() as usize);
+        starts.zip(1..).collect()
+    };
+    let (olds, news) = (numbers(old), numbers(new));
+    let place = |line: &str| line.as_ptr() as usize;
+    let mut out = Vec::new();
+    for hunk in hunks_of(old, new) {
+        let left = shared.without(&hunk).unwrap_or_default();
+        let own: HashSet<usize> = left.old.iter().chain(&left.new).map(|l| place(l)).collect();
+        for (add, lines, at) in [(false, &hunk.old, &olds), (true, &hunk.new, &news)] {
+            out.extend(lines.iter().map(|line| WorkLine {
+                add,
+                n: at.get(&place(line)).copied().unwrap_or_default(),
+                text: line.to_string(),
+                shared: !own.contains(&place(line)),
+            }));
+        }
+    }
+    out
+}
+
 /// The folder a file is listed under: its first two, its only one, or none.
 pub fn folder_of(path: &str) -> &str {
     let mut cuts = path.match_indices('/').map(|(at, _)| at);
@@ -401,24 +758,23 @@ pub fn folder_of(path: &str) -> &str {
 }
 
 /// The files to read, by index: those to look at first in the order of their
-/// names, then folder by folder with the biggest change (`size`) first.
-pub fn reading_order<'a>(
-    files: &[FileIn<'a>],
-    sorted: &Sorted,
-    size: impl Fn(usize) -> u32,
-) -> (Vec<usize>, Vec<(&'a str, Vec<usize>)>) {
-    let read = (0..files.len()).filter(|at| sorted.kinds[*at] == FileKind::Read);
-    let (mut first, rest): (Vec<usize>, Vec<usize>) = read.partition(|at| sorted.first[*at]);
-    first.sort_by_key(|at| files[*at].path);
+/// names, then folder by folder with the biggest change first.
+pub fn reading_order(files: &[WorkFile]) -> (Vec<usize>, Vec<(&str, Vec<usize>)>) {
+    let read = (0..files.len()).filter(|at| files[*at].kind == FileKind::Read);
+    let (mut first, rest): (Vec<usize>, Vec<usize>) = read.partition(|at| files[*at].first);
+    first.sort_by_key(|at| &files[*at].path);
     let mut folders: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for at in rest {
         folders
-            .entry(folder_of(files[at].path))
+            .entry(folder_of(&files[at].path))
             .or_default()
             .push(at);
     }
     for list in folders.values_mut() {
-        list.sort_by_key(|at| (std::cmp::Reverse(size(*at)), files[*at].path));
+        list.sort_by_key(|at| {
+            let file = &files[*at];
+            (std::cmp::Reverse(file.added + file.removed), &file.path)
+        });
     }
     (first, folders.into_iter().collect())
 }
@@ -517,14 +873,14 @@ fn anchors(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
 }
 
 /// `183 same change, 35 moved, 3 generated`: what is not listed file by file.
-pub fn folded_line(sorted: &Sorted) -> String {
+pub fn folded_line(files: &[WorkFile]) -> String {
     [
         (FileKind::Same, "same change"),
         (FileKind::Moved, "moved"),
         (FileKind::Generated, "generated"),
     ]
     .into_iter()
-    .map(|(kind, what)| (sorted.count(kind), what))
+    .map(|(kind, what)| (files.iter().filter(|f| f.kind == kind).count(), what))
     .filter(|(n, _)| *n > 0)
     .map(|(n, what)| format!("{n} {what}"))
     .collect::<Vec<_>>()
@@ -585,15 +941,120 @@ mod tests {
     }
 
     #[test]
-    fn files_to_read_stand_by_folder_the_biggest_change_first() {
-        let file = |path| FileIn {
-            path,
-            ..FileIn::default()
+    fn a_gone_and_a_new_file_of_half_the_same_text_are_one_that_moved() {
+        let text = |own: &str| {
+            let same: String = (0..5).map(|n| format!("fn part_{n}() {{}}\n")).collect();
+            format!("{same}\n  use {own};\n")
         };
-        let files = ["b/x/1.rs", "b/x/2.rs", "a.md", "Cargo.toml", "a/c.rs"].map(file);
-        let sorted = sort_files(&files);
-        let sizes = [1, 5, 1, 1, 1];
-        let (first, folders) = reading_order(&files, &sorted, |at| sizes[at]);
+        let (one, two) = (text("modron"), text("teumi"));
+        let gone = [
+            ("old/a/lib.rs", one.as_str()),
+            ("old/mod.rs", "mod a;\n"),
+            ("old/empty.rs", ""),
+        ];
+        // The likest, whatever its name; of equals the one of its name, then
+        // the one that keeps more of its folders.
+        let main = ("new/main.rs", one.as_str());
+        let lib = ("new/lib.rs", two.as_str());
+        assert_eq!(moved_pairs(&gone, &[lib, main]), [(0, 1)]);
+        assert_eq!(moved_pairs(&gone, &[lib]), [(0, 0)]);
+        let equals = [main, ("new/b/lib.rs", &one), ("new/a/lib.rs", &one)];
+        assert_eq!(moved_pairs(&gone, &equals), [(0, 2)]);
+        // A short one only as it was, under its name.
+        let short = [("new/mod.rs", "mod b;\n"), ("new/x.rs", "mod a;\n")];
+        assert_eq!(moved_pairs(&gone, &short), []);
+        assert_eq!(moved_pairs(&gone, &[("new/mod.rs", "mod a;\n")]), [(1, 0)]);
+    }
+
+    #[test]
+    fn a_change_lists_each_file_once_as_it_ended() {
+        let part = |path, parts: &[(Option<&'static str>, Option<&'static str>)]| FileParts {
+            path,
+            parts: parts.to_vec(),
+            unknown: false,
+        };
+        let change = [
+            part("z/moved.rs", &[(None, Some("a\nb\n"))]),
+            part("a/moved.rs", &[(Some("a\nb\n"), None)]),
+            part("back.rs", &[(Some("x\n"), Some("x\n"))]),
+            part(
+                "came_and_went.rs",
+                &[(None, Some("x\n")), (Some("x\n"), None)],
+            ),
+            part(
+                "twice.rs",
+                &[
+                    (Some("1\n2\n"), Some("1\n3\n")),
+                    (Some("1\n3\n"), Some("4\n3\n")),
+                ],
+            ),
+            part("gone.rs", &[(Some("x\n"), None)]),
+            FileParts {
+                path: "logo.png",
+                unknown: true,
+                ..FileParts::default()
+            },
+        ];
+        let (files, swaps) = list_change(&change);
+        let told: Vec<_> = files
+            .iter()
+            .map(|f| (f.path.as_str(), f.kind, f.added, f.removed, f.first))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("gone.rs", FileKind::Read, 0, 1, true),
+                ("twice.rs", FileKind::Read, 2, 2, false),
+                ("logo.png", FileKind::Read, 0, 0, false),
+                ("z/moved.rs", FileKind::Moved, 0, 0, false),
+            ]
+        );
+        assert_eq!(files[3].from.as_deref(), Some("a/moved.rs"));
+        assert!(files[2].unknown && swaps.is_empty());
+    }
+
+    #[test]
+    fn a_changed_line_has_its_number_and_says_when_all_files_got_it() {
+        let swaps = [Swap {
+            old: "modron".into(),
+            new: "teumi".into(),
+        }];
+        let old = "use modron;\n\nkeep\nlet a = modron();\n";
+        let new = "use teumi;\n\nkeep\nlet a = teumi(1);\nmore\n";
+        let lines = changed_lines(old, new, &Shared::new(&swaps));
+        let told: Vec<_> = lines
+            .iter()
+            .map(|l| (l.add, l.n, l.text.as_str(), l.shared))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (false, 1, "use modron;", true),
+                (true, 1, "use teumi;", true),
+                (false, 4, "let a = modron();", false),
+                (true, 4, "let a = teumi(1);", false),
+                (true, 5, "more", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn files_to_read_stand_by_folder_the_biggest_change_first() {
+        let file = |(path, added): (&str, u32)| WorkFile {
+            path: path.into(),
+            first: looks_first(path),
+            added,
+            ..WorkFile::default()
+        };
+        let files = [
+            ("b/x/1.rs", 1),
+            ("b/x/2.rs", 5),
+            ("a.md", 1),
+            ("Cargo.toml", 1),
+            ("a/c.rs", 1),
+        ]
+        .map(file);
+        let (first, folders) = reading_order(&files);
         assert_eq!(first, [3]);
         assert_eq!(
             folders,

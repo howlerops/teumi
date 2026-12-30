@@ -43,7 +43,9 @@
 //! Deliberately not yet: fs proxies (Teumi tools run locally in the session
 //! cwd), MCP-over-ACP passthrough.
 
-use crate::acp_changes::{self, change_ahead, change_then, held_before, Changes, FileChange};
+use crate::acp_changes::{
+    self, change_ahead, change_then, held_before, Changed, Changes, FileChange, Names,
+};
 use crate::acp_plan::Plan;
 use crate::acp_settings::Settings;
 use crate::acp_steer::{self, Words, DELIVERED, DROPPED, IDLE, SIDE_QUESTION, STEER};
@@ -83,7 +85,7 @@ pub enum AcUpdate {
     /// files.
     Ended {
         done: ToolActivity,
-        changes: Vec<FileChange>,
+        changes: Changed,
     },
 }
 
@@ -665,7 +667,7 @@ pub fn update_to_line(
             Some(tool_call_notification(session_id, &id, &step, "in_progress").to_string())
         }
         AcUpdate::Tool(done @ ToolActivity::Done { .. }) => {
-            ended_line(done, &[], session_id, tools)
+            ended_line(done, &Changed::default(), session_id, tools)
         }
         AcUpdate::Ended { done, changes } => ended_line(done, changes, session_id, tools),
         // Sub-agent state changes and background completions have no ACP
@@ -720,7 +722,7 @@ pub fn update_to_line(
 /// The line for the end of a tool call, with what came of it.
 fn ended_line(
     done: &ToolActivity,
-    changes: &[FileChange],
+    changes: &Changed,
     session_id: &str,
     tools: &mut ToolCallIds,
 ) -> Option<String> {
@@ -735,9 +737,19 @@ fn ended_line(
         return None;
     };
     let id = tools.finish(name, call_id.as_deref());
-    let content = acp_changes::content(&tools.steps, name, *is_error, output.as_deref(), changes);
+    let (texts, names) = (&changes.texts, &changes.names);
+    let content = acp_changes::content(&tools.steps, name, *is_error, output.as_deref(), texts);
+    let told = content
+        .iter()
+        .flat_map(|content| content.as_array())
+        .flatten();
+    let told = told.filter(|part| part["type"] == "diff").count();
     let status = status_for(*is_error);
-    Some(tool_call_update_notification(session_id, &id, None, status, content).to_string())
+    let mut line = tool_call_update_notification(session_id, &id, None, status, content);
+    if let Some(meta) = names.meta(told, &tools.steps) {
+        line["params"]["update"]["_meta"] = meta;
+    }
+    Some(line.to_string())
 }
 
 /// One message of a conversation that is told again. `n` tells it apart from
@@ -767,7 +779,9 @@ pub fn replay_lines(events: &[SessionEvent], session_id: &str, steps: Steps) -> 
     // those ran.
     let mut before: Vec<(&str, Option<String>)> = Vec::new();
     let cwd = tools.steps.cwd.clone();
-    let done = |call: &ToolCall, is_error, output, change: Option<FileChange>| AcUpdate::Ended {
+    // The files of the command or the sweep that runs, which has no text left.
+    let mut names = Names::default();
+    let done = |call: &ToolCall, is_error, output, changes: Changed| AcUpdate::Ended {
         done: ToolActivity::Done {
             name: call.name.clone(),
             is_error,
@@ -775,7 +789,7 @@ pub fn replay_lines(events: &[SessionEvent], session_id: &str, steps: Steps) -> 
             call_id: Some(call.id.clone()),
             output,
         },
-        changes: change.into_iter().collect(),
+        changes,
     };
     let text = |text: &str| json!({"type": "text", "text": text});
     for (n, event) in teumi_types::branch::live_events(events).iter().enumerate() {
@@ -827,16 +841,30 @@ pub fn replay_lines(events: &[SessionEvent], session_id: &str, steps: Steps) -> 
                         false => change_then(&call.name, &call.arguments, &cwd, &mut before),
                     };
                     let output = Some(outcome.content.clone());
-                    let end = done(&call, outcome.is_error, output, change);
+                    let own = matches!(call.name.as_str(), "write" | "edit" | "edit_lines");
+                    let failed = outcome.is_error && call.name == "replace";
+                    let named = std::mem::take(&mut names);
+                    let changes = Changed {
+                        texts: change.into_iter().collect(),
+                        names: if own || failed {
+                            Names::default()
+                        } else {
+                            named
+                        },
+                    };
+                    let end = done(&call, outcome.is_error, output, changes);
                     lines.extend(update_to_line(&end, session_id, &mut tools));
                 }
             }
-            SessionEvent::Checkpoint { .. } => before.extend(held_before(event)),
+            SessionEvent::Checkpoint { .. } => {
+                before.extend(held_before(event));
+                names.add(event);
+            }
             _ => {}
         }
     }
     for call in &open {
-        let end = done(call, true, None, None);
+        let end = done(call, true, None, Changed::default());
         lines.extend(update_to_line(&end, session_id, &mut tools));
     }
     lines.extend(tools.plan_line(session_id));
@@ -928,7 +956,7 @@ impl AcpHub {
             Some(cwd) => self.changes.follow(&activity, &cwd),
             None => return,
         };
-        self.emit(match changes.is_empty() {
+        self.emit(match changes.texts.is_empty() && changes.names.is_empty() {
             true => AcUpdate::Tool(activity),
             false => AcUpdate::Ended {
                 done: activity,
@@ -2507,6 +2535,46 @@ mod tests {
             again[4]["content"][0],
             text("files changed by this command:\na.txt:4 (+1 -0)\n+ four")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_that_changed_many_files_names_them_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status();
+        assert!(git.unwrap().success());
+        let many = "for n in $(seq 1 30); do echo x > file_$n.txt; done";
+        let provider = MockProvider::new()
+            .then_response(calls(&[("c1", "bash", json!({"command": many}))]))
+            .then_text("done");
+        let mut server = spawn_server_in(provider, file_tools(), dir.path(), ApprovalMode::Ask);
+        let session = server.new_session(dir.path()).await;
+        server.send(prompt(2, &session, "go")).await;
+        let (_, updates) = answer_all(&mut server, 2, |_| true).await;
+        server
+            .send(json!({
+                "jsonrpc": "2.0", "id": 3, "method": "session/load",
+                "params": {"sessionId": session, "cwd": dir.path(), "mcpServers": []}
+            }))
+            .await;
+        let (_, again) = server.until_response(3).await;
+        let again: Vec<Value> = again
+            .iter()
+            .map(|m| m["params"]["update"].clone())
+            .collect();
+        for (updates, texts) in [(updates, 20), (again, 0)] {
+            let ends = of_kind(&updates, "tool_call_update");
+            let end = ends.last().unwrap();
+            let content = end["content"].as_array().unwrap();
+            let told = content.iter().filter(|part| part["type"] == "diff");
+            assert_eq!(told.count(), texts);
+            let named = &end["_meta"][acp_changes::FILES];
+            let files = named["files"].as_array().unwrap();
+            assert_eq!((files.len(), &named["more"]), (30, &json!(0)));
+            assert!(files.contains(&json!({"path": "file_30.txt", "new": true})));
+        }
     }
 
     /// Thinks aloud before each turn of its script, and keeps what it was sent.

@@ -4,6 +4,7 @@
 //!
 //! For whoever reads the conversation; the model never gets it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use teumi_types::{ChangedFile, SessionEvent};
@@ -87,6 +88,89 @@ fn text(state: &PriorState, secrets: &SessionSecrets) -> Option<String> {
         .filter(|t| !t.contains('\0'))?;
     // Before a line is cut, so that no half of a secret is left.
     Some(secrets.clean_text(&text).unwrap_or(text))
+}
+
+/// What a file held at one moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// There was no such file.
+    Absent,
+    Text(String),
+    /// Not known, or no text.
+    Unknown,
+}
+
+/// A file that the log has checkpoints of, and all it held on the way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileStory {
+    /// Below the working folder, with `/`.
+    pub path: String,
+    /// Where its checkpoints stand in the log.
+    pub at: Vec<usize>,
+    /// What it held before each of them, and last what it holds now: the
+    /// change that checkpoint `n` was made for is from `held[n]` to
+    /// `held[n + 1]`.
+    pub held: Vec<Held>,
+}
+
+/// Every file below `working_dir` that `events` tell a change of, in the
+/// order of its first one. Reads the files as they are now.
+pub fn stories(
+    events: &[SessionEvent],
+    working_dir: &Path,
+    secrets: &SessionSecrets,
+) -> Vec<FileStory> {
+    let Ok(base) = std::fs::canonicalize(working_dir) else {
+        return Vec::new();
+    };
+    let held = |state: PriorState| match text(&state, secrets) {
+        None => Held::Unknown,
+        Some(_) if state == PriorState::Absent => Held::Absent,
+        Some(text) => Held::Text(text),
+    };
+    let mut known: HashMap<PathBuf, usize> = HashMap::new();
+    // One file can be named in several ways; each is resolved once.
+    let mut resolved: HashMap<&str, Option<PathBuf>> = HashMap::new();
+    let mut out: Vec<FileStory> = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for (at, event) in events.iter().enumerate() {
+        let SessionEvent::Checkpoint {
+            path,
+            prior_content_b64,
+            uncaptured,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        let file = resolved
+            .entry(path)
+            .or_insert_with(|| resolve_inside(&base, path));
+        let Some(file) = file.clone() else {
+            continue;
+        };
+        let nth = *known.entry(file).or_insert_with_key(|file| {
+            let shown = file.strip_prefix(&base).unwrap_or(file);
+            out.push(FileStory {
+                path: shown.to_string_lossy().replace('\\', "/"),
+                at: Vec::new(),
+                held: Vec::new(),
+            });
+            files.push(file.clone());
+            out.len() - 1
+        });
+        let before = match (prior_content_b64, uncaptured) {
+            (_, true) => PriorState::Uncaptured,
+            (Some(content), _) => PriorState::Captured(content.clone()),
+            (None, _) => PriorState::Absent,
+        };
+        out[nth].at.push(at);
+        out[nth].held.push(held(before));
+    }
+    for (story, file) in out.iter_mut().zip(&files) {
+        story.held.push(held(prior_state(file)));
+    }
+    out
 }
 
 /// Counts what changed and writes it as the hunks of a unified diff.

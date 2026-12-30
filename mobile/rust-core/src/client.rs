@@ -396,6 +396,10 @@ struct CoreState {
     rewind_prompt: Option<String>,
     /// See [`RemoteClient::take_alerts`].
     alerts: Vec<String>,
+    /// The last question for a turn's changed files: its frame, the turn and
+    /// the caller's stamp of it. And the one for a file's lines.
+    work_asked: Option<(u64, String, u64)>,
+    file_asked: Option<u64>,
 }
 
 /// How many undelivered alerts the client keeps (the newest ones).
@@ -1739,6 +1743,60 @@ impl RemoteClient {
         sent
     }
 
+    /// Ask what the steps of a turn changed (`turn` is [`Turn::id`]); it lands
+    /// in `state().work`. The same question, by its `stamp`, is asked once.
+    ///
+    /// [`Turn::id`]: teumi_view::worksteps::Turn::id
+    pub fn read_work(&self, turn: &str, stamp: u64) -> Result<(), ClientError> {
+        let id = self.next_request_id();
+        let session_id = {
+            let mut st = self.shared.state.lock().unwrap();
+            let asked = st.work_asked.as_ref();
+            let again = asked.is_some_and(|(_, of, was)| of == turn && *was == stamp);
+            // Nobody pressed a key for it: without a link it just waits.
+            let linked = st.vm.connection == crate::view::ConnectionState::Connected;
+            let ask = linked && !again && !st.vm.work.off;
+            let Some(session_id) = st.vm.session_id.filter(|_| ask) else {
+                return Ok(());
+            };
+            st.work_asked = Some((id, turn.to_string(), stamp));
+            session_id
+        };
+        let turn = Some(turn.to_string());
+        self.send_frame(Frame::request(id, Payload::WorkReq { session_id, turn }))
+    }
+
+    /// Ask for the changed lines of a file; they land in `state().work.file`.
+    pub fn read_work_file(&self, path: &str) -> Result<(), ClientError> {
+        let id = self.next_request_id();
+        let session_id = {
+            let mut st = self.shared.state.lock().unwrap();
+            let Some(session_id) = st.vm.session_id else {
+                return Ok(());
+            };
+            st.file_asked = Some(id);
+            // What is there of this file stays until the answer.
+            if st
+                .vm
+                .work
+                .file
+                .as_ref()
+                .is_none_or(|file| file.path != path)
+            {
+                st.vm.work.file = Some(Arc::new(crate::view::FilePage {
+                    path: path.to_string(),
+                    ..crate::view::FilePage::default()
+                }));
+            }
+            session_id
+        };
+        let path = path.to_string();
+        self.send_frame(Frame::request(
+            id,
+            Payload::WorkFileReq { session_id, path },
+        ))
+    }
+
     /// Where the conversation stands, in one sentence, as a note (`/recap`).
     pub fn recap(&self, session_id: Uuid) -> Result<(), ClientError> {
         self.send_frame(Frame::request(
@@ -2299,6 +2357,25 @@ fn is_stream_lag(frame: &Frame) -> bool {
         )
 }
 
+/// Whether an error answers a question for changed files. An older server
+/// cannot read such a question, and its error then names no request.
+fn no_work(
+    id: Option<u64>,
+    message: &str,
+    work: &Option<(u64, String, u64)>,
+    file: &Option<u64>,
+) -> bool {
+    match id {
+        Some(id) => *file == Some(id) || work.as_ref().is_some_and(|asked| asked.0 == id),
+        None => {
+            message.starts_with("unparseable frame")
+                && ["`work_req`", "`work_file_req`"]
+                    .iter()
+                    .any(|name| message.contains(&format!("unknown variant {name}")))
+        }
+    }
+}
+
 /// Folds one inbound frame into the view. Returns the attached session when
 /// the frame says its live stream was dropped ([`is_stream_lag`]): the
 /// caller re-attaches, and the snapshot that answers resyncs the view.
@@ -2314,6 +2391,8 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
         opened,
         creating,
         alerts,
+        work_asked,
+        file_asked,
         ..
     } = &mut *st;
 
@@ -2385,6 +2464,7 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
             events,
             live,
         } => {
+            (*work_asked, *file_asked) = (None, None);
             fold_snapshot(vm, fold, session_id, last_seq, &events, &live);
         }
         Payload::Event { event } => fold.fold_event(vm, event),
@@ -2558,6 +2638,32 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
                 log.add(after, count, events);
             }
         }
+        Payload::Work {
+            turn: Some(turn),
+            work,
+            ..
+        } => {
+            vm.work.work.insert(turn, Arc::from(work));
+        }
+        Payload::WorkFile {
+            file, lines, more, ..
+        } => {
+            // The answer to an earlier question says nothing any more.
+            if vm
+                .work
+                .file
+                .as_ref()
+                .is_some_and(|page| page.path == file.path)
+            {
+                vm.work.file = Some(Arc::new(crate::view::FilePage {
+                    path: file.path.clone(),
+                    file: Some(file),
+                    lines,
+                    more,
+                    error: String::new(),
+                }));
+            }
+        }
         Payload::Diff { title, diff, cut } => {
             vm.diff = Some(Arc::new(teumi_view::diff::DiffView {
                 title,
@@ -2692,6 +2798,23 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
                 url,
                 user_code,
             });
+        }
+        // Nobody asked for the panel's files by hand, so a server that will
+        // not say them is no error to show: the panel does with what it has.
+        Payload::Error { message, .. } if no_work(frame.id, &message, work_asked, file_asked) => {
+            let page = vm.work.file.as_ref().filter(|page| page.file.is_none());
+            if let Some(page) = page.filter(|_| file_asked.is_some()) {
+                vm.work.file = Some(Arc::new(crate::view::FilePage {
+                    path: page.path.clone(),
+                    error: match frame.id {
+                        Some(_) => message,
+                        None => "this server cannot show it; update it first".to_string(),
+                    },
+                    ..crate::view::FilePage::default()
+                }));
+            }
+            vm.work.off |=
+                frame.id.is_none() || frame.id == work_asked.as_ref().map(|asked| asked.0);
         }
         Payload::Error { message, kind, .. } => {
             // The server refused an approval answer (not "already
@@ -4599,6 +4722,73 @@ mod review_tests {
 
     /// A11: the driver asks whether the request the user answered is still
     /// pending before it sends the decision.
+    #[test]
+    fn the_panel_does_without_a_server_that_knows_no_steps() {
+        let session = Uuid::new_v4();
+        let shared = Arc::new(Shared::new(ConnectOptions::default()));
+        let client = RemoteClient {
+            shared: shared.clone(),
+        };
+        fold_frame(&shared, snapshot(session, Vec::new(), LiveState::default()));
+        shared.state.lock().unwrap().work_asked = Some((1, "c1".into(), 1));
+        let answer = |id, message: &str| Frame {
+            id,
+            ..Frame::event(
+                None,
+                0,
+                Payload::Error {
+                    message: message.into(),
+                    kind: None,
+                },
+            )
+        };
+        let unknown = "unparseable frame: unknown variant `work_req`, expected one of `hello`";
+        fold_frame(&shared, answer(None, unknown));
+        assert!(client.state().work.off);
+        assert_eq!(client.state().last_error, None);
+        // The next snapshot may come from a newer one. A refusal is told on
+        // the file's page, and any other error is one.
+        fold_frame(&shared, snapshot(session, Vec::new(), LiveState::default()));
+        assert!(!client.state().work.off);
+        let _ = client.read_work_file("a.rs");
+        let asked = shared.state.lock().unwrap().file_asked;
+        // This client has no link, and says so.
+        shared.state.lock().unwrap().vm.last_error = None;
+        fold_frame(&shared, answer(asked, "no such file"));
+        let page = client.state().work.file.unwrap();
+        assert_eq!(
+            (page.path.as_str(), page.error.as_str()),
+            ("a.rs", "no such file")
+        );
+        assert_eq!(client.state().last_error, None);
+        fold_frame(&shared, answer(None, "boom"));
+        assert!(client.state().last_error.is_some());
+    }
+
+    #[test]
+    fn a_word_to_the_run_starts_no_turn_and_shows_no_row() {
+        let session = Uuid::new_v4();
+        let shared = Arc::new(Shared::new(ConnectOptions::default()));
+        let client = RemoteClient {
+            shared: shared.clone(),
+        };
+        let task = |text: &str| SessionEvent::Task {
+            text: text.into(),
+            attachments: Vec::new(),
+        };
+        let log = vec![task("go"), task("the other one"), SessionEvent::Steered {}];
+        fold_frame(&shared, snapshot(session, log, LiveState::default()));
+        assert_eq!(client.state().work.turns.len(), 1);
+        assert_eq!(client.state().history.len(), 2);
+        let live = |event| Frame::event(Some(session), 3, Payload::Event { event });
+        fold_frame(&shared, live(task("next")));
+        assert_eq!(client.state().work.turns.len(), 2);
+        fold_frame(&shared, live(task("and more")));
+        fold_frame(&shared, live(SessionEvent::Steered {}));
+        assert_eq!(client.state().work.turns.len(), 2);
+        assert_eq!(client.state().history.len(), 4);
+    }
+
     #[test]
     fn approval_pending_names_only_requests_still_waiting() {
         let session = Uuid::new_v4();

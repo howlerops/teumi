@@ -37,12 +37,14 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use teumi_protocol::{
     ApprovalModeWire, ConfigPatch, ContextGaugeWire, Decision, LiveState, ModelWire,
     PendingApproval, PersonaWire, PlanDecision, RuleWire, SessionMetaWire, TaskFileStat,
     WireRunSummary,
 };
 use teumi_types::{Effort, Phase, PlanItem, Role, SessionEvent, ToolActivity, ToolCall, Usage};
+use teumi_view::worksteps::{Turn, TurnEnd, Turns};
 use teumi_view::{
     compact_tokens, replay, ActivityTracker, ReplayFolder, SwarmRow, ToolEvent, TranscriptEntry,
 };
@@ -2041,10 +2043,13 @@ pub fn titled(event: &ToolEvent, calls: &BTreeMap<String, ToolCall>) -> ToolEven
             .and_then(|id| calls.get(id))
             .and_then(|call| teumi_view::tool_title(&call.name, &call.arguments));
     }
-    if event.command.is_none() {
-        let call = event.call_id.as_ref().and_then(|id| calls.get(id));
-        event.command =
-            call.and_then(|call| teumi_view::steps::whole_command(&call.name, &call.arguments));
+    if let Some(call) = event.call_id.as_ref().and_then(|id| calls.get(id)) {
+        if event.command.is_none() {
+            event.command = teumi_view::steps::whole_command(&call.name, &call.arguments);
+        }
+        if event.helpers.is_empty() {
+            event.helpers = teumi_view::steps::helpers(&call.name, &call.arguments);
+        }
     }
     event
 }
@@ -2218,6 +2223,7 @@ pub fn entry_lines(entry: &TranscriptEntry) -> Vec<String> {
     match entry {
         TranscriptEntry::Task { text } => vec![format!("❯ {text}")],
         TranscriptEntry::Note { text } => vec![text.clone()],
+        TranscriptEntry::Steered => Vec::new(),
         TranscriptEntry::User { text } => teumi_view::harness_note_rows(text),
         TranscriptEntry::Assistant { text } => vec![text.clone()],
         TranscriptEntry::ToolSummary { line, .. } => vec![line.clone()],
@@ -2620,6 +2626,34 @@ impl AgentLog {
     }
 }
 
+/// The changed lines of one file, as the panel's page shows them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FilePage {
+    pub path: String,
+    /// `None` until the answer is there.
+    pub file: Option<teumi_view::filekinds::WorkFile>,
+    pub lines: Vec<teumi_view::filekinds::WorkLine>,
+    /// Lines left out at the end.
+    pub more: u32,
+    /// Why there is no answer.
+    pub error: String,
+}
+
+/// What the client knows of the steps of a session's turns.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorkView {
+    /// The turns, oldest first. Nothing is cut here as `history` is.
+    pub turns: Vec<Arc<Turn>>,
+    /// What the server said that a turn's steps changed, by the turn's id
+    /// ([`Turn::id`]).
+    pub work: BTreeMap<String, Arc<teumi_view::filekinds::Work>>,
+    /// The file that is being read.
+    pub file: Option<Arc<FilePage>>,
+    /// The server does not say (an older one, or this client only watches):
+    /// the calls' own names and counts have to do.
+    pub off: bool,
+}
+
 /// The foldable session view behind the client's mutex. `history` is the
 /// committed transcript; `new_entries` is the drain queue for polling UIs.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -2797,6 +2831,11 @@ pub struct SessionViewModel {
     /// The sub-agent whose work is being read.
     #[serde(skip)]
     pub agent_log: Option<AgentLog>,
+    /// The turns for the panel, and what their steps changed.
+    #[serde(skip)]
+    pub turns: Turns,
+    #[serde(skip)]
+    pub work: WorkView,
     /// The sub-agents of turns that ended, oldest first.
     #[serde(default)]
     pub past_agents: Vec<SwarmRow>,
@@ -3194,6 +3233,9 @@ pub struct ViewModelSnapshot {
     /// The work of the sub-agent that is being read.
     #[serde(default)]
     pub agent_log: Option<AgentLogView>,
+    /// The turns as steps, for the panel.
+    #[serde(skip)]
+    pub work: WorkView,
     /// The sub-agents of turns that ended, oldest first.
     #[serde(default)]
     pub past_agents: Vec<AgentRowView>,
@@ -3525,6 +3567,10 @@ impl ViewModelSnapshot {
             diff_seq: vm.diff_seq,
             side: vm.side.view(),
             agent_log: vm.agent_log.as_ref().map(|log| log.view.clone()),
+            work: WorkView {
+                turns: vm.turns.list.clone(),
+                ..vm.work.clone()
+            },
             past_agents: vm.past_agents.iter().map(AgentRowView::from_row).collect(),
             paused: vm.paused,
             feedback: vm.feedback.clone(),
@@ -3847,6 +3893,10 @@ pub(crate) fn commit(vm: &mut SessionViewModel, mut entry: TranscriptEntry) {
     if let TranscriptEntry::ToolSummary { events, .. } = &entry {
         vm.last_tool_turn = events.clone();
     }
+    vm.turns.add(&entry);
+    if entry == TranscriptEntry::Steered {
+        return;
+    }
     vm.history.push(rendered_row(&entry));
     vm.history_dropped += cap_rows(&mut vm.history);
     vm.new_entries.push(entry);
@@ -3868,6 +3918,7 @@ pub(crate) fn fold_snapshot(
     if vm.session_id != Some(session_id) {
         fold.tracker.past.clear();
         vm.agent_log = None;
+        vm.work.file = None;
     }
     // An answer that a lost link swallowed is asked for again.
     if let Some(log) = &mut vm.agent_log {
@@ -3898,6 +3949,14 @@ pub(crate) fn fold_snapshot(
             fill_changes(events, &all_calls);
         }
     }
+    vm.turns = Turns::of(&entries);
+    // The answers were about the log before. The page keeps its lines until
+    // new ones are there.
+    vm.work = WorkView {
+        file: vm.work.file.take(),
+        ..WorkView::default()
+    };
+    entries.retain(|entry| *entry != TranscriptEntry::Steered);
     let rows: Vec<RenderedRow> = entries.iter().map(rendered_row).collect();
     // Same rule as `commit`: the newest replayed tool group, or none.
     vm.last_tool_turn = entries
@@ -3939,6 +3998,8 @@ pub(crate) fn fold_snapshot(
     });
     if live.running {
         vm.turn_finished = None;
+    } else if vm.turn_finished == Some(false) {
+        vm.turns.end(TurnEnd::Stopped);
     }
     vm.history = rows;
     vm.new_entries = entries;
@@ -4215,6 +4276,10 @@ pub(crate) fn fold_turn_unfinished(
     vm.retry = None;
     vm.pending_approvals.clear();
     vm.turn_finished = Some(false);
+    vm.turns.end(match error {
+        Some(_) => TurnEnd::Failed,
+        None => TurnEnd::Stopped,
+    });
     if let Some(error) = error {
         vm.turn_error = Some((vm.session_id, error.clone()));
         vm.last_error = Some(error);

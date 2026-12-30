@@ -46,6 +46,7 @@ pub mod unix;
 pub mod usage;
 pub mod wake;
 mod when;
+mod work;
 pub mod workflow;
 pub mod workspace;
 pub mod ws;

@@ -144,6 +144,13 @@ pub struct ToolEvent {
     /// two long commands may begin alike.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// The names of the helpers a `delegate` call starts ([`steps::helpers`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub helpers: Vec<String>,
+    /// The last [`TOOL_TAIL_KEEP`] lines of the result, where they are not
+    /// among `output`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tail: Vec<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -152,6 +159,10 @@ fn is_zero(n: &u32) -> bool {
 
 /// How many result lines a [`ToolEvent`] keeps for its preview.
 pub const TOOL_OUTPUT_KEEP: usize = 12;
+
+/// How many of a result's last lines it keeps: a test run ends with what
+/// failed.
+pub const TOOL_TAIL_KEEP: usize = 8;
 
 /// How many of the last lines a running command printed stand under it.
 pub const LIVE_OUTPUT_LINES: usize = 5;
@@ -220,12 +231,24 @@ pub fn fill_tool_output(event: &mut ToolEvent, content: &str) {
     while lines.last().is_some_and(|l| l.trim().is_empty()) {
         lines.pop();
     }
+    let kept = |lines: &[&str]| -> Vec<String> {
+        let shown = |line: &&str| line.replace('\t', "    ").trim_end().to_string();
+        lines.iter().map(shown).collect()
+    };
     event.output_lines = lines.len() as u32;
-    event.output = lines
-        .iter()
-        .take(TOOL_OUTPUT_KEEP)
-        .map(|l| l.replace('\t', "    ").trim_end().to_string())
-        .collect();
+    event.output = kept(&lines[..lines.len().min(TOOL_OUTPUT_KEEP)]);
+    event.tail = match lines.len() {
+        n if n > TOOL_OUTPUT_KEEP => kept(&lines[n - TOOL_TAIL_KEEP..]),
+        _ => Vec::new(),
+    };
+}
+
+/// The last lines of a result, or what a running command printed last.
+pub fn last_output(event: &ToolEvent) -> &[String] {
+    match &event.tail[..] {
+        [] => &event.output[event.output.len().saturating_sub(TOOL_TAIL_KEEP)..],
+        tail => tail,
+    }
 }
 
 /// How long a call ran, for a tool block: `340ms`, `2.1s`, `1m 05s`.
@@ -1010,6 +1033,9 @@ pub fn turn_call_rows(calls: &[TurnCall]) -> Vec<String> {
 pub enum TranscriptEntry {
     /// The user's task text (the `❯ echo` row).
     Task { text: String },
+    /// The `Task` before was said to a run at work: it goes on with the turn.
+    /// No client shows a row for it.
+    Steered,
     /// A user message that is not the task echo.
     User { text: String },
     /// Assistant output text.
@@ -1147,6 +1173,7 @@ pub struct ReplayFolder {
     call_titles: std::collections::HashMap<String, String>,
     /// The whole commands of the calls whose title is cut.
     call_commands: std::collections::HashMap<String, String>,
+    call_helpers: std::collections::HashMap<String, Vec<String>>,
     turn_tools: Vec<ToolEvent>,
     // A closing check's reply that only confirms folds into a harness note.
     closing: ClosingCheck,
@@ -1168,6 +1195,7 @@ impl ReplayFolder {
         self.call_names.clear();
         self.call_titles.clear();
         self.call_commands.clear();
+        self.call_helpers.clear();
         self.turn_tools.clear();
         self.closing = ClosingCheck::default();
         self.shown_model = None;
@@ -1183,6 +1211,7 @@ impl ReplayFolder {
         self.call_names.clear();
         self.call_titles.clear();
         self.call_commands.clear();
+        self.call_helpers.clear();
         self.turn_tools.clear();
     }
 
@@ -1295,6 +1324,10 @@ impl ReplayFolder {
                         if let Some(command) = steps::whole_command(&call.name, &call.arguments) {
                             self.call_commands.insert(call.id.clone(), command);
                         }
+                        let helpers = steps::helpers(&call.name, &call.arguments);
+                        if !helpers.is_empty() {
+                            self.call_helpers.insert(call.id.clone(), helpers);
+                        }
                     }
                     if !message.content.is_empty() {
                         // Generative-UI split: ```teumi-ui blocks become
@@ -1331,6 +1364,7 @@ impl ReplayFolder {
                     call_id: Some(call_id.clone()),
                     title: self.call_titles.get(call_id).cloned(),
                     command: self.call_commands.get(call_id).cloned(),
+                    helpers: self.call_helpers.get(call_id).cloned().unwrap_or_default(),
                     ..ToolEvent::default()
                 };
                 fill_tool_output(&mut event, &outcome.content);
@@ -1401,6 +1435,10 @@ impl ReplayFolder {
             }
             // For whoever continues the log, not for whoever reads it.
             SessionEvent::ToolStarted { .. } | SessionEvent::CommandStarted { .. } => {}
+            SessionEvent::Steered {} => {
+                self.flush_tools();
+                self.entries.push(TranscriptEntry::Steered);
+            }
             // A team stage note: one transcript note, shown as written.
             SessionEvent::Progress { text } => {
                 self.flush_tools();
@@ -2131,6 +2169,7 @@ mod tests {
                 TranscriptEntry::Review { .. } => "review",
                 TranscriptEntry::Changes { .. } => "changes",
                 TranscriptEntry::Note { .. } => "note",
+                TranscriptEntry::Steered => "steered",
             })
             .collect();
         assert_eq!(
