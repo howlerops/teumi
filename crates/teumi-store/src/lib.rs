@@ -133,6 +133,14 @@ struct Inner {
     /// Saved into the meta of every session this store creates (see
     /// [`JsonlSessionStore::with_new_session_mode`]).
     new_session_mode: Option<String>,
+    /// The logs brought to the disk so far.
+    #[cfg(test)]
+    flushed: AtomicU64,
+}
+
+/// Whether an event is the last of a run (the engine's closing trace).
+fn ends_a_run(event: &SessionEvent) -> bool {
+    matches!(event, SessionEvent::TurnTrace { model, failure_label: Some(_), .. } if model.is_empty())
 }
 
 /// Whether an event counts toward a session's `message_count` (the sessions
@@ -779,6 +787,8 @@ impl JsonlSessionStore {
                 caches: Mutex::new(Caches::default()),
                 locks: Mutex::new(HashMap::new()),
                 new_session_mode: None,
+                #[cfg(test)]
+                flushed: AtomicU64::new(0),
             }),
         }
     }
@@ -795,7 +805,30 @@ impl JsonlSessionStore {
                 locks: Mutex::new(HashMap::new()),
                 new_session_mode: (mode != ApprovalMode::ApproveAll)
                     .then(|| mode.word().to_string()),
+                #[cfg(test)]
+                flushed: AtomicU64::new(0),
             }),
+        }
+    }
+
+    /// Has the system write the log of `id` to the disk, so that a power cut
+    /// costs one run at the most. It has a thread and a file handle of its
+    /// own: neither the next append nor the end of the process waits for it.
+    fn flush_aside(&self, id: SessionId) {
+        let inner = Arc::clone(&self.inner);
+        let flush = move || {
+            let path = inner.jsonl_path(id);
+            match std::fs::File::open(&path).and_then(|file| file.sync_data()) {
+                #[cfg(test)]
+                Ok(()) => drop(inner.flushed.fetch_add(1, Ordering::SeqCst)),
+                #[cfg(not(test))]
+                Ok(()) => {}
+                Err(error) => tracing::warn!(%error, path = %path.display(), "log not flushed"),
+            }
+        };
+        let thread = std::thread::Builder::new().name("teumi-flush".into());
+        if let Err(error) = thread.spawn(flush) {
+            tracing::warn!(%error, "log not flushed");
         }
     }
 
@@ -834,7 +867,11 @@ impl SessionStore for JsonlSessionStore {
             .map_err(|e| Error::Session(format!("could not serialize event: {e}")))?;
         let meta_bump = counts_as_message(event);
         self.block(move |inner| inner.append_sync(id, &line, meta_bump))
-            .await
+            .await?;
+        if ends_a_run(event) {
+            self.flush_aside(id);
+        }
+        Ok(())
     }
 
     async fn load(&self, id: SessionId) -> Result<Vec<SessionEvent>> {
@@ -1028,6 +1065,50 @@ mod tests {
     use super::*;
     use serde_json::json;
     use teumi_core::{Message, ToolOutcome, Usage};
+
+    fn trace(model: &str, stop: Option<&str>) -> SessionEvent {
+        SessionEvent::TurnTrace {
+            turn: 1,
+            harness_version: "0.0.0".into(),
+            provider: String::new(),
+            model: model.into(),
+            prompt_hash: None,
+            latency_ms: None,
+            cost_usd: None,
+            usage: None,
+            verifier: None,
+            failure_label: stop.map(String::from),
+            tool_timings: Vec::new(),
+        }
+    }
+
+    /// The log goes to the disk once a run ended, not at every step of it.
+    #[tokio::test]
+    async fn a_log_is_flushed_when_a_run_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path());
+        let id = store.create_session("t").await.unwrap().id;
+        let flushed = || store.inner.flushed.load(Ordering::SeqCst);
+        for event in sample_events() {
+            store.append(id, &event).await.unwrap();
+        }
+        store.append(id, &trace("m1", None)).await.unwrap();
+        store.append(id, &trace("m1", Some("e"))).await.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(flushed(), 0);
+        for runs in 1..=2 {
+            store
+                .append(id, &trace("", Some("end_turn")))
+                .await
+                .unwrap();
+            let waited = std::time::Instant::now();
+            while flushed() < runs {
+                assert!(waited.elapsed().as_secs() < 20, "never flushed");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert_eq!(flushed(), 2);
+    }
 
     fn sample_events() -> Vec<SessionEvent> {
         vec![
