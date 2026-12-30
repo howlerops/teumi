@@ -19,9 +19,11 @@ pub mod agents;
 pub mod diff;
 pub mod errors;
 pub mod export;
+pub mod filekinds;
 pub mod gen_ui;
 pub mod slash;
 pub mod steps;
+pub mod worksteps;
 
 pub use errors::{error_detail_rows, provider_error_line};
 
@@ -134,6 +136,13 @@ pub struct ToolEvent {
     /// The files the call changed, with their line counts ([`steps`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<steps::FileChange>,
+    /// Files it changed that its result counts without a name.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more_files: u32,
+    /// A bash call's whole command, where `title` is only the start of it:
+    /// two long commands may begin alike.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -200,9 +209,12 @@ pub fn fill_tool_output(event: &mut ToolEvent, content: &str) {
             }
             if event.files.is_empty() {
                 event.files = steps::section_changes(&lines[at + 1..]);
+                event.more_files = steps::section_more(&lines[at + 1..]);
             }
             lines.truncate(at);
         }
+    } else if event.name == "replace" && event.files.is_empty() {
+        (event.files, event.more_files) = steps::replaced_files(content);
     }
     while lines.last().is_some_and(|l| l.trim().is_empty()) {
         lines.pop();
@@ -1128,6 +1140,8 @@ pub struct ReplayFolder {
     call_names: std::collections::HashMap<String, String>,
     // call_id -> the call's title (`tool_title`), same lifetime.
     call_titles: std::collections::HashMap<String, String>,
+    /// The whole commands of the calls whose title is cut.
+    call_commands: std::collections::HashMap<String, String>,
     turn_tools: Vec<ToolEvent>,
     // The previous message was the finish gate's self-check nudge: a
     // one-line assistant reply to it folds into a harness note.
@@ -1149,6 +1163,7 @@ impl ReplayFolder {
         self.entries.clear();
         self.call_names.clear();
         self.call_titles.clear();
+        self.call_commands.clear();
         self.turn_tools.clear();
         self.after_self_check = false;
         self.shown_model = None;
@@ -1163,6 +1178,7 @@ impl ReplayFolder {
         self.entries.clear();
         self.call_names.clear();
         self.call_titles.clear();
+        self.call_commands.clear();
         self.turn_tools.clear();
     }
 
@@ -1281,6 +1297,9 @@ impl ReplayFolder {
                         if let Some(title) = tool_title(&call.name, &call.arguments) {
                             self.call_titles.insert(call.id.clone(), title);
                         }
+                        if let Some(command) = steps::whole_command(&call.name, &call.arguments) {
+                            self.call_commands.insert(call.id.clone(), command);
+                        }
                     }
                     if !message.content.is_empty() {
                         // Generative-UI split: ```teumi-ui blocks become
@@ -1316,6 +1335,7 @@ impl ReplayFolder {
                     done: true,
                     call_id: Some(call_id.clone()),
                     title: self.call_titles.get(call_id).cloned(),
+                    command: self.call_commands.get(call_id).cloned(),
                     ..ToolEvent::default()
                 };
                 fill_tool_output(&mut event, &outcome.content);
