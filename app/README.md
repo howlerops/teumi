@@ -78,7 +78,8 @@ Environment:
 
 Mouse (`src/mouse.rs`): a click opens a link, picks a row or an answer, and
 puts the caret in the message box. The wheel scrolls what is on screen (the transcript,
-the tool panel, the help rows; on a list it moves the selection). Drag to
+the side panel or a file
+under the pointer, the help rows; on a list it moves the selection). Drag to
 select, or double-click a word: the text is on the clipboard when the button
 comes up (`pbcopy`, `wl-copy` or `xclip`; over SSH, or without one of them,
 the terminal is asked with OSC 52, which some terminals refuse). The screen
@@ -148,11 +149,14 @@ the server. If the connection drops, the app shows `disconnected`, retries
 every 2 s (doubling, capped at 30 s) and re-attaches to the same session.
 Esc or Ctrl+C leaves while it retries.
 
-Tool detail: Ctrl+T opens a panel with this turn's tool rows (the last
-group's when the live turn has none), verbatim from the snapshot, scrolled to
-the newest row. While it is open Up/Down move a row, PageUp/PageDown a page,
-Home/End jump, and Esc or Ctrl+T closes it. On the web, a tap on the turn
-summary toggles it.
+What it did (terminal, `src/term/work.rs` and `work_rows.rs`): Ctrl+T, or a
+click on the line above the message box, opens the turn's steps and every
+changed file over the window. Up/Down move, Enter or Right opens, Left closes,
+Tab changes between Steps and Files, `/` finds a file, Esc goes back one level
+and Ctrl+T closes it. In a file `d` shows all of its lines, Left and Right go
+to the files beside it, and a number goes to that step. On the web a tap on
+the turn summary toggles a panel with this turn's tool rows (the last group's
+when the live turn has none), verbatim from the snapshot.
 
 Shell passthrough: a composer line starting with `!` runs the rest of the
 line on the server (through the core's `shell` call, under the usual approval
@@ -265,11 +269,11 @@ back, Enter takes it to edit, Esc leaves the draft as it was. The messages sent
 from a folder are kept for the next start in `history.jsonl` beside the app's
 log, for this user only to read.
 
-Side panel (terminal, `src/term/side.rs`): from 110 columns, the plan, the
-steps of the turn, the helpers at work, changed files, how full the context is and what was
-used. `/panel off`, `/panel on` or the Settings row change it, saved as
-`side_panel` in `app.toml`. A narrower window has the same facts in the
-conversation.
+Side panel (terminal, `src/term/side.rs`): from 110 columns, the same steps
+and files beside the conversation, then the helpers, how full the context is
+and what was used. A file opens in place of the conversation; Esc closes it. `/panel off`, `/panel on` or the Settings row change it, saved as
+`side_panel` in `app.toml`. A narrower window has one line
+above the message box instead: the step that goes on, or how it ended.
 
 Answers (terminal): links and files that exist open with a click (or as the
 terminal opens links); code is coloured; a `teumi-ui` block (the

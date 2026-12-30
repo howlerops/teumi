@@ -1061,4 +1061,26 @@ mod tests {
             [("", vec![2]), ("a", vec![4]), ("b/x", vec![1, 0])]
         );
     }
+
+    /// Only a file that is not there any more was deleted: an edit that takes
+    /// a passage out, even the last one, leaves nothing in its place as well.
+    #[test]
+    fn a_passage_taken_out_deletes_no_file() {
+        let file = |path, new| FileParts {
+            path,
+            parts: vec![(Some("one\ntwo\n"), new)],
+            ..FileParts::default()
+        };
+        let change = [
+            file("cut.rs", Some("one\n")),
+            file("empty.rs", Some("")),
+            file("gone.rs", None),
+        ];
+        let (files, _) = list_change(&change);
+        let told: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.deleted)).collect();
+        assert_eq!(
+            told,
+            [("cut.rs", false), ("empty.rs", false), ("gone.rs", true)]
+        );
+    }
 }

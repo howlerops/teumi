@@ -997,6 +997,8 @@ fn apply(client: &RemoteClient, action: UiAction) {
         }
         // The host's own (`Host::try_action`).
         UiAction::SidePanel(_) => Ok(()),
+        #[cfg(not(target_arch = "wasm32"))]
+        UiAction::Work(_) => Ok(()),
         UiAction::Voice(what) => {
             let note = run_voice(what);
             if !note.is_empty() {
@@ -1174,6 +1176,8 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::MergeTask(session) => client.merge_task(session, None),
         UiAction::JobOutput(job) => client.job_output(job),
         UiAction::ReadHelper(agent) => client.read_agent(agent),
+        UiAction::ReadWork { turn, stamp } => client.read_work(&turn, stamp),
+        UiAction::ReadWorkFile(path) => client.read_work_file(&path),
         UiAction::StopJob(job) => client.stop_job(job),
         UiAction::AttachFile { name, mime, bytes } => {
             // The same chip as Ctrl+V; a refusal from the core's type check is

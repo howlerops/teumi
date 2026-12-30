@@ -125,7 +125,7 @@ impl Harness {
     /// window (300 ms) is closed for keys these tests send at once. The guard
     /// has its own tests below, with injected times.
     fn push(&mut self, snapshot: &ViewModelSnapshot) {
-        self.host.push_at(snapshot, Clock::now() - Duration::from_secs(1));
+        self.host.push_at(&as_steps(snapshot), Clock::now() - Duration::from_secs(1));
     }
 
     /// Routes a key at the injected time `now`, as the host's filter does.
@@ -162,6 +162,25 @@ fn key(name: &str) -> Input {
 
 fn row(entry: TranscriptEntry) -> RenderedRow {
     RenderedRow { lines: entry_lines(&entry), entry }
+}
+
+/// The turns as steps, as the client makes them from the log.
+fn as_steps(snapshot: &ViewModelSnapshot) -> ViewModelSnapshot {
+    let mut out = snapshot.clone();
+    let mut n = 0;
+    let mut name = |event: &mut teumi_view::ToolEvent| {
+        n += 1;
+        event.call_id.get_or_insert_with(|| format!("call {n}"));
+    };
+    for row in &mut out.history {
+        if let TranscriptEntry::ToolSummary { events, .. } = &mut row.entry {
+            events.iter_mut().for_each(&mut name);
+        }
+    }
+    out.live_tools.iter_mut().for_each(name);
+    let entries = out.history.iter().map(|row| &row.entry);
+    out.work.turns = teumi_view::worksteps::Turns::of(entries).list;
+    out
 }
 
 fn fixture() -> ViewModelSnapshot {
@@ -363,7 +382,7 @@ fn a_call_that_waits_for_a_yes_is_not_shown_as_running() {
     snapshot.live_tools = vec![step("read", true), step("edit", false)];
     h.push(&snapshot);
     h.wait_for("the answers", |s| s.contains("Yes, this once"));
-    assert!(h.screen().contains("Read read.rs"), "{}", h.screen());
+    assert!(h.screen().contains("1 file"), "{}", h.screen());
     assert!(!h.screen().contains("Changing"), "{}", h.screen());
 }
 
@@ -767,10 +786,10 @@ fn a_running_command_shows_what_it_prints() {
 
     h.term.backend_mut().resize(COLS, ROWS);
     h.push(&snapshot);
-    h.wait_for("the panel", |s| s.contains("Steps in this turn"));
+    h.wait_for("the panel", |s| s.contains("Steps   Files"));
     let screen = h.screen();
     assert!(screen.contains("test 9 passed"), "{screen}");
-    assert_eq!(screen.matches("Running cargo test").count(), 2, "{screen}");
+    assert!(screen.contains("Running cargo test") && screen.contains("now      cargo test"));
     snapshot.live_tools[1].done = true;
     h.push(&snapshot);
     h.wait_for("gone once done", |s| !s.contains("test 9 passed"));
@@ -783,18 +802,18 @@ fn a_wide_window_has_a_side_panel_that_can_be_turned_off() {
     let mut snapshot = fixture();
     live_activity(&mut snapshot);
     h.push(&snapshot);
-    h.wait_for("the panel", |s| s.contains("Steps in this turn"));
+    h.wait_for("the panel", |s| s.contains("Steps   Files"));
     let screen = h.screen();
     let row = |needle: &str| screen.lines().find(|l| l.contains(needle)).unwrap_or_default();
-    assert!(row("Running cargo test").find('\u{2502}').is_some(), "beside a rule\n{screen}");
+    assert!(row("now      cargo test").contains('\u{2502}'), "beside a rule\n{screen}");
     assert!(
-        screen.contains("\u{2713} Read src/router.rs") && screen.contains("Helpers"),
-        "{screen}"
+        row("Looking at the router now").contains("Steps   Files") || screen.contains("Helpers")
     );
+    assert!(screen.contains("looked   1 file") && screen.contains("1 at work"), "{screen}");
     h.type_text("/panel off");
     h.send(key("Enter"));
     assert_eq!(h.action(), None, "the host's own");
-    h.wait_for("no panel", |s| !s.contains("Steps in this turn"));
+    h.wait_for("no panel", |s| !s.contains("Steps   Files"));
     assert!(h.screen().contains("Running cargo test"), "{}", h.screen());
 }
 
@@ -1212,61 +1231,55 @@ fn finished_steps_fold_into_one_line() {
         },
     ];
     snapshot.history.push(row(TranscriptEntry::ToolSummary { line: String::new(), events }));
-    snapshot.tool_detail = vec!["\u{2717} bash cargo test -p router".into()];
     h.push(&snapshot);
-    h.wait_for("the line", |s| s.contains("2 steps, 1 failed: 1 command, 1 file read"));
+    h.wait_for("the line", |s| s.contains("1 failed: 1 command, 1 file read"));
     assert!(!h.screen().contains("test case 1"), "{}", h.screen());
     let modifiers = Modifiers { ctrl: true, ..Modifiers::default() };
     h.send(Input::Key { key: "t".into(), modifiers, release: false });
-    h.wait_for("all of it", |s| s.contains("What it did") && s.contains("cargo test -p router"));
+    h.wait_for("the step", |s| s.contains("What it did") && s.contains("1 failed \u{203a}"));
+    h.send(key("Enter"));
+    h.wait_for("its command", |s| s.contains("ran      cargo test -p router"));
+    // Its row opens to what it printed.
+    h.send(key("End"));
+    h.send(key("Enter"));
+    h.wait_for("what it printed", |s| s.contains("test case 1 ... ok"));
 }
 
 /// A finished turn ends with the files it changed and their lines.
 #[test]
-fn a_finished_turn_ends_with_its_diff() {
+fn a_finished_turn_ends_with_how_much_it_changed() {
     let mut h = Harness::new();
     let mut snapshot = fixture();
-    let step = teumi_view::ToolEvent {
+    let change =
+        |path: &str| teumi_view::steps::FileChange { path: path.into(), added: 1_204, removed: 7 };
+    let step = |files| teumi_view::ToolEvent {
         name: "edit".into(),
         title: Some("src/router.rs".into()),
         done: true,
-        files: vec![teumi_view::steps::FileChange {
-            path: "src/router.rs".into(),
-            added: 7,
-            removed: 7,
-        }],
+        files,
         ..Default::default()
     };
-    let files = vec![teumi_types::ChangedFile {
-        path: "src/router.rs".into(),
-        added: 1,
-        removed: 1,
-        diff: "@@ -11,3 +11,3 @@\n fn go() {\n-    old();\n+    new();\n }\n".into(),
-        same: false,
-    }];
     let summary = |events| row(TranscriptEntry::ToolSummary { line: String::new(), events });
-    snapshot.history.push(summary(vec![step]));
+    snapshot.history.push(summary(vec![step(vec![change("src/router.rs")])]));
     snapshot.history.push(row(TranscriptEntry::Assistant { text: "It is fixed.".into() }));
-    snapshot.history.push(row(TranscriptEntry::Changes { files }));
     h.push(&snapshot);
     h.wait_for("the answer", |s| s.contains("It is fixed."));
-    assert!(!h.screen().contains("new();"), "not while it runs\n{}", h.screen());
+    let talk = h.talk().join("\n");
+    assert!(!talk.contains("+1,204"), "not while it runs\n{talk}");
     snapshot.running = false;
     snapshot.running_label = "idle".into();
     h.push(&snapshot);
-    h.wait_for("the diff", |s| s.contains("new();"));
-    let screen = h.screen();
-    let mut at = screen.find("It is fixed.").unwrap();
-    for text in
-        ["Changed  src/router.rs  +1  \u{2212}1", "11  fn go()", "12 -    old();", "12 +    new();"]
-    {
-        let found = screen[at..].find(text).unwrap_or_else(|| panic!("{text:?}\n{screen}"));
-        at += found;
-    }
+    h.wait_for("its file", |s| s.contains("Changed src/router.rs"));
+    assert!(h.screen().contains("+1,204 \u{2212}7"), "{}", h.screen());
+    // Two are a number, and the names are in the list.
+    snapshot.history.insert(4, summary(vec![step(vec![change("src/lib.rs")])]));
+    h.push(&snapshot);
+    h.wait_for("both", |s| s.contains("2 files changed"));
+    assert!(h.screen().contains("+2,408 \u{2212}14"), "{}", h.screen());
 }
 
 #[test]
-fn the_plan_of_a_running_turn_stays_at_the_end_of_the_talk() {
+fn the_plan_of_a_running_turn_is_its_steps_and_not_in_the_talk() {
     let mut h = Harness::new();
     h.term.backend_mut().resize(100, ROWS);
     let mut snapshot = fixture();
@@ -1285,17 +1298,13 @@ fn the_plan_of_a_running_turn_stays_at_the_end_of_the_talk() {
     let long = (0..60).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
     snapshot.history.push(row(TranscriptEntry::Assistant { text: long }));
     h.push(&snapshot);
-    h.wait_for("the plan", |s| s.contains("Plan  1 of 3 done"));
-    let screen = h.screen();
-    let rows: Vec<&str> = screen.lines().collect();
-    let at = |needle: &str| {
-        rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("{needle}\n{screen}"))
-    };
-    let title = at("Plan  1 of 3 done");
-    assert!(at("line 59") < title && title < at("Add something while it works"), "{screen}");
-    assert!(rows[title + 1].contains("\u{2713} read the router"), "{screen}");
-    assert!(rows[title + 2].contains("\u{25b8} fix the match arms"), "{screen}");
-    assert!(rows[title + 3].contains("\u{25cb} run the tests"), "{screen}");
+    h.wait_for("the line", |s| s.contains("fix the match arms  step 2 of 3"));
+    assert!(!h.screen().contains("run the tests"), "{}", h.screen());
+    h.click("fix the match arms  step 2 of 3");
+    h.wait_for("the page", |s| s.contains("What it did"));
+    for text in ["\u{2713} read the router", "fix the match arms", "run the tests"] {
+        assert!(h.screen().contains(text), "{text}\n{}", h.screen());
+    }
 }
 
 /// A server that started with no usable provider: the credentials rows and
@@ -1573,7 +1582,18 @@ fn another_session_opens_at_its_newest_row() {
 fn the_wheel_moves_the_open_screen_and_not_the_chat_behind_it() {
     let mut h = Harness::new();
     let mut snapshot = numbered(100);
-    snapshot.tool_detail = (0..60).map(|i| format!("tool row {i:02}")).collect();
+    // Sixty messages before it, each with one step.
+    for n in (0..60).rev() {
+        let read = teumi_view::ToolEvent {
+            name: "read".into(),
+            title: Some(format!("{n}.rs")),
+            done: true,
+            ..Default::default()
+        };
+        let ask = TranscriptEntry::Task { text: format!("Ask {n:02}") };
+        let events = TranscriptEntry::ToolSummary { line: String::new(), events: vec![read] };
+        snapshot.history.splice(0..0, [row(ask), row(events)]);
+    }
     h.push(&snapshot);
     h.wait_for("the tail", |s| s.contains("line 099"));
     // Help: the rows move, and stop at both ends.
@@ -1590,12 +1610,223 @@ fn the_wheel_moves_the_open_screen_and_not_the_chat_behind_it() {
     assert_eq!(h.screen(), top);
     h.send(key("Escape"));
     h.wait_for("the chat where it was", |s| s.contains("line 099"));
-    // The tool panel: it opens at the newest row.
+    // The page of the steps scrolls its list.
     let modifiers = Modifiers { ctrl: true, ..Modifiers::default() };
     h.send(Input::Key { key: "t".into(), modifiers, release: false });
-    h.wait_for("the panel", |s| s.contains("tool row 59"));
-    h.host.wheel_steps(3, 3);
-    h.wait_for("older tool rows", |s| s.contains("tool row 20") && !s.contains("tool row 59"));
+    h.wait_for("the page", |s| s.contains("What it did") && s.contains("Ask 58"));
+    h.host.wheel_steps(20, 3);
+    h.wait_for("the first rows", |s| s.contains("Ask 00") && !s.contains("Ask 58"));
     h.send(key("Escape"));
     h.wait_for("the chat where it was", |s| s.contains("line 099"));
+}
+
+/// A turn that works, with one step done and what the server says of it.
+fn with_work() -> ViewModelSnapshot {
+    use teumi_view::filekinds::{FileKind, FileList, StepFiles, Swap, Totals, Work, WorkFile};
+    let mut snapshot = fixture();
+    let event = |id: &str, name: &str, title: &str, files: &[&str]| teumi_view::ToolEvent {
+        name: name.into(),
+        title: Some(title.into()),
+        call_id: Some(id.into()),
+        done: true,
+        files: files
+            .iter()
+            .map(|path| teumi_view::steps::FileChange {
+                path: path.to_string(),
+                added: 2,
+                removed: 1,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let events = vec![
+        event("c1", "read", "src/router.rs", &[]),
+        event("c2", "bash", "rename all", &["src/router.rs", "src/a.rs", "src/b.rs"]),
+    ];
+    snapshot.history.push(row(TranscriptEntry::ToolSummary { line: String::new(), events }));
+    let snapshot = as_steps(&snapshot);
+    let id = snapshot.work.turns[0].steps(&[], true)[0].id.clone();
+    let file = |path: &str, kind| WorkFile {
+        path: path.into(),
+        kind,
+        added: 2,
+        removed: 1,
+        ..WorkFile::default()
+    };
+    let files = vec![
+        file("src/router.rs", FileKind::Read),
+        file("src/a.rs", FileKind::Same),
+        file("src/b.rs", FileKind::Same),
+    ];
+    let list = FileList { files, more: 0 };
+    let work = Work {
+        turn: Totals::of(&list.files),
+        steps: vec![StepFiles { id, list: list.clone() }],
+        all: list,
+        swaps: vec![Swap { old: "modron".into(), new: "teumi".into() }],
+        outside: 3,
+    };
+    let mut out = snapshot;
+    out.work.work.insert("c1".into(), std::sync::Arc::new(work));
+    out
+}
+
+impl Harness {
+    /// The first cell of `text`, which must be on screen.
+    fn cell(&self, text: &str) -> (u16, u16) {
+        let screen = self.screen();
+        let at = screen.lines().enumerate().find_map(|(y, line)| {
+            let x = line.find(text)?;
+            Some((line[..x].chars().count() as u16, y as u16))
+        });
+        at.unwrap_or_else(|| panic!("no {text:?}\n{screen}"))
+    }
+
+    fn click(&mut self, text: &str) {
+        let (x, y) = self.cell(text);
+        assert!(self.host.click(x, y), "a click on {text:?} did nothing\n{}", self.screen());
+        self.settle();
+    }
+}
+
+#[test]
+fn a_click_opens_a_step_and_a_file_and_esc_goes_back_before_it_stops() {
+    use teumi_view::filekinds::WorkLine;
+    let mut h = Harness::new();
+    let mut snapshot = with_work();
+    h.push(&snapshot);
+    h.wait_for("the panel", |s| s.contains("Files 3") && s.contains("1 to read"));
+    assert!(h.screen().contains("2 folded"), "{}", h.screen());
+    // The step that goes on is open; a click on its line in the talk goes to it.
+    h.click("Looking at the router now  ");
+    assert!(!h.screen().contains("1 to read"), "closed by hand\n{}", h.screen());
+    h.click("1 command, 1 file read");
+    h.wait_for("open again", |s| s.contains("1 to read"));
+    h.click("changed  1 to read");
+    let screen = h.screen();
+    for text in ["Step 1: Looking at", "To read, 1", "Same change, 2", "modron \u{2192} teumi"] {
+        assert!(screen.contains(text), "{text}\n{screen}");
+    }
+    assert!(!screen.contains("outside the steps"), "that is no step's\n{screen}");
+    h.click("all  \u{2715}");
+    assert!(h.screen().contains("3 files changed outside the"), "{}", h.screen());
+    h.click("\u{203a} src");
+    h.click("    router.rs");
+    let asked: Vec<UiAction> = std::iter::from_fn(|| h.host.try_action()).collect();
+    assert!(asked.contains(&UiAction::ReadWorkFile("src/router.rs".into())), "{asked:?}");
+    assert!(h.screen().contains("\u{2039} Conversation"), "{}", h.screen());
+    let line = |add, n, text: &str, shared| WorkLine { add, n, text: text.into(), shared };
+    snapshot.work.file = Some(std::sync::Arc::new(teumi_mobile_core::view::FilePage {
+        path: "src/router.rs".into(),
+        file: snapshot.work.work["c1"].all.files.first().cloned(),
+        lines: vec![line(true, 1, "use teumi;", true), line(true, 40, "let own = 1;", false)],
+        ..Default::default()
+    }));
+    h.push(&snapshot);
+    h.wait_for("its lines", |s| s.contains("let own = 1;"));
+    let screen = h.screen();
+    assert!(!screen.contains("use teumi;"), "{screen}");
+    assert!(screen.contains("1 line with only the rename is hidden"), "{screen}");
+    assert!(screen.contains("Changed in step 1"), "{screen}");
+    h.click("1 line with only");
+    assert!(h.screen().contains("use teumi;"), "{}", h.screen());
+    // The message box stays, and Esc closes the file first.
+    assert!(h.screen().contains("esc closes the file"), "{}", h.screen());
+    h.type_text("go on");
+    h.send(key("Escape"));
+    h.wait_for("the talk", |s| s.contains("fix the router crate") && s.contains("esc stops it"));
+    assert!(h.screen().contains("go on"), "{}", h.screen());
+    assert!(std::iter::from_fn(|| h.host.try_action()).all(|a| a != UiAction::Interrupt));
+    h.send(key("Escape"));
+    let actions: Vec<UiAction> = std::iter::from_fn(|| h.host.try_action()).collect();
+    assert!(actions.contains(&UiAction::Interrupt), "{actions:?}");
+}
+
+#[test]
+fn a_narrow_window_has_the_line_and_the_page_has_it_all_by_keys() {
+    let mut h = Harness::new();
+    h.term.backend_mut().resize(80, 30);
+    let mut snapshot = with_work();
+    h.push(&snapshot);
+    h.wait_for("the line", |s| s.contains("step 1, 3 files"));
+    h.click("step 1, 3 files");
+    h.wait_for("the page", |s| s.contains("What it did"));
+    h.send(key("/"));
+    h.type_text("a.r");
+    h.wait_for("one file", |s| s.contains("Find: a.r") && s.contains("1 file found"));
+    h.send(key("Enter"));
+    h.wait_for("the file", |s| s.contains("\u{2039} Files") && s.contains("Reading it"));
+    // Back to what was found, then to all of it, then to the talk.
+    h.send(key("Escape"));
+    h.wait_for("the search", |s| s.contains("1 file found"));
+    h.send(key("Escape"));
+    h.wait_for("the files", |s| s.contains("To read, 1"));
+    h.send(key("Escape"));
+    h.wait_for("the talk", |s| !s.contains("What it did"));
+    assert!(std::iter::from_fn(|| h.host.try_action()).all(|a| a != UiAction::Interrupt));
+    snapshot.running = false;
+    snapshot.running_label = "idle".into();
+    h.push(&snapshot);
+    h.wait_for("how it ended", |s| s.contains("1 step  3 files, 1 to read"));
+    // A question waits in the talk: the page says so.
+    h.send(Input::Key {
+        key: "t".into(),
+        modifiers: Modifiers { ctrl: true, ..Modifiers::default() },
+        release: false,
+    });
+    pending(&mut snapshot);
+    h.push(&snapshot);
+    h.wait_for("the word", |s| s.contains("Waiting for you, in the chat"));
+}
+
+#[test]
+fn the_wheel_scrolls_what_is_under_the_pointer() {
+    let mut h = Harness::new();
+    let mut snapshot = numbered(100);
+    for n in (0..60).rev() {
+        let read = teumi_view::ToolEvent {
+            name: "read".into(),
+            title: Some(format!("{n}.rs")),
+            done: true,
+            ..Default::default()
+        };
+        let ask = TranscriptEntry::Task { text: format!("Ask {n:02}") };
+        let events = TranscriptEntry::ToolSummary { line: String::new(), events: vec![read] };
+        snapshot.history.splice(0..0, [row(ask), row(events)]);
+    }
+    h.push(&snapshot);
+    h.wait_for("both ends", |s| s.contains("line 099") && s.contains("Ask 58"));
+    h.host.wheel_at(20, 3, Some((100, 10)));
+    h.wait_for("the first rows of the panel", |s| s.contains("Ask 00"));
+    assert!(h.screen().contains("line 099"), "the talk stays\n{}", h.screen());
+    h.host.wheel_at(2, 3, Some((10, 10)));
+    h.wait_for("the talk moves", |s| !s.contains("line 099") && s.contains("Ask 00"));
+}
+
+/// The second press of two on a row closes it again; elsewhere two presses
+/// take the word.
+#[test]
+fn two_quick_clicks_on_a_row_are_two_clicks() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use teumi_app::mouse::{Select, Selected};
+    let mut h = Harness::new();
+    h.push(&with_work());
+    h.wait_for("the panel", |s| s.contains("changed  1 to read"));
+    let mut select = Select::default();
+    select.paint(&mut h.term.backend().buffer().clone());
+    let mut press = |(column, row): (u16, u16)| {
+        let mut last = Selected::Nothing;
+        for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)]
+        {
+            let event = MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE };
+            last = select.event(event, Instant::now());
+        }
+        last
+    };
+    let at = h.cell("changed  1 to read");
+    assert!(matches!(press(at), Selected::Click(_)));
+    assert!(matches!(press(at), Selected::Click(_)), "no word is copied");
+    let words = h.cell("fix the router");
+    assert!(matches!(press(words), Selected::Click(_)));
+    assert!(matches!(press(words), Selected::Copy(_)));
 }

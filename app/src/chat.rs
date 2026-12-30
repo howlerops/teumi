@@ -395,6 +395,17 @@ pub enum UiAction {
     JobOutput(String),
     /// The sub-agent's page: read what the agent of this session did.
     ReadHelper(Uuid),
+    /// The panel: what the steps of a turn changed, by the turn's first call.
+    /// `stamp` changes with what the turn did.
+    ReadWork {
+        turn: String,
+        stamp: u64,
+    },
+    /// The panel: the changed lines of one file.
+    ReadWorkFile(String),
+    /// A step on the panel of the terminal, or on the page behind Ctrl+T.
+    #[cfg(not(target_arch = "wasm32"))]
+    Work(crate::term::work::WorkStep),
     StopJob(String),
     /// Settings: remove a permission rule by its row index (after y); the
     /// remaining rules are sent as the whole set.
@@ -2428,7 +2439,7 @@ pub struct Host {
     /// A local note (`/context`) and when it was shown; it wins the note slot
     /// for [`NOTE_TTL`] and then expires like the core's notes.
     local_note: Option<(String, Instant)>,
-    /// The tool detail panel's first visible row, while it is open.
+    /// The tool detail panel's first visible row, while it is open (web).
     tool_panel: Option<usize>,
     #[cfg(not(target_arch = "wasm32"))]
     term: Terminal,
@@ -2462,6 +2473,8 @@ struct Terminal {
     placed: Option<Instant>,
     /// What the terminal is told about the work.
     watch: report::Watch,
+    /// The work as steps, and what of it is open.
+    desk: crate::term::work::Desk,
 }
 
 /// Creates the two ends of the link. Also resets the composer mirror, so a
@@ -2550,7 +2563,7 @@ impl Host {
         }
         // A shorter list (the next turn's first tools replace the last
         // group) must not leave the panel's top row past its end.
-        let last = self.tool_len.saturating_sub(tool_slots());
+        let last = self.tool_len.saturating_sub(TOOL_PANEL_SLOTS);
         self.tool_panel = self.tool_panel.map(|top| top.min(last));
         let rows = snapshot.history.len();
         if rows > self.seen_rows && scroll_offset() > 0 {
@@ -2879,6 +2892,8 @@ impl Host {
                 UiAction::Restart { now } => self.restart(now),
                 #[cfg(not(target_arch = "wasm32"))]
                 UiAction::SidePanel(on) => self.side_panel(on),
+                #[cfg(not(target_arch = "wasm32"))]
+                UiAction::Work(step) => self.work_step(step),
                 action if action.is_portal() || (self.vault_on && action.is_vault()) => {
                     self.portal.push_back(action)
                 }
@@ -3053,7 +3068,7 @@ impl Host {
             self.notify();
             return None;
         }
-        if self.sign_in_key(&key, chord) {
+        if self.sign_in_key(&key, chord) || self.work_key(&key, m.alt, chord) {
             return None;
         }
         // Shift+Enter is a new line whatever else Enter would do.
@@ -3296,12 +3311,23 @@ impl Host {
     /// list has no scroll position of its own. A question, a form or a key
     /// entry on a list holds the selection still.
     pub fn wheel_steps(&mut self, steps: isize, lines: usize) {
+        self.wheel_at(steps, lines, None);
+    }
+
+    /// [`Host::wheel_steps`] with the pointer on a cell: over the side panel
+    /// it scrolls the panel, and over a file the file.
+    pub fn wheel_at(&mut self, steps: isize, lines: usize, at: Option<(u16, u16)>) {
         if steps == 0 {
             return;
         }
         let rows = steps.saturating_mul(lines.max(1) as isize);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.nav.top() == Screen::Chat && self.wheel_work(-rows, at) {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = at;
         match self.nav.top() {
-            Screen::Chat if self.tool_panel.is_some() => self.tools_step(ToolsStep::Move(-rows)),
             Screen::Chat | Screen::Agent => self.scroll(ScrollStep::Lines(rows)),
             Screen::Help => self.nav_step(NavStep::HelpScroll(-rows)),
             Screen::Diff if !self.nav.confirming() && !self.nav.form_open() => {
@@ -3382,19 +3408,29 @@ impl Host {
         self.notify();
     }
 
+    /// Ctrl+T: on the terminal the page of the steps, on the web the panel.
+    fn tools_step(&mut self, step: ToolsStep) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if step == ToolsStep::Toggle {
+            self.work_step(crate::term::work::WorkStep::Page);
+        }
+        #[cfg(target_arch = "wasm32")]
+        self.detail_step(step);
+    }
+
     /// The tool detail panel: Toggle opens it at the newest row (or sends the
     /// no-activity note), Close and a second Toggle close it, and the moves
     /// stay within the rows the snapshot holds.
-    fn tools_step(&mut self, step: ToolsStep) {
-        let last = self.tool_len.saturating_sub(tool_slots());
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn detail_step(&mut self, step: ToolsStep) {
+        let last = self.tool_len.saturating_sub(TOOL_PANEL_SLOTS);
         self.tool_panel = match (step, self.tool_panel) {
             (ToolsStep::Toggle, Some(_)) | (ToolsStep::Close, _) => None,
             (ToolsStep::Toggle, None) if self.tool_len == 0 => {
                 self.note(NO_TOOLS_NOTE);
                 None
             }
-            // The newest: the terminal's page takes it as far as it goes.
-            (ToolsStep::Toggle, None) => Some(if WEB_CONTROLS { last } else { self.tool_len }),
+            (ToolsStep::Toggle, None) => Some(last),
             (_, None) => None,
             (ToolsStep::Move(delta), Some(top)) => {
                 Some((top.min(last) as isize + delta).clamp(0, last as isize) as usize)
@@ -3516,7 +3552,7 @@ impl Host {
     /// Whether the keys no rule takes go to the message box.
     pub fn writes(&self) -> bool {
         match self.nav.top() {
-            Screen::Chat => self.tool_panel.is_none(),
+            Screen::Chat => self.shape() != crate::term::work::Shape::Page,
             Screen::Agent => self.nav.agent_live(),
             _ => false,
         }
@@ -3622,7 +3658,16 @@ impl Host {
         if let Some(after) = run_took(now).filter(|_| !shown.running) {
             self.term.took = Some((asked_count(&shown), after));
         }
+        // The conversation shows a helper's log only on the helper's page: the
+        // panel reads it as it came.
+        let chat = self.nav.top() == Screen::Chat;
+        let asks = self.raw.as_ref().map(|raw| self.term.desk.see(raw, chat, now));
+        for action in asks.unwrap_or_default() {
+            self.act(action);
+        }
         crate::term::show(Scene {
+            work: Arc::clone(&self.term.desk.model),
+            desk: self.term.desk.state.clone(),
             rev: self.term.rev,
             question: self.term.question.clone(),
             choice: self.term.choice,
@@ -3640,6 +3685,101 @@ impl Host {
             nav: view.clone(),
             snap: shown,
         });
+    }
+
+    /// Who has the window: the page of the steps, a file, or the talk.
+    fn shape(&self) -> crate::term::work::Shape {
+        self.term.desk.state.shape(crate::term::frame().panel)
+    }
+
+    /// Whether neither the page of the steps nor a file is on top.
+    pub fn at_talk(&self) -> bool {
+        self.shape() == crate::term::work::Shape::Talk
+    }
+
+    /// A step on the panel or on the page behind Ctrl+T.
+    fn work_step(&mut self, step: crate::term::work::WorkStep) {
+        use crate::term::work::{Shape, WorkStep};
+        let frame = crate::term::frame();
+        let none = self.term.desk.model.turns.is_empty();
+        if none && step == WorkStep::Page && self.shape() != Shape::Page {
+            self.note(NO_TOOLS_NOTE);
+            return;
+        }
+        for action in self.term.desk.step(step, &frame.work, frame.panel) {
+            self.perform(action);
+        }
+        self.notify();
+    }
+
+    /// The keys of the page of the steps, and the few that a file beside the
+    /// panel has: the message box keeps the rest.
+    fn work_key(&mut self, key: &str, alt: bool, chord: bool) -> bool {
+        use crate::term::work::{Shape, WorkStep};
+        if self.nav.top() != Screen::Chat {
+            return false;
+        }
+        let key = host_key(key);
+        let places = crate::term::frame().work;
+        let file = self.term.desk.state.file.is_some();
+        let place = places.iter().find(|place| place.file == file);
+        let room = place.map_or(1, |place| usize::from(place.area.height));
+        let step = match self.shape() {
+            Shape::Talk => return false,
+            Shape::Page if alt => None,
+            Shape::Page => self.term.desk.key(key, chord, room),
+            Shape::Beside => {
+                let page = isize::try_from(room.saturating_sub(1)).unwrap_or(1).max(1);
+                let step = match key {
+                    // What stands over the box closes first.
+                    Key::Escape if self.menu_open() || crate::voice::listening() => None,
+                    Key::Escape => Some(WorkStep::Back),
+                    Key::PageUp => Some(WorkStep::Scroll(-page)),
+                    Key::PageDown => Some(WorkStep::Scroll(page)),
+                    _ => None,
+                };
+                if chord || alt || step.is_none() {
+                    return false;
+                }
+                step
+            }
+        };
+        if let Some(step) = step {
+            self.work_step(step);
+        }
+        true
+    }
+
+    /// The commands or files that fit what is typed are listed.
+    fn menu_open(&self) -> bool {
+        let shown = self.nav.suggestions_shown();
+        shown && !suggest::for_draft(&draft_text()).names.is_empty()
+    }
+
+    /// The wheel over the page, the panel or a file; `rows` down is positive.
+    /// False when it is the conversation's.
+    fn wheel_work(&mut self, rows: isize, at: Option<(u16, u16)>) -> bool {
+        use crate::term::work::Shape;
+        let places = crate::term::frame().work;
+        let under = at.and_then(|(x, y)| {
+            let at = ratatui::layout::Position::new(x, y);
+            // The rows around a list are its own too.
+            let wide = |area: ratatui::layout::Rect| ratatui::layout::Rect {
+                y: 0,
+                height: u16::MAX,
+                x: area.x.saturating_sub(2),
+                width: area.width + 4,
+            };
+            places.iter().find(|place| wide(place.area).contains(at))
+        });
+        let file = match (under, self.shape()) {
+            (Some(place), _) => place.file,
+            (None, Shape::Talk) => return false,
+            (None, _) => self.term.desk.state.file.is_some(),
+        };
+        self.term.desk.wheel(file, rows, &places);
+        self.notify();
+        true
     }
 
     /// The answers of the question on screen.
@@ -3667,6 +3807,7 @@ impl Host {
         match action {
             UiAction::Nav(step) => self.nav_step(step),
             UiAction::Tools(step) => self.tools_step(step),
+            UiAction::Work(step) => self.work_step(step),
             #[cfg(not(target_arch = "wasm32"))]
             UiAction::Preview(step) => self.preview_step(step),
             action => {
@@ -3883,14 +4024,6 @@ impl Host {
             None => false,
         }
     }
-}
-
-/// The rows of tool detail on show at once.
-fn tool_slots() -> usize {
-    #[cfg(not(target_arch = "wasm32"))]
-    return crate::term::pages::steps_room();
-    #[cfg(target_arch = "wasm32")]
-    TOOL_PANEL_SLOTS
 }
 
 fn history_pos() -> Option<usize> {
@@ -7320,11 +7453,10 @@ mod review_tests {
             tool_detail: (0..n).map(|i| format!("row {i}")).collect(),
             ..connected()
         };
-        let slots = tool_slots();
+        let slots = TOOL_PANEL_SLOTS;
         host.push(&rows(slots + 20));
-        host.tools_step(ToolsStep::Toggle);
-        // Opens at the end; the next snapshot settles which row leads.
-        assert!(host.tool_panel >= Some(20));
+        host.detail_step(ToolsStep::Toggle);
+        assert_eq!(host.tool_panel, Some(20));
         host.push(&rows(slots + 2));
         assert_eq!(host.tool_panel, Some(2));
         host.push(&rows(3));

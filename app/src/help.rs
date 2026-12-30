@@ -244,7 +244,7 @@ pub fn bindings() -> Vec<Binding> {
         },
         Binding {
             label: "ctrl+t",
-            what: "tool detail panel: this turn's tool rows (esc or ctrl+t closes)",
+            what: "what it did, step by step, over the whole window (esc or ctrl+t closes)",
             key: Key::Char('t'),
             chord: true,
             alt: false,
@@ -253,8 +253,8 @@ pub fn bindings() -> Vec<Binding> {
             expect: || Routed::Tools(ToolsStep::Toggle),
         },
         Binding {
-            label: "esc (tool panel)",
-            what: "close the tool detail panel; up/down, pgup/pgdn, home/end scroll it",
+            label: "esc (what it did)",
+            what: "back one level; up/down move, enter opens, tab goes to the files, / finds one",
             key: Key::Escape,
             chord: false,
             alt: false,
