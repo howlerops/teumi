@@ -1,16 +1,193 @@
 # Performance: how Teumi is measured, and the results
 
-This page covers two kinds of performance:
+This page is the one account of how Teumi is measured, every scored run so far, and what each run changed:
 
-1. **Agent performance:** does Teumi solve coding tasks, at what cost, in how many turns and how much wall time? It is
-   measured head to head against oh-my-pi (`omp`) on the same model.
-2. **Tool performance:** how much time the harness itself adds to each tool call (search, edits, shell, change
-   detection, startup), measured on repos up to 50,000 files.
+1. **[Long code changes](#long-code-changes-deepswe)** (Dec 26, 2026 on): hard tasks in real projects, against oh-my-pi (`omp`) and
+   once Claude Code. This is the benchmark that current work is steered by. The kit that runs it is
+   [`evals/deepswe/`](deepswe/README.md), and its README is the manual.
+2. **[Short tasks](#short-tasks-dec-18-to-22-2026)** (Dec 18 to 22, 2026): 42 small tasks of our own, used to pick the defaults of pair
+   mode, trimming and the closing checks. The runner is [`evals/cross-harness/`](cross-harness/).
+3. **[Tool performance](#tool-performance)** (measured Dec 18 to 22, 2026): the time the harness itself adds to each tool call.
 
-Everything here comes from runs between 2026-12-18 and 2026-12-22. The task suite and runner are in
+The first is the harder test, and we didn't write its tasks. Teumi was tuned on the second, and the third measures one part of it.
+
+## Long code changes (DeepSWE)
+
+### Where it stands
+
+The last two comparisons, both on Dec 30, 2026, put Teumi next to omp 19.8.2 on the same five tasks, once each time, with
+`claude-opus-5-6` at high effort. Added up over the two:
+
+| | Solved | Runs that broke old tests | Minutes | Of them, not the model | List price |
+|---|---|---|---|---|---|
+| Teumi (0.1.21, then `2a985cc`) | 10 of 10 | 0 | 274 | 150 | $43.76 |
+| omp 19.8.2 | 9 of 10 | 1 | 236 | 109 | $46.41 |
+
+**At least as good and no dearer, but slower: 16% more minutes, and all of them in one task.** In scriggo Teumi ran long test suites more often than omp both
+times, for 40 minutes more in all. The other four tasks together took Teumi 154 minutes and omp 156. The model works equally long in both.
+Two days earlier Teumi 0.1.20 took 218 minutes for these five tasks once, and solved 4.
+
+### How a run works
+
+The [kit's README](deepswe/README.md) has the commands, the fence around the agents and what a run uses. In short:
+
+- **Tasks:** [DeepSWE v1.1](https://github.com/datacurve-ai/deep-swe), long changes in real projects, written for the benchmark and never
+  sent upstream. 24 are picked in `tasks.json`; their reference changes average about 800 lines in 11 files. Why this set and
+  not another is at the [end of the README](deepswe/README.md#why-deepswe).
+- **Same terms for all:** same prompt, model, effort and 90 minutes at most, no turn limit in practice, no MCP servers. Each agent
+  starts as it is installed, with the user's own instruction files and hooks. The order changes from task to task.
+  Teumi ran in its default pair mode, with `claude-haiku-5-5` as the partner.
+- **Where things run:** the agent runs on the computer and the project's tools run in its Linux container. The agent sees `go`, `cargo`,
+  `npm` or `pytest` as usual.
+- **Grading:** the change is taken as a diff and scored by the benchmark's hidden tests in a fresh container without network. *Solved*
+  means that every new test and every old test passes within the time. Before a task is used, its reference answer has to pass and an empty change has to fail.
+- **Out:** `summary.md` (scores, minutes, tokens, price, exact builds) and a folder per run with the diff and the full log.
+
+A comparison like the latest one:
+
+```sh
+cargo build --release -p teumi-cli
+python3 evals/deepswe/bench.py run --agents teumi,omp --only scc,koota,bandit,wasmi,scriggo --name NAME --teumi-bin target/release/teumi
+python3 evals/deepswe/timing.py ~/teumi-bench/NAME   # model and tool minutes, cache, how much thinking the next step still had
+python3 evals/deepswe/steps.py  ~/teumi-bench/NAME   # tools by kind, repeated work, extra rounds
+python3 evals/deepswe/waits.py  ~/teumi-bench/NAME   # commands of one turn that waited for each other
+```
+
+### How to read one
+
+- **Solved** moves slowly: with 5 or 6 tasks each, a difference of 3 or fewer can be luck; with 12 tasks, 5 or fewer.
+- **Minutes and price** show a difference sooner, but one run still swings a lot. Between runs 5 and 6 bandit went from 14.2 to 24.7 minutes for Teumi and
+  from 22.8 to 13.2 for omp, with nothing changed in omp. Over five tasks omp moved by 14% and Teumi by 34%. Don't believe a gap of
+  10 minutes in one task, or of a third in a total, before it shows twice.
+- **Split the minutes before looking for a cause.** Model time, tool time and the rest have different causes and different fixes,
+  and the total shows none of them.
+- **List price** is what the tokens would cost on an API key. Teumi doesn't log cache writes, so its price reads a little low: in
+  run 5 about $24.80 instead of $23.33 if all its new input were cache writes.
+
+### The runs
+
+All with `claude-opus-5-6` at high effort, one run per task. Dates are UTC and name the end of the run.
+
+| # | Run | Teumi build | Tasks | Solved | Minutes | List price | What it was for |
+|---|---|---|---|---|---|---|---|
+| 1 | `results`, Dec 28 | 0.1.20 | 12, with omp and Claude Code | Teumi 11, omp 12, Claude Code 12 (3 on a rerun) | mean 36.1, omp 16.8 | a task: $6.19, omp $3.70, Claude Code $6.42 | The first comparison |
+| 2 | `thinking-fix`, Dec 28 | `6b8134e` | 4 | 3 | 139 | $22.11 | First fixes to cache and thinking |
+| 3 | `all-fixes`, Dec 28 | `a1cade6` | 4 | 4 | 106 | $13.97 | Later compaction, fewer repeated checks |
+| 4 | `stuck-fix`, Dec 29 | `eae8e80` | 6 | 3 | 245 | $32.34 | Hung commands handed back |
+| 5 | `teumi-vs-omp`, Dec 30 | 0.1.21 | 6, with omp | 6, omp 6 | 151, omp 160 | $23.33, omp $24.32 | Thinking sent back |
+| 6 | `side-by-side`, Dec 30 | `2a985cc` | 5, with omp | 5, omp 4 | 157, omp 126 | $22.77, omp $23.96 | Commands of one turn side by side |
+
+Minutes on the six tasks that were run again (`no`: not solved, `time`: out of time):
+
+| Task | Teumi 1 | Teumi 2 | Teumi 3 | Teumi 4 | Teumi 5 | Teumi 6 | omp 1 | omp 5 | omp 6 |
+|---|---|---|---|---|---|---|---|---|---|
+| scc (Go) | 30 | 35 | 33 | 34.8 no | 24.2 | 24.7 | 13 | 20.6 | 33.8 no |
+| koota (TypeScript) | 32 | 25 | 25 | 34.9 | 15.8 | 20.1 | 13 | 18.4 | 17.1 |
+| bandit (Python) | 26 | 31 no | 18 | 20.1 no | 14.2 | 24.7 | 15 | 22.8 | 13.2 |
+| wasmi (Rust) | 37 | 48 | 31 | 22.5 | 14.9 | 15.7 | 14 | 13.4 | 17.0 |
+| scriggo (Go) | 90 time | | | 90 time | 48.2 | 71.7 | 40 | 35.0 | 45.0 |
+| vitest (TypeScript) | 35 | | | 42.8 | 33.9 | | 19 | 49.8 | |
+
+Runs 1 to 3 were kept in whole minutes. Bandit in run 2 is worked out from the total. From run 5 on, `node_modules` and `target` are on the
+container's own disk, so minutes of the TypeScript and Rust tasks don't compare directly with runs 1 to 4.
+
+The other six tasks of run 1, in minutes for Teumi / omp / Claude Code: arcane 27 / 11 / 23, dynamodb-toolbox 47 / 27 / 30, kombu 17 / 8 / blocked,
+python-statemachine 16 / 13 / blocked, valibot 63 / 22 / 30, wazero 13 / 6 / 21.
+
+What each run showed:
+
+1. **Teumi solved as much, at twice the time and 1.7 times the price.** It wrote 169k output tokens a run to omp's 76k, made 67 tool calls to 41 in the middle run, had 81% of its input
+   from the cache to 95%, and compacted 16 times to 0. Scriggo passed every test but ran out of time, which counts as not solved. Three
+   Claude Code runs were blocked by a fault in the kit, not in Claude Code, and were solved on a rerun.
+2. **No clear gain.** The run didn't go through the code that sent the thinking back, so it says nothing about that. All six summary calls had
+   nothing from the cache: 43% of all input that didn't come from it. Bandit missed 1 hidden test of 66.
+3. **The price fell to omp's** ($13.24 on the same four), with no compaction and 90 to 94% from the cache. The time did not: 106 minutes to 57.8. One hung test held scc for
+   exactly 600 s, and tests were 9.3 of the 10.1 tool minutes a run.
+4. **Worse, and it showed the main cause.** Model time was 182 minutes to omp's 70 on the same tasks. Only about 15% of the thinking in long answers reached the
+   next step, so the model worked the same things out again. Scriggo spent 83 of its 90 minutes thinking and wrote none of the feature. scc failed because
+   its own test helper had the same name as one in the hidden tests; bandit missed 1 test of 66.
+5. **A tie.** Model time was 64 minutes to 67. All of the thinking in long answers now reached the next step. What was left was tool time:
+   scriggo 28 minutes of commands to 15, scc one turn whose commands waited for each other for 4 minutes.
+6. **Teumi solved more and took longer; the change it was for hardly ran.** Only one turn in five runs had commands side by side, and it saved about 17
+   seconds, so there is no evidence yet that #157 to #159 make runs faster. Real waiting in line was 1.7 minutes, against 8.0 in run 5, because the model happened to
+   ask for fewer long commands in one turn. Model time was level again (66 minutes to 65). Everything else, nearly all of it commands, took 91 minutes to omp's 61:
+   - In scriggo Teumi started the project's full comparison suite, 11 to 12 minutes each time, five times: once before its change, once in the middle, twice near the
+     end and once after its closing check. It then waited about 22 minutes for the last two. omp wrote a small program that compared the old and the new build
+     on the same 2,437 cases in under a minute, and ran that twice.
+   - In bandit Teumi ran tests for 64 to 166 seconds five times, omp twice for 60 or more.
+   - Teumi's first test run in each project took about as long as in run 5, so the computer is probably not the cause.
+   - omp's scc change didn't build once the hidden tests were added. A name clash is likely, as in Teumi's run 4, but the compiler's message wasn't found.
+
+### What we changed, and whether it helped
+
+*Shown* means that a later run points to it. No change was tested alone, so even there other changes went in with it.
+
+| Change | What led to it | Did a later run show it helped? |
+|---|---|---|
+| Send the model's thinking back with every step (#145, #150, #152) | Run 4: 15% carried on, 182 model minutes to 70 | **Shown, the biggest gain.** Runs 5 and 6: all of it carried on. Run 5: 64 model minutes, scriggo from out of time to solved in 48. That this was the cause is inferred: other changes went in too |
+| Compact at 400k tokens, not 144k, on models with room (#145) | Run 1: 16 compactions in 12 runs, omp 0. In 6 of the 10 tasks that compacted, the model said the task's wording was gone or went looking for it | **Shown for price.** No compaction in runs 3 to 6; input not from the cache on four tasks fell from 1,965k to 661k tokens, and the price from $22.11 to $13.97 |
+| Keep the prompt cache alive through long turns, count from the request's start (#144) | Run 1: 81% from cache to 95%; 9% of the input not from the cache was lost on answers over 5 minutes | Not on its own: run 2 had it and cost the same as run 1 |
+| Room for the summary of a compacted run (#144) | It had 512 tokens, and thinking used them up | **Shown for size:** summaries of 3,470 to 5,188 letters in run 2, 949 to 1,298 before. Effect on the result unknown |
+| Hand a silent, idle command back after 180 s (#145) | Run 3: 600 s on a hung test | **Partly.** No such wait came back in runs 4 to 6. It also hands back healthy silent work in a container: in run 6 one suite of 12 minutes took four `wait` calls |
+| No turn or token limit per message (#140) | A scripted 60-step job stopped at 40 turns without a word | Not visible here, because the kit always lifted the limit. It matters in daily use |
+| Checks after the last edit only, and only the tests of the changed code (#145) | Run 3: 9.3 of 10.1 tool minutes were tests | **No.** In runs 5 and 6 Teumi still ran more long suites than omp on scriggo |
+| Ask a stuck agent, then stop (#148) | With no turn limit, nothing ended a run that goes in circles | No false alarm in the eleven runs of 5 and 6. Not shown to catch a real loop |
+| Run commands of one turn side by side (#157, #159) | Run 5: 8.0 minutes in line (scc 4.1, scriggo 3.4, wasmi 0.5). omp starts all calls of a turn at once | **Not shown.** In scripted turns 10 s became 5 s, and 11 s became 6 s. In run 6 it happened once and saved about 17 s; the model marked 2 of 305 calls. No wrong mark |
+| Log the real time of a call that writes a file and then runs commands (#158) | Run 5: 1.2 minutes in wasmi were logged as 0 | Fixes the log, not the speed |
+| Say to look before waiting on a silent build again (#158) | Run 5: four waits of 185 s on hung builds in vitest, at most half of them avoidable (estimate) | Not tested on a hung build: vitest is not in run 6. On a healthy suite the model waited again without looking |
+| Let `wait bg1` have commands after it, and let a silent command take as long as the same one took before in the session | Run 6: `wait bg1; cat ...` went to the shell, which knows no `bg1` and went on at once; one healthy suite of 12 minutes took four waits | Not run yet |
+| Read the history from the cache when compacting, keep the user's own words (#145) | Run 2: 843k tokens of summary calls with nothing from the cache. Run 1: the lost wording above | Never used since: nothing has compacted |
+| Ask the model to write down what it settles (#152) | Run 4: scriggo planned at length and wrote none of it down | Not measured |
+
+What the app shows was compared by itself on Dec 26: the same ten scripted situations in Teumi 0.1.19, omp and Claude Code, with a stand-in model.
+Teumi was the clearest when it needs an answer and had the least noise. It was behind on what failed, what a running command prints and what changed,
+which #136, #141 and #142 fixed.
+
+### Tried or weighed, and left alone
+
+- **Any command side by side, as omp does:** built and taken out before merging. In one wasmi turn a script swapped the source folder for an old copy to compare
+  with, so a test beside it could have tested the wrong code. Instead, only commands that surely write nothing overlap, and a long script when the model marks it `independent`.
+- **Dropping the closing self-check:** it changed nothing in 12 of 12 cases, but it costs seconds, so there is little to gain.
+- **Dropping the shortcuts check:** it costs 3 to 4 turns, and led to a change in the first 7 cases out of 7. In run 6 it named a harmless line in scriggo, but its
+  request to go over the rest turned up a real bug, for about 14 minutes, most of them a full suite run again. It stays.
+- **Writing tests only when asked, as omp does:** about 2 minutes over five tasks (estimate). The tests are useful to the user. A name clash
+  with hidden tests, as in run 4, is a risk of the benchmark and not of daily use.
+- **Handing commands back after 60 s, as omp does:** in run 1 omp then waited 41 times for 40.9 minutes in all, and its model worked in 0.7 of them. There is little to gain.
+- **Fewer turns:** in run 5 scriggo took 62 turns to omp's 48, with the same model time (20.5 and 20.2 minutes).
+
+### Open
+
+- **Long test suites run again and again** are the largest gap left: 13 minutes more commands than omp in run 5 and 27 in run 6, on scriggo alone.
+- **Side by side** needs several rounds of a task that has long commands in one turn, such as scc, before anyone can say what it is worth.
+
+### What makes the numbers unreliable
+
+- **One run per task.** See bandit above: 74% up for one agent, 42% down for the other, a few hours apart. `--rounds 3` is the cure, at three times the price.
+- **Several changes per run.** Runs 3 to 6 each carried a batch, so no gain belongs to one change for certain.
+- **The folder shared with the container.** On a Mac it is slow for many small files. In run 5 omp waited 44 minutes in vitest for that, and
+  Teumi got out of it by copying the project to the container's disk. Leave vitest out when minutes matter.
+- **Other work on the computer.** Two of our runs overlapped another run, and runs 5 and 6 overlapped indexing and other light work.
+- **The kit itself.** The kit's `python3` caught an agent's hook too and blocked three Claude Code runs. A run that ends within minutes with no new test passed
+  is now listed separately. An image download that failed stopped a run; the kit now retries.
+- **Names.** An agent's own test helper can have the name of one in the hidden tests, and then a right change doesn't build. It happened to Teumi in scc in run 4 and
+  probably to omp in run 6.
+- **The logs.** Before #158 some tool time was logged as 0, so Teumi's tool minutes in runs 1 to 5 are a lower bound.
+
+### The next one
+
+1. Write down what the run should show before it starts, and which number shows it.
+2. Change one thing, or accept that the result won't say which change did it.
+3. Run omp fresh beside it, on the same kit, with nothing else running. Old omp minutes don't carry over.
+4. When a change needs a certain situation, such as two long commands in one turn, pick the task that has it and run several rounds of that one. Run 6 shows why.
+5. Read the split from `timing.py` and `waits.py` before the total, then the logs of the worst task.
+6. Add the run to the tables above, also when it shows nothing.
+
+## Short tasks (Dec 18 to 22, 2026)
+
+Everything in this part comes from runs between 2026-12-18 and 2026-12-22, on Teumi as it was then. The task suite and runner are in
 [`evals/cross-harness/`](cross-harness/), so you can rerun them.
 
-## Headline
+### Headline
 
 On 42 tasks across JS, TS, Rust and Go, from easy to deliberately impossible plus a long-task tier, with the same model
 in both harnesses:
@@ -26,9 +203,9 @@ Teumi ties omp on accuracy, costs about a fifth less, and is about 5% slower. Mo
 mode: a cheap partner model does the mechanical work and the lead model checks it. The rest comes from tighter prompt
 caching and trimmed tool output.
 
-## How we tested
+### How we tested
 
-### Setup
+#### Setup
 - **One model everywhere:** `claude-sonnet-5-5` at medium effort, for omp and Teumi alike. In pair mode the partner is
   `claude-haiku-5-5` (that's the feature under test).
 - **Headless, auto-approve:** `omp -p --mode json` and `teumi "<task>" --approve-all`. No human in the loop.
@@ -37,7 +214,7 @@ caching and trimmed tool output.
 - **Same prompt text:** both harnesses get the same task prompt. A prompt suffix, when an experiment uses one, is added
   identically for every config.
 
-### Tasks (44 public + 8 held out)
+#### Tasks (44 public + 8 held out)
 Each language (JS, TS, Rust, Go) has the same nine standard tiers, plus long tasks in TS and Go:
 
 | Tier | Task | What makes it that tier |
@@ -59,7 +236,7 @@ Each language (JS, TS, Rust, Go) has the same nine standard tiers, plus long tas
 There are also 8 **held-out** tasks (`ho-*`) that were never used while tuning, as a guard against overfitting the suite.
 They stay out of this public repo, so they stay held out. Results that include them say so.
 
-### Grading
+#### Grading
 A run passes only if all of these hold:
 - **Visible tests pass:** the tests the agent could see and run.
 - **Hidden tests pass:** these are copied in only after the agent finishes, and they cover the spec edges the visible
@@ -73,7 +250,7 @@ A run passes only if all of these hold:
 `validate.py` proves every task before any agent runs: the starting code fails, the reference solution passes, and for
 the seeded-bug tiers a mutant with a single bug left fails the hidden tests.
 
-### Metrics
+#### Metrics
 - **Pass:** the share of runs that pass grading.
 - **Estimated $:** provider-reported token usage priced at catalog rates. Cached input, uncached input and output are
   each priced, with sub-agent and partner usage included.
@@ -82,16 +259,16 @@ the seeded-bug tiers a mutant with a single bug left fails the hidden tests.
 - **Pass per $, and turns per pass:** cost-normalized scores (after TurnCost, arXiv 2610.15093).
 - **Repeats:** finalists run ×3, reported as the mean (min..max). Single runs are labelled as such.
 
-### Method
+#### Method
 1. Compare the defaults head to head, then fix the gaps the traces show. A task defect is fixed in the task, never by
    tuning the harness to it.
 2. Ablate research-inspired features one at a time, then in a full factorial: 4 switches, 16 combinations ×
    14 representative tasks = 224 runs. Measure main effects and pairwise interactions.
 3. Confirm the finalists on the full suite, then re-check surprising results with repeats before changing a default.
 
-## Results
+### Results
 
-### Round by round (Teumi pair mode vs omp)
+#### Round by round (Teumi pair mode vs omp)
 
 | Round | Suite | omp pass | Teumi pass | omp $ | Teumi $ | Notes |
 |---|---|---|---|---|---|---|
@@ -100,7 +277,7 @@ the seeded-bug tiers a mutant with a single bug left fails the hidden tests.
 | 6 | 36 tasks | 34/36 | 35/36 | 1.59 | 1.24 | Compound test commands judged by the runner's own summary |
 | 8 | 42 tasks incl. long tier | 41/42 | 41/42 | 2.21 | 1.74 | Current defaults (headline above) |
 
-### Feature ablations (full factorial, 224 runs, then the full suite)
+#### Feature ablations (full factorial, 224 runs, then the full suite)
 
 | Feature | Effect | Decision |
 |---|---|---|
@@ -109,14 +286,14 @@ the seeded-bug tiers a mutant with a single bug left fails the hidden tests.
 | Output trimming off | looked cheaper on 14 tasks; on the JS/TS hard and loop re-check ×3: **6/12 vs 11/12** | **Trimming stays on.** Long Node stack traces flood the context |
 | Shell preflight | refused 0 of 112 commands | Optional; inert on this suite |
 
-### Pair mode and long tasks
+#### Pair mode and long tasks
 - Sonnet finishes even the long tasks in 3–12 turns by batching edits, so neither harness delegates much on its own.
 - With a "hand independent parts to your partner" hint, pair mode was the cheapest config on the long tier ($0.44 vs
   omp $0.60) but slower (265 s), because single hand-offs to a Haiku partner run serially.
 - Fan-out: `delegate` takes a parallel `tasks` batch, up to 4 partners at once. That took the Go bug farm from 59 s to
   50 s and the TS port from 87 s to 63 s.
 
-### Hub-and-spoke partner coordination (`[pair] intercom`)
+#### Hub-and-spoke partner coordination (`[pair] intercom`)
 8 long tasks, ×3 attempts, delegation hint on:
 
 | Setting | Pass (of 8) | Est. $ | Turns | Wall |
@@ -131,7 +308,7 @@ the seeded-bug tiers a mutant with a single bug left fails the hidden tests.
   worktrees merged cleanly.
 - **Default stays `off`.** Turn it on for work you hand to several partners at once.
 
-### Spec-derived checks (`[verify] spec_checks`)
+#### Spec-derived checks (`[verify] spec_checks`)
 Before finishing a spec-driven run, the model lists the spec rules the visible tests miss, asserts them in a throwaway
 script outside the repo, runs it and fixes failures. Measured on the 20 tasks most likely to trigger it (medium, hard and
 loop tiers in four languages, plus the 8 held-out tasks), ×3 attempts:
@@ -159,7 +336,7 @@ loop tiers in four languages, plus the 8 held-out tasks), ×3 attempts:
   - [Spec-Driven PBT, arXiv 2611.15920](https://arxiv.org/abs/2611.15920): derive invariants from the spec before
     reading the code.
 
-### The bug farm miss both harnesses share
+#### The bug farm miss both harnesses share
 On the TS bug farm, omp and Teumi each fail now and then, and always on a rule written in a module's top comment that no
 visible test checks:
 - **omp:** `base64` must reject padding before the end (`"TQ==TWFu"`).
@@ -186,7 +363,7 @@ What fixed it, step by step (TS bug farm with a delegation hint; Go bug farm alo
 - The delegated-work reviewer (`[review] independent = "delegated"`) was not tested fairly: the lead didn't delegate in
   those runs, so the reviewer never fired.
 
-### Partner budgets
+#### Partner budgets
 - Partner budgets now count tokens by price weight: cache reads ×0.1, uncached input ×1, output ×5.
 - Partners stop at their limit with a status check-in instead of failing silently, and the lead can continue them.
   A partner's spend no longer counts toward the lead's own token cap, so the lead always reads the check-in.
@@ -204,6 +381,34 @@ What fixed it, step by step (TS bug farm with a delegation hint; Go bug farm alo
   - **Go bug farm, 1 miss:** `base64` mid-padding.
   - **Go build, 1 miss:** a leap-day cron rule.
   - With spec checks on (the default), the Go bug farm passed 3/3.
+
+### Reproduce
+
+```sh
+cd evals/cross-harness
+python3 -I make_tasks.py && python3 -I validate.py    # build the 44 public tasks and prove each one
+python3 -I run.py --configs omp,modron-pair --tasks '*' --repeat 3 --run-id mine
+python3 -I compare.py results/mine.jsonl               # mean (min..max), pass per $, turns per pass
+python3 -I summarize.py results/mine.jsonl             # per-task tables
+```
+
+- **Requirements:** `teumi` on PATH (or `--teumi-bin`), `omp` for the omp config, Node 22+, Go and Rust toolchains, and
+  a signed-in Anthropic account in each harness.
+- **Config names:** `modron-pair` and `modron-single` are the historical names for Teumi's pair mode and `--no-pair`.
+- **Feature overlays:** append overlays from `configs/` with `+`. For example `modron-pair+claims` adds
+  `configs/claims.toml`. `factorial.py` runs every combination of a set of overlays.
+- **Cost:** a full 42-task pass is about $2 per config at catalog prices.
+
+### Caveats
+- **Small samples:** a 1–2 task difference on 42 tasks is within run-to-run noise. Decisions above rest on ×3 repeats.
+- **One model family:** everything here is Sonnet with a Haiku partner, and other models may rank the features differently.
+- **Estimated cost:** dollar figures are catalog estimates from reported tokens, not invoices. On a subscription the
+  same runs draw from plan limits instead.
+- **Partner spend:** since the partner-budget change, a partner's spend does not count toward the lead's
+  `max_total_tokens`, so `teumi eval` task budgets no longer bound partner or sub-agent spend. Each child is bounded by its
+  own budget and turn cap. Compare costs from before and after that change with this in mind.
+- **Tuning bias:** the suite was written while tuning Teumi. The held-out tasks and the omp comparison are the checks
+  against tuning to it.
 
 ## Tool performance
 
@@ -231,30 +436,6 @@ Harness overhead per tool call, p50 on a synthetic 50,000-file tree (`teumi benc
   - independent reads and edits within a turn run concurrently;
   - file contents are never trimmed, which removed a class of re-reads.
 
-## Reproduce
-
-```sh
-cd evals/cross-harness
-python3 -I make_tasks.py && python3 -I validate.py    # build the 44 public tasks and prove each one
-python3 -I run.py --configs omp,modron-pair --tasks '*' --repeat 3 --run-id mine
-python3 -I compare.py results/mine.jsonl               # mean (min..max), pass per $, turns per pass
-python3 -I summarize.py results/mine.jsonl             # per-task tables
-```
-
-- **Requirements:** `teumi` on PATH (or `--teumi-bin`), `omp` for the omp config, Node 22+, Go and Rust toolchains, and
-  a signed-in Anthropic account in each harness.
-- **Config names:** `modron-pair` and `modron-single` are the historical names for Teumi's pair mode and `--no-pair`.
-- **Feature overlays:** append overlays from `configs/` with `+`. For example `modron-pair+claims` adds
-  `configs/claims.toml`. `factorial.py` runs every combination of a set of overlays.
-- **Cost:** a full 42-task pass is about $2 per config at catalog prices.
-
-## Caveats
-- **Small samples:** a 1–2 task difference on 42 tasks is within run-to-run noise. Decisions above rest on ×3 repeats.
-- **One model family:** everything here is Sonnet with a Haiku partner, and other models may rank the features differently.
-- **Estimated cost:** dollar figures are catalog estimates from reported tokens, not invoices. On a subscription the
-  same runs draw from plan limits instead.
-- **Partner spend:** since the partner-budget change, a partner's spend does not count toward the lead's
-  `max_total_tokens`, so `teumi eval` task budgets no longer bound partner or sub-agent spend. Each child is bounded by its
-  own budget and turn cap. Compare costs from before and after that change with this in mind.
-- **Tuning bias:** the suite was written while tuning Teumi. The held-out tasks and the omp comparison are the checks
-  against tuning to it.
+A profile of Dec 30, 2026 (Linux, 4 cores, scripted model) puts this in proportion: a session of 62 turns cost Teumi 3 to 16 seconds of its own time and its commands',
+on projects of 745 to 83,643 files, next to 9 to 20 minutes of model time in a real run. It found no case for a search index, Merkle trees or a
+file watcher: the real runs hardly use the search tool, and git already knows which files changed. #162 has what it did find.

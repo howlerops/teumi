@@ -186,12 +186,15 @@ fn sse_server() -> String {
     let url = listen(move |mut stream| {
         let asked = read_request(&stream)?;
         if asked.line.starts_with("GET") {
+            // Held until the stream is in place: the client may answer the
+            // endpoint at once, and its first reply goes out on this stream.
+            let mut events = events.lock().unwrap();
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n\
                  event: endpoint\ndata: /messages\n\n"
             )?;
-            *events.lock().unwrap() = Some(stream);
+            *events = Some(stream);
             return Ok(());
         }
         respond(&stream, "202 Accepted", "", "")?;

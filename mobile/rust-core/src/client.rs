@@ -20,6 +20,7 @@
 //! (`reconnect`), resuming from the last seen per-session `seq` so the
 //! server replays exactly the missed events.
 
+use crate::counted::Counted;
 use crate::error::ClientError;
 use crate::transport;
 use crate::view::{
@@ -351,8 +352,8 @@ pub(crate) fn spawn_task(fut: impl Future<Output = ()> + 'static) {
 
 /// Everything the run loop and the UI-facing methods share.
 struct Shared {
-    /// View model + fold bookkeeping.
-    state: Mutex<CoreState>,
+    /// View model + fold bookkeeping, with a count of its changes.
+    state: Counted<CoreState>,
     /// The current connection's command side; `None` when down. Lock
     /// order: `live` before `state` (every path that takes both follows
     /// it), so the generation checks and the installs are serialized.
@@ -474,7 +475,7 @@ impl Shared {
     fn new(options: ConnectOptions) -> Self {
         let (closed_tx, closed_rx) = watch::channel(false);
         Self {
-            state: Mutex::new(CoreState::default()),
+            state: Counted::new(CoreState::default()),
             live: Mutex::new(None),
             closed_tx,
             closed_rx,
@@ -613,6 +614,17 @@ impl RemoteClient {
     pub fn state(&self) -> ViewModelSnapshot {
         let st = self.shared.state.lock().unwrap();
         ViewModelSnapshot::from_vm(&st.vm)
+    }
+
+    /// [`Self::state`] and the count of changes it was built at, or `None`
+    /// while that count is still `seen`: a shell that polls many times a
+    /// second copies a long conversation only when something happened to it.
+    /// The count belongs to this client; another one starts its own.
+    pub fn state_since(&self, seen: Option<u64>) -> Option<(u64, ViewModelSnapshot)> {
+        let st = self.shared.state.lock().unwrap();
+        // Read under the lock, so that no change falls between the two.
+        let count = self.shared.state.changes();
+        (seen != Some(count)).then(|| (count, ViewModelSnapshot::from_vm(&st.vm)))
     }
 
     /// Drain transcript rows committed since the last call (polling UIs
@@ -1098,13 +1110,32 @@ impl RemoteClient {
     /// The export that arrived, once: `(suggested file name, markdown)`. It
     /// stays out of the snapshot, which is copied on every poll.
     pub fn take_export(&self) -> Option<(String, String)> {
-        self.shared.state.lock().unwrap().export.take()
+        self.take_from_state(|st| st.export.is_some(), |st| st.export.take())
     }
 
     /// The alerts that arrived since the last call, oldest first: what a
     /// client tells a user who is looking elsewhere (its bell, a toast).
     pub fn take_alerts(&self) -> Vec<String> {
-        std::mem::take(&mut self.shared.state.lock().unwrap().alerts)
+        self.take_from_state(
+            |st| !st.alerts.is_empty(),
+            |st| std::mem::take(&mut st.alerts),
+        )
+    }
+
+    /// What `take` takes once `waiting` says there is something. These are
+    /// asked for on every poll, and an empty answer must not count as a change
+    /// (see [`Self::state_since`]).
+    fn take_from_state<T: Default>(
+        &self,
+        waiting: impl Fn(&CoreState) -> bool,
+        take: impl Fn(&mut CoreState) -> T,
+    ) -> T {
+        let mut st = self.shared.state.lock().unwrap();
+        if waiting(&st) {
+            take(&mut st)
+        } else {
+            T::default()
+        }
     }
 
     /// Set the reasoning effort for future turns. `None` clears it back to
@@ -1626,7 +1657,10 @@ impl RemoteClient {
     /// client went back before, or the command a `/guided-goal` interview ended
     /// on. A client puts it into an empty composer.
     pub fn take_rewind_prompt(&self) -> Option<String> {
-        self.shared.state.lock().unwrap().rewind_prompt.take()
+        self.take_from_state(
+            |st| st.rewind_prompt.is_some(),
+            |st| st.rewind_prompt.take(),
+        )
     }
 
     /// Ask on the side (`/btw`): the question and its answer show in
@@ -1725,7 +1759,7 @@ impl RemoteClient {
     /// The session that a handoff, a new session or a new task of this client
     /// made, once: the client attaches to it.
     pub fn take_opened(&self) -> Option<Uuid> {
-        self.shared.state.lock().unwrap().opened.take()
+        self.take_from_state(|st| st.opened.is_some(), |st| st.opened.take())
     }
 
     /// Give `task` to a copy of the agent, beside the conversation.

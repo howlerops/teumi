@@ -75,9 +75,9 @@ impl Tool for DiagnosticsTool {
         };
 
         // Live LSP diagnostics first (Phase 14): anything a language
-        // server published for files this session wrote. Bounded wait —
-        // servers take a moment after didChange.
-        let lsp_lines: Vec<String> = tokio::task::spawn_blocking(|| {
+        // server published for files this session wrote. Bounded wait
+        // (servers take a moment after didChange), beside the checker.
+        let live = tokio::task::spawn_blocking(|| {
             crate::lsp::wait_diagnostics(2500, "")
                 .into_iter()
                 .map(|d| {
@@ -90,23 +90,7 @@ impl Tool for DiagnosticsTool {
                     )
                 })
                 .collect::<Vec<_>>()
-        })
-        .await
-        .unwrap_or_default();
-        let lsp_report = if lsp_lines.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "live language-server diagnostics:
-{}
-
-",
-                lsp_lines.join(
-                    "
-"
-                )
-            )
-        };
+        });
 
         // D6/D9: the checker runs under the session's sandbox policy (it
         // executes repo code: build scripts, test harnesses), with provider
@@ -140,6 +124,22 @@ impl Tool for DiagnosticsTool {
                     REDUCE_CAP,
                 ));
             }
+        };
+
+        let lsp_lines: Vec<String> = live.await.unwrap_or_default();
+        let lsp_report = if lsp_lines.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "live language-server diagnostics:
+{}
+
+",
+                lsp_lines.join(
+                    "
+"
+                )
+            )
         };
 
         let code = output.status.code().unwrap_or(-1);
