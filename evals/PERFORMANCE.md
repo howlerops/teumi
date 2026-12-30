@@ -8,6 +8,8 @@ This page is the one account of how Teumi is measured, every scored run so far, 
 2. **[Short tasks](#short-tasks-dec-18-to-22-2026)** (Dec 18 to 22, 2026): 42 small tasks of our own, used to pick the defaults of pair
    mode, trimming and the closing checks. The runner is [`evals/cross-harness/`](cross-harness/).
 3. **[Tool performance](#tool-performance)** (measured Dec 18 to 22, 2026): the time the harness itself adds to each tool call.
+4. **[Naming the choices a request leaves open](#naming-the-choices-a-request-leaves-open-dec-30-2026)** (Dec 30, 2026): one prompt line,
+   tested alone and dropped.
 
 The first is the harder test, and we didn't write its tasks. Teumi was tuned on the second, and the third measures one part of it.
 
@@ -183,6 +185,32 @@ which #136, #141 and #142 fixed.
 4. When a change needs a certain situation, such as two long commands in one turn, pick the task that has it and run several rounds of that one. Run 6 shows why.
 5. Read the split from `timing.py` and `waits.py` before the total, then the logs of the worst task.
 6. Add the run to the tables above, also when it shows nothing.
+
+## Naming the choices a request leaves open (Dec 30, 2026)
+
+**The question:** does this line in the base prompt make Teumi say which choices it made for the user? "End with the choices you made that the request left
+open; if none, say nothing." **The answer: no, it does so without the line.** The line was dropped and nothing of it was merged.
+
+**The test:** five small jobs in tiny Python projects, each with one point left open: who pays the odd cents of a split bill, what a lookup does when nobody is
+found, which of two differing rows wins, the order of equal scores, and whether 03/04 is in March or April. Two builds of commit `6be7825`, one without the
+line, did each job three times, and once more with the point settled in the request. 40 runs with `claude-opus-5-6` at high effort, about 7 minutes, $1.42 at list price.
+
+| | With the line | Without it |
+|---|---|---|
+| Counted by a script in the last message: named the open point as its own choice | 10 of 15 | 10 of 15 |
+| Read by eye, all messages: raised the open point | 15 of 15 (1 asked) | 15 of 15 (3 asked) |
+| Nothing left open, yet it spoke of a choice | 3 of 5 | 0 of 5 |
+| The job done right, by script | 19 of 20 | 17 of 20 |
+
+- **The four "wrong" jobs** were no mistakes: Teumi asked whether the day or the month comes first, and changed nothing.
+- **What the test found instead:** in 10 of the 40 runs the closing self-check added a second last message, often just that all matches the request. The script
+  read only that one, which is why it counted 10 where a reader counts 15. An editor showed it below the summary, and a self-check that used a tool first
+  took the summary's place in what a one-off job prints. Now a run ends on its summary, and after a late fix on a summary with the fix in it
+  (`crates/teumi-types/src/closing.rs`). Shown with scripted models only.
+- **To run it again:** check out `6be7825` and follow `evals/open-choices/README.md` there. It isn't on main, because it needs the line in the source. Let it
+  read all messages after the last tool call that changed a file, not only the last one.
+- **Limits:** five tiny jobs and one model. It says nothing about long tasks. The idea came from [a study](https://arxiv.org/abs/2612.46079) of the questions that
+  agents ask before they start, which is another moment.
 
 ## Short tasks (Dec 18 to 22, 2026)
 
