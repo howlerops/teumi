@@ -135,6 +135,8 @@ pub enum UiAction {
     PinSession(Uuid, bool),
     /// `/alerts [on|off]` (terminal): None shows the setting.
     Alerts(Option<bool>),
+    /// `/autoretry [on|off]` (terminal): None shows the setting.
+    Autoretry(Option<bool>),
     /// `/statusline`: the user's status line command; empty asks for it,
     /// `off` removes it.
     Statusline(String),
@@ -3063,7 +3065,11 @@ impl Host {
             self.secret_key(&key, m.ctrl || m.cmd, m.alt);
         } else if writing {
             if key == "Enter" && !m.shift && !m.alt {
-                self.submit();
+                if self.offers_retry() && draft_text().trim().is_empty() && staged().is_empty() {
+                    self.act(UiAction::Retry);
+                } else {
+                    self.submit();
+                }
             } else {
                 editor::with(|e| e.key(&key, m.ctrl || m.cmd, m.alt, m.shift));
             }
@@ -3570,6 +3576,17 @@ impl Host {
     /// ended.
     pub fn seen(&mut self) {
         self.term.watch.seen();
+    }
+
+    /// Whether Enter alone goes on with the last turn: it did not finish, and
+    /// not because the user stopped it here.
+    fn offers_retry(&self) -> bool {
+        let shown = &self.term.shown;
+        self.nav.top() == Screen::Chat
+            && !shown.running
+            && shown.turn_finished == Some(false)
+            && !shown.history.is_empty()
+            && self.stopped(shown).is_none()
     }
 
     /// How long the last turn ran, when the user stopped it.

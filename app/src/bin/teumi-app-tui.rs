@@ -56,7 +56,7 @@ mod terminal {
         painter::{rewrite, CellBackend, Repair, Rows},
         report::{Report, Reports},
         session::{self, Live, LiveOptions, Status},
-        startup::{self, Args, Plan, ServerChild, ServerSpec},
+        startup::{self, Args, Keeper, Plan, ServerChild, ServerSpec},
         statusline,
         term::{self, editor, ink},
         update, voice, App,
@@ -546,7 +546,12 @@ mod terminal {
                         }
                         drop(default_turn);
                         let held = held_sessions(&sessions_dir);
-                        (Some(connect(&args, url, token, held, patches)), Some(child))
+                        let live = connect(&args, url, token, held, patches);
+                        live.status.set_note(teumi_mobile_core::view::OWN_SERVER_NOTE);
+                        let status = Arc::clone(&live.status);
+                        let keeper = (!args.keep_server)
+                            .then(|| Keeper::new(child, spec, move |news| status.tell(news)));
+                        (Some(live), keeper)
                     }
                     Err(error) => {
                         let old = matches!(error, startup::StartError::TooOld { .. });
@@ -556,9 +561,6 @@ mod terminal {
             }
             Plan::Fail { reason } => return fatal(&reason, None, &log),
         };
-        if let (Some(live), Some(_)) = (live.as_ref(), server.as_ref()) {
-            live.status.set_note(teumi_mobile_core::view::OWN_SERVER_NOTE);
-        }
         teumi_app::chat::set_owns_server(startup::owns_server());
         let watch = teumi.clone().and_then(|teumi| {
             update::Watch::new(teumi, &data_dir, log.with_file_name("update.log"))

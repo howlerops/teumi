@@ -11,7 +11,11 @@ use std::{
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicI32, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicI32, Ordering},
+        Arc,
+    },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -20,7 +24,7 @@ use teumi_protocol::{ApprovalModeWire, DEFAULT_PORT};
 use teumi_types::instances::ServerRecord;
 use uuid::Uuid;
 
-use crate::session::Resume;
+use crate::session::{Resume, ServerNews};
 
 /// How long one websocket probe may take (connect and reply).
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -750,6 +754,16 @@ impl ServerChild {
     /// up to `timeout` for its address to accept connections. A server that
     /// exits first, or never listens, is an error (the child is stopped).
     pub fn start(spec: &ServerSpec, timeout: Duration) -> Result<Self, StartError> {
+        Self::start_unless(spec, timeout, None)
+    }
+
+    /// [`ServerChild::start`] beside the app's screen: nothing is printed,
+    /// and it gives up once `leaving` is set.
+    fn start_unless(
+        spec: &ServerSpec,
+        timeout: Duration,
+        leaving: Option<&AtomicBool>,
+    ) -> Result<Self, StartError> {
         if let Some(dir) = spec.log.parent() {
             fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
@@ -818,8 +832,11 @@ impl ServerChild {
             (None, None) => false,
         };
         let started = Instant::now();
-        let mut said_slow = false;
+        let mut said_slow = leaving.is_some();
         loop {
+            if leaving.is_some_and(|leaving| leaving.load(Ordering::SeqCst)) {
+                return Err("The app closes.".to_string().into());
+            }
             if let Ok(Some(status)) = server.child.try_wait() {
                 let said = last_words(&spec.log, before);
                 // How the command line refuses a flag it does not know.
@@ -875,6 +892,102 @@ impl Drop for ServerChild {
     }
 }
 
+/// How often the app looks whether its server still runs.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
+/// A server that stops this often within [`STOPS_WITHIN`] is not started again.
+const STOPS: usize = 3;
+const STOPS_WITHIN: Duration = Duration::from_secs(60);
+
+/// Keeps the app's own server up: one that dies is started again on the same
+/// address, so the window goes on. Dropping this stops the server.
+pub struct Keeper {
+    leaving: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Keeper {
+    /// `tell` hears what becomes of the server.
+    pub fn new(
+        server: ServerChild,
+        spec: ServerSpec,
+        tell: impl Fn(ServerNews) + Send + 'static,
+    ) -> Self {
+        let leaving = Arc::new(AtomicBool::new(false));
+        let asked = Arc::clone(&leaving);
+        let thread = std::thread::spawn(move || keep_up(server, &spec, &asked, &tell));
+        Self { leaving, thread: Some(thread) }
+    }
+}
+
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        self.leaving.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+fn keep_up(
+    mut server: ServerChild,
+    spec: &ServerSpec,
+    leaving: &AtomicBool,
+    tell: &impl Fn(ServerNews),
+) {
+    let mut stops: Vec<Instant> = Vec::new();
+    loop {
+        let status = loop {
+            // The server stops when it goes out of scope here.
+            if leaving.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Ok(Some(status)) = server.child.try_wait() {
+                break status;
+            }
+            std::thread::park_timeout(LOOK_EVERY);
+        };
+        server.detach();
+        // The signal that ends the app stopped it.
+        if SIGNALLED.load(Ordering::SeqCst) {
+            return;
+        }
+        tell(ServerNews::Down { crashed: !status.success() });
+        let now = Instant::now();
+        stops.retain(|at| now.duration_since(*at) < STOPS_WITHIN);
+        stops.push(now);
+        let log = spec.log.display();
+        if stops.len() >= STOPS {
+            tell(ServerNews::Gone(format!(
+                "Teumi's server stopped {STOPS} times within a minute and stays off. /restart \
+                 starts Teumi again in this session. Its log is {log}."
+            )));
+            return;
+        }
+        // Another window's server may have the address by now.
+        let taken = match &spec.socket {
+            Some(socket) => probe_unix(socket),
+            None => TcpStream::connect(&spec.listen).is_ok(),
+        };
+        let again = match taken {
+            true => Err("Another program has its address.".to_string().into()),
+            false => ServerChild::start_unless(spec, START_TIMEOUT, Some(leaving)),
+        };
+        match again {
+            Ok(new) => server = new,
+            Err(_) if leaving.load(Ordering::SeqCst) => return,
+            Err(error) => {
+                tell(ServerNews::Gone(format!(
+                    "Teumi's server stopped and could not start again. {error} /restart starts \
+                     Teumi again in this session. Its log is {log}."
+                )));
+                return;
+            }
+        }
+        tell(ServerNews::Up);
+    }
+}
+
 /// Whether a server that this process started stops with it.
 pub fn owns_server() -> bool {
     OWNED_SERVER.load(Ordering::SeqCst) != 0
@@ -902,6 +1015,8 @@ fn own_session(cmd: &mut Command) {
 
 /// The running server the app has to stop when it exits (0: none).
 static OWNED_SERVER: AtomicI32 = AtomicI32::new(0);
+/// A signal ends the app: its server is not started again.
+static SIGNALLED: AtomicBool = AtomicBool::new(false);
 
 /// From here on a closed terminal (SIGHUP) or a SIGTERM stops the app's
 /// server, runs `restore` and ends the process. The server is in a session
@@ -925,6 +1040,7 @@ pub fn stop_on_signal(restore: impl FnOnce() + Send + 'static) {
 /// [`terminate`] without the [`Child`], which the main thread holds. The
 /// process id is safe to signal: only this process can reap it.
 fn stop_owned_server() {
+    SIGNALLED.store(true, Ordering::SeqCst);
     let pid = OWNED_SERVER.swap(0, Ordering::SeqCst);
     if pid == 0 {
         return;

@@ -436,6 +436,10 @@ fn ending(scene: &Scene, cols: usize) -> Vec<Row> {
     };
     out.push(row([t(text).muted()]).pad(2));
     out.push(gap());
-    out.extend(wrapped(&[t("/retry goes on from here.").muted()], cols, 2));
+    let how = match &scene.stopped {
+        Some(_) => "/retry goes on from here.",
+        None => "Enter goes on from here.",
+    };
+    out.extend(wrapped(&[t(how).muted()], cols, 2));
     out
 }

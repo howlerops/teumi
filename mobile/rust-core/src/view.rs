@@ -65,6 +65,34 @@ pub struct FeedbackView {
     pub note: String,
 }
 
+/// How often a turn that a dead server cut off goes on by itself, in a row,
+/// without a finished step; and how often in all since the user's message.
+const GOES_ON_STUCK: usize = 2;
+const GOES_ON_IN_ALL: usize = 5;
+
+/// Whether the last turn went on so often that the user decides now. Counted
+/// from the log, so it also holds when the app starts again in between.
+fn went_on_enough(events: &[SessionEvent]) -> bool {
+    let (mut stuck, mut in_all, mut answers, mut stepped) = (0, 0, 0, false);
+    for event in events.iter().rev() {
+        match event {
+            // A second answer of the model: the calls of the first are done.
+            SessionEvent::Message { message, .. } if message.role == Role::Assistant => {
+                answers += 1;
+                stepped |= answers > 1;
+            }
+            SessionEvent::Task { text, .. } if text.starts_with(teumi_types::RETRY_PREFIX) => {
+                in_all += 1;
+                stuck += usize::from(!stepped);
+                answers = 0;
+            }
+            SessionEvent::Task { .. } => break,
+            _ => {}
+        }
+    }
+    stuck >= GOES_ON_STUCK || in_all >= GOES_ON_IN_ALL
+}
+
 /// The settings changed in a session, in order. A change that sets nothing
 /// a later one leaves alone is dropped; two that overlap in part are both
 /// kept, because their order matters (a persona brings its own model).
@@ -2863,6 +2891,13 @@ pub struct SessionViewModel {
     /// the first. `/retry` acts only on a turn that did not.
     #[serde(default)]
     pub turn_finished: Option<bool>,
+    /// The snapshots folded so far: a new one is the state on the server.
+    #[serde(default)]
+    pub snapshots: u64,
+    /// The last turn was gone on with as often as is right without the user
+    /// (see [`went_on_enough`]).
+    #[serde(default)]
+    pub went_on_enough: bool,
     /// Last seen server seq for this session (reconnect resumes past it).
     pub last_seq: u64,
     pub turns_completed: u32,
@@ -4001,27 +4036,13 @@ pub(crate) fn fold_snapshot(
     } else if vm.turn_finished == Some(false) {
         vm.turns.end(TurnEnd::Stopped);
     }
+    vm.snapshots += 1;
+    vm.went_on_enough = went_on_enough(events);
     vm.history = rows;
     vm.new_entries = entries;
     // The replay is the whole session: what the cap drops here is the count.
     vm.history_dropped = cap_rows(&mut vm.history);
     cap_rows(&mut vm.new_entries);
-    fold.prefix = events
-        .iter()
-        .rev()
-        .find(|event| {
-            matches!(
-                event,
-                SessionEvent::Message {
-                    message,
-                    ..
-                } if message.role == Role::Assistant
-            )
-        })
-        .cloned()
-        .into_iter()
-        .collect();
-    fold.reset_to_prefix();
     vm.streaming_text = live.streaming_text.clone();
     // Reasoning is opt-in (invariant 5): a snapshot's live reasoning
     // buffer only seeds when the user asked for it, same as the fold's
@@ -4104,6 +4125,23 @@ pub(crate) fn fold_snapshot(
     vm.tool_calls_total = tool_calls;
     vm.trimmed_bytes = teumi_view::trimmed_totals(events).0;
     fold.seed_from_live(vm, live);
+    // Last: a result that comes now is named by the answer that asked for it.
+    fold.prefix = events
+        .iter()
+        .rev()
+        .find(|event| {
+            matches!(
+                event,
+                SessionEvent::Message {
+                    message,
+                    ..
+                } if message.role == Role::Assistant
+            )
+        })
+        .cloned()
+        .into_iter()
+        .collect();
+    fold.reset_to_prefix();
 }
 
 /// Session counters from a persisted log, the same units the live
@@ -6721,5 +6759,80 @@ mod setup_copy_tests {
             setup_step_line(2, None),
             "set up teumi - step 2 of 2: pick the default model"
         );
+    }
+}
+
+#[cfg(test)]
+mod after_a_crash {
+    use super::*;
+    use teumi_types::{Message, ToolOutcome};
+
+    fn task(text: &str) -> SessionEvent {
+        SessionEvent::Task {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    fn asks() -> SessionEvent {
+        let mut message = Message::assistant("");
+        message.tool_calls = vec![ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "make"}),
+        }];
+        SessionEvent::Message {
+            parent_id: None,
+            message,
+        }
+    }
+
+    /// A turn goes on by itself twice without a finished step, or five times
+    /// in all; a message of the user starts the count over.
+    #[test]
+    fn going_on_by_itself_has_an_end() {
+        let again = || task("[retry] The last turn stopped.");
+        let mut log = vec![task("build it"), asks(), again(), asks()];
+        assert!(!went_on_enough(&log));
+        log.push(again());
+        assert!(went_on_enough(&log), "twice, and nothing was done");
+        log.extend([asks(), asks()]);
+        assert!(!went_on_enough(&log), "a step was finished");
+        log.extend([again(), asks()]);
+        assert!(!went_on_enough(&log));
+        for _ in 0..2 {
+            log.extend([asks(), again(), asks()]);
+        }
+        assert!(went_on_enough(&log), "five times in all");
+        log.extend([task("something else"), asks()]);
+        assert!(!went_on_enough(&log));
+    }
+
+    /// The result of a call that a crash cut off is written when the session
+    /// goes on, after the snapshot that shows the call.
+    #[test]
+    fn a_result_after_a_snapshot_is_named_by_its_call() {
+        let (mut vm, mut fold) = (SessionViewModel::default(), FoldState::default());
+        let events = [task("build it"), asks()];
+        fold_snapshot(
+            &mut vm,
+            &mut fold,
+            Uuid::nil(),
+            1,
+            &events,
+            &LiveState::default(),
+        );
+        let result = SessionEvent::ToolResult {
+            call_id: "c1".into(),
+            outcome: ToolOutcome::err("cut off"),
+        };
+        for event in [result, task("[retry] Go on.")] {
+            fold.fold_event(&mut vm, event);
+        }
+        let named = vm.history.iter().any(|row| {
+            matches!(&row.entry, TranscriptEntry::ToolSummary { events, .. }
+                if events[0].name == "bash")
+        });
+        assert!(named, "{:?}", vm.history);
     }
 }

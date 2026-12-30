@@ -26,8 +26,11 @@ With no flags the app picks its server in this order:
    So every window has its own server and folder, and none depends on
    another. The app stops that child on exit (SIGTERM, SIGKILL after 2 s),
    also on Ctrl+C and on panic, and the child stops by itself when the app is
-   gone without a word (`--for-app`). A server that was already running is
-   never touched.
+   gone without a word (`--for-app`). A child that dies is started again on
+   the same address (not after three times within a minute), gets the
+   session's settings, and goes on with the turn it was cut off in
+   (`/autoretry off` leaves that to you). A server that was already running
+   is never touched.
 5. Otherwise (remote address, or no binary): a full-screen message with the
    reason and the two ways out. Any key exits non-zero.
 
