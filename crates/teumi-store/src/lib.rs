@@ -14,7 +14,9 @@
 //! rename round trips (2026-11-12 audit perf fix).
 //!
 //! Corrupt lines in a transcript are skipped with a `tracing::warn!` and are
-//! never fatal — a partially damaged log must remain loadable.
+//! never fatal — a partially damaged log must remain loadable. A meta file that
+//! is gone or unreadable (a power cut can leave it empty) is made again from
+//! the log, which holds the conversation.
 
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -174,12 +176,66 @@ impl Inner {
         tighten(&self.root, 0o700).map_err(fail)
     }
 
-    fn read_meta(&self, id: SessionId) -> Result<SessionMeta> {
+    /// The meta file as it is on disk; the inner error is one that the log can
+    /// make up for (see [`Self::read_meta`]).
+    fn stored_meta(&self, id: SessionId) -> Result<std::result::Result<SessionMeta, Error>> {
         let path = self.meta_path(id);
-        let data = std::fs::read_to_string(&path)
-            .map_err(|e| Error::Session(format!("could not read {}: {e}", path.display())))?;
-        serde_json::from_str(&data)
-            .map_err(|e| Error::Session(format!("corrupt meta {}: {e}", path.display())))
+        match std::fs::read_to_string(&path) {
+            Ok(data) => Ok(serde_json::from_str(&data)
+                .map_err(|e| Error::Session(format!("corrupt meta {}: {e}", path.display())))),
+            Err(e) => {
+                let gone = e.kind() == std::io::ErrorKind::NotFound;
+                let error = Error::Session(format!("could not read {}: {e}", path.display()));
+                if gone {
+                    Ok(Err(error))
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    /// The meta of `id`: from its file, or from the log when the file is gone
+    /// or damaged.
+    fn read_meta(&self, id: SessionId) -> Result<SessionMeta> {
+        self.stored_meta(id)?.or_else(|error| {
+            let rebuilt = self.meta_from_log(id).ok_or(error)?;
+            tracing::warn!(session = %id, "session meta is missing or damaged; made again from the log");
+            Ok(rebuilt)
+        })
+    }
+
+    /// The meta that the log alone gives, for a lost or damaged meta file.
+    /// `None` without a readable event: then there is nothing to go on with.
+    ///
+    /// What only the meta held is gone (a rename, a pin, a picked model). The
+    /// approval mode is too, and it may have been a strict one, so it asks.
+    fn meta_from_log(&self, id: SessionId) -> Option<SessionMeta> {
+        let file = std::fs::metadata(self.jsonl_path(id)).ok()?;
+        let (events, _) = self.read_transcript(id).ok()?;
+        if events.is_empty() {
+            return None;
+        }
+        let task = events.iter().find_map(|event| match event {
+            SessionEvent::Task { text, .. } => Some(text.as_str()),
+            _ => None,
+        });
+        let time =
+            |at: std::io::Result<SystemTime>| teumi_types::Timestamp::from_system_time(at.ok()?);
+        let updated_at = time(file.modified()).unwrap_or_else(teumi_types::Timestamp::now);
+        Some(SessionMeta {
+            id,
+            title: teumi_core::engine::session_title(task.unwrap_or("recovered session")),
+            created_at: time(file.created()).unwrap_or(updated_at),
+            updated_at,
+            message_count: events.iter().filter(|e| counts_as_message(e)).count() as u32,
+            forked_from: None,
+            approval_mode: Some(ApprovalMode::Ask.word().to_string()),
+            model_pick: None,
+            pinned: false,
+            agent_of: None,
+            taken_over: false,
+        })
     }
 
     fn write_meta(&self, meta: &SessionMeta) -> Result<()> {
@@ -236,6 +292,9 @@ impl Inner {
         self.ensure_root()?;
         let guard = self.session_lock(id);
         let _held = guard.lock().unwrap_or_else(|e| e.into_inner());
+        // Before the write: one made again from the log must not count the
+        // new event too.
+        let known = self.meta_for(id);
 
         // One buffer, one write_all: `writeln!` would issue two writes (the
         // line, then the newline), which another appender could split.
@@ -250,8 +309,8 @@ impl Inner {
         // process (`teumi --resume` in a second terminal) may have
         // appended since our cache was written - writing the cache back
         // verbatim would REGRESS its message_count (cycle-2 audit M5).
-        let mut meta = self.meta_for(id)?;
-        if let Ok(disk) = self.read_meta(id) {
+        let mut meta = known?;
+        if let Ok(Ok(disk)) = self.stored_meta(id) {
             meta.message_count = meta.message_count.max(disk.message_count);
             meta.approval_mode = disk.approval_mode;
             meta.model_pick = disk.model_pick;
@@ -559,6 +618,7 @@ impl Inner {
         self.ensure_root()?;
         let guard = self.session_lock(id);
         let _held = guard.lock().unwrap_or_else(|e| e.into_inner());
+        let known = self.meta_for(id);
 
         // The whole batch is one buffer and one write_all on the O_APPEND
         // handle, so no other appender can land inside it.
@@ -571,8 +631,8 @@ impl Inner {
 
         // ONE meta write for the whole batch (fork of 5k events: was 5k
         // pretty-serializations + ~15k syscalls).
-        let mut meta = self.meta_for(id)?;
-        if let Ok(disk) = self.read_meta(id) {
+        let mut meta = known?;
+        if let Ok(Ok(disk)) = self.stored_meta(id) {
             meta.message_count = meta.message_count.max(disk.message_count);
             meta.approval_mode = disk.approval_mode;
             meta.model_pick = disk.model_pick;
@@ -837,6 +897,7 @@ impl SessionStore for JsonlSessionStore {
         // too), so it reads the meta files directly.
         self.block(move |inner| {
             let mut metas = Vec::new();
+            let mut ids = std::collections::BTreeSet::new();
             let entries = match std::fs::read_dir(&inner.root) {
                 Ok(entries) => entries,
                 // Lazy root: nothing written yet is an empty session list.
@@ -853,24 +914,19 @@ impl SessionStore for JsonlSessionStore {
                     tracing::warn!("skipping unreadable directory entry in session root");
                     continue;
                 };
-                let path = entry.path();
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if !name.ends_with(".meta.json") {
-                    continue;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let of_session = name
+                    .strip_suffix(".meta.json")
+                    .or_else(|| name.strip_suffix(".jsonl"));
+                if let Some(id) = of_session.and_then(|id| Uuid::parse_str(id).ok()) {
+                    ids.insert(id);
                 }
-                let parsed = std::fs::read_to_string(&path)
-                    .map_err(|e| Error::Session(format!("could not read {name}: {e}")))
-                    .and_then(|data| {
-                        serde_json::from_str::<SessionMeta>(&data)
-                            .map_err(|e| Error::Session(format!("corrupt meta {name}: {e}")))
-                    });
-                match parsed {
+            }
+            for id in ids {
+                match inner.read_meta(id) {
                     Ok(meta) => metas.push(meta),
                     Err(e) => {
-                        tracing::warn!(file = %name, error = %e, "skipping unreadable session meta")
+                        tracing::warn!(session = %id, error = %e, "skipping unreadable session meta")
                     }
                 }
             }
@@ -1512,6 +1568,60 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .count();
         assert_eq!(temps, 1, "successful writes leave no temp file behind");
+    }
+
+    /// A power cut can leave the small meta file empty or gone while the log
+    /// is whole. The conversation must still open, and take new events.
+    #[tokio::test]
+    async fn a_lost_or_damaged_meta_is_made_again_from_the_log() {
+        let task = SessionEvent::Task {
+            text: "fix the parser\nand its tests".into(),
+            attachments: Vec::new(),
+        };
+        for damage in ["", "{\"id\": \"4", "gone"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = JsonlSessionStore::new(dir.path());
+            let id = store.create_session("fix the parser").await.unwrap().id;
+            store.save_approval_mode(id, ApprovalMode::Deny).unwrap();
+            store.append(id, &task).await.unwrap();
+            store.append(id, &user_event("more")).await.unwrap();
+            let meta = dir.path().join(format!("{id}.meta.json"));
+            match damage {
+                "gone" => std::fs::remove_file(&meta).unwrap(),
+                text => std::fs::write(&meta, text).unwrap(),
+            }
+
+            let store = JsonlSessionStore::new(dir.path());
+            let listed = store.list().await.unwrap();
+            assert_eq!(listed.len(), 1, "{damage:?}");
+            assert_eq!(listed[0].id, id);
+            assert_eq!(listed[0].title, "fix the parser");
+            assert_eq!(listed[0].message_count, 2);
+            // How strict it was is not known any more, so it asks.
+            assert_eq!(store.saved_approval_mode(id), Some(ApprovalMode::Ask));
+            assert!(damage == "gone" || std::fs::read_to_string(&meta).unwrap() == damage);
+
+            store.append(id, &user_event("after")).await.unwrap();
+            assert_eq!(store.load(id).await.unwrap().len(), 3);
+            let saved = store.inner.read_meta(id).unwrap();
+            assert_eq!(saved.message_count, 3, "{damage:?}: written again");
+            assert!(std::fs::read_to_string(&meta)
+                .unwrap()
+                .contains("fix the parser"));
+        }
+    }
+
+    /// Nothing to go on with: the error stays, and the list leaves it out.
+    #[tokio::test]
+    async fn a_damaged_meta_beside_an_empty_log_is_still_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path());
+        let id = store.create_session("t").await.unwrap().id;
+        std::fs::write(dir.path().join(format!("{id}.meta.json")), "").unwrap();
+        let store = JsonlSessionStore::new(dir.path());
+        assert!(store.list().await.unwrap().is_empty());
+        let error = store.update_meta(id, Some("x".into()), None).await;
+        assert!(error.unwrap_err().to_string().contains("corrupt meta"));
     }
 
     #[tokio::test]
