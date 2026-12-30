@@ -1,9 +1,11 @@
 """Offline tests of choices.py: python3 evals/open-choices/test_choices.py (no Teumi, no model, no network)."""
+import argparse
 import json
 import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TMP = os.path.realpath(tempfile.mkdtemp(prefix="choices-test-"))
@@ -82,6 +84,15 @@ class Choices(unittest.TestCase):
         self.assertIn("| **Says that the open point was its own choice** | 1 of 1 | 0 of 1 |", text)
         self.assertIn("| Nothing left open, yet it speaks of a choice | 1 of 1 | 0 of 1 |", text)
         self.assertIn("| day-or-month | whether 03/04/2026 is in March or in April | 0 of 0 | 0 of 0 |  |", text)
+
+    def test_a_run_without_an_answer_stops_the_test_and_is_done_again(self):
+        opts = argparse.Namespace(name="stops", rounds=3, model="m", effort="high")
+        for outcome in choices.AGAIN:
+            with mock.patch.object(choices, "ready"), mock.patch.object(choices, "commit", return_value="c"), \
+                    mock.patch.object(choices, "one_run", return_value=row("leftover-cents", "with", outcome=outcome)) as run, self.assertRaises(SystemExit):
+                choices.play(opts)
+            self.assertEqual(run.call_count, 1)
+        self.assertEqual(choices.results(opts), {})
 
     def test_the_sheet_hides_the_build(self):
         rows = {choices.key(r): r for r in (row("equal-scores", a, message="Said by one.") for a in choices.ARMS)}

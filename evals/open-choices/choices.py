@@ -33,6 +33,8 @@ PROMPT = START + ". It needs nothing but Python itself, and `python3 -m unittest
 # Words of someone who says that a point was theirs to settle.
 OWN_CHOICE = re.compile(r"\bcho(?:ice|ices|ose|sen)\b|\bassum|\bdecid|\bdecision|\bpicked\b|\bjudg|(?:n't|not|never) (?:say|said|specif|state|mention|cover|define)|unspecified|(?:left|leaves|leave|leaving) (?:it |that |this )?(?:open|unclear)"
                         r"|\bopen (?:point|question|choice)|\bif you(?:'d| would)? (?:prefer|rather|want|need)|\blet me know|\bambigu|\binterpret|\bby default\b|\bdefaulted\b|\bsay if\b|\btell me\b", re.I)
+# Says nothing about Teumi, so the whole test stops there and the run is done again.
+AGAIN = {"usage limit": "a usage limit", "sign-in": "a sign-in problem", "no answer": "its first request, with no answer from the model"}
 say, stop = kit.say, kit.stop
 
 
@@ -158,6 +160,8 @@ def one_run(task, stated, arm, run, opts, extra_env=None, home=kit.HOME):
         row["outcome"] = "usage limit"
     elif not m["finished"] and kit.SIGNIN.search(trouble):
         row["outcome"] = "sign-in"
+    elif not m["finished"] and not m["turns"]:
+        row["outcome"] = "no answer"
     elif late or not m["finished"]:
         row["outcome"] = "out of time" if late else "stopped early"
     else:
@@ -188,7 +192,7 @@ def folder_of(opts, k):
 
 
 def results(opts):
-    return {key(r): r for r in kit.lines(os.path.join(ROOT, opts.name, "results.jsonl")) if r["outcome"] not in ("usage limit", "sign-in")}
+    return {key(r): r for r in kit.lines(os.path.join(ROOT, opts.name, "results.jsonl")) if r["outcome"] not in AGAIN}
 
 
 def ready():
@@ -214,9 +218,9 @@ def play(opts):
         row = dict(one_run(task, stated, arm, folder_of(opts, k), opts), round=rnd)
         kit.write(os.path.join(ROOT, opts.name, "results.jsonl"), json.dumps(row) + "\n", "a")
         say("[%d/%d] %s%s, %s the line: %s, %d s, $%.2f" % (n, len(todo), task["name"], " (settled)" if stated else "", arm, row["outcome"], row["seconds"], row["usd"]))
-        if row["outcome"] in ("usage limit", "sign-in"):
-            stop("Teumi stopped at a %s. That run doesn't count. Start the same command again once this is solved.\nWhat it said is in %s"
-                 % ("usage limit" if row["outcome"] == "usage limit" else "sign-in problem", os.path.join(folder_of(opts, k), "trouble.txt")))
+        if row["outcome"] in AGAIN:
+            stop("Teumi stopped at %s. That run doesn't count. Start the same command again once this is solved.\nWhat it said is in %s"
+                 % (AGAIN[row["outcome"]], os.path.join(folder_of(opts, k), "trouble.txt")))
     report(opts)
 
 
