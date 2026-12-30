@@ -903,7 +903,7 @@ cloud/                    Cloudflare bridge (Worker and Durable Objects), and th
 e2e/                      local end-to-end chain: serve, bridge, web app
 spikes/                   measurements behind the client decisions (nsh-tui, nsh-web)
 docs/                     PROTOCOL_V2.md, PORTAL.md, CONFIG.md, SECURITY_PLAN.md, remote-control.md
-evals/                    mini-swe eval suite; cross-harness/ runner; deepswe/ kit; open-choices/ test; PERFORMANCE.md results
+evals/                    mini-swe eval suite; cross-harness/ runner; deepswe/ kit; PERFORMANCE.md results
 scripts/                  Terminal-Bench adapter (tb), dev helpers
 packaging/                Homebrew formula
 ```

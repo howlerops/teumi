@@ -273,15 +273,15 @@ def read_omp(run):
     return m
 
 
-def read_teumi(run, start=PROMPT[:40]):
-    """`start` is how the run's prompt begins: it tells the main log from a helper's. Its log counts cached tokens but not cache writes, so its cost reads a little low."""
+def read_teumi(run):
+    """Its log counts cached tokens but not cache writes, so its cost reads a little low."""
     m = blank()
     folder = os.path.join(run, "sessions", "teumi")
     for f in sorted(os.listdir(folder)) if os.path.isdir(folder) else ():
         if not f.endswith(".jsonl"):
             continue
         rows = list(lines(os.path.join(folder, f)))
-        main = any(e.get("type") == "task" and str(e.get("text", "")).startswith(start) for e in rows[:3])
+        main = any(e.get("type") == "task" and str(e.get("text", "")).startswith(PROMPT[:40]) for e in rows[:3])
         for e in rows:
             t = e.get("type")
             if t == "usage" and "subagent" not in str(e.get("model")):  # each helper has a file of its own
