@@ -243,12 +243,18 @@ pub fn fill_tool_output(event: &mut ToolEvent, content: &str) {
     };
 }
 
-/// The last lines of a result, or what a running command printed last.
+/// The last lines of a result, or what a running command printed last. The
+/// note that lines were left out (teumi-tools `compress`) is for the model.
 pub fn last_output(event: &ToolEvent) -> &[String] {
-    match &event.tail[..] {
-        [] => &event.output[event.output.len().saturating_sub(TOOL_TAIL_KEEP)..],
+    let lines = match &event.tail[..] {
+        [] => &event.output[..],
         tail => tail,
-    }
+    };
+    let lines = match lines {
+        [said @ .., note] if note.starts_with("[teumi trimmed ") => said,
+        all => all,
+    };
+    &lines[lines.len().saturating_sub(TOOL_TAIL_KEEP)..]
 }
 
 /// How long a call ran, for a tool block: `340ms`, `2.1s`, `1m 05s`.
@@ -3122,5 +3128,22 @@ mod status_label_tests {
         assert_eq!(turns_label(1), "1 turn");
         assert_eq!(tools_label(12), "12 tools");
         assert_eq!(tools_label(1), "1 tool");
+    }
+
+    #[test]
+    fn the_last_lines_of_a_command_are_what_it_printed() {
+        let said = |lines: usize, note: &str| {
+            let text: String = (1..=lines).map(|n| format!("line {n}\n")).collect();
+            let mut event = ToolEvent {
+                name: "bash".into(),
+                ..ToolEvent::default()
+            };
+            fill_tool_output(&mut event, &format!("{text}{note}\nexit code: 1"));
+            last_output(&event).to_vec()
+        };
+        let note = "[teumi trimmed 6 of 9 lines of cargo build output; rerun with raw: true]";
+        assert_eq!(said(2, note), ["line 1", "line 2"]);
+        assert_eq!(said(40, note).last().unwrap(), "line 40");
+        assert_eq!(said(40, "line 41").len(), TOOL_TAIL_KEEP);
     }
 }

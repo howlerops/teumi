@@ -175,6 +175,14 @@ pub fn wheel_step(event: &Event) -> Option<isize> {
     }
 }
 
+/// The cell under the pointer.
+pub fn pointer(event: &Event) -> Option<(u16, u16)> {
+    match event {
+        Event::Mouse(mouse) => Some((mouse.column, mouse.row)),
+        _ => None,
+    }
+}
+
 /// Adds up the wheel events that wait behind the first (`steps`), so a fast
 /// flick is one scroll and one frame. `next` gives the event that is ready
 /// now, or None. The first event that is not the wheel ends the sum and is
@@ -252,17 +260,23 @@ impl Select {
         );
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                let frame = crate::term::frame();
+                // A second press on a row that opens closes it again: it is no
+                // double-click on its words.
+                let opens = frame.marks.hits.iter().any(|(area, action)| {
+                    area.contains(at) && matches!(action, crate::chat::UiAction::Work(_))
+                });
                 let double = self.last_press.take().is_some_and(|(cell, when)| {
                     cell == at && now.saturating_duration_since(when) <= DOUBLE_CLICK
                 });
                 let had = self.drag.take().is_some_and(|drag| drag.taken);
+                let double = double && !opens;
                 let word = double.then(|| word_at(&self.shown, at)).flatten();
                 if !double {
                     self.last_press = Some((at, now));
                 }
                 let (from, to) = word.unwrap_or((at, at));
-                let panes = crate::term::frame().panes;
-                let pane = panes.into_iter().find(|pane| pane.contains(at)).unwrap_or(area);
+                let pane = frame.panes.into_iter().find(|pane| pane.contains(at)).unwrap_or(area);
                 self.drag = Some(Drag {
                     screen: self.shown.clone(),
                     from,

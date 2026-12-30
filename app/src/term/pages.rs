@@ -1,7 +1,6 @@
 //! Every screen but the conversation: a title, what it is for, its rows
 //! (as many as fit, around the chosen one) and the keys that work here.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use teumi_mobile_core::view::{
@@ -48,18 +47,11 @@ pub struct Page {
     pub keys: String,
     /// The box in the head, with rows counted from the head's first.
     pub typing: Option<Typing>,
-    /// The list keeps its own first row (the steps).
+    /// The list keeps its own first row (the help).
     pub first: Option<usize>,
     /// The help scrolls by entries, and one may take several rows: the first
     /// row of each.
     pub entries: Vec<usize>,
-}
-
-/// The rows the page of the steps has room for, as last drawn.
-static STEPS: AtomicUsize = AtomicUsize::new(12);
-
-pub fn steps_room() -> usize {
-    STEPS.load(Ordering::SeqCst)
 }
 
 /// A page's rows, fitted to `rows`: the list's window follows the choice and
@@ -69,9 +61,6 @@ pub fn fit(page: &mut Page, screen: Screen, rows: usize) -> Vec<Row> {
     let mut out = std::mem::take(&mut page.head);
     let tail = std::mem::take(&mut page.tail);
     let room = rows.saturating_sub(out.len() + tail.len()).max(1);
-    if page.first.is_some() && page.entries.is_empty() {
-        STEPS.store(room, Ordering::SeqCst);
-    }
     let list = std::mem::take(&mut page.list);
     let last = list.len().saturating_sub(room);
     if !page.entries.is_empty() {
@@ -1167,32 +1156,5 @@ fn jobs(scene: &Scene, cols: usize, palette: &Palette) -> Page {
     } else {
         "enter opens it   n new   m merges   x stops it   esc back".into()
     };
-    page
-}
-
-/// Everything the last steps did, in full (Ctrl+T).
-pub fn steps(scene: &Scene, top: usize, cols: usize) -> Page {
-    let s = &scene.snap;
-    let mut page = Page { head: title("What it did", "", cols), ..Page::default() };
-    page.list = s
-        .tool_detail
-        .iter()
-        .map(|line| {
-            let line = teumi_view::terminal_text(line).into_owned();
-            let trimmed = line.trim_start();
-            let run = if trimmed.starts_with("+ ") {
-                t(line).ink(Ink::Good)
-            } else if trimmed.starts_with("- ") {
-                t(line).ink(Ink::Bad)
-            } else if line.starts_with(' ') {
-                t(line).muted()
-            } else {
-                t(line)
-            };
-            row([run]).pad(2)
-        })
-        .collect();
-    page.first = Some(top);
-    page.keys = "\u{2191} \u{2193} scroll   esc back".into();
     page
 }

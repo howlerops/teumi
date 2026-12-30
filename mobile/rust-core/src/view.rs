@@ -2652,6 +2652,9 @@ pub struct WorkView {
     /// The server does not say (an older one, or this client only watches):
     /// the calls' own names and counts have to do.
     pub off: bool,
+    /// Goes up with every snapshot, which drops what was answered: whoever
+    /// asked asks again.
+    pub epoch: u64,
 }
 
 /// The foldable session view behind the client's mutex. `history` is the
@@ -3954,6 +3957,7 @@ pub(crate) fn fold_snapshot(
     // new ones are there.
     vm.work = WorkView {
         file: vm.work.file.take(),
+        epoch: vm.work.epoch + 1,
         ..WorkView::default()
     };
     entries.retain(|entry| *entry != TranscriptEntry::Steered);

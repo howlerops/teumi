@@ -713,8 +713,9 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
 
   In the terminal app, Enter sends (steers while a run is active), Alt+Enter queues, Esc
   stops it, and a question is answered with Up, Down and Enter or its letter. From 110
-  columns a side panel shows the steps, the plan and the changed files (`/panel` turns it
-  off). Press `?` for the keys. Everyday commands, on the terminal and the web:
+  columns a side panel shows the work as steps, each with why, what it ran and what it
+  changed, and every changed file with those worth reading first (`/panel` turns it off).
+  Ctrl+T opens the same over the whole window, at any width. Press `?` for the keys. Everyday commands, on the terminal and the web:
 
   | Command | What it does |
   |---|---|

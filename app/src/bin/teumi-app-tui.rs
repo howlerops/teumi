@@ -858,7 +858,7 @@ mod terminal {
                             mouse::drain_wheel(step, || next_event(&mut None, Duration::ZERO))?;
                         kept = rest;
                         select.borrow_mut().cancel();
-                        host.wheel_steps(steps, settings.scroll_lines);
+                        host.wheel_at(steps, settings.scroll_lines, mouse::pointer(&event));
                         return Ok(RunEvent::Redraw);
                     }
                     match event {
@@ -914,11 +914,13 @@ mod terminal {
                             }
                         }
                         // Esc leaves while the connection is down: there is
-                        // nothing to interrupt, and the retry has no end.
+                        // nothing to interrupt, and the retry has no end. A
+                        // page or a file on top closes first.
                         Event::Key(k)
                             if k.kind == KeyEventKind::Press
                                 && k.code == K::Esc
-                                && status.reconnecting() =>
+                                && status.reconnecting()
+                                && host.at_talk() =>
                         {
                             RunEvent::Exit
                         }
