@@ -102,6 +102,7 @@ Two scripts read the finished logs and say where the time went. They are free, s
 ```sh
 python3 evals/deepswe/timing.py ~/teumi-bench/results   # Teumi: model and tool minutes, lost cache, rounds after its first answer, how much of a long answer the next step still had
 python3 evals/deepswe/steps.py ~/teumi-bench/results    # Teumi and oh-my-pi: tools by count and minutes, repeated reads, helpers
+python3 evals/deepswe/waits.py ~/teumi-bench/results    # Teumi and oh-my-pi: commands of one turn that waited for each other, long ones, repeated test runs, lines of tests written
 ```
 
 `summary.md` holds the versions, scores, counts and task names, and no code, prompts, paths of yours or keys.
