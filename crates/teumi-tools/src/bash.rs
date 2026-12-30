@@ -61,7 +61,8 @@ impl Tool for BashTool {
                  &`. Not for file IO: read/edit/write/replace do that with diffs (cat, sed -i \
                  and heredocs are redirected). A test run: name the test files or packages of \
                  the code you changed and of its callers; the whole suite only where nothing \
-                 narrower answers the question. Do not pipe it into tail or head: that hides \
+                 narrower will do, a long one once, at the end. Do not pipe it into tail or \
+                 head: that hides \
                  its progress and its exit code, and the output is trimmed anyway. After a \
                  failing test list, read every implicated file in one turn and fix them all \
                  before re-running the tests."

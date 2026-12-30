@@ -249,9 +249,11 @@ pub(crate) fn message(found: &[Corner], suite_passed: bool) -> String {
         text.push_str(&format!("- and {} more\n", found.len() - MOST));
     }
     let suite = if suite_passed {
-        "A suite passed since the last edit: do not run it again."
+        "A suite passed since the last edit: do not run it again. \
+         After a fix, no long suite again: only the tests it can reach."
     } else {
-        "Do not run a suite again that passed since the last edit."
+        "Do not run a suite again that passed since the last edit. \
+         After a fix, no long suite again: only the tests it can reach."
     };
     text.push_str(&format!(
         "Do properly what the task asked for there. What is right as it is stays: the task asked \

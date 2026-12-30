@@ -600,7 +600,8 @@ fn spec_check_message(
     suite_passed: bool,
 ) -> String {
     let suite = if suite_passed {
-        "A suite passed since the last edit: do not run it again."
+        "A suite passed since the last edit: do not run it again. \
+         After a fix, only the tests it can reach."
     } else {
         "Run no suite again that passed since the last edit."
     };
