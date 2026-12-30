@@ -30,6 +30,7 @@ use crate::{
 };
 use std::collections::HashSet;
 use std::sync::Arc;
+use teumi_types::closing::{is_short_ack, ClosingCheck, SELF_CHECK_PREFIX, SPEC_CHECK_PREFIX};
 use teumi_types::ReviewVerdict;
 
 /// Output-token ask for a provider turn when neither
@@ -117,6 +118,19 @@ fn call_mutates_files(call: &ToolCall, outcome: &ToolOutcome) -> bool {
                         .is_none_or(review::bash_may_mutate))
         }
         _ => false,
+    }
+}
+
+/// Whether a call says that it changed a project file. Stricter than
+/// [`call_mutates_files`]: a script that only may have written did not.
+fn call_changed_files(call: &ToolCall, outcome: &ToolOutcome) -> bool {
+    match call.name.as_str() {
+        "bash" => {
+            outcome.content.contains("files changed by this command:")
+                || outcome.content.starts_with(WRITE_HINT)
+        }
+        "verify" => false,
+        _ => !outcome.is_error && call_mutates_files(call, outcome),
     }
 }
 
@@ -669,12 +683,12 @@ fn spec_check_message(
         "Run no suite again that passed since the last edit."
     };
     let mut text = format!(
-        "Spec check: list at most 8 concrete rules the spec or doc comment states that the \
+        "{SPEC_CHECK_PREFIX} list at most 8 concrete rules the spec or doc comment states that the \
          visible tests do not exercise (ordering, ties, error positions and types, limits, \
          round-trips, edge inputs). Assert each in a throwaway script written with bash into \
          {} (outside the repo; never in test dirs), run it, and fix the code for any \
          failure. {suite} Reply with ONE line: \
-         `spec checks: N rules, all pass`, or what you fixed.",
+         `spec checks: N rules, all pass`, or, after a fix, your whole summary again with it.",
         dir.display()
     );
     // A checklist of the files whose doc comments state rules, delegated
@@ -708,14 +722,6 @@ const SPEC_CHECK_MAX_FILES: usize = 8;
 /// Files of each side (delegated, the lead's own) the spec check scans
 /// before the other side's remainder.
 const SPEC_SHARE: usize = 8;
-
-/// Whether a reply to the finish gate's self-check is only an
-/// acknowledgement: empty, or one short line. Such a reply must not replace
-/// the run's real answer.
-fn is_short_ack(text: &str) -> bool {
-    let text = text.trim();
-    text.lines().count() <= 1 && text.chars().count() <= 200
-}
 
 /// Held while a checkpoint reads the log length and appends.
 static CHECKPOINT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -1313,19 +1319,16 @@ struct RunLoopState {
     /// provider turn. Only that turn is non-fatal on a provider error (keep
     /// the answer); a provider error on any later turn propagates (A6).
     self_check_turn_pending: bool,
-    /// Set when the self-check message is injected; the next assistant turn
-    /// consumes it. A one-line reply to the check keeps the previous answer
-    /// as the run's answer (the check is not a second answer).
-    self_check_reply_open: bool,
-    /// Whether the run was sent back to its shortcuts (once per run), and
-    /// whether the reply, which adds to the answer, is still to come.
+    /// The closing check that goes on (self-check, shortcuts or spec check).
+    /// Until its reply comes, the run's answer stays the one before it; what
+    /// the reply does to that answer is [`ClosingCheck::answer`]'s to say.
+    closing: ClosingCheck,
+    /// Whether the run was sent back to its shortcuts (once per run).
     corners_sent: bool,
-    corners_open: bool,
     /// Whether the spec-check turn was already injected (once per run).
     spec_check_sent: bool,
     /// Open from the spec-check injection until the reply that carries no
-    /// tool calls: scratch-only tool calls do not re-arm the finish gate, and
-    /// a one-line reply keeps the previous answer.
+    /// tool calls: scratch-only tool calls do not re-arm the finish gate.
     spec_check_open: bool,
     /// Tier fallback (remote-control hardening): once an auth failure
     /// promotes the run to a tier's fallback model, every later turn
@@ -1524,9 +1527,8 @@ impl RunLoopState {
             self_check_sent: false,
             self_check_turn_pending: false,
             long_prompt_refused: false,
-            self_check_reply_open: false,
+            closing: ClosingCheck::default(),
             corners_sent: false,
-            corners_open: false,
             spec_check_sent: false,
             spec_check_open: false,
             run_tier_override: None,
@@ -1908,28 +1910,15 @@ impl Engine {
                 .append_batch(session_id, &[spent, trace, answer])
                 .await?;
             state.transcript.push(assistant);
-            let check_reply = std::mem::take(&mut state.self_check_reply_open)
-                && turn.response.tool_calls.is_empty()
-                && is_short_ack(&turn.response.text);
-            let spec_reply = state.spec_check_open && turn.response.tool_calls.is_empty();
-            if spec_reply {
+            let replied = turn.response.tool_calls.is_empty() && !output_capped;
+            if replied {
                 state.spec_check_open = false;
             }
-            let check_reply = check_reply || (spec_reply && is_short_ack(&turn.response.text));
-            let corners_reply = state.corners_open && turn.response.tool_calls.is_empty();
-            if corners_reply {
-                state.corners_open = false;
-            }
-            // A tool-call turn inside the spec check never replaces the answer.
-            let spec_tool_turn = state.spec_check_open && !turn.response.tool_calls.is_empty();
-            if state.corners_open {
-                // Still at it: the answer stays the one before.
-            } else if corners_reply && !state.answer.trim().is_empty() {
-                // It says why something stays as it is; the user needs both.
-                let more = turn.response.text.trim();
-                state.answer = format!("{}\n\n{more}", state.answer.trim_end());
-            } else if !spec_tool_turn && !(check_reply && !state.answer.trim().is_empty()) {
+            if !state.closing.is_open() {
                 state.answer = turn.response.text.clone();
+            } else if replied {
+                let closing = std::mem::take(&mut state.closing);
+                state.answer = closing.answer(&state.answer, &turn.response.text);
             }
 
             self.count_background_spend(session_id, &mut state);
@@ -2440,6 +2429,8 @@ impl Engine {
         // One write: they stop waiting (`SessionStore::saved_waiting`) with
         // the first one that is in the log.
         if !taken.is_empty() {
+            // What comes next answers the user, not a closing check.
+            state.closing = ClosingCheck::default();
             self.store.append_batch(session_id, &taken).await?;
         }
         Ok(())
@@ -2723,7 +2714,12 @@ impl Engine {
             // implementation yield one Text delta via the trait default).
             turn_started = std::time::Instant::now();
             speculative.clear();
-            let response = match self.config.on_delta.clone() {
+            // A closing check that only confirms is not shown as an answer.
+            let held = (state.closing.may_confirm() && !state.answer.trim().is_empty())
+                .then(|| self.config.on_delta.clone().map(speculative::Held::new))
+                .flatten();
+            let sink = held.as_ref().map(speculative::Held::sink);
+            let response = match sink.or_else(|| self.config.on_delta.clone()) {
                 Some(sink) => {
                     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<StreamDelta>();
                     // Speculative driver: forwards deltas to the sink,
@@ -2762,6 +2758,14 @@ impl Engine {
                 }
                 None => turn_unobserved(&provider, request).await,
             };
+            if let Some(held) = held {
+                let confirmed = response.as_ref().is_ok_and(|r| {
+                    r.stop_reason != StopReason::MaxTokens
+                        && r.tool_calls.is_empty()
+                        && is_short_ack(&r.text)
+                });
+                held.end(!confirmed);
+            }
             match response {
                 Ok(r) => {
                     turn_outcome = Some((r, model, provider.id().to_string()));
@@ -3211,6 +3215,9 @@ impl Engine {
                 state.passing_check_since_mutation = false;
                 state.file_mutations += 1;
                 state.only_small_writes &= is_small_file_write(call);
+                if call_changed_files(call, outcome) {
+                    state.closing.changed();
+                }
             }
             // Still running in the background: no result to judge yet.
             let job = outcome
@@ -3248,6 +3255,9 @@ impl Engine {
             let mut changed = review::newly_changed_paths(before, &after);
             if let Some(head) = head_before.as_deref() {
                 changed.extend(committed_paths_since(&self.config.working_dir, head).await);
+            }
+            if !changed.is_empty() {
+                state.closing.changed();
             }
             for path in changed {
                 if !state.delegated_files.contains(&path) {
@@ -5311,25 +5321,16 @@ impl Engine {
             }
             state.self_check_sent = true;
             state.self_check_turn_pending = true;
-            state.self_check_reply_open = true;
             state.mutated_this_run = false;
-            let feedback = Message::user(
-                "Before finishing: silently re-check the ORIGINAL task instruction against \
-                 the work — file paths, exact names, passwords, ports, config locations \
+            let ask = format!(
+                "{SELF_CHECK_PREFIX} silently re-check the ORIGINAL task instruction against \
+                 the work: file paths, exact names, passwords, ports, config locations \
                  and formats, expected content. Use tools only if something is unverified. \
                  If everything matches, reply with ONE short line (no table, no list, no \
-                 recap). Fix any mismatch you find, then say only what you fixed.",
+                 recap). Fix any mismatch you find, then reply with your whole summary again, \
+                 the fix included."
             );
-            self.store
-                .append(
-                    session_id,
-                    &SessionEvent::Message {
-                        parent_id: None,
-                        message: feedback.clone(),
-                    },
-                )
-                .await?;
-            state.transcript.push(feedback);
+            self.closing_check(session_id, state, ask).await?;
             return Ok(true);
         };
         if state.verify_rounds >= MAX_VERIFY_ROUNDS {
@@ -5461,15 +5462,10 @@ impl Engine {
             return Ok(false);
         }
         state.corners_sent = true;
-        state.corners_open = true;
         // The message asks for the same look at the task.
         state.self_check_sent = true;
-        self.say_to_run(
-            session_id,
-            state,
-            crate::corners::message(&found, state.passing_check_since_mutation),
-        )
-        .await?;
+        let ask = crate::corners::message(&found, state.passing_check_since_mutation);
+        self.closing_check(session_id, state, ask).await?;
         Ok(true)
     }
 
@@ -5487,29 +5483,19 @@ impl Engine {
         let Some(rule) = crate::rules::answer(session_id, &state.answer, dir, home) else {
             return Ok(false);
         };
-        self.say_to_run(session_id, state, rule).await?;
+        self.push_harness_message(session_id, rule, state).await?;
         Ok(true)
     }
 
-    /// Put a message of the harness into the running conversation.
-    async fn say_to_run(
+    /// Ask the model to look at its finished work once more.
+    async fn closing_check(
         &self,
         session_id: SessionId,
         state: &mut RunLoopState,
-        text: String,
+        ask: String,
     ) -> Result<()> {
-        let feedback = Message::user(text);
-        self.store
-            .append(
-                session_id,
-                &SessionEvent::Message {
-                    parent_id: None,
-                    message: feedback.clone(),
-                },
-            )
-            .await?;
-        state.transcript.push(feedback);
-        Ok(())
+        state.closing = ClosingCheck::start(&ask);
+        self.push_harness_message(session_id, ask, state).await
     }
 
     /// The scratch directory for a session's spec-check script: under the OS
@@ -5613,21 +5599,8 @@ impl Engine {
                 (f.path, f.why, delegated)
             })
             .collect();
-        let feedback = Message::user(spec_check_message(
-            &dir,
-            &files,
-            state.passing_check_since_mutation,
-        ));
-        self.store
-            .append(
-                session_id,
-                &SessionEvent::Message {
-                    parent_id: None,
-                    message: feedback.clone(),
-                },
-            )
-            .await?;
-        state.transcript.push(feedback);
+        let ask = spec_check_message(&dir, &files, state.passing_check_since_mutation);
+        self.closing_check(session_id, state, ask).await?;
         Ok(true)
     }
 
@@ -9913,7 +9886,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_multi_line_self_check_reply_replaces_the_answer() {
+    async fn a_multi_line_self_check_reply_is_added_to_the_answer() {
         let config = EngineConfig {
             self_check_on_finish: true,
             ..approve_all_config()
@@ -9922,13 +9895,98 @@ mod tests {
             vec![
                 call("write"),
                 text("attempt 1"),
-                text("fixed the port\nand the name"),
+                text("not checked: the port\nand the name"),
             ],
             config,
             false,
         );
         let summary = engine.run_task("ship it").await.unwrap();
-        assert_eq!(summary.answer, "fixed the port\nand the name");
+        assert_eq!(
+            summary.answer,
+            "attempt 1\n\nnot checked: the port\nand the name"
+        );
+    }
+
+    /// The answer of a run with a self-check, and the text that went to a
+    /// client while it ran.
+    async fn checked(script: Vec<TurnResponse>) -> (String, String) {
+        let shown = Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = Arc::clone(&shown);
+        let config = EngineConfig {
+            self_check_on_finish: true,
+            on_delta: Some(Arc::new(move |delta| match delta {
+                StreamDelta::Text(text) => sink.lock().unwrap().push_str(&text),
+                StreamDelta::Done => sink.lock().unwrap().push('|'),
+                _ => {}
+            })),
+            ..approve_all_config()
+        };
+        let (engine, _verify, _mock) = finish_engine(script, config, false);
+        let answer = engine.run_task("ship it").await.unwrap().answer;
+        let shown = shown.lock().unwrap().clone();
+        (answer, shown)
+    }
+
+    fn with_words(words: &str, turn: TurnResponse) -> TurnResponse {
+        TurnResponse {
+            text: words.into(),
+            ..turn
+        }
+    }
+
+    #[tokio::test]
+    async fn the_summary_is_the_last_thing_a_client_gets_when_all_is_well() {
+        let summary = "Added the port.\nThe default is 8080.";
+        let (answer, shown) = checked(vec![
+            call("write"),
+            text(summary),
+            text("Everything matches the original request."),
+        ])
+        .await;
+        assert_eq!(answer, summary);
+        assert!(shown.trim_end_matches('|').ends_with(summary), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn a_look_with_a_tool_does_not_cost_the_summary() {
+        let summary = "Added the port.\nThe default is 8080.";
+        let (answer, shown) = checked(vec![
+            call("write"),
+            text(summary),
+            with_words("Let me look once more.", call("read")),
+            text("Everything matches the original request."),
+        ])
+        .await;
+        assert_eq!(answer, summary);
+        // The words before a call are shown, the confirmation isn't.
+        assert!(shown.contains("Let me look once more."), "{shown}");
+        assert!(!shown.contains("Everything matches"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn after_a_fix_the_answer_covers_the_whole_job() {
+        let summary = "Added the port.\nThe default is 8080.";
+        let whole = "Added the port.\nThe default is 9090, as the task says.";
+        let (answer, shown) = checked(vec![
+            call("write"),
+            text(summary),
+            call("write"),
+            text(whole),
+        ])
+        .await;
+        assert_eq!(answer, whole);
+        assert!(shown.trim_end_matches('|').ends_with(whole), "{shown}");
+        // A model that tells only of the fix does not cost the summary, and
+        // a short line about a fix is shown.
+        let (answer, shown) = checked(vec![
+            call("write"),
+            text(summary),
+            call("write"),
+            text("Fixed the default: 9090."),
+        ])
+        .await;
+        assert_eq!(answer, format!("{summary}\n\nFixed the default: 9090."));
+        assert!(shown.contains("Fixed the default: 9090."), "{shown}");
     }
 
     /// A bash stand-in that succeeds or fails on demand.

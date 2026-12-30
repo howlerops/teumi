@@ -92,6 +92,7 @@ pub use gen_ui::{
 };
 
 use serde::{Deserialize, Serialize};
+use teumi_types::closing::{ClosingCheck, SELF_CHECK_PREFIX, SPEC_CHECK_PREFIX};
 use teumi_types::{AgentState, SessionEvent, ToolActivity, Usage};
 
 /// One grouped tool event for the collapsed tool view (lifted from the
@@ -307,8 +308,10 @@ pub const HARNESS_NOTE_MARK: &str = "\u{21b3} ";
 /// they say what the model is about to fix.
 pub fn harness_note_rows(text: &str) -> Vec<String> {
     let trimmed = text.trim_start();
-    let label = if trimmed.starts_with("Before finishing:") {
+    let label = if trimmed.starts_with(SELF_CHECK_PREFIX) {
         "self-check: re-reading the task before finishing".to_string()
+    } else if trimmed.starts_with(SPEC_CHECK_PREFIX) {
+        "spec check: trying the rules that the visible tests miss".to_string()
     } else if trimmed.starts_with("Verification passed") {
         "verification passed".to_string()
     } else if trimmed.starts_with("The verification command failed") {
@@ -1145,9 +1148,8 @@ pub struct ReplayFolder {
     /// The whole commands of the calls whose title is cut.
     call_commands: std::collections::HashMap<String, String>,
     turn_tools: Vec<ToolEvent>,
-    // The previous message was the finish gate's self-check nudge: a
-    // one-line assistant reply to it folds into a harness note.
-    after_self_check: bool,
+    // A closing check's reply that only confirms folds into a harness note.
+    closing: ClosingCheck,
     // The model of the last `Model` row, so a row lands only on a change.
     shown_model: Option<String>,
     // The open user turn's model calls, summed into one footer row when
@@ -1167,7 +1169,7 @@ impl ReplayFolder {
         self.call_titles.clear();
         self.call_commands.clear();
         self.turn_tools.clear();
-        self.after_self_check = false;
+        self.closing = ClosingCheck::default();
         self.shown_model = None;
         self.calls.clear();
     }
@@ -1208,6 +1210,7 @@ impl ReplayFolder {
     /// Fold one event into the accumulator, then flush any tools the event
     /// boundary closes. `push` returns exactly what this appended.
     fn fold_event(&mut self, event: &SessionEvent) {
+        let confirmed = self.closing.read(event);
         match event {
             SessionEvent::Task { text, .. } => {
                 self.flush_tools();
@@ -1252,10 +1255,6 @@ impl ReplayFolder {
                 teumi_types::Role::User if teumi_types::is_plan_note(&message.content) => {}
                 teumi_types::Role::User => {
                     self.flush_tools();
-                    self.after_self_check = message
-                        .content
-                        .trim_start()
-                        .starts_with("Before finishing:");
                     // What a `/subtask` answers is for the user as well.
                     let (note, answer) = match message.content.split_once("\n\n") {
                         Some(parts)
@@ -1277,21 +1276,13 @@ impl ReplayFolder {
                 }
                 teumi_types::Role::Assistant => {
                     self.flush_tools();
-                    // The reply to the self-check is the model confirming,
-                    // not a second answer: a single short line becomes a
-                    // dim harness note. Anything longer (a mismatch found)
-                    // renders as the assistant text it is.
-                    let reply_to_check = std::mem::take(&mut self.after_self_check);
-                    let line = message.content.trim();
-                    if reply_to_check
-                        && message.tool_calls.is_empty()
-                        && !line.is_empty()
-                        && !line.contains('\n')
-                        && line.chars().count() <= 160
-                    {
-                        self.entries.push(TranscriptEntry::User {
-                            text: format!("self-check: {line}"),
-                        });
+                    if confirmed {
+                        let line = message.content.trim();
+                        let text = match line.starts_with("spec check") {
+                            true => line.to_string(),
+                            false => format!("self-check: {line}"),
+                        };
+                        self.entries.push(TranscriptEntry::User { text });
                         return;
                     }
                     self.call_order.clear();
@@ -2842,6 +2833,29 @@ mod harness_note_tests {
         assert!(matches!(
             entries.last(),
             Some(TranscriptEntry::User { text }) if text == "self-check: All requirements verified."
+        ));
+        // The same for the spec check, also when it ran a script first.
+        let mut script = teumi_types::Message::assistant("");
+        script.tool_calls = vec![teumi_types::ToolCall {
+            id: "1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "python3 /tmp/spec.py"}),
+        }];
+        let entries = replay(&[
+            msg(teumi_types::Role::Assistant, "Done: the CLI works."),
+            msg(teumi_types::Role::User, "Spec check: list the rules."),
+            SessionEvent::Message {
+                parent_id: None,
+                message: script,
+            },
+            msg(
+                teumi_types::Role::Assistant,
+                "spec checks: 3 rules, all pass",
+            ),
+        ]);
+        assert!(matches!(
+            entries.last(),
+            Some(TranscriptEntry::User { text }) if text == "spec checks: 3 rules, all pass"
         ));
         // A multi-line reply (a mismatch was found) stays an answer.
         let entries = replay(&[

@@ -37,15 +37,7 @@ impl Scripted {
 
     /// What a one-off job prints on stdout.
     fn job(&self, args: &[&str]) -> String {
-        // The rig's command without its first word, `acp`.
-        let acp = self.command(&[]);
-        let mut command = Command::new(acp.get_program());
-        command.env_clear().current_dir(self.0.path(""));
-        command.envs(acp.get_envs().filter_map(|(k, v)| Some((k, v?))));
-        command.args(MOCK).args(args).stdin(Stdio::null());
-        let out = command.output().unwrap();
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).unwrap()
+        self.0.job(&self.command(&[]), &[&MOCK, args].concat())
     }
 
     fn no_real_model(&self) {
@@ -263,15 +255,6 @@ fn no_real_model_is_asked_beside_a_script() {
     script.no_real_model();
 }
 
-/// The text that the client got since its last prompt, as it came.
-fn said(client: &Client) -> String {
-    let updates = client.others.iter().map(|m| &m["params"]["update"]);
-    let texts = updates.filter(|u| u["sessionUpdate"] == "agent_message_chunk");
-    texts
-        .filter_map(|u| u["content"]["text"].as_str())
-        .collect()
-}
-
 /// A model that runs the same failing test for ever. `docs/CONFIG.md`,
 /// `stuck_check`.
 fn in_circles() -> Value {
@@ -291,7 +274,7 @@ fn a_prompt_that_goes_round_in_circles_ends_with_a_question() {
     let mut client = script.client(&MOCK);
     let (_, stop) = client.prompt("Fix the test", &[]);
     assert_eq!(stop, json!("end_turn"));
-    let said = said(&client);
+    let said = said(&client.others);
     let end = "Which database should the test use?\n\nPaused: the agent went round in circles";
     assert!(said.contains(end), "{said}");
     let (_, stop) = client.prompt("Use the local one", &[]);
@@ -363,15 +346,15 @@ fn a_prompt_that_a_limit_ends_says_so() {
         let (_, stop) = client.prompt("Do the work", &[]);
         assert_eq!(stop, json!("end_turn"));
         let rest = " The work may not be done: write \"go on\" and it continues.";
-        assert_eq!(said(&client), format!("{words}{rest}"));
+        assert_eq!(said(&client.others), format!("{words}{rest}"));
         let (_, stop) = client.prompt("go on", &[]);
         assert_eq!(stop, json!("end_turn"));
-        assert_eq!(said(&client), "Now it is done.");
+        assert_eq!(said(&client.others), "Now it is done.");
     }
     // Limits that are not reached say nothing.
     let mut client = script.client(&[&MOCK[..], &["--max-total-tokens", "9000"]].concat());
     client.prompt("Do the work", &[]);
-    assert_eq!(said(&client), "Step one.Step two.All done.");
+    assert_eq!(said(&client.others), "Step one.Step two.All done.");
     script.no_real_model();
 }
 

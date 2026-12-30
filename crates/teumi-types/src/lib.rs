@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod branch;
 pub mod brand;
+pub mod closing;
 pub mod instances;
 pub mod model_names;
 pub mod remember;

@@ -113,7 +113,8 @@ about again), and commits past the hooks:
 A sub-agent's task is a prompt too: give it a run of its own.
 
 After a run Teumi sometimes asks the model to look over its work. It then says its
-last `text` once more.
+last `text` once more. A client gets a `text` of one short line only once: as an answer
+to that look it says no more than that all is well.
 
 Teumi also notices a model that goes round in circles
 ([`stuck_check`](CONFIG.md#when-the-agent-is-stuck)): a script with the same call and
