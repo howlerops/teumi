@@ -819,7 +819,9 @@ Not fixed, with the reason:
   which could not be confirmed here. The callback listener now also binds
   `[::1]`, which closes the local-listener variant of the issue.
 - Session transcripts are not fsynced on every append (a deliberate
-  throughput trade-off; a crash can lose the last events).
+  throughput trade-off): a crash of Teumi loses nothing by that, a power cut
+  can lose the run in progress. The log is flushed in the background at the
+  end of each run.
 - The Unix-socket and bridge-tunnel outbound queues have no backlog cap
   (only the WebSocket listener does).
 - The spend-capped turn's text is in the final answer but not persisted as
