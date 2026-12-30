@@ -1705,9 +1705,7 @@ impl Engine {
                  check the id against `teumi --resume <id>` of a completed run"
             )));
         }
-        if self.config.resume_from_event.is_none() {
-            self.settle_cut_off_calls(session_id, &mut events).await?;
-        }
+        self.settle_cut_off_calls(session_id, &mut events).await?;
         // Rewind support (C2): when `resume_from_event` is set, events after
         // that index stay in the append-only log but never re-enter context.
         // With `resume_skip_end` only the abandoned range `[cut, end)` is
@@ -1880,8 +1878,8 @@ impl Engine {
 
             // Record the assistant message (text and/or tool calls) before
             // any early exit: the turn is billed, so it must be in the log
-            // even when the spend cap below stops the run. A dangling tool
-            // call left by that stop is pruned on resume.
+            // even when the spend cap below stops the run. A tool call left
+            // by that stop is told as one that changed nothing on resume.
             let assistant = Message {
                 role: Role::Assistant,
                 content: turn.response.text.clone(),
@@ -3369,13 +3367,20 @@ impl Engine {
 
     /// Gives the calls that a crash or a stop cut off a result, so the model
     /// hears of them ([`results_of_cut_off_calls`]). Only for a session with
-    /// no run in it.
+    /// no run in it, and never for what a rewind took back.
     async fn settle_cut_off_calls(
         &self,
         session_id: SessionId,
         events: &mut Vec<SessionEvent>,
     ) -> Result<()> {
-        let cut_off = results_of_cut_off_calls(events);
+        let kept = match self.config.resume_from_event {
+            None => 0,
+            Some(_) => self
+                .config
+                .resume_skip_end
+                .map_or(usize::MAX, |end| end as usize),
+        };
+        let cut_off = results_of_cut_off_calls(events.get(kept..).unwrap_or_default());
         if !cut_off.is_empty() {
             self.store.append_batch(session_id, &cut_off).await?;
             events.extend(cut_off);

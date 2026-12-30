@@ -734,6 +734,79 @@ async fn a_finished_call_is_saved_before_the_next_one_ends() {
     assert!(messages.iter().any(|m| m.content.contains(MAY_HAVE_RUN)));
 }
 
+/// The spend cap stops a run before the calls of its last answer begin.
+#[tokio::test]
+async fn a_call_that_the_spend_cap_stopped_changed_nothing() {
+    let much = Usage {
+        input_tokens: 1_000_000,
+        ..Usage::default()
+    };
+    let turn = tool_call_response("c1", "echo_tool", much);
+    let provider = Arc::new(MockProvider::new().then_response(turn).then_text("on it"));
+    let store = Arc::new(InMemoryStore::new());
+    let mut engine = resume_engine(provider.clone(), Arc::clone(&store));
+    engine.config.max_cost_usd = Some(0.5);
+    engine.config.price_lookup = Some(Arc::new(|_: &str| Some((1.0, 1.0))));
+    let stopped = engine.run_task("go").await.unwrap();
+    assert!(stopped.answer.contains("spend cap"), "{}", stopped.answer);
+
+    engine.config.max_cost_usd = None;
+    let id = store.list().await.unwrap()[0].id;
+    engine.run_task_resuming(id, "keep going").await.unwrap();
+    let messages = &provider.requests()[1].messages;
+    assert_tool_pairs_balanced(messages);
+    let told = messages.iter().find(|m| m.role == Role::Tool).unwrap();
+    assert!(told.content.contains(CHANGED_NOTHING), "{}", told.content);
+}
+
+/// A rewind takes calls back: the model hears nothing of them. What was cut
+/// off in the work after it is told as ever.
+#[tokio::test]
+async fn calls_of_a_rewound_part_are_gone_and_later_ones_are_told() {
+    let store = Arc::new(InMemoryStore::new());
+    let id = store.create_session("rewound").await.unwrap().id;
+    let asks = |call: &str| {
+        let mut message = teumi_core::Message::assistant("");
+        message.tool_calls = vec![ToolCall {
+            id: call.into(),
+            name: "bash".into(),
+            arguments: json!({}),
+        }];
+        SessionEvent::Message {
+            parent_id: None,
+            message,
+        }
+    };
+    let task = |text: &str| SessionEvent::Task {
+        text: text.into(),
+        attachments: Vec::new(),
+    };
+    // The cut is inside the turn: its call stays, without a result.
+    for event in [task("go"), asks("c1"), started("c1"), result("c1", "ran")] {
+        store.append(id, &event).await.unwrap();
+    }
+    let provider = Arc::new(MockProvider::new().then_text("one").then_text("two"));
+    let mut engine = resume_engine(provider.clone(), Arc::clone(&store));
+    engine.config.resume_from_event = Some(3);
+    engine.config.resume_skip_end = Some(4);
+    engine.run_task_resuming(id, "after it").await.unwrap();
+    for event in [asks("c2"), started("c2")] {
+        store.append(id, &event).await.unwrap();
+    }
+    engine.run_task_resuming(id, "and again").await.unwrap();
+
+    let requests = provider.requests();
+    let results = |n: usize| -> Vec<&teumi_core::Message> {
+        let messages = requests[n].messages.iter();
+        messages.filter(|m| m.role == Role::Tool).collect()
+    };
+    assert!(results(0).is_empty(), "{:?}", requests[0].messages);
+    let told = results(1);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].tool_call_id.as_deref(), Some("c2"));
+    assert!(told[0].content.contains(MAY_HAVE_RUN), "{told:?}");
+}
+
 #[tokio::test]
 async fn rewound_range_stays_out_but_later_work_survives_every_resume() {
     // F1: after a rewind at cut C made when the log had E events, a resume
