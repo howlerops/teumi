@@ -75,7 +75,7 @@ fn tried(name: &str) -> Option<&'static str> {
 }
 
 /// Whether the user said no to the call, which is no failure of it.
-fn refused(event: &ToolEvent) -> bool {
+pub(crate) fn refused(event: &ToolEvent) -> bool {
     event.is_error
         && event
             .output
@@ -185,7 +185,8 @@ pub fn step_result(event: &ToolEvent) -> String {
         n => format!("{n} {many}"),
     };
     match kind(&event.name) {
-        Kind::Changed if !event.files.is_empty() => {
+        // A sweep names its files without counting their lines.
+        Kind::Changed if event.files.iter().any(|f| f.added + f.removed > 0) => {
             let (added, removed) = event
                 .files
                 .iter()
@@ -471,6 +472,58 @@ pub fn call_change(tool: &str, args: &serde_json::Value) -> Option<FileChange> {
     })
 }
 
+/// How many files a bash result's change section counts without a name: its
+/// last line, `... 110 more files changed`.
+pub(crate) fn section_more(section: &[&str]) -> u32 {
+    let more = |line: &&str| {
+        let count = line.trim_end().strip_suffix(" more files changed")?;
+        count.strip_prefix("... ")?.parse().ok()
+    };
+    section.iter().rev().find_map(more).unwrap_or(0)
+}
+
+/// The files a `replace` result names (`src/a.rs (3)`, and after the first
+/// ones `255 more file(s): b.rs (1), c.rs (2)`), and how many more its first
+/// line counts. A long result is cut, so there may be some. It counts places
+/// and not lines, so the files come without line counts.
+pub(crate) fn replaced_files(content: &str) -> (Vec<FileChange>, u32) {
+    let mut lines = content.lines();
+    let total = lines.next().and_then(|line| {
+        let rest = line.strip_prefix("replaced ")?;
+        let (_, rest) = rest.split_once(" occurrence(s) in ")?;
+        rest.split_once(" file(s)")?.0.parse::<usize>().ok()
+    });
+    let Some(total) = total else {
+        return (Vec::new(), 0);
+    };
+    let named = |text: &str| {
+        let (path, count) = text.strip_suffix(')')?.rsplit_once(" (")?;
+        count.parse::<u32>().ok()?;
+        Some(path.to_string())
+    };
+    let mut paths: Vec<String> = Vec::new();
+    for line in lines.filter(|line| !line.starts_with("- ") && !line.starts_with("+ ")) {
+        match line.split_once(" more file(s): ") {
+            Some((_, rest)) => paths.extend(rest.split(", ").filter_map(named)),
+            None => paths.extend(named(line)),
+        }
+    }
+    paths.truncate(total);
+    let more = u32::try_from(total - paths.len()).unwrap_or(u32::MAX);
+    let files = paths.into_iter().map(|path| FileChange {
+        path,
+        ..FileChange::default()
+    });
+    (files.collect(), more)
+}
+
+/// A bash call's whole command, where its title is only the start of it.
+pub fn whole_command(name: &str, args: &serde_json::Value) -> Option<String> {
+    let command = args.get("command")?.as_str()?.trim();
+    let cut = name == "bash" && teumi_types::tool_title(name, args).as_deref() != Some(command);
+    (cut && !command.is_empty()).then(|| command.to_string())
+}
+
 /// The files a bash result's change section names, by its `path:line (+1
 /// -1)` headers.
 pub(crate) fn section_changes(section: &[&str]) -> Vec<FileChange> {
@@ -730,6 +783,34 @@ mod tests {
         };
         let files = files_changed([&event]);
         assert_eq!((files.len(), files[0].added, files[0].removed), (1, 4, 2));
+    }
+
+    #[test]
+    fn a_sweep_names_its_files_and_counts_the_ones_it_left_out() {
+        let report = "replaced 7 occurrence(s) in 5 file(s) under src\n\
+            a.rs (3)\na.rs:12\n- old (1)\n+ new (1)\n\
+            a.rs: ... (1 more occurrence(s) not shown)\n\
+            4 more file(s): b (x).rs (1), c.rs (2)\n1 file(s) skipped (binary)";
+        let (files, more) = replaced_files(report);
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!((paths, more), (vec!["a.rs", "b (x).rs", "c.rs"], 2));
+        assert_eq!(
+            replaced_files("dry run: would replace 1 occurrence(s) in 1 file(s)\na.rs (1)").0,
+            []
+        );
+        assert_eq!(
+            section_more(&["a.rs:1 (+1 -0)", "+ x", "... 110 more files changed"]),
+            110
+        );
+        assert_eq!(section_more(&["+ ... 110 more files changed"]), 0);
+    }
+
+    #[test]
+    fn a_command_is_kept_whole_only_where_its_title_is_cut() {
+        let whole = |command: &str| whole_command("bash", &json!({"command": command}));
+        assert_eq!(whole(" cargo test "), None);
+        assert_eq!(whole("cd a\nmake").as_deref(), Some("cd a\nmake"));
+        assert!(whole(&"a".repeat(81)).is_some());
     }
 
     #[test]

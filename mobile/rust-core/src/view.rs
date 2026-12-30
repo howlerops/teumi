@@ -2041,6 +2041,11 @@ pub fn titled(event: &ToolEvent, calls: &BTreeMap<String, ToolCall>) -> ToolEven
             .and_then(|id| calls.get(id))
             .and_then(|call| teumi_view::tool_title(&call.name, &call.arguments));
     }
+    if event.command.is_none() {
+        let call = event.call_id.as_ref().and_then(|id| calls.get(id));
+        event.command =
+            call.and_then(|call| teumi_view::steps::whole_command(&call.name, &call.arguments));
+    }
     event
 }
 

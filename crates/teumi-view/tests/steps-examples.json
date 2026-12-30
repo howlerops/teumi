@@ -1,0 +1,118 @@
+{
+  "about": "Checked by both apps (docs/ux/steps.md). `steps`: a turn's log in short, then what the list shows. `files`: edits, then each file's kind. A log line is [\"say\", words], [\"plan\", [[point, status]…]], [\"tool\", kind, what, status, files?] or [\"helper\", name, status]; `files` is a count of files that call changed.",
+  "steps": [
+    {
+      "name": "the plan names the steps, and what the agent said before each is why",
+      "log": [
+        ["say", "I'll look for the old name first."],
+        ["tool", "search", "modron", "completed"],
+        ["plan", [["Rename the crates", "in_progress"], ["Update the docs", "pending"]]],
+        ["say", "Folders go first, so that later edits have their final paths."],
+        ["tool", "edit", "crates/a.rs", "completed", 3],
+        ["tool", "execute", "cargo test", "completed"]
+      ],
+      "running": true,
+      "want": [
+        { "name": "I'll look for the old name first", "from": "words", "why": "", "state": "done", "looked": "1 search" },
+        { "name": "Rename the crates", "from": "plan", "why": "Folders go first, so that later edits have their final paths.", "state": "working", "changed": 3, "ran": ["cargo test"] },
+        { "name": "Update the docs", "from": "plan", "why": "", "state": "next" }
+      ]
+    },
+    {
+      "name": "a command that failed, was fixed and passed is one row, and its step is done",
+      "log": [
+        ["plan", [["Move the paths", "in_progress"]]],
+        ["tool", "edit", "a.rs", "completed", 1],
+        ["tool", "execute", "cargo test", "failed"],
+        ["tool", "edit", "b.rs", "completed", 1],
+        ["tool", "execute", "cargo  test", "failed"],
+        ["tool", "execute", "cargo test", "completed"],
+        ["plan", [["Move the paths", "completed"]]]
+      ],
+      "running": false,
+      "want": [{ "name": "Move the paths", "from": "plan", "why": "", "state": "done", "changed": 2, "ran": ["cargo test 3 times: 2 failed, last passed"], "notFixed": 0 }]
+    },
+    {
+      "name": "a run that ends in an error leaves the step it was at failed; what comes after never began",
+      "log": [
+        ["plan", [["One", "completed"], ["Two", "in_progress"], ["Three", "pending"]]],
+        ["tool", "execute", "sh install.sh", "failed"]
+      ],
+      "running": false,
+      "ends": "error",
+      "want": [
+        { "name": "One", "from": "plan", "why": "", "state": "done" },
+        { "name": "Two", "from": "plan", "why": "", "state": "failed", "ran": ["sh install.sh failed"], "notFixed": 1 },
+        { "name": "Three", "from": "plan", "why": "", "state": "next" }
+      ]
+    },
+    {
+      "name": "work on an earlier point joins its step, and the list does not grow",
+      "log": [
+        ["plan", [["One", "in_progress"], ["Two", "pending"]]],
+        ["tool", "edit", "a.rs", "completed", 1],
+        ["plan", [["One", "completed"], ["Two", "in_progress"]]],
+        ["tool", "edit", "b.rs", "completed", 1],
+        ["plan", [["One", "in_progress"], ["Two", "pending"]]],
+        ["tool", "edit", "c.rs", "completed", 1]
+      ],
+      "running": true,
+      "want": [
+        { "name": "One", "from": "plan", "why": "", "state": "working", "changed": 2 },
+        { "name": "Two", "from": "plan", "why": "", "state": "done", "changed": 1 }
+      ]
+    },
+    {
+      "name": "no plan: a step begins where the agent speaks, and one without words says what it did",
+      "log": [
+        ["tool", "edit", "a.rs", "completed", 118],
+        ["say", "Now the paths: the old names have to keep working. So every variable goes through one helper."],
+        ["tool", "edit", "b.rs", "completed", 94],
+        ["tool", "execute", "cargo test", "completed"]
+      ],
+      "running": false,
+      "want": [
+        { "name": "Changed 118 files", "from": "did", "why": "", "state": "done", "changed": 118 },
+        { "name": "Now the paths: the old names have to keep working", "from": "words", "why": "So every variable goes through one helper.", "state": "done", "changed": 94, "ran": ["cargo test"] }
+      ]
+    },
+    {
+      "name": "a helper is one row in the step that started it",
+      "log": [
+        ["plan", [["Rename the rest", "in_progress"]]],
+        ["helper", "Rename the mobile app", "completed"],
+        ["helper", "Check the docs", "in_progress"]
+      ],
+      "running": true,
+      "want": [{ "name": "Rename the rest", "from": "plan", "why": "", "state": "working", "helpers": 2 }]
+    }
+  ],
+  "files": [
+    {
+      "name": "eight files or more, and the same words in each: only the rest is to read",
+      "repeat": { "path": "src/f{n}.rs", "count": 8, "old": ["use modron::a;"], "new": ["use teumi::a;"] },
+      "edits": [
+        { "path": "src/more.rs", "old": ["use modron::a;", "let x = 1;"], "new": ["use teumi::a;", "let x = 2;"], "left": { "old": ["let x = 1;"], "new": ["let x = 2;"] } },
+        { "path": "src/wrapped.rs", "old": ["use modron::{a, b};"], "new": ["use teumi::{", "    a,", "    b,", "};"] },
+        { "path": "Cargo.toml", "old": ["name = \"modron\""], "new": ["name = \"teumi\""] },
+        { "path": "crates/cli/Cargo.toml", "old": ["name = \"modron\""], "new": ["name = \"teumi\"", "serde = \"1\""] },
+        { "path": "Cargo.lock", "old": ["name = \"modron\""], "new": ["name = \"teumi\""] },
+        { "path": "docs/new.md", "from": "docs/old.md", "old": [], "new": [] },
+        { "path": "src/gone.rs", "deleted": true, "old": ["use modron::a;"], "new": [] }
+      ],
+      "want": {
+        "read": ["src/more.rs", "crates/cli/Cargo.toml", "src/gone.rs"],
+        "first": ["crates/cli/Cargo.toml", "src/gone.rs"],
+        "moved": ["docs/new.md"],
+        "generated": ["Cargo.lock"],
+        "same": 10
+      }
+    },
+    {
+      "name": "seven files with the same words are not many",
+      "repeat": { "path": "src/f{n}.rs", "count": 7, "old": ["modron"], "new": ["teumi"] },
+      "edits": [],
+      "want": { "read": 7, "first": [], "moved": [], "generated": [], "same": 0 }
+    }
+  ]
+}
