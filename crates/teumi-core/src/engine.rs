@@ -104,7 +104,9 @@ fn call_mutates_files(call: &ToolCall, outcome: &ToolOutcome) -> bool {
             // A command that failed and left no changed-files section did
             // not get far enough to count (the model's own failing
             // ad-hoc script must not cancel a passing check).
+            // A file its heredoc wrote stays written when a later part fails.
             outcome.content.contains("files changed by this command:")
+                || outcome.content.starts_with(WRITE_HINT)
                 || (!outcome.is_error
                     && call
                         .arguments
@@ -161,8 +163,7 @@ pub(crate) fn kind_of(session: SessionId, call: &ToolCall, outcome: &ToolOutcome
         _ => {}
     }
     let changed = match call.name.as_str() {
-        // The file is written even when a command after its heredoc fails.
-        "bash" => call_mutates_files(call, outcome) || outcome.content.starts_with(WRITE_HINT),
+        "bash" => call_mutates_files(call, outcome),
         _ if outcome.is_error => false,
         "write" | "edit" | "edit_lines" | "replace" => call_mutates_files(call, outcome),
         // A tool of an MCP server, a sub-agent: nobody knows.
@@ -4936,9 +4937,17 @@ impl Engine {
                 // heredoc is served the same way.
                 let mut next = call.clone();
                 next.arguments["command"] = serde_json::json!(write.rest);
-                let (after, _) = Box::pin(self.execute_tool(session_id, &next, ctx, false)).await;
+                let (mut after, ran) =
+                    Box::pin(self.execute_tool(session_id, &next, ctx, false)).await;
                 outcome.content = format!("{}\n{}", outcome.content, after.content);
                 outcome.is_error = after.is_error;
+                // How long they took, and that they went to the background,
+                // is what the call is known by; the write took no time.
+                if ran {
+                    let wrote = tool_timing_of(0, call, &outcome).map_or(0, |t| t.wall_us);
+                    add_wall(&mut after, std::time::Duration::from_micros(wrote));
+                    outcome.meta = after.meta;
+                }
                 Served::Done((outcome, true))
             }
             Redirect::Edit => {
@@ -9373,6 +9382,51 @@ mod tests {
             ]
         );
         assert!(out.content.ends_with("bash result"), "{}", out.content);
+
+        // What it is known by is the command's: its time, and its place in
+        // the background. The written file counts even when that part fails.
+        struct Slow;
+        #[async_trait]
+        impl Tool for Slow {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "bash".into(),
+                    description: "slow stand-in".into(),
+                    parameters: json!({"type": "object"}),
+                }
+            }
+            async fn execute(&self, _: serde_json::Value, _: &ToolCtx) -> Result<ToolOutcome> {
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                let mut out = ToolOutcome::err("exit code: 1");
+                out.meta = Some(json!({"job": "bg1", "wait_us": 60_000}));
+                Ok(out)
+            }
+        }
+        let write = RecordingTool {
+            name: "write",
+            log: Arc::default(),
+        };
+        let one = "cat > a.js <<'E'\nx\nE\nnode a.js";
+        let mut turn = call("bash");
+        turn.tool_calls[0].arguments = json!({"command": one});
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(write), Arc::new(Slow)];
+        let engine = engine_over(
+            vec![turn.clone(), text("done")],
+            approve_all_config(),
+            tools,
+        );
+        let id = engine.run_task("go").await.unwrap().session_id;
+        let events = engine.store.load(id).await.unwrap();
+        let out = events.into_iter().find_map(|event| match event {
+            SessionEvent::ToolResult { outcome, .. } => Some(outcome),
+            _ => None,
+        });
+        let out = out.unwrap();
+        let meta = out.meta.as_ref().unwrap();
+        assert!(meta["timing"]["wall_us"].as_u64().unwrap() >= 60_000);
+        assert_eq!(meta["timing"]["wait_us"], 60_000);
+        assert_eq!(meta["job"], "bg1");
+        assert!(out.is_error && call_mutates_files(&turn.tool_calls[0], &out));
 
         // Each part is asked about by itself: a write that is turned down
         // stops the rest.
