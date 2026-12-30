@@ -15,17 +15,17 @@ The first is the harder test, and we didn't write its tasks. Teumi was tuned on 
 
 ### Where it stands
 
-Latest finished comparison, Dec 30, 2026: Teumi 0.1.21 against omp 19.8.2, six tasks, one run each, `claude-opus-5-6` at high effort.
+The last two comparisons, both on Dec 30, 2026, put Teumi next to omp 19.8.2 on the same five tasks, once each time, with
+`claude-opus-5-6` at high effort. Added up over the two:
 
-| | Solved | Old tests broken | Minutes | List price | From cache |
+| | Solved | Runs that broke old tests | Minutes | Of them, not the model | List price |
 |---|---|---|---|---|---|
-| Teumi 0.1.21 | 6 of 6 | 0 | 151 | $23.33 | 96% |
-| omp 19.8.2 | 6 of 6 | 0 | 160 | $24.32 | 95% |
+| Teumi (0.1.21, then `2a985cc`) | 10 of 10 | 0 | 274 | 150 | $43.76 |
+| omp 19.8.2 | 9 of 10 | 1 | 236 | 109 | $46.41 |
 
-**Read it as a tie.** Without vitest, whose minutes mostly measure slow file access, omp leads 110 to 117 minutes. Two days
-earlier Teumi 0.1.20 took 253 minutes and $47.87 on the same six tasks and solved 5.
-
-> **Pending:** a rerun of both on build `2a985cc`, five tasks, started Dec 30. Its results go into "The runs" and "What we changed" below.
+**At least as good and no dearer, but slower: 16% more minutes, and all of them in one task.** In scriggo Teumi ran long test suites more often than omp both
+times, for 40 minutes more in all. The other four tasks together took Teumi 154 minutes and omp 156. The model works equally long in both.
+Two days earlier Teumi 0.1.20 took 218 minutes for these five tasks once, and solved 4.
 
 ### How a run works
 
@@ -55,14 +55,14 @@ python3 evals/deepswe/waits.py  ~/teumi-bench/NAME   # commands of one turn that
 
 ### How to read one
 
-- **Solved** moves slowly: with 6 tasks each, a difference of 3 or fewer can be luck; with 12 tasks, 5 or fewer.
-- **Minutes and price** show a difference sooner, but one run each still swings a lot. omp 19.8.2 took 57.8 minutes on scc, koota, bandit and wasmi
-  in run 1, and 75.2 minutes on the same four, in the same version, in run 5. (The kit changed in between, but not for the Go and Python tasks, and
-  scc and bandit are where most of it came from.) Treat anything under about a third as noise.
+- **Solved** moves slowly: with 5 or 6 tasks each, a difference of 3 or fewer can be luck; with 12 tasks, 5 or fewer.
+- **Minutes and price** show a difference sooner, but one run still swings a lot. Between runs 5 and 6 bandit went from 14.2 to 24.7 minutes for Teumi and
+  from 22.8 to 13.2 for omp, with nothing changed in omp. Over five tasks omp moved by 14% and Teumi by 34%. Don't believe a gap of
+  10 minutes in one task, or of a third in a total, before it shows twice.
 - **Split the minutes before looking for a cause.** Model time, tool time and the rest have different causes and different fixes,
   and the total shows none of them.
-- **List price** is what the tokens would cost on an API key. Teumi doesn't log cache writes, so its price reads a little low: in the
-  latest run about $24.80 instead of $23.33 if all its new input were cache writes.
+- **List price** is what the tokens would cost on an API key. Teumi doesn't log cache writes, so its price reads a little low: in
+  run 5 about $24.80 instead of $23.33 if all its new input were cache writes.
 
 ### The runs
 
@@ -75,18 +75,18 @@ All with `claude-opus-5-6` at high effort, one run per task. Dates are UTC and n
 | 3 | `all-fixes`, Dec 28 | `a1cade6` | 4 | 4 | 106 | $13.97 | Later compaction, fewer repeated checks |
 | 4 | `stuck-fix`, Dec 29 | `eae8e80` | 6 | 3 | 245 | $32.34 | Hung commands handed back |
 | 5 | `teumi-vs-omp`, Dec 30 | 0.1.21 | 6, with omp | 6, omp 6 | 151, omp 160 | $23.33, omp $24.32 | Thinking sent back |
-| 6 | `side-by-side`, Dec 30 | `2a985cc` | 5, with omp | *pending* | *pending* | *pending* | Commands of one turn side by side |
+| 6 | `side-by-side`, Dec 30 | `2a985cc` | 5, with omp | 5, omp 4 | 157, omp 126 | $22.77, omp $23.96 | Commands of one turn side by side |
 
 Minutes on the six tasks that were run again (`no`: not solved, `time`: out of time):
 
-| Task | Teumi 1 | Teumi 2 | Teumi 3 | Teumi 4 | Teumi 5 | omp 1 | omp 5 |
-|---|---|---|---|---|---|---|---|
-| scc (Go) | 30 | 35 | 33 | 34.8 no | 24.2 | 13 | 20.6 |
-| koota (TypeScript) | 32 | 25 | 25 | 34.9 | 15.8 | 13 | 18.4 |
-| bandit (Python) | 26 | 31 no | 18 | 20.1 no | 14.2 | 15 | 22.8 |
-| wasmi (Rust) | 37 | 48 | 31 | 22.5 | 14.9 | 14 | 13.4 |
-| scriggo (Go) | 90 time | | | 90 time | 48.2 | 40 | 35.0 |
-| vitest (TypeScript) | 35 | | | 42.8 | 33.9 | 19 | 49.8 |
+| Task | Teumi 1 | Teumi 2 | Teumi 3 | Teumi 4 | Teumi 5 | Teumi 6 | omp 1 | omp 5 | omp 6 |
+|---|---|---|---|---|---|---|---|---|---|
+| scc (Go) | 30 | 35 | 33 | 34.8 no | 24.2 | 24.7 | 13 | 20.6 | 33.8 no |
+| koota (TypeScript) | 32 | 25 | 25 | 34.9 | 15.8 | 20.1 | 13 | 18.4 | 17.1 |
+| bandit (Python) | 26 | 31 no | 18 | 20.1 no | 14.2 | 24.7 | 15 | 22.8 | 13.2 |
+| wasmi (Rust) | 37 | 48 | 31 | 22.5 | 14.9 | 15.7 | 14 | 13.4 | 17.0 |
+| scriggo (Go) | 90 time | | | 90 time | 48.2 | 71.7 | 40 | 35.0 | 45.0 |
+| vitest (TypeScript) | 35 | | | 42.8 | 33.9 | | 19 | 49.8 | |
 
 Runs 1 to 3 were kept in whole minutes. Bandit in run 2 is worked out from the total. From run 5 on, `node_modules` and `target` are on the
 container's own disk, so minutes of the TypeScript and Rust tasks don't compare directly with runs 1 to 4.
@@ -108,7 +108,15 @@ What each run showed:
    its own test helper had the same name as one in the hidden tests; bandit missed 1 test of 66.
 5. **A tie.** Model time was 64 minutes to 67. All of the thinking in long answers now reached the next step. What was left was tool time:
    scriggo 28 minutes of commands to 15, scc one turn whose commands waited for each other for 4 minutes.
-6. *Pending.*
+6. **Teumi solved more and took longer; the change it was for hardly ran.** Only one turn in five runs had commands side by side, and it saved about 17
+   seconds, so there is no evidence yet that #157 to #159 make runs faster. Real waiting in line was 1.7 minutes, against 8.0 in run 5, because the model happened to
+   ask for fewer long commands in one turn. Model time was level again (66 minutes to 65). Everything else, nearly all of it commands, took 91 minutes to omp's 61:
+   - In scriggo Teumi started the project's full comparison suite, 11 to 12 minutes each time, five times: once before its change, once in the middle, twice near the
+     end and once after its closing check. It then waited about 22 minutes for the last two. omp wrote a small program that compared the old and the new build
+     on the same 2,437 cases in under a minute, and ran that twice.
+   - In bandit Teumi ran tests for 64 to 166 seconds five times, omp twice for 60 or more.
+   - Teumi's first test run in each project took about as long as in run 5, so the computer is probably not the cause.
+   - omp's scc change didn't build once the hidden tests were added. A name clash is likely, as in Teumi's run 4, but the compiler's message wasn't found.
 
 ### What we changed, and whether it helped
 
@@ -116,17 +124,17 @@ What each run showed:
 
 | Change | What led to it | Did a later run show it helped? |
 |---|---|---|
-| Send the model's thinking back with every step (#145, #150, #152) | Run 4: 15% carried on, 182 model minutes to 70 | **Shown, the biggest gain.** Run 5: all of it carried on, 64 model minutes, scriggo from out of time to solved in 48. That this was the cause is inferred: other changes went in too |
-| Compact at 400k tokens, not 144k, on models with room (#145) | Run 1: 16 compactions in 12 runs, omp 0. In 6 of the 10 tasks that compacted, the model said the task's wording was gone or went looking for it | **Shown for price.** No compaction in runs 3 to 5; input not from the cache on four tasks fell from 1,965k to 661k tokens, and the price from $22.11 to $13.97 |
+| Send the model's thinking back with every step (#145, #150, #152) | Run 4: 15% carried on, 182 model minutes to 70 | **Shown, the biggest gain.** Runs 5 and 6: all of it carried on. Run 5: 64 model minutes, scriggo from out of time to solved in 48. That this was the cause is inferred: other changes went in too |
+| Compact at 400k tokens, not 144k, on models with room (#145) | Run 1: 16 compactions in 12 runs, omp 0. In 6 of the 10 tasks that compacted, the model said the task's wording was gone or went looking for it | **Shown for price.** No compaction in runs 3 to 6; input not from the cache on four tasks fell from 1,965k to 661k tokens, and the price from $22.11 to $13.97 |
 | Keep the prompt cache alive through long turns, count from the request's start (#144) | Run 1: 81% from cache to 95%; 9% of the input not from the cache was lost on answers over 5 minutes | Not on its own: run 2 had it and cost the same as run 1 |
 | Room for the summary of a compacted run (#144) | It had 512 tokens, and thinking used them up | **Shown for size:** summaries of 3,470 to 5,188 letters in run 2, 949 to 1,298 before. Effect on the result unknown |
-| Hand a silent, idle command back after 180 s (#145) | Run 3: 600 s on a hung test | **Partly.** No such wait came back in runs 4 and 5. It also hands back healthy silent work in a container, at the cost of a short turn |
+| Hand a silent, idle command back after 180 s (#145) | Run 3: 600 s on a hung test | **Partly.** No such wait came back in runs 4 to 6. It also hands back healthy silent work in a container: in run 6 one suite of 12 minutes took four `wait` calls |
 | No turn or token limit per message (#140) | A scripted 60-step job stopped at 40 turns without a word | Not visible here, because the kit always lifted the limit. It matters in daily use |
-| Checks after the last edit only, and only the tests of the changed code (#145) | Run 3: 9.3 of 10.1 tool minutes were tests | Not shown. In run 5 Teumi still ran more long suites than omp on scriggo |
-| Ask a stuck agent, then stop (#148) | With no turn limit, nothing ended a run that goes in circles | No false alarm in six runs. Not shown to catch a real loop |
-| Run commands of one turn side by side (#157, #159) | Run 5: 8.0 minutes in line (scc 4.1, scriggo 3.4, wasmi 0.5). omp starts all calls of a turn at once | *Pending, run 6.* In scripted turns 10 s became 5 s, and 11 s became 6 s |
+| Checks after the last edit only, and only the tests of the changed code (#145) | Run 3: 9.3 of 10.1 tool minutes were tests | **No.** In runs 5 and 6 Teumi still ran more long suites than omp on scriggo |
+| Ask a stuck agent, then stop (#148) | With no turn limit, nothing ended a run that goes in circles | No false alarm in the eleven runs of 5 and 6. Not shown to catch a real loop |
+| Run commands of one turn side by side (#157, #159) | Run 5: 8.0 minutes in line (scc 4.1, scriggo 3.4, wasmi 0.5). omp starts all calls of a turn at once | **Not shown.** In scripted turns 10 s became 5 s, and 11 s became 6 s. In run 6 it happened once and saved about 17 s; the model marked 2 of 305 calls. No wrong mark |
 | Log the real time of a call that writes a file and then runs commands (#158) | Run 5: 1.2 minutes in wasmi were logged as 0 | Fixes the log, not the speed |
-| Say to look before waiting on a silent build again (#158) | Run 5: four waits of 185 s on hung builds in vitest, at most half of them avoidable (estimate) | Not tested: vitest is not in run 6 |
+| Say to look before waiting on a silent build again (#158) | Run 5: four waits of 185 s on hung builds in vitest, at most half of them avoidable (estimate) | Not tested on a hung build: vitest is not in run 6. On a healthy suite the model waited again without looking |
 | Read the history from the cache when compacting, keep the user's own words (#145) | Run 2: 843k tokens of summary calls with nothing from the cache. Run 1: the lost wording above | Never used since: nothing has compacted |
 | Ask the model to write down what it settles (#152) | Run 4: scriggo planned at length and wrote none of it down | Not measured |
 
@@ -138,23 +146,31 @@ which #136, #141 and #142 fixed.
 
 - **Any command side by side, as omp does:** built and taken out before merging. In one wasmi turn a script swapped the source folder for an old copy to compare
   with, so a test beside it could have tested the wrong code. Instead, only commands that surely write nothing overlap, and a long script when the model marks it `independent`.
-- **Dropping the closing self-check:** it changed nothing in 10 of 10 cases, but it costs seconds, so there is little to gain.
-- **Dropping the shortcuts check:** it costs 3 to 4 turns, and led to a change 7 times out of 7. It stays.
+- **Dropping the closing self-check:** it changed nothing in 12 of 12 cases, but it costs seconds, so there is little to gain.
+- **Dropping the shortcuts check:** it costs 3 to 4 turns, and led to a change in the first 7 cases out of 7. In run 6 it named a harmless line in scriggo, but its
+  request to go over the rest turned up a real bug, for about 14 minutes, most of them a full suite run again. It stays.
 - **Writing tests only when asked, as omp does:** about 2 minutes over five tasks (estimate). The tests are useful to the user. A name clash
   with hidden tests, as in run 4, is a risk of the benchmark and not of daily use.
 - **Handing commands back after 60 s, as omp does:** in run 1 omp then waited 41 times for 40.9 minutes in all, and its model worked in 0.7 of them. There is little to gain.
 - **Fewer turns:** in run 5 scriggo took 62 turns to omp's 48, with the same model time (20.5 and 20.2 minutes).
-- **Scriggo's long test suites:** about 9.5 minutes more than omp in run 5. That Teumi ran more of them is inferred from the numbers. Nothing is changed for it yet.
+
+### Open
+
+- **Long test suites run again and again** are the largest gap left: 13 minutes more commands than omp in run 5 and 27 in run 6, on scriggo alone.
+- **Waiting for a background command** works only as `wait bg1` alone, not with other commands after it, and comes back every 3 minutes when the command is silent.
+- **Side by side** needs several rounds of a task that has long commands in one turn, such as scc, before anyone can say what it is worth.
 
 ### What makes the numbers unreliable
 
-- **One run per task.** The omp example above is a 30% swing in the same version of omp. `--rounds 3` is the cure, at three times the price.
-- **Several changes per run.** Runs 3, 4 and 5 each carried a batch, so no gain belongs to one change for certain.
+- **One run per task.** See bandit above: 74% up for one agent, 42% down for the other, a few hours apart. `--rounds 3` is the cure, at three times the price.
+- **Several changes per run.** Runs 3 to 6 each carried a batch, so no gain belongs to one change for certain.
 - **The folder shared with the container.** On a Mac it is slow for many small files. In run 5 omp waited 44 minutes in vitest for that, and
   Teumi got out of it by copying the project to the container's disk. Leave vitest out when minutes matter.
-- **Other work on the computer.** Two of our runs overlapped another run, and run 5 overlapped indexing and other light work.
+- **Other work on the computer.** Two of our runs overlapped another run, and runs 5 and 6 overlapped indexing and other light work.
 - **The kit itself.** The kit's `python3` caught an agent's hook too and blocked three Claude Code runs. A run that ends within minutes with no new test passed
   is now listed separately. An image download that failed stopped a run; the kit now retries.
+- **Names.** An agent's own test helper can have the name of one in the hidden tests, and then a right change doesn't build. It happened to Teumi in scc in run 4 and
+  probably to omp in run 6.
 - **The logs.** Before #158 some tool time was logged as 0, so Teumi's tool minutes in runs 1 to 5 are a lower bound.
 
 ### The next one
@@ -162,8 +178,9 @@ which #136, #141 and #142 fixed.
 1. Write down what the run should show before it starts, and which number shows it.
 2. Change one thing, or accept that the result won't say which change did it.
 3. Run omp fresh beside it, on the same kit, with nothing else running. Old omp minutes don't carry over.
-4. Read the split from `timing.py` and `waits.py` before the total, then the logs of the worst task.
-5. Add the run to the tables above, also when it shows nothing.
+4. When a change needs a certain situation, such as two long commands in one turn, pick the task that has it and run several rounds of that one. Run 6 shows why.
+5. Read the split from `timing.py` and `waits.py` before the total, then the logs of the worst task.
+6. Add the run to the tables above, also when it shows nothing.
 
 ## Short tasks (Dec 18 to 22, 2026)
 
@@ -418,3 +435,7 @@ Harness overhead per tool call, p50 on a synthetic 50,000-file tree (`teumi benc
     scripts for them;
   - independent reads and edits within a turn run concurrently;
   - file contents are never trimmed, which removed a class of re-reads.
+
+A profile of Dec 30, 2026 (Linux, 4 cores, scripted model) puts this in proportion: a session of 62 turns cost Teumi 3 to 16 seconds of its own time and its commands',
+on projects of 745 to 83,643 files, next to 9 to 20 minutes of model time in a real run. It found no case for a search index, Merkle trees or a
+file watcher: the real runs hardly use the search tool, and git already knows which files changed. #162 has what it did find.
