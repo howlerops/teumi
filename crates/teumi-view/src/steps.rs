@@ -524,6 +524,23 @@ pub fn whole_command(name: &str, args: &serde_json::Value) -> Option<String> {
     (cut && !command.is_empty()).then(|| command.to_string())
 }
 
+/// The names of the helpers a `delegate` call starts, in its order.
+pub fn helpers(name: &str, args: &serde_json::Value) -> Vec<String> {
+    if name != "delegate" {
+        return Vec::new();
+    }
+    let text = |item: &serde_json::Value, key: &str| {
+        let words = item.get(key)?.as_str()?.trim();
+        let line: Vec<&str> = words.lines().next()?.split_whitespace().collect();
+        (!line.is_empty()).then(|| line.join(" "))
+    };
+    let named = |item| text(item, "description").or_else(|| text(item, "task"));
+    match args.get("tasks").and_then(|tasks| tasks.as_array()) {
+        Some(tasks) => tasks.iter().filter_map(named).collect(),
+        None => named(args).into_iter().collect(),
+    }
+}
+
 /// The files a bash result's change section names, by its `path:line (+1
 /// -1)` headers.
 pub(crate) fn section_changes(section: &[&str]) -> Vec<FileChange> {

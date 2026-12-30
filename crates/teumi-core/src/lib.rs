@@ -65,7 +65,7 @@ mod stuck;
 pub mod subagent;
 pub mod team;
 pub mod testing;
-mod turn_changes;
+pub mod turn_changes;
 pub mod workflow;
 pub mod worktree;
 

@@ -1,6 +1,31 @@
 {
-  "about": "Checked by both apps (docs/ux/steps.md). `steps`: a turn's log in short, then what the list shows. `files`: edits, then each file's kind. A log line is [\"say\", words], [\"plan\", [[point, status]…]], [\"tool\", kind, what, status, files?] or [\"helper\", name, status]; `files` is a count of files that call changed.",
+  "about": "Checked by both apps (docs/ux/steps.md). `steps`: a turn's log in short, then what the list shows. `files`: edits, then each file's kind. A log line is [\"say\", words], [\"plan\", [[point, status]…]], [\"tool\", kind, what, status, files?] or [\"helper\", name, status]; `files` is a count of files that call changed. `told`: files as an agent tells them, each with what it held before and after (null: there was no such file; after \"\": it is gone), then what the list comes to. A text may be { lines, line, with }: so many lines of `line` with {n} counted from 1, and those of `with` in place of theirs.",
   "steps": [
+    {
+      "name": "a point the agent can't go on with is the same step, stopped",
+      "log": [
+        ["plan", [["Build", "in_progress"], ["Write it up", "pending"]]],
+        ["tool", "execute", "make", "failed"],
+        ["plan", [["Build (blocked)", "pending"], ["Write it up", "in_progress"]]],
+        ["tool", "edit", "README.md", "completed", 1]
+      ],
+      "running": true,
+      "want": [
+        { "name": "Build", "from": "plan", "why": "", "state": "stopped", "ran": ["make failed"], "notFixed": 1 },
+        { "name": "Write it up", "from": "plan", "why": "", "state": "working", "changed": 1 }
+      ]
+    },
+    {
+      "name": "without a plan, a name that had to be cut leaves the whole of the words as why",
+      "log": [
+        ["say", "Folders and crate names go first, so that every later edit already has its final path."],
+        ["tool", "edit", "a.rs", "completed", 1]
+      ],
+      "running": false,
+      "want": [
+        { "name": "Folders and crate names go first, so that every later edit…", "from": "words", "why": "Folders and crate names go first, so that every later edit already has its final path.", "state": "done", "changed": 1 }
+      ]
+    },
     {
       "name": "the plan names the steps, and what the agent said before each is why",
       "log": [
@@ -113,6 +138,44 @@
       "repeat": { "path": "src/f{n}.rs", "count": 7, "old": ["modron"], "new": ["teumi"] },
       "edits": [],
       "want": { "read": 7, "first": [], "moved": [], "generated": [], "same": 0 }
+    }
+  ],
+  "told": [
+    {
+      "name": "a file that went and the same one that came is one file that moved, and what else changed in it still shows",
+      "told": [
+        {"path": "crates/modron/src/lib.rs", "before": "pub fn one() {}\npub fn two() {}\npub fn three() {}\npub fn four() {}\npub fn five() {}\nuse modron::x;\n", "after": ""},
+        {"path": "crates/teumi/src/lib.rs", "before": null, "after": "pub fn one() {}\npub fn two() {}\npub fn three() {}\npub fn four() {}\npub fn five() {}\nuse modron::x;\n"},
+        {"path": "crates/modron/src/key.rs", "before": "pub fn one() {}\npub fn two() {}\npub fn three() {}\npub fn four() {}\npub fn keep() {}\nuse modron::x;\n", "after": ""},
+        {"path": "crates/teumi/src/key.rs", "before": null, "after": "pub fn uno() {}\npub fn two() {}\npub fn three() {}\npub fn four() {}\nuse modron::x;\n"}
+      ],
+      "want": {"count": 2, "moved": ["crates/teumi/src/lib.rs"], "read": ["crates/teumi/src/key.rs"], "from": {"crates/teumi/src/lib.rs": "crates/modron/src/lib.rs", "crates/teumi/src/key.rs": "crates/modron/src/key.rs"}, "removed": 2}
+    },
+    {
+      "name": "a file that is gone stays gone: a new one that is mostly other text, or a short one that looks alike, is no move",
+      "told": [
+        {"path": "src/auth.rs", "before": "// MIT\nfn check_password(user: &User) -> bool {\n  hash(user) == user.hash\n}\nfn lock_after_five(user: &User) {}\n", "after": ""},
+        {"path": "src/theme.rs", "before": null, "after": "// MIT\nfn colour() -> Rgb {\n  Rgb(1, 2, 3)\n}\nfn dark() -> bool { true }\n"},
+        {"path": "src/old/mod.rs", "before": "pub mod a;\n", "after": ""},
+        {"path": "src/new/index.rs", "before": null, "after": "pub mod a;\n"}
+      ],
+      "want": {"count": 4, "moved": [], "read": ["src/auth.rs", "src/new/index.rs", "src/old/mod.rs", "src/theme.rs"], "first": ["src/auth.rs", "src/old/mod.rs"]}
+    },
+    {
+      "name": "a very long file with the shared change at both ends, and the old name kept on purpose between, only got the shared change",
+      "told": [
+        {"path": "src/f0.rs", "before": "use modron::a;\nlet n = 0;\n", "after": "use teumi::a;\nlet n = 0;\n"},
+        {"path": "src/f1.rs", "before": "use modron::a;\nlet n = 1;\n", "after": "use teumi::a;\nlet n = 1;\n"},
+        {"path": "src/f2.rs", "before": "use modron::a;\nlet n = 2;\n", "after": "use teumi::a;\nlet n = 2;\n"},
+        {"path": "src/f3.rs", "before": "use modron::a;\nlet n = 3;\n", "after": "use teumi::a;\nlet n = 3;\n"},
+        {"path": "src/f4.rs", "before": "use modron::a;\nlet n = 4;\n", "after": "use teumi::a;\nlet n = 4;\n"},
+        {"path": "src/f5.rs", "before": "use modron::a;\nlet n = 5;\n", "after": "use teumi::a;\nlet n = 5;\n"},
+        {"path": "src/f6.rs", "before": "use modron::a;\nlet n = 6;\n", "after": "use teumi::a;\nlet n = 6;\n"},
+        {"path": "src/f7.rs", "before": "use modron::a;\nlet n = 7;\n", "after": "use teumi::a;\nlet n = 7;\n"},
+        {"path": "src/long.rs", "before": {"lines": 1200, "line": "let a{n} = {n};", "with": {"3": "use modron::b;", "600": "// modron stays here", "1190": "use modron::c;"}}, "after": {"lines": 1200, "line": "let a{n} = {n};", "with": {"3": "use teumi::b;", "600": "// modron stays here", "1190": "use teumi::c;\nuse teumi::c;"}}},
+        {"path": "src/longer.rs", "before": {"lines": 1200, "line": "let a{n} = {n};", "with": {"3": "use modron::b;", "600": "// modron stays here", "1190": "use modron::c;"}}, "after": {"lines": 1200, "line": "let a{n} = {n};", "with": {"3": "use teumi::b;", "600": "// modron stays here", "1190": "use teumi::c;"}}}
+      ],
+      "want": {"count": 10, "same": ["src/f0.rs", "src/f1.rs", "src/f2.rs", "src/f3.rs", "src/f4.rs", "src/f5.rs", "src/f6.rs", "src/f7.rs", "src/longer.rs"], "read": ["src/long.rs"]}
     }
   ]
 }

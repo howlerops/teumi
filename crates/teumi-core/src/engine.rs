@@ -2426,14 +2426,12 @@ impl Engine {
         };
         for text in inbox.drain() {
             let text = self.expand_command(&text).await.unwrap_or(text);
+            let said = SessionEvent::Task {
+                text: text.clone(),
+                attachments: Vec::new(),
+            };
             self.store
-                .append(
-                    session_id,
-                    &SessionEvent::Task {
-                        text: text.clone(),
-                        attachments: Vec::new(),
-                    },
-                )
+                .append_batch(session_id, &[said, SessionEvent::Steered {}])
                 .await?;
             state.transcript.push(Message::user(text));
         }
@@ -7074,6 +7072,7 @@ fn events_to_messages<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
             // and so is what a run changed.
             SessionEvent::Progress { .. }
             | SessionEvent::ToolStarted { .. }
+            | SessionEvent::Steered {}
             | SessionEvent::Changes { .. } => {}
             // Already applied to the results (`context_use::without_dropped`).
             SessionEvent::OutputDropped { .. } => {}
@@ -7671,9 +7670,12 @@ mod tests {
         assert!(matches!(second[pos].role, Role::User));
         assert!(matches!(second[pos - 1].role, Role::Tool));
         let events = engine.store.load(summary.session_id).await.unwrap();
-        assert!(events.iter().any(
-            |e| matches!(e, SessionEvent::Task { text, .. } if text == "also check the logs")
-        ));
+        // And the log says that it started no turn of its own.
+        assert!(events.windows(2).any(|pair| matches!(
+            pair,
+            [SessionEvent::Task { text, .. }, SessionEvent::Steered {}]
+                if text == "also check the logs"
+        )));
     }
 
     #[tokio::test]

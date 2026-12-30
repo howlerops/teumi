@@ -9,7 +9,7 @@
 //! (against `HEAD`, which equals what was on disk while the path was clean)
 //! and every already-dirty path whose content moved (against the kept
 //! copy), so only what the command did is shown. An already-dirty path
-//! whose content was too much to keep is left out.
+//! whose content was too much to keep is named without its lines.
 //!
 //! The section goes into the bash result above its `exit code` line:
 //!
@@ -50,16 +50,28 @@ const GIT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// take before the section is left out. Every step in it has its own limit;
 /// this one is for a drive that does not answer.
 pub const LOOK_LIMIT: Duration = Duration::from_secs(10);
-/// The whole after-the-command comparison stops reading files past this.
+/// The whole after-the-command comparison stops reading files past this; the
+/// rest are named without what they held.
 const COMPARE_BUDGET: Duration = Duration::from_millis(2500);
+/// What the files of one command held is kept up to this, in all: it goes into
+/// the session's log. The rest are named without it.
+const MAX_KEPT_BYTES: usize = 16 * 1024 * 1024;
+/// How many files are asked of git at a time.
+const GIT_AT_ONCE: usize = 8;
 /// Content kept, in all, for paths that were already dirty.
-const MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 /// A shown line is cut to this many characters.
 const MAX_LINE_CHARS: usize = 160;
 
-/// What an already-dirty path held before the command: `None` when it was
-/// not kept (over the byte budget), `Some(None)` when the file was absent.
-type Kept = Option<Option<Vec<u8>>>;
+/// What an already-dirty path held before the command.
+enum Kept {
+    /// Its content; `None` when there was no such file.
+    Content(Option<Vec<u8>>),
+    /// Over the byte budget: its size and time say whether it changed.
+    Stamp(Stamp),
+}
+
+type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
 
 /// The state of the work tree before a command.
 pub struct Snapshot {
@@ -195,23 +207,35 @@ impl Snapshot {
                 // and paths that were put back (clean now).
                 let candidates: BTreeSet<&String> =
                     dirty_after.iter().chain(dirty_before.keys()).collect();
-                let started = Instant::now();
+                let commit = clean_at.unwrap_or("HEAD");
+                let clean = candidates.iter().map(|rel| rel.as_str());
+                let clean: Vec<&str> = clean
+                    .filter(|rel| !dirty_before.contains_key(*rel))
+                    .filter(|rel| !done.contains(&root.join(rel)))
+                    .collect();
+                let mut held = git_contents(root, commit, &clean);
                 for rel in candidates {
-                    if started.elapsed() > COMPARE_BUDGET {
-                        break;
-                    }
                     let path = root.join(rel);
                     if done.contains(&path) || !inside(&self.working_dir, &path) {
                         continue;
                     }
                     let (before, known) = match dirty_before.get(rel) {
-                        Some(Some(content)) => (content.clone(), true),
-                        // Dirty before and not kept: unknown, left out.
-                        Some(None) => continue,
-                        None => (
-                            git_content(root, clean_at.unwrap_or("HEAD"), rel),
-                            clean_at.is_some(),
-                        ),
+                        Some(Kept::Content(content)) => (content.clone(), true),
+                        Some(Kept::Stamp(was)) => {
+                            if *was != stamp(&path) {
+                                files.push(FileChange::unread(path));
+                            }
+                            continue;
+                        }
+                        None => match held.remove(rel.as_str()) {
+                            Some(content) => (content, clean_at.is_some()),
+                            // It was clean and is not: it changed, and there
+                            // was no time to say from what.
+                            None => {
+                                files.push(FileChange::unread(path));
+                                continue;
+                            }
+                        },
                     };
                     let after = read_small(&path);
                     if before != after {
@@ -232,6 +256,15 @@ impl Snapshot {
         }
         let mut prior: Vec<PriorFile> = files.iter().map(FileChange::prior).collect();
         prior.extend(self.committed(&files));
+        let mut room = MAX_KEPT_BYTES;
+        for file in &mut prior {
+            if let Before::Content(bytes) = &file.before {
+                match room.checked_sub(bytes.len()) {
+                    Some(left) => room = left,
+                    None => file.before = Before::Unknown,
+                }
+            }
+        }
         if files.is_empty() {
             return Changes {
                 section: None,
@@ -416,12 +449,18 @@ fn changes_since(
     let mut changes = Vec::new();
     let mut made = Made::default();
     touched.retain(|rel| !made.by_a_tool(root, rel) || git_content(root, "HEAD", rel).is_some());
-    for rel in touched.into_iter().take(MAX_NAMED * 2) {
-        let path = root.join(&rel);
-        if done.contains(&path) || !inside(working_dir, &path) {
+    touched.retain(|rel| {
+        let path = root.join(rel);
+        !done.contains(&path) && inside(working_dir, &path)
+    });
+    let asked: Vec<&str> = touched.iter().map(String::as_str).collect();
+    let mut held = git_contents(root, "HEAD", &asked);
+    for rel in &touched {
+        let path = root.join(rel);
+        let Some(before) = held.remove(rel.as_str()) else {
+            changes.push(FileChange::unread(path));
             continue;
-        }
-        let before = git_content(root, "HEAD", &rel);
+        };
         let after = read_small(&path);
         if before != after {
             changes.push(FileChange {
@@ -445,6 +484,16 @@ struct FileChange {
 }
 
 impl FileChange {
+    /// One that changed, with no word on how.
+    fn unread(path: PathBuf) -> Self {
+        Self {
+            path,
+            before: None,
+            after: None,
+            known: false,
+        }
+    }
+
     /// The change as `/rewind` needs it.
     fn prior(&self) -> PriorFile {
         let before = match &self.before {
@@ -469,7 +518,8 @@ impl FileChange {
         };
         match (&self.before, &self.after) {
             (Some(_), None) => return vec![format!("{rel} (deleted)")],
-            (None, None) => return Vec::new(),
+            // Only an unread one has neither.
+            (None, None) => return vec![format!("{rel} (changed)")],
             _ => {}
         }
         let too_big =
@@ -673,16 +723,25 @@ fn shown(prefix: &str, line: &str) -> String {
 fn keep(path: &Path, budget: &mut usize) -> Kept {
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_file() => {
-            let content = read_small(path)?;
-            if content.len() > *budget {
-                return None;
+            let size = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+            let content = (size.min(MAX_FILE_BYTES as usize) <= *budget).then(|| read_small(path));
+            match content.flatten() {
+                Some(content) => {
+                    *budget = budget.saturating_sub(content.len());
+                    Kept::Content(Some(content))
+                }
+                None => Kept::Stamp(stamp(path)),
             }
-            *budget -= content.len();
-            Some(Some(content))
         }
         // Absent (or not a regular file): nothing to keep, nothing to fear.
-        _ => Some(None),
+        _ => Kept::Content(None),
     }
+}
+
+/// A file's size and when it was written; `None` when there is none.
+fn stamp(path: &Path) -> Stamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
 }
 
 /// A regular file's bytes; `None` when absent. A file past the diff limit
@@ -714,7 +773,7 @@ fn read_small(path: &Path) -> Option<Vec<u8>> {
 /// The caller blocks on the pipe (no polling sleep, which cost up to 5 ms
 /// per call); a watchdog thread kills `git` if it outlives [`GIT_TIMEOUT`].
 #[cfg(unix)]
-fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+fn git_fed(dir: &Path, args: &[&str], input: Vec<u8>) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::sync::mpsc;
     let mut child = Command::new("git")
@@ -722,11 +781,12 @@ fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
         .arg(dir)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
+        .stdin(feed(&input))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    fed(&mut child, input);
     let pid = child.id() as i32;
     let (done, waiting) = mpsc::channel::<()>();
     let reaped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -753,17 +813,18 @@ fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
 }
 
 #[cfg(not(unix))]
-fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+fn git_fed(dir: &Path, args: &[&str], input: Vec<u8>) -> Option<Vec<u8>> {
     let mut child = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
+        .stdin(feed(&input))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    fed(&mut child, input);
     let mut stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         use std::io::Read;
@@ -786,6 +847,29 @@ fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
                 return None;
             }
         }
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    git_fed(dir, args, Vec::new())
+}
+
+/// Where `git` reads from when it is given `input`.
+fn feed(input: &[u8]) -> Stdio {
+    match input {
+        [] => Stdio::null(),
+        _ => Stdio::piped(),
+    }
+}
+
+/// Writes `input` beside the reading of what `git` answers: neither waits for
+/// the other.
+fn fed(child: &mut std::process::Child, input: Vec<u8>) {
+    use std::io::Write;
+    if let Some(mut stdin) = child.stdin.take() {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
     }
 }
 
@@ -870,21 +954,205 @@ impl Made {
 /// the commit does not have it.
 fn git_content(root: &Path, commit: &str, rel: &str) -> Option<Vec<u8>> {
     let spec = format!("{commit}:{rel}");
-    let bytes = git(root, &["cat-file", "--filters", &spec])?;
+    git(root, &["cat-file", "--filters", &spec]).map(first_of)
+}
+
+/// The same shape as [`read_small`] for a large file, so that it compares as
+/// changed rather than equal.
+fn first_of(mut bytes: Vec<u8>) -> Vec<u8> {
     if bytes.len() as u64 >= MAX_FILE_BYTES {
-        // Keep the same shape as `read_small` so a large file compares
-        // as changed rather than equal.
-        let mut bytes = bytes;
         bytes.truncate(MAX_FILE_BYTES as usize);
         bytes.extend(b"head".iter());
-        return Some(bytes);
     }
-    Some(bytes)
+    bytes
+}
+
+/// [`git_content`] of many files. Those that git gives back as it has them are
+/// asked for in one go; for the rest, several at a time, as long as
+/// [`COMPARE_BUDGET`] lasts. One that is not here was not asked for.
+fn git_contents<'a>(
+    root: &Path,
+    commit: &str,
+    rels: &[&'a str],
+) -> HashMap<&'a str, Option<Vec<u8>>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let started = Instant::now();
+    let mut out = match rels.len() {
+        0..=2 => HashMap::new(),
+        _ => plain_contents(root, commit, rels),
+    };
+    let rels: Vec<&str> = rels
+        .iter()
+        .copied()
+        .filter(|rel| !out.contains_key(rel))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let ask = || {
+        let mut out = Vec::new();
+        while started.elapsed() < COMPARE_BUDGET {
+            let Some(rel) = rels.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                break;
+            };
+            out.push((*rel, git_content(root, commit, rel)));
+        }
+        out
+    };
+    if rels.len() <= 2 {
+        out.extend(ask());
+        return out;
+    }
+    std::thread::scope(|scope| {
+        let ask = &ask;
+        let asked: Vec<_> = (0..rels.len().min(GIT_AT_ONCE))
+            .map(|_| scope.spawn(ask))
+            .collect();
+        let answers = asked.into_iter().filter_map(|asks| asks.join().ok());
+        out.extend(answers.flatten());
+    });
+    out
+}
+
+/// The files of `rels` that stand in a checkout just as git has them, from one
+/// `git cat-file`. Its batch can't say how long a file is that a filter or
+/// another line ending makes longer, so those are not among them.
+fn plain_contents<'a>(
+    root: &Path,
+    commit: &str,
+    rels: &[&'a str],
+) -> HashMap<&'a str, Option<Vec<u8>>> {
+    const CHANGES: [&str; 5] = ["text", "eol", "filter", "ident", "working-tree-encoding"];
+    let mut out = HashMap::new();
+    let set = |name: &str| git(root, &["config", "--get", name]).unwrap_or_default();
+    let is = |name: &str, value: &str| {
+        String::from_utf8_lossy(&set(name))
+            .trim()
+            .eq_ignore_ascii_case(value)
+    };
+    if is("core.autocrlf", "true") || is("core.eol", "crlf") {
+        return out;
+    }
+    let names: Vec<u8> = rels.iter().flat_map(|rel| rel.bytes().chain([0])).collect();
+    let args = [&["check-attr", "-z", "--stdin"], &CHANGES[..]].concat();
+    let Some(told) = git_fed(root, &args, names) else {
+        return out;
+    };
+    // `path`, `attribute`, `value`, each closed by a zero.
+    let told: Vec<&[u8]> = told.split(|byte| *byte == 0).collect();
+    let changed: HashSet<&[u8]> = told
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|part| part[2] != b"unspecified" && part[2] != b"unset")
+        .map(|part| part[0])
+        .collect();
+    let plain = |rel: &&&str| !changed.contains(rel.as_bytes()) && !rel.contains('\n');
+    let plain: Vec<&str> = rels.iter().filter(plain).copied().collect();
+    if plain.is_empty() {
+        return out;
+    }
+    let specs: String = plain
+        .iter()
+        .map(|rel| format!("{commit}:{rel}\n"))
+        .collect();
+    let args = ["cat-file", "--batch=%(objecttype) %(objectsize)"];
+    let answer = git_fed(root, &args, specs.into_bytes()).unwrap_or_default();
+    let mut rest = answer.as_slice();
+    for rel in plain {
+        // `blob 12`, the bytes and a line break; or that it is missing.
+        let Some(end) = rest.iter().position(|byte| *byte == b'\n') else {
+            break;
+        };
+        let head = String::from_utf8_lossy(&rest[..end]).into_owned();
+        rest = &rest[end + 1..];
+        let Some(size) = head
+            .strip_prefix("blob ")
+            .and_then(|size| size.parse().ok())
+        else {
+            if head.ends_with(" missing") {
+                out.insert(rel, None);
+                continue;
+            }
+            break;
+        };
+        let Some((bytes, after)) = rest.split_at_checked(size) else {
+            break;
+        };
+        out.insert(rel, Some(first_of(bytes.to_vec())));
+        rest = after.get(1..).unwrap_or_default();
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_that_git_checks_out_in_another_form_compare_in_that_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let files = "printf '*.win eol=crlf\\n' > .gitattributes; \
+                     for n in 1 2 3; do printf 'a\\n' > $n.txt; printf 'a\\r\\n' > $n.win; done; \
+                     printf 'b' > 'a name.txt'";
+        git_tree(&root, files);
+        let rels = ["1.txt", "2.win", "a name.txt", "none.txt", "3.txt", "1.win"];
+        let held = git_contents(&root, "HEAD", &rels);
+        let text = |rel: &str| {
+            let bytes = held[rel].clone();
+            bytes.map(|bytes| String::from_utf8(bytes).unwrap())
+        };
+        assert_eq!(text("1.txt").as_deref(), Some("a\n"));
+        assert_eq!(text("3.txt").as_deref(), Some("a\n"));
+        assert_eq!(text("a name.txt").as_deref(), Some("b"));
+        assert_eq!(text("none.txt"), None);
+        assert_eq!(text("2.win").as_deref(), Some("a\r\n"));
+        assert_eq!(text("1.win").as_deref(), Some("a\r\n"));
+        let plain = plain_contents(&root, "HEAD", &rels);
+        assert_eq!(
+            plain.len(),
+            4,
+            "only the two others are asked for one by one"
+        );
+    }
+
+    #[test]
+    fn a_dirty_file_too_big_to_keep_is_named_when_a_command_changes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "one").unwrap();
+        let mut budget = 2;
+        let Kept::Stamp(was) = keep(&path, &mut budget) else {
+            panic!("there was no room for it");
+        };
+        assert_eq!(was, stamp(&path));
+        std::fs::write(&path, "three").unwrap();
+        assert_ne!(was, stamp(&path));
+        assert!(matches!(keep(&path, &mut 5), Kept::Content(Some(_))));
+    }
+
+    #[test]
+    fn a_command_that_changes_hundreds_of_files_names_every_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git_tree(&root, "for n in $(seq 1 300); do echo old > f$n.txt; done");
+        let command = "for f in *.txt; do echo new > $f; done; echo x > more.md";
+        let snap = Snapshot::take(command, &root);
+        run(&root, command);
+        let changes = snap.changes();
+        assert_eq!(changes.files.len(), 301);
+        let held = |name: &str| {
+            let of = changes.files.iter().find(|f| f.path.ends_with(name));
+            of.map(|file| &file.before)
+        };
+        assert!(matches!(held("more.md"), Some(Before::Absent)));
+        // On a busy machine the time may run out, but no name is lost.
+        assert!(matches!(
+            held("f1.txt"),
+            Some(Before::Content(_) | Before::Unknown)
+        ));
+        let section = changes.section.unwrap();
+        assert!(section.ends_with("... 293 more files changed"), "{section}");
+    }
 
     fn run(dir: &Path, command: &str) {
         let status = Command::new("sh")

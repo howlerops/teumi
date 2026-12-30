@@ -428,6 +428,9 @@ pub enum SessionEvent {
     ToolStarted {
         call_id: String,
     },
+    /// The `Task` right before came while the run was at work, and the run
+    /// took it along (additive): it goes on with the turn and starts none.
+    Steered {},
     ModelSelected {
         model: String,
         reason: String,

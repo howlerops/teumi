@@ -2017,6 +2017,7 @@ pub fn style_of(entry: &TranscriptEntry) -> Style {
         }
         TranscriptEntry::Model { .. }
         | TranscriptEntry::Note { .. }
+        | TranscriptEntry::Steered
         | TranscriptEntry::Changes { .. }
         | TranscriptEntry::Usage { .. }
         | TranscriptEntry::Compaction { .. } => Style::Meta,

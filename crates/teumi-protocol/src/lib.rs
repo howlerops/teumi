@@ -791,6 +791,38 @@ pub enum Payload {
         count: u64,
         events: Vec<SessionEvent>,
     },
+    /// Ask what each step of a turn changed, and the session as a whole.
+    /// `turn` is the id of any tool call of that turn, absent for the newest
+    /// that has one. Answered by `work`. Clients send it while their list of
+    /// steps shows, when a step changed files and when the turn is over.
+    WorkReq {
+        session_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<String>,
+    },
+    /// The reply to `work_req`, from what the log keeps for a rewind and the
+    /// files as they are now. `turn` is as asked. UI effect (every client):
+    /// the lists of files say what to read and what only got the change that
+    /// many files got. Until it is there they have the names and counts of
+    /// the calls.
+    Work {
+        session_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<String>,
+        work: Box<teumi_view::filekinds::Work>,
+    },
+    /// Ask for the changed lines of one file that `work` lists, from the
+    /// session's first change of it to now. Answered by `work_file`.
+    WorkFileReq { session_id: Uuid, path: String },
+    /// The reply to `work_file_req`. UI effect (every client): the file's
+    /// page shows them. `more` lines are left out at the end.
+    WorkFile {
+        session_id: Uuid,
+        file: teumi_view::filekinds::WorkFile,
+        lines: Vec<teumi_view::filekinds::WorkLine>,
+        #[serde(default)]
+        more: u32,
+    },
     /// Ask where a session can go back to, answered by `rewind_points`.
     /// Clients send it when the `/rewind` screen opens.
     RewindPointsReq { session_id: Uuid },

@@ -284,6 +284,21 @@ fn unknown(what: &str) -> String {
     format!("git knows no branch, commit or range `{what}` here")
 }
 
+/// What git shows as changed below `dir` against its last commit, as paths
+/// from `dir`: a folder that git does not know yet is one, with a `/` at its
+/// end. Empty where there is no repository.
+pub async fn uncommitted(dir: &Path) -> Vec<String> {
+    let args = ["status", "--porcelain", "-z", "--no-renames", "--", "."];
+    let prefix = line(dir, &["rev-parse", "--show-prefix"]).await;
+    let status = run(git(dir).arg("--no-optional-locks").args(args)).await;
+    let (prefix, status) = (prefix.unwrap_or_default(), status.unwrap_or_default());
+    status
+        .split('\0')
+        .filter_map(|entry| Some(entry.get(3..)?.strip_prefix(prefix.trim())?.to_string()))
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
 fn git(dir: &Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("git");
     command.current_dir(dir);
