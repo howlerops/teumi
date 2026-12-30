@@ -179,6 +179,22 @@ pub fn pid(session: SessionId, id: &str) -> Option<u32> {
     entry.pid.filter(|_| entry.job.state == JobState::Running)
 }
 
+/// The longest that `command` took to run to its end in `session` so far.
+pub fn took_before(session: SessionId, command: &str) -> Option<std::time::Duration> {
+    list(session)
+        .iter()
+        .filter(|job| job.command == command)
+        .filter(|job| matches!(job.state, JobState::Exited { code: Some(_) }))
+        .map(ran)
+        .max()
+}
+
+/// How long a command ran, or has been running.
+pub fn ran(job: &BackgroundJob) -> std::time::Duration {
+    let until = job.ended_unix.unwrap_or_else(now_unix);
+    std::time::Duration::from_secs(until.saturating_sub(job.started_unix))
+}
+
 /// `session`'s commands that still run.
 pub fn running(session: SessionId) -> Vec<BackgroundJob> {
     let mut all = list(session);
@@ -325,10 +341,7 @@ fn notice(job: &BackgroundJob) -> JobNotice {
         JobState::Exited { code: None } => "ended by a signal".to_string(),
         JobState::Stopped => "stopped by the user".to_string(),
     };
-    let secs = job
-        .ended_unix
-        .unwrap_or(job.started_unix)
-        .saturating_sub(job.started_unix);
+    let secs = ran(job).as_secs();
     let (tail, cut) = log_tail(std::path::Path::new(&job.log), NOTICE_TAIL_BYTES);
     let output = match (tail.trim().is_empty(), cut) {
         (true, _) => "No output.".to_string(),
