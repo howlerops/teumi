@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use teumi_core::hooks::scrub_std_command;
@@ -272,8 +272,8 @@ pub fn server_for(lang: &str, root: &Path) -> Option<Arc<LspServer>> {
 }
 
 impl LspServer {
-    /// Spawn + initialize. Synchronous by design: called from spawn_blocking
-    /// (edit tools run it inline; the write is local and fast).
+    /// Spawn + initialize. Synchronous by design: the outbox's own thread
+    /// calls it, so no tool waits for it.
     pub fn spawn(lang: &'static str, bin: &str, args: &[&str], root: &Path) -> Option<LspServer> {
         Self::spawn_with_timeout(lang, bin, args, root, INIT_TIMEOUT)
     }
@@ -421,14 +421,78 @@ impl LspServer {
     }
 }
 
+/// A file's new content on its way to a language server.
+struct Written {
+    lang: &'static str,
+    path: PathBuf,
+    text: String,
+    root: PathBuf,
+}
+
+/// The writes that wait for a language server, and the thread that hands them
+/// over. Starting a server takes from a tenth of a second to many seconds, and
+/// an edit has no use for its answer: only `diagnostics` reads it.
+struct Outbox {
+    queue: mpsc::Sender<Written>,
+    /// Writes queued and not handed over yet.
+    waiting: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Outbox {
+    /// Hands each write to `deliver`, one at a time and in order.
+    fn new(deliver: impl Fn(Written) + Send + 'static) -> Self {
+        let (queue, writes) = mpsc::channel::<Written>();
+        let waiting = Arc::new((Mutex::new(0), Condvar::new()));
+        let left = Arc::clone(&waiting);
+        std::thread::spawn(move || {
+            for write in writes {
+                deliver(write);
+                *left.0.lock().unwrap() -= 1;
+                left.1.notify_all();
+            }
+        });
+        Self { queue, waiting }
+    }
+
+    fn push(&self, write: Written) {
+        *self.waiting.0.lock().unwrap() += 1;
+        if self.queue.send(write).is_err() {
+            *self.waiting.0.lock().unwrap() -= 1;
+        }
+    }
+
+    /// Returns once every write so far is handed over, or after `limit`.
+    fn wait_empty(&self, limit: Duration) {
+        let left = self.waiting.0.lock().unwrap();
+        let _ = self
+            .waiting
+            .1
+            .wait_timeout_while(left, limit, |left| *left > 0);
+    }
+}
+
+fn outbox() -> &'static Outbox {
+    static OUTBOX: OnceLock<Outbox> = OnceLock::new();
+    OUTBOX.get_or_init(|| {
+        Outbox::new(|write| {
+            if let Some(server) = server_for(write.lang, &write.root) {
+                server.did_write(&write.path, &write.text);
+            }
+        })
+    })
+}
+
 /// Notify the right server (if any) for workspace `root` that `path` now
-/// contains `text`. Called by edit/write after a successful write. Cheap:
-/// local pipe write.
+/// contains `text`. Called by edit/write after a successful write. Returns at
+/// once: the server is started, and told, in the background.
 pub fn did_write(path: &Path, text: &str, root: &Path) {
     if let Some(lang) = language_for(path) {
-        if let Some(server) = server_for(lang, root) {
-            server.did_write(path, text);
-        }
+        outbox().push(Written {
+            lang,
+            path: path.to_path_buf(),
+            text: text.to_string(),
+            root: root.to_path_buf(),
+        });
     }
 }
 
@@ -443,9 +507,19 @@ pub fn collect() -> Vec<Diag> {
         .collect()
 }
 
+/// Whether any language server runs.
+fn any_server() -> bool {
+    servers().lock().unwrap().values().any(Option::is_some)
+}
+
 /// Wait up to `ms` for at least one diagnostics entry for `uri_hint`
-/// (any update counts), then return everything.
+/// (any update counts), then return everything. The time counts from when the
+/// servers have every write; with no server there is nothing to wait for.
 pub fn wait_diagnostics(ms: u64, uri_contains: &str) -> Vec<Diag> {
+    outbox().wait_empty(PROBE_TIMEOUT + INIT_TIMEOUT);
+    if !any_server() {
+        return Vec::new();
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
     loop {
         let diags = collect();
@@ -770,8 +844,50 @@ while True:
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    /// A server that is slow to start must not hold up the edit, and
+    /// `diagnostics` must still see every write, in order.
+    #[test]
+    fn writes_queue_in_order_and_do_not_wait_for_a_slow_server() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&seen);
+        let (ready, server) = mpsc::channel::<()>();
+        let outbox = Outbox::new(move |write| {
+            let _ = server.recv_timeout(Duration::from_secs(30));
+            told.lock().unwrap().push(write.text);
+        });
+        for text in ["one", "two"] {
+            outbox.push(Written {
+                lang: "rust",
+                path: "a.rs".into(),
+                text: text.into(),
+                root: "/p".into(),
+            });
+        }
+        outbox.wait_empty(Duration::from_millis(1));
+        assert!(seen.lock().unwrap().is_empty(), "nothing waited for it");
+        ready.send(()).unwrap();
+        ready.send(()).unwrap();
+        outbox.wait_empty(Duration::from_secs(30));
+        assert_eq!(*seen.lock().unwrap(), ["one", "two"]);
+    }
+
+    #[test]
+    fn with_no_server_there_is_nothing_to_wait_for() {
+        let _alone = REGISTRY.lock();
+        // The other test's servers stay in the registry.
+        if !any_server() {
+            let start = Instant::now();
+            wait_diagnostics(60_000, "");
+            assert!(start.elapsed() < Duration::from_secs(30));
+        }
+    }
+
+    /// The tests that use the process-wide registry take turns.
+    static REGISTRY: Mutex<()> = Mutex::new(());
+
     #[test]
     fn registry_keys_servers_by_root_and_caches_failures() {
+        let _alone = REGISTRY.lock();
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
         let script = write_fake_server(a.path());

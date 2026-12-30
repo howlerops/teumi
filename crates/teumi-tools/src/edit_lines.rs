@@ -263,13 +263,7 @@ impl Tool for EditLinesTool {
         }
         // Live LSP (Phase 14), as in `edit`: skipped while the sandbox is on.
         if matches!(ctx.sandbox, teumi_core::SandboxPolicy::Off) {
-            let updated_owned = updated.clone();
-            let lsp_path = path.clone();
-            let lsp_root = ctx.working_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::lsp::did_write(&lsp_path, &updated_owned, &lsp_root)
-            })
-            .await;
+            crate::lsp::did_write(&path, &updated, &ctx.working_dir);
         }
         let old_lines: Vec<&str> = pieces[start - 1..end]
             .iter()

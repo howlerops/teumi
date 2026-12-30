@@ -126,7 +126,12 @@ impl Tool for WriteTool {
             {
                 Ok(mut file) => {
                     use tokio::io::AsyncWriteExt as _;
-                    if let Err(e) = file.write_all(content.as_bytes()).await {
+                    let mut written = file.write_all(content.as_bytes()).await;
+                    if written.is_ok() {
+                        // The bytes, and a full disk, show only now.
+                        written = file.flush().await;
+                    }
+                    if let Err(e) = written {
                         return Ok(tool_err(
                             NAME,
                             format!("cannot write {}: {e}", path.display()),
@@ -170,13 +175,7 @@ impl Tool for WriteTool {
         // D6: language servers run repo code outside the sandbox, so they
         // are not started while one is active.
         if matches!(ctx.sandbox, teumi_core::SandboxPolicy::Off) {
-            let lsp_path = path.clone();
-            let lsp_content = content.to_string();
-            let lsp_root = ctx.working_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::lsp::did_write(&lsp_path, &lsp_content, &lsp_root)
-            })
-            .await;
+            crate::lsp::did_write(&path, content, &ctx.working_dir);
         }
         Ok(ToolOutcome::ok(reduce_output(
             format!("wrote {} bytes to {}", content.len(), path.display()),
@@ -233,6 +232,22 @@ mod tests {
             std::fs::read_to_string(dir.path().join("new.txt")).unwrap(),
             "hello"
         );
+    }
+
+    /// tokio's file hands the bytes to another thread and returns: without a
+    /// flush the tool answers before they are in the file. A large file makes
+    /// that gap wide enough to see.
+    #[tokio::test]
+    async fn a_new_file_is_whole_when_the_tool_answers() {
+        let dir = tempdir().unwrap();
+        let text = "x".repeat(1024 * 1024);
+        for n in 0..20 {
+            let name = format!("{n}.txt");
+            let out = run(json!({"path": name, "content": text}), dir.path()).await;
+            assert!(!out.is_error, "{out:?}");
+            let size = std::fs::metadata(dir.path().join(&name)).unwrap().len();
+            assert_eq!(size, text.len() as u64, "file {n}");
+        }
     }
 
     #[tokio::test]
