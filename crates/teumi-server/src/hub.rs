@@ -156,6 +156,16 @@ impl SessionStore for BroadcastingStore {
         Ok(())
     }
 
+    async fn append_batch(&self, id: SessionId, events: &[SessionEvent]) -> teumi_core::Result<()> {
+        let lock = self.write_lock(id).await;
+        let _guard = lock.lock().await;
+        self.inner.append_batch(id, events).await?;
+        for event in events {
+            self.hub.on_persisted(id, event);
+        }
+        Ok(())
+    }
+
     async fn load(&self, id: SessionId) -> teumi_core::Result<Vec<SessionEvent>> {
         self.inner.load(id).await
     }
@@ -308,6 +318,10 @@ impl SessionStore for PinnedCreateStore {
 
     async fn append(&self, id: SessionId, event: &SessionEvent) -> teumi_core::Result<()> {
         self.inner.append(id, event).await
+    }
+
+    async fn append_batch(&self, id: SessionId, events: &[SessionEvent]) -> teumi_core::Result<()> {
+        self.inner.append_batch(id, events).await
     }
 
     async fn load(&self, id: SessionId) -> teumi_core::Result<Vec<SessionEvent>> {
@@ -1821,6 +1835,9 @@ impl SessionHandle {
     /// Fold one persisted event into the live view (usage accounting) and
     /// broadcast it as a seq'd `Event` frame.
     pub fn on_persisted(&self, event: &SessionEvent) {
+        if event.is_log_only() {
+            return;
+        }
         let mut seq = lock(&self.seq);
         if let SessionEvent::Usage { usage, .. } = event {
             let mut total = lock(&self.usage);

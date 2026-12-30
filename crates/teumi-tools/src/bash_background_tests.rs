@@ -474,7 +474,7 @@ async fn stopping_a_turn_kills_every_command_that_runs_side_by_side() {
 }
 
 /// One of two overlapping commands goes on in the background: the other one's
-/// result, the order and the message at the end are as ever.
+/// result and the message at the end are as ever.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_command_beside_another_can_move_to_the_background() {
@@ -487,13 +487,19 @@ async fn a_command_beside_another_can_move_to_the_background() {
     let engine = one_turn(dir.path(), "sleep 1; echo tested", "echo linted", &calls);
     let id = engine.run_task("go").await.unwrap().session_id;
     let events = engine.store.load(id).await.unwrap();
-    let results: Vec<ToolOutcome> = events
+    let mut results: Vec<(String, ToolOutcome)> = events
         .iter()
         .filter_map(|event| match event {
-            teumi_core::SessionEvent::ToolResult { outcome, .. } => Some(outcome.clone()),
+            teumi_core::SessionEvent::ToolResult { call_id, outcome } => {
+                Some((call_id.clone(), outcome.clone()))
+            }
             _ => None,
         })
         .collect();
+    // Each is saved as its command ends, and the linter ends first.
+    assert_eq!(results[0].0, "c1");
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    let results: Vec<ToolOutcome> = results.into_iter().map(|(_, outcome)| outcome).collect();
     assert_eq!(results.len(), 3);
     let first = &results[0];
     assert!(first.content.contains("moved to the background as bg1"));

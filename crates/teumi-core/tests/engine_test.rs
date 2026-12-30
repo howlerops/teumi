@@ -160,10 +160,13 @@ async fn full_tool_loop_end_to_end() {
     // records ride along between the structural events — assert on the
     // structural subsequence so the ordering intent stays readable.
     let events = engine.store.load(summary.session_id).await.unwrap();
-    let structural: Vec<&SessionEvent> = events
+    let mut structural: Vec<&SessionEvent> = events
         .iter()
         .filter(|e| !matches!(e, SessionEvent::TurnTrace { .. }))
         .collect();
+    // The call may change something, so its start is noted.
+    let started = structural.remove(4);
+    assert!(matches!(started, SessionEvent::ToolStarted { call_id } if call_id == "call_1"));
     assert_eq!(structural.len(), 8, "Task + 2×(MS,U,M) + TR");
     assert!(
         matches!(structural[0], SessionEvent::Task { ref text, .. } if text == "list the rust files")
@@ -518,124 +521,217 @@ fn resume_engine(provider: Arc<dyn ModelProvider>, store: Arc<InMemoryStore>) ->
     }
 }
 
-#[tokio::test]
-async fn normal_resume_prunes_unanswered_tool_call_from_interrupted_run() {
-    // Interrupt mid-tool: the log ends with an assistant tool call that has
-    // no ToolResult. A plain resume (no rewind cut) must not replay it.
+/// A session that stopped in the middle of the turn that asked for `calls`,
+/// with `after` in the log behind it, goes on with "keep going": what the
+/// model gets for each call, in the order it gets them, and the session.
+async fn after_a_cut(calls: &[(&str, &str)], after: Vec<SessionEvent>) -> Vec<(String, String)> {
     let store = Arc::new(InMemoryStore::new());
-    let meta = store.create_session("interrupted").await.unwrap();
-    store
-        .append(
-            meta.id,
-            &SessionEvent::Task {
-                text: "start work".into(),
-                attachments: Vec::new(),
-            },
-        )
-        .await
-        .unwrap();
-    let mut assistant = teumi_core::Message::assistant("");
-    assistant.tool_calls = vec![ToolCall {
-        id: "r1".into(),
-        name: "echo_tool".into(),
+    let id = store.create_session("interrupted").await.unwrap().id;
+    let mut asks = teumi_core::Message::assistant("");
+    let calls = calls.iter().map(|(id, name)| ToolCall {
+        id: id.to_string(),
+        name: name.to_string(),
         arguments: json!({}),
-    }];
-    store
-        .append(
-            meta.id,
-            &SessionEvent::Message {
-                parent_id: None,
-                message: assistant,
-            },
-        )
-        .await
-        .unwrap();
-
-    let provider = Arc::new(MockProvider::new().then_text("resumed answer"));
+    });
+    asks.tool_calls = calls.collect();
+    let task = SessionEvent::Task {
+        text: "start work".into(),
+        attachments: Vec::new(),
+    };
+    let asks = SessionEvent::Message {
+        parent_id: None,
+        message: asks,
+    };
+    for event in [task, asks].into_iter().chain(after) {
+        store.append(id, &event).await.unwrap();
+    }
+    let provider = Arc::new(MockProvider::new().then_text("one").then_text("two"));
     let engine = resume_engine(provider.clone(), Arc::clone(&store));
-    engine
-        .run_task_resuming(meta.id, "keep going")
-        .await
-        .unwrap();
+    engine.run_task_resuming(id, "keep going").await.unwrap();
+    engine.run_task_resuming(id, "and again").await.unwrap();
 
     let requests = provider.requests();
-    assert_eq!(requests.len(), 1);
-    let messages = &requests[0].messages;
-    assert_tool_pairs_balanced(messages);
-    assert!(
-        messages.iter().all(|m| m.tool_calls.is_empty()),
-        "unanswered call r1 must not reach the provider: {messages:?}"
+    let [first, second] = &requests[..] else {
+        panic!("two requests, one a run");
+    };
+    assert_tool_pairs_balanced(&first.messages);
+    assert_eq!(first.messages.last().unwrap().content, "keep going");
+    // It is told once, and the prompt cache holds the next time too.
+    let same = &second.messages[..first.messages.len()];
+    assert_eq!(
+        serde_json::to_string(same).unwrap(),
+        serde_json::to_string(&first.messages).unwrap()
     );
-    assert_eq!(messages.last().unwrap().content, "keep going");
+    let results = first.messages.iter().skip_while(|m| m.role != Role::Tool);
+    let results = results.take_while(|m| m.role == Role::Tool);
+    results
+        .map(|m| (m.tool_call_id.clone().unwrap(), m.content.clone()))
+        .collect()
 }
 
+fn started(call_id: &str) -> SessionEvent {
+    SessionEvent::ToolStarted {
+        call_id: call_id.into(),
+    }
+}
+
+fn result(call_id: &str, text: &str) -> SessionEvent {
+    SessionEvent::ToolResult {
+        call_id: call_id.into(),
+        outcome: ToolOutcome::ok(text),
+    }
+}
+
+const MAY_HAVE_RUN: &str = "It may have done some or all of its work";
+const CHANGED_NOTHING: &str = "It changed nothing";
+
+/// The model hears of every call a stop cut off, by how far it came.
 #[tokio::test]
-async fn normal_resume_prunes_only_the_unanswered_call_of_a_partial_turn() {
-    // One assistant turn with two calls; only c1 has a persisted result
-    // when the run was interrupted. The transcript must keep c1 + its
-    // result and drop c2 entirely.
-    let store = Arc::new(InMemoryStore::new());
-    let meta = store.create_session("partial").await.unwrap();
-    store
-        .append(
-            meta.id,
-            &SessionEvent::Task {
-                text: "start work".into(),
-                attachments: Vec::new(),
-            },
-        )
-        .await
-        .unwrap();
-    let mut assistant = teumi_core::Message::assistant("reading two files");
-    assistant.tool_calls = vec![
-        ToolCall {
-            id: "c1".into(),
-            name: "echo_tool".into(),
-            arguments: json!({}),
-        },
-        ToolCall {
-            id: "c2".into(),
-            name: "echo_tool".into(),
-            arguments: json!({}),
-        },
+async fn a_resume_tells_the_model_what_was_cut_off() {
+    let calls = [
+        ("c1", "bash"),
+        ("c2", "bash"),
+        ("c3", "bash"),
+        ("c4", "read"),
     ];
-    store
-        .append(
-            meta.id,
-            &SessionEvent::Message {
-                parent_id: None,
-                message: assistant,
-            },
-        )
-        .await
-        .unwrap();
-    store
-        .append(
-            meta.id,
-            &SessionEvent::ToolResult {
-                call_id: "c1".into(),
-                outcome: ToolOutcome::ok("first file"),
-            },
-        )
-        .await
-        .unwrap();
+    let after = vec![started("c1"), result("c1", "first"), started("c2")];
+    let told = after_a_cut(&calls, after).await;
+    let expected = [
+        ("c1", "first"),
+        ("c2", MAY_HAVE_RUN),
+        ("c3", CHANGED_NOTHING),
+        ("c4", CHANGED_NOTHING),
+    ];
+    assert_eq!(told.len(), expected.len(), "{told:?}");
+    for ((id, text), (call, says)) in told.iter().zip(expected) {
+        assert!(id == call && text.contains(says), "{call}: {told:?}");
+    }
+}
 
-    let provider = Arc::new(MockProvider::new().then_text("resumed answer"));
-    let engine = resume_engine(provider.clone(), Arc::clone(&store));
-    engine
-        .run_task_resuming(meta.id, "keep going")
-        .await
-        .unwrap();
+/// A log from before starts were noted says nothing about them, so nothing is
+/// promised about a call that can change things.
+#[tokio::test]
+async fn a_cut_off_call_of_an_older_log_may_have_run() {
+    let told = after_a_cut(&[("c1", "bash"), ("c2", "read")], Vec::new()).await;
+    assert!(told[0].1.contains(MAY_HAVE_RUN), "{told:?}");
+    assert!(told[1].1.contains(CHANGED_NOTHING), "{told:?}");
+}
 
-    let requests = provider.requests();
-    assert_eq!(requests.len(), 1);
-    let messages = &requests[0].messages;
+/// Stopped while the first call of a session waits for an answer: no start is
+/// noted yet, and the version in the log says that one would have been.
+#[tokio::test]
+async fn a_call_cut_off_at_its_question_changed_nothing() {
+    let trace = |version: &str| SessionEvent::TurnTrace {
+        turn: 1,
+        harness_version: version.into(),
+        provider: "mock".into(),
+        model: "mock-model".into(),
+        prompt_hash: None,
+        latency_ms: None,
+        cost_usd: None,
+        usage: None,
+        verifier: None,
+        failure_label: None,
+        tool_timings: Vec::new(),
+    };
+    for (version, says) in [("0.1.20", MAY_HAVE_RUN), ("0.1.22", CHANGED_NOTHING)] {
+        let told = after_a_cut(&[("c1", "write")], vec![trace(version)]).await;
+        assert!(told[0].1.contains(says), "{version}: {told:?}");
+    }
+}
+
+/// Results are logged as the calls end, and a `!` command can follow a stop:
+/// the model gets every result behind its call, in call order.
+#[tokio::test]
+async fn results_go_behind_their_calls_however_the_log_has_them() {
+    let shell = SessionEvent::UserShell {
+        command: "ls".into(),
+        output: "a.txt".into(),
+        is_error: false,
+        private: false,
+    };
+    let calls = [("c1", "bash"), ("c2", "bash"), ("c3", "bash")];
+    let after = vec![
+        started("c1"),
+        started("c2"),
+        started("c3"),
+        result("c3", "third"),
+        result("c1", "first"),
+        shell,
+        result("c1", "again"),
+    ];
+    let told = after_a_cut(&calls, after).await;
+    let ids: Vec<&str> = told.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["c1", "c2", "c3"]);
+    assert_eq!((&*told[0].1, &*told[2].1), ("first", "third"));
+    assert!(told[1].1.contains(MAY_HAVE_RUN), "{told:?}");
+}
+
+/// Once the conversation went on after a cut-off call (a log that an older
+/// version continued), the call is left out, as ever.
+#[tokio::test]
+async fn a_call_cut_off_long_ago_is_left_out() {
+    let later = SessionEvent::Task {
+        text: "something else".into(),
+        attachments: Vec::new(),
+    };
+    let calls = [("c1", "bash"), ("c2", "bash")];
+    let told = after_a_cut(&calls, vec![result("c1", "first"), later]).await;
+    assert_eq!(told, [("c1".to_string(), "first".to_string())]);
+}
+
+/// Stopped (Esc drops the run) while its second call works: the first one's
+/// result is in the log by then, and so is the second one's start.
+#[tokio::test]
+async fn a_finished_call_is_saved_before_the_next_one_ends() {
+    struct Hangs;
+    #[async_trait]
+    impl Tool for Hangs {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "hangs".into(),
+                description: String::new(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &ToolCtx,
+        ) -> teumi_core::Result<ToolOutcome> {
+            std::future::pending().await
+        }
+    }
+    let call = |id: &str, name: &str| ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: json!({}),
+    };
+    let mut turn = tool_call_response("c1", "echo_tool", Usage::default());
+    turn.tool_calls.push(call("c2", "hangs"));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(EchoTool));
+    tools.register(Arc::new(Hangs));
+    let store = Arc::new(InMemoryStore::new());
+    let provider = Arc::new(MockProvider::new().then_response(turn).then_text("on it"));
+    let mut engine = resume_engine(provider.clone(), Arc::clone(&store));
+    engine.tools = Arc::new(tools);
+    let run = engine.run_task("go");
+    let stopped = tokio::time::timeout(std::time::Duration::from_millis(300), run).await;
+    assert!(stopped.is_err(), "the second call hangs");
+
+    let id = store.list().await.unwrap()[0].id;
+    let log = store.load(id).await.unwrap();
+    let saved =
+        |e: &SessionEvent| matches!(e, SessionEvent::ToolResult { call_id, .. } if call_id == "c1");
+    assert!(log.iter().any(saved), "{log:?}");
+    let begun =
+        |e: &SessionEvent| matches!(e, SessionEvent::ToolStarted { call_id } if call_id == "c2");
+    assert!(log.iter().any(begun), "{log:?}");
+    engine.run_task_resuming(id, "keep going").await.unwrap();
+    let messages = &provider.requests()[1].messages;
     assert_tool_pairs_balanced(messages);
-    let kept_calls: Vec<&str> = messages
-        .iter()
-        .flat_map(|m| m.tool_calls.iter().map(|c| c.id.as_str()))
-        .collect();
-    assert_eq!(kept_calls, vec!["c1"], "only the answered call survives");
+    assert!(messages.iter().any(|m| m.content.contains(MAY_HAVE_RUN)));
 }
 
 #[tokio::test]

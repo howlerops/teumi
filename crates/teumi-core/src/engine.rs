@@ -27,6 +27,7 @@ use crate::{
     SessionEvent, SessionId, StopReason, StreamDelta, ToolActivity, ToolCall, ToolCtx, ToolOutcome,
     ToolSpec, TurnRequest, TurnResponse, Usage, UserShellOutcome,
 };
+use std::collections::HashSet;
 use std::sync::Arc;
 use teumi_types::ReviewVerdict;
 
@@ -143,6 +144,67 @@ const LOOKING_TOOLS: [&str; 7] = [
     "skill",
     "explore",
 ];
+
+/// Whether a call of this tool may leave something behind.
+fn may_change(name: &str) -> bool {
+    !LOOKING_TOOLS.contains(&name) && !WORKSPACE_READ_ONLY_TOOLS.contains(&name)
+}
+
+/// Results for the calls of the last answer that have none, because a crash or
+/// a stop cut them off. None once the conversation went on after that answer
+/// ([`prune_unanswered_tool_calls`] drops such calls), and none for the calls
+/// of a rewound or shortened part.
+fn results_of_cut_off_calls(events: &[SessionEvent]) -> Vec<SessionEvent> {
+    let last = events.iter().rposition(|event| match event {
+        SessionEvent::ToolResult { .. } | SessionEvent::UserShell { .. } => false,
+        SessionEvent::Rewound { .. } | SessionEvent::Compaction { .. } => true,
+        event => is_transcript_item(event),
+    });
+    let Some(at) = last else { return Vec::new() };
+    let SessionEvent::Message { message, .. } = &events[at] else {
+        return Vec::new();
+    };
+    let (mut answered, mut started) = (HashSet::new(), HashSet::new());
+    for event in &events[at + 1..] {
+        match event {
+            SessionEvent::ToolResult { call_id, .. } => answered.insert(call_id),
+            SessionEvent::ToolStarted { call_id } => started.insert(call_id),
+            _ => false,
+        };
+    }
+    // A log from before starts were noted says nothing about them.
+    let noted = events.iter().rev().any(|event| match event {
+        SessionEvent::ToolStarted { .. } => true,
+        SessionEvent::TurnTrace {
+            harness_version, ..
+        } => {
+            harness_version == env!("CARGO_PKG_VERSION")
+                || teumi_types::update::parse_version(harness_version) > Some(NOTES_NO_STARTS)
+        }
+        _ => false,
+    });
+    let cut_off = message.tool_calls.iter();
+    let cut_off = cut_off.filter(|call| !answered.contains(&call.id));
+    cut_off
+        .map(|call| {
+            let may_have_run = may_change(&call.name) && (started.contains(&call.id) || !noted);
+            SessionEvent::ToolResult {
+                call_id: call.id.clone(),
+                outcome: ToolOutcome::err(match may_have_run {
+                    true => CUT_OFF_AT_WORK,
+                    false => CUT_OFF_BEFORE,
+                }),
+            }
+        })
+        .collect()
+}
+
+/// The last release that did not note when a call begins.
+const NOTES_NO_STARTS: (u64, u64, u64) = (0, 1, 21);
+
+const CUT_OFF_AT_WORK: &str = "This call was cut off before its result was saved. It may have \
+    done some or all of its work. Look at how things stand before you run it again.";
+const CUT_OFF_BEFORE: &str = "This call was cut off before it gave a result. It changed nothing.";
 
 /// What a call was for, as the stuck check sees it.
 pub(crate) fn kind_of(session: SessionId, call: &ToolCall, outcome: &ToolOutcome) -> stuck::Kind {
@@ -1623,7 +1685,7 @@ impl Engine {
             ));
         }
 
-        let events = self.store.load(session_id).await?;
+        let mut events = self.store.load(session_id).await?;
         // A session handed off to another host takes no more runs here,
         // team runs included.
         if let Some(refusal) = crate::handoff::run_refusal(session_id, &events) {
@@ -1642,6 +1704,9 @@ impl Engine {
                 "session {session_id} has no events — nothing to resume; \
                  check the id against `teumi --resume <id>` of a completed run"
             )));
+        }
+        if self.config.resume_from_event.is_none() {
+            self.settle_cut_off_calls(session_id, &mut events).await?;
         }
         // Rewind support (C2): when `resume_from_event` is set, events after
         // that index stay in the append-only log but never re-enter context.
@@ -1794,38 +1859,24 @@ impl Engine {
             // Usage: provider-reported ground truth, never estimates.
             state.governor.feed_turn(turn.response.usage);
             add_usage(&mut state.total, &turn.response.usage);
-            self.store
-                .append(
-                    session_id,
-                    &SessionEvent::Usage {
-                        model: turn.model.clone(),
-                        usage: turn.response.usage,
-                    },
-                )
-                .await?;
             if !state.models_used.contains(&turn.model) {
                 state.models_used.push(turn.model.clone());
             }
             let turn_cost = self.turn_cost_usd(&turn.model, &turn.response.usage);
             state.spend_usd += turn_cost;
-            self.store
-                .append(
-                    session_id,
-                    &SessionEvent::TurnTrace {
-                        turn: state.turns,
-                        harness_version: env!("CARGO_PKG_VERSION").to_string(),
-                        provider: turn.provider_id.clone(),
-                        model: turn.model.clone(),
-                        prompt_hash: Some(prompt_hash.clone()),
-                        latency_ms: Some(turn.started.elapsed().as_millis() as u64),
-                        cost_usd: Some(turn_cost),
-                        usage: Some(turn.response.usage),
-                        verifier: None,
-                        failure_label: None,
-                        tool_timings: Vec::new(),
-                    },
-                )
-                .await?;
+            let trace = SessionEvent::TurnTrace {
+                turn: state.turns,
+                harness_version: env!("CARGO_PKG_VERSION").to_string(),
+                provider: turn.provider_id.clone(),
+                model: turn.model.clone(),
+                prompt_hash: Some(prompt_hash.clone()),
+                latency_ms: Some(turn.started.elapsed().as_millis() as u64),
+                cost_usd: Some(turn_cost),
+                usage: Some(turn.response.usage),
+                verifier: None,
+                failure_label: None,
+                tool_timings: Vec::new(),
+            };
 
             // Record the assistant message (text and/or tool calls) before
             // any early exit: the turn is billed, so it must be in the log
@@ -1839,14 +1890,17 @@ impl Engine {
                 attachments: Vec::new(),
                 provider_blocks: turn.response.provider_blocks.clone(),
             };
+            let spent = SessionEvent::Usage {
+                model: turn.model.clone(),
+                usage: turn.response.usage,
+            };
+            let answer = SessionEvent::Message {
+                parent_id: None,
+                message: assistant.clone(),
+            };
+            // One write: a crash leaves all of a paid answer or none of it.
             self.store
-                .append(
-                    session_id,
-                    &SessionEvent::Message {
-                        parent_id: None,
-                        message: assistant.clone(),
-                    },
-                )
+                .append_batch(session_id, &[spent, trace, answer])
                 .await?;
             state.transcript.push(assistant);
             let check_reply = std::mem::take(&mut state.self_check_reply_open)
@@ -3068,43 +3122,44 @@ impl Engine {
         .await;
         let mut dispatched: Vec<(ToolOutcome, bool)> = Vec::with_capacity(tool_calls.len());
         let waves = parallel::plan_waves(&classes);
+        let plan_only = tool_calls.iter().all(|call| call.name == "plan");
         for &(start, end) in &waves {
-            if end - start == 1 {
-                let result = self
-                    .dispatch_tool_call(
-                        session_id,
-                        &tool_calls[start],
-                        &ctx,
-                        speculative,
-                        speculation_ok[start],
-                    )
-                    .await;
-                dispatched.push(result);
-            } else {
-                let futures = tool_calls[start..end]
-                    .iter()
-                    .zip(&speculation_ok[start..end])
-                    .map(|(call, ok)| {
-                        self.dispatch_tool_call(session_id, call, &ctx, speculative, *ok)
-                    });
-                dispatched.extend(futures::future::join_all(futures).await);
+            // A result is saved as soon as its call ends: a crash in a longer
+            // neighbour or a later call must not take it along. One that may
+            // still get a remark waits for it.
+            let remarks = plan_only
+                || (end - start > 1 && classes[start..end].contains(&CallClass::Independent));
+            let run = |at: usize| {
+                let (call, ok, ctx) = (&tool_calls[at], speculation_ok[at], &ctx);
+                async move {
+                    let (outcome, ran) = self
+                        .dispatch_tool_call(session_id, call, ctx, speculative, ok)
+                        .await;
+                    if !remarks {
+                        self.save_result(session_id, call, &outcome).await?;
+                    }
+                    Ok::<_, Error>((outcome, ran))
+                }
+            };
+            for result in futures::future::join_all((start..end).map(run)).await {
+                dispatched.push(result?);
             }
-        }
-        // The model's word that a command changes no project file is checked
-        // once it has run: what ran beside it may have seen half of a change.
-        for &(start, end) in waves.iter().filter(|(start, end)| end - start > 1) {
+            if !remarks || plan_only {
+                continue;
+            }
+            // The model's word that a command changes no project file is checked
+            // once it has run: what ran beside it may have seen half of a change.
             let changed = (start..end).find(|at| {
                 let (outcome, _) = &dispatched[*at];
                 classes[*at] == CallClass::Independent
                     && outcome.content.contains("files changed by this command:")
             });
-            let Some(changed) = changed else {
-                continue;
-            };
-            for at in (start..end).filter(|at| *at != changed) {
-                if tool_calls[at].name == "bash" {
-                    dispatched[at].0.content.push_str(BESIDE_A_CHANGE);
+            for at in start..end {
+                let (call, (outcome, _)) = (&tool_calls[at], &mut dispatched[at]);
+                if changed.is_some_and(|changed| changed != at) && call.name == "bash" {
+                    outcome.content.push_str(BESIDE_A_CHANGE);
                 }
+                self.save_result(session_id, call, outcome).await?;
             }
         }
         // A mutating call arms the finish gate only once it actually ran
@@ -3264,37 +3319,15 @@ impl Engine {
                 let child_spend = meta
                     .and_then(|m| m.get("delegated_spend_usd"))
                     .and_then(|v| v.as_f64());
-                let child_model = meta
-                    .and_then(|m| m.get("delegated_model"))
-                    .and_then(|v| v.as_str())
-                    .filter(|m| !m.is_empty());
                 state.spend_usd += match child_spend {
                     Some(usd) if usd.is_finite() && usd >= 0.0 => usd,
                     _ => self.turn_cost_usd(model, &usage),
                 };
                 add_usage(&mut state.total, &usage);
-                self.store
-                    .append(
-                        session_id,
-                        &SessionEvent::Usage {
-                            model: match child_model {
-                                Some(child) => format!("subagent ({}: {child})", call.name),
-                                None => format!("subagent ({})", call.name),
-                            },
-                            usage,
-                        },
-                    )
-                    .await?;
             }
-            self.store
-                .append(
-                    session_id,
-                    &SessionEvent::ToolResult {
-                        call_id: call.id.clone(),
-                        outcome: outcome.clone(),
-                    },
-                )
-                .await?;
+            if plan_only {
+                self.save_result(session_id, call, outcome).await?;
+            }
             state
                 .transcript
                 .push(Message::tool_result(call.id.clone(), outcome));
@@ -3302,6 +3335,50 @@ impl Engine {
         }
         self.steer_toward_delegation(session_id, tool_calls, &outcomes, state)
             .await?;
+        Ok(())
+    }
+
+    /// Saves what a call came to, with what a child of it spent.
+    async fn save_result(
+        &self,
+        session_id: SessionId,
+        call: &ToolCall,
+        outcome: &ToolOutcome,
+    ) -> Result<()> {
+        let result = SessionEvent::ToolResult {
+            call_id: call.id.clone(),
+            outcome: outcome.clone(),
+        };
+        let Some(usage) = outcome.usage else {
+            return self.store.append(session_id, &result).await;
+        };
+        let child_model = outcome
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("delegated_model"))
+            .and_then(|v| v.as_str())
+            .filter(|m| !m.is_empty());
+        let model = match child_model {
+            Some(child) => format!("subagent ({}: {child})", call.name),
+            None => format!("subagent ({})", call.name),
+        };
+        let spent = SessionEvent::Usage { model, usage };
+        self.store.append_batch(session_id, &[spent, result]).await
+    }
+
+    /// Gives the calls that a crash or a stop cut off a result, so the model
+    /// hears of them ([`results_of_cut_off_calls`]). Only for a session with
+    /// no run in it.
+    async fn settle_cut_off_calls(
+        &self,
+        session_id: SessionId,
+        events: &mut Vec<SessionEvent>,
+    ) -> Result<()> {
+        let cut_off = results_of_cut_off_calls(events);
+        if !cut_off.is_empty() {
+            self.store.append_batch(session_id, &cut_off).await?;
+            events.extend(cut_off);
+        }
         Ok(())
     }
 
@@ -4842,6 +4919,21 @@ impl Engine {
                         false,
                     );
                 }
+            }
+        }
+
+        // Noted before the call can change anything: one that never gets a
+        // result may have run from here on.
+        if !user_typed && may_change(&call.name) {
+            let event = SessionEvent::ToolStarted {
+                call_id: call.id.clone(),
+            };
+            if let Err(err) = self.store.append(session_id, &event).await {
+                let text = format!(
+                    "its start was not saved; `{}` did not run: {err}",
+                    call.name
+                );
+                return (ToolOutcome::err(text), false);
             }
         }
 
@@ -6646,10 +6738,11 @@ impl Engine {
         session_id: SessionId,
         focus: Option<&str>,
     ) -> Result<CompactOutcome> {
-        if let Ok(stored) = self.store.load(session_id).await {
+        if let Ok(mut stored) = self.store.load(session_id).await {
             if let Some(refusal) = crate::handoff::run_refusal(session_id, &stored) {
                 return Err(Error::Session(refusal));
             }
+            self.settle_cut_off_calls(session_id, &mut stored).await?;
         }
         let events = self.rewound_events(session_id).await?;
         let tool_specs = self.tools.specs_prompt();
@@ -6908,6 +7001,32 @@ fn prune_unanswered_tool_calls(events: &[SessionEvent]) -> std::borrow::Cow<'_, 
     std::borrow::Cow::Owned(out)
 }
 
+/// Puts a result where it belongs in a conversation: behind the answer that
+/// asked for it and the results of that answer's earlier calls. The log has
+/// results in the order the calls ended, and a `!` command can stand between.
+/// A second result of one call is left out: providers refuse it.
+fn push_result(messages: &mut Vec<Message>, result: Message) {
+    let asked = messages.iter().rposition(|m| m.role == Role::Assistant);
+    let place = asked.and_then(|asked| {
+        let calls = &messages[asked].tool_calls;
+        let nth = |m: &Message| {
+            let id = m.tool_call_id.as_deref()?;
+            calls.iter().position(|call| call.id == id)
+        };
+        let this = nth(&result)?;
+        let behind = messages[asked + 1..].iter().map(nth);
+        let earlier = behind.take_while(|other| other.is_some_and(|other| other < this));
+        let place = asked + 1 + earlier.count();
+        let next = messages.get(place);
+        Some((place, next.and_then(nth) == Some(this)))
+    });
+    match place {
+        Some((_, true)) => {}
+        Some((place, false)) => messages.insert(place, result),
+        None => messages.push(result),
+    }
+}
+
 fn events_to_messages<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) -> Vec<Message> {
     let mut messages = Vec::new();
     for event in events {
@@ -6933,7 +7052,7 @@ fn events_to_messages<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
             }
             SessionEvent::Message { message, .. } => messages.push(message.clone()),
             SessionEvent::ToolResult { call_id, outcome } => {
-                messages.push(Message::tool_result(call_id.clone(), outcome));
+                push_result(&mut messages, Message::tool_result(call_id.clone(), outcome));
             }
             SessionEvent::Compaction { summary, .. } => {
                 messages.push(compact_state_message(summary));
@@ -6952,7 +7071,9 @@ fn events_to_messages<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
             SessionEvent::Plan { .. } => {}
             // A team stage note is for the transcript only (never a message),
             // and so is what a run changed.
-            SessionEvent::Progress { .. } | SessionEvent::Changes { .. } => {}
+            SessionEvent::Progress { .. }
+            | SessionEvent::ToolStarted { .. }
+            | SessionEvent::Changes { .. } => {}
             // Already applied to the results (`context_use::without_dropped`).
             SessionEvent::OutputDropped { .. } => {}
             SessionEvent::Rewound { note, .. } => {

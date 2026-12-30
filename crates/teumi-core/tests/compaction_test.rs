@@ -295,8 +295,8 @@ async fn compaction_fires_once_shrinks_context_and_completes() {
     // (4) + the terminal stop-label record.
     assert_eq!(
         events.len(),
-        18,
-        "Task + 2×(MS,U,M,TR) + 3×TurnTrace + Compaction + U + (MS,U,M) + terminal TurnTrace"
+        20,
+        "Task + 2×(MS,U,M,TS,TR) + 3×TurnTrace + Compaction + U + (MS,U,M) + terminal TurnTrace"
     );
     let compactions = events
         .iter()
@@ -813,8 +813,9 @@ async fn attachments_of_a_task_in_the_kept_tail_survive_compaction() {
     );
 }
 
-/// C6: a tool call an earlier interrupt left unanswered is still in the log.
-/// The resume prunes it; the in-run compaction must not bring it back.
+/// C6: a tool call an earlier interrupt left unanswered, with a message sent
+/// since, is still in the log. The resume prunes it; the in-run compaction
+/// must not bring it back.
 #[tokio::test]
 async fn in_run_compaction_prunes_a_tool_call_left_unanswered_earlier() {
     use teumi_core::SessionStore;
@@ -841,12 +842,16 @@ async fn in_run_compaction_prunes_a_tool_call_left_unanswered_earlier() {
             parent_id: None,
             message: dangling,
         },
+        SessionEvent::Task {
+            text: "a later question".into(),
+            attachments: Vec::new(),
+        },
     ] {
         store.append(id, &event).await.unwrap();
     }
     let mut config = compaction_config(4000, 0.4);
     // Keeps the interrupted assistant message in the verbatim tail.
-    config.compaction.tail_messages = 6;
+    config.compaction.tail_messages = 7;
     let provider = scripted_provider();
     let engine = engine(provider.clone(), config, store);
     engine.run_task_resuming(id, TASK).await.unwrap();

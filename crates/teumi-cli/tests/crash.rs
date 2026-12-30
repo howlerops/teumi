@@ -1,8 +1,8 @@
 //! Teumi is killed (SIGKILL, so nothing is cleaned up) in the middle of a
 //! turn, and a new process goes on with the session. What must hold wherever
 //! the kill lands: the log opens, the user's words and every finished step are
-//! there, the next request is one that a provider accepts, and nothing runs a
-//! second time by itself.
+//! there, the model is told which step was cut off, the next request is one
+//! that a provider accepts, and nothing runs a second time by itself.
 
 #![cfg(unix)]
 
@@ -75,7 +75,11 @@ fn killed_during_a_command_the_finished_steps_stay_and_nothing_runs_again() {
             write("first.txt", "one"),
             ("bash", json!({"command": "echo step-one-output"})),
         ]),
-        calls(&[("bash", json!({"command": long}))]),
+        calls(&[
+            ("bash", json!({"command": "echo saved-by-then"})),
+            ("bash", json!({"command": long})),
+            write("last.txt", "never"),
+        ]),
     ]);
     let mut client = rig.client(&YOLO);
     begin(&mut client, "move the pears");
@@ -87,9 +91,18 @@ fn killed_during_a_command_the_finished_steps_stay_and_nothing_runs_again() {
     assert_eq!(rig.asked.lock().unwrap().len(), 2);
     client.prompt("go on with plums", &[]);
     let messages = last_request(&rig);
-    for text in ["move the pears", "step-one-output", "go on with plums"] {
+    let expected = [
+        "move the pears",
+        "step-one-output",
+        "saved-by-then",
+        "It may have done some or all of its work",
+        "It changed nothing",
+        "go on with plums",
+    ];
+    for text in expected {
         assert!(has(&messages, text), "{text} is gone: {messages:#?}");
     }
+    assert_eq!(rig.holds("last.txt"), None);
     assert_eq!(rig.holds("ran.txt").unwrap(), "started\n");
     assert_eq!(rig.holds("first.txt").unwrap(), "one");
 }
@@ -108,6 +121,10 @@ fn killed_while_a_question_waits_nothing_is_done_without_an_answer() {
     assert_eq!(stop, "end_turn");
     let messages = last_request(&rig);
     assert!(has(&messages, "write the pears down") && has(&messages, "go on with plums"));
+    assert!(
+        has(&messages, "This call was cut off before"),
+        "{messages:#?}"
+    );
     assert_eq!(rig.holds("asked.txt"), None);
 }
 
