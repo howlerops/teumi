@@ -446,6 +446,8 @@ enum Served {
 
 const READ_HINT: &str = "served by `read`; prefer the read tool";
 const WRITE_HINT: &str = "served by `write`; prefer the write tool";
+const BESIDE_A_CHANGE: &str = "\nnote: a command marked `independent` ran at the same time and \
+    changed project files. Run this again if its result depends on them.";
 const REST_NOT_RUN: &str = "\nThe commands after this write did not run.";
 const EDIT_HINT: &str =
     "ran as written; prefer the `edit` tool for in-place edits (it shows a diff)";
@@ -2912,7 +2914,17 @@ impl Engine {
             return match command {
                 // It returns at once, and `wait` may follow.
                 _ if background == Some(true) => CallClass::Barrier,
-                Some(command) => crate::shell_class::shell_class(command),
+                Some(command) => {
+                    let vouched = call.arguments.get("independent").and_then(|v| v.as_bool());
+                    let served = self.bash_interception(&call.arguments);
+                    match (vouched, served) {
+                        // A heredoc or an edit in place writes a project file.
+                        (Some(true), None | Some(crate::bash_intercept::Redirect::Read)) => {
+                            crate::shell_class::independent(command)
+                        }
+                        _ => crate::shell_class::shell_class(command),
+                    }
+                }
                 None => CallClass::Barrier,
             };
         }
@@ -3076,6 +3088,23 @@ impl Engine {
                         self.dispatch_tool_call(session_id, call, &ctx, speculative, *ok)
                     });
                 dispatched.extend(futures::future::join_all(futures).await);
+            }
+        }
+        // The model's word that a command changes no project file is checked
+        // once it has run: what ran beside it may have seen half of a change.
+        for &(start, end) in waves.iter().filter(|(start, end)| end - start > 1) {
+            let changed = (start..end).find(|at| {
+                let (outcome, _) = &dispatched[*at];
+                classes[*at] == CallClass::Independent
+                    && outcome.content.contains("files changed by this command:")
+            });
+            let Some(changed) = changed else {
+                continue;
+            };
+            for at in (start..end).filter(|at| *at != changed) {
+                if tool_calls[at].name == "bash" {
+                    dispatched[at].0.content.push_str(BESIDE_A_CHANGE);
+                }
             }
         }
         // A mutating call arms the finish gate only once it actually ran
@@ -9266,18 +9295,30 @@ mod tests {
             self.most.fetch_max(now, SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
             self.now.fetch_sub(1, SeqCst);
-            Ok(ToolOutcome::ok(format!("ran {}", args["command"])))
+            let mut said = format!("ran {}", args["command"]);
+            if said.contains("changes") {
+                said.push_str("\nfiles changed by this command:\na.rs (+1 -0)");
+            }
+            Ok(ToolOutcome::ok(said))
         }
     }
 
     /// How many of `commands`, called in one turn, ran at once, and the
     /// results in the order the model reads them.
     async fn at_once(config: EngineConfig, commands: &[&str]) -> (usize, Vec<String>) {
+        let args = commands.iter().map(|command| json!({"command": command}));
+        calls_at_once(config, args.collect()).await
+    }
+
+    async fn calls_at_once(
+        config: EngineConfig,
+        args: Vec<serde_json::Value>,
+    ) -> (usize, Vec<String>) {
         let bash = Arc::new(CountingBash::default());
-        let calls = commands.iter().enumerate().map(|(n, command)| ToolCall {
+        let calls = args.into_iter().enumerate().map(|(n, arguments)| ToolCall {
             id: format!("c{n}"),
             name: "bash".into(),
-            arguments: json!({"command": command}),
+            arguments,
         });
         let batch = TurnResponse {
             tool_calls: calls.collect(),
@@ -9323,6 +9364,40 @@ mod tests {
         // What may write keeps its place between two that do not.
         let mixed = ["go vet ./...", "./gen.sh", "go test ./..."];
         assert_eq!(at_once(approve_all_config(), &mixed).await.0, 1);
+    }
+
+    #[tokio::test]
+    async fn commands_the_model_calls_independent_run_side_by_side() {
+        let alone = |command: &str| json!({"command": command});
+        let vouched = |command: &str| json!({"command": command, "independent": true});
+        let run = |args| calls_at_once(approve_all_config(), args);
+        // Scripts overlap each other and a plain test run.
+        let args = vec![vouched("./a.sh"), alone("go test ./a"), vouched("./b.sh")];
+        let (most, results) = run(args).await;
+        assert_eq!(most, 3);
+        assert!(results.iter().all(|r| !r.contains("note:")), "{results:?}");
+        // One that nobody vouched for is as ever, and so is one whose own
+        // words say that it changes the project.
+        assert_eq!(run(vec![vouched("./a.sh"), alone("./b.sh")]).await.0, 1);
+        let args = vec![
+            vouched("git stash"),
+            vouched("npm install"),
+            vouched("./a.sh"),
+        ];
+        assert_eq!(run(args).await.0, 1);
+        let heredoc = "cat > a.js <<'E'\nx\nE\nnode a.js";
+        assert_eq!(run(vec![vouched("./a.sh"), vouched(heredoc)]).await.0, 1);
+        // Where the user is asked, one at a time.
+        let args = vec![vouched("./a.sh"), vouched("./b.sh")];
+        assert_eq!(calls_at_once(ask_config(true), args).await.0, 1);
+
+        // It did change files: the others hear that, and a check beside it
+        // proves nothing.
+        let args = vec![vouched("./changes.sh"), alone("go test ./a")];
+        let (most, results) = run(args).await;
+        assert_eq!(most, 2);
+        assert!(!results[0].contains("note:"), "{results:?}");
+        assert!(results[1].ends_with(BESIDE_A_CHANGE), "{results:?}");
     }
 
     #[tokio::test]

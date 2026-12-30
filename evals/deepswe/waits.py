@@ -64,9 +64,9 @@ def line_up(calls, side_by_side):
     total = wave = 0
     first = True; ran = tests = False  # in the wave so far
     for _, n, a, s, _ in calls:
-        k = kind(str(a.get("command", ""))) if n == "bash" else "look" if n in ("read", "grep", "glob") else "edit"
+        k = "script" if a.get("independent") is True else kind(str(a.get("command", ""))) if n == "bash" else "look" if n in ("read", "grep", "glob") else "edit"
         base, marks = k.split("+")[0], k.split("+")[1:]
-        if side_by_side: known = base in ("look", "check", "test", "script") and "kill" not in marks
+        if side_by_side or a.get("independent") is True: known = base in ("look", "check", "test", "script") and "kill" not in marks
         else: known = base in ("look", "check", "test") and not marks
         alone = not known or (base == "look" and ran) or (base == "test" and tests and not side_by_side)
         if alone or first: total += wave; wave, ran, tests = 0, False, False
@@ -92,10 +92,10 @@ for run in sorted(glob.glob(os.path.join(root, "r*-teumi")) + glob.glob(os.path.
     long = [r for r in runs if r[1] >= 60]
     tl, cl = patch(run)
     print("\n%s: %d calls in %d turns | tool minutes: one by one %.1f, longest of each turn %.1f, with the new rule %.1f, with commands side by side %.1f" % (os.path.basename(run)[3:], len(calls), len(per), added / 60, longest / 60, new / 60, all_ / 60))
-    print("  test runs %d (%.1f min), different ones %d, of 60 s or more %d (%.1f min) | lines added: tests %d, other %d" % (len(runs), sum(r[1] for r in runs) / 60, len({r[0] for r in runs}), len(long), sum(r[1] for r in long) / 60, tl, cl))
+    print("  test runs %d (%.1f min), different ones %d, of 60 s or more %d (%.1f min) | called independent %d | lines added: tests %d, other %d" % (len(runs), sum(r[1] for r in runs) / 60, len({r[0] for r in runs}), len(long), sum(r[1] for r in long) / 60, sum(c[2].get("independent") is True for c in calls), tl, cl))
     for t, cs in per.items():
         if sum(c[3] for c in cs) >= 40 or (len(cs) > 1 and sum(c[3] for c in cs) - max(c[3] for c in cs) >= 10):
-            print("  turn %d: %s" % (t, " | ".join("%s %.0fs%s%s" % (kind(str(c[2].get("command", ""))) if c[1] == "bash" else c[1], c[3], " (limit %d s)" % (c[2]["timeout_ms"] / 1000) if isinstance(c[2].get("timeout_ms"), (int, float)) else "", back(c[4])) for c in cs)))
+            print("  turn %d: %s" % (t, " | ".join("%s %.0fs%s%s" % (kind(str(c[2].get("command", ""))) if c[1] == "bash" else c[1], c[3], (" independent" if c[2].get("independent") is True else "") + (" (limit %d s)" % (c[2]["timeout_ms"] / 1000) if isinstance(c[2].get("timeout_ms"), (int, float)) else ""), back(c[4])) for c in cs)))
     for n in notes: print("  " + n)
     for i, v in enumerate((added, longest, new, all_, tl, cl)): total[agent][i] += v
 print()
