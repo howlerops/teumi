@@ -1174,16 +1174,28 @@ const HANDOFF_WORKING: &str = "writing the summary for a fresh session...";
 /// The title of a shared transcript page (`/share`).
 const SHARE_TITLE: &str = "teumi session";
 
-/// What starts a session when a fresh launch has none yet: a review, a diff,
-/// the credentials actions (sign in, save a key or a secret, remove a provider;
-/// a sign-in streams its progress to the session), and the ones that restrict
-/// what a run may do (approval mode, plan phase, sandbox, tool lists). The
-/// driver holds them until it is there instead of refusing: `shift+tab` before
-/// the first message must count for that message.
+/// What starts a session when a fresh launch has none yet: a shell command, a
+/// review, a diff, the credentials actions (sign in, save a key or a secret, remove a provider; a sign-in streams its
+/// progress to the session), and every setting of a session, from the approval
+/// mode to the model and the goal. The driver holds them until it is there
+/// instead of refusing: `shift+tab` before the first message must count for
+/// that message.
 fn needs_session(action: &UiAction) -> bool {
+    // An empty one is only told how it is written.
+    if let UiAction::Shell { command, .. } = action {
+        return !command.trim().is_empty();
+    }
     matches!(
         action,
-        UiAction::AuthStart(_)
+        UiAction::SelectModel(_)
+            | UiAction::SetEffort(_)
+            | UiAction::SetGoal(_)
+            | UiAction::SetPersona(_)
+            | UiAction::SetStyle(_)
+            | UiAction::SetContextLimit(_)
+            | UiAction::SetAutoCompact { .. }
+            | UiAction::SetTrimOutput(_)
+            | UiAction::AuthStart(_)
             | UiAction::SetKey(_)
             | UiAction::SetSecret(_)
             | UiAction::AuthRemove(_)
