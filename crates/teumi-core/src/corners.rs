@@ -258,8 +258,8 @@ pub(crate) fn message(found: &[Corner], suite_passed: bool) -> String {
     text.push_str(&format!(
         "Do properly what the task asked for there. What is right as it is stays: the task asked \
          for it, or there is a good reason. Then check the rest of the original task the same \
-         way. {suite} Reply with what you changed and, for what stayed, one sentence that tells \
-         the user why. No recap."
+         way. {suite} For what stayed, reply with one sentence that tells the user why, and no \
+         recap. If you changed something, reply with your whole summary again, that included."
     ));
     text
 }

@@ -762,6 +762,7 @@ pub fn replay_lines(events: &[SessionEvent], session_id: &str, steps: Steps) -> 
     let mut lines = Vec::new();
     let mut tools = ToolCallIds::telling(steps, Plan::of(events));
     let mut open: Vec<ToolCall> = Vec::new();
+    let mut closing = teumi_types::closing::ClosingCheck::default();
     // What the files held before the calls of this turn, in the order in which
     // those ran.
     let mut before: Vec<(&str, Option<String>)> = Vec::new();
@@ -779,6 +780,10 @@ pub fn replay_lines(events: &[SessionEvent], session_id: &str, steps: Steps) -> 
     let text = |text: &str| json!({"type": "text", "text": text});
     for (n, event) in teumi_types::branch::live_events(events).iter().enumerate() {
         let user = |content| told_again(session_id, "user_message_chunk", n, content);
+        // "All is well" to a closing check is no answer: the one before it is.
+        if closing.read(event) {
+            continue;
+        }
         match event {
             SessionEvent::Task {
                 text: task,

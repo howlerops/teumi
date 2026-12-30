@@ -178,6 +178,17 @@ impl Rig {
         command
     }
 
+    /// What a one-off job prints on stdout. `acp` is a command of this rig,
+    /// whose surroundings it gets.
+    pub fn job(&self, acp: &Command, args: &[&str]) -> String {
+        let mut command = Command::new(acp.get_program());
+        command.env_clear().current_dir(self.path(""));
+        command.envs(acp.get_envs().filter_map(|(k, v)| Some((k, v?))));
+        let out = command.args(args).stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
     pub fn connect(&self, mut command: Command, capabilities: Value) -> Client {
         let mut child = command.spawn().unwrap();
         let (tell, lines) = std::sync::mpsc::channel();
@@ -217,6 +228,15 @@ pub struct Client {
     pub next_id: u64,
     /// All that came while the last request ran, other than questions.
     pub others: Vec<Value>,
+}
+
+/// The text of the agent in these messages, as it came.
+pub fn said(messages: &[Value]) -> String {
+    let updates = messages.iter().map(|m| &m["params"]["update"]);
+    let texts = updates.filter(|u| u["sessionUpdate"] == "agent_message_chunk");
+    texts
+        .filter_map(|u| u["content"]["text"].as_str())
+        .collect()
 }
 
 impl Drop for Client {

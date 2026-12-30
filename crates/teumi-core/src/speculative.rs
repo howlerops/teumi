@@ -156,6 +156,74 @@ pub(crate) fn spawn_forwarder(
     })
 }
 
+/// Keeps back the words of a turn while they may be a closing check's "all is
+/// well", which is no answer (see [`teumi_types::closing`]). As soon as they
+/// are more than that, they go on to the sink like any other.
+pub(crate) struct Held {
+    sink: Arc<DeltaSink>,
+    words: Arc<Mutex<Words>>,
+}
+
+#[derive(Default)]
+struct Words {
+    text: String,
+    /// The end of the stream came while words were kept back.
+    done: bool,
+    passing: bool,
+}
+
+impl Words {
+    fn pass(&mut self, sink: &DeltaSink) {
+        self.passing = true;
+        if !self.text.is_empty() {
+            sink(StreamDelta::Text(std::mem::take(&mut self.text)));
+        }
+        if std::mem::take(&mut self.done) {
+            sink(StreamDelta::Done);
+        }
+    }
+}
+
+impl Held {
+    pub(crate) fn new(sink: Arc<DeltaSink>) -> Self {
+        Self {
+            sink,
+            words: Arc::default(),
+        }
+    }
+
+    /// The sink the turn streams into.
+    pub(crate) fn sink(&self) -> Arc<DeltaSink> {
+        let (sink, words) = (Arc::clone(&self.sink), Arc::clone(&self.words));
+        Arc::new(move |delta| {
+            let mut words = words.lock().unwrap_or_else(|e| e.into_inner());
+            match delta {
+                StreamDelta::Text(text) if !words.passing => {
+                    words.text.push_str(&text);
+                    if !teumi_types::closing::is_short_ack(&words.text) {
+                        words.pass(&*sink);
+                    }
+                }
+                StreamDelta::Done if !words.passing => words.done = true,
+                StreamDelta::ToolCallBegun { .. } => {
+                    words.pass(&*sink);
+                    sink(delta);
+                }
+                other => sink(other),
+            }
+        })
+    }
+
+    /// The turn is over: its words are shown, or were a mere confirmation.
+    pub(crate) fn end(self, show: bool) {
+        let mut words = self.words.lock().unwrap_or_else(|e| e.into_inner());
+        if !show {
+            words.text.clear();
+        }
+        words.pass(&*self.sink);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
