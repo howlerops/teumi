@@ -584,14 +584,14 @@ async fn parallel_delegates_run_concurrently() {
             }
         }
     }
-    let provider = ByTask {
+    let provider = Arc::new(ByTask {
         parent: MockProvider::new()
             .then_response(twin_delegates)
             .then_response(parent_final),
         children: vec![("do A", child_answer("A")), ("do B", child_answer("B"))],
-    };
+    });
     let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
-    providers.insert("anthropic".to_string(), Arc::new(provider));
+    providers.insert("anthropic".to_string(), provider.clone());
 
     let mut registry = ToolRegistry::new();
     registry.register(Arc::new(TouchTool));
@@ -632,15 +632,15 @@ async fn parallel_delegates_run_concurrently() {
     let summary = engine.run_task("fan out").await.unwrap();
     assert_eq!(summary.answer, "both done");
 
-    // Both children's results reached the transcript, in call order.
+    // Both children's results are in the log, whichever ended first.
     let events = store.load(summary.session_id).await.unwrap();
-    let delegate_results: Vec<&str> = events
-        .iter()
-        .filter_map(|e| match e {
-            SessionEvent::ToolResult { outcome, .. } => Some(outcome.content.as_str()),
-            _ => None,
-        })
-        .collect();
+    let saved = |e: &&SessionEvent| matches!(e, SessionEvent::ToolResult { .. });
+    assert_eq!(events.iter().filter(saved).count(), 2);
+    // The parent gets them in call order.
+    let requests = provider.parent.requests();
+    let told = requests[1].messages.iter();
+    let told = told.filter(|m| m.role == Role::Tool);
+    let delegate_results: Vec<&str> = told.map(|m| m.content.as_str()).collect();
     let a = delegate_results.iter().position(|c| c.contains("result A"));
     let b = delegate_results.iter().position(|c| c.contains("result B"));
     assert!(

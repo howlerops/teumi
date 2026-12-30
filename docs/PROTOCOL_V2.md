@@ -924,3 +924,27 @@ in all, `teumi_view::steps::closing_diff`), in place of the step-by-step
 counts. No provider request, compaction input or turn cut sees it. Old logs
 have none and show the files alone. An older binary skips the line, and an
 older client cannot decode the frame, as with every additive event.
+
+## 23. When a call begins (log only)
+
+`SessionEvent::ToolStarted { call_id }`, a line of the log and never a frame:
+clients get neither it nor a snapshot with it (`SessionEvent::is_log_only`).
+
+```
+{"type":"tool_started","call_id":"call_1"}
+```
+
+Written right before a call runs that may change something, after every
+question about it is answered. Tools that only look have none. Each
+`ToolResult` is written as soon as its call ends, so results of calls that ran
+side by side are in the order they ended; the model and the transcript have
+them in the order of the calls.
+
+A turn can stop in between: a crash, or an interrupt. When the session goes on
+(a message, `/retry`, `/compact`, `--resume`, ACP), the engine first writes a
+failed `ToolResult` for every call of the last answer that has none. It says
+that the call may have done some or all of its work, or, when no start was
+noted, that it changed nothing. From there it is a result like any other. In a
+log from before 0.1.22 a call without a result may have run.
+
+An older binary skips the line.

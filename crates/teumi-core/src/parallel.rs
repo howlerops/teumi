@@ -5,8 +5,9 @@
 //! files, and shell commands that only look or check (see
 //! [`crate::shell_class`]). Anything the planner cannot reason about (other
 //! shell commands, `verify`, a prompting call, a sweep across a directory) is
-//! a barrier and runs alone, in place. Results are always reported in call
-//! order, so the transcript is the same as the sequential one.
+//! a barrier and runs alone, in place. The model always gets the results in
+//! call order, so the transcript is the same as the sequential one; the log
+//! has them in the order the calls ended.
 
 use std::collections::HashSet;
 use std::path::PathBuf;

@@ -93,6 +93,12 @@ pub fn replayable_blocks<'a>(
 }
 
 impl SessionEvent {
+    /// Whether the event is there for the log's own reader only, and never
+    /// leaves the server: an older client could not read it.
+    pub fn is_log_only(&self) -> bool {
+        matches!(self, SessionEvent::ToolStarted { .. })
+    }
+
     /// Drop what only the server needs before the event leaves it (H7b-2,
     /// PLAN 10.7 rule 6): the provider-native blocks of a message, the file
     /// content a checkpoint keeps, and a task's attachments. Snapshots, live frames and ACP call
@@ -414,6 +420,13 @@ pub enum SessionEvent {
     ToolResult {
         call_id: String,
         outcome: ToolOutcome,
+    },
+    /// A call that may change something begins to run now: every question
+    /// about it is answered (additive). When its `ToolResult` never comes,
+    /// this tells "may have run" from "never began". It stays in the log:
+    /// clients do not get it ([`SessionEvent::is_log_only`]).
+    ToolStarted {
+        call_id: String,
     },
     ModelSelected {
         model: String,

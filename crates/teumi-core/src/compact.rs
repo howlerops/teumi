@@ -243,6 +243,7 @@ fn render_events<'a>(
             | SessionEvent::ModelSelected { .. }
             | SessionEvent::Review { .. }
             | SessionEvent::HandedOff { .. }
+            | SessionEvent::ToolStarted { .. }
             // A team stage note is display-only, never summarizer input.
             | SessionEvent::Progress { .. }
             | SessionEvent::Changes { .. }

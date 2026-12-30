@@ -166,11 +166,10 @@ fn a_cancelled_prompt_writes_nothing() {
     assert_eq!((asked.len(), stop), (1, json!("cancelled")));
     client.prompt("and now?", &[]);
     assert_eq!(rig.holds("AGENTS.md"), None);
-    // A turn that is cut off may be gone from the conversation. If it is
-    // there, it says that nothing was written.
+    // The stop comes before the refusal is saved or after it.
     let told = rig.told_model();
     assert!(
-        told.is_empty() || told.contains("nothing was written"),
+        told.contains("It changed nothing") || told.contains("nothing was written"),
         "{told}"
     );
 }

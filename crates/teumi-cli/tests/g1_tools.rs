@@ -225,7 +225,7 @@ async fn a_dry_run_or_refused_replace_records_no_checkpoint_effect_on_files() {
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use teumi_core::{Tool, ToolCtx, ToolOutcome, ToolRegistry, ToolSpec};
+use teumi_core::{Role, Tool, ToolCtx, ToolOutcome, ToolRegistry, ToolSpec};
 
 /// A tool that sleeps and records how many calls overlapped.
 struct Probe {
@@ -278,6 +278,7 @@ impl Tool for Probe {
 struct ProbeRun {
     max: usize,
     log: Vec<String>,
+    /// As the model got them.
     results: Vec<String>,
 }
 
@@ -333,18 +334,20 @@ async fn run_probe_together(
         stop_reason: StopReason::ToolUse,
         provider_blocks: Vec::new(),
     };
-    let mut engine = engine(
+    let model = Arc::new(
         MockProvider::new()
             .then_response(response)
             .then_response(text_response("done")),
-        Arc::clone(&store),
-        dir.path(),
-        ApprovalMode::ApproveAll,
     );
+    let yolo = ApprovalMode::ApproveAll;
+    let mut engine = engine(MockProvider::new(), store, dir.path(), yolo);
+    engine.providers.insert("mock".into(), model.clone());
     engine.tools = Arc::new(registry);
-    let summary = engine.run_task("go").await.unwrap();
-    let events = store.load(summary.session_id).await.unwrap();
-    let results = tool_results(&events).into_iter().map(|(c, _)| c).collect();
+    engine.run_task("go").await.unwrap();
+    let requests = model.requests();
+    let told = requests[1].messages.iter();
+    let results = told.filter(|m| m.role == Role::Tool);
+    let results = results.map(|m| m.content.clone()).collect();
     let log = log.lock().unwrap().clone();
     ProbeRun {
         max: max.load(Ordering::SeqCst),

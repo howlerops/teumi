@@ -1126,6 +1126,8 @@ pub struct ReplayFolder {
     entries: Vec<TranscriptEntry>,
     // call_id -> tool name from the most recent assistant message.
     call_names: std::collections::HashMap<String, String>,
+    // The calls of the most recent assistant message, in its order.
+    call_order: Vec<String>,
     // call_id -> the call's title (`tool_title`), same lifetime.
     call_titles: std::collections::HashMap<String, String>,
     turn_tools: Vec<ToolEvent>,
@@ -1276,7 +1278,9 @@ impl ReplayFolder {
                         });
                         return;
                     }
+                    self.call_order.clear();
                     for call in &message.tool_calls {
+                        self.call_order.push(call.id.clone());
                         self.call_names.insert(call.id.clone(), call.name.clone());
                         if let Some(title) = tool_title(&call.name, &call.arguments) {
                             self.call_titles.insert(call.id.clone(), title);
@@ -1319,7 +1323,19 @@ impl ReplayFolder {
                     ..ToolEvent::default()
                 };
                 fill_tool_output(&mut event, &outcome.content);
-                self.turn_tools.push(event);
+                // The log has results as the calls ended; they are shown as
+                // the calls were made.
+                let nth = |id: Option<&String>| {
+                    let order = &self.call_order;
+                    id.and_then(|id| order.iter().position(|call| call == id))
+                };
+                let this = nth(event.call_id.as_ref());
+                let later = |done: &&ToolEvent| nth(done.call_id.as_ref()) > this;
+                let after = match this {
+                    Some(_) => self.turn_tools.iter().rev().take_while(later).count(),
+                    None => 0,
+                };
+                self.turn_tools.insert(self.turn_tools.len() - after, event);
             }
             SessionEvent::ModelSelected { model, reason, .. } => {
                 self.flush_tools();
@@ -1372,6 +1388,8 @@ impl ReplayFolder {
                     text: handoff_note(to.as_deref(), carrier_ref),
                 });
             }
+            // For whoever continues the log, not for whoever reads it.
+            SessionEvent::ToolStarted { .. } => {}
             // A team stage note: one transcript note, shown as written.
             SessionEvent::Progress { text } => {
                 self.flush_tools();
@@ -2687,6 +2705,34 @@ mod shell_tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn results_are_shown_as_the_calls_were_made_not_as_they_ended() {
+        let mut asks = teumi_types::Message::assistant("");
+        let call = |id: &str| teumi_types::ToolCall {
+            id: id.into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": id}),
+        };
+        asks.tool_calls = ["c1", "c2", "c3"].map(call).to_vec();
+        let mut events = vec![SessionEvent::Message {
+            parent_id: None,
+            message: asks,
+        }];
+        for id in ["c3", "c1", "c2"] {
+            events.push(SessionEvent::ToolStarted { call_id: id.into() });
+            events.push(SessionEvent::ToolResult {
+                call_id: id.into(),
+                outcome: teumi_types::ToolOutcome::ok("x"),
+            });
+        }
+        let entries = replay(&events);
+        let [TranscriptEntry::ToolSummary { events, .. }] = &entries[..] else {
+            panic!("one group: {entries:?}");
+        };
+        let ids: Vec<_> = events.iter().filter_map(|e| e.call_id.as_deref()).collect();
+        assert_eq!(ids, ["c1", "c2", "c3"]);
     }
 
     #[test]

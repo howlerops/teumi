@@ -17,6 +17,7 @@ const TEXT_CHARS: usize = 200;
 /// behind and without what only the server needs (H7b-2).
 pub fn wire_events(events: &[SessionEvent]) -> Vec<SessionEvent> {
     let mut events = teumi_core::branch::live_events(events).into_owned();
+    events.retain(|event| !event.is_log_only());
     events
         .iter_mut()
         .for_each(SessionEvent::strip_provider_blocks);
