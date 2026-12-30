@@ -172,6 +172,12 @@ impl MeteredStore {
             return;
         };
         for event in events {
+            // The lead's session is the one that goes on after a crash.
+            if matches!(event, SessionEvent::CommandStarted { .. }) {
+                if let Err(e) = self.inner.append(lead, event).await {
+                    tracing::warn!(error = %e, "cannot record a child's command");
+                }
+            }
             let SessionEvent::Checkpoint {
                 path,
                 prior_content_b64,

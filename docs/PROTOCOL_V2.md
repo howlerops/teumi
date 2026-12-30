@@ -953,4 +953,20 @@ that the call may have done some or all of its work, or, when no start was
 noted, that it changed nothing. From there it is a result like any other. In a
 log from before 0.1.22 a call without a result may have run.
 
-An older binary skips the line.
+`SessionEvent::CommandStarted { pid, started, command }` is a second line of
+this kind:
+
+```
+{"type":"command_started","pid":4711,"started":91822,"command":"npm run dev"}
+```
+
+Written once a shell command has run for a second, and at once for one that
+starts in the background; a sub-agent's is in its lead's log too. `started` is
+when the process began, in the system's own unit, so a reused number is not
+taken for it. A command goes on when Teumi is killed. So when the session goes
+on in another process, a user message of the harness (it begins with
+`[background command`) names the ones that still run and says how to stop
+them, once. A client that opens such a session gets a `Note` about it. Teumi
+stops none of them by itself.
+
+An older binary skips both lines.

@@ -108,6 +108,46 @@ fn killed_during_a_command_the_finished_steps_stay_and_nothing_runs_again() {
 }
 
 #[test]
+fn a_command_that_outlived_the_crash_is_named_with_how_to_stop_it() {
+    let rig = Rig::new(&[calls(&[(
+        "bash",
+        json!({"command": "echo $$ > pid.txt; sleep 30; echo ended > ran.txt"}),
+    )])]);
+    let noted = || {
+        let sessions = rig.dir.path().join("home/.teumi/sessions");
+        let files = std::fs::read_dir(sessions).into_iter().flatten().flatten();
+        let mut texts = files.filter_map(|file| std::fs::read_to_string(file.path()).ok());
+        texts.any(|text| text.contains("command_started"))
+    };
+    let mut client = rig.client(&YOLO);
+    begin(&mut client, "start the pears");
+    wait_until("the note of the command", noted);
+
+    let mut client = after_a_crash(&rig, client, &YOLO);
+    client.prompt("go on with plums", &[]);
+    let messages = last_request(&rig);
+    let pid = rig.holds("pid.txt").unwrap();
+    let pid = pid.trim();
+    let stop = format!("kill -- -{pid}");
+    assert!(
+        has(&messages, "from before still running]"),
+        "{messages:#?}"
+    );
+    assert!(has(&messages, &stop), "{messages:#?}");
+    // It says so once.
+    client.prompt("and the figs", &[]);
+    let told = last_request(&rig);
+    let told = told.iter().filter(|m| m.to_string().contains(&stop));
+    assert_eq!(told.count(), 1);
+
+    let stopped = std::process::Command::new("sh")
+        .args(["-c", &stop])
+        .status();
+    assert!(stopped.unwrap().success(), "it did still run");
+    assert_eq!(rig.holds("ran.txt"), None);
+}
+
+#[test]
 fn killed_while_a_question_waits_nothing_is_done_without_an_answer() {
     let rig = Rig::new(&[calls(&[write("asked.txt", "never")])]);
     let ask = ["--approval-mode", "ask"];

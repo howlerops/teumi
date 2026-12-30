@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use teumi_core::{Phase, SessionId};
+use teumi_core::{leftover, Phase, SessionId};
 use teumi_protocol::{
     ConfigPatch, Decision, ForkOriginWire, Frame, ModelWire, Payload, PlanDecision,
     SessionMetaWire, PROTOCOL_VERSION,
@@ -3217,6 +3217,7 @@ async fn attach(
         old.forward.abort();
     }
     // The session must exist somewhere: live in the hub or on disk.
+    let mut opened = false;
     let handle = match state.hub.handle(&session_id) {
         Some(handle) => handle,
         None => {
@@ -3235,6 +3236,7 @@ async fn attach(
             }
             let handle = ensure_session_for(state, session_id);
             handle.recall_agents(crate::side::earlier_agents(state, session_id).await);
+            opened = true;
             handle
         }
     };
@@ -3295,6 +3297,10 @@ async fn attach(
     // watermark; the append lock still held makes the persisted log match it.
     let (watermark, live) = handle.snapshot_point();
     drop(append_guard);
+    let left = match opened {
+        true => leftover::note_for_user(&leftover::leftovers(&events)),
+        false => None,
+    };
     let events = crate::rewind::wire_events(&events);
     let events = handle.secrets().clean(&events).unwrap_or(events);
     let snapshot = Frame {
@@ -3336,6 +3342,9 @@ async fn attach(
         forward,
         pump,
     });
+    if let Some(text) = left {
+        handle.publish(Payload::Note { text });
+    }
 }
 
 /// Provider auth status rows (the AuthProvidersReq answer).
