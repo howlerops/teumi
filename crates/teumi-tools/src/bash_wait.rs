@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use teumi_core::{jobs, JobState, SessionId, ToolCtx, ToolOutcome};
 
-use crate::bash::{clean_output, now_running, IDLE_ADVICE};
+use crate::bash::{clean_output, now_running};
 use crate::proc_watch::{self, Still};
 
 /// How often the commands are looked at.
@@ -60,7 +60,10 @@ pub async fn wait(ctx: &ToolCtx, ids: &[String], limit: Duration) -> ToolOutcome
             let running = now_running(jobs::pid(session, &id)).await;
             format!(
                 "{id} still runs, but was silent for the last {} s, with no CPU used for it on \
-                 this computer.{IDLE_ADVICE} `wait {id}` goes on waiting.{running}",
+                 this computer. That is normal when the work goes on elsewhere (a container, \
+                 another machine, a daemon). Look there before you wait again: `ps`, twice, tells \
+                 whether it uses the CPU. If it does, `wait {id}` goes on waiting. If not, find \
+                 out what it waits for.{running}",
                 idle.as_secs()
             )
         }

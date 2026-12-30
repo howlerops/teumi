@@ -555,7 +555,7 @@ impl JobOwner {
 }
 
 /// What to make of [`Still::Idle`], without a guess at which it is.
-pub(crate) const IDLE_ADVICE: &str = " Such silence is normal when the work goes on elsewhere (a \
+const IDLE_ADVICE: &str = " Such silence is normal when the work goes on elsewhere (a \
      container, another machine, a daemon), and then it is no reason to stop it. If it takes \
      longer than it should, look at what runs there (`ps`) before you decide.";
 
