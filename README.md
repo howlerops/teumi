@@ -818,11 +818,11 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
 
 ## Benchmarks
 
-**Results and methodology:** [evals/PERFORMANCE.md](evals/PERFORMANCE.md) covers the head-to-head eval against
-oh-my-pi (same model, 42 tasks across JS/TS/Rust/Go, hidden tests, ×3 repeats), the feature ablations, and per-tool
-harness overhead on a 50k-file repo. The runner and task generators are in `evals/cross-harness/`.
-[evals/deepswe](evals/deepswe/README.md) is a kit you run yourself: Teumi, oh-my-pi and Claude Code on the same long
-code changes from DeepSWE, scored by its hidden tests.
+**Results and methodology:** [evals/PERFORMANCE.md](evals/PERFORMANCE.md) has every scored comparison, how it was run, and
+what we changed because of it: long code changes from DeepSWE against oh-my-pi and Claude Code, 42 short tasks across
+JS/TS/Rust/Go against oh-my-pi with the feature ablations, and per-tool harness overhead on a 50k-file repo.
+[evals/deepswe](evals/deepswe/README.md) is the kit for the long ones, which you run yourself. The runner and task
+generators of the short ones are in `evals/cross-harness/`.
 
 `teumi bench` compares models on a fixed task suite. `--list` prints the curated free-tier
 model list. `teumi eval` scores verifier-checked mini-swe tasks (see `evals/mini_swe.toml`).
