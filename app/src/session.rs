@@ -345,7 +345,12 @@ pub struct Driver {
     /// The last connection label written to the trace (debug only).
     traced: String,
     attempts: u32,
-    last: String,
+    /// The client's state, and the count of changes it was built at. A pass
+    /// with nothing new uses it again: the passes run many times a second, and
+    /// a long conversation is a lot to copy (see [`Driver::state`]).
+    state: Option<(u64, Arc<ViewModelSnapshot>)>,
+    /// The state and the connection label last published.
+    last: Option<(Arc<ViewModelSnapshot>, String)>,
     /// The staged chip labels the last snapshot carried. The chips are read
     /// into the view at publish time, so a change to them publishes too.
     staged: Vec<String>,
@@ -391,7 +396,8 @@ impl Driver {
                 retry_at: None,
                 connecting_since: None,
                 attempts: 0,
-                last: String::new(),
+                state: None,
+                last: None,
                 staged: Vec::new(),
                 startup_sent: false,
                 held: Vec::new(),
@@ -452,7 +458,7 @@ impl Driver {
         for alert in self.client.take_alerts() {
             push_alert(alert);
         }
-        let state = self.client.state();
+        let state = self.state();
         if self.traced != state.connection_label {
             trace(format!(
                 "state {:?} label={:?} error={:?}",
@@ -541,16 +547,15 @@ impl Driver {
             }
         }
         self.run_held(&state);
-        let mut snapshot = self.client.state();
-        let word = retrying_label(&snapshot.connection, self.status.reconnecting());
-        snapshot.connection_label = self.label(word);
-        // Snapshots carry no PartialEq; the JSON form is the change test.
-        let json = serde_json::to_string(&snapshot).unwrap_or_default();
+        let state = self.state();
+        let label = self.label(retrying_label(&state.connection, self.status.reconnecting()));
         // A submit that clears the staged image chips changes nothing in the
         // core, so the chips are compared here too (the view copies them).
         let staged = crate::chat::staged_labels();
-        if publish_due(&json, &self.last, &staged, &self.staged) {
-            self.last = json;
+        if publish_due(&state, &label, self.last.as_ref()) || staged != self.staged {
+            let mut snapshot = ViewModelSnapshot::clone(&state);
+            snapshot.connection_label = label.clone();
+            self.last = Some((state, label));
             self.staged = staged;
             if self.out.send(snapshot).is_err() {
                 return false;
@@ -559,12 +564,22 @@ impl Driver {
         true
     }
 
+    /// The client's state, copied again only when it changed since the last
+    /// call.
+    fn state(&mut self) -> Arc<ViewModelSnapshot> {
+        let seen = self.state.as_ref().map(|(count, _)| *count);
+        if let Some((count, state)) = self.client.state_since(seen) {
+            self.state = Some((count, Arc::new(state)));
+        }
+        self.state.as_ref().map(|(_, state)| state.clone()).unwrap_or_default()
+    }
+
     /// Whether an action waits in [`Driver::held`]: there is no session yet
     /// and the action needs one, or it is a message and the config it must run
     /// under (a startup flag, a mode picked before the first message) is still
     /// on its way. Once something waits, later actions queue behind it.
     fn must_wait(&self, action: &UiAction) -> bool {
-        if self.client.state().session_id.is_some() {
+        if self.client.attached_session().is_some() {
             return false;
         }
         let configuring = !self.held.is_empty()
@@ -703,6 +718,8 @@ impl Driver {
                     connect_options(&self.options),
                 ) {
                     self.client = client;
+                    // Another client counts its changes from the start.
+                    self.state = None;
                 }
             }
         }
@@ -716,10 +733,18 @@ impl Drop for Driver {
     }
 }
 
-/// Whether the driver publishes a snapshot: the core state changed, or the
-/// staged chips changed (a submit that clears them changes no core state).
-fn publish_due(json: &str, last: &str, staged: &[String], last_staged: &[String]) -> bool {
-    json != last || staged != last_staged
+/// Whether the driver publishes a snapshot: the core's state or the connection
+/// label is not the one last sent. A state that was not built again is the same
+/// one, and is not compared.
+fn publish_due(
+    state: &Arc<ViewModelSnapshot>,
+    label: &str,
+    last: Option<&(Arc<ViewModelSnapshot>, String)>,
+) -> bool {
+    match last {
+        Some((sent, said)) => said != label || (!Arc::ptr_eq(sent, state) && sent != state),
+        None => true,
+    }
 }
 
 /// Maps one UI action to its core call. A call the core refuses (no session
@@ -1231,12 +1256,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_cleared_chip_publishes_even_when_the_core_state_is_unchanged() {
-        let chip = vec!["[img shot.png \u{b7} 2.0 KB]".to_string()];
-        assert!(!publish_due("{}", "{}", &chip, &chip));
-        assert!(publish_due("{}", "{}", &[], &chip));
-        assert!(publish_due("{}", "{}", &chip, &[]));
-        assert!(publish_due("{\"a\":1}", "{}", &[], &[]));
+    fn a_new_state_or_label_is_published_and_an_equal_one_is_not() {
+        let state =
+            |goal: &str| Arc::new(ViewModelSnapshot { goal: goal.into(), ..Default::default() });
+        let sent = (state("a"), "connected".to_string());
+        assert!(publish_due(&sent.0, "connected", None));
+        assert!(!publish_due(&sent.0, "connected", Some(&sent)));
+        // Built again, and the same: a change the view does not show.
+        assert!(!publish_due(&state("a"), "connected", Some(&sent)));
+        assert!(publish_due(&state("b"), "connected", Some(&sent)));
+        assert!(publish_due(&sent.0, "reconnecting", Some(&sent)));
+    }
+
+    /// The passes run many times a second. One that finds nothing new must not
+    /// copy the conversation again (it cost a tenth of a core in a long chat).
+    #[test]
+    fn a_pass_with_nothing_new_copies_no_state() {
+        let options = LiveOptions { url: "ws://127.0.0.1:1".into(), ..Default::default() };
+        let (_actions, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out, mut published) = tokio::sync::mpsc::unbounded_channel();
+        let mut driver = Driver::start(options, Arc::default(), rx, out).expect("a driver");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while driver.state().connection != ConnectionState::Disconnected {
+            assert!(Instant::now() < deadline, "the refused connection never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // No retry in this test: it is a change.
+        driver.retry_at = Some(Instant::now() + Duration::from_secs(600));
+        assert!(driver.step());
+        let before = driver.state();
+        while published.try_recv().is_ok() {}
+        for _ in 0..20 {
+            assert!(driver.step());
+        }
+        assert!(Arc::ptr_eq(&before, &driver.state()), "an idle pass copied the state");
+        assert!(published.try_recv().is_err(), "an idle pass published");
+        driver.client.note_local("saved");
+        assert!(driver.step());
+        assert!(published.try_recv().is_ok(), "a change was not published");
+        // The staged chips are no part of the core's state.
+        driver.staged = vec!["[img shot.png]".into()];
+        assert!(driver.step());
+        assert!(published.try_recv().is_ok(), "a cleared chip was not published");
     }
 
     #[test]

@@ -2262,7 +2262,7 @@ pub fn entry_lines(entry: &TranscriptEntry) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 /// The approval awaiting a decision, pre-summarized for the sheet.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PendingApprovalView {
     pub request_id: String,
     /// Tool name.
@@ -2476,7 +2476,7 @@ pub struct SideChat {
 }
 
 /// What a client shows of an open [`SideChat`].
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SideView {
     pub rows: Vec<RenderedRow>,
     pub waiting: bool,
@@ -3012,7 +3012,7 @@ pub struct StatusPart {
     pub text: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewModelSnapshot {
     pub connection: ConnectionState,
     pub connection_label: String,
