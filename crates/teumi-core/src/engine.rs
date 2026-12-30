@@ -6998,7 +6998,8 @@ fn latest_plan(events: &[SessionEvent]) -> Option<Vec<teumi_types::PlanItem>> {
 }
 
 /// First line of the task, trimmed to ~[`TITLE_MAX_CHARS`] characters.
-fn session_title(task: &str) -> String {
+/// A session's title: the first line of its first task, cut to fit a list.
+pub fn session_title(task: &str) -> String {
     let first_line = task.trim().lines().next().unwrap_or("").trim();
     let mut title: String = first_line.chars().take(TITLE_MAX_CHARS).collect();
     if first_line.chars().count() > TITLE_MAX_CHARS {

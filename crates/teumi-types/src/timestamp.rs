@@ -32,6 +32,11 @@ impl Timestamp {
         Self(ts)
     }
 
+    /// The instant of a file time. `None` outside the range that dates have.
+    pub fn from_system_time(at: std::time::SystemTime) -> Option<Self> {
+        jiff::Timestamp::try_from(at).ok().map(Self)
+    }
+
     /// The underlying jiff instant.
     pub fn as_jiff(self) -> jiff::Timestamp {
         self.0

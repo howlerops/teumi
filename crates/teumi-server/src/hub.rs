@@ -3236,21 +3236,7 @@ pub(crate) fn notify_wake_text(prompt: &str) -> String {
     )
 }
 
-/// Session title for a submitted task (mirror of the engine's own rule:
-/// first line, 60 chars, ellipsis on truncation) — used when the server
-/// reserves the session before the engine's create call.
-pub fn session_title(task: &str) -> String {
-    const TITLE_MAX_CHARS: usize = 60;
-    let first_line = task.trim().lines().next().unwrap_or("").trim();
-    let mut title: String = first_line.chars().take(TITLE_MAX_CHARS).collect();
-    if first_line.chars().count() > TITLE_MAX_CHARS {
-        title.push('…');
-    }
-    if title.is_empty() {
-        title = "(empty task)".into();
-    }
-    title
-}
+pub use teumi_core::engine::session_title;
 
 /// The standing-goal wrapper (the TUI's `task_with_goal`): prepends the
 /// goal so the model keeps working across turns until it is met.
