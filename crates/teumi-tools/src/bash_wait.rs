@@ -48,7 +48,26 @@ pub fn failed(ctx: &ToolCtx, ids: &[String]) -> bool {
         .any(|job| ids.contains(&job.id) && job.state != ok)
 }
 
-/// A `wait` for one of the session's commands that stands behind other
+/// A `wait` for the session's commands at the very end of `command`, and what
+/// stands before it: `make; wait bg1`. Only there it is certain without a
+/// shell's reading that no quote, script or `if` holds it.
+pub fn at_the_end<'a>(command: &'a str, ctx: &ToolCtx) -> Option<(&'a str, Wait)> {
+    let known = jobs::list(ctx.session_id?);
+    let (before, _) = command.rsplit_once("wait ")?;
+    let mut wait = parse(command[before.len()..].trim_end())?;
+    if wait.rest.is_some() || !wait.ids.iter().any(|id| known.iter().any(|j| j.id == *id)) {
+        return None;
+    }
+    let before = before.trim_end_matches([' ', '\t']);
+    wait.if_ok = before.ends_with("&&");
+    let first = match before.strip_suffix("&&") {
+        Some(first) => first,
+        None => before.ends_with([';', '\n', '&']).then_some(before)?,
+    };
+    (!first.trim().is_empty()).then_some((first, wait))
+}
+
+/// A `wait` for one of the session's commands that stands between other
 /// commands, where only the shell would see it: it knows none of them, says
 /// so in a line that is easily missed, and goes on without waiting.
 pub fn misplaced(command: &str, ctx: &ToolCtx) -> Option<String> {

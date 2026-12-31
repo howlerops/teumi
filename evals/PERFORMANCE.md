@@ -31,6 +31,7 @@ The last two comparisons, both on Dec 30, 2026, put Teumi next to omp 19.8.2 on 
 **At least as good and no dearer, but slower: 16% more minutes, and all of them in one task.** In scriggo Teumi ran long test suites more often than omp both
 times, for 40 minutes more in all. The other four tasks together took Teumi 154 minutes and omp 156. The model works equally long in both.
 Two days earlier Teumi 0.1.20 took 218 minutes for these five tasks once, and solved 4.
+Three more rounds of scriggo alone (run 7, Teumi 0.1.22, no omp beside it) were all solved, in 60 minutes on average: the gap is still there.
 
 ### How a run works
 
@@ -71,7 +72,7 @@ python3 evals/deepswe/waits.py  ~/teumi-bench/NAME   # commands of one turn that
 
 ### The runs
 
-All with `claude-opus-5-6` at high effort, one run per task. Dates are UTC and name the end of the run.
+All with `claude-opus-5-6` at high effort, one run per task (run 7: three). Dates are UTC and name the end of the run.
 
 | # | Run | Teumi build | Tasks | Solved | Minutes | List price | What it was for |
 |---|---|---|---|---|---|---|---|
@@ -81,6 +82,7 @@ All with `claude-opus-5-6` at high effort, one run per task. Dates are UTC and n
 | 4 | `stuck-fix`, Dec 29 | `eae8e80` | 6 | 3 | 245 | $32.34 | Hung commands handed back |
 | 5 | `teumi-vs-omp`, Dec 30 | 0.1.21 | 6, with omp | 6, omp 6 | 151, omp 160 | $23.33, omp $24.32 | Thinking sent back |
 | 6 | `side-by-side`, Dec 30 | `2a985cc` | 5, with omp | 5, omp 4 | 157, omp 126 | $22.77, omp $23.96 | Commands of one turn side by side |
+| 7 | `long-suites`, Dec 31 | 0.1.22 | scriggo, three rounds | 3 of 3 | 49.6, 57.2, 74.2 | $8.80, $10.13, $11.00 | A long suite once, at the end |
 
 Minutes on the six tasks that were run again (`no`: not solved, `time`: out of time):
 
@@ -123,6 +125,17 @@ What each run showed:
    - Teumi's first test run in each project took about as long as in run 5, so the computer is probably not the cause.
    - omp's scc change didn't build once the hidden tests were added. A name clash is likely, as in Teumi's run 4, but the compiler's message wasn't found.
 
+7. **No faster, but the late full pass is gone.** 60 minutes on average, against 48.2 and 71.7 for Teumi and 35.0 and 45.0 for omp before. Model time was
+   21.6 minutes, commands 38.6. Full passes of the long suite fell from five to three a round:
+   - **What worked:** after a late fix the model ran only the tests the fix could reach (rounds 1 and 2). In round 1 that means the final code never had a full
+     pass. In round 3 it ran the whole suite again after its fixes, for 11 minutes.
+   - **The old code** took at least one full pass a round, 8 to 11 minutes, to tell its old failures from new ones; round 1 did it twice. Rounds 1 and 3
+     worked on meanwhile. Round 2 started it at minute 21, in one job with the new code, and waited for much of the 22 minutes.
+   - **Waits broke off early**, seven times, and four commands were moved to the background, each after 3 minutes without a word and without CPU use by
+     the command itself. The suite was at work in the container all the while: `OrbStack Helper`, which runs the containers, used one to four cores in the samples
+     taken. In round 3 the model gave up on `wait` and wrote its own loop.
+   - Time spent only waiting: about 4.5, 22 and 13 minutes.
+
 ### What we changed, and whether it helped
 
 *Shown* means that a later run points to it. No change was tested alone, so even there other changes went in with it.
@@ -140,8 +153,11 @@ What each run showed:
 | Run commands of one turn side by side (#157, #159) | Run 5: 8.0 minutes in line (scc 4.1, scriggo 3.4, wasmi 0.5). omp starts all calls of a turn at once | **Not shown.** In scripted turns 10 s became 5 s, and 11 s became 6 s. In run 6 it happened once and saved about 17 s; the model marked 2 of 305 calls. No wrong mark |
 | Log the real time of a call that writes a file and then runs commands (#158) | Run 5: 1.2 minutes in wasmi were logged as 0 | Fixes the log, not the speed |
 | Say to look before waiting on a silent build again (#158) | Run 5: four waits of 185 s on hung builds in vitest, at most half of them avoidable (estimate) | Not tested on a hung build: vitest is not in run 6. On a healthy suite the model waited again without looking |
-| Let `wait bg1` have commands after it, and let a silent command take as long as the same one took before in the session (#163) | Run 6: `wait bg1; cat ...` went to the shell, which knows no `bg1` and went on at once; one healthy suite of 12 minutes took four waits | Not run yet |
-| Run a long suite once, at the end; after a late fix, only the tests it can reach (#164) | Run 6: after the closing check's small fix in scriggo the full suite ran once more, for 11 minutes, and found nothing new. The closing checks only said not to repeat a suite that passed since the last edit, so any fix set it off again | Not tried in a real run yet. About 11 minutes on scriggo at best (estimate), little elsewhere. The price: a late fix that breaks something far away can go unseen. The closing checks themselves stay |
+| Let `wait bg1` have commands after it, and let a silent command take as long as the same one took before in the session (#163) | Run 6: `wait bg1; cat ...` went to the shell, which knows no `bg1` and went on at once; one healthy suite of 12 minutes took four waits | **Half.** In run 7 commands after a `wait` ran as they should. Healthy suites still broke off seven waits: no two commands were the same, so "as long as before" never applied |
+| Run a long suite once, at the end; after a late fix, only the tests it can reach (#164) | Run 6: after the closing check's small fix in scriggo the full suite ran once more, for 11 minutes, and found nothing new. The closing checks only said not to repeat a suite that passed since the last edit, so any fix set it off again | **Shown for the late pass, not for the minutes.** Run 7: three full passes a round, five before. The rounds were no faster. The price: a late fix that breaks something far away can go unseen. The closing checks themselves stay |
+| A silent command does not count as idle while the program that runs the containers uses a fifth of a core or more (#188) | Run 7: seven waits broken off and four commands moved, on healthy suites | Not run yet. Should show as no `wait` handed back after about 185 s on a healthy suite. When nothing works in any container, a hung command still comes back after 3 minutes; while another container is busy, after 5, and a `wait` for it after 10 |
+| `make; wait bg1`: a `wait` at the very end of a call waits, after what stands before it (#188) | Run 7: refused once, and nothing of the call ran | Not run yet. Between other commands it is still refused |
+| On the old code run only the failing test; a long suite there once at most, first, in the background (#188) | Run 7: four full passes over the old code in three rounds, one of them in the way | Not run yet. Should show as fewer full passes over the old code, and no second one |
 | Read the history from the cache when compacting, keep the user's own words (#145) | Run 2: 843k tokens of summary calls with nothing from the cache. Run 1: the lost wording above | Never used since: nothing has compacted |
 | Ask the model to write down what it settles (#152) | Run 4: scriggo planned at length and wrote none of it down | Not measured |
 
@@ -163,8 +179,11 @@ which #136, #141 and #142 fixed.
 
 ### Open
 
-- **Long test suites run again and again** are the largest gap left: 13 minutes more commands than omp in run 5 and 27 in run 6, on scriggo alone. #164 asks for
-  one run at the end, and has not been tried with a real model. Three rounds of scriggo, Teumi only, would show whether the model follows it.
+- **Long test suites** are still the largest gap: 13 minutes more commands than omp in run 5 and 27 in run 6, on scriggo alone, and run 7 was no faster. What
+  is left there is the pass over the old code and the time spent only waiting.
+- **Work on another computer** (`ssh`, a remote Docker) shows no sign here, so a silent command of that kind still comes back after 3 minutes, healthy or not.
+- **Weighed for the waits and not built:** to read the names of the output files off the command and see whether they grow. It would have covered 4 of the 11 cases of
+  run 7: in round 2 the suite ran without its progress line and wrote next to nothing.
 - **Side by side** needs several rounds of a task that has long commands in one turn, such as scc, before anyone can say what it is worth.
 
 ### What makes the numbers unreliable
