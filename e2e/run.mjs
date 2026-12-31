@@ -937,7 +937,7 @@ await scenario('W8', 'goal and plan review: a goal goes on until the reviewer ag
     { prompt: 'Goal check: not met yet.', turns: [write('b.txt'), { text: 'Now both are there.\n\nGOAL COMPLETE' }] },
     { prompt: 'import the list', turns: [plan('add the table', 'write the import', 'add the page', 'test it all'), { text: 'Here is the plan.' }] },
     { prompt: 'What is wrong with this plan?', turns: [{ text: 'VERDICT: NEEDS_FIX\n- step 2: a broken line stops it' }] },
-    { prompt: 'Plan review:', turns: [plan('add the table', 'import and report broken lines', 'add the page', 'test it all'), { text: 'The plan reports broken lines now.' }] },
+    { prompt: 'Plan review:', turns: [plan('add the table', 'import and report broken lines', 'add the page', 'test it all'), { text: 'The plan reports broken lines now.\n\n```teumi-ui\n{"type": "form", "title": "Import", "fields": [{"name": "show", "label": "Should people see the broken lines?", "kind": "select", "options": ["Yes (recommended)", "No"]}]}\n```' }] },
   ] }));
   const { lx, sid, vw } = await sharedSession('w8', 'e2e w8', { extraEnv: { TEUMI_MOCK_SCRIPT: script } });
   lx.setAuto(true);
@@ -957,6 +957,8 @@ await scenario('W8', 'goal and plan review: a goal goes on until the reviewer ag
   await soft(s, lx.turnDone(sid, 90000, mark), 'the plan run did not finish');
   await soft(s, waitBody(vw, (t) => t.includes('import and report broken lines'), 20000, 'the updated plan'),
     'the page does not show the plan as its readers changed it');
+  await soft(s, waitBody(vw, (t) => t.includes('Should people see the broken lines?') && !t.includes('teumi-ui'), 20000, 'the question of the readers'),
+    'the page does not ask what the readers left open, as a form');
 });
 
 // What the terminal app tells the terminal about its work (OSC 7501, see

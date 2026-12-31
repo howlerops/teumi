@@ -60,10 +60,19 @@ const FORM = answer('deploy it', 'I need four things first.\n\n' + drawn({ type:
   { name: 'replicas', label: 'Replicas', kind: 'number', placeholder: '2' },
   { name: 'notify', label: 'Tell the team', kind: 'check' },
   { name: 'note', label: 'Note', kind: 'text', placeholder: 'optional' }] }));
+const SETS = answer('plan the queue', 'A few things before I plan this.\n\n' + [
+  { title: 'Storage', submit_label: 'Use these', fields: [
+    { name: 'db', label: 'Which database should the queue use?', kind: 'select', options: ['Postgres, already in the project', 'SQLite, one file', 'Redis, a new service'] },
+    { name: 'keep', label: 'How many days should finished jobs stay?', kind: 'number', placeholder: '30' }] },
+  { title: 'Retries', fields: [{ name: 'n', label: 'How often should a failed job be tried again?', kind: 'number', placeholder: '3' }] },
+  { title: 'Alerts', fields: [{ name: 'who', label: 'Who hears about a job that failed for good?', kind: 'text' }] },
+].map((set) => drawn({ type: 'form', ...set })).join('\n\n'));
 const CHAT_STATES = [
   { name: '40-answer-charts', server: { quiet: true, events: CHARTS }, wait: 'CI time halved' },
   { name: '41-answer-shares-table', server: { quiet: true, events: SHARES }, wait: 'JSON lines' },
   { name: '42-answer-form', server: { quiet: true, events: FORM }, wait: 'Environment' },
+  { name: '44-answer-form-sets', server: { quiet: true, events: SETS }, wait: 'Which database',
+    run: async (page) => { await page.getByRole('radio').first().click(); await page.waitForTimeout(300); } },
   { name: '43-answer-chart-arrives', server: { quiet: true, after: [{ type: 'delta', delta: { kind: 'text',
     text: 'Here it is.\n\n```teumi-ui\n{"type":"chart","kind":"bar","points":[{"label":"teumi-core","va' } }] }, wait: 'Here it is' },
   { name: '12-chat-empty', server: { quiet: true }, wait: 'a token-efficient Rust coding agent' },

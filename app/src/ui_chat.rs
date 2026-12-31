@@ -59,6 +59,9 @@ const POPOVER_ROW_H: f32 = 60.0;
 const APPROVAL_H: f32 = 180.0;
 const PLAN_BASE_H: f32 = 276.0;
 const MIN_TRANSCRIPT_H: f32 = 120.0;
+/// What stays on the page beside a form: the bar, the least of the transcript,
+/// the strip and the message box.
+pub(crate) const AROUND_FORM_H: f32 = BAR_H + MIN_TRANSCRIPT_H + STRIP_H + DOCK_BASE_H;
 
 /// One piece of an assistant row: prose, or a fenced code block.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -599,7 +602,12 @@ pub fn dock(
         let actions = actions.clone();
         move || approval_sheet(model, actions.clone())
     }))
-    .child(when(move || model.with(|m| m.plan.is_some()), {
+    .child(when(move || nav.with(|n| n.questions.is_some()), {
+        let actions = actions.clone();
+        move || crate::ui_form::sheet(nav, actions.clone())
+    }))
+    // The answers change the plan, so the questions come first.
+    .child(when(move || model.with(|m| m.plan.is_some()) && !crate::ui_form::open(nav), {
         let actions = actions.clone();
         move || plan_sheet(model, actions.clone())
     }))
@@ -1055,7 +1063,9 @@ pub fn transcript_px(
     if approval {
         reserve += APPROVAL_H;
     }
-    if plan_lines > 0 || model.with(|m| m.plan.is_some()) {
+    reserve += crate::ui_form::form_px(nav);
+    let plan = plan_lines > 0 || model.with(|m| m.plan.is_some());
+    if plan && !crate::ui_form::open(nav) {
         reserve += PLAN_BASE_H + plan_lines as f32 * 20.0;
     }
     (window - reserve).max(MIN_TRANSCRIPT_H)

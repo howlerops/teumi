@@ -36,6 +36,19 @@ chat with the conversation as text (`chat.md`), the full exchange (`acp.jsonl`),
 | `--sealed FILE` | adds chats that nobody tunes on (see below) |
 | `--jobs 4` | four at a time, to be done sooner; the minutes then mean less |
 
+## Charts, tables and forms
+
+Eight more chats ask one thing: does Teumi draw when that helps, leave it when it doesn't, and get the numbers right? They are for Teumi
+alone and only run when named. Four ask for something that is easier to see (values are compared with the project's files), two for one fact and
+for steps (a drawing is wrong there), one needs answers only the person has (a form, and then its answers used), one is a clear request (no form).
+
+```sh
+python3 evals/chats/chats.py rehearse --only visuals --agents teumi                                   # free
+python3 evals/chats/chats.py run --only visuals --agents teumi --rounds 2 --name visuals --max-usd 6   # with your model
+```
+
+With `--agents teumi2,teumi --teumi2-bin PATH` an older build plays the same chats, which shows what a change to the instructions did.
+
 ## What you need
 
 - Python 3.9 or newer (the one that comes with macOS is fine) and git. No Docker, no packages.

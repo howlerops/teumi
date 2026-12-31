@@ -1184,6 +1184,61 @@ async function testShiftEnterNewline(browser, base) {
 // What an answer draws (teumi-ui blocks) on a phone: bars as long as their
 // numbers, a line that is a picture, tables that scroll inside themselves, a
 // form's questions, and the JSON of none of them, also while one arrives.
+// A form is filled in on its card: a set of questions is a tab, a choice is a
+// radio, words go in a field. Its button sends every answer as one message;
+// the message box takes no part in it.
+async function testFormFilledIn(browser, base) {
+  const set = (value) => '```teumi-ui\n' + JSON.stringify({ type: 'form', ...value }) + '\n```';
+  const content = 'First:\n\n' + set({ title: 'Where', submit_label: 'Use these', fields: [
+    { name: 'env', label: 'Environment', kind: 'select', options: ['dev', 'prod'] },
+    { name: 'copies', label: 'Copies', kind: 'number' }] })
+    + '\n\n' + set({ title: 'Alerts', fields: [{ name: 'who', label: 'Who hears of it?', kind: 'text' }] });
+  const ws = await startWsServer({
+    quiet: true,
+    events: [{ type: 'task', text: 'deploy it' }, { type: 'message', parent_id: null, message: { role: 'assistant', content } }],
+  });
+  try {
+    const { page, errors } = await openIdle(browser, base, ws);
+    const says = (s) => page.waitForFunction((s) => document.body.innerText.includes(s), s, { timeout: TIMEOUT });
+    // The fields of the card come before the message box.
+    const field = (at) => page.locator('input:not([type=file]), textarea').nth(at);
+    await says('0 of 3 answered');
+    await page.getByRole('radio', { name: 'prod' }).click();
+    await says('1 of 3 answered');
+    await field(1).click();
+    await page.keyboard.type('few');
+    await says('"few" is not a number');
+    await page.keyboard.press('ControlOrMeta+a');
+    await page.keyboard.type('3');
+    await says('2 of 3 answered');
+    if (await page.evaluate(() => document.activeElement.value) !== '3') throw new Error('the field lost its focus');
+    // All of it fits on a phone: the card, the message box and its buttons.
+    await page.setViewportSize({ width: 390, height: 700 });
+    await page.waitForTimeout(300);
+    const ends = await page.evaluate(() => {
+      const boxes = (what) => [...document.querySelectorAll(what)].map((e) => e.getBoundingClientRect()).filter((r) => r.height > 0);
+      const [card] = boxes('[role=tab]');
+      return { top: card.top, bottom: Math.max(...boxes('textarea, [role=button]').map((r) => r.bottom)) };
+    });
+    if (ends.top < 0 || ends.bottom > 700) throw new Error('the form does not fit on a phone: ' + JSON.stringify(ends));
+    await page.setViewportSize({ width: 1000, height: 800 });
+    await page.getByRole('tab', { name: 'Alerts' }).click();
+    await says('Who hears of it?');
+    await field(0).click();
+    await page.keyboard.type('#ops');
+    await says('3 of 3 answered');
+    if (ws.frames.some((f) => f.type === 'submit')) throw new Error('something was sent before the button');
+    await tapLabel(page, 'Use these');
+    const want = 'My answers to "Where":\n- Environment: prod\n- Copies: 3\n\nMy answers to "Alerts":\n- Who hears of it? #ops';
+    await waitFrame(ws, 'submit', (f) => f.task === want);
+    await page.waitForFunction(() => !document.body.innerText.includes('of 3 answered'), null, { timeout: TIMEOUT });
+    if (errors.length) throw new Error('page errors: ' + errors.join('; '));
+    await page.close();
+  } finally {
+    ws.close();
+  }
+}
+
 async function testAnswerDrawings(browser, base) {
   const block = (value) => '```teumi-ui\n' + (typeof value === 'string' ? value : JSON.stringify(value)) + '\n```';
   const points = (rows) => rows.map(([label, value]) => ({ label, value }));
@@ -1226,7 +1281,7 @@ async function testAnswerDrawings(browser, base) {
         overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
       };
     });
-    for (const want of ['Lines of Rust', 'CI seconds', '500', 'Jul', 'Dec', '75%', 'sixth', 'Environment', 'dev, prod', 'Now this:']) {
+    for (const want of ['Lines of Rust', 'CI seconds', '500', 'Jul', 'Dec', '75%', 'sixth', 'Environment', 'Now this:']) {
       if (!r.text.includes(want)) throw new Error(`"${want}" is not shown: ${JSON.stringify(r.text.slice(0, 900))}`);
     }
     for (const never of ['"type"', 'teumi-ui', '###']) {
@@ -2371,6 +2426,7 @@ if (require.main === module) (async () => {
     ['(w) mouse wheel over the transcript reaches the oldest row', () => testWheelScrollsTranscript(browser, base)],
     ['(l2) at 1280x720 and 390x844 every control and the composer are inside the window (approval, run, two queued)', () => testLayoutInViewport(browser, base)],
     ['(x2) an answer draws its charts, tables and forms, and never shows their data', () => testAnswerDrawings(browser, base)],
+    ['(x3) a form is filled in on its card and sent as one message', () => testFormFilledIn(browser, base)],
     ['(x) chat on a phone: send is 44 px, the composer is pinned at the bottom, no sideways scroll, approval words are buttons', () => testChatWeb(browser, base)],
   ];
   // The portal cases: each on its own site (its own state) and context.

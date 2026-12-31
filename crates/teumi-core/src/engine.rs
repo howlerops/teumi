@@ -596,11 +596,11 @@ fn is_gated(name: &str) -> bool {
 const PLAN_PHASE_LINE: &str = "Phase: plan (read-only).";
 const PLAN_PHASE_ASK: &str =
     "This session is in plan phase (read-only). Look up in the project whatever it can answer. \
-     Then ask the user everything else the work depends on: as many questions as it needs, all in \
-     one message, each with the answer you would pick. Ask only where the answer changes what is \
-     built. Write each in plain English that is clear to someone who has not read the code: say \
-     what differs for them, not which function; no file names, no jargon. When some have set \
-     answers, use a form (the `generative-ui` skill). With questions open, stop there. With none, \
+     Then ask the user everything else the work depends on, all in one message that ends with a \
+     form: as many questions as it needs, each with the answer you would pick first. Ask only \
+     where the answer changes what is built. Write each in plain English that is clear to someone \
+     who has not read the code: say what differs for them, not which function; no file names, no \
+     jargon. With questions open, stop there. With none, \
      end by recording the plan with the plan tool: name the files, decide what the builder would \
      have to decide, and give each step a done criterion that a command or an output can prove; \
      for what people see or use, one from the running program. When the plan reaches more than a \
