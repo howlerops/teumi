@@ -13,9 +13,9 @@
 //! `every_table_command_is_mapped` iterates the table, so a new command
 //! cannot be dropped silently.
 
-use teumi_types::goal::GoalCommand;
 use std::borrow::Cow;
 use std::sync::Mutex;
+use teumi_types::goal::GoalCommand;
 
 use teumi_mobile_core::view::{
     plan_task, PROJECT_COMMAND_ABOUT, SECRET_INLINE_NOTE, SLASH_NEEDS_ARG_PREFIX,
@@ -95,11 +95,6 @@ pub fn project_entries(names: &[CommandWire]) -> Vec<Entry> {
 /// Commands this app serves beyond the shared tables (`SLASH_COMMANDS`
 /// and teumi-view's `APP_COMMANDS`).
 pub const LOCAL: &[Entry] = &[
-    Entry {
-        name: Cow::Borrowed("goal"),
-        usage: Cow::Borrowed("/goal [condition]"),
-        about: Cow::Borrowed("stop condition for long runs"),
-    },
     Entry {
         name: Cow::Borrowed("agent"),
         usage: Cow::Borrowed("/agent [name]"),
