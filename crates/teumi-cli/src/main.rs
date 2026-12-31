@@ -5025,9 +5025,8 @@ fn rewind_line(point: &teumi_core::rewind::RewindPoint) -> String {
 }
 
 /// `teumi rewind`: undo the last tool call that changed files (C2), list the
-/// messages, or go back to before one. The log is never rewritten; undoing a
-/// call takes effect on the next `--resume` (a marker file), going back to a
-/// message at once (it is in the log).
+/// messages, or go back to before one. The log is never rewritten: each way
+/// back is noted in it.
 async fn run_rewind(
     session: Option<SessionId>,
     what: RewindWhat,
@@ -5085,9 +5084,14 @@ async fn run_rewind(
         }
         return Ok(());
     }
-    let outcome = teumi_core::rewind::rewind_last_checkpoint(&store, session_id, working_dir)
-        .await
-        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    upgrade_rewind_marker(&store, sessions_dir, session_id).await?;
+    let mut left = read_rewind_history(sessions_dir, session_id);
+    let last = read_rewind_marker(sessions_dir, session_id);
+    left.extend(last.and_then(|marker| Some((marker.cut, marker.end?))));
+    let outcome =
+        teumi_core::rewind::rewind_last_checkpoint(&store, session_id, working_dir, &left)
+            .await
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
     for path in &outcome.restored {
         if outcome.deleted.contains(path) {
             println!("rewound: deleted {path} (the agent created it)");
@@ -5095,30 +5099,22 @@ async fn run_rewind(
             println!("rewound: restored {path}");
         }
     }
+    for path in &outcome.kept {
+        println!("left as it is: {path}");
+    }
     println!(
-        "session {} resumes from event {} ({} later events stay in the log, unused)",
-        session_id, outcome.truncated_at_event, outcome.abandoned_events
+        "session {session_id} goes on from before that change ({} later events stay in the log, \
+         unused)",
+        outcome.abandoned_events
     );
-    // Persist the abandoned range `[cut, end)`: the next `--resume` picks up
-    // the cut (a later rewind overwrites the marker). `end` is the event
-    // count now, so events appended after this point are not in the range.
-    let end = store
-        .event_count(session_id)
-        .await
-        .map_err(|err| anyhow::anyhow!("cannot count session events: {err}"))?;
-    let marker = sessions_dir.join(format!("{}.rewind", session_id));
-    // Append: ranges abandoned by earlier rewinds stay recorded, so they
-    // cannot re-enter context after this one.
-    let existing = std::fs::read_to_string(&marker).unwrap_or_default();
-    std::fs::write(
-        &marker,
-        append_rewind_marker(&existing, outcome.truncated_at_event, end),
-    )
-    .map_err(|err| anyhow::anyhow!("cannot write rewind marker {}: {err}", marker.display()))?;
+    if !outcome.restored.is_empty() {
+        println!("what the files held until now is kept: /rewind in the app brings it back");
+    }
     Ok(())
 }
 
-/// A parsed `<id>.rewind` marker. `cut` is the first abandoned event index.
+/// A parsed `<id>.rewind` marker: what `teumi sessions restart` leaves out, and
+/// what `teumi rewind` took back up to 0.1.22. `cut` is the first abandoned event index.
 /// `end` is the event count when the range was recorded (`[cut, end)` is
 /// abandoned). `None` marks the old one-number form, which
 /// [`upgrade_rewind_marker`] rewrites in the two-number form.
@@ -5166,20 +5162,6 @@ fn parse_rewind_history(text: &str) -> Vec<(u64, u64)> {
         .filter_map(|line| parse_rewind_marker(line))
         .filter_map(|m| m.end.map(|end| (m.cut, end)))
         .collect()
-}
-
-/// The marker file text after recording a new rewind `[cut, end)`: every
-/// earlier range is kept (an old one-number line, which meant "everything
-/// from its cut onward", is closed at this rewind's `end`), and the new
-/// range becomes the current, last line.
-fn append_rewind_marker(existing: &str, cut: u64, end: u64) -> String {
-    let mut lines: Vec<String> = existing
-        .lines()
-        .filter_map(parse_rewind_marker)
-        .map(|m| format_rewind_marker(m.cut, m.end.unwrap_or(end).max(m.cut)))
-        .collect();
-    lines.push(format_rewind_marker(cut, end));
-    lines.join("\n")
 }
 
 /// Earlier abandoned ranges for a session (see [`parse_rewind_history`]).
@@ -5573,28 +5555,18 @@ mod tests {
 
     #[test]
     fn rewind_marker_history_keeps_earlier_ranges() {
-        use super::{
-            append_rewind_marker, parse_rewind_history, parse_rewind_marker, RewindMarker,
-        };
-        // First rewind, then a later one further along the log.
-        let first = append_rewind_marker("", 2, 6);
-        assert_eq!(first, "2 6");
-        assert!(parse_rewind_history(&first).is_empty());
-        let second = append_rewind_marker(&first, 9, 12);
-        assert_eq!(second, "2 6\n9 12");
+        use super::{parse_rewind_history, parse_rewind_marker, RewindMarker};
+        assert!(parse_rewind_history("2 6").is_empty());
+        let second = "2 6\njunk\n9 12";
         assert_eq!(
-            parse_rewind_marker(&second),
+            parse_rewind_marker(second),
             Some(RewindMarker {
                 cut: 9,
                 end: Some(12)
             }),
             "the last line is the current marker"
         );
-        assert_eq!(parse_rewind_history(&second), vec![(2, 6)]);
-        // An old one-number marker is closed at the new rewind's end.
-        assert_eq!(append_rewind_marker("3", 8, 10), "3 10\n8 10");
-        // Junk lines are dropped, not propagated.
-        assert_eq!(append_rewind_marker("junk\n1 2", 4, 5), "1 2\n4 5");
+        assert_eq!(parse_rewind_history(second), vec![(2, 6)]);
     }
 
     #[test]

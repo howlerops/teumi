@@ -334,10 +334,14 @@ async fn checkpoint_then_rewind_restores_file_and_truncates_transcript() {
     );
 
     // Rewind: the prior content comes back.
-    let outcome =
-        teumi_core::rewind::rewind_last_checkpoint(store.as_ref(), summary.session_id, dir.path())
-            .await
-            .unwrap();
+    let outcome = teumi_core::rewind::rewind_last_checkpoint(
+        store.as_ref(),
+        summary.session_id,
+        dir.path(),
+        &[],
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome.restored, ["cfg.txt"]);
     assert!(outcome.deleted.is_empty());
     assert_eq!(
@@ -345,13 +349,13 @@ async fn checkpoint_then_rewind_restores_file_and_truncates_transcript() {
         "original"
     );
 
-    // Resume with the truncation point: abandoned events never re-enter
-    // context — the model does NOT see the mutation turn again.
+    // The abandoned events never re-enter context: the model does NOT see
+    // the mutation turn again.
     let mut providers = HashMap::new();
+    let again = Arc::new(MockProvider::new().then_response(text_response("resumed cleanly")));
     providers.insert(
         "mock".to_string(),
-        Arc::new(MockProvider::new().then_response(text_response("resumed cleanly")))
-            as Arc<dyn ModelProvider>,
+        Arc::clone(&again) as Arc<dyn ModelProvider>,
     );
     let resumed_engine = Engine {
         selector: Arc::new(StaticSelector::new("mock-model", "mock")),
@@ -367,7 +371,6 @@ async fn checkpoint_then_rewind_restores_file_and_truncates_transcript() {
                 deny: Vec::new(),
                 ..Default::default()
             },
-            resume_from_event: Some(outcome.truncated_at_event),
             ..EngineConfig::default()
         },
     };
@@ -376,6 +379,11 @@ async fn checkpoint_then_rewind_restores_file_and_truncates_transcript() {
         .await
         .unwrap();
     assert_eq!(resumed.answer, "resumed cleanly");
+    let seen = format!("{:?}", again.requests()[0].messages);
+    assert!(
+        seen.contains("original") && !seen.contains("mutated"),
+        "{seen}"
+    );
 }
 
 /// C1: files the agent CREATED are deleted on rewind.
@@ -403,10 +411,14 @@ async fn rewind_deletes_files_the_agent_created() {
     let summary = engine.run_task("create a file").await.unwrap();
     assert!(dir.path().join("new.txt").exists());
 
-    let outcome =
-        teumi_core::rewind::rewind_last_checkpoint(store.as_ref(), summary.session_id, dir.path())
-            .await
-            .unwrap();
+    let outcome = teumi_core::rewind::rewind_last_checkpoint(
+        store.as_ref(),
+        summary.session_id,
+        dir.path(),
+        &[],
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome.deleted, outcome.restored);
     assert!(!dir.path().join("new.txt").exists());
 }

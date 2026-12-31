@@ -496,6 +496,40 @@ fn phase0_session_events_still_load_and_compaction_roundtrips() {
     );
 }
 
+/// A chat of short answers is one turn a message: it is summed up at the
+/// threshold like one long run, and not again with each message after that.
+#[tokio::test]
+async fn a_chat_of_single_answers_is_compacted_at_the_threshold() {
+    let mut provider = MockProvider::new();
+    for reply in ["one", "two", SUMMARY, "three", "four"] {
+        let said = match reply {
+            SUMMARY => reply.to_string(),
+            _ => format!("{reply}: {}", long_text()),
+        };
+        provider = provider.then_response(text_response(&said, Usage::default()));
+    }
+    let provider = Arc::new(provider);
+    let store = Arc::new(InMemoryStore::new());
+    // An answer is about 1,850 tokens: two of them pass 0.35 x 10,000.
+    let engine = engine(provider.clone(), compaction_config(10_000, 0.35), store);
+
+    let id = engine.run_task(TASK).await.unwrap().session_id;
+    for message in ["and two?", "and three?", "and four?"] {
+        engine.run_task_resuming(id, message).await.unwrap();
+    }
+
+    let events = engine.store.load(id).await.unwrap();
+    let summed_up: Vec<usize> = (0..events.len())
+        .filter(|at| matches!(events[*at], SessionEvent::Compaction { .. }))
+        .collect();
+    assert_eq!(summed_up.len(), 1, "{events:?}");
+    let asked_before = events[..summed_up[0]]
+        .iter()
+        .filter(|event| matches!(event, SessionEvent::Task { .. }))
+        .count();
+    assert_eq!(asked_before, 3, "before the answer to the third message");
+}
+
 /// Phase 5i: the SELECTED model's window drives the compaction trigger —
 /// a 128k-window model compacts at 0.8×128k even when the global cap is
 /// 180k. This is the live finding from the 105k-token free-model run.

@@ -315,6 +315,36 @@ fn task_names_a_check(task: &str) -> bool {
     CHECK_WORDS.iter().any(|word| lower.contains(word))
 }
 
+/// Whether `task` is one question and nothing else: it opens with a question
+/// word and is a single sentence. "Can you ...?" is a request.
+fn is_plain_question(task: &str) -> bool {
+    const OPENERS: [&str; 21] = [
+        "how", "what", "what's", "why", "where", "which", "who", "whose", "when", "is", "are",
+        "was", "were", "does", "do", "did", "has", "have", "how's", "where's", "who's",
+    ];
+    let task = task.trim();
+    let Some(asked) = task.strip_suffix('?') else {
+        return false;
+    };
+    let opener = asked.split([' ', ',']).next().unwrap_or_default();
+    OPENERS.contains(&opener.to_lowercase().replace('\u{2019}', "'").as_str())
+        && !asked.contains(['?', '!', ';', '\n'])
+        && !asked.contains(". ")
+        && !asked.contains(": ")
+}
+
+/// Answers of the model since the chat was last summed up.
+fn turns_since_compaction(events: &[SessionEvent]) -> u32 {
+    let answers = events
+        .iter()
+        .rev()
+        .take_while(|event| !matches!(event, SessionEvent::Compaction { .. }))
+        .filter(|event| {
+            matches!(event, SessionEvent::Message { message, .. } if message.role == Role::Assistant)
+        });
+    u32::try_from(answers.count()).unwrap_or(u32::MAX)
+}
+
 /// Plan-only turns in a row (every tool call of the turn is `plan`) before
 /// the plan result carries [`PLAN_CHURN_NUDGE`].
 const PLAN_ONLY_TURNS_BEFORE_NUDGE: u32 = 2;
@@ -1297,8 +1327,8 @@ struct RunLoopState {
     /// The run's final answer: annotated by the finish gate's give-up note,
     /// replaced by the escalation turn on success.
     answer: String,
-    /// Main turns completed since the last compaction (the compaction call
-    /// itself is not a turn).
+    /// Main turns of the chat completed since the last compaction, those of
+    /// earlier runs too (the compaction call itself is not a turn).
     turns_since_compaction: u32,
     // Phase 13: memory ids this run surfaced via memory_search — folded
     // back into the usefulness ledger when the run completes.
@@ -1307,6 +1337,8 @@ struct RunLoopState {
     /// Finish-gate state: whether a mutating tool was dispatched this
     /// run, and how many verification rounds have been spent.
     mutated_this_run: bool,
+    /// A call said that it changed a project file; see [`call_changed_files`].
+    wrote_files: bool,
     verify_rounds: u32,
     /// Responses cut off by the output cap that were answered with a nudge.
     output_cap_rounds: u32,
@@ -1520,6 +1552,7 @@ impl RunLoopState {
             memory_hits: Vec::new(),
             spend_usd: 0.0,
             mutated_this_run: false,
+            wrote_files: false,
             verify_rounds: 0,
             output_cap_rounds: 0,
             self_check_sent: false,
@@ -1649,7 +1682,7 @@ impl Engine {
             )
             .await?;
         let transcript = vec![Message::user_with_attachments(task, attachments)];
-        self.run_loop(meta.id, task, transcript, None).await
+        self.run_loop(meta.id, task, transcript, None, 0).await
     }
 
     /// Continue an existing session in the SAME session id (LEDGER L1
@@ -1743,7 +1776,8 @@ impl Engine {
         });
         self.store.append_batch(session_id, &asked).await?;
         transcript.push(Message::user_with_attachments(task, attachments));
-        self.run_loop(session_id, task, transcript, initial_plan)
+        let answered = turns_since_compaction(sliced);
+        self.run_loop(session_id, task, transcript, initial_plan, answered)
             .await
     }
 
@@ -1763,6 +1797,7 @@ impl Engine {
         task: &str,
         transcript: Vec<Message>,
         initial_plan: Option<Vec<teumi_types::PlanItem>>,
+        turns_since_compaction: u32,
     ) -> Result<RunSummary> {
         // H3c: the run is live until this guard drops, on every exit path.
         let _run = crate::run_scope().begin(session_id);
@@ -1785,6 +1820,7 @@ impl Engine {
             state.governor = BudgetGovernor::new_weighted(self.config.max_total_tokens);
         }
         state.current_plan = initial_plan;
+        state.turns_since_compaction = turns_since_compaction;
         // G8: a lead run starts a fresh board (a partner's run keeps its seat).
         if let Some(intercom) = self.config.intercom.as_ref().filter(|i| i.seat.is_none()) {
             intercom
@@ -2564,14 +2600,10 @@ impl Engine {
         // The current selection is the model taking the NEXT turn —
         // passed in so the bitmap attachment can be gated on its
         // vision capability.
-        if self.should_compact_with_cap(
-            state.turns,
-            state.turns_since_compaction,
-            context_tokens,
-            effective_cap,
-        ) && self
-            .compact_run(session_id, task, &choice.model, state)
-            .await?
+        if self.should_compact_with_cap(state.turns_since_compaction, context_tokens, effective_cap)
+            && self
+                .compact_run(session_id, task, &choice.model, state)
+                .await?
         {
             context_tokens = estimate_context_tokens(system, tool_specs, &state.transcript);
             // The context changed materially: re-route once.
@@ -3215,6 +3247,7 @@ impl Engine {
                 state.file_mutations += 1;
                 state.only_small_writes &= is_small_file_write(call);
                 if call_changed_files(call, outcome) {
+                    state.wrote_files = true;
                     state.closing.changed();
                 }
             }
@@ -5230,12 +5263,12 @@ impl Engine {
     /// Whether the autocompaction trigger fires before this turn (X1): only
     /// when the policy is enabled, under context pressure (estimate >
     /// `threshold_frac × max_input_tokens`), and past the min-interval since
-    /// the last compaction. The first turn compacts only over the cap itself.
+    /// the last compaction, counted over the whole chat: one of short answers
+    /// never gets that far in a single run.
     /// Compaction trigger against an effective cap (Phase 5i): the selected
     /// model's window, not the global config cap.
     fn should_compact_with_cap(
         &self,
-        turns: u32,
         turns_since_compaction: u32,
         context_tokens: u64,
         effective_cap: u64,
@@ -5245,8 +5278,7 @@ impl Engine {
         // that grew on a roomier model, then a switch or a resume).
         policy.enabled
             && (context_tokens > effective_cap
-                || (turns > 0
-                    && turns_since_compaction >= policy.min_interval_turns
+                || (turns_since_compaction >= policy.min_interval_turns.max(1)
                     && (context_tokens as f64) > policy.threshold_frac * (effective_cap as f64)))
     }
 
@@ -5274,6 +5306,12 @@ impl Engine {
             return Ok(false);
         }
         if !state.mutated_this_run {
+            return Ok(false);
+        }
+        // A question answered with a command that only may have written: no
+        // file changed, and there is no work to check.
+        if !state.wrote_files && !state.delegated_work && is_plain_question(task) {
+            state.mutated_this_run = false;
             return Ok(false);
         }
         let Some(verify_tool) = self.tools.get("verify") else {
@@ -9884,6 +9922,68 @@ mod tests {
         assert!(mock.requests().iter().all(|r| r.model == "m"));
     }
 
+    struct CounterBash;
+
+    #[async_trait]
+    impl Tool for CounterBash {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "bash".into(),
+                description: String::new(),
+                parameters: serde_json::json!({"type": "object"}),
+            }
+        }
+        async fn execute(&self, _: serde_json::Value, _: &ToolCtx) -> Result<ToolOutcome> {
+            Ok(ToolOutcome::ok("2"))
+        }
+    }
+
+    /// A question is not work: a command that only counted something for it
+    /// earns no closing check. One that wrote does, and so does a request.
+    #[tokio::test]
+    async fn a_plain_question_earns_no_self_check() {
+        let config = || EngineConfig {
+            self_check_on_finish: true,
+            ..approve_all_config()
+        };
+        let mut count = call("bash");
+        count.tool_calls[0].arguments = serde_json::json!({"command": "python3 -c 'print(2)'"});
+        for (task, first, requests) in [
+            ("How many lines are in a.py?", &count, 2),
+            ("Count the lines in a.py", &count, 3),
+            ("What does a.py do?", &call("write"), 3),
+        ] {
+            let script = vec![first.clone(), text("2 lines"), text("All good.")];
+            let (mut engine, _verify, mock) = finish_engine(script, config(), false);
+            let mut tools = ToolRegistry::new();
+            tools.register(Arc::new(GateWriteTool));
+            tools.register(Arc::new(CounterBash));
+            engine.tools = Arc::new(tools);
+            engine.run_task(task).await.unwrap();
+            assert_eq!(mock.requests().len(), requests, "{task}");
+        }
+    }
+
+    #[test]
+    fn a_plain_question_is_one_question_and_nothing_else() {
+        for task in [
+            "How many tests are there?",
+            "What\u{2019}s in a.py?",
+            " Is main.rs used? ",
+        ] {
+            assert!(is_plain_question(task), "{task}");
+        }
+        for task in [
+            "Can you add a test?",
+            "Fix the parser",
+            "Why does it fail? Fix it, will you?",
+            "What is missing. Add it?",
+            "Whatever is broken, fix it?",
+        ] {
+            assert!(!is_plain_question(task), "{task}");
+        }
+    }
+
     #[test]
     fn short_ack_is_one_short_line_or_empty() {
         assert!(is_short_ack(""));
@@ -10584,12 +10684,12 @@ mod tests {
     /// A session that is over the cap before its first turn (it grew on a
     /// roomier model) is compacted then; one that only nears it is not.
     #[test]
-    fn the_first_turn_compacts_only_over_the_cap() {
+    fn the_first_turn_of_a_chat_compacts_only_over_the_cap() {
         let engine = engine_over(Vec::new(), approve_all_config(), Vec::new());
-        assert!(engine.should_compact_with_cap(0, 0, 180_001, 180_000));
-        assert!(!engine.should_compact_with_cap(0, 0, 170_000, 180_000));
-        assert!(engine.should_compact_with_cap(9, 9, 170_000, 180_000));
-        assert!(!engine.should_compact_with_cap(9, 1, 170_000, 180_000));
+        assert!(engine.should_compact_with_cap(0, 180_001, 180_000));
+        assert!(!engine.should_compact_with_cap(0, 170_000, 180_000));
+        assert!(engine.should_compact_with_cap(9, 170_000, 180_000));
+        assert!(!engine.should_compact_with_cap(1, 170_000, 180_000));
     }
 
     /// Refuses every prompt of more than `room` messages as too long, and

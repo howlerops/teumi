@@ -1837,6 +1837,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "teumi-core",
  "tokio",
  "tracing",

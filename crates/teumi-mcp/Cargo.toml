@@ -20,3 +20,6 @@ path = "src/bin/echo_server.rs"
 
 [lib]
 path = "src/lib.rs"
+
+[dev-dependencies]
+tempfile.workspace = true

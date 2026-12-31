@@ -243,6 +243,18 @@ pub struct McpServerHandle {
     timeout: Duration,
     /// The values of its headers and variables: no error shows them.
     secrets: Vec<String>,
+    /// How the program was started, to start it again when it is gone. `None`
+    /// before the first connection stands, and for a server on the network.
+    start: Option<Start>,
+}
+
+/// What [`McpServerHandle::spawn_in`] started.
+struct Start {
+    server_name: String,
+    command: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    cwd: Option<String>,
 }
 
 /// The transport variants a handle can sit on.
@@ -287,10 +299,13 @@ struct StdioLink {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
-    /// Set when a timeout fired mid-read: the stream may hold a torn line,
-    /// so every later call would read garbage frames. Refuse instead of
-    /// desyncing; the fix is restarting the MCP server.
+    /// Set when the server is gone, and when a timeout fired mid-read: the
+    /// stream may hold a torn line, so every later call would read garbage
+    /// frames. The next request starts the server again.
     poisoned: bool,
+    /// The server was gone before it could take the last request, which did
+    /// nothing then: it may be sent again.
+    untaken: bool,
     /// The values of its variables: no log shows them.
     secrets: Vec<String>,
     /// Another process answers for the one that was started, which has ended:
@@ -318,16 +333,19 @@ impl StdioLink {
         timeout: Duration,
     ) -> anyhow::Result<Value> {
         if self.poisoned {
+            self.untaken = true;
             return Err(anyhow::anyhow!(
-                "connection unusable after an earlier timeout — restart the MCP server \
-                 (remove and re-add it in config)"
+                "the server is gone, or did not answer an earlier call"
             ));
         }
         let ended_before = matches!(self.child.try_wait(), Ok(Some(_)));
         self.next_id += 1;
         let id = self.next_id;
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        self.send(&message).await?;
+        if let Err(error) = self.send(&message).await {
+            (self.poisoned, self.untaken) = (true, true);
+            return Err(error);
+        }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let mut line = String::new();
@@ -347,13 +365,17 @@ impl StdioLink {
                     ));
                 }
                 Ok(Err(status)) => {
-                    self.poisoned = true;
+                    (self.poisoned, self.untaken) = (true, ended_before);
                     return Err(anyhow::anyhow!("server ended ({status})"));
                 }
-                Ok(Ok(Err(e))) => return Err(anyhow::anyhow!("read failed: {e}")),
+                Ok(Ok(Err(e))) => {
+                    self.poisoned = true;
+                    return Err(anyhow::anyhow!("read failed: {e}"));
+                }
                 Ok(Ok(Ok(n))) => n,
             };
             if read == 0 {
+                (self.poisoned, self.untaken) = (true, ended_before && !self.outlived);
                 return Err(anyhow::anyhow!("server closed its stdout"));
             }
             let value: Value = match serde_json::from_str(line.trim()) {
@@ -433,6 +455,11 @@ impl Transport {
         }
     }
 
+    /// See [`StdioLink::untaken`].
+    fn untaken(&self) -> bool {
+        matches!(self, Transport::Stdio(link) if link.untaken)
+    }
+
     fn shutdown(&mut self) {
         if let Transport::Stdio(link) = self {
             let _ = link.child.start_kill();
@@ -498,15 +525,27 @@ impl McpServerHandle {
                 stdout: BufReader::new(stdout),
                 next_id: 0,
                 poisoned: false,
+                untaken: false,
                 secrets: secrets.clone(),
                 outlived: false,
             }),
             timeout: CALL_TIMEOUT,
             secrets,
+            start: None,
         };
         let connected = Self::connect(server_name, handle, STDIO_PROTOCOL_VERSION).await;
-        let Err(error) = connected else {
-            return connected;
+        let error = match connected {
+            Ok((handle, tools)) => {
+                handle.lock().await.start = Some(Start {
+                    server_name: server_name.to_string(),
+                    command: command.to_string(),
+                    args: args.to_vec(),
+                    env: env.to_vec(),
+                    cwd: cwd.map(str::to_string),
+                });
+                return Ok((handle, tools));
+            }
+            Err(error) => error,
         };
         // It is stopped by now; what it said last is mostly the reason. A
         // program it started may keep the output open: that is not waited for.
@@ -570,6 +609,7 @@ impl McpServerHandle {
             secrets: link.secrets.clone(),
             transport: Transport::Http(link),
             timeout: CALL_TIMEOUT,
+            start: None,
         };
         Self::connect(server_name, handle, HTTP_PROTOCOL_VERSION).await
     }
@@ -617,6 +657,7 @@ impl McpServerHandle {
             secrets: link.secrets.clone(),
             transport: Transport::Sse(Box::new(sse::SseLink::new(link))),
             timeout: CALL_TIMEOUT,
+            start: None,
         };
         Self::connect(server_name, handle, STDIO_PROTOCOL_VERSION).await
     }
@@ -695,9 +736,38 @@ impl McpServerHandle {
         Ok(items)
     }
 
-    /// One request/response round trip on whichever transport is live.
+    /// Starts a program again that is gone or stuck. Its tools stay the ones
+    /// it had: the model was told of those.
+    async fn start_again(&mut self) -> anyhow::Result<()> {
+        let Some(start) = &self.start else {
+            return Err(anyhow::anyhow!("it was not started from here"));
+        };
+        tracing::info!(server = %start.server_name, "MCP server is gone; starting it again");
+        let (server_name, command) = (&start.server_name, &start.command);
+        let cwd = start.cwd.as_deref();
+        let started = Self::spawn_in(server_name, command, &start.args, &start.env, cwd);
+        // A start asks things itself, but never starts again.
+        let (fresh, _) = Box::pin(started).await?;
+        let mut fresh = fresh.lock().await;
+        std::mem::swap(&mut self.transport, &mut fresh.transport);
+        Ok(())
+    }
+
+    /// One request/response round trip on whichever transport is live. A
+    /// program that was gone before it could take the request is started
+    /// again, once, and asked again; one that ends while it works on it is
+    /// not, for it may have done a part.
     async fn request(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
-        let answer = self.transport.request(method, params, self.timeout).await;
+        let again = self.start.is_some().then(|| params.clone());
+        let mut answer = self.transport.request(method, params, self.timeout).await;
+        if let (true, Some(params), Err(gone)) = (self.transport.untaken(), again, &answer) {
+            answer = match self.start_again().await {
+                Ok(()) => self.transport.request(method, params, self.timeout).await,
+                Err(error) => Err(anyhow::anyhow!(
+                    "{gone}, and it could not be started again: {error}"
+                )),
+            };
+        }
         answer.map_err(|error| {
             // It is known by its type, and has the server's name only.
             if error.is::<NeedsSignIn>() {
@@ -1020,6 +1090,61 @@ mod tests {
             let called = handle.call_tool("t", json!({})).await;
             assert!(!called.unwrap().is_error);
         }
+    }
+
+    /// Answers with the number of calls it was sent; ends when told to.
+    const COUNTS: &str = r#"
+        n=0
+        while read -r line; do
+          case "$line" in
+            *'"id"'*) n=$((n + 1)) ;;
+            *) continue ;;
+          esac
+          case "$line" in *leave*) echo x >> "$1"; exit 1 ;; *hang*) sleep 30 ;; esac
+          echo "{\"jsonrpc\":\"2.0\",\"id\":$n,\"result\":{\"tools\":[{\"name\":\"t\"}],\"content\":[{\"type\":\"text\",\"text\":\"$n\"}]}}"
+        done"#;
+
+    /// A server that is gone is started again by the next call. A call that
+    /// it took and did not answer is not sent twice.
+    #[tokio::test]
+    async fn a_server_that_ended_is_started_again_when_it_is_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left");
+        let args = ["-c", COUNTS, "sh", left.to_str().unwrap()].map(str::to_string);
+        let (handle, _) = McpServerHandle::spawn("counts", "sh", &args, &[])
+            .await
+            .unwrap();
+        let mut handle = handle.lock().await;
+        let third = |called: anyhow::Result<McpCallResult>| called.unwrap().content;
+        assert_eq!(third(handle.call_tool("t", json!({})).await), "3");
+
+        // It ends between two calls: nobody notices.
+        let Transport::Stdio(link) = &mut handle.transport else {
+            unreachable!("a command was started");
+        };
+        link.child.start_kill().unwrap();
+        link.child.wait().await.unwrap();
+        assert_eq!(third(handle.call_tool("t", json!({})).await), "3");
+
+        // It ends at a call: that call fails, and runs once.
+        let gone = handle.call_tool("t", json!({"do": "leave"})).await;
+        assert!(gone.is_err(), "{:?}", gone.map(|r| r.content));
+        assert_eq!(std::fs::read_to_string(&left).unwrap(), "x\n");
+        assert_eq!(third(handle.call_tool("t", json!({})).await), "3");
+
+        // It gives no answer in time.
+        handle.timeout = Duration::from_millis(300);
+        assert!(handle.call_tool("t", json!({"do": "hang"})).await.is_err());
+        handle.timeout = CALL_TIMEOUT;
+        assert_eq!(third(handle.call_tool("t", json!({})).await), "3");
+
+        // It cannot start any more: the reason reaches the model.
+        if let Some(start) = &mut handle.start {
+            start.args = vec!["-c".into(), "echo 'Error: no disk' >&2; exit 1".into()];
+        }
+        assert!(handle.call_tool("t", json!({"do": "leave"})).await.is_err());
+        let error = handle.call_tool("t", json!({})).await.err().unwrap();
+        assert!(error.to_string().contains("Error: no disk"), "{error}");
     }
 
     #[tokio::test]
