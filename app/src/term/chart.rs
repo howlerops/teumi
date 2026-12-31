@@ -3,8 +3,8 @@
 //! braille, shares as one bar with its legend, tables and forms.
 
 use teumi_view::gen_ui::{
-    field_label as label, number, percents, scale, ChartKind, GenField, GenFieldKind, GenPoint,
-    GenUi,
+    bar, field_label as label, number, percents, scale, ChartKind, GenField, GenFieldKind,
+    GenPoint, GenUi,
 };
 
 use super::ink::Ink;
@@ -56,19 +56,6 @@ fn titled(title: Option<&str>, cols: usize) -> Vec<Row> {
         .filter(|title| !title.is_empty())
         .map(|title| wrapped(&[t(teumi_view::terminal_text(title)).bold()], cols, 0))
         .unwrap_or_default()
-}
-
-/// A bar of `share` (0 to 1) of `cols` columns, to an eighth of one.
-fn bar(share: f64, cols: usize) -> String {
-    let eighths = (share.clamp(0.0, 1.0) * cols as f64 * 8.0).round() as usize;
-    let eighths = if share > 0.0 { eighths.max(1) } else { 0 };
-    let mut out = "\u{2588}".repeat(eighths / 8);
-    if let Some(last) = (eighths % 8).checked_sub(1) {
-        let parts =
-            ['\u{258f}', '\u{258e}', '\u{258d}', '\u{258c}', '\u{258b}', '\u{258a}', '\u{2589}'];
-        out.push(parts[last]);
-    }
-    out
 }
 
 /// The names, at most a third of the line each; more, up to half of it, when
