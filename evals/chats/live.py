@@ -135,14 +135,15 @@ class Live:
         self.env = dict(surroundings(run, extra), PWD=root)
         guard = bench.fence(run, home, bench.state_paths(home) + [CACHE] + [p for p in [together(opts)] if p]) if fence else []
         self.cmd = guard + command(kind, path, run, opts)
-        self.agent = self.session = None
+        self.agent = self.session = self.usual = None
         self.seen, self.checked = None, 0.0
         self.begin()
 
     def begin(self):
         self.agent = acp.Agent(self.kind, self.cmd, self.root, self.env, os.path.join(self.run, "acp.jsonl"), os.path.join(self.run, "errors.txt"))
+        self.agent.usual = self.usual
         self.agent.open(self.session)
-        self.session = self.agent.session
+        self.session, self.usual = self.agent.session, self.agent.usual
 
     def paths(self):
         if self.kind == "omp":
@@ -219,6 +220,9 @@ class Live:
     def reopen(self):
         self.end()
         self.begin()
+
+    def mode(self, name):
+        self.agent.mode(name)
 
     def end(self):
         self.agent.close()

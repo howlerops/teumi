@@ -382,6 +382,10 @@ async fn a_loaded_session_never_asks_less_than_before() {
     let mut third = spawn_engine(engine, dir.path(), false);
     let (loaded, _) = third.ask(3, "session/load", load(&session)).await;
     assert_eq!(loaded["result"]["modes"]["currentModeId"], json!("plan"));
+    // Also where a flag said how much to ask, as with `teumi --yolo acp`.
+    let mut flagged = spawn_engine(engine, dir.path(), true);
+    let (loaded, _) = flagged.ask(3, "session/load", load(&session)).await;
+    assert_eq!(loaded["result"]["modes"]["currentModeId"], json!("plan"));
     let under = teumi_core::SessionStore::saved_approval_mode(&*store, session.parse().unwrap());
     assert_eq!(under, Some(ApprovalMode::Deny));
 }
