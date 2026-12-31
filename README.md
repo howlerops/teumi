@@ -595,7 +595,9 @@ switching branches, and restores the log. The cloud container accepts
   `.teumi/rules/*.md`: the agent hears of one only when it breaks it
   ([docs/CONFIG.md](docs/CONFIG.md)). The agent can persist durable facts with the
   `remember` tool (available on demand), and every later session in the same workspace
-  sees them. Memory is inspectable and forgettable (`teumi memory ...`), so nothing is silent.
+  sees them. A chat keeps what it read of both at its start, so that the provider does not
+  read the whole chat again: a memory saved or an `AGENTS.md` changed meanwhile counts from
+  the next chat on, or after `/compact`. Memory is inspectable and forgettable (`teumi memory ...`), so nothing is silent.
   The file tools refuse to write `AGENTS.md`, `CLAUDE.md` and `.teumi/`; only a run you start
   with `/init` or `/learn` may, and it asks before each write in every approval mode.
 - **Prompt caching:** Anthropic requests carry explicit `cache_control` breakpoints on the
