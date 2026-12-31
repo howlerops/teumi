@@ -441,7 +441,7 @@ async fn interrupt_unblocks_a_parked_approver_and_aborts_the_run() {
         }
     ));
     let frame = parse_live(rx.recv().await.unwrap());
-    assert!(matches!(frame.payload, Payload::TurnAborted {}));
+    assert!(matches!(frame.payload, Payload::TurnAborted { .. }));
     assert!(!handle.interrupt(), "second interrupt finds no active run");
     assert!(matches!(
         rx.try_recv(),

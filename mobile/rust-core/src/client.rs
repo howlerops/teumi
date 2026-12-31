@@ -394,6 +394,10 @@ struct CoreState {
     creating: Option<u64>,
     /// See [`RemoteClient::take_rewind_prompt`].
     rewind_prompt: Option<String>,
+    /// The session whose run this client asked to stop.
+    stopping: Option<Uuid>,
+    /// See [`RemoteClient::take_unread`].
+    unread: Option<String>,
     /// See [`RemoteClient::take_alerts`].
     alerts: Vec<String>,
     /// The last question for a turn's changed files: its frame, the turn and
@@ -750,7 +754,10 @@ impl RemoteClient {
     }
 
     /// Abort the session's active run (TUI Esc parity).
+    /// What it had not read of the messages sent into it comes back
+    /// ([`Self::take_unread`]).
     pub fn interrupt(&self, session_id: Uuid) -> Result<(), ClientError> {
+        self.shared.state.lock().unwrap().stopping = Some(session_id);
         self.send_frame(Frame::request(
             self.next_request_id(),
             Payload::Interrupt { session_id },
@@ -1682,6 +1689,12 @@ impl RemoteClient {
         )
     }
 
+    /// The messages that a run had not read when this client stopped it, once,
+    /// as one text. A client puts it back into the composer, unsent.
+    pub fn take_unread(&self) -> Option<String> {
+        self.take_from_state(|st| st.unread.is_some(), |st| st.unread.take())
+    }
+
     /// Ask on the side (`/btw`): the question and its answer show in
     /// `state().side`, which this opens. Whether it was asked: one question
     /// waits for an answer at a time.
@@ -2403,6 +2416,8 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
         answered,
         export,
         rewind_prompt,
+        stopping,
+        unread,
         opened,
         creating,
         alerts,
@@ -2781,12 +2796,25 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
         }
         Payload::TurnDone { summary } => {
             fold_turn_done(vm, fold, &summary);
+            *stopping = None;
             if let Some(command) = crate::view::goal_command(&vm.history) {
                 *rewind_prompt = Some(command);
             }
         }
-        Payload::TurnFailed { error } => fold_turn_unfinished(vm, fold, Some(error)),
-        Payload::TurnAborted {} => fold_turn_unfinished(vm, fold, None),
+        Payload::TurnFailed { error } => {
+            fold_turn_unfinished(vm, fold, Some(error));
+            *stopping = None;
+        }
+        Payload::TurnAborted { unread: texts } => {
+            fold_turn_unfinished(vm, fold, None);
+            let mine = stopping.take_if(|id| Some(*id) == vm.session_id).is_some();
+            let text = texts.join("\n\n");
+            match mine {
+                _ if text.is_empty() => {}
+                true => *unread = Some(text),
+                false => vm.last_note = Some(format!("stopped before it was read: {text}")),
+            }
+        }
         Payload::Note { text } => {
             if frame.id.is_some() && frame.id == *creating {
                 *creating = None;

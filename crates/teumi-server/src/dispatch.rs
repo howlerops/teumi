@@ -492,7 +492,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::AuthProviders { .. }
         | Payload::TurnDone { .. }
         | Payload::TurnFailed { .. }
-        | Payload::TurnAborted {}
+        | Payload::TurnAborted { .. }
         | Payload::OAuthProgress { .. }
         | Payload::RouterDefaults { .. }
         | Payload::Models { .. }
@@ -3417,7 +3417,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::Sessions { .. } => "sessions",
         Payload::TurnDone { .. } => "turn_done",
         Payload::TurnFailed { .. } => "turn_failed",
-        Payload::TurnAborted {} => "turn_aborted",
+        Payload::TurnAborted { .. } => "turn_aborted",
         Payload::OAuthProgress { .. } => "oauth_progress",
         Payload::Note { .. } => "note",
         Payload::Pong {} => "pong",
