@@ -26,3 +26,32 @@ python3 -I summarize.py results/NAME.jsonl                   # markdown tables
 
 Same model everywhere (`claude-sonnet-5-5`, medium effort), auto-approve, caps: 30 turns, 420 s.
 A full run is 60 agent runs, about $1.60 catalog-estimated, about 13 minutes of agent time.
+
+The agents run in `~/teumi-evals/runs` (`TEUMI_EVAL_RUNS` moves it), outside the checkout: inside it, cargo takes Teumi's own
+`Cargo.toml` for the workspace of a Rust task and builds nothing. They act without asking and there is no fence around them.
+`--no-mcp` leaves your MCP servers out.
+
+A run that ended in an error before the agent could report, for example at a plan's limit, is missing and not failed. After three
+in a row the runner stops, and the same command with `--resume` does what is missing.
+
+## How much Teumi moves when nothing changes
+
+Before a number from this suite decides anything, measure the same build against itself:
+
+```sh
+python3 -I make_tasks.py && python3 -I validate.py
+python3 -I run.py --configs modron-pair --tasks 'go-*,js-*,rust-*,ts-*' --repeat 6 --run-id same-build --no-mcp --resume
+python3 -I noise.py results/same-build.jsonl                 # free, also while the run is still going
+```
+
+That is 264 agent runs, an estimated $13 at list price and 90 minutes. `noise.py` plays attempts 1 to 3 as "before" and 4 to 6 as
+"after" and prints:
+
+- **A verdict:** steady enough when luck moves the cost by 10% at most, too noisy when it moves it by more.
+- **The luck limit** of passes, cost and minutes. The attempts of each task are dealt into two halves at random, 4,000 times, and 95 of
+  100 of these do-nothing comparisons stay within it. A smaller difference between two builds, with 3 attempts each, says nothing.
+- **What a real saving has to be** to show 4 times in 5, and how many attempts a saving of 10% needs.
+- **The unsteady tasks**, and how often a task falls from 3 of 3 to 1 or fewer by luck alone.
+
+It holds for this suite, its model (Sonnet at medium effort) and this number of attempts, not for the long tasks or for Opus.
+`python3 test_noise.py` tests the script and the resuming, without a model.

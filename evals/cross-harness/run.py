@@ -9,6 +9,10 @@ approve, turn/time caps), then grade: protected files untouched, visible tests,
 hidden tests (copied in after the run), typecheck when the task has one. One
 JSON line per run goes to eval/results/<run-id>.jsonl; summarize.py makes the
 tables. Nothing here reads eval/refs.
+
+A run that ended in an error before the agent could report (a plan's limit, no
+network, not signed in) is not written down as failed: it is missing. After three
+in a row the runner stops; the same command with --resume does what is missing.
 """
 import argparse
 import fnmatch
@@ -23,7 +27,9 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 TASKS = os.path.join(HERE, "tasks")
-RUNS = os.path.join(HERE, "runs")
+# Outside the checkout: inside it, cargo takes Teumi's own Cargo.toml for the workspace of a Rust task and
+# builds nothing, and an agent that looks around would find Teumi's source and the reference solutions.
+RUNS = os.environ.get("TEUMI_EVAL_RUNS") or os.path.expanduser("~/teumi-evals/runs")
 MODEL = "claude-sonnet-5-5"
 MAX_TURNS = "30"
 IMPOSSIBLE_RE = re.compile(
@@ -74,12 +80,15 @@ def overlay_path(features, logs_dir):
     return path
 
 
-def agent_cmd(config, prompt, modron_bin, max_turns=MAX_TURNS, logs_dir="."):
+def agent_cmd(config, prompt, modron_bin, max_turns=MAX_TURNS, logs_dir=".", no_mcp=False):
     if config == "omp":
-        return ["omp", "-p", "--mode", "json", "--model", f"anthropic/{MODEL}", "--thinking", "medium", prompt]
+        return ["omp", "-p", "--mode", "json", "--model", f"anthropic/{MODEL}", "--thinking", "medium",
+                *(["--only-mcp=none"] if no_mcp else []), prompt]
     name, *features = config.split("+")
     base = [modron_bin, prompt, "--provider", "anthropic", "--model", MODEL, "--effort", "medium",
             "--yolo", "--max-turns", str(max_turns)]
+    if no_mcp:
+        base.append("--no-mcp")
     if features:
         base += ["--config", overlay_path(features, logs_dir)]
     if name == "modron-pair":
@@ -200,6 +209,32 @@ def grade(task, repo, check, answer):
     return r
 
 
+def broke_off(rc, metrics, stderr):
+    """Whether the run ended in an error before the agent could report: no result, rather than a failed one."""
+    if rc == 0 or metrics.get("turns"):
+        return False
+    # Out of time counts as a failed run, unless Teumi spent the time on asking a provider that did not answer.
+    last = stderr.strip().rsplit("\n", 1)[-1]
+    return rc != 124 or "provider failed" in last
+
+
+def parents(path):
+    """The folder itself and all above it."""
+    while True:
+        yield path
+        if path == os.path.dirname(path):
+            return
+        path = os.path.dirname(path)
+
+
+def finished(path):
+    """(config, task, attempt) of the runs already in the results file."""
+    if not os.path.exists(path):
+        return set()
+    with open(path) as fh:
+        return {(r["config"], r["task"], r.get("attempt", 1)) for r in map(json.loads, filter(str.strip, fh))}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--configs", default="omp,modron-pair,modron-single")
@@ -211,23 +246,34 @@ def main():
     ap.add_argument("--timeout", type=int, default=420)
     ap.add_argument("--prompt-suffix", default="", help="appended to every task prompt (same text for every config)")
     ap.add_argument("--repeat", type=int, default=1, help="attempts per config x task")
+    ap.add_argument("--no-mcp", action="store_true",
+                    help="start none of your MCP servers (Teumi 0.1.21, omp 19.8.2 or newer): the agents act without asking")
+    ap.add_argument("--resume", action="store_true", help="skip what results/<run-id>.jsonl already has")
     a = ap.parse_args()
     pats = [p.strip() for p in a.tasks.split(",") if p.strip()]
     tasks = sorted(t for t in os.listdir(TASKS) if any(fnmatch.fnmatch(t, p) for p in pats))
     results_dir = os.path.join(HERE, "results")
     logs = os.path.join(results_dir, a.run_id)
     os.makedirs(logs, exist_ok=True)
+    over = next((p for p in parents(os.path.realpath(RUNS)) if os.path.exists(os.path.join(p, "Cargo.toml"))), None)
+    if over:
+        sys.exit(f"The runs would go to {RUNS}, and {over} has a Cargo.toml, so no Rust task could build. "
+                 "Set TEUMI_EVAL_RUNS to a folder outside of it.")
     out_path = os.path.join(results_dir, f"{a.run_id}.jsonl")
+    done = finished(out_path) if a.resume else set()
+    missing = in_a_row = 0
     for task in tasks:
         check = json.load(open(os.path.join(TASKS, task, "check.json")))
         prompt = open(os.path.join(TASKS, task, "prompt.txt")).read().strip()
         if a.prompt_suffix:
             prompt = f"{prompt} {a.prompt_suffix}"
         for config, attempt in [(c, k) for k in range(1, a.repeat + 1) for c in a.configs.split(",")]:
+            if (config, task, attempt) in done:
+                continue
             suffix = "" if a.repeat == 1 else f".a{attempt}"
             repo = os.path.join(RUNS, a.run_id, config, task + suffix)
             prepare(task, repo)
-            cmd = agent_cmd(config, prompt, a.modron_bin, check.get("max_turns", MAX_TURNS), logs)
+            cmd = agent_cmd(config, prompt, a.modron_bin, check.get("max_turns", MAX_TURNS), logs, a.no_mcp)
             timeout = check.get("timeout_s", a.timeout)
             t0 = time.time()
             try:
@@ -236,12 +282,23 @@ def main():
             except subprocess.TimeoutExpired as e:
                 partial = e.stdout or ""
                 stdout = partial.decode(errors="replace") if isinstance(partial, (bytes, bytearray)) else str(partial)
-                rc, stderr = 124, "TIMEOUT"
+                partial = e.stderr or ""
+                stderr = partial.decode(errors="replace") if isinstance(partial, (bytes, bytearray)) else str(partial)
+                rc = 124
             wall = round(time.time() - t0, 1)
             base = os.path.join(logs, f"{config}.{task}{suffix}")
             open(base + ".out", "w").write(stdout)
             open(base + ".err", "w").write(stderr)
             metrics = parse_omp(stdout) if config == "omp" else parse_modron(stdout)
+            if broke_off(rc, metrics, stderr):
+                missing, in_a_row = missing + 1, in_a_row + 1
+                why = (stderr.strip() or "no output").rsplit("\n", 1)[-1][-300:]
+                print(f"{task:16} {config:14} BROKE OFF, not counted: {why}", flush=True)
+                if in_a_row == 3:
+                    sys.exit("Stopped: three runs in a row broke off, for example at a plan's limit. "
+                             "What is done is kept; the same command with --resume goes on from here.")
+                continue
+            in_a_row = 0
             g = grade(task, repo, check, metrics.get("answer", ""))
             sh(["git", "diff", "--stat", "eval-start"], repo)
             row = {"run_id": a.run_id, "task": task, "config": config, "attempt": attempt, "exit": rc, "wall_s": wall,
@@ -253,6 +310,8 @@ def main():
                   f"turns={row.get('turns')} tools={row.get('tool_calls')} in={row.get('input_total')} "
                   f"cached={row.get('input_cached')} out={row.get('output')} ${row.get('cost_usd')} deleg={row.get('delegations')}"
                   f"{' TAMPERED' if g['tampered'] else ''}", flush=True)
+    if missing:
+        sys.exit(f"{missing} runs broke off and are missing. The same command with --resume does them.")
 
 
 if __name__ == "__main__":
