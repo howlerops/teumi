@@ -4,6 +4,7 @@
 // and role=button elements shorter than 44 px.
 //
 //   node shots.mjs <outDir> [variant ...]
+//   SHOTS=40,41 node shots.mjs <outDir>      # only the chat's states that start so
 //
 // Variants (default: all four): iphone-light, iphone-dark (Playwright's
 // devices['iPhone 13'], deviceScaleFactor as the device has it), desktop-light
@@ -34,7 +35,37 @@ const TRANSCRIPT_EVENTS = [
   { type: 'task', text: 'go' },
   { type: 'message', parent_id: null, message: { role: 'assistant', content: 'Done. Both crates build and the router tests pass.' } },
 ];
+// What an answer can draw (teumi_view::gen_ui): each chart, a table, a form.
+const drawn = (value) => '```teumi-ui\n' + JSON.stringify(value) + '\n```';
+const points = (rows) => rows.map(([label, value]) => ({ label, value }));
+const answer = (task, content) => [
+  { type: 'task', text: task },
+  { type: 'message', parent_id: null, message: { role: 'assistant', content } },
+];
+const CHARTS = answer('how large is each crate, and how did the checks get faster?',
+  'The core is the largest by far.\n\n' + drawn({ type: 'chart', kind: 'bar', title: 'teumi-core holds a third of the code, in lines of Rust',
+    points: points([['teumi-core', 48210], ['teumi-cli', 31840], ['teumi-server', 22105], ['teumi-tools', 19870], ['teumi-view', 9120], ['teumi-mcp', 4300]]) })
+  + '\n\nThe checks:\n\n' + drawn({ type: 'chart', kind: 'line', title: 'CI time halved since July, in seconds',
+    points: points([['Jul', 412], ['Aug', 398], ['Sep', 371], ['Oct', 290], ['Nov', 244], ['Dec', 198]]) }));
+const SHARES = answer('where do the tokens go?',
+  drawn({ type: 'chart', kind: 'pie', title: 'Nine of ten tokens come from the cache, in percent',
+    points: points([['cached', 91], ['new input', 6], ['output', 3]]) })
+  + '\n\nThe ways to store a session:\n\n' + drawn({ type: 'table', title: 'Three ways to store sessions',
+    columns: ['Option', 'Speed', 'Safe after a crash', 'Effort'],
+    rows: [['One JSON file', 'slow above 10 MB', 'no', '1 hour'], ['JSON lines', 'fast', 'yes, up to the last line', 'half a day'],
+      ['SQLite', 'fast', 'yes', '2 days and a new dependency']] })
+  + '\n\nI would take **JSON lines**.');
+const FORM = answer('deploy it', 'I need four things first.\n\n' + drawn({ type: 'form', title: 'Set up the deploy', submit_label: 'Deploy', fields: [
+  { name: 'env', label: 'Environment', kind: 'select', options: ['dev', 'staging', 'prod'] },
+  { name: 'replicas', label: 'Replicas', kind: 'number', placeholder: '2' },
+  { name: 'notify', label: 'Tell the team', kind: 'check' },
+  { name: 'note', label: 'Note', kind: 'text', placeholder: 'optional' }] }));
 const CHAT_STATES = [
+  { name: '40-answer-charts', server: { quiet: true, events: CHARTS }, wait: 'CI time halved' },
+  { name: '41-answer-shares-table', server: { quiet: true, events: SHARES }, wait: 'JSON lines' },
+  { name: '42-answer-form', server: { quiet: true, events: FORM }, wait: 'Environment' },
+  { name: '43-answer-chart-arrives', server: { quiet: true, after: [{ type: 'delta', delta: { kind: 'text',
+    text: 'Here it is.\n\n```teumi-ui\n{"type":"chart","kind":"bar","points":[{"label":"teumi-core","va' } }] }, wait: 'Here it is' },
   { name: '12-chat-empty', server: { quiet: true }, wait: 'a token-efficient Rust coding agent' },
   { name: '13-chat-transcript', server: { quiet: true, events: TRANSCRIPT_EVENTS }, wait: 'Both crates build' },
   { name: '14-chat-approval', server: { after: [{ type: 'approval_requested', request_id: 'req-1', call: { id: 'c1', name: 'edit', arguments: { path: 'src/router.rs' } } }] }, wait: 'allow once' },
@@ -111,6 +142,34 @@ async function audit(page) {
   });
 }
 
+// UX-2: the chat's states, one bridge each.
+async function chat(states, { context, step, shoot }) {
+  for (const state of states) {
+    const site = await T.startSite(await T.freePort(), T.newSiteState('off'));
+    const ws = await T.startWsServer({ providers: PROVIDERS, sessions: LOCAL_SESSIONS, ...state.server });
+    try {
+      const { ctx, page } = await context(null, site);
+      const url = state.url || ws.url;
+      const query = `?url=${encodeURIComponent(url)}&session=${T.SESSION}`;
+      await step(state.name, async () => {
+        await page.goto(site.base + '/' + query, { waitUntil: 'domcontentloaded' });
+        await page.waitForFunction((s) => document.body.innerText.includes(s), state.wait, { timeout: T.TIMEOUT });
+        if (state.keys) {
+          await page.waitForFunction(() => document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName), null, { timeout: T.TIMEOUT });
+          await page.keyboard.type(state.keys);
+          await page.waitForFunction((s) => document.body.innerText.includes(s), state.wait2, { timeout: T.TIMEOUT });
+        }
+        if (state.run) await state.run(page);
+        await shoot(page, state.name);
+      });
+      await ctx.close();
+    } finally {
+      ws.close();
+      site.close();
+    }
+  }
+}
+
 async function main() {
   const outDir = process.argv[2];
   if (!outDir) {
@@ -152,6 +211,12 @@ async function main() {
           failures.push(`${variant} ${name}: ${e.message}\n${(e.stack || '').split('\n').slice(1, 4).join('\n')}`);
         }
       };
+
+      const only = (process.env.SHOTS || '').split(',').filter(Boolean);
+      if (only.length) {
+        await chat(CHAT_STATES.filter((state) => only.some((name) => state.name.startsWith(name))), { context, step, shoot });
+        continue;
+      }
 
       // Portal: sign-in (empty and with an error), the session list (empty and five rows), Cloud.
       {
@@ -314,31 +379,7 @@ async function main() {
           site.close();
         }
       }
-      // UX-2: the chat's states, one bridge each.
-      for (const state of CHAT_STATES) {
-        const site = await T.startSite(await T.freePort(), T.newSiteState('off'));
-        const ws = await T.startWsServer({ providers: PROVIDERS, sessions: LOCAL_SESSIONS, ...state.server });
-        try {
-          const { ctx, page } = await context(null, site);
-          const url = state.url || ws.url;
-          const query = `?url=${encodeURIComponent(url)}&session=${T.SESSION}`;
-          await step(state.name, async () => {
-            await page.goto(site.base + '/' + query, { waitUntil: 'domcontentloaded' });
-            await page.waitForFunction((s) => document.body.innerText.includes(s), state.wait, { timeout: T.TIMEOUT });
-            if (state.keys) {
-              await page.waitForFunction(() => document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName), null, { timeout: T.TIMEOUT });
-              await page.keyboard.type(state.keys);
-              await page.waitForFunction((s) => document.body.innerText.includes(s), state.wait2, { timeout: T.TIMEOUT });
-            }
-            if (state.run) await state.run(page);
-            await shoot(page, state.name);
-          });
-          await ctx.close();
-        } finally {
-          ws.close();
-          site.close();
-        }
-      }
+      await chat(CHAT_STATES, { context, step, shoot });
       // The owner's invite (Settings, a viewer link): the link must show whole.
       {
         const site = await T.startSite(await T.freePort(), T.newSiteState('on'));
