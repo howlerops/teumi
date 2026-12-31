@@ -923,6 +923,39 @@ await scenario('W7', 'agent picker: a persona is set from the picker and "no per
   s.check(!/●\s*reviewer/.test(marked), 'the agent picker still marks "reviewer" as current');
 });
 
+await scenario('W8', 'goal and plan review: a goal goes on until the reviewer agrees, a plan is updated by its readers before it is shown', async (s) => {
+  const step = (text) => ({ text, done_criteria: 'seen' });
+  const plan = (...steps) => ({ calls: [{ tool: 'plan', args: { op: 'set', items: steps.map(step) } }] });
+  const write = (path) => ({ calls: [{ tool: 'write', args: { path, content: 'x\n' } }] });
+  const script = join(SCRATCH, 'goal-and-plan.json');
+  writeFileSync(script, JSON.stringify({ runs: [
+    { prompt: '/goal both files exist', turns: [write('a.txt'), { text: 'The first file is there.\n\nGOAL COMPLETE' }] },
+    { prompt: 'The first file is there.\n\nIs the goal met?', turns: [{ text: 'VERDICT: NEEDS_FIX\n- the second file is missing' }] },
+    { prompt: 'Goal check: not met yet.', turns: [write('b.txt'), { text: 'Now both are there.\n\nGOAL COMPLETE' }] },
+    { prompt: 'import the list', turns: [plan('add the table', 'write the import', 'add the page', 'test it all'), { text: 'Here is the plan.' }] },
+    { prompt: 'What is wrong with this plan?', turns: [{ text: 'VERDICT: NEEDS_FIX\n- step 2: a broken line stops it' }] },
+    { prompt: 'Plan review:', turns: [plan('add the table', 'import and report broken lines', 'add the page', 'test it all'), { text: 'The plan reports broken lines now.' }] },
+  ] }));
+  const { lx, sid, vw } = await sharedSession('w8', 'e2e w8', { extraEnv: { TEUMI_MOCK_SCRIPT: script } });
+  lx.setAuto(true);
+  const from = lx.frames.length;
+  await typeAndSend(vw, '/goal both files exist');
+  await soft(s, lx.turnDone(sid, 90000, from), 'the run toward the goal did not finish');
+  await soft(s, waitBody(vw, (t) => t.includes('Goal met: a reviewer') && t.includes('Now both are there.'), 20000, 'goal met'),
+    'the page does not say that the goal is met');
+  s.check(!(await bodyText(vw)).includes('GOAL COMPLETE'), 'the page shows the line that is meant for the harness');
+  const goals = lx.frames.slice(from).filter((f) => f.type === 'config_changed' && f.patch?.goal !== undefined).map((f) => f.patch.goal);
+  s.check(JSON.stringify(goals) === '["both files exist",""]', `the goal went ${JSON.stringify(goals)}`);
+
+  await typeAndSend(vw, '/plan');
+  await soft(s, lx.waitFor((f) => f.type === 'config_changed' && f.patch?.phase === 'plan', 15000, 'config plan', from), 'no config echo for /plan');
+  const mark = lx.frames.length;
+  await typeAndSend(vw, 'import the list');
+  await soft(s, lx.turnDone(sid, 90000, mark), 'the plan run did not finish');
+  await soft(s, waitBody(vw, (t) => t.includes('import and report broken lines'), 20000, 'the updated plan'),
+    'the page does not show the plan as its readers changed it');
+});
+
 // What the terminal app tells the terminal about its work (OSC 7501, see
 // app/src/report.rs): idle first, then the turn and its approval, and all of
 // it taken back at the end. (The mock asks at once, so the first `working`
