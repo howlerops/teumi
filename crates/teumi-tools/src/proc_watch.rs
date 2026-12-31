@@ -594,6 +594,16 @@ mod system {
 mod tests {
     use super::*;
 
+    /// For real programs that do next to nothing: `tail` looks once a second,
+    /// and the system counts CPU time in steps of 10 ms, one of which must
+    /// not count as work on a busy computer.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const CALM: Limits = Limits {
+        idle: Duration::from_millis(1500),
+        silent: Duration::from_secs(60),
+        every: Duration::from_millis(500),
+    };
+
     fn proc(pid: u32, cpu_ms: u64, name: &str) -> Proc {
         Proc {
             pid,
@@ -663,7 +673,7 @@ mod tests {
         let got = watched(pid, || 0, TEST_LIMITS, Some(STUCK), &["yes"]).await;
         assert!(matches!(got, Still::Busy(_)), "{got:?}");
         drop(host);
-        let got = watched(pid, || 0, TEST_LIMITS, None, &["yes"]).await;
+        let got = watched(pid, || 0, CALM, None, &["yes"]).await;
         assert!(matches!(got, Still::Idle(_)), "{got:?}");
     }
 
@@ -675,10 +685,6 @@ mod tests {
         use std::net::{TcpListener, TcpStream};
         use std::os::fd::OwnedFd;
         use std::process::Stdio;
-        let limits = Limits {
-            idle: Duration::from_millis(1500),
-            ..TEST_LIMITS
-        };
         let stuck = Some(Duration::from_millis(500));
         let pair = || {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -701,7 +707,7 @@ mod tests {
         let online = hangs(socket(near), Stdio::null());
         let seen = system::connections(online.id().unwrap()).unwrap();
         assert_eq!(seen, [ports]);
-        let got = watched(online.id().unwrap(), || 0, limits, stuck, &[]).await;
+        let got = watched(online.id().unwrap(), || 0, CALM, stuck, &[]).await;
         assert!(matches!(got, Still::Idle(_)), "{got:?}");
         drop(far);
 
@@ -711,7 +717,7 @@ mod tests {
             hangs(Stdio::piped(), Stdio::null()),
             hangs(socket(near), socket(far)),
         ] {
-            let got = watched(child.id().unwrap(), || 0, limits, stuck, &[]).await;
+            let got = watched(child.id().unwrap(), || 0, CALM, stuck, &[]).await;
             assert!(matches!(got, Still::Stuck(_)), "{got:?}");
         }
         let docker = proc(std::process::id(), 0, "docker-compose");
