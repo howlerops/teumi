@@ -1137,7 +1137,7 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
         Key::Escape if chord => return composer,
         Key::Escape => return escape_route(&facts, draft),
         Key::Enter if suggesting && !facts.slash_exact && !facts.file_mode => {
-            return Routed::Nav(NavStep::CompleteSelected)
+            return Routed::Nav(NavStep::RunSelected)
         }
         Key::Enter if alt => return queue_route(draft),
         // With a plan pending, Enter on a typed note revises the plan with

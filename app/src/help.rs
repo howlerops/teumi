@@ -3,7 +3,6 @@
 //! drift from behaviour. Slash commands come from [`crate::slash::all`].
 
 use teumi_mobile_core::view::WELCOME_TAGLINE;
-use teumi_view::slash::{slash_help_lines, slash_lookup};
 use uuid::Uuid;
 
 use crate::chat::{Key, KeyFacts, PreviewStep, Routed, ScrollStep, ToolsStep, UiAction};
@@ -445,13 +444,13 @@ pub fn bindings() -> Vec<Binding> {
         },
         Binding {
             label: "enter (command)",
-            what: "complete a partial command, or run it when complete",
+            what: "run the selected command, or write it when it needs words of yours",
             key: Key::Enter,
             chord: false,
             alt: false,
             facts: || with(|f| f.slash_len = 2),
             draft: "/mo",
-            expect: || Routed::Nav(NavStep::CompleteSelected),
+            expect: || Routed::Nav(NavStep::RunSelected),
         },
         Binding {
             label: "esc (command)",
@@ -796,18 +795,7 @@ const GENERAL: &[&str] = &[
 pub fn tab_lines(tab: HelpTab) -> Vec<String> {
     match tab {
         HelpTab::General => GENERAL.iter().map(|line| line.to_string()).collect(),
-        HelpTab::Commands => {
-            let mut lines: Vec<String> = Vec::new();
-            lines.extend(slash_help_lines());
-            // The app's own rows only: a name the shared table lists is already above.
-            lines.extend(
-                slash::all()
-                    .iter()
-                    .filter(|e| slash_lookup(&e.name).is_none())
-                    .map(|e| format!("{} - {}", e.usage, e.about)),
-            );
-            lines
-        }
+        HelpTab::Commands => slash::help_lines(),
         HelpTab::Shortcuts => {
             // The list screens' keys come last, as they always have.
             let (list_keys, keys): (Vec<Binding>, Vec<Binding>) =

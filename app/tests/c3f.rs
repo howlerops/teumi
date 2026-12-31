@@ -341,18 +341,28 @@ fn typing_a_slash_shows_suggestions_and_esc_hides_them_keeping_the_text() {
 }
 
 #[test]
-fn enter_completes_a_partial_command_then_runs_the_complete_one() {
+fn enter_runs_the_chosen_command_and_writes_one_that_needs_words() {
     let mut h = chat_with(vec![]);
     h.type_text("/co");
     h.wait_for("compact suggestion", compact_row);
-    // Enter on a partial word completes it; nothing is sent yet.
-    h.key("Enter");
-    assert_eq!(h.action(), None);
-    // The completion reaches the composer on the next engine turn.
-    h.wait_draft("/compact ");
-    // Enter on the complete word runs it.
     h.key("Enter");
     assert_eq!(h.action(), Some(UiAction::Compact(String::new())));
+    h.wait_draft("");
+    // Tab only writes it, for words of yours.
+    h.type_text("/co");
+    h.wait_for("compact suggestion", compact_row);
+    h.key("Tab");
+    assert_eq!(h.action(), None);
+    h.wait_draft("/compact ");
+    h.key("Enter");
+    assert_eq!(h.action(), Some(UiAction::Compact(String::new())));
+    // `/rename` has nothing to do without a title.
+    h.wait_draft("");
+    h.type_text("/rena");
+    h.wait_for("rename suggestion", |s| s.contains("/rename <title>"));
+    h.key("Enter");
+    assert_eq!(h.action(), None);
+    h.wait_draft("/rename ");
 }
 
 #[test]

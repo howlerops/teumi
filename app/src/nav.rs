@@ -166,6 +166,8 @@ pub enum NavStep {
     SlashHide,
     /// Tab (or Enter on a partial command): complete the selected command.
     CompleteSelected,
+    /// Run the selected suggestion, or write it when it needs words.
+    RunSelected,
     /// A tap on a suggestion row: complete that command.
     Complete(String),
     /// Enter on the selected credentials row: start the browser sign-in
@@ -2808,6 +2810,19 @@ impl Nav {
             NavStep::CompleteSelected => {
                 if let Some(name) = self.slash_items.get(self.slash_sel).cloned() {
                     self.complete(&name);
+                }
+            }
+            NavStep::RunSelected => {
+                let name = self.slash_items.get(self.slash_sel).cloned();
+                match name {
+                    Some(name) if slash::needs_words(&name) => self.complete(&name),
+                    Some(name) => {
+                        let line = format!("/{name}");
+                        self.set_text("");
+                        crate::chat::record_sent(&line);
+                        return vec![crate::chat::submit_action(&line)];
+                    }
+                    None => {}
                 }
             }
             NavStep::Complete(name) => self.complete(&name),

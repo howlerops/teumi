@@ -638,13 +638,13 @@ pub fn foot(scene: &Scene, e: &Editor, file: bool, cols: usize) -> Row {
         // With a file on show Esc closes that first.
         let esc = if file { "closes the file" } else { "says no" };
         keys(&format!("enter says no and sends this   esc {esc}"))
-    } else if matches!(scene.question, Some((_, Question::Plan))) {
+    } else if matches!(scene.question, Some((_, Question::Plan))) && !scene.menu {
         keys("enter sends it as a change to the plan")
     } else if scene.menu {
         if suggest::for_draft(e.text()).file {
             keys("\u{2191} \u{2193} choose   tab puts it in   esc closes")
         } else {
-            keys("\u{2191} \u{2193} choose   enter takes it   esc closes")
+            keys("\u{2191} \u{2193} choose   enter runs it   tab writes it   esc closes")
         }
     } else if scene.nav.screen == Screen::Agent {
         let more =
