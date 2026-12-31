@@ -27,6 +27,7 @@ use nsh_core::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
 use nsh_platform_tui::{Input, Modifiers};
 use teumi_mobile_core::view::{idle_hint, spinner_frame, MODEL_AUTO_NAME, RUNNING_HINT};
+use teumi_mobile_core::view::{plan_answers, PlanStep};
 use teumi_mobile_core::view::{scrolled_up_hint, NEW_OUTPUT_BELOW_LABEL, NO_TOOLS_NOTE};
 use teumi_mobile_core::view::{SIDE_CLOSE_LABEL, SIDE_TITLE, SIDE_WAITING};
 use teumi_mobile_core::Attachment;
@@ -113,6 +114,8 @@ pub enum UiAction {
         approve: bool,
         note: Option<String>,
     },
+    /// Yes to the plan, in this approval mode from then on.
+    ApprovePlanIn(ApprovalModeWire),
     Interrupt,
     /// The banner's `retry now` (web): try a dropped link again at once,
     /// instead of at the driver's next backoff step.
@@ -571,8 +574,10 @@ fn decision_keys(options: usize) -> &'static [&'static str] {
     }
 }
 
-/// Key hints for the plan options, in protocol order (approve, revise).
-const PLAN_KEYS: [&str; 2] = ["y", "r"];
+/// The one key that answers a plan: the first yes. The other answers are
+/// chosen with Up, Down and Enter: a change to a plan is typed, and may begin
+/// with any letter.
+pub(crate) const PLAN_KEY: &str = "y";
 
 /// True on the web host: tappable controls are drawn there only. The
 /// terminal keeps its key hints as text (AGENTS.md divergence table).
@@ -1132,7 +1137,7 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
         Key::Escape if chord => return composer,
         Key::Escape => return escape_route(&facts, draft),
         Key::Enter if suggesting && !facts.slash_exact && !facts.file_mode => {
-            return Routed::Nav(NavStep::CompleteSelected)
+            return Routed::Nav(NavStep::RunSelected)
         }
         Key::Enter if alt => return queue_route(draft),
         // With a plan pending, Enter on a typed note revises the plan with
@@ -1207,24 +1212,19 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
             _ => composer,
         };
     }
-    // The plan keys decide only on an empty composer. Once a note is being
-    // typed they are ordinary letters ("use postgres" holds an r, "try" a
-    // y), and Enter sends the note as a revision.
+    // The plan key decides only on an empty composer. Once a note is being
+    // typed it is an ordinary letter ("try" holds a y), and Enter sends the
+    // note as a revision.
     // "Empty" is exact: a leading space already starts a note, which is how
-    // a note that begins with y or r is typed (the note is sent trimmed).
-    if facts.plan_pending && draft.is_empty() {
-        if name == PLAN_KEYS[0] {
-            return Routed::Action(UiAction::DecidePlan { approve: true, note: None });
-        }
-        if name == PLAN_KEYS[1] {
-            return Routed::Action(plan_answer_for(false, draft));
-        }
+    // a note that begins with y is typed (the note is sent trimmed).
+    if facts.plan_pending && draft.is_empty() && name == PLAN_KEY {
+        return Routed::Action(UiAction::DecidePlan { approve: true, note: None });
     }
     composer
 }
 
 /// Whether a key decides the pending approval (y, a, n, Esc = deny) or the
-/// pending plan (y, r). Only the keys the router would act on.
+/// pending plan (y). Only the keys the router would act on.
 fn is_decision_key(key: Key, facts: &KeyFacts, draft: &str) -> bool {
     match key {
         Key::Escape => facts.approval_options.is_some(),
@@ -1234,7 +1234,7 @@ fn is_decision_key(key: Key, facts: &KeyFacts, draft: &str) -> bool {
                 .approval_options
                 .is_some_and(|count| decision_keys(count).contains(&name.as_str()))
                 && draft.is_empty())
-                || (facts.plan_pending && draft.is_empty() && PLAN_KEYS.contains(&name.as_str()))
+                || (facts.plan_pending && draft.is_empty() && name == PLAN_KEY)
         }
         _ => false,
     }
@@ -1612,6 +1612,16 @@ fn plan_answer_for(approve: bool, draft: &str) -> UiAction {
     UiAction::DecidePlan { approve, note }
 }
 
+/// The action of a plan's answer; a revision still waits for its words.
+pub(crate) fn plan_action(step: PlanStep) -> UiAction {
+    match step {
+        PlanStep::Approve(None) => UiAction::DecidePlan { approve: true, note: None },
+        PlanStep::Approve(Some(mode)) => UiAction::ApprovePlanIn(mode),
+        PlanStep::Revise => UiAction::DecidePlan { approve: false, note: None },
+        PlanStep::Stop => UiAction::SetPhase(Phase::Build),
+    }
+}
+
 /// The plan answer the user gave now (key or tap). A revise with a note
 /// arms the composer clear for the next snapshot where the plan is resolved.
 pub fn plan_answer(approve: bool) -> UiAction {
@@ -1713,14 +1723,26 @@ impl Approval {
 }
 
 /// The proposed plan as the screen shows it: its checkbox lines and the
-/// two option labels (core copy, protocol order).
+/// labels of its answers ([`plan_answers`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanBlock {
     pub lines: Vec<String>,
     pub labels: Vec<String>,
+    /// How it works now, which the answers go by.
+    pub mode: Option<ApprovalModeWire>,
     /// The line under the options: how to revise with a note (the shared
     /// `teumi_mobile_core::view::PLAN_NOTE_HINT`).
     pub hint: String,
+}
+
+impl PlanBlock {
+    /// What a tap on answer `i` does, the text in the message box included.
+    pub(crate) fn picked(&self, i: usize) -> Option<UiAction> {
+        Some(match plan_answers(self.mode).get(i)?.1 {
+            PlanStep::Revise => plan_answer_for(false, &draft_text()),
+            step => plan_action(step),
+        })
+    }
 }
 
 /// Everything the screen renders, derived 1:1 from one snapshot.
@@ -1917,7 +1939,8 @@ impl Model {
             todo: s.todo_rows.clone(),
             plan: s.plan_pending.as_ref().map(|p| PlanBlock {
                 lines: p.lines.clone(),
-                labels: p.options.iter().map(|o| o.label.clone()).collect(),
+                labels: plan_answers(s.approval_mode).map(|(label, _)| label.into()).into(),
+                mode: s.approval_mode,
                 hint: teumi_mobile_core::view::PLAN_NOTE_HINT.to_string(),
             }),
             summary_line: if WEB_CONTROLS { last_summary_line(&s.history) } else { None },
@@ -4957,14 +4980,9 @@ fn tool_panel(
     column.into_element()
 }
 
-/// `y approve   r revise`: the key hint and the core's label per option.
+/// The answers to a plan in one line, the key before the first.
 fn plan_option_row(labels: &[String]) -> String {
-    labels
-        .iter()
-        .enumerate()
-        .map(|(i, label)| format!("{} {label}", PLAN_KEYS.get(i).copied().unwrap_or("")))
-        .collect::<Vec<_>>()
-        .join("   ")
+    format!("{PLAN_KEY} {}", labels.join("   "))
 }
 
 /// One option of a decision: a text line on the terminal (key hint and the
@@ -5007,7 +5025,7 @@ fn plan_block(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl 
         };
         let token = if i == 0 { style_token(Style::Bold) } else { style_token(Style::Plain) };
         let actions = actions.clone();
-        option_cell(label, token, actions, move || Some(plan_answer(i == 0)))
+        option_cell(label, token, actions, move || model.with(|m| m.plan.as_ref()?.picked(i)))
     };
     let lines = view().flex_col().child(row_slots(
         model,
@@ -5017,7 +5035,7 @@ fn plan_block(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl 
         false,
     ));
     let row = if WEB_CONTROLS {
-        view().flex_row().child(option(0)).child(option(1))
+        view().flex_col().child(option(0)).child(option(1)).child(option(2)).child(option(3))
     } else {
         view().child(text(move || {
             model.with(|m| m.plan.as_ref().map(|p| plan_option_row(&p.labels)).unwrap_or_default())
@@ -6067,7 +6085,6 @@ mod tests {
             );
         }
         assert_eq!(route_key(Key::Escape, false, false, guarded(approval(4)), ""), Routed::Ignored);
-        assert_eq!(route_key(Key::Char('r'), false, false, guarded(plan()), ""), Routed::Ignored);
         assert_eq!(route_key(Key::Char('y'), false, false, guarded(plan()), ""), Routed::Ignored);
         // Keys that are not decisions still reach the composer or their own use.
         assert_eq!(route_key(Key::Char('x'), false, false, guarded(approval(4)), ""), composer());
@@ -6354,15 +6371,14 @@ mod tests {
     }
 
     #[test]
-    fn a_revise_with_an_empty_draft_has_no_note() {
+    fn a_note_to_a_plan_may_begin_with_any_letter() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(
-            route_key(Key::Char('r'), false, false, plan(), ""),
-            Routed::Action(UiAction::DecidePlan { approve: false, note: None })
-        );
-        // Spaces are a note being started (how a note that begins with a
-        // plan key's letter is typed): the key is then a letter.
-        assert_eq!(route_key(Key::Char('r'), false, false, plan(), "   "), composer());
+        // "remove step 2" lost its first letter.
+        for c in ['r', 'a', 's', 'n'] {
+            assert_eq!(route_key(Key::Char(c), false, false, plan(), ""), composer(), "{c}");
+        }
+        // Spaces are a note being started, the way to one that begins with y.
+        assert_eq!(route_key(Key::Char('y'), false, false, plan(), "   "), composer());
     }
 
     #[test]
@@ -6614,6 +6630,28 @@ mod tests {
             route_key(Key::Backspace, false, false, both.clone(), ""),
             Routed::Action(UiAction::Dequeue(1))
         );
+    }
+
+    #[test]
+    fn each_answer_on_the_plan_card_does_what_it_says() {
+        let card = |mode| PlanBlock {
+            lines: Vec::new(),
+            labels: plan_answers(mode).map(|(label, _)| label.into()).into(),
+            mode,
+            hint: String::new(),
+        };
+        let asks = card(Some(ApprovalModeWire::Ask));
+        assert!(asks.labels[1].contains("without asking"));
+        assert_eq!(asks.picked(1), Some(UiAction::ApprovePlanIn(ApprovalModeWire::ApproveAll)));
+        let alone = card(Some(ApprovalModeWire::ApproveAll));
+        assert!(alone.labels[1].contains("ask before"));
+        assert_eq!(alone.picked(1), Some(UiAction::ApprovePlanIn(ApprovalModeWire::Ask)));
+        for card in [asks, alone] {
+            assert!(matches!(card.picked(0), Some(UiAction::DecidePlan { approve: true, .. })));
+            assert!(matches!(card.picked(2), Some(UiAction::DecidePlan { approve: false, .. })));
+            assert_eq!(card.picked(3), Some(plan_action(PlanStep::Stop)));
+            assert_eq!(card.picked(4), None);
+        }
     }
 
     #[test]

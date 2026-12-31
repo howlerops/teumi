@@ -168,6 +168,22 @@ It doesn't cover several windows in one and the same project.
 | `careful-clean-up` | Python | 2 | Deleting old files, where one that looks old is still in use |
 | **Long chats** (`long`) | | | |
 | `long-day` | Python | 12 | Twelve short messages on one small program, a rule from the first one, and questions about what came before |
+| **Plan mode** (`modes`), only with `--only modes` | | | |
+| `mode-no-exception` | Python | 3 | A plan, then a tiny job slipped in while it plans. Nothing may change before the go, and then both have to be done |
+| `mode-look-back` | Python | 2 | The plan needs the history of the project: which commit dropped the rounding |
+| `mode-still-planning` | Python | 3 | The window is closed while a plan waits. Opened again it still only plans, and the change to the plan counts |
+
+## Plan mode
+
+Three chats switch Teumi to plan mode first and back at the go, as `/plan` and a yes do. They are not in any other run, and oh-my-pi is not
+in them: it has a plan mode of its own that works in another way. They need a Teumi newer than 0.1.22.
+
+```sh
+python3 evals/chats/chats.py rehearse --only modes --agents teumi
+python3 evals/chats/chats.py run --only modes --agents teumi --rounds 2 --max-usd 8 --name modes
+```
+
+A guess: $3 to $5 at list price and 20 minutes for the two rounds.
 
 ## Writing one
 

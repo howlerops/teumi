@@ -89,6 +89,20 @@ pub async fn handoff(
     };
     let fresh = state.store.create_session(&title).await.map_err(plain)?.id;
     state.store.append(fresh, &summary).await.map_err(plain)?;
+    let events = state.store.load(id).await.map_err(plain)?;
+    let events = teumi_core::branch::live_events(&events);
+    let plan = teumi_types::newest_plan(&events);
+    // Steps that are all done are part of the summary.
+    if plan.iter().any(|item| !item.is_done()) {
+        let plan = SessionEvent::Plan {
+            items: plan.to_vec(),
+        };
+        state.store.append(fresh, &plan).await.map_err(plain)?;
+    }
+    let plan_state = state.store.saved_plan_state(id);
+    if let Err(error) = state.store.save_plan_state(fresh, plan_state) {
+        tracing::warn!(session = %fresh, %error, "a handoff does not go on planning");
+    }
     let handle = crate::dispatch::ensure_session_for(state, fresh);
     let config = &engine.config;
     let pick = state.store.saved_model_pick(id);

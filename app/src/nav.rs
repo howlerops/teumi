@@ -166,6 +166,8 @@ pub enum NavStep {
     SlashHide,
     /// Tab (or Enter on a partial command): complete the selected command.
     CompleteSelected,
+    /// Run the selected suggestion, or write it when it needs words.
+    RunSelected,
     /// A tap on a suggestion row: complete that command.
     Complete(String),
     /// Enter on the selected credentials row: start the browser sign-in
@@ -2213,7 +2215,14 @@ impl Nav {
             .map(|row| (row.model.as_str(), row.provider.as_str(), row.available));
         match find_model(rows, &text) {
             ModelMatch::One(model) => vec![UiAction::SelectModel(model)],
-            ModelMatch::Unknown => vec![UiAction::SelectModel(text)],
+            // It may be a model that came out yesterday, or a slip of the pen.
+            ModelMatch::Unknown => {
+                let note = format!(
+                    "{} is on no list here, so it is asked for by that name; /model alone shows the list",
+                    text.chars().take(60).collect::<String>()
+                );
+                vec![UiAction::SelectModel(text), UiAction::Notice(note)]
+            }
             ModelMatch::Many => {
                 let actions = self.apply(NavStep::Open(Screen::Models));
                 self.filter = text;
@@ -2808,6 +2817,19 @@ impl Nav {
             NavStep::CompleteSelected => {
                 if let Some(name) = self.slash_items.get(self.slash_sel).cloned() {
                     self.complete(&name);
+                }
+            }
+            NavStep::RunSelected => {
+                let name = self.slash_items.get(self.slash_sel).cloned();
+                match name {
+                    Some(name) if slash::needs_words(&name) => self.complete(&name),
+                    Some(name) => {
+                        let line = format!("/{name}");
+                        self.set_text("");
+                        crate::chat::record_sent(&line);
+                        return vec![crate::chat::submit_action(&line)];
+                    }
+                    None => {}
                 }
             }
             NavStep::Complete(name) => self.complete(&name),
@@ -4064,7 +4086,12 @@ mod model_mark_tests {
         assert_eq!(nav.switch_when_listed(), typed("claude-one"));
         assert!(nav.switch_when_listed().is_empty());
         assert_eq!(nav.apply(NavStep::SwitchModel("oth".into())), typed("other"));
-        assert_eq!(nav.apply(NavStep::SwitchModel("local:7b".into())), typed("local:7b"));
+        // A name nobody knows is asked for as it is, and that is said.
+        let unknown = nav.apply(NavStep::SwitchModel("local:7b".into()));
+        assert_eq!(unknown[..1], typed("local:7b"));
+        assert!(
+            matches!(&unknown[1..], [UiAction::Notice(note)] if note.starts_with("local:7b is on no list"))
+        );
         assert_eq!(nav.top(), Screen::Chat);
         let asked = nav.apply(NavStep::SwitchModel("claude".into()));
         assert_eq!(asked, vec![UiAction::ListModels]);

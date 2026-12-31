@@ -237,9 +237,120 @@ pub fn merge(shared: &[Entry], local: &[Entry]) -> Vec<Entry> {
     out
 }
 
-/// Every command: the shared table in its order, then the app's own rows
-/// the table does not name, then the project commands the server listed
-/// (after the built-ins). Each name appears once.
+/// The commands by what they are for, in the order of the `/` menu and of the
+/// help page: what most people need most, first. The menu shows eight rows
+/// before you type, so the first eight names here are the ones it opens on.
+const GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Most used",
+        &[
+            "plan", "model", "mode", "compact", "new", "sessions", "review", "goal", "rewind",
+            "effort", "diff", "usage",
+        ],
+    ),
+    // The project's own commands come here.
+    (PROJECT_GROUP, &[]),
+    (
+        "This chat",
+        &[
+            "btw", "todo", "build", "pause", "retry", "recap", "handoff", "fork", "copy", "export",
+            "rename", "pin", "context", "clear",
+        ],
+    ),
+    (
+        "Longer work and helpers",
+        &[
+            "subtask",
+            "research",
+            "workflow",
+            "new-workflow",
+            "team",
+            "helpers",
+            "guided-goal",
+            "loop",
+            "schedule",
+            "automations",
+            "worktree",
+            "tasks",
+        ],
+    ),
+    (
+        "What it knows",
+        &[
+            "init", "memory", "rules", "skills", "learn", "mcp", "browser", "secret", "sync",
+            "reload",
+        ],
+    ),
+    (
+        "How it works",
+        &[
+            "agent",
+            "style",
+            "allow",
+            "deny",
+            "sandbox",
+            "reasoning",
+            "autocompact",
+            "max-tokens",
+            "trim",
+            "autoretry",
+        ],
+    ),
+    ("Elsewhere", &["share", "remote-control", "cloud"]),
+    (
+        "The app",
+        &[
+            "help",
+            "settings",
+            "auth",
+            "theme",
+            "panel",
+            "voice",
+            "alerts",
+            "statusline",
+            "restart",
+            "release-notes",
+            "feedback",
+            "report",
+            "debug",
+            "exit",
+        ],
+    ),
+];
+
+const PROJECT_GROUP: &str = "Skills, and commands of your own";
+
+/// Where a command stands: its group, and its place in that.
+fn place(name: &str) -> (usize, usize) {
+    let own = GROUPS.iter().position(|(title, _)| *title == PROJECT_GROUP);
+    GROUPS
+        .iter()
+        .enumerate()
+        .find_map(|(group, (_, names))| Some((group, names.iter().position(|n| *n == name)?)))
+        .unwrap_or((own.unwrap_or(GROUPS.len()), 0))
+}
+
+/// The help page's rows: each group under its title.
+pub fn help_lines() -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut last = None;
+    for entry in all() {
+        let group = place(&entry.name).0;
+        if last != Some(group) {
+            if last.is_some() {
+                lines.push(String::new());
+            }
+            lines.push(GROUPS.get(group).map(|(title, _)| title.to_string()).unwrap_or_default());
+            last = Some(group);
+        }
+        lines.push(format!("{} - {}", entry.usage, entry.about));
+    }
+    lines
+}
+
+/// Every command, group by group ([`GROUPS`]): the shared table, the app's own
+/// rows the table does not name, and the project commands the server listed.
+/// Each name appears once.
 pub fn all() -> Vec<Entry> {
     all_with(&project_commands())
 }
@@ -252,7 +363,22 @@ pub fn all_with(commands: &[CommandWire]) -> Vec<Entry> {
             out.push(entry);
         }
     }
+    out.sort_by_key(|entry| place(&entry.name));
     out
+}
+
+/// Whether Enter in the `/` menu only writes the command: it does nothing
+/// without words of yours. `/goal` alone takes the goal off.
+pub fn needs_words(name: &str) -> bool {
+    // `[...]` can be left out, whatever is in it.
+    let needed = |usage: &str| {
+        let mut depth = 0;
+        usage.chars().any(|c| {
+            depth += i32::from(c == '[') - i32::from(c == ']');
+            c == '<' && depth == 0
+        })
+    };
+    name == "goal" || all().iter().any(|e| e.name == name && needed(&e.usage))
 }
 
 /// The other words that run a command: the shared table's, and those of the
@@ -702,11 +828,12 @@ mod tests {
     }
 
     #[test]
-    fn project_commands_list_after_the_built_ins_and_complete_with_args() {
+    fn project_commands_list_after_the_most_used_and_complete_with_args() {
         let known = names(&["deploy"]);
         let all = all_with(&known);
-        assert_eq!(all.last().map(|e| e.name.to_string()), Some("deploy".to_string()));
-        let deploy = all.last().unwrap();
+        let most = GROUPS[0].1.len();
+        assert_eq!(all[most].name, "deploy");
+        let deploy = &all[most];
         assert_eq!(deploy.usage, "/deploy [args]");
         assert_eq!(deploy.about, PROJECT_COMMAND_ABOUT);
         // The popup filters the merged list by prefix, project rows included.
@@ -718,10 +845,39 @@ mod tests {
         assert!(!is_exact_with("/depl", &known));
     }
 
+    /// A new command needs a place: without one it would stand among the
+    /// project's own.
+    #[test]
+    fn the_menu_opens_on_the_most_used_and_every_command_has_its_group() {
+        let named: Vec<&str> = GROUPS.iter().flat_map(|(_, names)| names.iter().copied()).collect();
+        for entry in all_with(&[]) {
+            assert!(named.contains(&entry.name.as_ref()), "{} is in no group", entry.name);
+        }
+        for (at, name) in named.iter().enumerate() {
+            assert!(!named[..at].contains(name), "{name} is in two groups");
+        }
+        let first: Vec<String> =
+            suggestions_with("/", &[]).iter().take(3).map(|e| e.name.to_string()).collect();
+        assert_eq!(first, ["plan", "model", "mode"]);
+        // The same order among the names that begin alike.
+        let re = suggestions_with("/re", &[]);
+        assert_eq!((re[0].name.as_ref(), re[1].name.as_ref()), ("review", "rewind"));
+    }
+
+    #[test]
+    fn enter_writes_a_command_that_needs_words_and_runs_the_others() {
+        for name in ["rename", "subtask", "research", "loop", "team", "goal"] {
+            assert!(needs_words(name), "{name}");
+        }
+        for name in ["model", "plan", "compact", "sessions", "autocompact", "cloud", "memory"] {
+            assert!(!needs_words(name), "{name}");
+        }
+    }
+
     #[test]
     fn a_skill_shows_its_own_description_and_the_new_commands_run() {
         let skill = CommandWire { name: "ship".into(), summary: "Ships it.".into() };
-        assert_eq!(all_with(&[skill]).last().unwrap().about, "Ships it.");
+        assert_eq!(suggestions_with("/ship", &[skill])[0].about, "Ships it.");
         assert_eq!(run("/style"), UiAction::Nav(NavStep::OpenPicker(PickerKind::Style)));
         assert_eq!(run("/style Concise"), UiAction::SetStyle("Concise".into()));
         assert_eq!(run("/sync"), UiAction::Nav(NavStep::OpenPicker(PickerKind::Sync)));

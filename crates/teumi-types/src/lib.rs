@@ -354,6 +354,9 @@ pub struct SessionMeta {
     /// again goes on with that model. Absent while it follows the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_pick: Option<ModelPick>,
+    /// Whether it only plans (additive).
+    #[serde(default, skip_serializing_if = "PlanState::is_empty")]
+    pub plan_state: PlanState,
     /// The user pinned the session (additive): clients list it first and the
     /// clean-up of old sessions leaves it alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -366,6 +369,25 @@ pub struct SessionMeta {
     /// it is a chat of theirs too from then on. See [`SessionMeta::is_chat`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub taken_over: bool,
+}
+
+/// How far a session is with planning. Kept with it, so that it still holds
+/// when the session is opened again, copied or handed over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlanState {
+    /// It only plans (`/plan`), until `/build` or a yes to the plan.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub planning: bool,
+    /// Its newest plan waits for a decision.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub waits: bool,
+}
+
+impl PlanState {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl SessionMeta {
@@ -699,8 +721,23 @@ pub struct PlanItem {
     pub status: String,
 }
 
+impl PlanItem {
+    pub fn is_done(&self) -> bool {
+        self.status == "done"
+    }
+}
+
 fn default_plan_status() -> String {
     "pending".to_string()
+}
+
+/// The newest plan of a log; no items when there is none.
+pub fn newest_plan(events: &[SessionEvent]) -> &[PlanItem] {
+    let plan = events.iter().rev().find_map(|event| match event {
+        SessionEvent::Plan { items } => Some(items.as_slice()),
+        _ => None,
+    });
+    plan.unwrap_or_default()
 }
 
 /// The run's phase (H2a). `Build` is the normal mode. `Plan` is an

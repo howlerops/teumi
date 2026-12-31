@@ -263,6 +263,7 @@ impl SessionStore for InMemoryStore {
             forked_from: None,
             approval_mode: None,
             model_pick: None,
+            plan_state: Default::default(),
             pinned: false,
             agent_of: None,
             taken_over: false,
@@ -307,6 +308,21 @@ impl SessionStore for InMemoryStore {
     fn save_model_pick(&self, id: SessionId, pick: Option<teumi_types::ModelPick>) -> Result<()> {
         if let Some(record) = lock(&self.sessions).get_mut(&id) {
             record.meta.model_pick = pick;
+        }
+        Ok(())
+    }
+
+    fn saved_plan_state(&self, id: SessionId) -> teumi_types::PlanState {
+        let sessions = lock(&self.sessions);
+        sessions
+            .get(&id)
+            .map(|record| record.meta.plan_state)
+            .unwrap_or_default()
+    }
+
+    fn save_plan_state(&self, id: SessionId, plan_state: teumi_types::PlanState) -> Result<()> {
+        if let Some(record) = lock(&self.sessions).get_mut(&id) {
+            record.meta.plan_state = plan_state;
         }
         Ok(())
     }

@@ -2,8 +2,6 @@
 //! screen prints it, and the key-router test iterates it, so help cannot
 //! drift from behaviour. Slash commands come from [`crate::slash::all`].
 
-use teumi_mobile_core::view::WELCOME_TAGLINE;
-use teumi_view::slash::{slash_help_lines, slash_lookup};
 use uuid::Uuid;
 
 use crate::chat::{Key, KeyFacts, PreviewStep, Routed, ScrollStep, ToolsStep, UiAction};
@@ -350,7 +348,7 @@ pub fn bindings() -> Vec<Binding> {
         },
         Binding {
             label: "shift+tab",
-            what: "step the approval mode (yolo / ask / deny); the status line shows the current one",
+            what: "step how it works: without asking, asks first, plans first, only reads; the status line shows the current one",
             key: Key::BackTab,
             chord: false,
             alt: false,
@@ -389,18 +387,18 @@ pub fn bindings() -> Vec<Binding> {
             expect: || Routed::Decide(0),
         },
         Binding {
-            label: "y / r",
-            what: "approve or revise the proposed plan",
-            key: Key::Char('r'),
+            label: "y",
+            what: "with a plan proposed: the first yes (up, down and enter for the other answers)",
+            key: Key::Char('y'),
             chord: false,
             alt: false,
             facts: || with(|f| f.plan_pending = true),
             draft: "",
-            expect: || Routed::Action(UiAction::DecidePlan { approve: false, note: None }),
+            expect: || Routed::Action(UiAction::DecidePlan { approve: true, note: None }),
         },
         Binding {
             label: "Enter",
-            what: "with a plan proposed and a note typed: revise the plan with the note (y and r decide only on an empty composer; start a note that begins with y or r with a space)",
+            what: "with a plan proposed and a note typed: revise the plan with the note (y decides only on an empty composer; start a note that begins with y with a space)",
             key: Key::Enter,
             chord: false,
             alt: false,
@@ -445,13 +443,13 @@ pub fn bindings() -> Vec<Binding> {
         },
         Binding {
             label: "enter (command)",
-            what: "complete a partial command, or run it when complete",
+            what: "run the selected command, or write it when it needs words of yours",
             key: Key::Enter,
             chord: false,
             alt: false,
             facts: || with(|f| f.slash_len = 2),
             draft: "/mo",
-            expect: || Routed::Nav(NavStep::CompleteSelected),
+            expect: || Routed::Nav(NavStep::RunSelected),
         },
         Binding {
             label: "esc (command)",
@@ -749,14 +747,25 @@ pub fn shown_tabs() -> &'static [HelpTab] {
     }
 }
 
-/// The rows a tab shows. On the web General keeps its tagline only: its other
-/// rows name terminal keys. The terminal shows [`tab_lines`] as they are.
+/// The web's General page: the terminal's names keys, this one what is on the
+/// screen.
+const WEB_GENERAL: &[&str] = &[
+    "send - your message, also while it works",
+    "queue - keeps your message for when it is done",
+    "stop - ends what it is doing",
+    "/plan and a task - it plans first and changes nothing until you say yes",
+    "/mode - whether it asks you before edits and commands",
+    "/ - the commands; the Commands page here has them all",
+    "! and a command - runs it in the project's shell (!! keeps it from the model)",
+];
+
+/// The rows a tab shows. The terminal shows [`tab_lines`] as they are.
 pub fn rows_for(tab: HelpTab) -> Vec<String> {
     if !crate::chat::WEB_CONTROLS {
         return tab_lines(tab);
     }
     match tab {
-        HelpTab::General => vec![WELCOME_TAGLINE.to_string()],
+        HelpTab::General => WEB_GENERAL.iter().map(|line| line.to_string()).collect(),
         HelpTab::Commands => tab_lines(tab),
         HelpTab::Shortcuts => Vec::new(),
     }
@@ -769,7 +778,7 @@ const GENERAL: &[&str] = &[
     "enter   sends your message, also while it works",
     "alt+enter   keeps your message for when it is done",
     "esc   stops it, or says no when it asks",
-    "shift+tab   lets it work without asking, or makes it ask first",
+    "shift+tab   steps: works without asking, asks first, plans first, only reads",
     "@   puts a file in your message",
     "!   runs a command in your shell (!! keeps it from the model)",
     "",
@@ -796,18 +805,7 @@ const GENERAL: &[&str] = &[
 pub fn tab_lines(tab: HelpTab) -> Vec<String> {
     match tab {
         HelpTab::General => GENERAL.iter().map(|line| line.to_string()).collect(),
-        HelpTab::Commands => {
-            let mut lines: Vec<String> = Vec::new();
-            lines.extend(slash_help_lines());
-            // The app's own rows only: a name the shared table lists is already above.
-            lines.extend(
-                slash::all()
-                    .iter()
-                    .filter(|e| slash_lookup(&e.name).is_none())
-                    .map(|e| format!("{} - {}", e.usage, e.about)),
-            );
-            lines
-        }
+        HelpTab::Commands => slash::help_lines(),
         HelpTab::Shortcuts => {
             // The list screens' keys come last, as they always have.
             let (list_keys, keys): (Vec<Binding>, Vec<Binding>) =
