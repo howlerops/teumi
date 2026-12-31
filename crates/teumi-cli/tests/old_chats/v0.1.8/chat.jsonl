@@ -1,0 +1,95 @@
+{"type":"task","text":"Please make notes with three lines"}
+{"type":"model_selected","model":"stand-in","reason":"pinned by --model: forced model stand-in — learned: margin below 0.04 → heuristic: action=Chat, short task (34 chars) → cheap tier","action":"Chat","context_tokens":4398}
+{"type":"usage","model":"stand-in","usage":{"input_tokens":4803,"output_tokens":50,"cached_input_tokens":0}}
+{"type":"turn_trace","turn":1,"harness_version":"0.1.8","provider":"openai-compat","model":"stand-in","prompt_hash":"8ce6207ef91ad7c025b3998c44c2e3caf68f126f672cf43e098766f802e20a16","latency_ms":5,"cost_usd":0.0,"usage":{"input_tokens":4803,"output_tokens":50,"cached_input_tokens":0},"verifier":null,"failure_label":null}
+{"type":"message","parent_id":null,"message":{"role":"assistant","content":"I write the notes.","tool_calls":[{"id":"c2_0","name":"write","arguments":{"content":"one\ntwo\nthree\n","path":"notes.txt"}}]}}
+{"type":"checkpoint","path":"notes.txt","prior_content_b64":null,"event_index":6,"uncaptured":false}
+{"type":"tool_result","call_id":"c2_0","outcome":{"content":"wrote 14 bytes to /WORK/project/notes.txt","is_error":false,"meta":{"timing":{"wait_us":0,"wall_us":2258}}}}
+{"type":"model_selected","model":"stand-in","reason":"pinned by --model: forced model stand-in — learned: margin below 0.04 → heuristic: action=Edit → strong tier","action":"Edit","context_tokens":4512}
+{"type":"usage","model":"stand-in","usage":{"input_tokens":4884,"output_tokens":50,"cached_input_tokens":0}}
+{"type":"turn_trace","turn":2,"harness_version":"0.1.8","provider":"openai-compat","model":"stand-in","prompt_hash":"8ce6207ef91ad7c025b3998c44c2e3caf68f126f672cf43e098766f802e20a16","latency_ms":3,"cost_usd":0.0,"usage":{"input_tokens":4884,"output_tokens":50,"cached_input_tokens":0},"verifier":null,"failure_label":null}
+{"type":"message","parent_id":null,"message":{"role":"assistant","content":"The notes are there, with three lines.","tool_calls":[]}}
+{"type":"message","parent_id":null,"message":{"role":"user","content":"Before finishing: silently re-check the ORIGINAL task instruction against the work — file paths, exact names, passwords, ports, config locations and formats, expected content. Use tools only if something is unverified. If everything matches, reply with ONE short line (no table, no list, no recap). Fix any mismatch you find, then say only what you fixed.","tool_calls":[]}}
+{"type":"model_selected","model":"stand-in","reason":"pinned by --model: forced model stand-in — learned: margin below 0.04 → heuristic: action=Edit → strong tier","action":"Edit","context_tokens":4612}
+{"type":"usage","model":"stand-in","usage":{"input_tokens":5002,"output_tokens":50,"cached_input_tokens":0}}
+{"type":"turn_trace","turn":3,"harness_version":"0.1.8","provider":"openai-compat","model":"stand-in","prompt_hash":"8ce6207ef91ad7c025b3998c44c2e3caf68f126f672cf43e098766f802e20a16","latency_ms":4,"cost_usd":0.0,"usage":{"input_tokens":5002,"output_tokens":50,"cached_input_tokens":0},"verifier":null,"failure_label":null}
+{"type":"message","parent_id":null,"message":{"role":"assistant","content":"The notes are there, with three lines.","tool_calls":[]}}
+{"type":"turn_trace","turn":3,"harness_version":"0.1.8","provider":"","model":"","prompt_hash":null,"latency_ms":null,"cost_usd":null,"usage":null,"verifier":null,"failure_label":"end_turn","tool_timings":[{"turn":1,"tool":"write","wall_us":2258,"wait_us":0,"overhead_us":2258}]}
+{"type":"task","text":"Now change two to a figure"}
+{"type":"model_selected","model":"stand-in","reason":"pinned by --model: forced model stand-in — learned: margin below 0.04 → heuristic: action=Chat, short task (26 chars) → cheap tier","action":"Chat","context_tokens":4629}
+{"type":"usage","model":"stand-in","usage":{"input_tokens":5035,"output_tokens":50,"cached_input_tokens":0}}
+{"type":"turn_trace","turn":1,"harness_version":"0.1.8","provider":"openai-compat","model":"stand-in","prompt_hash":"8ce6207ef91ad7c025b3998c44c2e3caf68f126f672cf43e098766f802e20a16","latency_ms":1,"cost_usd":0.0,"usage":{"input_tokens":5035,"output_tokens":50,"cached_input_tokens":0},"verifier":null,"failure_label":null}
+{"type":"message","parent_id":null,"message":{"role":"assistant","content":"I look first.","tool_calls":[{"id":"c8_0","name":"read","arguments":{"path":"notes.txt"}}]}}
+{"type":"tool_result","call_id":"c8_0","outcome":{"content":"     1\tone\n     2\ttwo\n     3\tthree","is_error":false,"meta":{"timing":{"wait_us":0,"wall_us":118}}}}
+{"type":"model_selected","model":"stand-in","reason":"pinned by --model: forced model stand-in — learned: margin below 0.04 → heuristic: action=Search → cheap tier","action":"Search","context_tokens":4711}
+{"type":"usage","model":"stand-in","usage":{"input_tokens":5103,"output_tokens":50,"cached_input_tokens":0}}
+{"type":"turn_trace","turn":2,"harness_version":"0.1.8","provider":"openai-compat","model":"stand-in","prompt_hash":"8ce6207ef91ad7c025b3998c44c2e3caf68f126f672cf43e098766f802e20a16","latency_ms":2,"cost_usd":0.0,"usage":{"input_tokens":5103,"output_tokens":50,"cached_input_tokens":0},"verifier":null,"failure_label":null}
+{"type":"message","parent_id":null,"message":{"role":"assistant","content":"Now the change.","tool_calls":[{"id":"c10_0","name":"edit","arguments":{"new_string":"2","old_string":"two","path":"notes.txt"}}]}}
+{"type":"checkpoint","path":"notes.txt","prior_content_b64":"b25lCnR3bwp0aHJlZQo=","event_index":28,"uncaptured":false}
+{"type":"tool_result","call_id":"c10_0","outcome":{"content":"replaced 1 occurrence(s) in /WORK/project/notes.txt\n/WORK/project/notes.txt:2\n- two\n+ 2","is_error":false,"meta":{"timing":{"wait_us":0,"wall_us":1259}}}}
+{"type":"model_selected","model":"stand-in","reason":"pinned by --model: forced model stand-in — learned: margin below 0.04 → heuristic: action=Edit → strong tier","action":"Edit","context_tokens":4846}
+{"type":"usage","model":"stand-in","usage":{"input_tokens":5201,"output_tokens":50,"cached_input_tokens":0}}
+{"type":"turn_trace","turn":3,"harness_version":"0.1.8","provider":"openai-compat","model":"stand-in","prompt_hash":"8ce6207ef91ad7c025b3998c44c2e3caf68f126f672cf43e098766f802e20a16","latency_ms":3,"cost_usd":0.0,"usage":{"input_tokens":5201,"output_tokens":50,"cached_input_tokens":0},"verifier":null,"failure_label":null}
+{"type":"message","parent_id":null,"message":{"role":"assistant","content":"Line two is a figure now.","tool_calls":[]}}
+{"type":"message","parent_id":null,"message":{"role":"user","content":"Before finishing: silently re-check the ORIGINAL task instruction against the work — file paths, exact names, passwords, ports, config locations and formats, expected content. Use tools only if something is unverified. If everything matches, reply with ONE short line (no table, no list, no recap). Fix any mismatch you find, then say only what you fixed.","tool_calls":[]}}
+{"type":"model_selected","model":"stand-in","reason":"pinned by --model: forced model stand-in — learned: margin below 0.04 → heuristic: action=Edit → strong tier","action":"Edit","context_tokens":4943}
+{"type":"usage","model":"stand-in","usage":{"input_tokens":5315,"output_tokens":50,"cached_input_tokens":0}}
+{"type":"turn_trace","turn":4,"harness_version":"0.1.8","provider":"openai-compat","model":"stand-in","prompt_hash":"8ce6207ef91ad7c025b3998c44c2e3caf68f126f672cf43e098766f802e20a16","latency_ms":2,"cost_usd":0.0,"usage":{"input_tokens":5315,"output_tokens":50,"cached_input_tokens":0},"verifier":null,"failure_label":null}
+{"type":"message","parent_id":null,"message":{"role":"assistant","content":"Line two is a figure now.","tool_calls":[]}}
+{"type":"turn_trace","turn":4,"harness_version":"0.1.8","provider":"","model":"","prompt_hash":null,"latency_ms":null,"cost_usd":null,"usage":null,"verifier":null,"failure_label":"end_turn","tool_timings":[{"turn":1,"tool":"read","wall_us":118,"wait_us":0,"overhead_us":118},{"turn":2,"tool":"edit","wall_us":1259,"wait_us":0,"overhead_us":1259}]}
+{"type":"task","text":"Please count the lines"}
+{"type":"model_selected","model":"stand-in","reason":"pinned by --model: forced model stand-in — learned: margin below 0.04 → heuristic: action=Chat, short task (22 chars) → cheap tier","action":"Chat","context_tokens":4956}
+{"type":"usage","model":"stand-in","usage":{"input_tokens":5344,"output_tokens":50,"cached_input_tokens":0}}
+{"type":"turn_trace","turn":1,"harness_version":"0.1.8","provider":"openai-compat","model":"stand-in","prompt_hash":"8ce6207ef91ad7c025b3998c44c2e3caf68f126f672cf43e098766f802e20a16","latency_ms":2,"cost_usd":0.0,"usage":{"input_tokens":5344,"output_tokens":50,"cached_input_tokens":0},"verifier":null,"failure_label":null}
+{"type":"message","parent_id":null,"message":{"role":"assistant","content":"","tool_calls":[{"id":"c16_0","name":"bash","arguments":{"command":"wc -l < notes.txt; ls"}}]}}
+{"type":"tool_result","call_id":"c16_0","outcome":{"content":"3\nnotes.txt\nexit code: 0","is_error":false,"meta":{"timing":{"wait_us":4688,"wall_us":5526},"wait_us":4688}}}
+{"type":"model_selected","model":"stand-in","reason":"pinned by --model: forced model stand-in — learned: margin below 0.04 → heuristic: action=Edit → strong tier","action":"Edit","context_tokens":5046}
+{"type":"usage","model":"stand-in","usage":{"input_tokens":5409,"output_tokens":50,"cached_input_tokens":0}}
+{"type":"turn_trace","turn":2,"harness_version":"0.1.8","provider":"openai-compat","model":"stand-in","prompt_hash":"8ce6207ef91ad7c025b3998c44c2e3caf68f126f672cf43e098766f802e20a16","latency_ms":2,"cost_usd":0.0,"usage":{"input_tokens":5409,"output_tokens":50,"cached_input_tokens":0},"verifier":null,"failure_label":null}
+{"type":"message","parent_id":null,"message":{"role":"assistant","content":"Three lines, and one file.","tool_calls":[]}}
+{"type":"turn_trace","turn":2,"harness_version":"0.1.8","provider":"","model":"","prompt_hash":null,"latency_ms":null,"cost_usd":null,"usage":null,"verifier":null,"failure_label":"end_turn","tool_timings":[{"turn":1,"tool":"bash","wall_us":5526,"wait_us":4688,"overhead_us":838}]}
+{"type":"task","text":"Please wait a minute"}
+{"type":"model_selected","model":"stand-in","reason":"pinned by --model: forced model stand-in — learned: cos(cheap)=0.098 cos(strong)=0.184 → Strong tier","action":"Chat","context_tokens":5058}
+{"type":"usage","model":"stand-in","usage":{"input_tokens":5439,"output_tokens":50,"cached_input_tokens":0}}
+{"type":"turn_trace","turn":1,"harness_version":"0.1.8","provider":"openai-compat","model":"stand-in","prompt_hash":"8ce6207ef91ad7c025b3998c44c2e3caf68f126f672cf43e098766f802e20a16","latency_ms":2,"cost_usd":0.0,"usage":{"input_tokens":5439,"output_tokens":50,"cached_input_tokens":0},"verifier":null,"failure_label":null}
+{"type":"message","parent_id":null,"message":{"role":"assistant","content":"","tool_calls":[{"id":"c20_0","name":"bash","arguments":{"command":"sleep 61"}}]}}
+{"type":"task","text":"Never mind. Tell me what is in notes.txt and absent.txt"}
+{"type":"model_selected","model":"stand-in","reason":"pinned by --model: forced model stand-in — learned: cos(cheap)=0.251 cos(strong)=0.198 → Cheap tier","action":"Chat","context_tokens":5072}
+{"type":"usage","model":"stand-in","usage":{"input_tokens":5461,"output_tokens":50,"cached_input_tokens":0}}
+{"type":"turn_trace","turn":1,"harness_version":"0.1.8","provider":"openai-compat","model":"stand-in","prompt_hash":"8ce6207ef91ad7c025b3998c44c2e3caf68f126f672cf43e098766f802e20a16","latency_ms":2,"cost_usd":0.0,"usage":{"input_tokens":5461,"output_tokens":50,"cached_input_tokens":0},"verifier":null,"failure_label":null}
+{"type":"message","parent_id":null,"message":{"role":"assistant","content":"","tool_calls":[{"id":"c21_0","name":"bash","arguments":{"command":"cat notes.txt"}},{"id":"c21_1","name":"bash","arguments":{"command":"cat absent.txt"}}]}}
+{"type":"tool_result","call_id":"c21_0","outcome":{"content":"served by `read`; prefer the read tool\n     1\tone\n     2\t2\n     3\tthree","is_error":false}}
+{"type":"tool_result","call_id":"c21_1","outcome":{"content":"served by `read`; prefer the read tool\nread: cannot read /WORK/project/absent.txt: No such file or directory (os error 2)","is_error":true}}
+{"type":"model_selected","model":"stand-in","reason":"pinned by --model: forced model stand-in — learned: cos(cheap)=0.251 cos(strong)=0.198 → Cheap tier","action":"Edit","context_tokens":5276}
+{"type":"usage","model":"stand-in","usage":{"input_tokens":5613,"output_tokens":50,"cached_input_tokens":0}}
+{"type":"turn_trace","turn":2,"harness_version":"0.1.8","provider":"openai-compat","model":"stand-in","prompt_hash":"8ce6207ef91ad7c025b3998c44c2e3caf68f126f672cf43e098766f802e20a16","latency_ms":2,"cost_usd":0.0,"usage":{"input_tokens":5613,"output_tokens":50,"cached_input_tokens":0},"verifier":null,"failure_label":null}
+{"type":"message","parent_id":null,"message":{"role":"assistant","content":"One, 2, three. The other file is not there.","tool_calls":[]}}
+{"type":"turn_trace","turn":2,"harness_version":"0.1.8","provider":"","model":"","prompt_hash":null,"latency_ms":null,"cost_usd":null,"usage":null,"verifier":null,"failure_label":"end_turn"}
+{"type":"task","text":"Then drop three, please"}
+{"type":"model_selected","model":"stand-in","reason":"pinned by --model: forced model stand-in — learned: margin below 0.04 → heuristic: action=Chat, short task (23 chars) → cheap tier","action":"Chat","context_tokens":5293}
+{"type":"usage","model":"stand-in","usage":{"input_tokens":5648,"output_tokens":50,"cached_input_tokens":0}}
+{"type":"turn_trace","turn":1,"harness_version":"0.1.8","provider":"openai-compat","model":"stand-in","prompt_hash":"8ce6207ef91ad7c025b3998c44c2e3caf68f126f672cf43e098766f802e20a16","latency_ms":2,"cost_usd":0.0,"usage":{"input_tokens":5648,"output_tokens":50,"cached_input_tokens":0},"verifier":null,"failure_label":null}
+{"type":"message","parent_id":null,"message":{"role":"assistant","content":"Gone it is.","tool_calls":[{"id":"c26_0","name":"edit","arguments":{"new_string":"","old_string":"three\n","path":"notes.txt"}}]}}
+{"type":"checkpoint","path":"notes.txt","prior_content_b64":"b25lCjIKdGhyZWUK","event_index":73,"uncaptured":false}
+{"type":"tool_result","call_id":"c26_0","outcome":{"content":"replaced 1 occurrence(s) in /WORK/project/notes.txt\n/WORK/project/notes.txt:1\n- three","is_error":false,"meta":{"timing":{"wait_us":0,"wall_us":2420}}}}
+{"type":"model_selected","model":"stand-in","reason":"pinned by --model: forced model stand-in — learned: margin below 0.04 → heuristic: action=Edit → strong tier","action":"Edit","context_tokens":5428}
+{"type":"usage","model":"stand-in","usage":{"input_tokens":5745,"output_tokens":50,"cached_input_tokens":0}}
+{"type":"turn_trace","turn":2,"harness_version":"0.1.8","provider":"openai-compat","model":"stand-in","prompt_hash":"8ce6207ef91ad7c025b3998c44c2e3caf68f126f672cf43e098766f802e20a16","latency_ms":2,"cost_usd":0.0,"usage":{"input_tokens":5745,"output_tokens":50,"cached_input_tokens":0},"verifier":null,"failure_label":null}
+{"type":"message","parent_id":null,"message":{"role":"assistant","content":"Line three is gone.","tool_calls":[]}}
+{"type":"message","parent_id":null,"message":{"role":"user","content":"Before finishing: silently re-check the ORIGINAL task instruction against the work — file paths, exact names, passwords, ports, config locations and formats, expected content. Use tools only if something is unverified. If everything matches, reply with ONE short line (no table, no list, no recap). Fix any mismatch you find, then say only what you fixed.","tool_calls":[]}}
+{"type":"model_selected","model":"stand-in","reason":"pinned by --model: forced model stand-in — learned: margin below 0.04 → heuristic: action=Edit → strong tier","action":"Edit","context_tokens":5523}
+{"type":"usage","model":"stand-in","usage":{"input_tokens":5857,"output_tokens":50,"cached_input_tokens":0}}
+{"type":"turn_trace","turn":3,"harness_version":"0.1.8","provider":"openai-compat","model":"stand-in","prompt_hash":"8ce6207ef91ad7c025b3998c44c2e3caf68f126f672cf43e098766f802e20a16","latency_ms":3,"cost_usd":0.0,"usage":{"input_tokens":5857,"output_tokens":50,"cached_input_tokens":0},"verifier":null,"failure_label":null}
+{"type":"message","parent_id":null,"message":{"role":"assistant","content":"Line three is gone.","tool_calls":[]}}
+{"type":"turn_trace","turn":3,"harness_version":"0.1.8","provider":"","model":"","prompt_hash":null,"latency_ms":null,"cost_usd":null,"usage":null,"verifier":null,"failure_label":"end_turn","tool_timings":[{"turn":1,"tool":"edit","wall_us":2420,"wait_us":0,"overhead_us":2420}]}
+{"type":"task","text":"Good, and then? It costs 5 €"}
+{"type":"model_selected","model":"stand-in","reason":"pinned by --model: forced model stand-in — learned: margin below 0.04 → heuristic: action=Chat, short task (28 chars) → cheap tier","action":"Chat","context_tokens":5304}
+{"type":"usage","model":"stand-in","usage":{"input_tokens":5662,"output_tokens":50,"cached_input_tokens":0}}
+{"type":"turn_trace","turn":1,"harness_version":"0.1.8","provider":"openai-compat","model":"stand-in","prompt_hash":"8ce6207ef91ad7c025b3998c44c2e3caf68f126f672cf43e098766f802e20a16","latency_ms":2,"cost_usd":0.0,"usage":{"input_tokens":5662,"output_tokens":50,"cached_input_tokens":0},"verifier":null,"failure_label":null}
+{"type":"message","parent_id":null,"message":{"role":"assistant","content":"Then we are done.","tool_calls":[]}}
+{"type":"turn_trace","turn":1,"harness_version":"0.1.8","provider":"","model":"","prompt_hash":null,"latency_ms":null,"cost_usd":null,"usage":null,"verifier":null,"failure_label":"end_turn"}
+{"type":"task","text":"Please build it"}
+{"type":"model_selected","model":"stand-in","reason":"pinned by --model: forced model stand-in — learned: cos(cheap)=0.051 cos(strong)=0.132 → Strong tier","action":"Chat","context_tokens":5313}
+{"type":"usage","model":"stand-in","usage":{"input_tokens":5687,"output_tokens":50,"cached_input_tokens":0}}
+{"type":"turn_trace","turn":1,"harness_version":"0.1.8","provider":"openai-compat","model":"stand-in","prompt_hash":"8ce6207ef91ad7c025b3998c44c2e3caf68f126f672cf43e098766f802e20a16","latency_ms":2,"cost_usd":0.0,"usage":{"input_tokens":5687,"output_tokens":50,"cached_input_tokens":0},"verifier":null,"failure_label":null}
+{"type":"message","parent_id":null,"message":{"role":"assistant","content":"I start the build.","tool_calls":[{"id":"c30_0","name":"bash","arguments":{"command":"echo started; sleep 62"}}]}}
