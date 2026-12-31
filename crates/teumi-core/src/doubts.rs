@@ -19,6 +19,8 @@ use crate::review::{self, RunFacts};
 const MOST: usize = 8;
 /// How many lines away from a cited one its text is looked for.
 const NEAR: usize = 3;
+/// Most characters between a place and a text that belongs to it.
+const BESIDE: usize = 12;
 /// Bytes of the request that are read for names; a pasted log comes later.
 const REQUEST_BYTES: usize = 4_000;
 /// A job is small up to this many files and added lines of code.
@@ -38,6 +40,14 @@ const LOOKS: &[&str] = &[
     "rustfmt", "brew", "apt", "apt-get", "pip", "pip3",
 ];
 
+/// Programs that run code: after a command changed a file, only one of these
+/// with a file or a task of its own tries the change out.
+const RUNS: &[&str] = &[
+    "python", "python3", "node", "deno", "bun", "npm", "npx", "pnpm", "yarn", "tsx", "ruby", "php",
+    "perl", "java", "go", "cargo", "make", "just", "bash", "sh", "zsh", "uv", "swift", "dotnet",
+    "mvn", "gradle", "gradlew",
+];
+
 /// One file of the run: its path, what it held before and what it holds now
 /// (`None`: it is gone).
 pub(crate) type Changed = (String, String, Option<String>);
@@ -50,8 +60,8 @@ pub(crate) struct Work<'a> {
     pub dir: &'a Path,
     pub changed: &'a [Changed],
     pub facts: &'a RunFacts,
-    /// A test, check or build passed after the last change.
-    pub passed: bool,
+    /// A test, check or build passed after the last change, or need not.
+    pub tried: bool,
     /// All the model wrote, ran and was shown since the request.
     pub seen: &'a str,
 }
@@ -175,16 +185,16 @@ pub(crate) fn find(work: &Work) -> Vec<String> {
 fn not_tried(work: &Work) -> Option<String> {
     let mut code = work.changed.iter().filter(|file| code_added(file) > 0);
     let first = &code.next()?.0;
-    if work.passed {
+    if work.tried {
         return None;
     }
-    let since = || work.facts.ran.iter().filter(|ran| ran.current);
+    let since = || work.facts.ran.iter().filter(|ran| ran.code_same);
     let failed = since().rfind(|ran| !ran.ok && review::is_verification_command(&ran.command));
     if let Some(ran) = failed {
         let command = corners::shown(&ran.command);
         return Some(format!("`{command}` did not pass, and no check has since."));
     }
-    if since().any(|ran| ran.ok && tries(ran)) {
+    if since().any(tries) {
         return None;
     }
     let more = match code.count() {
@@ -196,15 +206,41 @@ fn not_tried(work: &Work) -> Option<String> {
     ))
 }
 
+/// Whether the request goes by a spec. A document that the job itself wrote,
+/// such as a readme to bring up to date, is a result and none.
+pub(crate) fn has_spec(task: &str, changed: &[Changed]) -> bool {
+    let is_result = |doc: &str| {
+        let name = review::program(doc).to_ascii_lowercase();
+        name.starts_with("changelog") || changed.iter().any(|(path, _, _)| path.ends_with(doc))
+    };
+    let docs = review::referenced_spec_paths(task, "");
+    let mut words = task.to_string();
+    for doc in docs.iter().filter(|doc| is_result(doc)) {
+        words = words.replace(doc.as_str(), "");
+    }
+    review::task_cites_spec(&words)
+}
+
 /// Whether a command runs something, more than it looks at files or writes
 /// them.
 fn tries(ran: &review::RanCommand) -> bool {
+    let segments = review::command_segments(&ran.command);
+    let looks = |words: &Vec<&str>| LOOKS.contains(&review::program(words[0]));
+    // `python3 a.py; grep -n x a.py` ends as the look does.
+    if !ran.ok && !segments.last().is_some_and(looks) {
+        return false;
+    }
     review::is_verification_command(&ran.command)
-        || (!ran.wrote
-            && review::command_segments(&ran.command)
-                .iter()
-                .filter_map(|words| words.iter().find(|word| !word.contains('=')))
-                .any(|word| !LOOKS.contains(&review::program(word))))
+        || segments.iter().any(|words| {
+            let program = review::program(words[0]);
+            if !ran.wrote_code {
+                return !looks(words);
+            }
+            // `python3 - <<E` and `node -e` may be what wrote.
+            let its = words.get(1).copied().unwrap_or("-");
+            let runs = RUNS.contains(&program) || words[0].starts_with("./");
+            runs && !["-", "-c", "-e"].contains(&its) && !its.starts_with("<<")
+        })
 }
 
 /// `src/pool.js:14` in the answer, held against line 14 of that file.
@@ -216,7 +252,7 @@ fn wrong_places(answer: &str, dir: &Path) -> Vec<String> {
     let mut files: HashMap<String, Option<String>> = HashMap::new();
     let mut found = Vec::new();
     for line in without_blocks(answer) {
-        for (at, cited) in place.captures_iter(line).enumerate() {
+        for cited in place.captures_iter(line) {
             let (path, first) = (&cited[1], cited[2].parse::<usize>().unwrap_or(0));
             let last = cited.get(3).and_then(|n| n.as_str().parse().ok());
             let last: usize = last.unwrap_or(first).max(first);
@@ -241,19 +277,32 @@ fn wrong_places(answer: &str, dir: &Path) -> Vec<String> {
             }
             // Which text of a line with several places belongs to which one
             // is not certain.
-            if at > 0 || place.find_iter(line).count() > 1 {
+            if place.find_iter(line).count() > 1 {
                 continue;
             }
-            let quotes = quoted(line, cited.get(0).map_or("", |m| m.as_str()));
-            if quotes.iter().any(|q| there.iter().any(|l| l.contains(q))) {
+            let quotes = quoted(line, cited.get(0).expect("the match").range());
+            if quotes
+                .iter()
+                .any(|q| there.iter().any(|l| l.contains(q.text)))
+            {
                 continue;
             }
             let near = first.saturating_sub(NEAR + 1)..(last + NEAR).min(lines.len());
-            let close = quotes.iter().find_map(|quote| {
-                let at = near.clone().find(|n| lines[*n].contains(quote))?;
-                Some((quote, at + 1))
+            let meant = quotes
+                .iter()
+                .filter(|quote| quote.close || !quote.is_name());
+            let elsewhere = meant.into_iter().find_map(|quote| {
+                let mut at = (0..lines.len()).filter(|n| lines[*n].contains(quote.text));
+                let (one, more) = (at.next()?, at.next().is_some());
+                let at = match near.clone().find(|n| lines[*n].contains(quote.text)) {
+                    Some(at) => at,
+                    None if quote.close && !more => one,
+                    None => return None,
+                };
+                let inside = quote.is_function() && holds(&lines, at, first - 1);
+                (!inside).then_some((quote.text, at + 1))
             });
-            if let Some((quote, at)) = close {
+            if let Some((quote, at)) = elsewhere {
                 found.push(format!(
                     "Your answer names `{path}:{first}`, and `{quote}` stands in line {at}."
                 ));
@@ -274,15 +323,59 @@ fn without_blocks(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Whether line `at` opens the block that line `inside` is in: a function is
+/// named, and the place is where in it something happens.
+fn holds(lines: &[&str], at: usize, inside: usize) -> bool {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let deeper = |line: &&str| {
+        let text = line.trim_start();
+        text.is_empty() || text.starts_with([')', ']', '}']) || indent(line) > indent(lines[at])
+    };
+    // Past the comment above it, whose lines stand as deep.
+    let opens = (at..inside).find(|n| is_code_line(lines[*n].trim()));
+    opens.is_some_and(|opens| lines[opens + 1..=inside].iter().all(deeper))
+}
+
+/// Something between backticks in a line of the answer.
+struct Quote<'a> {
+    text: &'a str,
+    /// Right beside the place.
+    close: bool,
+}
+
+impl Quote<'_> {
+    fn is_name(&self) -> bool {
+        self.text.chars().all(|c| c.is_alphanumeric() || c == '_')
+    }
+
+    /// `pool` or `pool(size)`: something that has a body.
+    fn is_function(&self) -> bool {
+        let name = self.text.split('(').next().unwrap_or_default();
+        self.is_name() || (self.text.ends_with(')') && !name.contains([' ', '.', '=']))
+    }
+}
+
 /// What stands between backticks in a line, but for the place itself. A call
 /// without arguments (`pool()`) is its name.
-fn quoted(line: &str, place: &str) -> Vec<String> {
-    let parts = line.split('`').skip(1).step_by(2);
-    parts
-        .map(|part| part.trim().trim_end_matches("()"))
-        .filter(|part| part.len() >= 3 && !part.contains(place) && !place.contains(part))
-        .map(str::to_string)
-        .collect()
+fn quoted(line: &str, place: std::ops::Range<usize>) -> Vec<Quote<'_>> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    for (n, part) in line.split('`').enumerate() {
+        let (start, end) = (from, from + part.len());
+        from = end + 1;
+        let text = part.trim().trim_end_matches("()");
+        let is_place = start < place.end && place.start < end;
+        if n % 2 == 0 || text.len() < 3 || is_place {
+            continue;
+        }
+        let between = match end < place.start {
+            true => &line[end + 1..place.start],
+            false => line.get(place.end..start - 1).unwrap_or_default(),
+        };
+        let close = between.len() <= BESIDE && !between.contains(['.', ';']);
+        found.push(Quote { text, close });
+    }
+    found
 }
 
 /// Exact names of the request that never came up in the work.
@@ -341,7 +434,8 @@ fn names(task: &str) -> Vec<String> {
                 // `file(s)` is no call.
                 let plural = sentence[name.end()..].starts_with("(s)");
                 let name = name.as_str().trim_end_matches("()").to_string();
-                if name.len() > 2 && !plural && !found.contains(&name) {
+                let style = ["snake_case", "camelCase"].contains(&name.as_str());
+                if name.len() > 2 && !plural && !style && !found.contains(&name) {
                     found.push(name);
                 }
             }

@@ -40,19 +40,20 @@ impl Engine {
             || state.self_check_sent
             || state.corners_sent
             || state.spec_check_sent
-            || review::task_cites_spec(task)
             || !self.has_room_for_a_check(state)
         {
             return Ok(false);
         }
         let events = self.rewound_events(session_id).await?;
-        let seen = seen_since_request(&state.transcript);
+        let seen = seen_since(&state.transcript, task);
         let (dir, facts) = (self.config.working_dir.clone(), state.run_facts.clone());
         let (task, answer) = (task.to_string(), state.answer.clone());
-        let (passed, corners) = (
-            state.passing_check_since_mutation,
-            self.config.catch_corners,
-        );
+        // What was not tried is no question where Teumi runs the project's
+        // check itself, nor after one small write.
+        let tried = state.passing_check_since_mutation
+            || self.tools.get("verify").is_some()
+            || one_small_write(&task, state);
+        let corners = self.config.catch_corners;
         // It reads the files the run changed.
         let looked = tokio::task::spawn_blocking(move || {
             let changed = crate::rewind::changed_since_last_prompt(&events, &dir);
@@ -63,10 +64,13 @@ impl Engine {
                 dir: &dir,
                 changed: &changed,
                 facts: &facts,
-                passed,
+                tried,
                 seen: &seen,
             };
-            let doubts = size.is_small().then(|| doubts::find(&work))?;
+            if !size.is_small() || doubts::has_spec(&task, &changed) {
+                return None;
+            }
+            let doubts = doubts::find(&work);
             let shortcuts = match corners {
                 true => crate::corners::find(&events, &dir, &facts.commands),
                 false => Vec::new(),
@@ -93,9 +97,10 @@ impl Engine {
     }
 }
 
-/// What the model wrote, called and was shown since the user's last message.
-fn seen_since_request(transcript: &[Message]) -> String {
-    let start = transcript.iter().rposition(|m| m.role == Role::User);
+/// What the model wrote, called and was shown since the user asked for `task`.
+fn seen_since(transcript: &[Message], task: &str) -> String {
+    let asks = |m: &Message| m.role == Role::User && m.content.contains(task);
+    let start = transcript.iter().rposition(asks);
     let since = transcript.iter().skip(start.map_or(0, |at| at + 1));
     let mut seen = String::new();
     for message in since {

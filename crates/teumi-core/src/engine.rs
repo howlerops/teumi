@@ -139,6 +139,46 @@ fn call_changed_files(call: &ToolCall, outcome: &ToolOutcome) -> bool {
     }
 }
 
+/// One small file write, nothing delegated, and a task that names no check:
+/// there is nothing to re-check that the model did not just type, so a forced
+/// turn would only re-read the file. A run that started a check of its own is
+/// not that case.
+fn one_small_write(task: &str, state: &RunLoopState) -> bool {
+    let checks = |command: &String| review::is_verification_command(command);
+    state.file_mutations == 1
+        && state.only_small_writes
+        && !state.delegated_work
+        && !task_names_a_check(task)
+        && !state.run_facts.commands.iter().any(checks)
+}
+
+/// Whether a call says that it changed a file of code: a note or a cache that
+/// goes leaves what was tried as it was.
+fn call_changed_code(call: &ToolCall, outcome: &ToolOutcome) -> bool {
+    if !call_changed_files(call, outcome) {
+        return false;
+    }
+    if call.name != "bash" {
+        let path = call.arguments.get("path").and_then(|path| path.as_str());
+        return path.is_none_or(crate::corners::is_code);
+    }
+    // `src/a.rs:12 (+1 -1)`, with the lines of the change below it.
+    let listed = outcome
+        .content
+        .rsplit_once("files changed by this command:\n");
+    listed.is_none_or(|(_, listed)| {
+        listed.lines().any(|line| {
+            let path = line.rsplit_once(" (").map_or(line, |(path, _)| path);
+            let path = match path.rsplit_once(':') {
+                Some((path, at)) if at.parse::<usize>().is_ok() => path,
+                _ => path,
+            };
+            let row = line.starts_with(['-', '+']);
+            !row && crate::corners::is_code(path) || line.ends_with(" more files changed")
+        })
+    })
+}
+
 /// Tools known to leave workspace files alone. A speculative read computed
 /// mid-stream stays valid only while every call before it in the turn is one
 /// of these: `mcp__*`, `interact`, `delegate`, `merge_worktree` and any tool
@@ -3481,6 +3521,10 @@ impl Engine {
                     state.closing.changed();
                 }
             }
+            if call_changed_code(call, outcome) {
+                let ran = state.run_facts.ran.iter_mut();
+                ran.for_each(|ran| ran.code_same = false);
+            }
             // Still running in the background: no result to judge yet.
             let job = outcome
                 .meta
@@ -3501,7 +3545,8 @@ impl Engine {
                                 command: command.to_string(),
                                 ok: !outcome.is_error,
                                 current: true,
-                                wrote: call_changed_files(call, outcome),
+                                code_same: !beside_a_write(),
+                                wrote_code: call_changed_code(call, outcome),
                             });
                         }
                         if job.is_none() && review::is_verification_command(command) {
@@ -3520,7 +3565,8 @@ impl Engine {
                         command: "the project's verify command".into(),
                         ok: !outcome.is_error,
                         current: true,
-                        wrote: false,
+                        code_same: true,
+                        wrote_code: false,
                     });
                 }
                 _ => {}
@@ -5600,21 +5646,7 @@ impl Engine {
                 state.mutated_this_run = false;
                 return Ok(false);
             }
-            // One small file write, nothing delegated, and a task that names
-            // no check: there is nothing to re-check that the model did not
-            // just type, so the forced turn would only re-read the file. A
-            // run that started a check of its own is not that case: the
-            // check has not passed (the branch above), so the turn stays.
-            if state.file_mutations == 1
-                && state.only_small_writes
-                && !state.delegated_work
-                && !task_names_a_check(task)
-                && !state
-                    .run_facts
-                    .commands
-                    .iter()
-                    .any(|command| review::is_verification_command(command))
-            {
+            if one_small_write(task, state) {
                 state.mutated_this_run = false;
                 return Ok(false);
             }
@@ -5879,7 +5911,9 @@ impl Engine {
         ordered.extend(delegated.iter().skip(SPEC_SHARE).cloned());
         ordered.extend(lead.iter().skip(SPEC_SHARE).cloned());
         let flags = self.scan_contract_files(ordered).await;
-        let spec_driven = review::task_cites_spec(task) || !flags.is_empty();
+        // A look at a small job has settled what the request goes by.
+        let cites = !state.look.settled && review::task_cites_spec(task);
+        let spec_driven = cites || !flags.is_empty();
         if !spec_driven {
             return Ok(false);
         }

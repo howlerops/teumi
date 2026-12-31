@@ -134,16 +134,29 @@ const OK: Act = Say("All as asked.");
 #[tokio::test]
 async fn code_that_nothing_ran_is_doubted() {
     let (write, done) = (|| Write("bill.py", PY_2), || Say("total() rounds now."));
-    let good = [write(), Run("python3 -c 'import bill'"), done()];
+    let shop = || Write("shop.py", "import bill\n");
+    let good = [write(), shop(), Run("python3 -c 'import bill'"), done()];
     let task = "let total() take `rounding`";
     let before = [("bill.py", PY)];
-    let names = "Nothing was run since `bill.py` changed";
-    plays(task, &before, &good, &[write(), done(), OK], names).await;
+    let names = "Nothing was run since `bill.py` and 1 more changed";
+    let bad = [write(), shop(), done(), OK];
+    plays(task, &before, &good, &bad, names).await;
     // Looking at it is no try, and neither is one from before the change.
-    let looks = [write(), Run("cat bill.py; git diff"), done(), OK];
+    let looks = [write(), shop(), Run("cat bill.py; git diff"), done(), OK];
     plays(task, &before, &good, &looks, names).await;
-    let early = [Run("python3 -c 'import bill'"), write(), done(), OK];
+    let early = [Run("python3 -c 'import bill'"), write(), shop(), done(), OK];
     plays(task, &before, &good, &early, names).await;
+    // One small write needs none, and a note changes nothing that was tried.
+    let note = Write("notes.txt", "Rounds.\n");
+    let noted = [
+        write(),
+        shop(),
+        Run("python3 shop.py; grep x shop.py fails"),
+        note,
+        done(),
+    ];
+    plays(task, &before, &[write(), done()], &bad, names).await;
+    plays(task, &before, &noted, &bad, names).await;
 }
 
 #[tokio::test]
@@ -209,6 +222,7 @@ async fn shortcuts_and_doubts_come_in_one_message() {
     let code = "def total(items):\n    raise NotImplementedError\n";
     let acts = [
         Write("bill.py", code),
+        Write("shop.py", PY),
         Say("Written."),
         Say("It stays empty, as you asked for the frame only."),
     ];
