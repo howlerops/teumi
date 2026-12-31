@@ -26,7 +26,6 @@
 //! - a message sent into a run that is then stopped is dropped (`Hub`);
 //! - a memory that is saved, or an `AGENTS.md` that changes, changes the start
 //!   of the next request, and the provider reads all of it anew;
-//! - an MCP server that dies stays dead until `/mcp reconnect`;
 //! - `/rewind` with the files takes back what the user wrote into them too.
 
 #![cfg(unix)]
