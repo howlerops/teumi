@@ -136,6 +136,68 @@ async fn side_questions_a_recap_and_a_handoff_leave_the_session_alone() {
     assert_eq!(said, ["start", "started", "go on"]);
 }
 
+/// A goal typed as a message shows in every client, goes along with a handoff
+/// and is gone once a reviewer agrees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_goal_is_the_sessions_until_it_is_met() {
+    let (server, mut client, session, model) = started(vec![
+        text_turn("started"),
+        text_turn("Which port?\n\nGOAL BLOCKED: the port"),
+        text_turn("TASK: it runs"),
+        text_turn("It runs on 80.\n\nGOAL COMPLETE"),
+        text_turn("VERDICT: PASS"),
+    ])
+    .await;
+    let is_goal = |payload: &Payload, goal: &str| matches!(payload, Payload::ConfigChanged { patch } if patch.goal.as_deref() == Some(goal));
+    client.send(submit(session, "/goal it runs")).await;
+    client.recv_until(|p| is_goal(p, "it runs")).await;
+    client
+        .recv_until(|p| {
+            matches!(p, Payload::Event { event: SessionEvent::Progress { text } }
+                if text.contains("waits for you. The goal stays set"))
+        })
+        .await;
+    client
+        .recv_until(|p| matches!(p, Payload::TurnDone { .. }))
+        .await;
+    let hub = &server.server.state.hub;
+    assert_eq!(hub.handle(&session).unwrap().live_state().goal, "it runs");
+
+    let handoff = Payload::Handoff {
+        session_id: session,
+        focus: None,
+    };
+    client.send(handoff).await;
+    let ready = client
+        .recv_until(|p| matches!(p, Payload::HandoffReady { .. }))
+        .await;
+    let Payload::HandoffReady {
+        session_id: fresh, ..
+    } = ready.payload
+    else {
+        unreachable!()
+    };
+    assert_eq!(hub.handle(&fresh).unwrap().live_state().goal, "it runs");
+
+    client.send(submit(session, "80")).await;
+    client.recv_until(|p| is_goal(p, "")).await;
+    client
+        .recv_until(|p| matches!(p, Payload::TurnDone { .. }))
+        .await;
+    assert_eq!(server.server.state.store.saved_goal(session), None);
+    assert_eq!(model.requests().len(), 5);
+
+    // `/goal off` in one that still has it.
+    let store = &server.server.state.store;
+    assert_eq!(store.saved_goal(fresh).as_deref(), Some("it runs"));
+    let off = teumi_protocol::ConfigPatch {
+        goal: Some(String::new()),
+        ..Default::default()
+    };
+    hub.handle(&fresh).unwrap().apply_config(&off).unwrap();
+    assert_eq!(store.saved_goal(fresh), None);
+}
+
 /// A subtask works while the session is idle, may ask the user, and its
 /// result is in the conversation for the next message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

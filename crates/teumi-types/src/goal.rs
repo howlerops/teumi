@@ -128,17 +128,13 @@ pub fn end_note(end: &GoalEnd) -> String {
         GoalEnd::Unchecked => "The agent says the goal is met. The reviewer who checks that could \
                                not run, so look for yourself."
             .to_string(),
-        GoalEnd::Blocked(needs) if needs.is_empty() => {
-            format!("The goal is not met yet, and the agent needs you. {stays}")
-        }
-        GoalEnd::Blocked(needs) => {
-            format!("The goal is not met yet, and the agent needs you: {needs} {stays}")
-        }
+        // What it needs is the last line of its answer, just above.
+        GoalEnd::Blocked(_) => format!("The goal is not met yet and waits for you. {stays}"),
         GoalEnd::Rounds(rounds, open) if open.is_empty() => {
             format!("Stopped after {rounds} rounds, and the goal is not met. {stays}")
         }
         GoalEnd::Rounds(rounds, open) => format!(
-            "Stopped after {rounds} rounds, and the goal is not met. Still open:\n- {}\n{stays}",
+            "Stopped after {rounds} rounds, and the goal is not met. Still open:\n- {}\n\n{stays}",
             open.join("\n- ")
         ),
         GoalEnd::NoProgress(rounds) => format!(
@@ -150,7 +146,7 @@ pub fn end_note(end: &GoalEnd) -> String {
 /// What `/goal` alone answers.
 pub fn shown(goal: Option<&str>) -> String {
     match goal.map(str::trim).filter(|goal| !goal.is_empty()) {
-        Some(goal) => format!("The goal: {goal}\n/goal off ends it."),
+        Some(goal) => format!("The goal: {goal}\n\n/goal off ends it."),
         None => "No goal is set. /goal and what is to be true at the end sets one: the agent \
                  goes on until a reviewer agrees that it is met."
             .to_string(),

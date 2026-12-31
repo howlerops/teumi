@@ -142,7 +142,7 @@ fn a_goal_that_waits_for_the_user_is_kept() {
     client.prompt("/goal", &[]);
     assert_eq!(
         said(&client.others),
-        "The goal: it is live\n/goal off ends it."
+        "The goal: it is live\n\n/goal off ends it."
     );
     client.prompt("What is left?", &[]);
     assert_eq!(said(&client.others), "The password.");
@@ -165,8 +165,8 @@ fn plan(steps: &[&str]) -> Value {
 /// The steps in the last plan that a client was told of.
 fn shown(messages: &[Value]) -> Vec<String> {
     let updates = messages.iter().map(|m| &m["params"]["update"]);
-    let plans = updates.filter(|u| u["sessionUpdate"] == "plan");
-    let entries = plans.last().and_then(|u| u["entries"].as_array());
+    let mut plans = updates.filter(|u| u["sessionUpdate"] == "plan");
+    let entries = plans.next_back().and_then(|u| u["entries"].as_array());
     let text = |entry: &Value| entry["content"].as_str().unwrap().to_string();
     entries.into_iter().flatten().map(text).collect()
 }

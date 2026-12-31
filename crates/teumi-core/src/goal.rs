@@ -224,8 +224,7 @@ mod tests {
 
     #[test]
     fn the_reviewer_gets_the_record_and_the_claim_apart() {
-        let mut facts = RunFacts::default();
-        facts.ran = vec![
+        let ran = vec![
             RanCommand {
                 command: "cargo test".into(),
                 ok: true,
@@ -237,6 +236,10 @@ mod tests {
                 current: true,
             },
         ];
+        let facts = RunFacts {
+            ran,
+            ..RunFacts::default()
+        };
         let plan = [step("write the parser", "done")];
         let changed = ["src/lib.rs".to_string()];
         let claim = "All of it works.\nGOAL COMPLETE";

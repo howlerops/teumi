@@ -359,11 +359,11 @@ async fn readers_look_at_a_plan_and_the_planner_updates_it() {
     assert!(told[2].contains("? Should old links work?\n"));
     // The recorded plan is the updated one.
     let events = engine.store.load(run.session_id).await.unwrap();
-    let plans = events.iter().filter_map(|event| match event {
+    let mut plans = events.iter().filter_map(|event| match event {
         SessionEvent::Plan { items } => Some(items),
         _ => None,
     });
-    assert_eq!(plans.last().unwrap()[1].text, "import with undo");
+    assert_eq!(plans.next_back().unwrap()[1].text, "import with undo");
 
     // An answer to the question changes the plan without a second review.
     let answer = [plan(&updated), say("Then they do.")];
