@@ -227,7 +227,7 @@ async fn a_silent_command_at_work_and_one_that_sleeps_run_on() {
     assert!(out.content.contains("exit code: 0"), "{out:?}");
     // And for longer.
     let out = bash(&ctx, json!({"command": "while :; do :; done"})).await;
-    assert!(out.content.contains("at work, but silent for"), "{out:?}");
+    assert!(out.content.contains("container, but silent for"), "{out:?}");
     jobs::forget(session);
 }
 
@@ -313,6 +313,41 @@ async fn commands_after_a_wait_run_once_it_is_over() {
         "{out:?}"
     );
     assert!(!dir.path().join("ran").exists());
+    jobs::forget(session);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_wait_at_the_end_follows_what_stands_before_it() {
+    let dir = tempdir().unwrap();
+    let (ctx, session) = ctx(dir.path());
+    let sleeper = json!({"command": "sleep 1; echo 42 > out.txt", "background": true});
+    bash(&ctx, sleeper.clone()).await;
+    let command = "cat > a.sh <<'E'\necho hi; exit 3\nE\nsh a.sh; wait bg1\n";
+    let out = bash(&ctx, json!({"command": command})).await;
+    assert!(out.content.starts_with("ended: bg1."), "{out:?}");
+    assert!(
+        out.is_error && out.content.ends_with("exit code: 3"),
+        "{out:?}"
+    );
+    assert!(out.content.contains("\nhi\n"), "{out:?}");
+    assert!(dir.path().join("out.txt").exists(), "it waited");
+    let spent = out.meta.unwrap()["wait_us"].as_u64().unwrap();
+    assert!(spent > 500_000, "the wait is no time of ours: {spent}");
+
+    // `&&`: no wait after what failed. No time left is no wait either.
+    bash(&ctx, json!({"command": "sleep 30", "background": true})).await;
+    let out = bash(&ctx, json!({"command": "false && wait bg2"})).await;
+    assert!(!out.content.contains("bg2"), "{out:?}");
+    let args = json!({"command": "touch ran; wait bg2", "timeout_ms": 500});
+    let out = bash(&ctx, args).await;
+    assert!(out.content.starts_with("still running after"), "{out:?}");
+    assert!(dir.path().join("ran").exists());
+    // What stands before it is out of time itself: two still run.
+    let args = json!({"command": "sleep 31; wait bg2", "timeout_ms": 300});
+    let out = bash(&ctx, args).await;
+    assert!(out.content.contains("background as bg3"), "{out:?}");
+    assert!(!out.content.contains("still running after 0"), "{out:?}");
     jobs::forget(session);
 }
 

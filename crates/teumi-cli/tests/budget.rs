@@ -92,6 +92,9 @@ fn fix_cycle_batching_guidance_lives_in_tool_descriptions() {
         "{}",
         desc("bash")
     );
+    // Scriggo, 2026-12-31: a full pass over the old code in every round.
+    let older = "Old failure or yours? Run only that test on the old code";
+    assert!(desc("bash").contains(older), "{}", desc("bash"));
     assert!(desc("edit").contains("run in parallel"), "{}", desc("edit"));
     assert!(desc("read").contains("run in parallel"), "{}", desc("read"));
 }

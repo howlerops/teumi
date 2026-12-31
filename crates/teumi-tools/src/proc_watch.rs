@@ -4,11 +4,14 @@
 //! A command that ends in `| tail` prints nothing until it is done, so
 //! silence alone does not tell a slow test run from one that hangs. CPU time
 //! says more: a command that uses some is at work. One that uses none may
-//! hang (a deadlock, a watch mode), or its work goes on where this computer
-//! does not see it: `docker exec`, `ssh`, the client of a build daemon. The
-//! two look the same from here, so such a command comes back sooner than a
-//! busy one, but nobody is told that it hangs. The processes are read from
-//! the system itself: `ps` is a setuid program on macOS, which a sandbox
+//! hang (a deadlock, a watch mode), or its work goes on where it has no
+//! process of its own: `docker exec`, `ssh`, the client of a build daemon. For
+//! containers on this computer there is one more sign: the program that runs
+//! them uses the CPU. Which container works it does not say, so it only
+//! keeps a silent command from coming back early. Without it the two look
+//! the same from here: such a command comes back sooner than a busy one, but
+//! nobody is told that it hangs. The processes are read from the system
+//! itself: `ps` is a setuid program on macOS, which a sandbox
 //! refuses to start.
 
 use std::collections::{HashMap, HashSet};
@@ -40,6 +43,21 @@ const TEST_LIMITS: Limits = Limits {
 /// CPU time per second of a command that does nothing but keep a timer or an
 /// event loop alive.
 const IDLE_MS_PER_SEC: u64 = 20;
+/// The same of all containers together: a fifth of a core. A virtual machine
+/// with nothing to do, or a database that nobody asks, stays below it.
+const CONTAINERS_IDLE_MS_PER_SEC: u64 = 200;
+/// What containers run in, by the start of its name (macOS keeps 15
+/// characters): the virtual machine of OrbStack, of Docker Desktop, Colima or
+/// Podman, and on Linux the parent of a container's processes.
+#[cfg_attr(test, allow(dead_code))]
+const CONTAINER_HOSTS: [&str; 6] = [
+    "OrbStack Helper",
+    "com.apple.Virtu",
+    "com.docker.",
+    "qemu-system-",
+    "containerd-shim",
+    "conmon",
+];
 /// Processes named in one message, and characters of each.
 const NAMED: usize = 5;
 const NAME_CHARS: usize = 200;
@@ -68,11 +86,21 @@ pub enum Still {
     Busy(Duration),
 }
 
+/// The processes of one look.
+#[derive(Default)]
+struct Seen {
+    /// Those of the command.
+    own: Vec<Proc>,
+    /// Those that containers run in.
+    containers: Vec<Proc>,
+}
+
 /// How long a command has been silent and idle, told by looks at it.
 struct Watch {
     limits: Limits,
     printed: u64,
     cpu: HashMap<u32, u64>,
+    containers_cpu: HashMap<u32, u64>,
     looked: Instant,
     silent_since: Instant,
     idle_since: Instant,
@@ -84,34 +112,37 @@ impl Watch {
             limits,
             printed: 0,
             cpu: HashMap::new(),
+            containers_cpu: HashMap::new(),
             looked: now,
             silent_since: now,
             idle_since: now,
         }
     }
 
-    /// Take in one look; `procs` is `None` where processes cannot be read.
-    fn look(&mut self, now: Instant, printed: u64, procs: Option<&[Proc]>) -> Option<Still> {
+    /// Take in one look; `seen` is `None` where processes cannot be read.
+    fn look(&mut self, now: Instant, printed: u64, seen: Option<&Seen>) -> Option<Still> {
         let span = now.duration_since(self.looked);
         self.looked = now;
-        let allowed = IDLE_MS_PER_SEC * span.as_millis() as u64 / 1000;
-        let busy = match procs {
+        let allowed = |per_sec: u64| per_sec * span.as_millis() as u64 / 1000;
+        let busy = match seen {
             // `sleep` in it: it waits on purpose, for as long as it says.
-            Some(procs) if procs.iter().any(|p| p.name == "sleep") => {
+            Some(seen) if seen.own.iter().any(|p| p.name == "sleep") => {
                 self.silent_since = now;
                 true
             }
-            Some(procs) => {
-                let used: u64 = procs
-                    .iter()
-                    .map(|p| {
-                        let before = self.cpu.get(&p.pid).copied();
-                        // A process that was not there before is work too.
-                        before.map_or(u64::MAX / 1024, |b| p.cpu_ms.saturating_sub(b))
-                    })
-                    .fold(0, u64::saturating_add);
-                self.cpu = procs.iter().map(|p| (p.pid, p.cpu_ms)).collect();
-                used > allowed
+            Some(seen) => {
+                // A process that was not there before is work too.
+                let own = used(&mut self.cpu, &seen.own, |_| u64::MAX / 1024);
+                // Not in containers: some look after themselves with a new
+                // one every few seconds. That counts for what it used.
+                let containers = used(&mut self.containers_cpu, &seen.containers, |p| {
+                    if p.age <= span {
+                        p.cpu_ms
+                    } else {
+                        0
+                    }
+                });
+                own > allowed(IDLE_MS_PER_SEC) || containers > allowed(CONTAINERS_IDLE_MS_PER_SEC)
             }
             None => true,
         };
@@ -134,18 +165,39 @@ impl Watch {
     }
 }
 
+/// CPU time that `procs` used since the look that left `before`; `new` says
+/// what counts for one that was not there then.
+fn used(before: &mut HashMap<u32, u64>, procs: &[Proc], new: impl Fn(&Proc) -> u64) -> u64 {
+    let since = |p: &Proc| match before.get(&p.pid) {
+        Some(ms) => p.cpu_ms.saturating_sub(*ms),
+        None => new(p),
+    };
+    let sum = procs.iter().map(since).fold(0, u64::saturating_add);
+    *before = procs.iter().map(|p| (p.pid, p.cpu_ms)).collect();
+    sum
+}
+
 /// Ends once the command led by `pid` has been silent for too long; never
 /// while it prints. `printed` counts the bytes of its output.
 pub async fn still(pid: u32, printed: impl Fn() -> u64) -> Still {
     #[cfg(not(test))]
-    let limits = LIMITS;
+    return watched(pid, printed, LIMITS, &CONTAINER_HOSTS).await;
+    // Whatever containers do on the computer that runs the tests.
     #[cfg(test)]
-    let limits = TEST_LIMITS;
+    watched(pid, printed, TEST_LIMITS, &[]).await
+}
+
+async fn watched(
+    pid: u32,
+    printed: impl Fn() -> u64,
+    limits: Limits,
+    hosts: &'static [&'static str],
+) -> Still {
     let mut watch = Watch::new(Instant::now(), limits);
     loop {
         tokio::time::sleep(limits.every).await;
-        let procs = tokio::task::spawn_blocking(move || tree(pid)).await;
-        let found = watch.look(Instant::now(), printed(), procs.ok().flatten().as_deref());
+        let seen = tokio::task::spawn_blocking(move || look_at(pid, hosts)).await;
+        let found = watch.look(Instant::now(), printed(), seen.ok().flatten().as_ref());
         if let Some(still) = found {
             return still;
         }
@@ -155,7 +207,7 @@ pub async fn still(pid: u32, printed: impl Fn() -> u64) -> Still {
 /// What runs in the command led by `pid`, one line each: the processes that
 /// wait for no other. Empty where processes cannot be read.
 pub fn running(pid: u32) -> String {
-    let procs = tree(pid).unwrap_or_default();
+    let procs = look_at(pid, &[]).unwrap_or_default().own;
     let parents: HashSet<u32> = procs.iter().map(|p| p.parent).collect();
     let mut ends: Vec<&Proc> = procs.iter().filter(|p| !parents.contains(&p.pid)).collect();
     // What reads a pipe (`| tail`) says nothing about what is going on.
@@ -188,22 +240,30 @@ pub fn running(pid: u32) -> String {
     lines.join("\n")
 }
 
-/// The process `pid`, all below it, and all in its process group (one whose
-/// parent has ended is no longer below it).
-fn tree(pid: u32) -> Option<Vec<Proc>> {
+/// The command led by `pid`: that process, all below it, and all in its
+/// process group (one whose parent has ended is no longer below it). And what
+/// containers run in (`hosts`), with all below that.
+fn look_at(pid: u32, hosts: &[&str]) -> Option<Seen> {
     let mut left = system::processes()?;
-    let mut tree: Vec<Proc> = Vec::new();
-    let mut known = HashSet::from([pid]);
+    let own = take(&mut left, |p| p.pid == pid || p.group == pid);
+    let containers = take(&mut left, |p| hosts.iter().any(|h| p.name.starts_with(h)));
+    Some(Seen { own, containers })
+}
+
+/// Take those that `is` names out of `left`, and all processes below them.
+fn take(left: &mut Vec<Proc>, is: impl Fn(&Proc) -> bool) -> Vec<Proc> {
+    let mut taken: Vec<Proc> = Vec::new();
+    let mut known = HashSet::new();
     loop {
-        let (new, rest): (Vec<Proc>, Vec<Proc>) = left
+        let (new, rest): (Vec<Proc>, Vec<Proc>) = std::mem::take(left)
             .into_iter()
-            .partition(|p| p.pid == pid || p.group == pid || known.contains(&p.parent));
+            .partition(|p| is(p) || known.contains(&p.parent));
+        *left = rest;
         if new.is_empty() {
-            return Some(tree);
+            return taken;
         }
         known.extend(new.iter().map(|p| p.pid));
-        tree.extend(new);
-        left = rest;
+        taken.extend(new);
     }
 }
 
@@ -393,13 +453,64 @@ mod tests {
 
     /// Looks every 5 s at a command; `at` gives its output and processes.
     fn run(secs: u64, at: impl Fn(u64) -> (u64, Option<Vec<Proc>>)) -> Option<(u64, Still)> {
+        run_beside(secs, at, |_| Vec::new())
+    }
+
+    /// The same beside what `containers` run in.
+    fn run_beside(
+        secs: u64,
+        at: impl Fn(u64) -> (u64, Option<Vec<Proc>>),
+        containers: impl Fn(u64) -> Vec<Proc>,
+    ) -> Option<(u64, Still)> {
         let start = Instant::now();
         let mut watch = Watch::new(start, LIMITS);
         (1..=secs / 5).map(|n| n * 5).find_map(|sec| {
-            let (printed, procs) = at(sec);
+            let (printed, own) = at(sec);
+            let containers = containers(sec);
+            let seen = own.map(|own| Seen { own, containers });
             let now = start + Duration::from_secs(sec);
-            Some((sec, watch.look(now, printed, procs.as_deref())?))
+            Some((sec, watch.look(now, printed, seen.as_ref())?))
         })
+    }
+
+    #[test]
+    fn a_client_is_not_idle_while_containers_work() {
+        let client = |_| (0, Some(vec![proc(7, 40, "python3")]));
+        let old = |cpu_ms| Proc {
+            age: Duration::from_secs(9_000),
+            ..proc(1, 5_000_000 + cpu_ms, "OrbStack Helper")
+        };
+        // What scriggo's suite used, measured on 2026-12-31: three cores.
+        let got = run_beside(900, client, |sec| vec![old(sec * 3_000)]);
+        assert_eq!(got, Some((300, Still::Busy(LIMITS.silent))));
+        // It ends after 100 s and the client hangs.
+        let got = run_beside(900, client, |sec| vec![old(sec.min(100) * 3_000)]);
+        assert_eq!(got, Some((280, Still::Idle(LIMITS.idle))));
+        // Next to nothing to do, and a health check every few seconds.
+        let check = |sec| Proc {
+            age: Duration::from_millis(500),
+            ..proc(100 + sec as u32, 150, "pg_isready")
+        };
+        let got = run_beside(900, client, |sec| vec![old(sec * 50), check(sec)]);
+        assert_eq!(got, Some((185, Still::Idle(LIMITS.idle))));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn real_work_beside_a_silent_client_is_seen() {
+        let start = |program: &str, args: &[&str]| {
+            let mut command = tokio::process::Command::new(program);
+            command.args(args).kill_on_drop(true);
+            command.stdout(std::process::Stdio::null()).spawn().unwrap()
+        };
+        let client = start("tail", &["-f", "/dev/null"]);
+        let host = start("yes", &[]);
+        let pid = client.id().unwrap();
+        let got = watched(pid, || 0, TEST_LIMITS, &["yes"]).await;
+        assert!(matches!(got, Still::Busy(_)), "{got:?}");
+        drop(host);
+        let got = watched(pid, || 0, TEST_LIMITS, &["yes"]).await;
+        assert!(matches!(got, Still::Idle(_)), "{got:?}");
     }
 
     #[test]
@@ -451,7 +562,11 @@ mod tests {
         let find = |wanted: &dyn Fn(&[Proc]) -> bool| {
             (0..100).any(|_| {
                 std::thread::sleep(Duration::from_millis(100));
-                wanted(&tree(pid).expect("this system's processes can be read"))
+                wanted(
+                    &look_at(pid, &[])
+                        .expect("this system's processes can be read")
+                        .own,
+                )
             })
         };
         let all = find(&|procs| {
@@ -459,13 +574,14 @@ mod tests {
             let shell = procs.iter().find(|p| p.pid == pid);
             has("sleep") && has("tail") && shell.is_some_and(|p| p.cpu_ms >= 300)
         });
-        let (seen, shown) = (tree(pid), running(pid));
+        let (seen, shown) = (look_at(pid, &[]).unwrap().own, running(pid));
         // SAFETY: the child leads its own group and is not reaped yet.
         unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
         child.wait().unwrap();
         assert!(all, "{seen:?}");
         assert!(shown.contains(": sleep 30"), "{shown}");
         assert!(!shown.contains("tail -5"), "{shown}");
-        assert!(tree(pid).unwrap().iter().all(|p| p.pid != pid));
+        let left = look_at(pid, &[]).unwrap().own;
+        assert!(left.iter().all(|p| p.pid != pid));
     }
 }

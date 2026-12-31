@@ -52,30 +52,30 @@ impl Tool for BashTool {
                 "Run a shell command (`sh -c`) in the working dir. Returns stdout+stderr and \
                  the exit code, capped at 10KB (48KB, never trimmed, when it only prints \
                  files). Output of common commands is trimmed to what matters, with a pointer \
-                 to the full text; raw: true skips the trimming. A command still running \
-                 after timeout_ms moves to the background, and so does one that is silent for \
-                 minutes. background: true starts it there at once (servers, watchers, long \
-                 builds): you get its log file to read any time and a message when it ends, \
-                 so go on with other work and never poll or sleep for it. With nothing else \
-                 to do, `wait bg1` waits for it. Background commands stop when the session \
-                 ends; a service that MUST outlive it: `setsid nohup CMD >log 2>&1 </dev/null \
-                 &`. Not for file IO: read/edit/write/replace do that with diffs (cat, sed -i \
-                 and heredocs are redirected). A test run: name the test files or packages of \
-                 the code you changed and of its callers; the whole suite only where nothing \
-                 narrower will do, a long one once, at the end. Do not pipe it into tail or \
-                 head: that hides \
-                 its progress and its exit code, and the output is trimmed anyway. After a \
-                 failing test list, read every implicated file in one turn and fix them all \
-                 before re-running the tests."
+                 to the full text. A command still running after timeout_ms moves to the \
+                 background, as does one silent for minutes. background: true starts it there \
+                 at once (servers, watchers, long builds): you get its log file to read any \
+                 time and a message when it ends, so go on with other work, never poll or \
+                 sleep for it. Nothing else to do: `wait bg1`. Background \
+                 commands stop when the session ends; a service that MUST outlive it: \
+                 `setsid nohup CMD >log 2>&1 </dev/null &`. Not for file IO: \
+                 read/edit/write/replace do that with diffs (cat, sed -i and heredocs are \
+                 redirected). Tests: name the files or packages of the code you changed and \
+                 of its callers; the whole suite only where nothing narrower will do, a long \
+                 one once, at the end. Old failure or yours? Run only that test on the old \
+                 code; a long suite there once at most, first, in the background. No \
+                 tail or head behind tests: they hide progress and exit code, and output \
+                 is trimmed anyway. After a failing test list, read every implicated file in \
+                 one turn and fix them all before testing again."
                     .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout_ms": {"type": "integer", "description": "Foreground time in ms (default 120000, max 600000)."},
-                    "background": {"type": "boolean", "description": "Start it there and return at once."},
-                    "independent": {"type": "boolean", "description": "Set it on long tests and scripts that change no project file, not even briefly, and need no other call of this turn: they run beside the others."},
-                    "raw": {"type": "boolean", "description": "Skip the trimming."}
+                    "timeout_ms": {"type": "integer", "description": "Foreground ms (default 120000, max 600000)."},
+                    "background": {"type": "boolean", "description": "Start it in background."},
+                    "independent": {"type": "boolean", "description": "For long tests and scripts that change no project file, not even briefly, and need no other call of this turn: they run beside the others."},
+                    "raw": {"type": "boolean", "description": "Do not trim the output."}
                 },
                 "required": ["command"]
             }),
@@ -117,15 +117,29 @@ impl Tool for BashTool {
             }
             let mut next = args.clone();
             next["command"] = json!(rest);
-            let mut after = self.execute(next, ctx).await?;
-            after.content = format!("{}\n{}", waited.content, after.content);
-            return Ok(after);
+            return Ok(with_wait(waited, self.execute(next, ctx).await?));
+        }
+        let background = opt_bool(&args, "background").unwrap_or(false);
+        let last = crate::bash_wait::at_the_end(command, ctx).filter(|_| !background);
+        if let Some((first, wait)) = last {
+            let started = std::time::Instant::now();
+            let mut next = args.clone();
+            next["command"] = json!(first);
+            let done = self.execute(next, ctx).await?;
+            let runs_on = done.meta.as_ref().is_some_and(|m| m.get("job").is_some());
+            if runs_on || (wait.if_ok && done.is_error) {
+                return Ok(done);
+            }
+            let limit = opt_u64(&args, "timeout_ms").unwrap_or(MAX_TIMEOUT_MS);
+            let limit = Duration::from_millis(limit.clamp(1, MAX_TIMEOUT_MS));
+            let left = limit.saturating_sub(started.elapsed());
+            let (waited, _) = crate::bash_wait::wait(ctx, &wait.ids, left).await;
+            return Ok(with_wait(waited, done));
         }
         if let Some(message) = crate::bash_wait::misplaced(command, ctx) {
             return Ok(tool_err(NAME, message, MAX_BYTES));
         }
         let raw = opt_bool(&args, "raw").unwrap_or(false);
-        let background = opt_bool(&args, "background").unwrap_or(false);
         // Who a background command belongs to; `None` keeps it foreground.
         let owner = JobOwner::of(ctx);
         if background {
@@ -597,6 +611,18 @@ const IDLE_ADVICE: &str = " Such silence is normal when the work goes on elsewhe
      container, another machine, a daemon), and then it is no reason to stop it. If it takes \
      longer than it should, look at what runs there (`ps`) before you decide.";
 
+/// The result of a call that waited and ran a command: the wait first, since
+/// the exit code is the last line, and the time spent in both.
+fn with_wait(waited: ToolOutcome, mut ran: ToolOutcome) -> ToolOutcome {
+    ran.content = format!("{}\n{}", waited.content, ran.content);
+    let spent = |meta: &Option<Value>| meta.as_ref()?.get("wait_us")?.as_u64();
+    let both = spent(&waited.meta).unwrap_or(0) + spent(&ran.meta).unwrap_or(0);
+    if let Some(meta) = &mut ran.meta {
+        meta["wait_us"] = json!(both);
+    }
+    ran
+}
+
 /// Follows on a `wait` that came back too soon for the commands after it.
 const NOT_RUN_YET: &str = "\nWhat follows `wait` in this call was not run.";
 
@@ -612,7 +638,7 @@ fn why_given_back(why: Option<Still>, timeout_ms: u64) -> String {
             idle.as_secs()
         ),
         Some(Still::Busy(silent)) => format!(
-            "still running and at work, but silent for {} s",
+            "still running and at work, here or in a container, but silent for {} s",
             silent.as_secs()
         ),
     }
