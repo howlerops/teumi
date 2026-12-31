@@ -75,9 +75,17 @@ fn wait_connected(live: &mut session::Live) {
     }
 }
 
+/// A port that nothing listens on, and that stays so: the system hands out
+/// ports from 32768 up, so one it gave and got back can go to another test's
+/// server before this one looks.
 fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    listener.local_addr().expect("addr").port()
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let first = std::process::id() % 100 * 100;
+    (0..100)
+        .map(|_| NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        .map(|n| (20_000 + (first + n) % 10_000) as u16)
+        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("a free port")
 }
 
 /// True while the process exists (zombies were reaped by the test's drop).

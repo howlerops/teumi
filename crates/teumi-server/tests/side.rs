@@ -7,7 +7,7 @@ use std::sync::Arc;
 use teumi_core::testing::MockProvider;
 use teumi_core::{SessionEvent, SessionId, TurnResponse};
 use teumi_protocol::{Decision, Payload};
-use teumi_types::SideTurn;
+use teumi_types::{Phase, PlanItem, PlanState, SideTurn};
 
 /// A client attached to a fresh session whose model says `turns`, with the
 /// first message ("start") answered by the first of them.
@@ -136,6 +136,50 @@ async fn side_questions_a_recap_and_a_handoff_leave_the_session_alone() {
     assert_eq!(said, ["start", "started", "go on"]);
 }
 
+/// A handed-over chat goes on planning, with the plan that waits and the
+/// steps that are left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handoff_takes_the_phase_and_the_plan_along() {
+    let (server, mut client, session, _model) =
+        started(vec![text_turn("started"), text_turn("GOAL: start")]).await;
+    let state = &server.server.state;
+    let step = |text: &str, status: &str| PlanItem {
+        text: text.into(),
+        done_criteria: "it runs".into(),
+        status: status.into(),
+    };
+    let items = vec![step("look", "done"), step("change it", "pending")];
+    let plan = SessionEvent::Plan { items };
+    state.store.append(session, &plan).await.unwrap();
+    let set = PlanState {
+        planning: true,
+        waits: true,
+    };
+    state.store.save_plan_state(session, set).unwrap();
+    client
+        .send(Payload::Handoff {
+            session_id: session,
+            focus: None,
+        })
+        .await;
+    let ready = client
+        .recv_until(|p| matches!(p, Payload::HandoffReady { .. }))
+        .await;
+    let Payload::HandoffReady {
+        session_id: fresh, ..
+    } = ready.payload
+    else {
+        unreachable!()
+    };
+    let log = state.store.load(fresh).await.unwrap();
+    assert!(
+        matches!(&log[..], [SessionEvent::Compaction { .. }, SessionEvent::Plan { items }] if items.len() == 2),
+        "{log:?}"
+    );
+    let live = state.hub.handle(&fresh).unwrap().live_state();
+    assert_eq!((live.phase, live.plan_pending), (Some(Phase::Plan), true));
+}
+
 /// A goal typed as a message shows in every client, goes along with a handoff
 /// and is gone once a reviewer agrees.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -225,7 +269,7 @@ async fn a_subtask_asks_on_its_own_and_reports_into_the_conversation() {
         unreachable!()
     };
     assert_eq!(agent.as_deref(), Some("subtask \u{b7} do the side job"));
-    // Esc with no run active leaves its question standing.
+    // Esc with no run active leaves its question plan_state.
     let handle = server.server.state.hub.handle(&session).unwrap();
     assert!(!handle.interrupt());
     assert!(handle.live_state().pending_approval.is_some());

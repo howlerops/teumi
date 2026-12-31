@@ -30,6 +30,7 @@ use teumi_core::{
     ApprovalMode, Error, ForkOrigin, ModelPick, Result, SessionEvent, SessionId, SessionMeta,
     SessionStore,
 };
+use teumi_types::PlanState;
 use uuid::Uuid;
 
 /// Monotonic suffix for meta temp file names. Together with the pid and the
@@ -251,6 +252,7 @@ impl Inner {
             approval_mode: Some(ApprovalMode::Ask.word().to_string()),
             model_pick: None,
             goal: None,
+            plan_state: Default::default(),
             pinned: false,
             agent_of: None,
             taken_over: false,
@@ -336,6 +338,7 @@ impl Inner {
             meta.approval_mode = disk.approval_mode;
             meta.model_pick = disk.model_pick;
             meta.goal = disk.goal;
+            meta.plan_state = disk.plan_state;
             // A rename or pin from another process stands.
             meta.title = disk.title;
             meta.pinned = disk.pinned;
@@ -516,6 +519,7 @@ impl Inner {
             approval_mode: self.new_session_mode.clone(),
             model_pick: None,
             goal: None,
+            plan_state: Default::default(),
             pinned: false,
             agent_of: None,
             taken_over: false,
@@ -660,6 +664,7 @@ impl Inner {
             meta.approval_mode = disk.approval_mode;
             meta.model_pick = disk.model_pick;
             meta.goal = disk.goal;
+            meta.plan_state = disk.plan_state;
             // A fork sets its own title just before this; a rename or pin
             // from another process stands too.
             meta.title = disk.title;
@@ -767,6 +772,7 @@ impl JsonlSessionStore {
             approval_mode: None,
             model_pick: None,
             goal: None,
+            plan_state: Default::default(),
             pinned: false,
             agent_of: None,
             taken_over: false,
@@ -927,6 +933,18 @@ impl SessionStore for JsonlSessionStore {
         self.inner.set_kept_sync(id, |meta| meta.goal = goal)
     }
 
+    fn saved_plan_state(&self, id: SessionId) -> PlanState {
+        self.inner
+            .read_meta(id)
+            .map(|meta| meta.plan_state)
+            .unwrap_or_default()
+    }
+
+    fn save_plan_state(&self, id: SessionId, plan_state: PlanState) -> Result<()> {
+        self.inner
+            .set_kept_sync(id, |meta| meta.plan_state = plan_state)
+    }
+
     fn saved_waiting(&self, id: SessionId) -> Vec<String> {
         let path = self.inner.waiting_path(id);
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -1001,6 +1019,12 @@ impl SessionStore for JsonlSessionStore {
         // And goes on with the model that was picked there.
         if let Some(pick) = self.saved_model_pick(from) {
             self.save_model_pick(id, Some(pick))?;
+        }
+        // And only plans too; a plan that came after the cut waits there.
+        let mut plan_state = self.saved_plan_state(from);
+        plan_state.waits &= turn.is_none();
+        if !plan_state.is_empty() {
+            self.save_plan_state(id, plan_state)?;
         }
         self.append_batch(id, &events[..cut]).await?;
         Ok(id)
@@ -2005,6 +2029,39 @@ mod fork_lineage_tests {
         assert!(other.saved_waiting(id).is_empty());
         assert!(store.delete(id).await.unwrap());
         assert!(!file.exists());
+    }
+
+    /// Planning and the plan that waits: kept in the meta through
+    /// later messages, and in a copy, but for a plan that is not in it.
+    #[tokio::test]
+    async fn a_plan_phase_stays_and_goes_with_a_fork() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path());
+        let id = store.create_session("s").await.unwrap().id;
+        let meta = dir.path().join(format!("{id}.meta.json"));
+        let kept = || {
+            std::fs::read_to_string(&meta)
+                .unwrap()
+                .contains("plan_state")
+        };
+        assert!(store.saved_plan_state(id).is_empty() && !kept());
+        let set = PlanState {
+            planning: true,
+            waits: true,
+        };
+        store.save_plan_state(id, set).unwrap();
+        for text in ["one", "two"] {
+            store.append(id, &task(text)).await.unwrap();
+        }
+        let other = JsonlSessionStore::new(dir.path());
+        assert_eq!(other.saved_plan_state(id), set);
+        let whole = store.fork_at(id, None).await.unwrap();
+        assert_eq!(store.saved_plan_state(whole), set);
+        let earlier = store.fork_at(id, Some(1)).await.unwrap();
+        let earlier = store.saved_plan_state(earlier);
+        assert!(earlier.planning && !earlier.waits, "{earlier:?}");
+        store.save_plan_state(id, PlanState::default()).unwrap();
+        assert!(!kept());
     }
 
     #[tokio::test]

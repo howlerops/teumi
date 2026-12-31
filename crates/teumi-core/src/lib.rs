@@ -50,6 +50,7 @@ pub mod output_styles;
 pub mod parallel;
 pub mod pause;
 pub mod permissions;
+mod plan_looks;
 pub mod plan_review;
 pub mod remembered;
 pub mod review;
@@ -216,8 +217,9 @@ impl ReadGate {
         let print = Some(Self::print(content));
         self.held().insert(Self::key(session, path), print);
     }
-    /// `session` changed a part of the file. When it did not know what the
-    /// file held `before`, it still does not know all of it.
+    /// `session` changed a part of the file. That tells it nothing of the
+    /// rest: when it did not know what the file held `before`, or never read
+    /// it, that stays so.
     pub fn changed_in(
         &self,
         session: Option<SessionId>,
@@ -225,12 +227,10 @@ impl ReadGate {
         before: &[u8],
         after: &[u8],
     ) {
-        let mut held = self.held();
-        let print = held
-            .entry(Self::key(session, path))
-            .or_insert_with(|| Some(Self::print(before)));
-        if *print == Some(Self::print(before)) {
-            *print = Some(Self::print(after));
+        if let Some(print) = self.held().get_mut(&Self::key(session, path)) {
+            if *print == Some(Self::print(before)) {
+                *print = Some(Self::print(after));
+            }
         }
     }
     /// Has `session` read this exact file?
@@ -630,6 +630,16 @@ pub trait SessionStore: Send + Sync {
         let _ = (id, goal);
         Ok(())
     }
+    /// Whether the session only plans. Default: nothing saved.
+    fn saved_plan_state(&self, id: SessionId) -> teumi_types::PlanState {
+        let _ = id;
+        Default::default()
+    }
+    /// Save it, in place of what was there. Default: not kept.
+    fn save_plan_state(&self, id: SessionId, plan_state: teumi_types::PlanState) -> Result<()> {
+        let _ = (id, plan_state);
+        Ok(())
+    }
     /// The messages that wait in a session, oldest first: queued ones, and
     /// ones sent into a turn that has not taken them yet. Default: none.
     fn saved_waiting(&self, id: SessionId) -> Vec<String> {
@@ -993,8 +1003,8 @@ impl ApprovalHold {
 
 /// What the owner of an engine changes in a session whose run may be going on:
 /// the run and its sub-agents see it from their next step on. What was not
-/// changed is as the config says. `teumi acp` gives each session its own; for
-/// every other engine nothing is ever set here.
+/// changed is as the config says. `teumi acp` and the server give each session
+/// its own; for every other engine nothing is ever set here.
 #[derive(Clone, Debug, Default)]
 pub struct LiveSettings(Arc<std::sync::Mutex<Changed>>);
 
@@ -2093,6 +2103,8 @@ mod tests {
         let write = |text: &str| std::fs::write(&file, text).unwrap();
         write("one\ntwo\n");
         assert!(!gate.stale_in(None, &file), "never read");
+        gate.changed_in(None, &file, b"one\n2\n", b"one\ntwo\n");
+        assert!(!gate.seen(&file), "a change of a part is no read");
         gate.mark(&file);
         write("one\ntwo\n");
         assert!(!gate.stale_in(None, &file), "saved again as it was");

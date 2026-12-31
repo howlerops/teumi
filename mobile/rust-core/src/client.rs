@@ -2554,7 +2554,14 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
         Payload::PlanProposed { items } => {
             vm.plan_pending = Some(PendingPlanView::new(&items));
         }
-        Payload::PlanDecided { .. } => vm.plan_pending = None,
+        Payload::PlanDecided { decision } => {
+            vm.plan_pending = None;
+            // A plan is revised in its phase; out of it, it was dropped.
+            if decision == PlanDecision::Revise && vm.phase == Phase::Build {
+                vm.last_note = Some(crate::view::PLAN_DROPPED_NOTE.into());
+                vm.note_seq += 1;
+            }
+        }
         Payload::WorkspaceChanged { dirty } => vm.workspace_dirty = Some(dirty),
         Payload::JobsChanged { jobs } => vm.jobs = jobs,
         Payload::WakeChanged { wake } => vm.wake = wake,

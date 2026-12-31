@@ -67,7 +67,7 @@ Any FAIL exits 1. On failure the job uploads `run-*/**/*.json`,
 | P6 | Cloud run (PLAN 10.10): a GitHub account (fake GitHub) and a run start (fake container records the wake body); the script then plays the container entrypoint with that body, a real `teumi serve --remote-control --run-id` registers, the run list shows `running` with a `session_url` that opens the session in the browser; stop reaches the fake container. Own bridge with `VAULT_KEY`, `WAKE_TOKEN`, `CONTAINER_URL` and `GITHUB_API_ORIGIN` (test hooks). |
 | H1 | Handoff between two hosts (git carrier, shared bare remote): host A runs a task whose mock script writes `demo-output.txt`, exports the session with `teumi handoff export --remote origin`, and keeps serving; host B clones, imports, serves and resumes the same session, with the transcript and the file present; host A refuses a new run on the handed-off session with "was handed off to another host". Needs no other step. |
 | W1 | Steer (send while an approval waits) and queue (Alt+Enter); queue chip; the queued message starts its own run. |
-| W2 | `/plan`: the engine refuses gated tools (`plan phase: read-only`); no approval asked; `/build` returns. The mock never proposes a plan. |
+| W2 | `/plan`: the engine refuses what writes (`plan phase: read-only`) and never asks for it; the mock's `echo` only looks, so it asks as any command; `/build` returns. The mock never proposes a plan. |
 | W3 | Settings: effort and approval mode change; the server echoes them; the status line shows them. |
 | W4 | `!echo ...` asks for approval, output shows; after `/mode deny`, the shell command is refused. |
 | W5 | Ctrl+O sessions list; a new session; back to the first; each shows its own transcript. |

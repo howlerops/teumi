@@ -628,32 +628,29 @@ impl Tool for ReplaceTool {
         let gate = ctx.engine.as_ref().map(|engine| &engine.tools.read_gate);
         let mut failures: Vec<String> = Vec::new();
         for file in &plan.files {
-            // Read gate: every changed file matched the pattern, which is an
-            // exact-match edit of text the model named; count them as read.
-            // Not one that somebody else changed since: the model does not
-            // know of that yet.
             let _turn = crate::common::turn_to_change(&file.path).await;
-            let known = gate.filter(|gate| !gate.stale_in(ctx.session_id, &file.path));
             // The search may have read it a while ago.
-            let now = tokio::fs::read_to_string(&file.path).await;
-            let now = now.map(|now| replace_text(&now, &matcher, replacement));
-            let new_text = match now {
-                Ok(Some(edit)) => edit.new_text,
-                Ok(None) => {
-                    failures.push(format!("{}: it was changed meanwhile", file.rel));
-                    continue;
-                }
+            let now = match tokio::fs::read_to_string(&file.path).await {
+                Ok(now) => now,
                 Err(e) => {
                     failures.push(format!("{}: {e}", file.rel));
                     continue;
                 }
             };
+            let Some(edit) = replace_text(&now, &matcher, replacement) else {
+                failures.push(format!("{}: it was changed meanwhile", file.rel));
+                continue;
+            };
+            let new_text = edit.new_text;
             if let Err(e) = crate::common::write_atomic(&file.path, new_text.as_bytes()).await {
                 failures.push(format!("{}: {e}", file.rel));
                 continue;
             }
-            if let Some(gate) = known {
-                gate.saw_in(ctx.session_id, &file.path, new_text.as_bytes());
+            // Read gate, as in `edit`: the matches are all it knows of a file
+            // it has not read.
+            if let Some(gate) = gate {
+                let (before, after) = (now.as_bytes(), new_text.as_bytes());
+                gate.changed_in(ctx.session_id, &file.path, before, after);
             }
             if matches!(ctx.sandbox, teumi_core::SandboxPolicy::Off) {
                 crate::lsp::did_write(&file.path, &new_text, &ctx.working_dir);
@@ -912,7 +909,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replacing_marks_changed_files_as_read() {
+    async fn replacing_does_not_count_as_a_read() {
         let dir = tree();
         let ctx = crate::common::gated_ctx(dir.path());
         let out = ReplaceTool
@@ -921,8 +918,7 @@ mod tests {
             .unwrap();
         assert!(!out.is_error, "{out:?}");
         let gate = &ctx.engine.as_ref().unwrap().tools.read_gate;
-        assert!(gate.seen_in(None, &dir.path().join("src/b.ts")));
-        assert!(!gate.seen_in(None, &dir.path().join("src/a.ts")));
+        assert!(!gate.seen_in(None, &dir.path().join("src/b.ts")));
     }
 
     #[tokio::test]

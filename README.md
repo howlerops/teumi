@@ -26,10 +26,10 @@ One line per feature. The detail is in the linked document.
   the next safe point, between model turns. A queued message starts as the next run
   after a successful finish. Protocol frames `steer`, `enqueue` and `dequeue`; the NSH
   app uses them, the old terminal UI never did. See [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md) section 2.
-- **Plan phase.** In the `plan` phase every gated tool is refused and the model records
-  a plan with the `plan` tool. A client then approves it (the run switches to build and
-  executes the plan) or asks for a revision. The `/plan` command only adds a plan-first
-  instruction to the prompt; it does not set the phase. See PROTOCOL_V2.md section 3.
+- **Plan phase.** `/plan` (or Shift+Tab) looks around and changes nothing: it reads, runs
+  commands that only read (`git log`, `ls`, `rg`), looks things up on the web and sends
+  the explore agent. Every other gated tool is refused. It ends on a plan that waits for
+  your yes, also when you close the app meanwhile. See PROTOCOL_V2.md section 3.
 - **Sub-agents (`delegate`).** A subtask runs as a child with its own transcript, a named
   agent (built-in `general`, `explore`, `plan`, `reviewer`, or your own agent files, including
   Claude Code's `.claude/agents/*.md`), and optional `background` and `isolate` modes. One call

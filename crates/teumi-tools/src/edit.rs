@@ -83,7 +83,8 @@ impl Tool for EditTool {
         // Read-before-edit gate (Phase 13), relaxed for exact edits: a file
         // the session has not read may still be edited when `old_string`
         // matches it exactly once (or any number of times with
-        // `replace_all`) -- an exact-match replacement is not blind. The
+        // `replace_all`) -- an exact-match replacement is not blind. It does
+        // not count as a read: the model knows that text, not the rest. The
         // gate keys on the lexical path, the same key `read` records.
         let key = resolve_path(&ctx.working_dir, raw_path);
         let gate = ctx.engine.as_ref().map(|engine| &engine.tools.read_gate);
@@ -128,11 +129,6 @@ impl Tool for EditTool {
                 ),
                 MAX_BYTES,
             ));
-        }
-        // The exact match proved the model knows this text: count the file
-        // as read from here on.
-        if let Some(gate) = gate.filter(|_| unread) {
-            gate.saw_in(ctx.session_id, &key, content.as_bytes());
         }
         let replaced = if replace_all { count } else { 1 };
         let updated = if replace_all {
@@ -230,7 +226,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_exact_unique_match_edits_an_unread_file_and_marks_it_read() {
+    async fn an_exact_unique_match_edits_an_unread_file_which_stays_unread() {
         let dir = tempdir().unwrap();
         let (ctx, file) = gated(dir.path());
         std::fs::write(&file, "alpha\nbeta\n").unwrap();
@@ -239,7 +235,7 @@ mod tests {
         assert!(!out.is_error, "{out:?}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "ALPHA\nbeta\n");
         let gate = &ctx.engine.as_ref().unwrap().tools.read_gate;
-        assert!(gate.seen_in(None, &file), "marked read after the edit");
+        assert!(!gate.seen_in(None, &file), "it saw one line of it");
     }
 
     #[tokio::test]

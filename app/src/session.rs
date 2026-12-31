@@ -25,7 +25,7 @@ use std::{
 use teumi_mobile_core::view::{connection_address_label, no_session_to_continue, NO_SESSION_LABEL};
 
 use teumi_mobile_core::{
-    approval_mode_next, connection_label, retrying_label, sandbox_next, ClientError, ConfigPatch,
+    connection_label, mode_step, retrying_label, sandbox_next, ClientError, ConfigPatch,
     ConnectOptions, ConnectionState, Phase, RemoteClient, ViewModelSnapshot, PLAN_DECISION_LABELS,
 };
 use teumi_protocol::{ApprovalModeWire, SessionMetaWire};
@@ -955,6 +955,9 @@ fn apply(client: &RemoteClient, action: UiAction) {
             let index = if approve { 0 } else { 1 };
             client.decide_plan(PLAN_DECISION_LABELS[index].0, note)
         }
+        UiAction::ApprovePlanIn(mode) => client
+            .set_config(ConfigPatch { approval_mode: Some(mode), ..Default::default() })
+            .and_then(|()| client.decide_plan(PLAN_DECISION_LABELS[0].0, None)),
         UiAction::Interrupt => match client.state().session_id {
             Some(session) => client.interrupt(session),
             None => Ok(()),
@@ -1050,8 +1053,9 @@ fn apply(client: &RemoteClient, action: UiAction) {
         // shows the catalog once it arrives and the defaults until then.
         UiAction::ListModels => client.request_models().and_then(|()| client.router_defaults()),
         UiAction::CycleMode => {
-            let mode = approval_mode_next(client.state().approval_mode);
-            client.set_config(ConfigPatch { approval_mode: Some(mode), ..Default::default() })
+            let s = client.state();
+            let step = mode_step(s.approval_mode, s.phase, s.plan_pending.is_some());
+            client.set_config(step)
         }
         UiAction::CycleSandbox => {
             let policy = sandbox_next(client.state().sandbox_policy);

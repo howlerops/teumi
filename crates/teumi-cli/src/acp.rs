@@ -1267,6 +1267,10 @@ impl Server {
             let approvals = &mut engine.config.approvals;
             approvals.mode = approvals.mode.stricter(saved);
         }
+        // And it goes on planning. A flag says how much is asked, not that the plan is over.
+        if self.base.store.saved_plan_state(session).planning {
+            engine.config.phase = teumi_types::Phase::Plan;
+        }
         let result = session_result(&acp, &settings, &engine);
         self.reply(json_response(id, result));
         let entry = AcSession {

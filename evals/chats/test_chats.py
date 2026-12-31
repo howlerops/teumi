@@ -51,7 +51,7 @@ for line in sys.stdin:
     m = json.loads(line)
     ask, n, p = m.get("method"), m.get("id"), m.get("params") or {}
     if ask == "initialize": tell({"id": n, "result": {"protocolVersion": 1, "agentCapabilities": {"_meta": {"com.howlerops.teumi/compact": True}}}})
-    elif ask == "session/new": tell({"id": n, "result": {"sessionId": me}})
+    elif ask == "session/new": tell({"id": n, "result": {"sessionId": me, "modes": {"currentModeId": "bypassPermissions"}}})
     elif ask == "session/load": me = p["sessionId"]; tell({"id": n, "result": {}})
     elif ask == "session/set_mode": note({"type": "mode", "mode": p["modeId"], "review": os.environ.get("TEUMI_PLAN_REVIEW", "")}); tell({"id": n, "result": {}})
     elif ask == "session/prompt":
@@ -249,7 +249,7 @@ class Parts(unittest.TestCase):
     def test_the_small_set_and_names(self):
         every = chats.load()
         self.assertEqual(sum(c.small for c in every), 12)
-        self.assertEqual(sum(c.kind != "aims" for c in every), 42)
+        self.assertEqual(sum(c.kind not in chats.kit.APART for c in every), 42)
         self.assertTrue(all(re.fullmatch(r"[a-z-]+", c.id) and c.why for c in every))
 
 

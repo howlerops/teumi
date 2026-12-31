@@ -104,11 +104,17 @@ DecidePlan  { session_id, decision: approve | revise, note: Option<String> }
 PlanDecided { decision, actor }
 ```
 
-In `plan` phase the engine refuses every mutating tool with a fixed
-explanation, re-injects the current plan at the tail of each model turn
+In `plan` phase the engine refuses every mutating tool with an
+explanation (what only looks runs: `crates/teumi-core/src/plan_looks.rs`),
+re-injects the current plan at the tail of each model turn
 (not only on resume), and ends the run with `PlanProposed`. `approve`
 flips the phase to `build` and starts a run with the plan as the task.
-`revise` starts another plan run with the note.
+`revise` starts another plan run with the note. A `SetConfig` with
+`phase: build` while a plan waits drops the plan and starts nothing: clients
+see `PlanDecided { revise }` after the phase is already `build`.
+
+The phase and a waiting plan are kept with the session. `phase` and
+`approval_mode` count in a run that is going on, from its next step.
 
 UI effect: `PlanProposed` blocks on a decision exactly like an approval
 (strip, buttons or sheet per target).

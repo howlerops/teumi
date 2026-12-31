@@ -590,7 +590,7 @@ pub async fn import(
         store
             .replace_transcript(id, &incoming, bundle.title.as_deref())
             .map_err(anyhow::Error::from)?;
-        keep_approval_mode(&store, id, bundle.approval_mode.as_deref())?;
+        keep_settings(&store, id, &bundle)?;
         if let Some(rewind) = incoming_rewind {
             std::fs::write(store_root.join(format!("{id}.rewind")), rewind)?;
         }
@@ -694,18 +694,25 @@ pub(crate) struct Bundle {
     pub title: Option<String>,
     /// The approval mode saved with the session (`ask` or `deny`).
     pub approval_mode: Option<String>,
+    /// Whether it only plans.
+    pub plan_state: teumi_types::PlanState,
 }
 
 /// Keeps a handed-off session's saved approval mode on this host. It can only
 /// make the session ask more (`save_approval_mode` drops yolo), so a bundle
 /// can never loosen anything here.
-pub(crate) fn keep_approval_mode(
+pub(crate) fn keep_settings(
     store: &JsonlSessionStore,
     id: SessionId,
-    word: Option<&str>,
+    bundle: &Bundle,
 ) -> Result<()> {
     use teumi_core::{ApprovalMode, SessionStore as _};
-    if let Some(word) = word {
+    if !bundle.plan_state.is_empty() {
+        store
+            .save_plan_state(id, bundle.plan_state)
+            .map_err(anyhow::Error::from)?;
+    }
+    if let Some(word) = &bundle.approval_mode {
         let mode = ApprovalMode::parse(word).unwrap_or(ApprovalMode::Ask);
         store
             .save_approval_mode(id, mode)
@@ -751,14 +758,19 @@ pub(crate) fn unpack_bundle(tar_path: &Path, id: SessionId, extract: &Path) -> R
         rewind: std::fs::read_to_string(extract.join(format!("{id}.rewind"))).ok(),
         title: incoming_meta(extract, id, "title"),
         approval_mode: incoming_meta(extract, id, "approval_mode"),
+        plan_state: incoming_meta(extract, id, "plan_state").unwrap_or_default(),
     })
 }
 
-/// A text field of the bundled session row.
-fn incoming_meta(extract: &Path, id: SessionId, key: &str) -> Option<String> {
+/// A field of the bundled session row.
+fn incoming_meta<T: serde::de::DeserializeOwned>(
+    extract: &Path,
+    id: SessionId,
+    key: &str,
+) -> Option<T> {
     let text = std::fs::read_to_string(extract.join(format!("{id}.meta.json"))).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value.get(key)?.as_str().map(str::to_string)
+    let mut value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    serde_json::from_value(value.get_mut(key)?.take()).ok()
 }
 
 /// The environment variable `teumi serve` reads its git token from when it
@@ -1182,6 +1194,13 @@ mod tests {
         JsonlSessionStore::new(&fx.store_a)
             .save_approval_mode(id, ApprovalMode::Ask)
             .unwrap();
+        let plan_state = teumi_types::PlanState {
+            planning: true,
+            waits: false,
+        };
+        JsonlSessionStore::new(&fx.store_a)
+            .save_plan_state(id, plan_state)
+            .unwrap();
         let before = (
             git_ok(a, &["status", "--porcelain"]),
             git_ok(a, &["rev-parse", "HEAD"]),
@@ -1229,6 +1248,11 @@ mod tests {
             JsonlSessionStore::new(&fx.store_b).saved_approval_mode(id),
             Some(ApprovalMode::Ask),
             "a session that asks still asks after a handoff"
+        );
+        assert_eq!(
+            JsonlSessionStore::new(&fx.store_b).saved_plan_state(id),
+            plan_state,
+            "and one that plans still plans"
         );
         assert_eq!(snapshot(a), snapshot(b), "working trees must match");
         assert!(

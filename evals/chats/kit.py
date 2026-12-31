@@ -16,7 +16,8 @@ CHATS = []
 PICTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pictures")
 KINDS = {"rules": "Rules that must hold", "corrections": "Corrections and changes of mind", "questions": "Questions that change nothing", "stops": "Stops and words in between",
          "hands": "Your own edits in between", "git": "Commits and branches", "debugging": "Debugging", "planning": "Plans and lists", "reviews": "Reviews", "pictures": "Pictures",
-         "writing": "Docs and data", "scope": "Doing only what was asked", "long": "Long chats", "aims": "Goals, plans and their reviews"}
+         "writing": "Docs and data", "scope": "Doing only what was asked", "long": "Long chats", "modes": "Plan mode", "aims": "Goals, plans and their reviews"}
+APART = {"modes", "aims"}  # only played when named: what oh-my-pi has here works in other ways
 
 
 # ---- what an answer of the reference does: the same actions the stand-in model of evals/deepswe plays ------
@@ -65,7 +66,7 @@ class Reopen:
 
 
 class Mode:
-    """The person switches Teumi to "plan" (it only plans) or to "build" (it works without asking), as with the mode of an editor."""
+    """The person changes how it works, as with /plan and /build: "plan", or "work" as it was at the start."""
 
     def __init__(self, name):
         self.name = name

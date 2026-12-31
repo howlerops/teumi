@@ -1003,7 +1003,6 @@ fn plan_keys_follow_the_same_window() {
     h.host.push_at(&snapshot, shown);
     h.wait_for("plan", |_| true);
     assert!(!h.send_at(key("y"), shown + Duration::from_millis(100)));
-    assert!(!h.send_at(key("r"), shown + Duration::from_millis(200)));
     assert_eq!(h.host.try_action(), None);
     assert!(!h.send_at(key("y"), shown + Duration::from_millis(GUARD_MS)));
     assert_eq!(h.action(), Some(UiAction::DecidePlan { approve: true, note: None }));
