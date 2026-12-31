@@ -68,6 +68,7 @@ use teumi_core::instructions::ProposedWrite;
 use teumi_core::{
     ApprovalDenial, Attachment, Role, SessionEvent, SessionId, StreamDelta, ToolActivity, ToolCall,
 };
+use teumi_view::gen_ui::PlainStream;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -78,6 +79,12 @@ use tokio::time::Instant;
 /// without it those writes stay refused. In those of the agent it says that
 /// there are such questions, and in a question that this is one.
 pub const INSTRUCTION_WRITE: &str = "com.howlerops.teumi/instructionWrite";
+
+/// In the capabilities of the client, `true` says that it draws the `teumi-ui`
+/// blocks of an answer itself (charts, tables, forms as JSON in a code fence).
+/// Without it each of them is told as markdown, with every name and number.
+/// In those of the agent it says that there are such blocks.
+pub const UI_BLOCKS: &str = "com.howlerops.teumi/ui";
 
 /// In the capabilities' `_meta`: a prompt of `/compact` sums up the conversation.
 /// Without it such a prompt goes to the model as any other text.
@@ -158,7 +165,7 @@ pub fn initialize_result() -> Value {
             // stdio is a must and has no field.
             "mcpCapabilities": {"http": true, "sse": true},
             "sessionCapabilities": {"close": {}},
-            "_meta": {INSTRUCTION_WRITE: true, STEER: true, SIDE_QUESTION: true, COMPACT: true}
+            "_meta": {INSTRUCTION_WRITE: true, STEER: true, SIDE_QUESTION: true, COMPACT: true, UI_BLOCKS: true}
         },
         "authMethods": []
     })
@@ -377,6 +384,8 @@ pub struct ToolCallIds {
     waits: Waits,
     /// The step that says that the provider lets the run wait.
     pause: Option<String>,
+    /// Tells the blocks of an answer as markdown. `None`: the client draws them.
+    plain: Option<PlainStream>,
 }
 
 /// A sub-agent's call with a step of its own (see [`ToolCallIds::asked`]).
@@ -399,6 +408,31 @@ impl ToolCallIds {
             plan,
             ..Self::default()
         }
+    }
+
+    /// What the client is told of `text` that has come, and of what was held
+    /// back when the message (or this try at it) is over.
+    fn said(&mut self, update: &AcUpdate) -> Option<String> {
+        let AcUpdate::Delta(delta) = update else {
+            return self.unsaid();
+        };
+        let text = match (delta, &mut self.plain) {
+            (StreamDelta::Text(text), None) => text.clone(),
+            (StreamDelta::Text(text), Some(plain)) => plain.push(text),
+            (StreamDelta::Done, _) => return self.unsaid(),
+            // The answer broke off and comes again: half a block says nothing.
+            (StreamDelta::Retrying { .. }, Some(plain)) => {
+                *plain = PlainStream::default();
+                return None;
+            }
+            _ => return None,
+        };
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn unsaid(&mut self) -> Option<String> {
+        let rest = self.plain.as_mut()?.finish();
+        (!rest.is_empty()).then_some(rest)
     }
 
     /// The plan, when `update` has changed it.
@@ -784,7 +818,13 @@ fn told_again(session_id: &str, kind: &str, n: usize, content: Value) -> String 
 /// gets before the answer to `session/load`: what was asked, said and called.
 /// What a rewind left is out, and so is what the user ran for themselves only
 /// (`!!`). A call that never ended has failed.
-pub fn replay_lines(events: &[SessionEvent], session_id: &str, steps: Steps) -> Vec<String> {
+/// Without `draws` the blocks of an answer are told as markdown.
+pub fn replay_lines(
+    events: &[SessionEvent],
+    session_id: &str,
+    steps: Steps,
+    draws: bool,
+) -> Vec<String> {
     let mut lines = Vec::new();
     let mut tools = ToolCallIds::telling(steps, Plan::of(events));
     let mut open: Vec<ToolCall> = Vec::new();
@@ -834,7 +874,10 @@ pub fn replay_lines(events: &[SessionEvent], session_id: &str, steps: Steps) -> 
             SessionEvent::Message { message, .. } if message.role == Role::Assistant => {
                 before.clear();
                 if !message.content.is_empty() {
-                    let said = text(&message.content);
+                    let said = match draws {
+                        true => text(&message.content),
+                        false => text(&teumi_view::gen_ui::plain(&message.content)),
+                    };
                     lines.push(told_again(session_id, "agent_message_chunk", n, said));
                 }
                 for call in &message.tool_calls {
@@ -1101,6 +1144,8 @@ struct Server {
     done: mpsc::UnboundedSender<Done>,
     /// The client puts questions about instruction files before a person.
     shows_instruction_writes: bool,
+    /// The client draws the blocks of an answer (see [`UI_BLOCKS`]).
+    draws: bool,
     /// The approval mode is a flag of this run: it goes before a saved one.
     mode_flagged: bool,
 }
@@ -1202,7 +1247,7 @@ impl Server {
             Err(error) => return self.reply(missing(&error.to_string())),
         };
         let mut engine = session_engine(&self.base, cwd, servers.clone());
-        for line in replay_lines(&events, &acp, Steps::of(&engine)) {
+        for line in replay_lines(&events, &acp, Steps::of(&engine), self.draws) {
             self.reply(line);
         }
         // One of this process goes on with what the client changed in it.
@@ -1260,6 +1305,7 @@ impl Server {
         match method.as_str() {
             "initialize" => {
                 self.shows_instruction_writes = shows_instruction_writes(&params);
+                self.draws = params["clientCapabilities"]["_meta"][UI_BLOCKS] == true;
                 self.reply(json_response(id, route_initialize(&params)));
             }
             "session/load" => self.load_session(id, &params).await,
@@ -1351,7 +1397,8 @@ impl Server {
         }
         acp_servers::again(&session.servers, session.engine.tools.mcp());
         let plan = std::mem::take(&mut session.plan);
-        let tools = ToolCallIds::telling(Steps::of(&session.engine), plan);
+        let mut tools = ToolCallIds::telling(Steps::of(&session.engine), plan);
+        tools.plain = (!self.draws).then(PlainStream::default);
         let words = Words::default();
         let count = pictures.len();
         let (id_of_session, engine) = (session.id, session.engine.clone());
@@ -1502,7 +1549,13 @@ impl Server {
                 let (session, tools) = (&running.session_id, &mut running.tools);
                 let mut lines = tools.moved_on(session, &update);
                 lines.extend(tools.waited(session, &update));
-                lines.extend(update_to_line(&update, session, tools));
+                let said = tools.said(&update);
+                let said =
+                    said.map(|text| chunk_notification(session, "agent_message_chunk", &text));
+                lines.extend(said.map(|line| line.to_string()));
+                if !matches!(update, AcUpdate::Delta(StreamDelta::Text(_))) {
+                    lines.extend(update_to_line(&update, session, tools));
+                }
                 lines.extend(tools.planned(session, &update));
                 self.send_all(lines);
             }
@@ -1550,6 +1603,10 @@ impl Server {
         let Some(mut running) = self.running.take() else {
             return;
         };
+        if let Some(rest) = running.tools.unsaid() {
+            let rest = chunk_notification(&running.session_id, "agent_message_chunk", &rest);
+            self.reply(rest.to_string());
+        }
         self.send_all(running.tools.end_asked(&running.session_id, |_| true));
         self.send_all(running.tools.end_waits(&running.session_id));
         if outcome.is_ok() {
@@ -1696,6 +1753,7 @@ where
         running: None,
         done: done_tx,
         shows_instruction_writes: false,
+        draws: false,
         mode_flagged,
     };
     let mut lines = input.lines();
@@ -1773,6 +1831,7 @@ fn json_error(id: Option<Value>, code: i64, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     mod compact;
+    mod drawings;
     mod settings;
     mod steer;
     mod waits;

@@ -439,11 +439,7 @@ fn review(verdict: teumi_types::ReviewVerdict, findings: &[String], cols: usize)
 
 /// Text that is still arriving. An unfinished chart is a word, not its data.
 fn streaming(text: &str, at: &At, spinner: &str) -> Vec<Row> {
-    let fence = ["```teumi-ui", "```modron-ui"]
-        .iter()
-        .filter_map(|fence| text.rfind(fence))
-        .max()
-        .filter(|at| !text[at + 3..].contains("\n```"));
+    let fence = teumi_view::gen_ui::unfinished(text);
     let shown = &text[..fence.unwrap_or(text.len())];
     let mut out: Vec<Row> = Vec::new();
     for segment in teumi_view::gen_ui::split_generative_ui(shown) {

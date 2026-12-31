@@ -942,6 +942,21 @@ What came of it is told as the text of the answer, also when there was nothing
 to sum up. It costs one request to the model. `session/cancel` stops it, and the
 conversation is then as it was.
 
+### Charts, tables and forms in an answer, over ACP
+
+An answer can hold charts, tables and forms: JSON in a code fence with the tag
+`teumi-ui`. A client gets each of them as markdown, with every name and number,
+once it is whole; all other text comes as it is written. A client that draws them
+itself says so in `initialize` and gets the blocks as they are:
+
+```json
+{"protocolVersion": 1, "clientCapabilities": {"_meta": {"com.howlerops.teumi/ui": true}}}
+```
+
+Teumi has the same key in `agentCapabilities._meta` of its answer when it knows
+this. The format is in the built-in skill `generative-ui`. The answers to a form
+are the next prompt, one `label: value` to a line.
+
 ### Changes to AGENTS.md and CLAUDE.md from an ACP client
 
 These two files steer the agent, so over ACP a run changes them only with the yes
