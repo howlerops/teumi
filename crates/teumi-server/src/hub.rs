@@ -1367,15 +1367,15 @@ impl SessionHandle {
         // sees the empty run slot and publishes nothing (cycle-3 F3).
         let order_guard = lock(&self.gate_order);
         self.aborted.store(true, Ordering::Relaxed);
-        // An interrupt discards undelivered steers (the queue, if any, is
-        // a separate concept and is not kept here).
-        let _discarded = self.steer.drain();
+        // Steers the run did not read go back to whoever stopped it; the
+        // queue, if any, stays as it is.
+        let unread = self.steer.drain();
         self.keep_waiting();
         let mut seq = lock(&self.seq);
         self.deny_parked_locked(&mut seq);
         if had_run {
             self.end_tracked_turn();
-            self.publish_locked(&mut seq, Payload::TurnAborted {});
+            self.publish_locked(&mut seq, Payload::TurnAborted { unread });
         }
         drop(seq);
         self.set_paused(false);
@@ -1408,7 +1408,7 @@ impl SessionHandle {
 
     /// Queue a steer for the active run and echo it to subscribers. Holds
     /// the run slot across the push and the publish, so an interrupt either
-    /// sees the message (and discards it) or the steer sees no run.
+    /// sees the message (and hands it back) or the steer sees no run.
     pub fn steer_message(&self, text: String) -> Result<(), String> {
         let slot = lock(&self.run);
         if slot.is_none() {
@@ -3448,14 +3448,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interrupt_discards_pending_steers() {
+    async fn interrupt_hands_back_the_steers_nobody_read() {
         let hub = test_hub();
         let id = SessionId::new_v4();
         let handle = hub.ensure_session(id, None);
+        let mut frames = handle.subscribe();
         hub.start_run(id, parked_run(id)).unwrap();
         hub.steer(id, "first".into()).unwrap();
+        hub.steer(id, "second".into()).unwrap();
         assert!(handle.interrupt());
         assert!(handle.steer.is_empty());
+        let unread = loop {
+            let frame = frames.try_recv().expect("the end of the run");
+            let json: serde_json::Value = serde_json::from_str(&frame.json).unwrap();
+            if json["type"] == "turn_aborted" {
+                break json["unread"].clone();
+            }
+        };
+        assert_eq!(unread, serde_json::json!(["first", "second"]));
     }
 
     /// A client that attaches after an interrupted turn is told of its

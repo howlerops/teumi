@@ -742,7 +742,7 @@ async fn interrupt_aborts_and_discards_the_buffer() {
         }
         send_frame(
             &mut ws,
-            &Frame::event(Some(session), 2, Payload::TurnAborted {}),
+            &Frame::event(Some(session), 2, Payload::TurnAborted { unread: vec![] }),
         )
         .await;
         let _ = ws.next().await;

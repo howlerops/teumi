@@ -23,7 +23,6 @@
 //! Left out, since they are known faults or choices of today. A chat that has
 //! one of them does not hold all of the above:
 //!
-//! - a message sent into a run that is then stopped is dropped (`Hub`);
 //! - `/rewind` with the files takes back what the user wrote into them too.
 
 #![cfg(unix)]
@@ -57,6 +56,8 @@ enum Step {
     Steer,
     /// A stop while a command runs.
     Stop,
+    /// A stop before the model reads the word that was thrown in.
+    Unread,
     Compact,
     Rewind,
     /// The server dies, between two messages.
@@ -67,9 +68,9 @@ enum Step {
 use Step::*;
 
 /// How often each comes, out of all of these.
-const MIX: [Step; 20] = [
+const MIX: [Step; 21] = [
     Ask, Ask, Run, Run, Run, Edit, Edit, Rewrite, Rewrite, Rewrite, ByHand, ByHand, Break, Break,
-    Steer, Stop, Compact, Rewind, Die, DieAtWork,
+    Steer, Stop, Unread, Compact, Rewind, Die, DieAtWork,
 ];
 
 /// The same numbers for a seed on every machine (splitmix64).
@@ -294,6 +295,18 @@ impl Chat {
                 self.settled(|s| s.turn_finished == Some(false));
                 self.cut.push(word);
             }
+            Unread => {
+                let word = self.at_work("5");
+                let text = format!("Not {word} but the other");
+                self.app.steer(text.clone()).unwrap();
+                let waits = |s: &ViewModelSnapshot| s.pending_steers == [text.clone()];
+                wait_for("the word", || waits(&self.app.state()));
+                self.app.interrupt(self.session).unwrap();
+                self.settled(|s| s.turn_finished == Some(false));
+                assert_eq!(self.app.take_unread(), Some(text.clone()));
+                assert!(!on_screen(&self.app.state(), &text), "it was not sent");
+                self.cut.push(word);
+            }
             Compact => {
                 let notes = self.app.state().note_seq;
                 self.model(Vec::new());
@@ -446,8 +459,8 @@ fn one_chat_with_everything() {
     let mut chat = Chat::new();
     let mut dice = Dice(0);
     for step in [
-        Ask, Run, Edit, Rewrite, ByHand, Rewrite, Break, Steer, Stop, Run, DieAtWork, Run, Compact,
-        ByHand, Rewrite, Rewind, Edit, Die, Ask,
+        Ask, Run, Edit, Rewrite, ByHand, Rewrite, Break, Steer, Stop, Unread, Run, DieAtWork, Run,
+        Compact, ByHand, Rewrite, Rewind, Edit, Die, Ask,
     ] {
         chat.play(step, &mut dice);
     }

@@ -505,6 +505,15 @@ impl Driver {
                 crate::chat::offer_text(prompt);
             }
         }
+        // What a stopped run had not read goes back into the box, after what
+        // stands there.
+        if let Some(text) = self.client.take_unread() {
+            let empty = crate::chat::composer_text().trim().is_empty();
+            crate::chat::offer_text(match empty {
+                true => text,
+                false => format!("\n{text}"),
+            });
+        }
         if let Some(fresh) = self.client.take_opened() {
             apply(&self.client, UiAction::Attach(fresh));
             apply(&self.client, UiAction::ListSessions);

@@ -76,7 +76,10 @@ QueueChanged { queued: Vec<String>, actor }
 
 Engine: `EngineConfig.steer: Option<Arc<SteerInbox>>`. Injected messages
 persist as `SessionEvent::Task { text }`, so replay shows them as task
-echoes in order. An interrupt clears pending steers but keeps the queue.
+echoes in order. An interrupt keeps the queue, and hands back the steers that
+the run had not read: `TurnAborted { unread: Vec<String> }`. The client that
+asked for the stop puts them into the composer, unsent; another one shows them
+in a note.
 
 What waits is saved with the session (`<id>.waiting.json`: a JSON list, no file
 when nothing waits): the steers no turn has taken yet, then the queue. A

@@ -612,8 +612,13 @@ pub enum Payload {
     TurnDone { summary: WireRunSummary },
     /// A run errored.
     TurnFailed { error: String },
-    /// A run was aborted (interrupt).
-    TurnAborted {},
+    /// A run was aborted (interrupt). `unread` are the steers it had not
+    /// read yet, oldest first; they are not sent any more. UI effect: the
+    /// client that asked for the stop puts them back into the composer.
+    TurnAborted {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unread: Vec<String>,
+    },
     /// OAuth sign-in progress (server-side flows stream status to remote
     /// clients: waiting URL, device code, outcome).
     OAuthProgress {
@@ -3199,7 +3204,7 @@ mod tests {
                     error: "boom".into(),
                 },
             ),
-            Frame::event(Some(session), 10, Payload::TurnAborted {}),
+            Frame::event(Some(session), 10, Payload::TurnAborted { unread: vec![] }),
             Frame::event(
                 Some(session),
                 11,
