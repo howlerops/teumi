@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import acp  # noqa: E402
 import chats  # noqa: E402
 import live  # noqa: E402
 import report  # noqa: E402
@@ -211,6 +212,16 @@ class Parts(unittest.TestCase):
                 self.assertEqual(m["input"] + m["cache_write"], 100 if kind == "teumi" else 105)
                 self.assertGreaterEqual(m["most"], m["usd"])
             self.assertGreater(live.usage("teumi", [os.path.join(d, "teumi.jsonl")])["most"], live.usage("teumi", [os.path.join(d, "teumi.jsonl")])["usd"])
+
+    def test_the_first_sign_is_one_of_the_model(self):
+        agent = acp.Agent.__new__(acp.Agent)
+        agent.turn, agent.pause = acp.blank(), None
+        for kind in ("available_commands_update", "session_info_update", "usage_update"):
+            agent.update({"sessionUpdate": kind})
+        agent.update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": ""}})
+        self.assertIsNone(agent.turn["first"])
+        agent.update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Let me"}})
+        self.assertIsNotNone(agent.turn["first"])
 
     def test_a_clear_difference_and_luck(self):
         row = lambda chat, agent, usd: {"round": 1, "chat": chat, "agent": agent, "usd": usd, "seconds": 60, "messages": [{"first": 1}], "first_time": True, "right": True, "corrections": 0, "rules_broken": [], "quiet_broken": 0, "files_wrong": []}

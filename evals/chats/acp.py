@@ -142,7 +142,8 @@ class Agent:
                 self.waits(False, "")
             return
         now = time.monotonic()
-        t["first"] = t["first"] or now
+        if kind == "tool_call" or kind in ("agent_message_chunk", "agent_thought_chunk") and (u.get("content") or {}).get("text"):
+            t["first"] = t["first"] or now  # a list of commands or a title comes at once, before the model has said anything
         if kind == "agent_message_chunk":
             text = (u.get("content") or {}).get("text") or ""
             t["said"] += text
