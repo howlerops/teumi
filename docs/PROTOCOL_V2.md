@@ -273,6 +273,14 @@ label is its newest `ModelSelected`: the model writing the answer. A partner, a
 sub-agent or a reviewer never replaces it. Older servers send neither field;
 clients then take `patch.model` and `patch.provider` as the labels.
 
+**The goal** (`LiveState.goal`, `patch.goal`) is kept with the session. A client
+sets it with `Submit { task: "/goal <text>" }`, which also starts the work, or
+with `SetConfig { patch: { goal } }`, which only sets it; an empty text takes it
+off. The server publishes `ConfigChanged` with `patch.goal` when either changes
+it, and with an empty text once a reviewer agrees that the goal is met. How a
+goal ended comes as a `Progress` event of the log. `Handoff` gives the new
+session the goal, `ForkSession` does not.
+
 Selecting a model changes the current session only. An explicit save
 (`PersistDefaultModel`) writes the server's default model and provider.
 It is answered by a correlated `note`, or by an `error` when:

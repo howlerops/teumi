@@ -2139,11 +2139,10 @@ fn build_agent_opt(
             config::IndependentReview::Auto => Some(teumi_core::ReviewGate::Auto),
             _ => None,
         },
-        plan_review: cfg
-            .review
-            .as_ref()
-            .and_then(|r| r.plan)
-            .map_or(teumi_core::plan_review::PlanReview::Auto, |mode| mode.0),
+        plan_review: teumi_core::brand::env_var("TEUMI_PLAN_REVIEW")
+            .and_then(|word| teumi_core::plan_review::PlanReview::parse(&word))
+            .or(cfg.review.as_ref().and_then(|r| r.plan).map(|mode| mode.0))
+            .unwrap_or(teumi_core::plan_review::PlanReview::Auto),
         goal: None,
         goal_rounds: teumi_core::brand::env_var("TEUMI_GOAL_MAX_ITERATIONS")
             .and_then(|rounds| rounds.parse().ok())

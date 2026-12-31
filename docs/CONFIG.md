@@ -347,7 +347,8 @@ works until it is true. When the agent stops before that, it is sent on with the
 of its plan that are still open. When it says that the goal is met, the usual checks at
 the end of the work run first. Then a reviewer in a fresh context, with `read`, `grep`,
 `glob` and a `bash` for tests and read-only commands, looks for itself, and what it finds
-open goes back to the agent.
+open goes back to the agent. For something people see or use, passing tests are not enough
+for it: the program has to have run.
 
 The work ends when
 
@@ -1301,6 +1302,7 @@ here is not read by `teumi`.
 | `TEUMI_MAX_TOTAL_TOKENS` | Overrides `max_total_tokens`. |
 | `TEUMI_APPROVAL_TIMEOUT_SECS` | `teumi serve` and the terminal app: how long an unanswered approval waits before it is denied, in seconds. Default `600`. `0` waits forever. In `teumi acp` only for changes to `AGENTS.md` and `CLAUDE.md`. The tool result then says "approval request timed out (no answer from the user)". |
 | `TEUMI_GOAL_MAX_ITERATIONS` | The most rounds a run spends on a goal (`/goal`, `--goal`). Default `10`. A non-numeric value is ignored. |
+| `TEUMI_PLAN_REVIEW` | `auto`, `always` or `off`, over `[review] plan`. Another word is ignored. |
 | `TEUMI_EGRESS_FILTERED` | `1` or `true`: this machine reaches the internet only through a filter that decides by host name, such as a cloud workspace's, and names may resolve to a placeholder address. `webfetch` then does not look at the address that a name resolves to. It still refuses private and loopback addresses in a URL, `localhost`, and local names (`.internal`, `.local`, `.lan`, a name with no dot), and does not follow redirects. Off by default, and for the environment only: no config file sets it. Do not set it on a machine without such a filter. |
 | `RUST_LOG` | Tracing filter. Replaces the default `info`, or `debug` with `--verbose`. |
 | `TEUMI_HANDOFF_ON_EXIT` | `teumi serve`: `1` or `true` turns on `--handoff-on-exit`. |

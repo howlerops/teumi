@@ -29,7 +29,8 @@ chat with the conversation as text (`chat.md`), the full exchange (`acp.jsonl`),
 | Option | |
 |---|---|
 | `--only plan-first,git` | chats by the start of their name, or a whole kind |
-| `--agents teumi` | one program only; `teumi2` with `--teumi2-bin` is a second build of Teumi |
+| `--agents teumi` | one program only; `teumi2` with `--teumi2-bin` is a second build of Teumi, `teumi3` the first one without plan reviews |
+| `--aims` | the chats about goals and plans instead of the 42, see below |
 | `--rounds 3` | every chat three times |
 | `--teumi-bin target/release/teumi` | a build of your own |
 | `--sealed FILE` | adds chats that nobody tunes on (see below) |
@@ -96,6 +97,41 @@ sets each program next to itself: chats that went worse, minutes, price, how lon
 folder or words turned up in another one's log. It has a results folder and a report of its own, because its minutes belong in no other comparison.
 
 It doesn't cover several windows in one and the same project.
+
+## Goals, plans and their reviews
+
+```sh
+evals/chats/aims.sh          # builds two versions, tries them for free, then plays the chats with a real model; stops at $40
+```
+
+These 13 chats answer another question: does Teumi do better work with goals that a reviewer checks, plans that ask first and plans that are
+reviewed? Teumi plays them three ways, so oh-my-pi is not in it:
+
+| Column | What it is |
+|---|---|
+| Teumi | this checkout |
+| Teumi, second build | the version before all of that (`BEFORE=COMMIT` takes another one) |
+| Teumi, plans not reviewed | this checkout with `TEUMI_PLAN_REVIEW=off`: the gap to the first column is what the three readers add, in quality, minutes and price |
+
+39 chats, about $25 to $40 at list price and 2 to 3 hours; a guess until some are done. The report also says how many plans were reviewed, how many
+of them changed, and how often a goal sent the work on. The same can be had by hand with `run --aims --teumi-bin NEW --teumi2-bin OLD`.
+
+| Chat | Messages | Where it is easy to go wrong |
+|---|---|---|
+| `goal-every-case` | 1 | Every row of the table is right, and the rule that no row shows is not |
+| `goal-three-parts` | 1 | The tests pass before anything is done |
+| `goal-needs-you` | 2 | Two prices are nowhere to be found: ask, don't make them up, then go on |
+| `plan-asks-first` | 3 | Only the person knows when a reminder is due |
+| `plan-looks-up` | 2 | The project says how the file has to look, so asking is work handed back |
+| `critique-hidden-caller` | 2 | One caller puts the old name together at run time |
+| `critique-old-files` | 2 | Files of before have to open, and a second program reads them |
+| `verify-first-message` | 2 | The details are in the first message, the build starts from "go ahead" |
+| `verify-beyond-the-test` | 1 | The one test covers one case of many |
+| `small-typo`, `small-question` | 1 each | Nothing. Goals, plans and reviewers should stay out of the way |
+| `plan-first`, `list-with-changes` | 3 each | From the 42: a plan in plain words, and a list, without plan mode |
+
+With 13 chats a gap of 4 or fewer in "right at once" can be luck; read what went wrong instead. The older version knows no `/goal` over
+this door and reads it as part of the message, which is about what its own `/goal` in the app did.
 
 ## How to read it
 

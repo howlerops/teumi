@@ -644,14 +644,11 @@ impl<'de> Deserialize<'de> for PlanReviewMode {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use teumi_core::plan_review::PlanReview;
         let word = String::deserialize(d)?;
-        match word.to_ascii_lowercase().as_str() {
-            "auto" => Ok(Self(PlanReview::Auto)),
-            "always" => Ok(Self(PlanReview::Always)),
-            "off" => Ok(Self(PlanReview::Off)),
-            _ => Err(serde::de::Error::custom(format!(
+        PlanReview::parse(&word).map(Self).ok_or_else(|| {
+            serde::de::Error::custom(format!(
                 "`[review] plan` must be \"auto\", \"always\" or \"off\", not \"{word}\""
-            ))),
-        }
+            ))
+        })
     }
 }
 

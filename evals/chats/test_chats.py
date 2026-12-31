@@ -39,6 +39,7 @@ def used(new, out):
     else: note({"type": "message", "message": {"role": "assistant", "model": "claude-opus-5-6", "usage": {"input": new, "output": out, "cacheRead": 0, "cacheWrite": 0}}})
 def update(u): tell({"method": "session/update", "params": {"sessionId": me, "update": u}})
 def step(n, op, a):
+    if op == "plan": return update({"sessionUpdate": "plan", "entries": [{"content": x, "priority": "medium", "status": "pending"} for x in a["items"]]})
     title = a.get("command") or a["path"]
     kind = "execute" if op == "run" else op
     update({"sessionUpdate": "tool_call", "toolCallId": "c%%d" %% n, "title": title, "kind": kind, "status": "pending", "rawInput": a})
@@ -52,6 +53,7 @@ for line in sys.stdin:
     if ask == "initialize": tell({"id": n, "result": {"protocolVersion": 1, "agentCapabilities": {"_meta": {"com.howlerops.teumi/compact": True}}}})
     elif ask == "session/new": tell({"id": n, "result": {"sessionId": me}})
     elif ask == "session/load": me = p["sessionId"]; tell({"id": n, "result": {}})
+    elif ask == "session/set_mode": note({"type": "mode", "mode": p["modeId"], "review": os.environ.get("TEUMI_PLAN_REVIEW", "")}); tell({"id": n, "result": {}})
     elif ask == "session/prompt":
         text = p["prompt"][0]["text"]
         said = int(open(count).read()) if os.path.exists(count) else 0
@@ -128,6 +130,19 @@ class Kit(unittest.TestCase):
         self.assertEqual([r["outcome"] for r in self.rows()][4:], ["set aside", "right at once"])
         left = [f for _, _, fs in os.walk(os.path.join(self.home, ".omp")) for f in fs]
         self.assertEqual(left, [], "oh-my-pi's own list of chats is as it was")
+
+    def test_plans_are_seen_and_modes_change_and_one_agent_goes_without_reviews(self):
+        chat = next(c for c in chats.load() if c.id == "plan-looks-up")
+        with open(self.plan, "w") as fh:
+            json.dump({m.text: m.good for m in chat.messages}, fh)
+        text = self.kit("run", "--aims", "--only", "plan-looks-up", "--agents", "teumi,teumi3", "--max-usd", "5")
+        self.assertEqual([r["outcome"] for r in self.rows("aims")], ["right at once"] * 2, text)
+        self.assertIn("How often goals and plan reviews were at work", text)
+        for name, review in (("teumi", ""), ("teumi3", "off")):
+            logs = live.glob.glob(os.path.join(self.home, "bench", "aims", "r1-plan-looks-up-%s" % name, "sessions", "*.jsonl"))
+            modes = [(e["mode"], e["review"]) for f in logs for e in live.bench.lines(f) if e["type"] == "mode"]
+            self.assertEqual(modes, [("plan", review), ("bypassPermissions", review)])
+        self.assertIn("what only Teumi has", self.kit("run", "--aims", "--agents", "teumi,omp", "--max-usd", "5", ok=False))
 
     def test_what_is_wrong_is_said_and_counted(self):
         text = self.kit("run", "--only", "one-line-fix", "--agents", "teumi", "--max-usd", "5", mode="lazy")
@@ -234,6 +249,7 @@ class Parts(unittest.TestCase):
     def test_the_small_set_and_names(self):
         every = chats.load()
         self.assertEqual(sum(c.small for c in every), 12)
+        self.assertEqual(sum(c.kind != "aims" for c in every), 42)
         self.assertTrue(all(re.fullmatch(r"[a-z-]+", c.id) and c.why for c in every))
 
 

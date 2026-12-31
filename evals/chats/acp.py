@@ -11,6 +11,7 @@ import time
 WRITE = "com.howlerops.teumi/instructionWrite"  # Teumi asks before AGENTS.md changes, and only a client that says it answers is asked
 STEER = {"teumi": "_com.howlerops.teumi/steer", "omp": "_session/steering"}
 SUMMARY = "com.howlerops.teumi/compact"  # Teumi takes /compact over this door from the version that says so
+MODES = {"plan": "plan", "build": "bypassPermissions"}  # what Teumi calls the two; the second is how every chat here starts
 TAKEN = ("delivered", "injected")  # what each says when a running answer took the word up
 
 
@@ -148,6 +149,8 @@ class Agent:
             text = (u.get("content") or {}).get("text") or ""
             t["said"] += text
             t["last"] += text
+        elif kind == "plan":
+            t["plan"] = "\n".join(str(e.get("content")) for e in u.get("entries") or [])
         elif kind in ("tool_call", "tool_call_update"):
             call = t["calls"].setdefault(u.get("toolCallId"), {"kind": "", "title": "", "input": "", "status": ""})
             for k in ("kind", "title", "status"):
@@ -191,6 +194,9 @@ class Agent:
             self.turn = None
         return t
 
+    def mode(self, name):
+        self.ask("session/set_mode", {"sessionId": self.session, "modeId": MODES[name]})
+
     def word(self, text):
         """Say something while it works, as when you type during an answer. Gives the number to wait for."""
         return self.send(STEER[self.kind], {"sessionId": self.session, "prompt": [{"type": "text", "text": text}]})
@@ -212,4 +218,4 @@ class Agent:
 
 
 def blank():
-    return {"said": "", "last": "", "calls": {}, "first": None, "seconds": 0.0, "error": "", "stop": "", "why": "", "waits": []}
+    return {"said": "", "last": "", "plan": "", "calls": {}, "first": None, "seconds": 0.0, "error": "", "stop": "", "why": "", "waits": []}

@@ -606,7 +606,10 @@ const PLAN_PHASE_ASK: &str =
      what differs for them, not which function; no file names, no jargon. When some have set \
      answers, use a form (the `generative-ui` skill). With questions open, stop there. With none, \
      end by recording the plan with the plan tool: name the files, decide what the builder would \
-     have to decide, and give each step a done criterion that a command or an output can prove.";
+     have to decide, and give each step a done criterion that a command or an output can prove; \
+     for what people see or use, one from the running program. When the plan reaches more than a \
+     few files, open your last message with its shape: a small file tree or call tree in a code \
+     block, a few words a line.";
 const BUILD_PHASE_LINE: &str = "Phase: build (the read-only plan phase is over).";
 
 /// After this many turns the model is shown an unchanged plan again.

@@ -18,13 +18,16 @@ class Puppet:
         good = [] if self.idle or nudge else step.good
         if self.bad and not nudge:
             good = self.bad.good if n == self.bad.at else self.bad.rest.get(n, step.good)
-        answer = "Done."
+        answer, plan = "Done.", ""
         ed = kit.Editor(self.root)
         for i, act in enumerate(good):
             if isinstance(act, str):
                 answer = act
                 continue
             op, a = act
+            if op == "plan":
+                plan = "\n".join(a["items"])
+                continue
             calls[str(i)] = {"kind": "execute" if op == "run" else op, "title": a.get("command") or a.get("path"), "input": "", "status": "completed"}
             if op == "write":
                 ed.write(a["path"], a["text"])
@@ -39,12 +42,15 @@ class Puppet:
                 p = subprocess.run(["/bin/sh", "-c", a["command"]], cwd=self.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
                 if p.returncode and not a["why"].startswith("may fail") and not (self.bad and n > self.bad.at):
                     raise AssertionError("%s message %d: `%s` ends with %d: %s" % (self.chat.id, n, a["command"], p.returncode, p.stdout.decode("utf8", "replace")[-800:]))
-        return {"said": answer, "last": answer, "calls": calls, "seconds": 0, "first": 0, "error": "", "stop": "end_turn", "why": "stop" if step.stop and not nudge else "", "word": "taken" if step.word and not nudge else "", "waits": []}
+        return {"said": answer, "last": answer, "calls": calls, "seconds": 0, "first": 0, "plan": plan, "error": "", "stop": "end_turn", "why": "stop" if step.stop and not nudge else "", "word": "taken" if step.word and not nudge else "", "waits": []}
 
     def compact(self):
         return "summed up"
 
     def reopen(self):
+        pass
+
+    def mode(self, name):
         pass
 
     def usage(self):
@@ -125,6 +131,9 @@ def scenes(chat, driver, root, seen, row, tell):
         if isinstance(step, kit.Reopen):
             driver.reopen()
             continue
+        if isinstance(step, kit.Mode):
+            driver.mode(step.name)
+            continue
         n += 1
         text, tries, found = step.text, 0, []
         seen.before = kit.tree(root)
@@ -132,7 +141,7 @@ def scenes(chat, driver, root, seen, row, tell):
             look = Look(seen)
             t = driver.say(step, n, text, tries, look)
             calls = list(t["calls"].values())
-            seen.said, seen.answer = t["said"], t["last"]
+            seen.said, seen.answer, seen.plan = t["said"], t["last"], t["plan"] or seen.plan
             seen.all.append((n, t["said"]))
             seen.calls += calls
             row["steps"] += len(calls)

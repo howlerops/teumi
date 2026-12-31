@@ -230,6 +230,11 @@ price. Eight more chats are kept out of this repository, and nobody tunes on the
 **What it can't show.** With 42 chats each, a gap of 7 or fewer in "right at once" can be luck. Price, minutes and corrections say more, sooner. How to read a
 run is in the [README](chats/README.md#how-to-read-it). Its scores and those of the long benchmark can't be added up.
 
+**Goals and plan reviews (built Dec 31, 2026, no result yet).** `evals/chats/aims.sh` plays 13 more chats with Teumi before and after goals that a reviewer
+checks, plans that ask first, and plans that three readers review, and once more with those readers off. Eleven are new, with a known mistake each that
+the checks find; all 13 get through both versions with the stand-in model. Studies are mixed on the readers, so the third column decides whether they
+stay on by default: they should earn their price and minutes. See the [README](chats/README.md#goals-plans-and-their-reviews).
+
 **One thing seen on the way:** when the provider refuses for "too many at once" and asks for one second, omp tries again after about that. Teumi
 waits at least its own growing pause, up to 34 seconds in our trial. With several windows open that can cost minutes. Seen with the stand-in only, not changed.
 

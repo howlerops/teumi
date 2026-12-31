@@ -41,8 +41,9 @@ import report  # noqa: E402
 from live import bench  # noqa: E402
 
 say, stop = bench.say, bench.stop
-AGENTS = ("teumi", "omp", "teumi2")  # teumi2: a second build of Teumi, to compare two builds or one with itself
-KIND = {"teumi": "teumi", "omp": "omp", "teumi2": "teumi"}
+AGENTS = ("teumi", "omp", "teumi2", "teumi3")  # teumi2: a second build of Teumi, to compare two builds or one with itself; teumi3: the first build with `[review] plan` off
+KIND = {"teumi": "teumi", "omp": "omp", "teumi2": "teumi", "teumi3": "teumi"}
+AIMS = ("plan-first", "list-with-changes")  # played by `--aims` beside its own chats: goals and reviews should stay out of the way there
 OLDEST = {"teumi": "0.1.22", "omp": "19.8.2"}
 FAKE = "sk-ant-" + "standin-not-a-key-000000000000"  # for the stand-in model on this computer
 GUESS_USD, GUESS_MIN = 0.60, 3.0  # per chat, until there are results to go by
@@ -86,12 +87,18 @@ def tools():
 def picked(opts, quiet=False):
     """The chats of this run, in order. Those this computer can't run are left out for everybody."""
     chats = [c for c in load(opts.sealed) if not (opts.small and not c.small and not opts.only)]
+    if opts.aims:
+        chats = [c for c in chats if c.kind == "aims" or c.id in AIMS]
+    elif not opts.only and opts.command != "prove":
+        chats = [c for c in chats if c.kind != "aims"]  # they use what only Teumi has
     if opts.only:
         starts = [s.strip() for s in opts.only.split(",") if s.strip()]
         for s in starts:
             if not any(c.id.startswith(s) or c.kind == s for c in chats):
                 stop('No chat or kind of chat starts with "%s". See `chats.py list`.' % s)
         chats = [c for c in chats if any(c.id.startswith(s) or c.kind == s for s in starts)]
+    if "omp" in opts.agents and any(c.kind == "aims" for c in chats) and opts.command not in ("prove", "list"):
+        stop("The chats about goals and plans use what only Teumi has. Take --aims, or --agents teumi,teumi2.")
     have = tools()
     out = [c for c in chats if not set(c.needs) <= have]
     if out and not quiet:
@@ -126,7 +133,7 @@ def check(opts):
     say("Agents")
     for name in opts.agents:
         kind = KIND[name]
-        path = getattr(opts, name + "_bin") or (shutil.which(kind) if name != "teumi2" else None)
+        path = getattr(opts, name + "_bin") or (opts.teumi_bin if name == "teumi3" else None) or (shutil.which(kind) if name != "teumi2" else None)
         if not path or not os.path.exists(path):
             line(False, "%s isn't installed" % report.shown(name))
             bad.append("%s isn't on PATH. Install it, leave it out with --agents, or name it with --%s-bin." % (report.shown(name), name))
@@ -398,7 +405,7 @@ def rehearse(opts):
         shutil.rmtree(spot, ignore_errors=True)
         home = os.path.join(spot, "home")
         os.makedirs(home)
-        script = {}
+        script = {ask: [["VERDICT: PASS", []]] for ask in ("What is wrong with this plan?", "Is the goal met?")} if chat.kind == "aims" else {}
         for step in chat.messages:
             acts = [[a[0], dict(a[1])] for a in step.good if not isinstance(a, str)]
             for op, a in acts:
@@ -450,28 +457,29 @@ def main():
     ap.add_argument("agent", nargs="?", help="for read and again: which agent")
     ap.add_argument("which", nargs="?", help="for read and again: the start of a chat's name (again takes several, with commas)")
     ap.add_argument("--small", action="store_true", help="the twelve chats of the first pass")
+    ap.add_argument("--aims", action="store_true", help="the chats about goals, plans and their reviews, played by Teumi alone")
     ap.add_argument("--only", help="these chats and no others: starts of their names, or kinds, with commas")
     ap.add_argument("--rounds", type=int, default=1, help="times each chat is played with each agent (default 1)")
-    ap.add_argument("--agents", help="which agents, with commas: teumi, omp, teumi2 (default teumi,omp; for together teumi)")
+    ap.add_argument("--agents", help="which agents, with commas: teumi, omp, teumi2, teumi3 (default teumi,omp; for together teumi; for --aims teumi,teumi2,teumi3)")
     ap.add_argument("--at-once", type=int, help="for together: how many chats at the same time, 2 to 8 (default 4)")
     ap.add_argument("--max-usd", type=float, help="stop here, at list prices, everything in this results folder counted; needed for run and together")
     ap.add_argument("--jobs", type=int, default=1, help="chats at the same time (default 1; more is quicker, but the minutes mean less)")
     ap.add_argument("--model", default="claude-opus-5-6")
     ap.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"])
     ap.add_argument("--minutes", type=float, default=15, help="time limit of one message (default 15)")
-    ap.add_argument("--name", default="chats", help="folder for the results, inside the bench folder")
+    ap.add_argument("--name", help="folder for the results, inside the bench folder (default chats, and aims for --aims)")
     ap.add_argument("--sealed", help="a file with chats that nobody tunes on")
     ap.add_argument("--no-fence", action="store_true", help="let the agents write anywhere you can (not advised)")
     for a in AGENTS:
         ap.add_argument("--%s-bin" % a, help="the program to use for " + report.shown(a))
     opts = ap.parse_args()
     opts.at_once = max(2, min(8, opts.at_once or 4)) if opts.command == "together" else None
-    asked = [x.strip() for x in (opts.agents or ("teumi" if opts.at_once else "teumi,omp")).split(",") if x.strip()]
+    asked = [x.strip() for x in (opts.agents or ("teumi" if opts.at_once else "teumi,teumi2,teumi3" if opts.aims else "teumi,omp")).split(",") if x.strip()]
     if not asked or any(a not in AGENTS for a in asked):
         stop("--agents takes " + ", ".join(AGENTS))
     opts.agents = tuple(a for a in AGENTS if a in asked)
     opts.rounds, opts.jobs = max(1, opts.rounds), max(1, min(8, opts.jobs))
-    opts.name = os.path.basename(opts.name) or "chats"
+    opts.name = os.path.basename(opts.name or "") or ("aims" if opts.aims else "chats")
     os.makedirs(live.ROOT, exist_ok=True)
     try:
         if opts.command == "check":

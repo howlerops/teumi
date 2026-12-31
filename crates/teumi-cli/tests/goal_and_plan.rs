@@ -244,6 +244,19 @@ fn a_simple_plan_goes_without_a_review_and_the_setting_decides() {
         config(&script, setting);
         assert_eq!(reviewed(&script, &["do it"]), expected, "{setting}");
     }
+    // The environment goes over the config, and a word it doesn't know counts for nothing.
+    for (word, expected) in [("off", false), ("ALWAYS", true), ("maybe", true)] {
+        let script = script(&big);
+        config(&script, "auto");
+        let mut command = script.command(&[]);
+        command.env("TEUMI_PLAN_REVIEW", word);
+        let out = script.0.job(&command, &[&MOCK, &["do it"][..]].concat());
+        assert_eq!(
+            out.starts_with("The plan is clear now."),
+            expected,
+            "{word}"
+        );
+    }
     // By hand it needs no setting, but a plan.
     let script = script(&small);
     let mut client = script.client();

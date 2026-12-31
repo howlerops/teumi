@@ -23,6 +23,8 @@ CACHE = os.path.join(ROOT, "cache")
 WORK = os.path.join(ROOT, "work")
 
 
+SETTINGS = {"teumi3": {"TEUMI_PLAN_REVIEW": "off"}}  # what sets an agent apart from another one with the same program
+
 SIGNIN = re.compile(bench.SIGNIN.pattern + r"|no model selected|use /login", re.I)
 
 
@@ -62,7 +64,7 @@ def omp_files(session, home=bench.HOME):
 def usage(kind, paths):
     """Tokens and list price from the agent's own log. `most` is the price if all new input was written to the cache:
     Teumi doesn't log cache writes apart, so its real price is between the two."""
-    m = dict(bench.blank(), most=0.0)
+    m = dict(bench.blank(), most=0.0, reviews=0, changed_plans=0, goal_rounds=0)
     files = []
     for p in paths:
         files += [p] if p.endswith(".jsonl") else [os.path.join(d, f) for d, _, fs in os.walk(p) for f in fs if f.endswith(".jsonl")]
@@ -73,6 +75,10 @@ def usage(kind, paths):
                     m["failed"] += bool((e.get("outcome") or {}).get("is_error"))
                 if e.get("type") and "compact" in e["type"]:
                     m["compactions"] += 1
+                said = str((e.get("message") or {}).get("content") if e.get("type") == "message" else e.get("text") if e.get("type") == "progress" else "")
+                m["reviews"] += said.startswith("Plan review:")
+                m["changed_plans"] += said.startswith("Plan review:") and e["type"] == "message"
+                m["goal_rounds"] += e.get("type") == "message" and said.startswith(("Goal check:", "Goal not reported as met:"))
                 if e.get("type") != "usage" or "subagent" in str(e.get("model")):
                     continue
                 u, model = e.get("usage") or {}, e.get("model")
@@ -132,7 +138,7 @@ def surroundings(run, extra=None):
 class Live:
     def __init__(self, chat, name, kind, path, run, root, opts, purse, extra=None, home=bench.HOME, fence=True):
         self.chat, self.name, self.kind, self.run, self.root, self.opts, self.purse, self.home = chat, name, kind, run, root, opts, purse, home
-        self.env = dict(surroundings(run, extra), PWD=root)
+        self.env = dict(surroundings(run, extra), PWD=root, **SETTINGS.get(name, {}))
         guard = bench.fence(run, home, bench.state_paths(home) + [CACHE] + [p for p in [together(opts)] if p]) if fence else []
         self.cmd = guard + command(kind, path, run, opts)
         self.agent = self.session = None
@@ -219,6 +225,9 @@ class Live:
     def reopen(self):
         self.end()
         self.begin()
+
+    def mode(self, name):
+        self.agent.mode(name)
 
     def end(self):
         self.agent.close()

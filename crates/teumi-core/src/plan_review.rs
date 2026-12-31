@@ -24,6 +24,18 @@ pub enum PlanReview {
     Always,
 }
 
+impl PlanReview {
+    /// `auto`, `always` or `off`, as in the config and in `TEUMI_PLAN_REVIEW`.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "always" => Some(Self::Always),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
 /// The task that asks for it by hand.
 pub const COMMAND: &str = "/review plan";
 
@@ -91,7 +103,8 @@ pub(crate) const READERS: [Reader; 3] = [
         name: "plan against the code",
         looks_for: "Compare the plan with the project: files, functions and commands that a step \
                     names and that are not there or work differently, callers and tests a step \
-                    forgets, and what the project has already and the plan builds again",
+                    forgets, what the project has already and the plan builds again, and a much \
+                    smaller change that would do all of the request",
     },
     Reader {
         name: "order and proof of the plan",
