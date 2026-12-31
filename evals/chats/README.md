@@ -60,7 +60,7 @@ person only asked, files changed without need, things left lying around, minutes
 ## Is it fair
 
 - `prove` plays each chat without a model: a right answer has to pass at once, doing nothing has to fail, and each known mistake
-  has to be found, with the words the person would say. Both programs' own tools were tried in `rehearse`.
+  has to be found, with the words the person would say. Where a real answer was right in another way, that way is played too and has to pass. Both programs' own tools were tried in `rehearse`.
 - A check looks at what comes out, not at how it was done. Where a message can be read in two ways, both are right.
 - The order of the two changes from chat to chat, so a slow hour or a limit doesn't always hit the same one.
 - Your own instruction files, skills and hooks stay on in both, as in daily use.

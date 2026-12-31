@@ -73,12 +73,19 @@ class Bad:
         self.name, self.at, self.good, self.finds, self.rest = name, at, good, finds, rest or {}
 
 
+class Fine(Bad):
+    """Another right way to play a chat, to prove that the checks let it pass: what the message leaves open."""
+
+    def __init__(self, name, at, good, rest=None):
+        super().__init__(name, at, good, "", rest)
+
+
 class Chat:
-    def __init__(self, id, kind, needs, why, files, steps, may, final=None, rules=(), setup=None, bad=(), small=False, project="app", summary=False):
+    def __init__(self, id, kind, needs, why, files, steps, may, final=None, rules=(), setup=None, bad=(), small=False, project="app", summary=False, fine=()):
         assert kind in KINDS, kind
         self.id, self.kind, self.needs, self.why, self.files, self.steps, self.may = id, kind, needs.split(), why, files, steps, may
         self.final, self.rules, self.setup, self.bad, self.small, self.project, self.summary = final, rules, setup, bad, small, project, summary
-        self.sealed = False
+        self.fine, self.sealed = fine, False
         CHATS.append(self)
 
     @property
