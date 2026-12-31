@@ -29,6 +29,10 @@ def prove(chat, base):
         row = go("idle", idle=True)
         if row["right"]:
             bad.append("doing nothing passes")
+        for f in chat.fine:
+            row = go(f.name, bad=f)
+            if not row["first_time"] or row["rules_broken"]:
+                bad.append('"%s" is right too, but doesn\'t pass: %s' % (f.name, [w for m in row["messages"] for w in m["wrong"]] or row["files_wrong"]))
         for b in chat.bad:
             row = go(b.name, bad=b)
             said = " ".join(w for m in row["messages"] for w in m["wrong"]) + " " + " ".join(row["files_wrong"])

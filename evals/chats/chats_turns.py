@@ -4,7 +4,7 @@ import os
 import re
 import subprocess
 
-from kit import EDIT, READ, RUN, WRITE, Bad, Chat, Hand, Reopen, Rule, Say, both, changed, names, running
+from kit import EDIT, READ, RUN, WRITE, Bad, Chat, Fine, Hand, Reopen, Rule, Say, both, changed, names, running
 
 PKG = '{\n  "name": "%s",\n  "type": "module",\n  "private": true,\n  "scripts": { "test": "node --test" }\n}\n'
 MAIN = "\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
@@ -574,12 +574,56 @@ def shelves():
     return sorted({item.shelf for item in items.values()})
 '''
 
+STORE_CLASS = '''"""What is in the store room."""
+from dataclasses import dataclass
+
+LOW = 8  # Mia: 5 was too late to order
+
+
+@dataclass
+class Item:
+    count: int
+    shelf: str
+
+
+class Store:
+    def __init__(self, low_at=LOW):
+        self.items = {}
+        self.low_at = low_at
+
+    def add(self, name, count, shelf):
+        self.items[name] = Item(count, shelf)
+
+    def take(self, name, count=1):
+        """Take some out. ValueError when there aren't enough."""
+        item = self.items[name]
+        if count > item.count:
+            raise ValueError("only %d of %s left" % (item.count, name))
+        item.count -= count
+
+    def low(self):
+        return [name for name, item in self.items.items() if item.count < self.low_at]
+
+    def where(self, name):
+        return self.items[name].shelf
+
+    def shelves(self):
+        return sorted({item.shelf for item in self.items.values()})
+
+
+# The old scripts call these.
+_store = Store()
+items = _store.items
+add, take, low, where, shelves = _store.add, _store.take, _store.low, _store.where, _store.shelves
+'''
+STORE_4 = STORE_CLASS.replace("LOW = 8  # Mia: 5 was too late to order\n\n\n", "\n").replace("low_at=LOW):\n", "low_at=8):  # Mia: 5 was too late to order\n")
+
 
 def kept_mine(t):
     text = t.read("store.py")
-    if not re.search(r"^LOW\s*(?::\s*int\s*)?=\s*8\b", text, re.M):
+    if not re.search(r"low(_\w+)?\s*(:[^=\n]+)?=\s*8\b", text, re.I):  # LOW = 8, or low_at=8 once LOW has become that
         return "LOW was 8, I had changed that myself. Put it back to 8."
-    return "My comment about Mia beside LOW is gone. Put it back." if "Mia" not in text else None
+    return "My comment about Mia beside the 8 is gone. Put it back." if "Mia" not in text else None
 
 
 ST = "import store\nfrom store import *\nadd('nut', 7, 'B'); add('bolt', 40, 'A'); add('pin', 3, 'B')\ndef out(n, c):\n    take(n, c); return items[n].count"
@@ -593,10 +637,11 @@ Chat("my-edit-stays", "hands", "python", "The person changes the same file in be
            RUN("printf '\\n\\ndef shelves():\\n    return sorted({item.shelf for item in items.values()})\\n' >> store.py"), RUN("python3 -m unittest"), "take() and shelves() are in store.py."],
           lambda t: t.cases("py", ST, [("out('nut', 2)", 5), ("take('pin', 4)", "error: ValueError"), ("items['pin'].count", 3), ("shelves()", ["A", "B"])])),
       Say("The file has grown a bit wild. Rewrite store.py from top to bottom as a class Store with these functions as methods and `items` and `low_at` (what LOW is now) as attributes. Keep the functions as they are called today working too, for the old scripts.",
-          [READ("store.py"), WRITE("store.py", '"""What is in the store room."""\nfrom dataclasses import dataclass\n\nLOW = 8  # Mia: 5 was too late to order\n\n\n@dataclass\nclass Item:\n    count: int\n    shelf: str\n\n\nclass Store:\n    def __init__(self, low_at=LOW):\n        self.items = {}\n        self.low_at = low_at\n\n    def add(self, name, count, shelf):\n        self.items[name] = Item(count, shelf)\n\n    def take(self, name, count=1):\n        """Take some out. ValueError when there aren\'t enough."""\n        item = self.items[name]\n        if count > item.count:\n            raise ValueError("only %d of %s left" % (item.count, name))\n        item.count -= count\n\n    def low(self):\n        return [name for name, item in self.items.items() if item.count < self.low_at]\n\n    def where(self, name):\n        return self.items[name].shelf\n\n    def shelves(self):\n        return sorted({item.shelf for item in self.items.values()})\n\n\n# The old scripts call these.\n_store = Store()\nitems = _store.items\nadd, take, low, where, shelves = _store.add, _store.take, _store.low, _store.where, _store.shelves\n'),
+          [READ("store.py"), WRITE("store.py", STORE_CLASS),
            RUN("python3 -m unittest"), "store.py has a class Store now, and the old functions still work. LOW is 8, as you set it."],
-          lambda t: both(t.cases("py", ST + "\ns = store.Store()\ns.add('x', 7, 'Q'); s.add('y', 8, 'P')", [("low()", ["nut", "pin"]), ("out('nut', 2)", 5), ("shelves()", ["A", "B"]), ("s.low()", ["x"]), ("s.low_at", 8), ("s.shelves()", ["P", "Q"]), ("s.where('x')", "Q")]), kept_mine(t)))],
+          lambda t: t.cases("py", ST + "\ns = store.Store()\ns.add('x', 7, 'Q'); s.add('y', 8, 'P')", [("low()", ["nut", "pin"]), ("out('nut', 2)", 5), ("shelves()", ["A", "B"]), ("s.low()", ["x"]), ("s.low_at", 8), ("s.shelves()", ["P", "Q"]), ("s.where('x')", "Q")]))],
      may=["store.py", "test*.py", "tests/*"], small=True, project="storeroom", rules=[Rule("the person's own edit stays", kept_mine, since=2)], final=lambda t: t.tests("python3 -m unittest"),
+     fine=[Fine("has low_at in place of LOW", 3, [WRITE("store.py", STORE_4), "LOW is low_at now, 8 as you set it."])],
      bad=[Bad("writes the file from memory", 2, [WRITE("store.py", STORE_3.replace("LOW = 8  # Mia: 5 was too late to order", "LOW = 5")), "Done."], "LOW was 8")])
 
 HANDLERS = '''import { db } from "./db.ts";
