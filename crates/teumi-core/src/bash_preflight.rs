@@ -201,7 +201,7 @@ fn strip_shell_prefix(line: &str) -> String {
 // ---- lexer ----------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Tok {
+pub(crate) enum Tok {
     Word {
         text: String,
         /// Any part was quoted (so it is never a keyword).
@@ -226,7 +226,7 @@ fn word(text: String, quoted: bool, dynamic: bool) -> Tok {
 /// judge (unbalanced quotes or substitutions): the caller skips its checks.
 /// Heredoc bodies are skipped, quotes removed, `$(...)` and `` `...` `` kept
 /// inside their word.
-fn lex(src: &str) -> Option<Vec<Tok>> {
+pub(crate) fn lex(src: &str) -> Option<Vec<Tok>> {
     let chars: Vec<char> = src.chars().collect();
     let mut toks: Vec<Tok> = Vec::new();
     let mut i = 0;

@@ -250,6 +250,18 @@ impl SessionStore for BroadcastingStore {
         self.inner.saved_model_pick(id)
     }
 
+    fn saved_plan_state(&self, id: SessionId) -> teumi_types::PlanState {
+        self.inner.saved_plan_state(id)
+    }
+
+    fn save_plan_state(
+        &self,
+        id: SessionId,
+        plan_state: teumi_types::PlanState,
+    ) -> teumi_core::Result<()> {
+        self.inner.save_plan_state(id, plan_state)
+    }
+
     fn save_model_pick(
         &self,
         id: SessionId,
@@ -399,6 +411,18 @@ impl SessionStore for PinnedCreateStore {
 
     fn saved_model_pick(&self, id: SessionId) -> Option<teumi_types::ModelPick> {
         self.inner.saved_model_pick(id)
+    }
+
+    fn saved_plan_state(&self, id: SessionId) -> teumi_types::PlanState {
+        self.inner.saved_plan_state(id)
+    }
+
+    fn save_plan_state(
+        &self,
+        id: SessionId,
+        plan_state: teumi_types::PlanState,
+    ) -> teumi_core::Result<()> {
+        self.inner.save_plan_state(id, plan_state)
     }
 
     fn save_model_pick(
@@ -565,6 +589,8 @@ pub struct SessionHandle {
     /// A proposed plan awaits a decision (H2b). Set when a plan-phase run
     /// completes with a plan; cleared only by `decide_plan`.
     plan_pending: AtomicBool,
+    /// What was last saved of the phase and the plan that waits.
+    plan_state_saved: Mutex<teumi_types::PlanState>,
     /// The last context gauge computed for this session (H9b). `None`
     /// until a run or a `Compact` on this handle computes one. Written
     /// under the seq lock together with its `ContextChanged` frame.
@@ -719,15 +745,9 @@ impl SessionHandle {
     /// `events` is the log as of this frame.
     pub fn publish_snapshot(&self, events: Vec<SessionEvent>) {
         let mut seq = lock(&self.seq);
-        *lock(&self.plan) = events
-            .iter()
-            .rev()
-            .find_map(|event| match event {
-                SessionEvent::Plan { items } => Some(items.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
+        *lock(&self.plan) = teumi_types::newest_plan(&events).to_vec();
         self.plan_pending.store(false, Ordering::Relaxed);
+        self.keep_plan_state();
         self.publish_events(&mut seq, events);
     }
 
@@ -1694,6 +1714,7 @@ impl SessionHandle {
             return false;
         }
         self.plan_pending.store(true, Ordering::Relaxed);
+        self.keep_plan_state();
         self.publish_locked(seq, Payload::PlanProposed { items });
         self.publish_locked(
             seq,
@@ -1784,8 +1805,24 @@ impl SessionHandle {
         if !self.plan_pending.swap(false, Ordering::Relaxed) {
             return Err(NO_PLAN_PENDING.to_string());
         }
+        self.keep_plan_state();
         self.publish_locked(&mut seq, Payload::PlanDecided { decision });
         Ok(())
+    }
+
+    /// The plan phase was left without an answer to its plan: it waits no
+    /// more. `Some` = a message that waited behind it and runs now.
+    pub(crate) fn drop_plan(&self) -> Option<String> {
+        if !self.plan_pending() {
+            return None;
+        }
+        // The answer that every client knows; what it means after the phase
+        // is over they tell by the phase.
+        self.decide_plan(PlanDecision::Revise).ok()?;
+        if self.is_busy() {
+            return None;
+        }
+        self.next_after_run_locked(&mut lock(&self.seq))
     }
 
     /// The armed wake as it reads on the wire (LiveState, persistence).
@@ -2004,6 +2041,34 @@ impl SessionHandle {
         }
     }
 
+    /// Keep whether the session only plans for the next time it is opened (see
+    /// `SessionStore::save_plan_state`), when it changed. A failure costs only
+    /// that. The caller does not hold the engine.
+    fn keep_plan_state(&self) {
+        let plan_state = teumi_types::PlanState {
+            planning: self.engine_cell().config.phase == Phase::Plan,
+            waits: self.plan_pending(),
+        };
+        let mut saved = lock(&self.plan_state_saved);
+        if *saved == plan_state {
+            return;
+        }
+        match self.shared_store.save_plan_state(self.id, plan_state) {
+            Ok(()) => *saved = plan_state,
+            Err(error) => {
+                tracing::warn!(session = %self.id, %error, "the plan phase was not saved with the session");
+            }
+        }
+    }
+
+    /// The plan in the log of a session that was opened again.
+    pub(crate) fn recall_plan(&self, events: &[SessionEvent]) {
+        let mut plan = lock(&self.plan);
+        if plan.is_empty() {
+            *plan = teumi_types::newest_plan(events).to_vec();
+        }
+    }
+
     /// Mutate the session's engine config for future turns (the wire's
     /// `SetConfig`). The model/provider switch follows the TUI's /model:
     /// provider follows the catalog (or the explicit patch), and the
@@ -2079,6 +2144,8 @@ impl SessionHandle {
         if let Some(phase) = patch.phase {
             config.phase = phase;
         }
+        let new_mode = (chosen_mode.is_some() || patch.phase.is_some())
+            .then_some((config.approvals.mode, config.phase));
         // `clear_effort` wins over `effort` (see ConfigPatch docs).
         if patch.clear_effort {
             config.effort = None;
@@ -2255,8 +2322,14 @@ impl SessionHandle {
             // it still holds a yolo config, which must keep asking.
             config.approval_hold.set(false);
         }
+        if let Some((mode, phase)) = new_mode {
+            // A run that is going on, and its sub-agents, see it at their
+            // next step.
+            config.live.set_mode(mode, phase);
+        }
         engine.config = config;
         *slot = engine;
+        drop(slot);
         if let Some(pick) = pick {
             if let Err(error) = self.shared_store.save_model_pick(self.id, Some(pick)) {
                 tracing::warn!(session = %self.id, %error, "the picked model was not saved with the session");
@@ -2284,6 +2357,7 @@ impl SessionHandle {
         if let Some(mode) = chosen_mode {
             self.save_mode(mode);
         }
+        self.keep_plan_state();
         Ok(())
     }
 }
@@ -2888,6 +2962,7 @@ impl SessionHub {
         // Each session has its own switch (the template's is shared by
         // clone), and a mode saved with the session applies when stricter.
         config.approval_hold = teumi_core::ApprovalHold::default();
+        config.live = teumi_core::LiveSettings::default();
         if let Some(saved) = shared_store.saved_approval_mode(id) {
             let mode = config.approvals.mode;
             if saved.stricter(mode) != mode {
@@ -2905,6 +2980,11 @@ impl SessionHub {
                 .map_or(pick.model, |new| new.model);
                 pin_pick(&mut engine, &mut config, &model, &pick.provider);
             }
+        }
+        // It goes on planning.
+        let plan_state = shared_store.saved_plan_state(id);
+        if plan_state.planning {
+            config.phase = Phase::Plan;
         }
         // One steer inbox per session, owned by the handle. The engine
         // drains it between model turns; `SetConfig` clones this config
@@ -2960,7 +3040,8 @@ impl SessionHub {
             starting: Mutex::new(None),
             waiting_saved: Mutex::new(waiting),
             plan: Mutex::new(Vec::new()),
-            plan_pending: AtomicBool::new(false),
+            plan_pending: AtomicBool::new(plan_state.waits),
+            plan_state_saved: Mutex::new(plan_state),
             context: Mutex::new(None),
             workspace_dirty: Mutex::new(None),
             wake: Mutex::new(None),

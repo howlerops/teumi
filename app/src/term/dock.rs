@@ -3,7 +3,7 @@
 //! it one line says what is going on and which keys matter now.
 
 use teumi_mobile_core::ask::{answer_text, ask_title};
-use teumi_mobile_core::view::{approval_deadline_note, StatusKind};
+use teumi_mobile_core::view::{approval_deadline_note, plan_answers, StatusKind};
 use teumi_mobile_core::{PendingApprovalView, ViewModelSnapshot};
 use teumi_protocol::Decision;
 use teumi_view::errors::{explain, Failure, Fix};
@@ -12,7 +12,7 @@ use super::editor::{self, Editor};
 use super::ink::{Band, Ink, Palette};
 use super::row::{boxed, clip_text, gap, row, runs_width, t, width, wrap, wrapped, Row, Run};
 use super::{waiting, words, Scene};
-use crate::chat::UiAction;
+use crate::chat::{plan_action, UiAction, PLAN_KEY};
 use crate::mascot::Sprite;
 use crate::nav::{NavStep, NavView, Screen};
 use crate::suggest;
@@ -106,18 +106,15 @@ pub fn answers(s: &ViewModelSnapshot, question: &Question) -> Vec<Answer> {
             out.sort_by_key(|answer| "ycsan".find(answer.key));
             out
         }
-        Question::Plan => vec![
-            Answer {
-                text: "Yes, start working".into(),
-                key: "y",
-                action: UiAction::DecidePlan { approve: true, note: None },
-            },
-            Answer {
-                text: "No, plan it again".into(),
-                key: "r",
-                action: UiAction::DecidePlan { approve: false, note: None },
-            },
-        ],
+        Question::Plan => plan_answers(s.approval_mode)
+            .iter()
+            .enumerate()
+            .map(|(n, (text, step))| Answer {
+                text: (*text).into(),
+                key: if n == 0 { PLAN_KEY } else { "" },
+                action: plan_action(*step),
+            })
+            .collect(),
         Question::Failed(failure) => failure
             .fixes
             .iter()

@@ -137,6 +137,7 @@ fn session_meta_and_handed_off_carry_the_serde_shape() {
         }),
         approval_mode: None,
         model_pick: None,
+        plan_state: Default::default(),
         pinned: false,
         agent_of: None,
         taken_over: false,

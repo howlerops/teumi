@@ -377,9 +377,11 @@ async fn a_loaded_session_never_asks_less_than_before() {
     let mut other = spawn_engine(engine, dir.path(), false);
     let (loaded, _) = other.ask(3, "session/load", load(&session)).await;
     assert_eq!(now(&loaded["result"]), saved);
-    // Planning is no saved mode: the one of before stays.
+    // Planning goes on too, and the approval mode of before stays under it.
     other.set_mode(&session, "plan").await;
     let mut third = spawn_engine(engine, dir.path(), false);
     let (loaded, _) = third.ask(3, "session/load", load(&session)).await;
-    assert_eq!(now(&loaded["result"]), saved);
+    assert_eq!(loaded["result"]["modes"]["currentModeId"], json!("plan"));
+    let under = teumi_core::SessionStore::saved_approval_mode(&*store, session.parse().unwrap());
+    assert_eq!(under, Some(ApprovalMode::Deny));
 }

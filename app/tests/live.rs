@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use nsh_platform_tui::{AppOptions, AppView, CacheOptions, Input, Modifiers, Root};
 use ratatui::{backend::TestBackend, Terminal};
 use teumi_app::{
-    chat::{link, Host, UiAction},
+    chat::{link, Host, UiAction, APPROVAL_KEY_GUARD},
     session::{self, Live, LiveOptions},
     App, CLIENT,
 };
@@ -22,10 +22,10 @@ use teumi_mobile_core::{
     UNDECODABLE_NOTE,
 };
 use teumi_protocol::{
-    AuthProviderWire, Frame, LiveState, Payload, PendingApproval, PersonaWire, SessionMetaWire,
-    WireDelta, PROTOCOL_VERSION,
+    ApprovalModeWire, AuthProviderWire, Frame, LiveState, Payload, PendingApproval, PersonaWire,
+    SessionMetaWire, WireDelta, PROTOCOL_VERSION,
 };
-use teumi_types::{ToolCall, Usage};
+use teumi_types::{Phase, ToolCall, Usage};
 use teumi_view::{GenUi, TranscriptEntry};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -243,14 +243,24 @@ fn plan_block_renders_lines_and_core_option_labels() {
     let mut h = Harness::new();
     let mut snapshot = fixture();
     plan(&mut snapshot);
+    snapshot.approval_mode = Some(ApprovalModeWire::ApproveAll);
     h.push(&snapshot);
     h.wait_for("plan block", None, |s| s.contains("Go ahead with this plan?"));
     let screen = h.screen();
-    for text in
-        ["[ ] read the router", "[ ] add the test", "Yes, start working", "No, plan it again"]
-    {
+    for text in [
+        "[ ] read the router",
+        "[ ] add the test",
+        "\u{276f} Yes, and work without asking",
+        "Yes, and ask before edits and commands",
+        "No, plan it again",
+        "No, stop planning",
+    ] {
         assert!(screen.contains(text), "missing {text:?}\n{screen}");
     }
+    // The first yes keeps the mode, so its words follow it.
+    snapshot.approval_mode = Some(ApprovalModeWire::Ask);
+    h.push(&snapshot);
+    h.wait_for("ask", None, |s| s.contains("\u{276f} Yes, and ask before edits and commands"));
 }
 
 #[test]
@@ -318,17 +328,27 @@ fn enter_goes_on_with_a_turn_that_did_not_finish() {
 }
 
 #[test]
-fn y_approves_and_r_revises_a_pending_plan() {
+fn a_plan_is_answered_with_y_or_from_its_list() {
     let mut h = Harness::new();
     let mut snapshot = fixture();
     plan(&mut snapshot);
+    snapshot.approval_mode = Some(ApprovalModeWire::ApproveAll);
     h.push(&snapshot);
     h.wait_for("plan", None, |s| s.contains("No, plan it again"));
     h.send(key("y"));
     assert_eq!(h.action(), Some(UiAction::DecidePlan { approve: true, note: None }));
-    // Revise with an empty composer: no note.
-    h.send(key("r"));
-    assert_eq!(h.action(), Some(UiAction::DecidePlan { approve: false, note: None }));
+    // Enter counts once the card has been there for a moment.
+    std::thread::sleep(APPROVAL_KEY_GUARD);
+    let below = [
+        UiAction::ApprovePlanIn(ApprovalModeWire::Ask),
+        UiAction::DecidePlan { approve: false, note: None },
+        UiAction::SetPhase(Phase::Build),
+    ];
+    for action in below {
+        h.send(key("ArrowDown"));
+        h.send(key("Enter"));
+        assert_eq!(h.action(), Some(action));
+    }
 }
 
 #[test]

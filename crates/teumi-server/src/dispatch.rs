@@ -1765,7 +1765,11 @@ async fn dispatch_frame(
                         Some(_) => handle.remembered(),
                         None => None,
                     };
+                    let builds = patch.phase == Some(Phase::Build);
                     handle.publish(Payload::ConfigChanged { patch });
+                    if let Some(waited) = builds.then(|| handle.drop_plan()).flatten() {
+                        state.hub.start_queued(handle.id, waited);
+                    }
                     // A new cap moves the meter's window now, not after the
                     // next run.
                     if new_limit {
@@ -3317,6 +3321,7 @@ async fn attach(
     // lock (LG-d). Every sink mutates its buffers and publishes under that
     // lock, so the live state holds exactly the frames at or below the
     // watermark; the append lock still held makes the persisted log match it.
+    handle.recall_plan(&events);
     let (watermark, live) = handle.snapshot_point();
     drop(append_guard);
     let left = match opened {
@@ -5461,6 +5466,82 @@ mod tests {
             ensure_session_for(&state, id).live_state().approval_mode,
             Some(Deny)
         );
+    }
+
+    /// The run that is going on has the engine as it was; what it may do is
+    /// what the user says now. Another session keeps its own mode.
+    #[tokio::test]
+    async fn a_new_mode_counts_in_the_run_that_is_going_on() {
+        use teumi_core::ApprovalMode;
+        let (state, _dir) = test_state_with(vec![], defaulted_yolo());
+        let mut sessions = Vec::new();
+        for title in ["one", "two"] {
+            let id = state.store.create_session(title).await.unwrap().id;
+            sessions.push(ensure_session_for(&state, id));
+        }
+        let running = sessions[0].engine_cell().clone();
+        let says = |patch: ConfigPatch| {
+            sessions[0].apply_config(&patch).unwrap();
+            running.config.mode_and_phase()
+        };
+        let ask = ConfigPatch {
+            approval_mode: Some(teumi_protocol::ApprovalModeWire::Ask),
+            ..ConfigPatch::default()
+        };
+        assert_eq!(says(ask), (ApprovalMode::Ask, Phase::Build));
+        let plan = ConfigPatch {
+            phase: Some(Phase::Plan),
+            ..ConfigPatch::default()
+        };
+        assert_eq!(says(plan), (ApprovalMode::Ask, Phase::Plan));
+        let other = sessions[1].engine_cell().config.mode_and_phase();
+        assert_eq!(other, (ApprovalMode::ApproveAll, Phase::Build));
+    }
+
+    /// `/build` in place of an answer: the plan waits no more, and nothing
+    /// starts but what was already sent.
+    #[tokio::test]
+    async fn leaving_the_plan_phase_drops_the_plan_that_waits() {
+        let (state, _dir) = test_state();
+        let (id, handle) = session_with_pending_plan(&state).await;
+        let (mut ctx, mut rx) = authed_ctx();
+        subscribe_first(&state, &mut ctx, &mut rx, id).await;
+        let patch = ConfigPatch {
+            phase: Some(Phase::Build),
+            ..ConfigPatch::default()
+        };
+        let build = Frame::request(2, Payload::SetConfig { patch });
+        handle_frame(&state, &mut ctx, true, build).await;
+        assert!(!handle.plan_pending() && !handle.is_busy());
+        assert_eq!(state.store.saved_plan_state(id), Default::default());
+        while let Ok(outbound) = rx.try_recv() {
+            assert!(!matches!(outbound, Outbound::Reply(_)), "no error");
+        }
+    }
+
+    /// The plan phase and a plan that waits are there again when a session is
+    /// opened again; a yes ends them.
+    #[tokio::test]
+    async fn a_session_goes_on_planning_until_a_yes() {
+        let (state, _dir) = test_state();
+        let (id, handle) = session_with_pending_plan(&state).await;
+        drop(handle);
+        let reopen = || {
+            state.hub.remove(&id);
+            ensure_session_for(&state, id)
+        };
+        let is = |live: teumi_protocol::LiveState| (live.phase, live.plan_pending);
+        let handle = reopen();
+        let waits = (Some(Phase::Plan), true);
+        assert_eq!(is(handle.live_state()), waits);
+        let build = ConfigPatch {
+            phase: Some(Phase::Build),
+            ..ConfigPatch::default()
+        };
+        handle.apply_config(&build).unwrap();
+        handle.decide_plan(PlanDecision::Approve).unwrap();
+        let builds = (Some(Phase::Build), false);
+        assert_eq!(is(reopen().live_state()), builds);
     }
 
     /// On a trusted tunnel the relayed role decides: a viewer may ping but

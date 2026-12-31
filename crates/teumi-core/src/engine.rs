@@ -585,10 +585,6 @@ fn is_gated(name: &str) -> bool {
     MUTATING_TOOLS.contains(&name) || name.starts_with("mcp__")
 }
 
-/// The refusal a gated tool gets in [`Phase::Plan`] (H2a).
-const PLAN_PHASE_REFUSAL: &str =
-    "plan phase: read-only. Explore with read/grep/glob, then record the plan with the plan tool and stop.";
-
 /// How the phase line reads in Plan phase, with a plan and without one, and
 /// how it reads after that phase is over.
 const PLAN_PHASE_LINE: &str = "Phase: plan (read-only).";
@@ -4421,7 +4417,7 @@ impl Engine {
     /// path, then Ask-with-approver (a prompt), otherwise refused. Pure rules:
     /// model-issued calls and the finish gate both route through here.
     fn admission(&self, name: &str) -> Admission {
-        self.admission_under(name, None, &|| false)
+        self.admission_under(name, &serde_json::Value::Null, None, &|| false)
     }
 
     /// [`Engine::admission`] for one concrete call: the permission rules are
@@ -4433,7 +4429,7 @@ impl Engine {
         args: &serde_json::Value,
     ) -> Admission {
         let verdict = self.config.approvals.rules.evaluate(name, args);
-        match self.admission_under(name, verdict, &|| self.is_remembered(name, args)) {
+        match self.admission_under(name, args, verdict, &|| self.is_remembered(name, args)) {
             // `/init` and `/learn`: nothing allows these writes for good.
             Admission::Run if crate::instructions::asks_first(Some(session), name, args) => {
                 match self.config.approver {
@@ -4717,6 +4713,7 @@ impl Engine {
     fn admission_under(
         &self,
         name: &str,
+        args: &serde_json::Value,
         verdict: Option<Verdict>,
         remembered: &dyn Fn() -> bool,
     ) -> Admission {
@@ -4736,9 +4733,12 @@ impl Engine {
         }
         // Plan phase (H2a): read-only by construction. Checked before the
         // permission rules and the ApproveAll fast path, so no allow rule
-        // or mode can lift it. Ungated tools fall through and still run.
+        // or mode can lift it. Ungated tools and calls that only look fall
+        // through, to the rules and the mode.
         if phase == Phase::Plan && is_gated(name) {
-            return Admission::Refused(PLAN_PHASE_REFUSAL.to_string());
+            if let Err(why) = crate::plan_looks::may_run(&self.config, name, args, is_gated) {
+                return Admission::Refused(why);
+            }
         }
         // Permission rules come after the deny list and before the mode
         // fast path. No verdict, or an `allow` in Deny mode, falls through.
@@ -7223,10 +7223,8 @@ pub(crate) fn reconstruct_transcript(
 
 /// The most recent plan in the log, if any.
 fn latest_plan(events: &[SessionEvent]) -> Option<Vec<teumi_types::PlanItem>> {
-    events.iter().rev().find_map(|event| match event {
-        SessionEvent::Plan { items } => Some(items.clone()),
-        _ => None,
-    })
+    let plan = teumi_types::newest_plan(events);
+    (!plan.is_empty()).then(|| plan.to_vec())
 }
 
 /// First line of the task, trimmed to ~[`TITLE_MAX_CHARS`] characters.
@@ -10479,6 +10477,8 @@ mod tests {
         ]
     }
 
+    use crate::plan_looks::REFUSAL as PLAN_REFUSAL;
+
     const PLAN_TAIL: &str = "Current plan:\n[done] map the crate (done: crate listed)\n[pending] draft the fix\nPhase: plan (read-only).";
 
     fn plan_config(approvals: crate::ApprovalPolicy) -> EngineConfig {
@@ -10498,13 +10498,14 @@ mod tests {
                 "write",
                 &json!({})
             )),
-            format!("refused: {PLAN_PHASE_REFUSAL}")
+            format!("refused: {PLAN_REFUSAL}")
         );
-        assert_eq!(
-            admission_tag(&approve_all_plan.admission("bash")),
-            format!("refused: {PLAN_PHASE_REFUSAL}"),
-            "every gated tool is refused, not just write"
-        );
+        for name in ["bash", "delegate", "verify", "mcp__a__b"] {
+            assert!(
+                matches!(approve_all_plan.admission(name), Admission::Refused(_)),
+                "every gated tool is refused, not just write: {name}"
+            );
+        }
         let allow_rule_plan = admission_engine(plan_config(crate::ApprovalPolicy {
             mode: ApprovalMode::Ask,
             rules: rules_of(&[(crate::permissions::RuleEffect::Allow, "write")]),
@@ -10516,9 +10517,31 @@ mod tests {
                 "write",
                 &json!({"path": "a"})
             )),
-            format!("refused: {PLAN_PHASE_REFUSAL}"),
+            format!("refused: {PLAN_REFUSAL}"),
             "an allow rule cannot lift the plan-phase refusal"
         );
+    }
+
+    /// What only looks goes the way it goes outside the phase: the mode, the
+    /// rules and the deny list still decide.
+    #[test]
+    fn plan_phase_leaves_what_only_looks_to_the_rules() {
+        use crate::permissions::RuleEffect::Deny;
+        let verdict = |approvals: crate::ApprovalPolicy, command: &str| {
+            let engine = admission_engine(plan_config(approvals));
+            let args = json!({"command": command});
+            engine.admission_for_call(SessionId::new_v4(), "bash", &args)
+        };
+        let log = "git log --oneline | head";
+        assert!(matches!(verdict(approve_all(), log), Admission::Run));
+        let refused = |admission| matches!(admission, Admission::Refused(_));
+        assert!(refused(verdict(approve_all(), "git log > log.txt")));
+        assert!(refused(verdict(crate::ApprovalPolicy::default(), log)));
+        let ruled = crate::ApprovalPolicy {
+            rules: rules_of(&[(Deny, "bash(git log*)")]),
+            ..approve_all()
+        };
+        assert!(refused(verdict(ruled, log)));
     }
 
     /// Engine with no tools or script, for admission-level checks.

@@ -41,7 +41,7 @@ const ACCEPT_EDITS: Mode = Mode {
 const PLAN: Mode = Mode {
     id: "plan",
     name: "Plan only",
-    about: "Reads and plans; changes nothing and runs no command",
+    about: "Looks around and plans; changes nothing",
     sets: (ApprovalMode::Ask, Phase::Plan),
 };
 const DENY: Mode = Mode {
@@ -110,13 +110,23 @@ impl Settings {
         }));
     }
 
-    /// Saves the mode with the session, when it changed. Planning has no word
-    /// there, so what was saved before stays.
+    /// Saves the mode with the session, when it changed. While it only plans,
+    /// the approval mode that was saved before stays.
     pub fn save(&mut self, engine: &Engine, id: SessionId) {
-        let Some((mode, Phase::Build)) = self.live.mode().filter(|_| self.unsaved) else {
+        let Some((mode, phase)) = self.live.mode().filter(|_| self.unsaved) else {
             return;
         };
-        match engine.store.save_approval_mode(id, mode) {
+        let store = &engine.store;
+        let mut plan_state = store.saved_plan_state(id);
+        plan_state.planning = phase == Phase::Plan;
+        plan_state.waits &= plan_state.planning;
+        let saved = store
+            .save_plan_state(id, plan_state)
+            .and_then(|()| match phase {
+                Phase::Build => store.save_approval_mode(id, mode),
+                Phase::Plan => Ok(()),
+            });
+        match saved {
             Ok(()) => self.unsaved = false,
             Err(error) => {
                 tracing::warn!(session = %id, %error, "the approval mode was not saved with the session");
