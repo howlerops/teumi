@@ -180,8 +180,9 @@ impl ScriptedModel {
         let found = self.script.place(place);
         // Who reads a plan, or checks a goal, agrees when no run is for that.
         let reads = [crate::plan_review::ASK, crate::goal::ASK];
-        if let Some(ask) = reads.iter().find(|ask| place.prompt.ends_with(**ask)) {
-            if !found.is_some_and(|(run, _)| ask.ends_with(&self.script.runs[run].prompt)) {
+        if reads.iter().any(|ask| place.prompt.ends_with(ask)) {
+            if !found.is_some_and(|(run, _)| place.prompt.ends_with(&self.script.runs[run].prompt))
+            {
                 return Ok(said("VERDICT: PASS"));
             }
         }

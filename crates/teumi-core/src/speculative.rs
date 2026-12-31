@@ -260,6 +260,8 @@ struct ClaimLine {
     held: String,
     /// The line that goes on is none.
     plain: bool,
+    /// Empty lines, which go with a claim that comes after them.
+    blank: String,
 }
 
 impl ClaimLine {
@@ -272,12 +274,16 @@ impl ClaimLine {
             } else {
                 self.held.push_str(part);
                 if !teumi_types::goal::may_claim(&self.held) {
+                    out.push_str(&std::mem::take(&mut self.blank));
                     out.push_str(&std::mem::take(&mut self.held));
                     self.plain = true;
                 }
             }
             if part.ends_with('\n') {
-                out.push_str(&self.end());
+                match self.held.trim().is_empty() {
+                    true => self.blank.push_str(&std::mem::take(&mut self.held)),
+                    false => out.push_str(&self.end()),
+                }
                 self.plain = false;
             }
         }
@@ -287,10 +293,12 @@ impl ClaimLine {
     /// What was held, now that its line is whole.
     fn end(&mut self) -> String {
         let held = std::mem::take(&mut self.held);
-        let shown = teumi_types::goal::without_claim(&held);
-        match shown.is_empty() || shown == held || !held.ends_with('\n') {
-            true => shown,
-            false => shown + "\n",
+        let blank = std::mem::take(&mut self.blank);
+        match teumi_types::goal::without_claim(&held) {
+            // A claim, or nothing at all.
+            shown if shown.is_empty() && !held.is_empty() => shown,
+            shown if shown == held || !held.ends_with('\n') => blank + &shown,
+            shown => blank + &shown + "\n",
         }
     }
 }
@@ -545,6 +553,7 @@ mod tests {
         };
         assert_eq!(shown(&["All done.\n", "GOAL COM", "PLETE"]), "All done.\n");
         assert_eq!(shown(&["Done.\n**GOAL COMPLETE**\n"]), "Done.\n");
+        assert_eq!(shown(&["Done.", "\n\nGOAL COMPLETE"]), "Done.\n");
         assert_eq!(
             shown(&["GO", "AL is a word\n\nMore."]),
             "GOAL is a word\n\nMore."
