@@ -241,11 +241,20 @@ impl FileLock {
     /// Takes the lock if nobody has it. On a file system without locks it is
     /// always free: there is nothing to wait for.
     pub fn try_take(path: &Path) -> Option<Self> {
-        let file = Self::open(path).ok()?;
+        Self::lock(Self::open(path).ok()?)
+    }
+
+    fn lock(file: File) -> Option<Self> {
         match file.try_lock() {
             Err(TryLockError::WouldBlock) => None,
             _ => Some(Self(file)),
         }
+    }
+
+    /// The same with a folder that is there already, which gets no file for
+    /// it. `Err` when a folder cannot be opened, as on Windows.
+    pub fn try_take_folder(folder: &Path) -> std::io::Result<Option<Self>> {
+        File::open(folder).map(Self::lock)
     }
 
     /// Takes the lock, waiting up to `wait` for another holder.

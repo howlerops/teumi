@@ -89,6 +89,7 @@ impl Tool for EditTool {
         let gate = ctx.engine.as_ref().map(|engine| &engine.tools.read_gate);
         let unread = gate.is_some_and(|gate| key.is_file() && !gate.seen_in(ctx.session_id, &key));
 
+        let _turn = crate::common::turn_to_change(&path).await;
         let content = match tokio::fs::read_to_string(&path).await {
             Ok(content) => content,
             Err(e) => {

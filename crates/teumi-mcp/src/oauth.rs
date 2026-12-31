@@ -605,15 +605,24 @@ impl Bearer {
             return self.borrowed(refused).await;
         };
         let ends = |at: u64| at <= now() + RENEW_EARLY_SECS;
-        let stale = refused.is_some_and(|token| token == tokens.access_token);
-        if !stale && !tokens.expires_at.is_some_and(ends) {
+        let refused = |tokens: &Tokens| refused == Some(&*tokens.access_token);
+        let good = |tokens: &Tokens| !refused(tokens) && !tokens.expires_at.is_some_and(ends);
+        if good(&tokens) {
+            return Some(tokens.access_token);
+        }
+        // One window at a time: many servers take a refresh token once, and
+        // end the whole sign-in when it comes again.
+        let file = self.store.path(&self.server);
+        let _turn = teumi_core::auth::RefreshFileLock::acquire(&file).await;
+        let tokens = self.store.load(&self.server, &self.url)?;
+        if good(&tokens) {
             return Some(tokens.access_token);
         }
         match self.renew(&tokens).await {
             Ok(tokens) => Some(tokens.access_token),
             Err(error) => {
                 tracing::warn!(server = %self.server, %error, "the MCP sign-in was not renewed");
-                (!stale).then_some(tokens.access_token)
+                (!refused(&tokens)).then_some(tokens.access_token)
             }
         }
     }
@@ -694,6 +703,54 @@ mod tests {
         ] {
             assert_eq!(port(bad), None, "{bad}");
         }
+    }
+
+    /// Several windows find that the token has run out at the same moment.
+    #[tokio::test]
+    async fn a_sign_in_is_renewed_by_one_window() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.read(&mut [0; 4096]);
+                std::thread::sleep(Duration::from_millis(100));
+                // It takes a refresh token once.
+                let (status, body) = match n {
+                    0 => ("200 OK", r#"{"access_token":"new","expires_in":3600}"#),
+                    _ => ("400 Bad Request", r#"{"error":"invalid_grant"}"#),
+                };
+                let length = body.len();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                     content-length: {length}\r\nconnection: close\r\n\r\n{body}"
+                );
+            }
+        });
+        let dir =
+            std::env::temp_dir().join(format!("teumi-renew-{}-{}", std::process::id(), now()));
+        let store = TokenStore::new(&dir);
+        let old = Tokens {
+            url: format!("{address}/mcp"),
+            access_token: "old".into(),
+            refresh_token: Some("once".into()),
+            expires_at: Some(now()),
+            token_endpoint: format!("{address}/token"),
+            client_id: "me".into(),
+            client_secret: None,
+        };
+        store.save("s", &old).unwrap();
+        let window = || Bearer::new(store.clone(), "s", &old.url);
+        let (a, b, c) = (window(), window(), window());
+        let got = tokio::join!(a.token(None), b.token(None), c.token(Some("old")));
+        let new = || Some("new".to_string());
+        assert_eq!(got, (new(), new(), new()));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

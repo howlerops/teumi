@@ -62,6 +62,10 @@ impl Tool for WriteTool {
                 MAX_BYTES,
             ));
         }
+        let _turn = match &resolved {
+            Some(path) => crate::common::turn_to_change(path).await,
+            None => None,
+        };
         // Hard read-before-edit gate (Phase 13): overwriting an existing
         // file the session has not read is blocked; brand-new files are fine.
         // The gate keys on the lexical path, the same key `read` records.

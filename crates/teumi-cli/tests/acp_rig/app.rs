@@ -2,6 +2,7 @@
 
 use std::os::unix::net::UnixStream;
 use std::process::Child;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -19,8 +20,9 @@ pub fn wait_for(what: &str, holds: impl Fn() -> bool) {
 }
 
 pub fn serve(rig: &Rig) -> (Child, RemoteClient) {
-    let socket = rig.dir.path().join("s.sock");
-    let _ = std::fs::remove_file(&socket);
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let socket = rig.dir.path().join(format!("{n}.sock"));
     let mut command = rig.program();
     command
         .args(["--no-mcp", "--approve-all", "serve"])
