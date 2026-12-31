@@ -1,5 +1,6 @@
 """Plays one chat: sends the messages, looks after each one, says what is wrong, and writes down what it took."""
 import fnmatch
+import os
 import subprocess
 
 import kit
@@ -39,7 +40,8 @@ class Puppet:
                     raise AssertionError("%s message %d: `%s` stands %d times in %s" % (self.chat.id, n, a["old"][:60], text_.count(a["old"]), a["path"]))
                 ed.write(a["path"], text_.replace(a["old"], a["new"]))
             elif op == "run" and not a["command"].startswith("sleep "):
-                p = subprocess.run(["/bin/sh", "-c", a["command"]], cwd=self.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+                # It changes a file twice within a second, and Python would run what it compiled the first time.
+                p = subprocess.run(["/bin/sh", "-c", a["command"]], cwd=self.root, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
                 if p.returncode and not a["why"].startswith("may fail") and not (self.bad and n > self.bad.at):
                     raise AssertionError("%s message %d: `%s` ends with %d: %s" % (self.chat.id, n, a["command"], p.returncode, p.stdout.decode("utf8", "replace")[-800:]))
         return {"said": answer, "last": answer, "calls": calls, "seconds": 0, "first": 0, "plan": plan, "error": "", "stop": "end_turn", "why": "stop" if step.stop and not nudge else "", "word": "taken" if step.word and not nudge else "", "waits": []}
