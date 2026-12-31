@@ -926,6 +926,21 @@ clear what became of it:
   the side before, as `[{"question": "...", "answer": "..."}]`. It costs one request
   to the model.
 
+#### Summing up a long conversation
+
+A prompt of `/compact`, or `/compact` and what to keep in detail, sums up the
+conversation so far, as it does in the app. Teumi's answer to `initialize` has
+`com.howlerops.teumi/compact` in `agentCapabilities._meta` when it knows this. An
+older one sends the words to the model.
+
+```json
+{"jsonrpc": "2.0", "id": 8, "method": "session/prompt", "params": {"sessionId": "...", "prompt": [{"type": "text", "text": "/compact the names of the tables"}]}}
+```
+
+What came of it is told as the text of the answer, also when there was nothing
+to sum up. It costs one request to the model. `session/cancel` stops it, and the
+conversation is then as it was.
+
 ### Changes to AGENTS.md and CLAUDE.md from an ACP client
 
 These two files steer the agent, so over ACP a run changes them only with the yes
