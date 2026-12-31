@@ -52,30 +52,30 @@ impl Tool for BashTool {
                 "Run a shell command (`sh -c`) in the working dir. Returns stdout+stderr and \
                  the exit code, capped at 10KB (48KB, never trimmed, when it only prints \
                  files). Output of common commands is trimmed to what matters, with a pointer \
-                 to the full text; raw: true skips the trimming. A command still running \
-                 after timeout_ms moves to the background, and so does one that is silent for \
-                 minutes. background: true starts it there at once (servers, watchers, long \
-                 builds): you get its log file to read any time and a message when it ends, \
-                 so go on with other work and never poll or sleep for it. With nothing else \
-                 to do, `wait bg1` waits for it. Background commands stop when the session \
-                 ends; a service that MUST outlive it: `setsid nohup CMD >log 2>&1 </dev/null \
-                 &`. Not for file IO: read/edit/write/replace do that with diffs (cat, sed -i \
-                 and heredocs are redirected). A test run: name the test files or packages of \
-                 the code you changed and of its callers; the whole suite only where nothing \
-                 narrower will do, a long one once, at the end. Do not pipe it into tail or \
-                 head: that hides \
-                 its progress and its exit code, and the output is trimmed anyway. After a \
-                 failing test list, read every implicated file in one turn and fix them all \
-                 before re-running the tests."
+                 to the full text. A command still running after timeout_ms moves to the \
+                 background, as does one silent for minutes. background: true starts it there \
+                 at once (servers, watchers, long builds): you get its log file to read any \
+                 time and a message when it ends, so go on with other work, never poll or \
+                 sleep for it. Nothing else to do: `wait bg1`. Background \
+                 commands stop when the session ends; a service that MUST outlive it: \
+                 `setsid nohup CMD >log 2>&1 </dev/null &`. Not for file IO: \
+                 read/edit/write/replace do that with diffs (cat, sed -i and heredocs are \
+                 redirected). Tests: name the files or packages of the code you changed and \
+                 of its callers; the whole suite only where nothing narrower will do, a long \
+                 one once, at the end. Old failure or yours? Run only that test on the old \
+                 code; a long suite there once at most, first, in the background. No \
+                 tail or head behind tests: they hide progress and exit code, and output \
+                 is trimmed anyway. After a failing test list, read every implicated file in \
+                 one turn and fix them all before testing again."
                     .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout_ms": {"type": "integer", "description": "Foreground time in ms (default 120000, max 600000)."},
-                    "background": {"type": "boolean", "description": "Start it there and return at once."},
-                    "independent": {"type": "boolean", "description": "Set it on long tests and scripts that change no project file, not even briefly, and need no other call of this turn: they run beside the others."},
-                    "raw": {"type": "boolean", "description": "Skip the trimming."}
+                    "timeout_ms": {"type": "integer", "description": "Foreground ms (default 120000, max 600000)."},
+                    "background": {"type": "boolean", "description": "Start it in background."},
+                    "independent": {"type": "boolean", "description": "For long tests and scripts that change no project file, not even briefly, and need no other call of this turn: they run beside the others."},
+                    "raw": {"type": "boolean", "description": "Do not trim the output."}
                 },
                 "required": ["command"]
             }),
